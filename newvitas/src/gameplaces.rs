@@ -1,0 +1,35 @@
+// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+//! Coming upon a place of the map, by the original's rule [decomp:
+//! HUDMainMenu_UpdateCompass 0x00779070, src/fallout/interface/menus/hudmainmenu.cpp]: a
+//! map marker that is in the world is found within its own radius (`XRDS`), and finding it
+//! is worth `iXPRewardDiscoverMapMarker` experience.
+
+use fnv_game::experience::{award, Source};
+use fnv_game::Game;
+use fnv_sim::FormId;
+
+/// The radius of a marker whose record has none [NVForever pipboy.md §5.3: no marker of
+/// the masters lacks one; `iMapMarkerRevealDistance`'s default].
+const NO_RADIUS: f32 = 1000.0;
+/// `iXPRewardDiscoverMapMarker` where the plugins lack it [NVForever compass.md].
+const XP: f32 = 10.0;
+
+/// How near the player has to come to `marker` to find it; none while it is disabled.
+pub fn reach(g: &Game, marker: FormId) -> Option<f32> {
+    if !g.present(marker) {
+        return None;
+    }
+    let own = g.world.placed.get(marker).and_then(|r| r.radius).filter(|r| *r > 0.0);
+    Some(own.unwrap_or_else(|| g.world.forms.setting_f32("iMapMarkerRevealDistance").unwrap_or(NO_RADIUS)))
+}
+
+/// The player found `marker`: remembered, told to the challenges, rewarded. The
+/// experience gained; none when it was found before.
+pub fn found(g: &mut Game, marker: FormId) -> Option<i64> {
+    if !g.player.found_markers.insert(marker) {
+        return None;
+    }
+    g.challenge_marker_found(marker);
+    let xp = g.world.forms.setting_f32("iXPRewardDiscoverMapMarker").unwrap_or(XP);
+    Some(award(g, Source::Discovery, f64::from(xp)) as i64)
+}

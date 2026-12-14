@@ -3329,8 +3329,8 @@ impl World {
         self.discover(dt);
         // The game's clock and New Vitas's are one: a script that set GameHour (the
         // opening's 23:00, VCG00 stage 0; 8:00 as Doc Mitchell says goodbye, VCG01 stage
-        // 200) moves the sky's; New Vitas's passing day is written back, so the scripts and
-        // the people's schedules read the time of day (the game layer kept noon).
+        // 200) moves the sky's; the day passing here runs the game's calendar, so the
+        // scripts and the people's schedules read the time of day, and midnight the date.
         if let Some(h) = self.game.game_hour() {
             // The first time, the game's own (a new game's opening sets it before New Vitas
             // writes; a save brings its own).
@@ -3339,9 +3339,8 @@ impl World {
                 self.hour = h.rem_euclid(24.0);
             }
         }
-        self.hour = (self.hour + rate * dt).rem_euclid(24.0);
+        self.hour = self.game.run_clock(rate * dt).unwrap_or((self.hour + rate * dt).rem_euclid(24.0));
         if self.game.running() {
-            self.game.set_game_hour(self.hour);
             self.hour_written = Some(self.hour);
         }
         // The image space modifiers on screen (the scripts', the player's hit).
@@ -10534,7 +10533,7 @@ impl World {
                 let mut t = t + dt;
                 while t >= HOUR_SECONDS && w.passed < w.hours {
                     t -= HOUR_SECONDS;
-                    match self.game.pass_hour() {
+                    match self.game.pass_hour(w.sleep, w.passed + 1 >= w.hours) {
                         Some(c) => {
                             w.passed += 1;
                             crate::info!("{}: hour {} of {} passed (GameHour {:.2}, GameDaysPassed {:.2})", if w.sleep { "sleep" } else { "wait" }, w.passed, w.hours, c[3], c[4]);
@@ -15614,17 +15613,17 @@ impl World {
     }
 
     /// Fast travel to map marker `i`: not with enemies near; out of an interior first; the
-    /// clock moves on by the walk's time [hypothesis: distance at the run speed, at the
-    /// timescale].
+    /// clock and the player's body move on by the way's time (`gamerest::travel_hours`)
+    /// [hypothesis: the straight line at the run speed].
     fn fast_travel(&mut self, i: usize) {
         self.trip = true;
         if !self.body.on_ground && !self.body.swimming {
-            self.toast = Some(("You cannot fast travel while jumping or falling.".to_string(), 3.0));
+            self.toast = Some((self.game.said("sNoFastTravelInAir", "You cannot fast travel while jumping or falling."), 3.0));
             crate::info!("Fast travel refused: in air");
             return;
         }
         if self.combat.engaged > 0 || self.wait_refusal(false, None).is_some() {
-            self.toast = Some(("You cannot fast travel when enemies are nearby.".to_string(), 3.0));
+            self.toast = Some((self.game.said("sNoFastTravelHostileActorsNear", "You cannot fast travel when enemies are nearby."), 3.0));
             crate::info!("Fast travel refused: enemies near");
             return;
         }
@@ -15641,8 +15640,20 @@ impl World {
         let to_world = if self.world_cooked(m.world) { m.world } else { WASTELAND_NV };
         self.switch_world(to_world);
         self.collision.set_space(nvv_phys::Space::Exterior(to_world));
-        let hours = from.truncate().distance(m.map.truncate()) / nvv_phys::RUN_SPEED * config::TIMESCALE / 3600.0;
-        self.hour = (self.hour + hours).rem_euclid(24.0);
+        let way = from.truncate().distance(m.map.truncate());
+        let hours = match self.game.pass_trip(way, nvv_phys::RUN_SPEED) {
+            Some((hours, c)) => {
+                self.hour = c[3];
+                self.hour_written = Some(self.hour);
+                hours
+            }
+            // No game: New Vitas's own clock moves on.
+            None => {
+                let hours = crate::gamerest::travel_hours(way, nvv_phys::RUN_SPEED, f64::from(config::TIMESCALE));
+                self.hour = (self.hour + hours as f32).rem_euclid(24.0);
+                hours
+            }
+        };
         self.body = nvv_phys::Character::new(m.pos + Vec3::new(0.0, 0.0, 40.0));
         self.eye = self.body.eye();
         self.land_on_ground = true;
@@ -15663,12 +15674,14 @@ impl World {
             return;
         }
         self.discover_in = 0.5;
-        for index in self.pipboy.discover_markers(self.world, self.body.pos) {
+        let game = &self.game;
+        let reach = |m: &nvv_game::pipboy::MapMarker| game.marker_reach(m.world, m.pos, nvv_game::pipboy::DISCOVER);
+        for index in self.pipboy.discover_markers(self.world, self.body.pos, &reach) {
             let marker = &self.pipboy.markers[index];
-            self.game.discover_marker(marker.world, marker.pos);
+            let xp = self.game.find_marker(marker.world, marker.pos);
             let name = &marker.name;
-            crate::info!("Location found: {name}");
-            self.toast = Some((format!("{name} discovered"), 3.0));
+            crate::info!("Location found: {name}, {} XP", xp.unwrap_or(0));
+            self.toast = Some((format!("{} {name}", self.game.said("sDiscoveredText", "You have discovered")), 3.0));
         }
     }
 

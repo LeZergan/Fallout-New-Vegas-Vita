@@ -11,8 +11,8 @@
 //! - DATA: Local Map, World Map, Quests, Misc, Radio.
 //!
 //! The canvas is drawn into the Pip-Boy model's screen texture by the caller
-//! (`nvv_render::pipboy`). Map markers the player has found (within [`DISCOVER`] units
-//! [hypothesis: the distance]) can be fast travelled to from World Map.
+//! (`nvv_render::pipboy`). Map markers the player has found (within its own radius
+//! [decomp: UpdateCompass 0x00779070]) can be fast travelled to from World Map.
 //!
 //! Buttons: L/R change tab, LEFT/RIGHT the sub-tab, UP/DOWN pick, CROSS uses, CIRCLE or
 //! TRIANGLE closes. Touch: [`PipBoy::touch`] with a point on the canvas.
@@ -20,8 +20,12 @@
 use glam::Vec3;
 use nvv_render::ui::{Align, Ui, AMBER};
 
-/// A map marker is found within this distance [hypothesis].
+/// The distance a map marker the game does not hold is found within [design]; the others
+/// have their own (`PipBoy::discover_markers`).
 pub const DISCOVER: f32 = 1500.0;
+/// No marker is looked at farther off than the compass shows places, as in the original's
+/// UpdateCompass (`iMapMarkerVisibleDistance`, 10000 by default).
+const FARTHEST: f32 = 10_000.0;
 /// The canvas (the game's `_pipboy_width`, `_pipboy_height`).
 pub const CANVAS: (f32, f32) = (1024.0, 768.0);
 /// Rows of a list page.
@@ -562,13 +566,16 @@ impl PipBoy {
     /// Marks the markers within [`DISCOVER`] of `pos` (horizontally) found; returns the
     /// names newly found.
     pub fn discover(&mut self, world: u32, pos: Vec3) -> Vec<String> {
-        self.discover_markers(world, pos).into_iter().map(|i| self.markers[i].name.clone()).collect()
+        self.discover_markers(world, pos, &|_| DISCOVER).into_iter().map(|i| self.markers[i].name.clone()).collect()
     }
 
-    pub fn discover_markers(&mut self, world: u32, pos: Vec3) -> Vec<usize> {
+    /// Marks the markers nearer to `pos` (horizontally) than their own `reach` found, none
+    /// beyond [`FARTHEST`]; returns the indices newly found.
+    pub fn discover_markers(&mut self, world: u32, pos: Vec3, reach: &dyn Fn(&MapMarker) -> f32) -> Vec<usize> {
         let mut new = Vec::new();
         for (i, (m, f)) in self.markers.iter().zip(self.found.iter_mut()).enumerate() {
-            if !*f && m.world == world && m.pos.truncate().distance(pos.truncate()) < DISCOVER {
+            let away = m.pos.truncate().distance(pos.truncate());
+            if !*f && m.world == world && away < FARTHEST && away < reach(m) {
                 *f = true;
                 new.push(i);
             }
@@ -2093,6 +2100,19 @@ mod tests {
         p.discover(MOJAVE, Vec3::new(-62000.0, 12000.0, 0.0));
         let names: Vec<&str> = p.list().iter().map(|&i| p.markers[i].name.as_str()).collect();
         assert_eq!(names, vec!["Goodsprings", "Goodsprings Cemetery"]);
+    }
+
+    #[test]
+    fn each_marker_is_found_within_its_own_reach() {
+        let mut p = pip();
+        let at = p.markers.iter().find(|m| m.name == "Goodsprings").unwrap().pos;
+        let reach = |m: &MapMarker| if m.name == "Goodsprings" { 4000.0 } else { 0.0 };
+        assert!(p.discover_markers(MOJAVE, at + Vec3::new(4100.0, 0.0, 0.0), &reach).is_empty());
+        let found = p.discover_markers(MOJAVE, at + Vec3::new(3900.0, 0.0, 900.0), &reach);
+        assert_eq!(found.iter().map(|&i| p.markers[i].name.as_str()).collect::<Vec<_>>(), ["Goodsprings"]);
+        assert!(p.discover_markers(MOJAVE, at, &|_| 0.0).is_empty());
+        let mut q = pip();
+        assert!(q.discover_markers(MOJAVE, at, &|_| 0.0).is_empty(), "disabled in the world");
     }
 
     #[test]

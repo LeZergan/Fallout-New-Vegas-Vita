@@ -251,18 +251,46 @@ impl GameLayer {
         Some(g.snapshot())
     }
 
-    /// Match a cooked Pip-Boy marker to its placed reference, then run the discovery challenges.
-    pub fn discover_marker(&mut self, world: u32, pos: glam::Vec3) {
-        let Self::Running(g, sync, _) = self else { return };
-        let Some(markers) = sync.markers.get(&world) else { return };
-        let nearest = markers.iter()
+    /// The placed reference of a cooked Pip-Boy marker.
+    fn marker_at(&self, world: u32, pos: glam::Vec3) -> Option<FormId> {
+        let Self::Running(_, sync, _) = self else { return None };
+        sync.markers.get(&world)?.iter()
             .map(|(at, id)| (at.distance_squared(pos.truncate()), *id))
             .filter(|(distance, _)| *distance < 4.0)
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((_, marker)) = nearest {
-            if g.player.found_markers.insert(marker) {
-                g.challenge_marker_found(marker);
-            }
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, marker)| marker)
+    }
+
+    /// A cooked Pip-Boy marker found before this run: its challenges, no experience.
+    pub fn discover_marker(&mut self, world: u32, pos: glam::Vec3) {
+        let Some(marker) = self.marker_at(world, pos) else { return };
+        let Self::Running(g, ..) = self else { return };
+        if g.player.found_markers.insert(marker) {
+            g.challenge_marker_found(marker);
+        }
+    }
+
+    /// How near a cooked Pip-Boy marker is found from (`gameplaces::reach`), 0 while it is
+    /// disabled; `unknown` for one the game does not hold.
+    pub fn marker_reach(&self, world: u32, pos: glam::Vec3, unknown: f32) -> f32 {
+        match (self, self.marker_at(world, pos)) {
+            (Self::Running(g, ..), Some(marker)) => crate::gameplaces::reach(g, marker).unwrap_or(0.0),
+            _ => unknown,
+        }
+    }
+
+    /// The player found a cooked Pip-Boy marker (`gameplaces::found`): the experience.
+    pub fn find_marker(&mut self, world: u32, pos: glam::Vec3) -> Option<i64> {
+        let marker = self.marker_at(world, pos)?;
+        let Self::Running(g, ..) = self else { return None };
+        crate::gameplaces::found(g, marker)
+    }
+
+    /// `gamewords::said`, or `english` without a game.
+    pub fn said(&self, key: &str, english: &str) -> String {
+        match self {
+            Self::Running(g, ..) => crate::gamewords::said(g, key, english),
+            _ => english.to_string(),
         }
     }
 

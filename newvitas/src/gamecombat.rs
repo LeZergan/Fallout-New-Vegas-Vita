@@ -1335,10 +1335,11 @@ impl GameLayer {
     /// Returns a 1:1 FNV refusal message when fast travel is blocked by script override,
     /// location flags/interior, or over-encumbrance (unless the player has Long Haul).
     pub fn fast_travel_refusal(&mut self, inside: bool, world: u32) -> Option<String> {
+        use crate::gamewords::said;
         let GameLayer::Running(g, ..) = self else { return None };
         let p = FormId::PLAYER_REF;
         if g.player.fast_travel.travel_disabled {
-            return Some("Fast travel is currently unavailable from this location.".into());
+            return Some(said(g, "sNoFastTravelScriptBlock", "Fast travel is currently unavailable from this location."));
         }
         let cell = g.world.peek(p).and_then(|s| s.cell);
         if !g.tweaks.unsafe_fast_travel {
@@ -1348,16 +1349,12 @@ impl GameLayer {
                 None => inside,
             };
             if forbids {
-                return Some(if inside {
-                    "You cannot fast travel from indoors.".into()
-                } else {
-                    "Fast travel is currently unavailable from this location.".into()
-                });
+                return Some(said(g, "sNoFastTravelCell", if inside { "You cannot fast travel from indoors." } else { "Fast travel is currently unavailable from this location." }));
             }
         }
         let over = g.world.encumbrance(p).is_ok_and(|e| e.over);
         if over && !g.player_has_entry(fnv_game::perks::HAS_FAST_TRAVEL_ALWAYS) {
-            return Some("You are over-encumbered and cannot fast travel.".into());
+            return Some(said(g, "sNoFastTravelOverencumbered", "You are over-encumbered and cannot fast travel."));
         }
         None
     }
