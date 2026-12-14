@@ -44,6 +44,7 @@ mod gamelips;
 mod gameloot;
 mod gamecombat;
 mod gamechargen;
+mod gamelevelup;
 mod gamewords;
 mod imods;
 mod input;

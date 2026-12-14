@@ -35,6 +35,34 @@ pub struct Chargen {
     pub hits: Vec<([f32; 4], usize)>,
     /// A line under the name once the Vita's keyboard gave one.
     pub notice: Option<String>,
+    words: Words,
+}
+
+/// The menus' words in the game's language (`%d`s in some).
+struct Words {
+    name: String,
+    /// "Distribute %d points", "SKILLS: %d/%d", "%d TRAITS LEFT".
+    points: String,
+    skills: String,
+    traits: String,
+    traits_left: String,
+    done: String,
+    delete: String,
+}
+
+impl Words {
+    fn of(g: &fnv_game::Game) -> Words {
+        use crate::gamewords::word;
+        Words {
+            name: word(g, "sEnterName", "NAME"),
+            points: word(g, "sAttributesCount", "%d POINTS LEFT"),
+            skills: word(g, "sSkillsTitle", "TAG SKILLS: %d/%d"),
+            traits: word(g, "sTraitMenuTitleText", "CHOOSE UP TO %d TRAITS (OR NONE)"),
+            traits_left: word(g, "sTraitMenuCounter", "%d TRAITS LEFT"),
+            done: word(g, "sDone", "DONE"),
+            delete: word(g, "sDelete", "DELETE"),
+        }
+    }
 }
 
 /// The Done button's touch target.
@@ -59,7 +87,8 @@ impl Chargen {
     pub fn complete(&self) -> bool {
         match &self.sheet {
             Sheet::Name { text, .. } => chargen::name_acceptable(text),
-            Sheet::Special { sheet, .. } => sheet.complete(),
+            // With every attribute at its top no point can be given: the menu may be left.
+            Sheet::Special { sheet, .. } => sheet.complete() || sheet.remaining() > 0 && sheet.values.iter().all(|&v| v >= chargen::SPECIAL_MAX),
             Sheet::Tags { sheet, .. } => sheet.complete(),
             Sheet::Traits { .. } => true,
         }
@@ -228,7 +257,10 @@ impl GameLayer {
         let code = g.menu?;
         let sheet = match code {
             menus::NAME => Sheet::Name { text: chargen::name_offered(g), row: 0, col: 0, limit: chargen::name_limit(g) },
-            menus::LOVE_TESTER => {
+            // The attributes page is the tag-skill menu's other face (AddSPECIALPoints, which
+            // Intense Training's stages call; SetSPECIALPoints): told by what the script
+            // asked for [NVForever `functions::ui::add_special_points`, spec-notes/levelup.md §8].
+            code if code == menus::LOVE_TESTER || code == menus::TAG_SKILLS && g.ui.special.is_some() => {
                 let sheet = SpecialSheet::for_menu(g);
                 let names = (0..7).map(|i| chargen::skill_name(g, chargen::special_code(i))).collect();
                 Sheet::Special { sheet, names }
@@ -259,7 +291,7 @@ impl GameLayer {
             menus::RACE => return None,
             _ => return None,
         };
-        Some(Chargen { code, sheet, sel: 0, hits: Vec::new(), notice: None })
+        Some(Chargen { code, sheet, sel: 0, hits: Vec::new(), notice: None, words: Words::of(g) })
     }
 
     /// A skill tagged or untagged, or a trait taken or given back (row `i`); the values
@@ -343,9 +375,11 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
     ui.rect(80.0, 518.0, 800.0, 2.0, AMBER);
     let complete = c.complete();
     let sel = c.sel;
+    let words = &c.words;
+    use crate::gamewords::counted;
     match &c.sheet {
         Sheet::Name { text, row, col, .. } => {
-            ui.text(1, 480.0, 40.0, 1.2, AMBER, Align::Center, "NAME");
+            ui.text(1, 480.0, 40.0, 1.2, AMBER, Align::Center, &words.name);
             ui.rect(260.0, 92.0, 440.0, 44.0, [0.0, 0.0, 0.0, 0.6]);
             ui.rect(260.0, 134.0, 440.0, 2.0, AMBER);
             ui.text(1, 480.0, 98.0, 1.1, AMBER, Align::Center, &format!("{text}_"));
@@ -361,7 +395,7 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
                 }
             }
             let y = 160.0 + KEYS.len() as f32 * 50.0 + 6.0;
-            for (k, label) in ["DELETE", "DONE"].iter().enumerate() {
+            for (k, label) in [&words.delete, &words.done].into_iter().enumerate() {
                 let rect = [260.0 + k as f32 * 240.0, y, 200.0, 44.0];
                 let on = *row == KEYS.len() && *col == k;
                 ui.rect(rect[0], rect[1], rect[2], rect[3], if on { lit } else { [0.0, 0.0, 0.0, 0.4] });
@@ -371,7 +405,7 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
         }
         Sheet::Special { sheet, names } => {
             ui.text(1, 480.0, 40.0, 1.2, AMBER, Align::Center, "S.P.E.C.I.A.L.");
-            ui.text(3, 480.0, 80.0, 0.9, AMBER, Align::Center, &format!("{:02} POINTS LEFT   UP/DOWN) LEFT/RIGHT)", sheet.remaining()));
+            ui.text(3, 480.0, 80.0, 0.9, AMBER, Align::Center, &format!("{}   UP/DOWN) LEFT/RIGHT)", counted(&words.points, &[sheet.remaining()])));
             for (i, n) in names.iter().enumerate() {
                 let y = 120.0 + i as f32 * 44.0;
                 let rect = [96.0, y - 4.0, 420.0, 40.0];
@@ -390,8 +424,8 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
             draw_stat(ui, stat, 540.0, 104.0, 320.0);
         }
         Sheet::Tags { sheet, rows, values } => {
-            ui.text(1, 480.0, 40.0, 1.2, AMBER, Align::Center, "TAG SKILLS");
-            ui.text(3, 480.0, 76.0, 0.9, AMBER, Align::Center, &format!("{} / {} CHOSEN   (X tags)", sheet.tagged.len(), sheet.count));
+            ui.text(1, 480.0, 40.0, 1.2, AMBER, Align::Center, &counted(&words.skills, &[sheet.tagged.len() as i32, sheet.count as i32]));
+            ui.text(3, 480.0, 76.0, 0.9, AMBER, Align::Center, "UP/DOWN) X)");
             for (i, (code, n)) in rows.iter().enumerate() {
                 let y = 104.0 + i as f32 * 28.0;
                 let rect = [96.0, y - 2.0, 420.0, 27.0];
@@ -406,8 +440,8 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
             draw_stat(ui, stat, 540.0, 104.0, 320.0);
         }
         Sheet::Traits { sheet, rows } => {
-            ui.text(1, 480.0, 40.0, 1.2, AMBER, Align::Center, "TRAITS");
-            ui.text(3, 480.0, 76.0, 0.9, AMBER, Align::Center, &format!("UP TO {} MORE   (X takes or gives back)", sheet.left()));
+            ui.text(1, 480.0, 40.0, 1.2, AMBER, Align::Center, &counted(&words.traits, &[sheet.max as i32]));
+            ui.text(3, 480.0, 76.0, 0.9, AMBER, Align::Center, &format!("{}   X)", counted(&words.traits_left, &[sheet.left() as i32])));
             let fit = 11usize;
             let start = sel.saturating_sub(fit - 1);
             for (k, i) in (start..rows.len()).take(fit).enumerate() {
@@ -436,7 +470,7 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
     if !matches!(c.sheet, Sheet::Name { .. }) {
         let rect = [380.0, 466.0, 200.0, 44.0];
         ui.rect(rect[0], rect[1], rect[2], rect[3], if complete { lit } else { [0.0, 0.0, 0.0, 0.4] });
-        ui.text(3, 480.0, 476.0, 1.0, if complete { AMBER } else { dim }, Align::Center, "DONE  /\\");
+        ui.text(3, 480.0, 476.0, 1.0, if complete { AMBER } else { dim }, Align::Center, &format!("/\\) {}", words.done));
         c.hits.push((rect, DONE));
     }
 }
