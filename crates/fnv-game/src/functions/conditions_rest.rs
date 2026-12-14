@@ -11,17 +11,8 @@ use crate::game::Game;
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
 
-/// RACE DATA flags bit 0, Playable [documented: xEdit wbDefinitionsFNV.pas RACE DATA;
-/// `GetRaceFlag` reads bit 0 as playable, `nvse_plugins.rs`].
-const RACE_PLAYABLE: u64 = 1;
 /// FACT DATA flags bit 1, Evil (`GameData::faction_flags`).
 const FACTION_EVIL: u16 = 2;
-
-/// `GetPCInFaction faction`: 1 when the player is a member of the faction (condition
-/// index 132). Membership as GetInFaction reads it (a rank of 0 or more).
-pub fn get_pc_in_faction(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    yes(actor::faction_rank(g, FormId::PLAYER_REF, a.form(0)?) >= 0)
-}
 
 /// `GetPCIsClass class`: 1 when the player's class is `class` (condition index 129), as
 /// GetIsClass on the player.
@@ -77,37 +68,6 @@ pub fn actor_evil(g: &Game, r: FormId) -> bool {
     !factions.is_empty() && factions.iter().all(evil)
 }
 
-/// `actor.GetIsPlayableRace`: 1 when the caller's race is flagged Playable (condition
-/// index 254); the race now ([`Game::actor_race`]) and its flags with any session
-/// `SetRaceFlag` change (`crate::nvse::record_value`).
-pub fn get_is_playable_race(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
-    let r = ctx.subject()?;
-    let Some(race) = g.actor_race(r) else { return yes(false) };
-    let flags = crate::nvse::record_value(g, race, "DATA", "flags").and_then(|v| v.num().ok()).unwrap_or(0.0) as u64;
-    yes(flags & RACE_PLAYABLE != 0)
-}
-
-/// `ChallengeLocked challenge`: 1 when the challenge is flagged Start Disabled (condition
-/// index 607) [documented: catalogue summary]; an UnlockChallenge clears it, as it lets
-/// the challenge progress [hypothesis: "locked" is the state UnlockChallenge ends].
-pub fn challenge_locked(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    let c = a.form(0)?;
-    let Some(d) = g.data.challenge_defs.get(&c) else { return Err(format!("{} is not a challenge", g.data.name(c))) };
-    let start_disabled = d.flags & crate::challenges::START_DISABLED != 0;
-    yes(start_disabled && !g.player.challenges.get(&c).is_some_and(|s| s.unlocked))
-}
-
-/// `GetWindSpeed`: the current weather's wind speed, 0.0 to 1.0, from the weather record
-/// (condition index 147) [documented: catalogue summary]; the record's byte over 255, as
-/// the weather trait getters read it [observed: `nvse_traits.rs`, wind byte/255]. The
-/// weather the sky shows, else the one a script just set (as GetIsCurrentWeather); none
-/// reads 0 [hypothesis].
-pub fn get_wind_speed(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, String> {
-    let current = g.weather.shown.or(g.weather.request.map(|r| r.weather));
-    let wind = current.and_then(|w| crate::nvse::record_value(g, w, "DATA", "wind_speed")).and_then(|v| v.num().ok()).unwrap_or(0.0);
-    Ok(Value::Num((wind / 255.0).clamp(0.0, 1.0)))
-}
-
 /// `GetTalkedToPCParam actor`: GetTalkedToPC with the actor as the parameter, not the
 /// calling reference: 1 once `actor` has spoken to the player (condition index 172)
 /// [documented: catalogue summary]; the same flag GetTalkedToPC reads (`misc.rs`).
@@ -124,29 +84,6 @@ pub fn get_talked_to_pc_param(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Valu
 pub fn get_actors_in_high(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let n = crate::nvse_gaps::loaded_processing_actors(g).into_iter().filter(|&r| g.world.is_enabled(r).unwrap_or(false)).count();
     Ok(Value::Num(n as f64))
-}
-
-/// `actor.GetArmorRatingUpperBody`: the weight class of the armour the caller wears on its
-/// upper body, 0 with none, 1 light, 2 medium or heavy (condition index 274)
-/// [documented: catalogue summary]. The item is the one `combat::worn_armor_class` reads
-/// (an equipped ARMO on the Upper Body slot, with any session override); "none" is no
-/// such item [hypothesis: clothing on the upper body reads as its class, light, since
-/// its record has no separate "none"].
-pub fn get_armor_rating_upper_body(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
-    use fnv_sim::forms::{ArmorClass, ItemKind};
-    let r = ctx.subject()?;
-    let w = &g.world;
-    let class = w
-        .equipment(r)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|&i| w.resolve_item(i).is_some_and(|it| it.kind == ItemKind::Armor) && w.effective_slots(i).is_some_and(|s| s & crate::detection::UPPER_BODY != 0))
-        .map(|i| w.effective_armor_class(i).unwrap_or(ArmorClass::Light));
-    Ok(Value::Num(match class {
-        None => 0.0,
-        Some(ArmorClass::Light) => 1.0,
-        Some(ArmorClass::Medium | ArmorClass::Heavy) => 2.0,
-    }))
 }
 
 /// `actor.IsContinuingPackagePCNear`: 1 when the caller would leave its current package

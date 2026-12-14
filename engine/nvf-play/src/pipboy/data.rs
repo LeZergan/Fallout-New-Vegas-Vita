@@ -45,9 +45,9 @@
 //! - Both maps pan while the left button is held on them and the pointer moves (the
 //!   pointer's own movement, not Bevy's drag: the map's nodes are drawn again as the
 //!   highlight box follows the pointer, which ended a drag at once).
-//! - On a controller the right stick moves the highlight box — pushed past an edge it
-//!   pans the map ([`scroll_map`]) — and the left stick's up and down zooms in and out
-//!   smoothly while held ([`stick_cursor`], [`stick_zoom`]).
+//! - On a controller the left stick moves the highlight box — pushed past an edge it
+//!   pans the map ([`scroll_map`]) — and the right stick's up and down zooms in and out
+//!   smoothly while held ([`stick_cursor`], [`stick_zoom`]) (#6675).
 //! - The right pane's objectives (Quests) and note text (Misc) scroll as one
 //!   ([`scroll_pane`]): Page Up/Down (a controller's LB/RB) a window, the wheel over the
 //!   pane, and on a controller the right stick smoothly while held; a new quest or note
@@ -96,7 +96,7 @@ use fnv_sim::FormId;
 use marker::{CustomMarker, LineTo, Piece};
 use model::{ObjectiveLine, QuestKey, WorldMap};
 use outline::Outline;
-use travel::{Ask, FastTravelAsk, FastTravelGo, Popup};
+use travel::{Ask, FastTravelAsk, FastTravelConfirmed, Popup};
 pub(crate) use view::MapView;
 use nvf_assets::GameData;
 use std::collections::hash_map::Entry;
@@ -237,10 +237,10 @@ const RESET_CELL_ALPHA: f32 = 0.18;
 /// Each wheel step zooms a map by this factor, between 1 and 4 times [design].
 const ZOOM_STEP: f32 = 1.25;
 const ZOOM: (f32, f32) = (1.0, 4.0);
-/// The controller's right stick moves the map cursor this fast at a full push, canvas
+/// The controller's left stick moves the map cursor this fast at a full push, canvas
 /// units a second (the window is 855 wide) [design].
 const CURSOR_SPEED: f32 = 600.0;
-/// The controller's left stick zooms a map this fast at a full push, wheel steps a
+/// The controller's right stick zooms a map this fast at a full push, wheel steps a
 /// second (the wheel's 1.25 a step, from 1 to 4 times) [design: tuned by playtest to
 /// match the original's zoom feel, observed].
 const ZOOM_STICK_STEPS: f32 = 4.5;
@@ -447,7 +447,7 @@ pub struct DataState {
     cursor: [Option<Vec2>; 2],
     /// Map markers the player has been within the radius of.
     discovered: BTreeSet<u32>,
-    /// Markers found since `crate::compass` last took them (for "Place found").
+    /// Markers found since `crate::compass` last took them (for "You have discovered").
     newly_found: Vec<u32>,
     /// Markers found since this run started, not saved (the Color Recently Added Map
     /// Markers tweak) [design: docs/design/tweaks.md].
@@ -851,7 +851,7 @@ pub struct Input<'w, 's> {
     aid: ResMut<'w, PipBoyAid>,
     ask: MessageWriter<'w, FastTravelAsk>,
     summon: MessageWriter<'w, SummonCompanions>,
-    go: MessageWriter<'w, FastTravelGo>,
+    go: MessageWriter<'w, FastTravelConfirmed>,
     pads: crate::pad::ActionPads<'w, 's>,
     bindings: Option<Res<'w, Bindings>>,
 }
@@ -1405,7 +1405,7 @@ impl DataState {
         self.target_checks.iter().filter(|c| c.shown && Some(c.quest) == self.target_quest).copied().collect()
     }
 
-    /// A save's found markers: found already, so no "Place found" for them.
+    /// A save's found markers: found already, so no "You have discovered" for them.
     pub fn restore_discovered(world: &mut bevy::prelude::World, found: BTreeSet<u32>) {
         if !world.contains_resource::<DataState>() {
             world.init_resource::<DataState>();
@@ -1922,21 +1922,21 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
             }
         }
     }
-    // The controller's sticks drive the maps (docs/design/controller.md §3): the right
-    // stick moves the highlight box, the left stick's up and down zooms in and out
-    // smoothly while held [observed: the original].
+    // The controller's sticks drive the maps (docs/design/controller.md §3): the left
+    // stick moves the highlight box, the right stick's up and down zooms in and out
+    // smoothly while held [observed: a player's report of the original, #6675; the
+    // other way round was built first, from a claim with no source recorded].
     if input.bindings.as_ref().is_some_and(|b| b.device == InputDevice::Controller) && (tab == LOCAL || tab == WORLD) {
-        let right = crate::pad::stick(&input.pads, false);
-        let left = crate::pad::stick(&input.pads, true);
+        let (moves, zooms) = map_sticks(crate::pad::stick(&input.pads, true), crate::pad::stick(&input.pads, false));
         let dt = input.time.delta_secs();
-        if right != Vec2::ZERO {
+        if moves != Vec2::ZERO {
             let win = MapView::bare(map_window(st, tab));
-            let (cursor, overflow) = win.stick(st.cursor[tab].unwrap_or(win.mid()), right, dt, CURSOR_SPEED);
+            let (cursor, overflow) = win.stick(st.cursor[tab].unwrap_or(win.mid()), moves, dt, CURSOR_SPEED);
             st.cursor[tab] = Some(cursor);
             scroll_map(st, tab, game, overflow);
         }
-        if left.y != 0.0 {
-            st.magnify[tab] = stick_zoom(st.magnify[tab], left.y, dt);
+        if zooms != 0.0 {
+            st.magnify[tab] = stick_zoom(st.magnify[tab], zooms, dt);
         }
     }
     // On Quests and Misc the right stick's up and down scrolls the right pane smoothly
@@ -2257,7 +2257,7 @@ fn popup_input(st: &mut DataState, input: &mut Input, game: &mut Game) {
         Ask::Travel(_) | Ask::Refused => {
             info!("fast travel: answered {word:?}");
             if let Some(m) = travel {
-                input.go.write(FastTravelGo(m));
+                input.go.write(FastTravelConfirmed(m));
             }
         }
     }
@@ -2771,7 +2771,13 @@ fn stick_cursor(at: Vec2, v: Vec2, dt: f32) -> (Vec2, Vec2) {
     MapView::bare(hand_built_window()).stick(at, v, dt, CURSOR_SPEED)
 }
 
-/// Zoom `mag` by the left stick's up and down `y` (up positive, in; down out) for `dt`
+/// What the two sticks do on a map: the left one moves the highlight box, the right
+/// one's up and down zooms (#6675).
+fn map_sticks(left: Vec2, right: Vec2) -> (Vec2, f32) {
+    (left, right.y)
+}
+
+/// Zoom `mag` by the right stick's up and down `y` (up positive, in; down out) for `dt`
 /// seconds, smoothly while held, between [`ZOOM`].
 fn stick_zoom(mag: f32, y: f32, dt: f32) -> f32 {
     (mag * ZOOM_STEP.powf(y * ZOOM_STICK_STEPS * dt)).clamp(ZOOM.0, ZOOM.1)
@@ -4295,11 +4301,13 @@ pub struct TraceOverTiles;
 
 /// The trace over the Radio tab drawn from `map_menu.xml` (`crate::tiles::map_menu::MapTiles::wave`,
 /// published by the one decision): the hand-built trace inside `MM_WaveformRect`'s measured box,
-/// cut to it, over the file's frame (its tick meters and centre line), the way the hotkey panel is
-/// painted over ITEMS (`super::hotkey_panel::draw_over_tiles`) [design: the original's
+/// cut to it, over the file's frame (its tick meters; `MM_WaveformCenterLine` is hidden while the
+/// trace draws under `Pane::Wave { on: true }` so the trace is the single line), the way the hotkey
+/// panel is painted over ITEMS (`super::hotkey_panel::draw_over_tiles`) [design: the original's
 /// `MM_Waveform` is an image its code animates, which animation is not known, so it stays hidden].
-/// Nothing while the radio is off: the file's centre line is the flat line then. Spawned again only
-/// when the box or the radio's state changes; [`wave_moves`] moves its pieces.
+/// Nothing while the radio is off (`on: false`): the file's centre line is visible as the flat line
+/// then. Spawned again only when the box or the radio's state changes; [`wave_moves`] moves its
+/// pieces.
 pub fn trace_over_tiles(mut commands: Commands, screen: Option<Res<PipBoyScreen>>, tiles: Option<Res<crate::tiles::map_menu::MapTiles>>, roots: Query<Entity, With<TraceOverTiles>>, mut drawn: Local<Option<crate::tiles::map_menu::WaveShown>>) {
     // Laid out in the Pip-Boy's screen texture, at its size whatever the UI scale (#1631).
     let _canvas = crate::interface::original_units();
@@ -4802,7 +4810,7 @@ mod tests {
         w.init_resource::<Messages<PipBoyInput>>();
         w.init_resource::<Messages<FastTravelAsk>>();
         w.init_resource::<Messages<SummonCompanions>>();
-        w.init_resource::<Messages<FastTravelGo>>();
+        w.init_resource::<Messages<FastTravelConfirmed>>();
         w
     }
 
@@ -5951,7 +5959,7 @@ mod tests {
         let (mut app, pad) = playing_app(InputDevice::KeyboardMouse);
         app.insert_resource(DataState { cursor_marker: Some(7), ..default() })
             .init_resource::<PipBoyAid>().add_message::<MenuInput>().add_message::<PipBoyInput>()
-            .add_message::<FastTravelAsk>().add_message::<FastTravelGo>().add_message::<SummonCompanions>().add_systems(Update, read);
+            .add_message::<FastTravelAsk>().add_message::<FastTravelConfirmed>().add_message::<SummonCompanions>().add_systems(Update, read);
         let mouse = MouseButtonInput { button: MouseButton::Left, state: ButtonState::Pressed, window: Entity::PLACEHOLDER };
         app.world_mut().write_message(mouse);
         app.update();
@@ -6369,7 +6377,13 @@ mod tests {
     }
 
     #[test]
-    fn the_left_stick_zooms_in_up_and_out_down() {
+    fn the_left_stick_moves_the_box_and_the_right_one_zooms() {
+        let (left, right) = (Vec2::new(0.5, -0.25), Vec2::new(0.9, 0.75));
+        assert_eq!(map_sticks(left, right), (left, 0.75));
+    }
+
+    #[test]
+    fn the_right_stick_zooms_in_up_and_out_down() {
         assert!(stick_zoom(1.0, 1.0, 1.0) > 1.0);
         assert!(stick_zoom(4.0, -1.0, 1.0) < 4.0);
         assert_eq!(stick_zoom(1.0, 0.0, 1.0), 1.0);

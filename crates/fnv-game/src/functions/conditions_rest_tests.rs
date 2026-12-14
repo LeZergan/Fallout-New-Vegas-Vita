@@ -94,6 +94,8 @@ fn fixture() -> Fixture {
     };
     data.challenge_defs.insert(CHALLENGE_LOCKED, challenge(CHALLENGE_LOCKED, crate::challenges::START_DISABLED));
     data.challenge_defs.insert(CHALLENGE_OPEN, challenge(CHALLENGE_OPEN, 0));
+    data.challenges.insert(CHALLENGE_LOCKED, crate::challenges::START_DISABLED);
+    data.challenges.insert(CHALLENGE_OPEN, 0);
     Fixture { data, forms, refs, catalogue }
 }
 
@@ -174,13 +176,17 @@ fn race_conditions() {
     // An actor with no race shares none.
     assert_eq!(ask(&mut g, &types, 0x102B, CREATURE.0, NPC_MIXED), 0.0);
 
-    // GetIsPlayableRace: RACE DATA flags bit 0, a session SetRaceFlag included.
-    assert_eq!(ask(&mut g, &types, 0x10FE, 0, NPC_EVIL), 0.0);
+    // GetIsPlayableRace: RACE DATA flags bit 0, a session SetRaceFlag included; asked of
+    // actors in the world (it reads what a reference is of).
+    let placed = [NPC_EVIL, NPC_MIXED].map(|base| g.create_at(base, Some(FormId(0x960)), [0.0; 3], [0.0; 3]).unwrap());
+    let [evil, mixed] = placed;
+    g.extra.entry(evil).or_default().race = Some(RACE_PLAYABLE);
+    assert_eq!(ask(&mut g, &types, 0x10FE, 0, evil), 0.0);
     g.field_overrides.insert((RACE_PLAYABLE, "DATA/flags".into()), XVal::Num(1.0));
     g.field_overrides.insert((RACE_OTHER, "DATA/flags".into()), XVal::Num(4.0));
-    assert_eq!(ask(&mut g, &types, 0x10FE, 0, NPC_EVIL), 1.0, "GetIsPlayableRace");
-    g.extra.entry(NPC_MIXED).or_default().race = Some(RACE_OTHER);
-    assert_eq!(ask(&mut g, &types, 0x10FE, 0, NPC_MIXED), 0.0, "a child race's bit is not Playable");
+    assert_eq!(ask(&mut g, &types, 0x10FE, 0, evil), 1.0, "GetIsPlayableRace");
+    g.extra.entry(mixed).or_default().race = Some(RACE_OTHER);
+    assert_eq!(ask(&mut g, &types, 0x10FE, 0, mixed), 0.0, "a child race's bit is not Playable");
 }
 
 #[test]

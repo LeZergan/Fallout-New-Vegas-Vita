@@ -20,6 +20,7 @@ mod ai_state;
 pub(crate) mod conditions_rest;
 pub mod camera;
 pub mod console;
+pub mod codemod;
 mod fighting;
 pub(crate) mod fo3;
 pub mod toggles;
@@ -42,13 +43,14 @@ pub mod ui;
 
 pub use reputation::{change as reputation_change, crime_infamy, hide as reputation_hide, real as reputation_real, reputations_of, store as reputation_store, tiers as reputation_tiers};
 pub use actor::{actor_value, actor_value_capped, actor_value_parts, temporary as actor_value_temporary, add_damage as add_actor_value_damage, restore as restore_actor_value_damage, av_by_name, av_code, set_current as set_actor_value_current, weapon_anim_code, AV_NAMES};
-pub use actor::{faction_rank, faction_relation, factions_of, factions_relation, mine_spares};
+pub use actor::{essential, inspect_actor_value, inspect_actor_value_base, faction_rank, faction_relation, factions_of, factions_relation, mine_spares};
 pub use misc::clock_now;
 pub use objects::scale_of;
 pub use player::refuse_power_armor;
 pub use refs::{list_members, repair_list};
 pub use fighting::cause_code;
 pub(crate) use items::equipped_weapon as equipped_weapon_of;
+pub use items::review_after_trade;
 /// The level (0–3) of fame or infamy against a reputation's scale (the Pip-Boy's STATS page).
 pub use reputation::level as reputation_level;
 
@@ -119,6 +121,19 @@ pub fn begin_unread() -> Vec<Unread> {
 /// The unread arguments recorded since [`begin_unread`], the outer call's put back.
 pub fn end_unread(outer: Vec<Unread>) -> Vec<Unread> {
     UNREAD.with(|u| std::mem::replace(&mut *u.borrow_mut(), outer))
+}
+
+/// Run a host call with its own unread arguments, then discard those diagnostics.
+pub fn without_unread<T>(call: impl FnOnce() -> T) -> T {
+    struct UnreadScope(Vec<Unread>);
+    impl Drop for UnreadScope {
+        fn drop(&mut self) {
+            end_unread(std::mem::take(&mut self.0));
+        }
+    }
+
+    let _scope = UnreadScope(begin_unread());
+    call()
 }
 
 /// The name of an argument's kind in the report.
@@ -271,6 +286,8 @@ pub enum Kind {
     Stub(&'static str),
     /// Deliberately nothing to do on this engine; the text says why. Returns 0.
     NoOp(&'static str),
+    /// A name-only code mod function. sig refers to its runtime signature.
+    CodeMod { mod_index: usize, fn_id: u32, sig: codemod::SignatureId },
 }
 
 /// Every registered function: opcode, catalogue name, kind.
@@ -280,6 +297,20 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
     static REGISTRY: &[(u16, &str, Kind)] = {
         use Kind::*;
         &[
+            // New Vegas Drivables 1.0.2 lifecycle commands.
+            (0x42E1, "DrvRepairVehicle", Impl(crate::drivables::lifecycle_command)),
+            (0x42E2, "DrvRefuel", Impl(crate::drivables::lifecycle_command)),
+            (0x42E6, "DrvSetFuel", Impl(crate::drivables::lifecycle_command)),
+            (0x42E7, "DrvSpawnVehicle", Impl(crate::drivables::lifecycle_command)),
+            (0x42E8, "DrvMount", Impl(crate::drivables::lifecycle_command)),
+            (0x42E9, "DrvDismount", Impl(crate::drivables::lifecycle_command)),
+            (0x42EA, "DrvRecoverVehicle", Impl(crate::drivables::lifecycle_command)),
+            (0x42EB, "DrvDamageVehicle", Impl(crate::drivables::lifecycle_command)),
+            (0x42EC, "DrvPopTyre", Impl(crate::drivables::lifecycle_command)),
+            (0x42ED, "DrvSetVehicleLocked", Impl(crate::drivables::lifecycle_command)),
+            (0x42F2, "DrvSetVehicleFault", Impl(crate::drivables::lifecycle_command)),
+            (0x42F4, "DrvSetVehicleRestoration", Impl(crate::drivables::lifecycle_command)),
+            (0x42F5, "DrvRestoreVehicle", Impl(crate::drivables::lifecycle_command)),
             // Quests.
             (0x1039, "SetStage", Impl(quest::set_stage)),
             (0x103A, "GetStage", Impl(quest::get_stage)),
@@ -359,7 +390,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x117F, "AddToFaction", Impl(actor::add_to_faction)),
             (0x1180, "RemoveFromFaction", Impl(actor::remove_from_faction)),
             (0x1049, "GetFactionRank", Impl(actor::get_faction_rank)),
-            (0x1089, "SetFactionRank", Impl(actor::add_to_faction)),
+            (0x1089, "SetFactionRank", Impl(actor::set_faction_rank)),
             (0x11AB, "GetIsVoiceType", Impl(actor::get_is_voice_type)),
             (0x1046, "GetIsSex", Impl(actor::get_is_sex)),
             (0x102C, "SameSex", Impl(actor::same_sex)),
@@ -372,6 +403,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x11B1, "GetIsObjectType", Impl(actor::get_is_object_type)),
             (0x1028, "GetVampire", NoOp("a leftover from Oblivion that never returns anything but 0 [documented: GECK wiki GetVampire]")),
             (0x1083, "GetPCIsSex", Impl(actor::get_pc_is_sex)),
+            (0x1084, "GetPCInFaction", Impl(actor::get_pc_in_faction)),
             (0x11E7, "SexChange", Impl(actor::sex_change)),
             (0x1045, "GetIsRace", Impl(actor::get_is_race)),
             (0x1044, "GetIsClass", Impl(actor::get_is_class)),
@@ -438,19 +470,14 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x123E, "GetReputationPct", Impl(reputation::get_reputation_pct)),
             // Condition functions no shipped data calls, for mods' CTDAs and scripts
             // (conditions_rest.rs, PARITY_TRACKER.md §2).
-            (0x1084, "GetPCInFaction", Impl(conditions_rest::get_pc_in_faction)),
             (0x1081, "GetPCIsClass", Impl(conditions_rest::get_pc_is_class)),
             (0x1085, "SameFactionAsPC", Impl(conditions_rest::same_faction_as_pc)),
             (0x1086, "SameRaceAsPC", Impl(conditions_rest::same_race_as_pc)),
             (0x102B, "SameRace", Impl(conditions_rest::same_race_fn)),
             (0x1139, "IsActorEvil", Impl(conditions_rest::is_actor_evil)),
-            (0x10FE, "GetIsPlayableRace", Impl(conditions_rest::get_is_playable_race)),
-            (0x125F, "ChallengeLocked", Impl(conditions_rest::challenge_locked)),
-            (0x1093, "GetWindSpeed", Impl(conditions_rest::get_wind_speed)),
             (0x10AC, "GetTalkedToPCParam", Impl(conditions_rest::get_talked_to_pc_param)),
             (0x1066, "IsTorchOut", NoOp("no torches: a leftover of Oblivion, unused in New Vegas [documented: catalogue summary, Unused Functions]")),
             (0x122D, "GetActorsInHigh", Impl(conditions_rest::get_actors_in_high)),
-            (0x1112, "GetArmorRatingUpperBody", Impl(conditions_rest::get_armor_rating_upper_body)),
             (0x1096, "IsContinuingPackagePCNear", Impl(conditions_rest::is_continuing_package_pc_near)),
             (0x11B4, "GetDialogueEmotionValue", NoOp("does not work and always returns 0 in the original [documented: catalogue bugs, Unused Functions]")),
             // Objects in the world (objects.rs).
@@ -533,6 +560,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             // The player (player.rs).
             (0x1111, "EnableFastTravel", Impl(player::enable_fast_travel)),
             (0x125E, "UnlockChallenge", Impl(player::unlock_challenge)),
+            (0x125F, "ChallengeLocked", Impl(player::challenge_locked)),
             (0x1266, "GetChallengeCompleted", Impl(player::get_challenge_completed)),
             (0x126C, "RemoveRecurringFromChallenge", Impl(player::remove_recurring_from_challenge)),
             (0x10E7, "SetInCharGen", Impl(player::set_in_chargen)),
@@ -591,8 +619,10 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x10A0, "GetFurnitureMarkerID", Impl(furniture::get_furniture_marker_id)),
             (0x1187, "GetHitLocation", Impl(actor::get_hit_location)),
             (0x106E, "GetCurrentAIPackage", Impl(ai_state::get_current_ai_package)),
+            (0x108E, "GetWalkSpeed", Impl(actor::get_walk_speed)),
             (0x108F, "GetCurrentAIProcedure", Impl(ai_state::get_current_ai_procedure)),
             (0x10A1, "GetIsCurrentPackage", Impl(actor::get_is_current_package)),
+            (0x10FE, "GetIsPlayableRace", Impl(actor::get_is_playable_race)),
             (0x10FF, "GetOffersServicesNow", Impl(ai_state::get_offers_services_now)),
             (0x10A2, "IsCurrentFurnitureRef", Impl(furniture::is_current_furniture_ref)),
             (0x1065, "IsWeaponOut", Impl(actor::is_weapon_out)),
@@ -652,6 +682,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x118D, "GetCauseofDeath", Impl(fighting::get_cause_of_death)),
             (0x1259, "GetForceHitReaction", Impl(crate::anim_state::get_force_hit_reaction)),
             (0x1051, "GetArmorRating", Impl(fighting::get_armor_rating)),
+            (0x1112, "GetArmorRatingUpperBody", Impl(fighting::get_armor_rating_upper_body)),
             (0x11AC, "GetPlantedExplosive", Impl(actor::get_planted_explosive)),
             (0x124D, "DetonatePlacedExplosives", Impl(actor::detonate_placed_explosives)),
             (0x11EB, "SetVatsTarget", Impl(crate::vats::set_vats_target)),
@@ -668,6 +699,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x1091, "IsTrespassing", Impl(crate::crime::is_trespassing)),
             (0x103D, "GetAlarmed", Impl(crate::crime::get_alarmed)),
             (0x1075, "GetMajorCrimeCount", Impl(crate::crime::get_major_crime_count)),
+            (0x1076, "GetActorAggroRadiusViolated", Impl(crate::aggro::get_actor_aggro_radius_violated)),
             (0x1074, "GetMinorCrimeCount", Impl(crate::crime::get_minor_crime_count)),
             (0x11CB, "GetActorCrimePlayerEnemy", Impl(crate::crime::get_actor_crime_player_enemy)),
             (0x113A, "IsActorAVictim", Impl(crate::crime::is_actor_a_victim)),
@@ -681,6 +713,19 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x104C, "GetDisposition", Impl(actor::get_disposition)),
             (0x1277, "AlwaysShowActorSubtitles", Impl(senses::always_show_actor_subtitles)),
             (0x1263, "PlaceAtReticle", Impl(objects::place_at_reticle)),
+            // New Vegas Drivables 1.0.2 horse commands.
+            (0x42EE, "DrvSetHorseTack", Impl(crate::drivables::horse_command)),
+            (0x42F9, "DrvHorseCrap", Impl(crate::drivables::horse_command)),
+            (0x430D, "DrvGetActiveHorse", Impl(crate::drivables::horse_command)),
+            (0x430E, "IsStabled", Impl(crate::drivables::horse_command)),
+            (0x430F, "DrvGetHorseCommand", Impl(crate::drivables::horse_command)),
+            (0x4310, "DrvSetHorseCommand", Impl(crate::drivables::horse_command)),
+            (0x4311, "DrvGetHorseBond", Impl(crate::drivables::horse_command)),
+            (0x4312, "DrvGetHorseTrait", Impl(crate::drivables::horse_command)),
+            (0x4313, "DrvGetHorseStamina", Impl(crate::drivables::horse_command)),
+            (0x4314, "IsHorsePanicking", Impl(crate::drivables::horse_command)),
+            (0x4315, "DrvSetHorseName", Impl(crate::drivables::horse_command)),
+            (0x4317, "DrvSetHorseBond", Impl(crate::drivables::horse_command)),
             (0x1019, "IsMoving", Impl(senses::is_moving)),
             (0x101A, "IsTurning", Impl(senses::is_turning)),
             (0x111F, "IsRunning", Impl(senses::is_running)),
@@ -702,11 +747,26 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x1211, "AttachAshPile", Impl(objects::attach_ash_pile)),
             (0x115D, "SetSceneIsComplex", NoOp("performance switch of the original's AI")),
             (0x1196, "SetCellImageSpace", Impl(misc::set_cell_image_space)),
+            // New Vegas Drivables 1.0.2 NPC ride and route commands.
+            (0x42D8, "DrvStartRide", Impl(crate::drivables::ride_command)),
+            (0x42D9, "DrvStartRideTo", Impl(crate::drivables::ride_command)),
+            (0x42DA, "DrvStartChase", Impl(crate::drivables::ride_command)),
+            (0x42DB, "DrvStopRide", Impl(crate::drivables::ride_command)),
+            (0x42DC, "DrvGetRideState", Impl(crate::drivables::ride_command)),
+            (0x42DD, "DrvGetRideDriver", Impl(crate::drivables::ride_command)),
+            (0x42DE, "DrvGetRideTarget", Impl(crate::drivables::ride_command)),
+            (0x42DF, "DrvSetRideSpeed", Impl(crate::drivables::ride_command)),
+            (0x42E0, "DrvSetRideAggression", Impl(crate::drivables::ride_command)),
+            (0x40EC, "DrvSeatPlayer", Impl(crate::drivables::ride_command)),
+            (0x40ED, "DrvRecordRoute", Impl(crate::drivables::ride_command)),
+            (0x40EE, "DrvMarkRoute", Impl(crate::drivables::ride_command)),
+            (0x40EF, "DrvContinueRide", Impl(crate::drivables::ride_command)),
             (0x1104, "SetWeather", Impl(crate::weather::set_weather)),
             (0x103E, "IsRaining", Impl(crate::weather::is_raining)),
             (0x104B, "IsSnowing", Impl(crate::weather::is_snowing)),
             (0x110A, "IsPleasant", Impl(crate::weather::is_pleasant)),
             (0x110B, "IsCloudy", Impl(crate::weather::is_cloudy)),
+            (0x1093, "GetWindSpeed", Impl(crate::weather::get_wind_speed)),
             (0x1094, "GetCurrentWeatherPercent", Impl(crate::weather::get_current_weather_percent)),
             (0x1095, "GetIsCurrentWeather", Impl(crate::weather::get_is_current_weather)),
             (0x11F7, "GetRadiationLevel", Impl(senses::get_radiation_level)),
@@ -784,7 +844,34 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x1205, "TriggerScreenBlood", Impl(fo3::trigger_screen_blood)),
             (0x1227, "FadeSFX", Impl(fo3::fade_sfx)),
             (0x1231, "KillQuestUpdates", Impl(fo3::kill_quest_updates)),
+            // New Vegas Drivables 1.0.2 encounter and race commands.
+            (0x42EF, "DrvAddDriver", Impl(crate::drivables_encounters::call)),
+            (0x42F0, "DrvStartEncounter", Impl(crate::drivables_encounters::call)),
+            (0x42F1, "DrvGetEncounterAlive", Impl(crate::drivables_encounters::call)),
+            (0x42F6, "DrvStartRace", Impl(crate::drivables_encounters::call)),
+            (0x42F7, "DrvEndRace", Impl(crate::drivables_encounters::call)),
             (0x116F, "GetLastPlayerAction", Impl(fo3::get_last_player_action)),
+            // New Vegas Drivables 1.0.2 status queries.
+            (0x42E3, "DrvGetPlayerVehicle", Impl(crate::drivables::query)),
+            (0x42E4, "DrvGetVehicleHealth", Impl(crate::drivables::query)),
+            (0x42E5, "DrvGetFuel", Impl(crate::drivables::query)),
+            (0x42F3, "DrvHasVehicleFault", Impl(crate::drivables::query)),
+            (0x42FA, "IsDriving", Impl(crate::drivables::query)),
+            (0x42FB, "IsRiding", Impl(crate::drivables::query)),
+            (0x42FC, "DrvGetActorVehicle", Impl(crate::drivables::query)),
+            (0x42FD, "DrvGetVehicleDriver", Impl(crate::drivables::query)),
+            (0x42FE, "IsPassenger", Impl(crate::drivables::query)),
+            (0x42FF, "IsInVehicle", Impl(crate::drivables::query)),
+            (0x4301, "DrvGetVehicleType", Impl(crate::drivables::query)),
+            (0x4302, "DrvGetPassengerCount", Impl(crate::drivables::query)),
+            (0x4303, "DrvGetPassenger", Impl(crate::drivables::query)),
+            (0x4304, "DrvGetVehicleSpeed", Impl(crate::drivables::query)),
+            (0x4305, "IsEngineRunning", Impl(crate::drivables::query)),
+            (0x4306, "IsVehicleLocked", Impl(crate::drivables::query)),
+            (0x4307, "IsVehicleOccupied", Impl(crate::drivables::query)),
+            (0x4308, "IsVehicleWrecked", Impl(crate::drivables::query)),
+            (0x4309, "DrvGetVehicleCondition", Impl(crate::drivables::query)),
+            (0x430A, "DrvGetFuelCapacity", Impl(crate::drivables::query)),
         ]
     };
     REGISTRY
