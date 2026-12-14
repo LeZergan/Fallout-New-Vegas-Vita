@@ -86,6 +86,17 @@ pub const OBJECT_FAR: f32 = 14000.0;
 /// Distant LOD squares (4x4 cells each) kept around the camera: 2 = 5x5 squares, 20x20 cells.
 pub const LOD_RADIUS: i32 = 2;
 pub const LOD_UPLOAD_BUDGET_MS: f32 = 2.0;
+/// The most of the heap that keeps what was read from the card (`nvv_cooked::keep`), and what of
+/// it stays free for the game whatever is kept: a loading place takes up to 25 MiB, a busy one
+/// grows by as much again.
+pub const KEEP_MOST: usize = 32 * MIB as usize;
+pub const HEAP_RESERVE: usize = 56 * MIB as usize;
+/// Main-thread time per frame for uploads while a loading screen is up: the rest of the frame
+/// only draws that.
+pub const LOADING_UPLOAD_BUDGET_MS: f32 = 22.0;
+/// Doors this near have the place behind them read ahead (units; a running player does 400 a
+/// second).
+pub const DOOR_AHEAD: f32 = 1500.0;
 /// How many samples a pixel's edges get: 0, 2 (without the file) or 4. The GPU resolves them
 /// inside its tiles, so they cost a wider depth buffer and more tiles, not bandwidth; what
 /// that makes in frame time on a real Vita is not measured yet, so the file can turn it off.

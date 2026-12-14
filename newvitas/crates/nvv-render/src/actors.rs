@@ -1169,7 +1169,7 @@ impl ActorSet {
         let t1 = t.elapsed().as_micros() as u64;
         let f = ModelFile::from_bytes(&bytes).ok()?;
         let t2 = t.elapsed().as_micros() as u64;
-        let tex: Vec<(String, Option<Vec<u8>>)> = f.textures.iter().map(|n| (n.clone(), nvv_cooked::read_texture(dir, n))).collect();
+        let tex: Vec<(String, Option<Vec<u8>>)> = f.textures.iter().cloned().zip(nvv_cooked::read_textures(dir, &f.textures)).collect();
         let t3 = t.elapsed().as_micros() as u64;
         MODEL_READ_US[0].fetch_add(t1, Relaxed);
         MODEL_READ_US[1].fetch_add(t2 - t1, Relaxed);

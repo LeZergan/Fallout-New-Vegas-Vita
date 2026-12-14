@@ -1233,6 +1233,27 @@ fn teleport(r: &nvv_esm::RecordData, remap: &dyn Fn(u32) -> u32) -> Option<(u32,
     Some((dest, [f(4), f(8), f(12)], f(24)))
 }
 
+/// The references, in small letters, a script's source moves the player to.
+fn player_moves(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in source.to_ascii_lowercase().lines() {
+        let line = line.split(';').next().unwrap_or("");
+        for who in ["player.", "playerref."] {
+            for (i, _) in line.match_indices(who) {
+                if line[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let Some(to) = line[i + who.len()..].strip_prefix("moveto") else { continue };
+                let name: String = to.trim_start().trim_start_matches(['"', ',']).chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                if !name.is_empty() && to.starts_with(|c: char| !c.is_alphanumeric()) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
 impl<'a> Cooker<'a> {
     /// Every reference's place: the interior cell holding it, or the worldspace whose
     /// persistent cell holds it (a door's destination is a persistent reference
@@ -1254,6 +1275,32 @@ impl<'a> Cooker<'a> {
                 }
             }
         }
+        Ok(out)
+    }
+
+    /// The interiors scripts move the player to (`player.MoveTo <reference>`): Mr. House's
+    /// control room and the Lucky 38's basement (their lift's script), Gomorrah's third floor,
+    /// the endings' slide room [observed: FalloutNV.esm]. No door leads there, and each is
+    /// needed to finish the game.
+    fn script_interiors(&self) -> std::io::Result<Vec<u32>> {
+        let mut names: std::collections::HashSet<String> = Default::default();
+        for sig in [b"SCPT", b"QUST", b"INFO", b"PACK", b"TERM"] {
+            for loc in self.store.of_type(sig).collect::<Vec<_>>() {
+                self.store.read(&loc)?.visit(|s, d| {
+                    if s == b"SCTX" {
+                        names.extend(player_moves(&String::from_utf8_lossy(d)));
+                    }
+                })?;
+            }
+        }
+        let mut out = Vec::new();
+        for c in self.store.cells.iter().filter(|c| c.world == 0) {
+            if self.store.load_cell(c)?.records.iter().any(|r| r.edid().is_some_and(|e| names.contains(&e.to_ascii_lowercase()))) {
+                out.push(c.form_id);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
         Ok(out)
     }
 
@@ -1600,6 +1647,9 @@ impl<'a> Cooker<'a> {
                 data.doors.push(Door { form_id: p.form_id, at: Place::Exterior(world), pos: p.pos, to, dest_pos, dest_rot_z });
             }
         }
+
+        // After those with doors: where only scripts lead.
+        queue.extend(self.script_interiors()?.into_iter().filter(|c| seen.insert(*c)));
 
         let mut walked: Vec<u32> = Vec::new();
         while let Some(id) = queue.pop_front() {
@@ -2232,4 +2282,15 @@ fn ref_rotation(a: [f32; 3]) -> [[f32; 3]; 3] {
         m
     };
     mul(mul(rx, ry), rz)
+}
+
+#[cfg(test)]
+mod script_move_tests {
+    use super::player_moves;
+
+    #[test]
+    fn where_scripts_take_the_player() {
+        let text = "begin OnActivate\n\tplayer.MoveTo Lucky38BasementMarker\n; player.moveto Old\n  if x\n PlayerRef.moveto  \"B\" 0 0 10\nBobPlayer.moveto C\nVictorRef.moveto D\nplayer.movetomarker E\n";
+        assert_eq!(player_moves(text), ["lucky38basementmarker", "b"]);
+    }
 }

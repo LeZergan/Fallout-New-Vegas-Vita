@@ -366,10 +366,61 @@ impl CookedCell {
     }
 
     /// Reads a cooked file's bytes, packed or not.
+    ///
+    /// A packed one's pages are undone each into its own memory: undone whole first, the biggest
+    /// rooms (30 MiB) took two blocks as long as themselves besides.
     pub fn from_bytes(bytes: &[u8]) -> io::Result<CookedCell> {
-        let raw = unpack(bytes)?;
-        let mut r = Take(&raw);
-        let mut cell = CookedCell::read_head(&mut r)?;
+        match codec::Runs::open(bytes)? {
+            Some(runs) => Self::from_runs(runs),
+            None => Self::from_raw(&unpack(bytes)?),
+        }
+    }
+
+    /// From the runs `to_packed` made: the front's three (four with land), then a run of vertices
+    /// for each page, then one of indices for each.
+    fn from_runs(mut runs: codec::Runs<'_>) -> io::Result<CookedCell> {
+        let pages = runs.left().checked_sub(3).ok_or_else(|| bad("cooked cell: cut short"))? / 2;
+        let mut front = Vec::new();
+        while runs.left() > pages * 2 {
+            runs.read(&mut front)?;
+        }
+        let mut r = Take(&front);
+        let (mut cell, counts) = Self::read_front(&mut r)?;
+        if counts.len() != pages || !r.0.is_empty() {
+            return Err(bad("cooked cell: not its runs"));
+        }
+        for c in &counts {
+            let mut vertices = Vec::with_capacity(c.0 * VERTEX_BYTES);
+            runs.read(&mut vertices)?;
+            if vertices.len() != c.0 * VERTEX_BYTES {
+                return Err(bad("cooked cell: not its runs"));
+            }
+            cell.pages.push(Page { vertices, indices: Vec::new() });
+        }
+        for (p, c) in cell.pages.iter_mut().zip(&counts) {
+            p.indices = runs.read_indices()?;
+            if p.indices.len() != c.1 {
+                return Err(bad("cooked cell: not its runs"));
+            }
+        }
+        Ok(cell)
+    }
+
+    fn from_raw(raw: &[u8]) -> io::Result<CookedCell> {
+        let mut r = Take(raw);
+        let (mut cell, counts) = Self::read_front(&mut r)?;
+        for c in &counts {
+            cell.pages.push(Page { vertices: r.bytes(c.0 * VERTEX_BYTES)?.to_vec(), indices: Vec::new() });
+        }
+        for (p, c) in cell.pages.iter_mut().zip(&counts) {
+            p.indices = r.bytes(c.1.saturating_mul(2))?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        }
+        Ok(cell)
+    }
+
+    /// All but the pages, and how many vertices and indices each has.
+    fn read_front(r: &mut Take) -> io::Result<(CookedCell, Vec<(usize, usize)>)> {
+        let mut cell = CookedCell::read_head(r)?;
         if r.u8()? == 1 {
             cell.heights = Some(r.bytes(LAND_VERTS * 4)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect());
         }
@@ -404,17 +455,17 @@ impl CookedCell {
             }
             cell.batches.push(Batch { texture, alpha, alpha_ref, tier, cell: cell_index, two_sided: seen & 1 != 0, unlit: seen & 2 != 0, emit, uv_exp, center, radius, page, lods });
         }
-        for c in &counts {
-            cell.pages.push(Page { vertices: r.bytes(c.0 * VERTEX_BYTES)?.to_vec(), indices: Vec::new() });
-        }
-        for (p, c) in cell.pages.iter_mut().zip(&counts) {
-            p.indices = r.bytes(c.1.saturating_mul(2))?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        }
-        Ok(cell)
+        Ok((cell, counts))
     }
 
     /// The names of the textures a cooked file (its bytes) uses.
     pub fn texture_names(bytes: &[u8]) -> io::Result<Vec<String>> {
+        if let Some(mut runs) = codec::Runs::open(bytes)? {
+            // The first run has them: no more than that is unpacked.
+            let mut front = Vec::new();
+            runs.read(&mut front)?;
+            return Ok(CookedCell::read_head(&mut Take(&front))?.textures);
+        }
         let raw = unpack(bytes)?;
         Ok(CookedCell::read_head(&mut Take(&raw))?.textures)
     }
@@ -461,15 +512,43 @@ pub fn read_texture(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
     if let Some(b) = texpak::prefetched_texture(name) {
         return Some(b);
     }
-    let b = texpak::pack(dir).and_then(|p| p.read(name)).or_else(|| std::fs::read(texture_path(dir, name)).ok())?;
-    match unpack(&b).ok()? {
-        std::borrow::Cow::Owned(raw) => Some(raw),
-        std::borrow::Cow::Borrowed(_) => Some(b),
+    let packed = texpak::pack(dir).and_then(|p| p.shared(p.entry(name)?));
+    unpack_shared(packed.or_else(|| std::fs::read(texture_path(dir, name)).ok().map(Into::into))?)
+}
+
+/// A texture file's bytes, unpacked when it is packed.
+pub fn unpack_shared(b: std::sync::Arc<Vec<u8>>) -> Option<Vec<u8>> {
+    if let std::borrow::Cow::Owned(raw) = unpack(&b).ok()? {
+        return Some(raw);
     }
+    Some(std::sync::Arc::unwrap_or_clone(b))
+}
+
+/// [`read_texture`] of several, those that lie beside each other in one read; in `names`' order.
+pub fn read_textures(dir: &std::path::Path, names: &[String]) -> Vec<Option<Vec<u8>>> {
+    let mut out: Vec<Option<Vec<u8>>> = names.iter().map(|_| None).collect();
+    if let Some(p) = texpak::pack(dir) {
+        let mut found: Vec<(texpak::Entry, usize)> = names.iter().enumerate().filter_map(|(i, n)| Some((p.entry(n)?, i))).filter(|(e, _)| !p.kept(*e)).collect();
+        found.sort_unstable_by_key(|(e, _)| (e.part, e.offset));
+        found.dedup_by_key(|(e, _)| e.key);
+        let entries: Vec<texpak::Entry> = found.iter().map(|f| f.0).collect();
+        for run in texpak::runs(&entries) {
+            for (b, (_, i)) in p.read_run(&entries[run.clone()]).into_iter().flatten().zip(&found[run]) {
+                out[*i] = unpack_shared(b);
+            }
+        }
+    }
+    for (b, n) in out.iter_mut().zip(names) {
+        if b.is_none() {
+            *b = read_texture(dir, n);
+        }
+    }
+    out
 }
 
 pub mod codec;
 pub mod gputex;
+pub mod keep;
 pub mod wanted;
 pub mod worldpak;
 pub mod actors;

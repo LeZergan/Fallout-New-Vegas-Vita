@@ -64,6 +64,52 @@ pub fn read(cooked: &Path, path: &Path) -> Option<Vec<u8>> {
     }
 }
 
+/// As [`read`], not copied when it is kept in memory (`crate::keep`).
+pub fn shared(cooked: &Path, path: &Path) -> Option<Arc<Vec<u8>>> {
+    match (pack(cooked), relative(cooked, path)) {
+        (Some(p), Some(rel)) => p.find(key(&rel)).and_then(|e| p.shared(e)),
+        _ => std::fs::read(path).ok().map(Arc::new),
+    }
+}
+
+/// Reads world files into memory for later, until `go` says no (then false). A place's
+/// geometry, collision and navmesh lie beside each other: one read for the three.
+pub fn ahead(cooked: &Path, paths: &[PathBuf], go: &dyn Fn() -> bool) -> bool {
+    let Some(p) = pack(cooked) else { return true };
+    p.ahead(paths.iter().filter_map(|f| p.find(key(&relative(cooked, f)?))).collect(), go)
+}
+
+/// An exterior cell's files: geometry, collision and navmesh.
+pub fn cell_files(cooked: &Path, world: u32, grid: (i32, i32)) -> [PathBuf; 3] {
+    [
+        crate::cell_path(cooked, crate::EXTERIOR_DIR, world, grid),
+        crate::collision::cell_path(cooked, world, grid),
+        cooked.join(crate::nav::exterior_path(world, grid.0, grid.1)),
+    ]
+}
+
+/// An interior's files: geometry, collision and navmesh.
+pub fn interior_files(cooked: &Path, cell: u32) -> [PathBuf; 3] {
+    [cooked.join("interiors").join(crate::interiors::file_name(cell)), crate::collision::interior_path(cooked, cell), cooked.join(crate::nav::interior_path(cell))]
+}
+
+/// Reads a place's files and the textures its geometry names into memory for later, until `go`
+/// says no (then false). Textures `loaded` says are on the GPU are left out.
+pub fn place_ahead(cooked: &Path, files: &[PathBuf; 3], loaded: &dyn Fn(&str) -> bool, go: &dyn Fn() -> bool) -> bool {
+    crate::keep::unhurried(|| place_in(cooked, files, loaded, go))
+}
+
+fn place_in(cooked: &Path, files: &[PathBuf; 3], loaded: &dyn Fn(&str) -> bool, go: &dyn Fn() -> bool) -> bool {
+    if !ahead(cooked, files, go) {
+        return false;
+    }
+    let Some(p) = pack(cooked) else { return true };
+    let cell = relative(cooked, &files[0]).and_then(|rel| p.find(key(&rel))).filter(|e| p.kept(*e)).and_then(|e| p.shared(e));
+    let Some(mut names) = cell.and_then(|b| crate::CookedCell::texture_names(&b).ok()) else { return true };
+    names.retain(|n| !loaded(n));
+    go() && texpak::ahead(cooked, &names, go)
+}
+
 /// A world file's length, None when there is no such file. A loose one counts beside a pack
 /// too: this is what a cook asks to know what is done.
 pub fn size(cooked: &Path, path: &Path) -> Option<u64> {

@@ -7,11 +7,11 @@
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = std::path::Path::new(&args[1]);
-    let bytes = std::fs::read(dir.join("actors").join("models").join(&args[2])).expect("model");
+    let bytes = nvv_cooked::texpak::read_actor_file(dir, "models", &args[2]).expect("model");
     let m = nvv_cooked::actors::ModelFile::from_bytes(&bytes).expect("model reads");
     println!("bounds {:?} .. {:?}, palette {} bones", m.min, m.max, m.palette.len());
     for (k, t) in m.textures.iter().enumerate() {
-        let there = nvv_cooked::texture_path(dir, t).exists();
+        let there = nvv_cooked::read_texture(dir, t).is_some();
         println!("texture {k}: {t} ({})", if there { "cooked" } else { "MISSING" });
     }
     for (k, b) in m.batches.iter().enumerate() {

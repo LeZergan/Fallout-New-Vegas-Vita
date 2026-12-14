@@ -14,7 +14,7 @@ use std::io;
 
 pub const MAGIC: &[u8; 4] = b"NVZ2";
 pub const HEADER: usize = 16;
-const FILTER_RUNS: u8 = 254;
+pub const FILTER_RUNS: u8 = 254;
 /// The stride of a run of u16 indices ([`index_columns`]).
 pub const INDICES: u32 = u32::MAX;
 /// The largest file unpacked: far over any cooked file, far under what a broken length asks.
@@ -91,6 +91,186 @@ pub fn pack_runs(bytes: &[u8], runs: &[(usize, u32)]) -> Vec<u8> {
     }
     payload.extend_from_slice(rest);
     seal(bytes.len(), FILTER_RUNS, &payload)
+}
+
+/// How far back an LZ4 match reaches.
+const HISTORY: usize = 65_535;
+
+/// An LZ4 block undone piece by piece [documented: lz4_Block_format.md]: only the last
+/// [`HISTORY`] bytes and the piece asked for are in memory, never the whole.
+struct Unlz4<'a> {
+    src: &'a [u8],
+    /// What the sequence under way still has to give: literals, then a match that far back.
+    literals: usize,
+    matched: usize,
+    back: usize,
+    /// The token's low half, between a sequence's literals and its match.
+    match_next: Option<u8>,
+    /// The bytes before, then the piece; `used` of them are set.
+    buf: Vec<u8>,
+    used: usize,
+}
+
+impl<'a> Unlz4<'a> {
+    fn new(src: &'a [u8]) -> Self {
+        Unlz4 { src, literals: 0, matched: 0, back: 0, match_next: None, buf: Vec::new(), used: 0 }
+    }
+
+    fn byte(&mut self) -> io::Result<u8> {
+        let (b, rest) = self.src.split_first().ok_or_else(|| bad("cut short"))?;
+        self.src = rest;
+        Ok(*b)
+    }
+
+    /// A length of the token's four bits, longer by the bytes that follow.
+    fn length(&mut self, bits: u8) -> io::Result<usize> {
+        let mut n = bits as usize;
+        if bits == 15 {
+            loop {
+                let b = self.byte()?;
+                n += b as usize;
+                if n > MAX_BYTES {
+                    return Err(bad("too long"));
+                }
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// The next `n` bytes.
+    fn take(&mut self, n: usize) -> io::Result<&[u8]> {
+        let keep = self.used.min(HISTORY);
+        self.buf.copy_within(self.used - keep..self.used, 0);
+        let end = keep + n;
+        if self.buf.len() < end {
+            self.buf.resize(end, 0);
+        }
+        let mut at = keep;
+        while at < end {
+            // A whole sequence of the usual kind (under 15 literals, a match of up to 18) where
+            // there is room to copy in sixteens: nearly all are.
+            while !(end - at < 48 || self.src.len() < 32) && self.literals == 0 && self.matched == 0 && self.match_next.is_none() {
+                let src: &[u8; 32] = self.src[..32].try_into().unwrap();
+                let (lit, len) = ((src[0] >> 4) as usize, (src[0] & 15) as usize);
+                if lit == 15 || len == 15 {
+                    break;
+                }
+                let back = u16::from_le_bytes([src[1 + lit], src[2 + lit]]) as usize;
+                let m = at + lit;
+                if back < 16 || back > m {
+                    break;
+                }
+                let piece: [u8; 16] = src[1..17].try_into().unwrap();
+                self.buf[at..at + 16].copy_from_slice(&piece);
+                let to = &mut self.buf[m - back..m + 32];
+                let piece: [u8; 16] = to[..16].try_into().unwrap();
+                to[back..back + 16].copy_from_slice(&piece);
+                let piece: [u8; 2] = to[16..18].try_into().unwrap();
+                to[back + 16..back + 18].copy_from_slice(&piece);
+                self.src = &self.src[3 + lit..];
+                at = m + len + 4;
+            }
+            if self.literals > 0 {
+                let k = self.literals.min(end - at);
+                let (now, rest) = self.src.split_at_checked(k).ok_or_else(|| bad("cut short"))?;
+                self.buf[at..at + k].copy_from_slice(now);
+                self.src = rest;
+                self.literals -= k;
+                at += k;
+            } else if self.matched > 0 {
+                let k = self.matched.min(end - at);
+                let from = at.checked_sub(self.back).ok_or_else(|| bad("a match before the start"))?;
+                // One that overlaps itself repeats: what is copied doubles each time.
+                let mut done = 0;
+                while done < k {
+                    let c = (self.back + done).min(k - done);
+                    self.buf.copy_within(from..from + c, at + done);
+                    done += c;
+                }
+                self.matched -= k;
+                at += k;
+            } else if let Some(bits) = self.match_next.take() {
+                self.back = u16::from_le_bytes([self.byte()?, self.byte()?]) as usize;
+                if self.back == 0 {
+                    return Err(bad("a match of nothing"));
+                }
+                self.matched = self.length(bits)? + 4;
+            } else {
+                let token = self.byte()?;
+                self.literals = self.length(token >> 4)?;
+                self.match_next = Some(token & 15);
+            }
+        }
+        self.used = end;
+        Ok(&self.buf[keep..end])
+    }
+}
+
+/// A file packed by its runs ([`pack_runs`]), undone a run at a time: what reads it piece by
+/// piece needs no block as long as the whole of it. A heap used for hours has none of 30 MiB,
+/// which the biggest rooms are (2026-12-14).
+pub struct Runs<'a> {
+    from: Unlz4<'a>,
+    /// (length, stride) of those still to come, the next one last.
+    table: Vec<(usize, u32)>,
+}
+
+impl<'a> Runs<'a> {
+    /// None for a file that is not one packed by runs.
+    pub fn open(bytes: &'a [u8]) -> io::Result<Option<Runs<'a>>> {
+        if bytes.len() < HEADER || &bytes[..4] != MAGIC || bytes[8] != FILTER_RUNS {
+            return Ok(None);
+        }
+        let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        let (len, payload_len) = (u32_at(4), u32_at(12));
+        if len > MAX_BYTES || payload_len > MAX_BYTES {
+            return Err(bad("too long"));
+        }
+        let mut from = Unlz4::new(&bytes[HEADER..]);
+        let count = u32::from_le_bytes(from.take(4)?.try_into().unwrap()) as usize;
+        if count.checked_mul(8).and_then(|b| b.checked_add(4 + len)) != Some(payload_len) {
+            return Err(bad("wrong length"));
+        }
+        let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+        let table: Vec<(usize, u32)> = from.take(count * 8)?.chunks_exact(8).rev().map(|c| (word(&c[..4]) as usize, word(&c[4..]))).collect();
+        if table.iter().try_fold(0usize, |n, r| n.checked_add(r.0)).is_none_or(|n| n > len) {
+            return Err(bad("cut short"));
+        }
+        Ok(Some(Runs { from, table }))
+    }
+
+    /// How many runs are still to come.
+    pub fn left(&self) -> usize {
+        self.table.len()
+    }
+
+    /// The next run, undone, at the end of `out`.
+    pub fn read(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        let (run, stride) = self.table.pop().ok_or_else(|| bad("cut short"))?;
+        let planes = self.from.take(run)?;
+        match stride {
+            0 => out.extend_from_slice(planes),
+            INDICES if run % 2 == 0 => out.extend(index_rows(planes).iter().flat_map(|i| i.to_le_bytes())),
+            INDICES => return Err(bad("odd indices")),
+            s => {
+                let at = out.len();
+                out.resize(at + run, 0);
+                rows(planes, s as usize, &mut out[at..]);
+            }
+        }
+        Ok(())
+    }
+
+    /// As [`Self::read`], a run of indices as such.
+    pub fn read_indices(&mut self) -> io::Result<Vec<u16>> {
+        match self.table.pop() {
+            Some((run, INDICES)) if run % 2 == 0 => Ok(index_rows(self.from.take(run)?)),
+            _ => Err(bad("not indices")),
+        }
+    }
 }
 
 fn unpack_runs(len: usize, payload: &[u8]) -> io::Result<Vec<u8>> {
@@ -382,5 +562,52 @@ mod tests {
             }
         }
         assert!(open(b"NVC1 something else").unwrap().is_none());
+    }
+
+    #[test]
+    fn runs_read_one_by_one_as_whole() {
+        // Noise, repeats of every distance up to 40, a long same byte, and matches far back.
+        let mut x = 1u32;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (x >> 24) as u8
+                })
+                .collect()
+        };
+        let mut bytes = noise(5000);
+        for d in 1..40 {
+            let p = noise(d);
+            (0..7 + d % 5).for_each(|_| bytes.extend_from_slice(&p));
+        }
+        bytes.resize(bytes.len() + 100_000, 7);
+        let far = bytes[..4000].to_vec();
+        bytes.extend(noise(55_000));
+        bytes.extend_from_slice(&far);
+        bytes.resize(bytes.len() / 24 * 24, 0);
+        let third = bytes.len() / 3;
+        let runs = [(third / 2, 0), (third - third / 2, 5), (third, 8), (third - 2, INDICES), (2, INDICES)];
+        let packed = pack_runs(&bytes, &runs);
+        let mut r = Runs::open(&packed).unwrap().unwrap();
+        let mut out = Vec::new();
+        for left in (1..5).rev() {
+            r.read(&mut out).unwrap();
+            assert_eq!(r.left(), left);
+        }
+        out.extend(r.read_indices().unwrap().iter().flat_map(|i| i.to_le_bytes()));
+        assert!(out == bytes);
+        assert!(r.read(&mut out).is_err());
+        // Cut short or bent: an error or other bytes, never a crash.
+        for n in (0..packed.len()).step_by(211) {
+            let mut bent = packed.clone();
+            bent[n] ^= 0x5a;
+            for b in [&packed[..n], &bent] {
+                if let Ok(Some(mut r)) = Runs::open(b) {
+                    while r.left() > 0 && r.read(&mut Vec::new()).is_ok() {}
+                }
+            }
+        }
+        assert!(Runs::open(b"something else, long enough").unwrap().is_none());
     }
 }

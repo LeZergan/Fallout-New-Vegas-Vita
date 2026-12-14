@@ -30,6 +30,8 @@ pub struct Script {
     /// The picture wanted, and the frames still to read before the one kept: Vita3K copies
     /// a surface back to the Vita's memory only once a program has been seen reading it.
     shot: Option<(String, u32)>,
+    /// The game's time against the clock's (`pace 8`), for what is long to wait for.
+    pub pace: f32,
 }
 
 fn button(name: &str) -> u32 {
@@ -61,7 +63,7 @@ impl Script {
         let lines: std::collections::VecDeque<_> =
             text.lines().map(|l| l.split_whitespace().map(str::to_string).collect::<Vec<_>>()).filter(|w| w.first().is_some_and(|w| !w.starts_with('#'))).collect();
         info!("Script: {} lines", lines.len());
-        Some(Self { lines, t: 0.0, shot: None })
+        Some(Self { lines, t: 0.0, shot: None, pace: 1.0 })
     }
 
     /// One frame: what the pad holds now. False: the script ends the run.
@@ -73,6 +75,7 @@ impl Script {
         let done = match words[0].as_str() {
             "wait" => t >= num(1, 1.0),
             "wait-menu" => world.is_some_and(|w| w.dev_menu_ready()) || t > 300.0,
+            "wait-credits" => world.is_some_and(|w| w.dev_credits()) || t > 900.0,
             "wait-play" => world.is_some_and(|w| w.dev_playing()) || t > 300.0,
             "press" => {
                 // Let go for a moment after, so that two presses in a row are two.
@@ -121,6 +124,17 @@ impl Script {
             "quit" => {
                 info!("Script: finished");
                 return false;
+            }
+            // `keep off`: nothing read from the card is kept, for a comparison.
+            "keep" => {
+                crate::mem::KEEP_OFF.store(words.get(1).is_some_and(|w| w == "off"), std::sync::atomic::Ordering::Relaxed);
+                crate::mem::balance();
+                crate::mem::report_kept();
+                true
+            }
+            "pace" => {
+                self.pace = num(1, 1.0);
+                true
             }
             "say" => {
                 // SAFETY: vitaGL's counters, written by this thread.

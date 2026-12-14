@@ -290,6 +290,8 @@ fn main() {
         match world.as_mut() {
             Some(w) => {
                 let dt = (interval as f32 / 1e6).min(0.1);
+                #[cfg(feature = "devscript")]
+                let dt = script.as_ref().map_or(dt, |s| (dt * s.pace).min(0.5));
                 w.ds4_pressed = extra.pressed;
                 w.touch_held = first;
                 w.touch_fingers = [touch_data.screen(0), touch_data.screen(1)];
@@ -322,8 +324,12 @@ fn main() {
         if frame % config::STATS_EVERY_FRAMES == 0 {
             stats.flush();
         }
+        if frame % 90 == 45 && world.is_some() {
+            mem::balance();
+        }
         if frame % config::MEM_REPORT_EVERY_FRAMES == 0 {
             mem::report("loop", arena_size, gfx.ram_pool, gfx.vram_pool);
+            mem::report_kept();
         }
         frame = frame.wrapping_add(1);
     }

@@ -150,7 +150,7 @@ impl CollisionWorld {
                 };
                 let (dir, tx, epoch) = (self.dir.clone(), self.tx.clone(), self.epoch);
                 spawn(Box::new(move || {
-                    let mesh = nvv_cooked::worldpak::read(&dir, &path).and_then(|b| CollisionFile::from_bytes(&b).ok()).map(|f| Mesh::from_file(&f));
+                    let mesh = nvv_cooked::worldpak::shared(&dir, &path).and_then(|b| CollisionFile::from_bytes(&b).ok()).map(|f| Mesh::from_file(&f));
                     let _ = tx.send((epoch, (g, mesh)));
                 }));
             }

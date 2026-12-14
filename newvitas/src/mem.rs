@@ -156,20 +156,57 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
 }
 
 
-/// The system allocator, telling the log when it cannot give memory (`crate::log::out_of_memory`)
-/// before the process aborts on it.
+/// Nothing is kept (a test's comparison).
+#[cfg(feature = "devscript")]
+pub static KEEP_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Gives what the heap has over ([`config::HEAP_RESERVE`]) to the files kept in memory
+/// (`nvv_cooked::keep`), or takes it back. Every few seconds: the count walks the free chunks.
+pub fn balance() {
+    use nvv_cooked::keep;
+    let used = unsafe { sys::mallinfo() }.uordblks;
+    let free = (config::NEWLIB_HEAP as usize).saturating_sub(used);
+    let budget = (keep::budget() + free).saturating_sub(config::HEAP_RESERVE).min(config::KEEP_MOST);
+    #[cfg(feature = "devscript")]
+    let budget = if KEEP_OFF.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { budget };
+    let was = keep::budget();
+    keep::set_budget(budget);
+    let budget = keep::budget();
+    if was != budget {
+        crate::info!("Files kept in memory: {:.0} MiB at most ({:.0} MiB of the heap free)", mib(budget as u64), mib(free as u64));
+    }
+}
+
+/// What the files kept in memory spared the card, for the log.
+pub fn report_kept() {
+    use nvv_cooked::keep;
+    let s = keep::stats();
+    crate::info!(
+        "CARD waited for {} reads, {:.1} MiB; ahead {} reads, {:.1} MiB; {} parts opened | from memory {} files, {:.1} MiB | kept {:.1} of {:.1} MiB",
+        s.reads - s.ahead, mib(s.read_bytes - s.ahead_bytes), s.ahead, mib(s.ahead_bytes), s.opens, s.hits, mib(s.hit_bytes), mib(keep::held() as u64), mib(keep::budget() as u64)
+    );
+}
+
+/// The system allocator: when it has no memory to give, the files kept in memory go and it is
+/// asked once more; then the log is told (`crate::log::out_of_memory`) before the process aborts.
 pub struct Guarded;
 
 unsafe impl std::alloc::GlobalAlloc for Guarded {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
-        let p = unsafe { std::alloc::System.alloc(l) };
+        let mut p = unsafe { std::alloc::System.alloc(l) };
+        if p.is_null() && nvv_cooked::keep::release() > 0 {
+            p = unsafe { std::alloc::System.alloc(l) };
+        }
         if p.is_null() {
             crate::log::out_of_memory(l.size());
         }
         p
     }
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
-        let p = unsafe { std::alloc::System.alloc_zeroed(l) };
+        let mut p = unsafe { std::alloc::System.alloc_zeroed(l) };
+        if p.is_null() && nvv_cooked::keep::release() > 0 {
+            p = unsafe { std::alloc::System.alloc_zeroed(l) };
+        }
         if p.is_null() {
             crate::log::out_of_memory(l.size());
         }
@@ -179,7 +216,10 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         unsafe { std::alloc::System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
-        let q = unsafe { std::alloc::System.realloc(p, l, n) };
+        let mut q = unsafe { std::alloc::System.realloc(p, l, n) };
+        if q.is_null() && nvv_cooked::keep::release() > 0 {
+            q = unsafe { std::alloc::System.realloc(p, l, n) };
+        }
         if q.is_null() {
             crate::log::out_of_memory(n);
         }

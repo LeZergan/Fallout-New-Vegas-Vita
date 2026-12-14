@@ -852,6 +852,11 @@ pub struct World {
     hud_radiation: Option<(String, f32)>,
     /// In a room with no cooked file (a slide room): the player stays where put.
     still_room: bool,
+    /// The picture last swapped onto a slide board or the test's card, for the log.
+    slide_shown: Option<String>,
+    /// The door whose other side was read ahead last, whether one is being read, and when to
+    /// look again (`doors_ahead`).
+    door_ahead: (u32, std::sync::Arc<std::sync::atomic::AtomicBool>, f32),
     /// The cooked trigger volumes (`actors/triggers.txt`: reference, place, centre, turn
     /// about z, half extents) and the (trigger, actor) pairs touching them.
     triggers: Vec<(u32, Place, Vec3, f32, Vec3)>,
@@ -1934,6 +1939,8 @@ pub fn load() -> Option<World> {
         water_contact: None,
         hud_radiation: None,
         still_room: false,
+        slide_shown: None,
+        door_ahead: Default::default(),
         triggers: {
             let t: Vec<(u32, Place, Vec3, f32, Vec3)> = std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("triggers.txt"))
                 .unwrap_or_default()
@@ -3502,7 +3509,9 @@ impl World {
                 self.cast_shadows(&viewproj, cam, &light, Some(cell), dt);
             }
         }
+        self.doors_ahead(real_dt);
         if let Some((cell, w, since, logged)) = &mut self.inside {
+            w.set_upload_budget(if *logged { config::UPLOAD_BUDGET_MS } else { config::LOADING_UPLOAD_BUDGET_MS });
             w.update(&mut self.renderer, self.eye, &spawn_job);
             if !*logged && w.settled(self.eye) {
                 *logged = true;
@@ -3518,7 +3527,9 @@ impl World {
                     s.resident_gpu_bytes as f32 / MIB as f32
                 );
             }
-            if let Some(i) = self.interiors.as_ref().and_then(|d| d.interior(*cell)) {
+            // A room the cook's list does not name stays dark: never the open air instead.
+            let dark = nvv_cooked::interiors::Interior::default();
+            if let Some(i) = self.interiors.as_ref().and_then(|d| d.interior(*cell)).or(Some(&dark)) {
                 let imod = self.imod_grade;
                 let graded = |mut l: nvv_render::Lighting| {
                     if let Some(g) = imod {
@@ -3597,6 +3608,7 @@ impl World {
         let t_stream = crate::now_us();
         let mut cells_freed = false;
         if let Loaded::Streamed(w, lod) = &mut self.scene {
+            w.set_upload_budget(if self.loading_was { config::LOADING_UPLOAD_BUDGET_MS } else { config::UPLOAD_BUDGET_MS });
             w.update(&mut self.renderer, self.eye, &spawn_job);
             if let Some(l) = lod {
                 l.update(&mut self.renderer, self.eye, &spawn_job);
@@ -7163,7 +7175,12 @@ impl World {
             if r == 0 || place != here || !self.game.ref_enabled(r) {
                 continue;
             }
-            let texture = self.game.swapped_texture(r).and_then(|t| self.swap_textures.get(&t.to_ascii_lowercase()).cloned()).and_then(|name| {
+            let swapped = self.game.swapped_texture(r);
+            if swapped != self.slide_shown {
+                crate::info!("Slide: {r:08X} shows {}", swapped.as_deref().unwrap_or("its own picture"));
+                self.slide_shown = swapped.clone();
+            }
+            let texture = swapped.and_then(|t| self.swap_textures.get(&t.to_ascii_lowercase()).cloned()).and_then(|name| {
                 let id = match self.renderer.textures.lookup(&name) {
                     Some(id) => id,
                     None => {
@@ -9735,6 +9752,11 @@ impl World {
     }
 
     /// The world is shown and the controls work.
+    #[cfg(feature = "devscript")]
+    pub fn dev_credits(&self) -> bool {
+        self.credits.is_some()
+    }
+
     #[cfg(feature = "devscript")]
     pub fn dev_playing(&self) -> bool {
         self.intro.is_none() && self.menu.is_none() && self.game.running() && !self.waiting_for_saved_game() && self.opening_wait.is_none()
@@ -13668,6 +13690,14 @@ impl World {
         if let Some((name, text, _)) = &self.subtitle {
             nvv_game::dialogue::draw_subtitle(ui, name, text);
         }
+        // A slide show (the endings', the add-ons' openings): the slides and the words alone
+        // [NVForever `nvf_play::hud::slideshow_room`, by the cell's editor ID].
+        if let Some((cell, ..)) = &self.inside {
+            if self.interiors.as_ref().and_then(|d| d.interior(*cell)).is_some_and(|i| slide_room(&i.name)) {
+                ui.draw(&mut self.renderer);
+                return;
+            }
+        }
         // The corner message, top left, as the original's (its bracket, the Vault Boy,
         // the words), fading in and out over a quarter second.
         if let Some(achievement) = self.achievement_notices.front_mut() {
@@ -13961,6 +13991,11 @@ impl World {
     /// NVForever's game together, on a worker when `background`. Not while dead (the game
     /// would come back dead).
     pub fn write_slot(&self, kind: nvv_game::saves::Kind, background: bool) -> bool {
+        // Never among the slides: the save from before the end stays the one to go on from.
+        let cell = self.inside.as_ref().map(|i| i.0);
+        if cell.and_then(|c| self.interiors.as_ref()?.interior(c)).is_some_and(|i| slide_room(&i.name)) {
+            return false;
+        }
         if self.combat.dead_for.is_some() || self.menu.is_some() {
             return false;
         }
@@ -16124,6 +16159,56 @@ impl World {
         }
     }
 
+    /// Reads the place behind the nearest door into memory (`nvv_cooked::keep`) while the player
+    /// walks up to it, so that going through waits on the GPU alone. On a worker, one place at a
+    /// time, and not while the world around the player is still coming in.
+    fn doors_ahead(&mut self, dt: f32) {
+        self.door_ahead.2 -= dt;
+        if self.door_ahead.2 > 0.0 {
+            return;
+        }
+        self.door_ahead.2 = 0.5;
+        let streaming = matches!(&self.scene, Loaded::Streamed(w, _) if w.busy()) || self.inside.as_ref().is_some_and(|i| !i.3);
+        let idle = !self.door_ahead.1.load(std::sync::atomic::Ordering::Acquire);
+        if streaming || !idle || nvv_cooked::keep::budget() == 0 {
+            return;
+        }
+        let Some(data) = &self.interiors else { return };
+        let (here, eye) = (self.here(), self.eye);
+        let away = |d: &nvv_cooked::interiors::Door| Vec3::from(d.pos).distance(eye);
+        let near = data.doors.iter().filter(|d| d.at == here && away(d) < config::DOOR_AHEAD).min_by(|a, b| away(a).total_cmp(&away(b)));
+        let Some(d) = near else {
+            self.door_ahead.0 = 0;
+            return;
+        };
+        // Still about the same door: what was read is in memory, or was not worth keeping.
+        if self.door_ahead.0 == d.form_id {
+            return;
+        }
+        let dir = PathBuf::from(config::cooked_dir());
+        let places: Vec<[PathBuf; 3]> = match d.to {
+            Place::Interior(c) => vec![nvv_cooked::worldpak::interior_files(&dir, c)],
+            // Outside is in already, unless a big room took its place or it is another world.
+            Place::Exterior(w) if w != self.world || matches!(&self.scene, Loaded::Streamed(s, _) if s.stats.resident == 0) => {
+                let (x, y) = CookedWorld::grid_of(Vec3::from(d.dest_pos));
+                let mut g: Vec<(i32, i32)> = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))).collect();
+                g.sort_by_key(|g| g.0.abs() + g.1.abs());
+                g.iter().map(|g| nvv_cooked::worldpak::cell_files(&dir, w, (x + g.0, y + g.1))).collect()
+            }
+            Place::Exterior(_) => return,
+        };
+        self.door_ahead.0 = d.form_id;
+        let busy = self.door_ahead.1.clone();
+        busy.store(true, std::sync::atomic::Ordering::Release);
+        spawn_job(Box::new(move || {
+            for files in &places {
+                // Also the textures on the GPU now: going through drops those this place had.
+                nvv_cooked::worldpak::place_ahead(&dir, files, &|_| false, &|| nvv_cooked::keep::budget() > 0);
+            }
+            busy.store(false, std::sync::atomic::Ordering::Release);
+        }));
+    }
+
     /// Finds the door in reach (logs it when it changes) and goes through it on `open`.
     fn check_doors(&mut self, open: bool) {
         let Some(data) = &self.interiors else { return };
@@ -16209,6 +16294,20 @@ impl World {
     /// Puts the player at `pos` (feet) facing `rot_z` (the game's z rotation) in `to`: an
     /// interior is streamed in, the one left is freed.
     fn enter(&mut self, to: Place, pos: Vec3, rot_z: f32) {
+        // Taken elsewhere by a script while seated or lying down (the endings' slide room): up
+        // first, or the seat would hold the player where it stands, in the place left behind.
+        if to != self.here() {
+            if self.seated.is_some() || self.seat_move.is_some() {
+                self.game.set_player_furniture(None);
+                if let Some(v) = self.seat_view.take() {
+                    self.third_person = v;
+                }
+                if let Some(b) = self.player_body.as_mut() {
+                    b.set_furniture(None);
+                }
+            }
+            (self.seat, self.seated, self.seat_move, self.opening_cam) = (None, None, None, None);
+        }
         self.vats_origin = None;
         self.vats_throw = None;
         self.body_motion = nvv_render::thirdperson::Locomotion::default();
@@ -17220,6 +17319,12 @@ const VATS_HIT_LEFT: usize = usize::MAX - 1;
 const VATS_HIT_RIGHT: usize = usize::MAX - 2;
 const VATS_HIT_RETURN: usize = usize::MAX - 3;
 const VATS_HIT_UNDO: usize = usize::MAX - 4;
+
+/// A slide show's room, by its cell's editor ID: the endings' and the add-ons' openings
+/// [NVForever `nvf_play::hud::slideshow_room`].
+fn slide_room(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Endgame") || name.to_ascii_lowercase().contains("slideshow")
+}
 
 fn saves_root() -> PathBuf {
     Path::new(config::play_data_dir()).join("saves")

@@ -213,3 +213,48 @@ macro_rules! warn { ($($a:tt)*) => { $crate::log::write($crate::log::Tag::Warn, 
 macro_rules! error { ($($a:tt)*) => { $crate::log::write($crate::log::Tag::Error, format_args!($($a)*)) } }
 #[macro_export]
 macro_rules! perf { ($tag:ident, $($a:tt)*) => { $crate::log::write($crate::log::Tag::$tag, format_args!($($a)*)) } }
+
+/// The C library's `abort`, said in the log first: its allocator calls it on a damaged heap, and
+/// Rust on what it cannot recover from, and neither leaves a word. The stack's words that point
+/// into the program are written (`arm-vita-eabi-addr2line -Cfpie newvitas.elf <address>`, after
+/// taking off how far the program was moved: the address of this function is given too).
+/// Allocates nothing: the heap may be what broke.
+#[cfg(target_os = "vita")]
+#[no_mangle]
+pub extern "C" fn abort() -> ! {
+    const TEXT: std::ops::Range<usize> = 0x8100_0000..0x8228_0000;
+    static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !TOLD.swap(true, Ordering::Relaxed) {
+        let here = 0usize;
+        let sp = &here as *const usize;
+        if let Ok(mut g) = FILE.try_lock() {
+            if let Some(f) = g.as_mut() {
+                let _ = write!(f, "{:9.3} [error] ABORT: stack {:p}, abort at {:x}; calls:", crate::now_us() as f64 / 1e6, sp, abort as *const () as usize);
+                let mut found = 0;
+                for i in 0..2048 {
+                    // SAFETY: up the stack from here, never past its page's end unless the next
+                    // page reads as the stack's too (the smallest stack is 64 KiB).
+                    let w = unsafe { sp.add(i).read_volatile() };
+                    if w & 1 == 1 && TEXT.contains(&w) {
+                        let _ = write!(f, " {w:x}");
+                        found += 1;
+                        if found == 60 {
+                            break;
+                        }
+                    }
+                }
+                let _ = writeln!(f);
+                let _ = f.flush();
+            }
+        }
+    }
+    // A test in the emulator ends as a program should: it loses what was written last when the
+    // program dies. On the Vita the crash dump is worth more.
+    #[cfg(feature = "devscript")]
+    // SAFETY: the SDK's own way out; it does not come back.
+    unsafe {
+        crate::sys::sceKernelExitProcess(1);
+    }
+    // SAFETY: stops the program here, as the C library's own does.
+    unsafe { core::arch::asm!("udf #255", options(noreturn)) }
+}

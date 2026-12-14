@@ -15,6 +15,7 @@ use nvv_cooked::{AlphaKind, CookedCell, Span, Tier};
 use nvv_mesh::Alpha;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
@@ -185,7 +186,12 @@ fn upload_slice(r: &mut Renderer, cell: &mut Cell, cooked: &mut CookedCell, at: 
         }
         let Some(next) = cooked.pages.get(cell.pages.len()) else { return false };
         let (vertices, indices) = (next.vertices.len(), next.indices.len() * 2);
-        let Ok(page) = r.create_page(vertices, indices) else {
+        let made = r.create_page(vertices, indices).or_else(|_| {
+            // Once more after what nothing uses has made room.
+            r.textures.prune_all_unused(&r.gl);
+            r.create_page(vertices, indices)
+        });
+        let Ok(page) = made else {
             // No room for it: what it holds is not drawn.
             let lost = cell.pages.len() as u16;
             cooked.batches.retain(|b| b.page < lost);
@@ -318,11 +324,24 @@ impl CookedScene {
 }
 
 /// A texture file's bytes (None: no such file), shared by the cells read at the same time.
-pub type TextureFile = Arc<OnceLock<Option<Vec<u8>>>>;
+#[derive(Default)]
+pub struct SharedFile {
+    bytes: OnceLock<Option<Vec<u8>>>,
+    /// Somebody reads it, and will fill it in before doing anything else.
+    claimed: AtomicBool,
+}
+
+impl SharedFile {
+    pub fn get(&self) -> Option<&Option<Vec<u8>>> {
+        self.bytes.get()
+    }
+}
+
+pub type TextureFile = Arc<SharedFile>;
 
 /// The texture files being read or waiting to be uploaded, so that neighbouring cells (which
 /// share most of their textures) read each file once. An entry lives as long as a load holds it.
-type InFlight = HashMap<(PathBuf, String), Weak<OnceLock<Option<Vec<u8>>>>>;
+type InFlight = HashMap<(PathBuf, String), Weak<SharedFile>>;
 
 /// The shared file of texture `name`, read or not yet.
 fn in_flight(dir: &Path, name: &str) -> TextureFile {
@@ -360,43 +379,62 @@ pub fn read_in(dir: &Path, sub: &str, world: u32, grid: (i32, i32), known: Optio
     read_path(dir, &nvv_cooked::cell_path(dir, sub, world, grid), grid, known)
 }
 
-/// Texture files are read by this many threads at once: opening many small files one after
-/// the other on the memory card is what makes a cell slow to read.
+/// Texture files are read by this many threads at once: while one waits for the card, the
+/// others unpack.
 const TEXTURE_READERS: usize = 3;
 /// A texture reader thread's stack: a file read and a Vec, far below the 2 MiB default.
 const READER_STACK: usize = 128 * 1024;
 
-/// Reads texture files, in the order they lie in the pack (a part is opened once, and read
-/// forwards).
+/// Reads texture files, in the order they lie in the pack, those beside each other in one
+/// read. What another load is reading already is waited for, not read again.
 fn read_textures(dir: &Path, mut names: Vec<String>) -> Vec<(String, TextureFile)> {
-    if let Some(pack) = nvv_cooked::texpak::pack(dir) {
-        names.sort_by_cached_key(|n| pack.entry(n).map_or((u16::MAX, u32::MAX), |e| (e.part, e.offset)));
-    }
+    names.sort_unstable();
     names.dedup();
     let files: Vec<(String, TextureFile)> = names.into_iter().map(|n| { let f = in_flight(dir, &n); (n, f) }).collect();
-    let read = |chunk: &[(String, TextureFile)]| {
-        for (n, f) in chunk {
-            f.get_or_init(|| nvv_cooked::read_texture(dir, n));
+    let mine: Vec<&(String, TextureFile)> = files.iter().filter(|(_, f)| !f.claimed.swap(true, Ordering::AcqRel)).collect();
+    // Those the card is asked for, by their places; the others are in memory or loose.
+    let pack = nvv_cooked::texpak::pack(dir);
+    let mut asked: Vec<(nvv_cooked::texpak::Entry, &TextureFile)> = Vec::new();
+    let mut others: Vec<&(String, TextureFile)> = Vec::new();
+    for &f in &mine {
+        match pack.as_ref().and_then(|p| p.entry(&f.0).filter(|e| !p.kept(*e))) {
+            Some(e) => asked.push((e, &f.1)),
+            None => others.push(f),
+        }
+    }
+    asked.sort_unstable_by_key(|(e, _)| (e.part, e.offset));
+    let entries: Vec<nvv_cooked::texpak::Entry> = asked.iter().map(|a| a.0).collect();
+    let runs = nvv_cooked::texpak::runs(&entries);
+    let (next_run, next_other) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let read = || {
+        while let Some(run) = runs.get(next_run.fetch_add(1, Ordering::Relaxed)) {
+            let got = pack.as_ref().and_then(|p| p.read_run(&entries[run.clone()]));
+            let mut got = got.into_iter().flatten();
+            for (_, f) in &asked[run.clone()] {
+                let b = got.next().and_then(nvv_cooked::unpack_shared);
+                let _ = f.bytes.set(b);
+            }
+        }
+        while let Some((n, f)) = others.get(next_other.fetch_add(1, Ordering::Relaxed)) {
+            let _ = f.bytes.set(nvv_cooked::read_texture(dir, n));
         }
     };
-    if files.len() < 8 {
-        read(&files);
+    if mine.len() < 8 {
+        read();
     } else {
-        // The readers on small stacks (a file read needs little), and a chunk read here
-        // when its thread cannot be made: three cells read at once made nine threads with
-        // the default 2 MiB stacks, more than the Vita had left at boot, and the failed
-        // thread aborted the run (crash dump 2026-11-29 19:08).
-        let read = &read;
+        // The readers on small stacks (a file read needs little), and read here alone when no
+        // thread can be made: three cells read at once made nine threads with the default
+        // 2 MiB stacks, more than the Vita had left at boot, and the failed thread aborted
+        // the run (crash dump 2026-11-29 19:08).
         std::thread::scope(|s| {
-            let mut chunks = files.chunks(files.len().div_ceil(TEXTURE_READERS));
-            let own = chunks.next();
-            for c in chunks {
-                if std::thread::Builder::new().name("nv_texread".into()).stack_size(READER_STACK).spawn_scoped(s, move || read(c)).is_err() {
-                    read(c);
-                }
+            for _ in 1..TEXTURE_READERS {
+                let _ = std::thread::Builder::new().name("nv_texread".into()).stack_size(READER_STACK).spawn_scoped(s, read);
             }
-            own.into_iter().for_each(read);
+            read();
         });
+    }
+    for (_, f) in &files {
+        f.bytes.wait();
     }
     files
 }
@@ -404,7 +442,7 @@ fn read_textures(dir: &Path, mut names: Vec<String>) -> Vec<(String, TextureFile
 /// Reads one cooked file of `dir/sub` and the textures it names that are not `known`.
 fn read_path(dir: &Path, path: &Path, grid: (i32, i32), known: Option<&Mutex<HashSet<String>>>) -> Option<CellLoad> {
     let t = Instant::now();
-    let bytes = nvv_cooked::worldpak::read(dir, path)?;
+    let bytes = nvv_cooked::worldpak::shared(dir, path)?;
     let cooked = CookedCell::from_bytes(&bytes).ok()?;
     let names: Vec<String> = {
         let known = known.map(|k| k.lock().unwrap_or_else(|e| e.into_inner()));
@@ -437,6 +475,23 @@ struct Uploading {
     /// How far the page being uploaded is, bytes.
     at: usize,
 }
+
+/// The places read into memory ahead of need (`nvv_cooked::keep`), on a worker, one at a time and
+/// only while nothing needed now waits for the card.
+#[derive(Default)]
+struct Ahead {
+    /// The places read since `at`; asked for again after [`AHEAD_AGAIN`], as what is kept changes.
+    done: HashSet<(i32, i32)>,
+    since: Option<Instant>,
+    busy: Arc<AtomicBool>,
+    /// A cell is wanted now: what reads ahead stops.
+    hurry: Arc<AtomicBool>,
+}
+
+/// After how long a place read ahead is looked at again, seconds (kept, it costs no read).
+const AHEAD_AGAIN: f32 = 30.0;
+/// How many of the cells beyond those loaded are read ahead.
+const AHEAD_CELLS: usize = 6;
 
 /// How far ahead of a moving camera cells are asked for, seconds: about what a dense cell
 /// takes from the memory card to the screen.
@@ -554,6 +609,7 @@ pub struct CookedWorld {
     queue: VecDeque<CellLoad>,
     uploading: Option<Uploading>,
     motion: Motion,
+    reads_ahead: Ahead,
     /// What freed cells still hold on the GPU, given back within the frame's budget.
     dying: Vec<Cell>,
     pub stats: StreamStats,
@@ -591,6 +647,7 @@ impl CookedWorld {
             queue: VecDeque::new(),
             uploading: None,
             motion: Motion::default(),
+            reads_ahead: Ahead::default(),
             dying: Vec::new(),
             stats: StreamStats::default(),
         }
@@ -639,6 +696,41 @@ impl CookedWorld {
         r.textures.prune(&r.gl, r.textures.budget_bytes);
     }
 
+    /// Time the main thread may spend uploading per frame from now on (more while a loading
+    /// screen is up: nothing else needs the frame).
+    pub fn set_upload_budget(&mut self, ms: f32) {
+        self.cfg.upload_budget_ms = ms;
+    }
+
+    /// Whether a cell wanted is not in yet.
+    pub fn busy(&self) -> bool {
+        self.stats.queued > 0
+    }
+
+    /// Reads the nearest cell beyond those loaded into memory, toward where the camera goes.
+    fn read_ahead(&mut self, centre: (i32, i32), going: Vec3, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
+        let a = &mut self.reads_ahead;
+        a.hurry.store(false, Ordering::Relaxed);
+        if a.busy.load(Ordering::Acquire) {
+            return;
+        }
+        if a.since.is_none_or(|t| t.elapsed().as_secs_f32() > AHEAD_AGAIN) {
+            (a.since, a.done) = (Some(Instant::now()), HashSet::new());
+        }
+        let r = self.cfg.radius + 1;
+        let next = wanted_squares(centre, centre, going, 1, r).into_iter().filter(|g| ring(*g, centre, 1) == r && !self.cells.contains_key(g)).take(AHEAD_CELLS);
+        let Some(g) = next.into_iter().find(|g| !a.done.contains(g) && !self.missing.contains(g)) else { return };
+        a.done.insert(g);
+        a.busy.store(true, Ordering::Release);
+        let (dir, world, known, busy, hurry) = (self.dir.clone(), self.world, self.known_textures.clone(), a.busy.clone(), a.hurry.clone());
+        spawn(Box::new(move || {
+            let loaded = |n: &str| known.lock().unwrap_or_else(|e| e.into_inner()).contains(n);
+            let files = nvv_cooked::worldpak::cell_files(&dir, world, g);
+            nvv_cooked::worldpak::place_ahead(&dir, &files, &loaded, &|| !hurry.load(Ordering::Relaxed));
+            busy.store(false, Ordering::Release);
+        }));
+    }
+
     /// Requests, uploads (within the budget) and frees cells for a camera position.
     /// `spawn` runs a job on a worker thread.
     pub fn update(&mut self, r: &mut Renderer, camera: Vec3, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
@@ -674,6 +766,13 @@ impl CookedWorld {
             !self.cells.contains_key(g) && !self.pending.contains(g) && !self.missing.contains(g) && !busy
         });
         let in_flight = self.pending.len() + self.queue.len() + usize::from(self.uploading.is_some());
+        if self.kind == Kind::Cells && nvv_cooked::keep::budget() > 0 {
+            if wanted.is_empty() && in_flight == 0 {
+                self.read_ahead(centre, going, spawn);
+            } else {
+                self.reads_ahead.hurry.store(true, Ordering::Relaxed);
+            }
+        }
         for g in wanted.into_iter().take(self.cfg.max_in_flight.saturating_sub(in_flight)) {
             self.pending.insert(g);
             self.stats.requested += 1;
@@ -683,7 +782,12 @@ impl CookedWorld {
                 Kind::Interior(cell) => dir.join(folder).join(nvv_cooked::interiors::file_name(cell)),
                 _ => nvv_cooked::cell_path(&dir, folder, world, g),
             };
+            let cell = self.kind == Kind::Cells;
             spawn(Box::new(move || {
+                if cell && nvv_cooked::keep::budget() > 0 {
+                    // With its collision and navmesh, which lie beside it and are asked for next.
+                    nvv_cooked::worldpak::ahead(&dir, &nvv_cooked::worldpak::cell_files(&dir, world, g), &|| true);
+                }
                 let load = read_path(&dir, &path, g, Some(&known));
                 let _ = tx.send((g, load));
             }));
@@ -1192,11 +1296,42 @@ mod streaming_tests {
     }
 
     #[test]
+    fn several_loads_at_once_get_every_texture() {
+        let dir = std::env::temp_dir().join(format!("nvv_readtex_{}", std::process::id()));
+        let tex = dir.join(nvv_cooked::TEXTURE_DIR);
+        let name = |i: usize| format!("{:016x}.dds", (i * 7919) as u64);
+        for i in 0..40 {
+            let p = nvv_cooked::texture_path(&dir, &name(i));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![i as u8; 500 + i]).unwrap();
+        }
+        nvv_cooked::texpak::write_clean(&dir, true).unwrap();
+        assert!(tex.join(nvv_cooked::texpak::INDEX).is_file());
+        let before = nvv_cooked::keep::stats();
+        std::thread::scope(|s| {
+            for k in 0..6 {
+                let (dir, name) = (&dir, &name);
+                s.spawn(move || {
+                    let mut names: Vec<String> = (k..k + 30).map(name).collect();
+                    names.push("00000000000000ff.dds".into()); // in no pack
+                    for (n, f) in read_textures(dir, names) {
+                        let i = (0..40).find(|&i| name(i) == n);
+                        assert_eq!(f.get(), Some(&i.map(|i| vec![i as u8; 500 + i])));
+                    }
+                });
+            }
+        });
+        // 40 files beside each other: far fewer reads than files.
+        assert!(nvv_cooked::keep::stats().reads - before.reads <= 24);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cells_read_together_share_a_texture_file() {
         let dir = Path::new("no-such-folder");
         let (a, b) = (in_flight(dir, "x"), in_flight(dir, "x"));
         assert!(Arc::ptr_eq(&a, &b));
-        a.get_or_init(|| Some(vec![1]));
+        a.bytes.set(Some(vec![1])).unwrap();
         assert_eq!(b.get(), Some(&Some(vec![1])));
         drop((a, b));
         assert!(in_flight(dir, "x").get().is_none());

@@ -17,13 +17,19 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Maximum idle `.000`.. part file handles kept open per [`Pack`] (avoids exhausting PS Vita FDs).
-const MAX_OPEN_PARTS: usize = 6;
+/// The `.000`... parts kept open per [`Pack`] (the Vita has 256 file handles for all): every part
+/// of the textures, and of the world those around the player and its rooms.
+const MAX_OPEN_PARTS: usize = 16;
+/// Files this near each other in a part are read in one go: 32 KiB take the card less than three
+/// milliseconds, about what asking it again does [design; not measured on the device].
+const GAP: u32 = 32 << 10;
+/// The most read in one go (a longer file alone): what else waits for the card waits this long.
+const RUN_BYTES: u32 = 512 << 10;
 
 pub const INDEX: &str = "textures.idx";
 pub const MAGIC: &[u8; 4] = b"NVTP";
@@ -68,15 +74,52 @@ pub struct Entry {
     pub len: u32,
 }
 
+/// Reads `buf` from `at` on, leaving the file's own place alone (`sceIoPread` on the Vita): one
+/// open part serves every reader at once.
+fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_exact_at(file, buf, at);
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < buf.len() {
+            match std::os::windows::fs::FileExt::seek_read(file, &mut buf[done..], at + done as u64)? {
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                n => done += n,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where each run of `entries` (as they lie in the parts) read in one go begins and ends.
+pub fn runs(entries: &[Entry]) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        if let Some(run) = out.last_mut() {
+            let (a, b) = (entries[run.start], entries[i - 1]);
+            let near = e.part == b.part && e.offset >= b.offset + b.len && e.offset - (b.offset + b.len) <= GAP;
+            if near && e.offset + e.len - a.offset <= RUN_BYTES {
+                run.end = i + 1;
+                continue;
+            }
+        }
+        out.push(i..i + 1);
+    }
+    out
+}
+
 /// An open pack: its index in memory and a bounded LRU pool of open part file handles.
 pub struct Pack {
+    /// Its number in [`crate::keep`].
+    id: u32,
     dir: PathBuf,
     /// The parts' and index's name (`textures`, `models`...), and whether any extension is a key.
     stem: String,
     any_ext: bool,
     entries: Vec<Entry>,
     part_count: usize,
-    pool: Mutex<VecDeque<(u16, File)>>,
+    pool: Mutex<VecDeque<(u16, Arc<File>)>>,
 }
 
 impl Pack {
@@ -90,7 +133,9 @@ impl Pack {
         let bytes = std::fs::read(dir.join(format!("{stem}.idx"))).ok()?;
         let entries = parse_index(&bytes)?;
         let part_count = entries.iter().map(|e| e.part as usize + 1).max().unwrap_or(0);
+        static NEXT: AtomicU32 = AtomicU32::new(0);
         Some(Pack {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             dir: dir.to_path_buf(),
             stem: stem.to_string(),
             any_ext,
@@ -135,40 +180,79 @@ impl Pack {
         self.read_entry(e)
     }
 
-    /// Reads the raw bytes of an index entry from its part file using a bounded handle pool.
+    /// Reads the raw bytes of an index entry.
     pub fn read_entry(&self, e: Entry) -> Option<Vec<u8>> {
-        if (e.part as usize) >= self.part_count {
-            return None;
-        }
-        let mut file = {
-            let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
-            pool.iter()
-                .rposition(|(p, _)| *p == e.part)
-                .and_then(|idx| pool.remove(idx))
-                .map(|(_, f)| f)
-        };
-        if file.is_none() {
-            file = File::open(self.dir.join(part_of(&self.stem, e.part))).ok();
-        }
-        let mut file = file?;
-        let mut b = vec![0u8; e.len as usize];
-        let ok = file.seek(SeekFrom::Start(e.offset as u64)).is_ok() && file.read_exact(&mut b).is_ok();
-        if !ok {
-            return None;
-        }
-        let mut evicted: Vec<File> = Vec::new();
-        {
-            let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
-            pool.push_back((e.part, file));
-            while pool.len() > MAX_OPEN_PARTS {
-                if let Some((_, old)) = pool.pop_front() {
-                    evicted.push(old);
-                }
-            }
-        }
-        drop(evicted);
-        Some(b)
+        self.shared(e).map(Arc::unwrap_or_clone)
     }
+
+    /// As [`Self::read_entry`], not copied when it is kept in memory (`crate::keep`).
+    pub fn shared(&self, e: Entry) -> Option<Arc<Vec<u8>>> {
+        crate::keep::get((self.id, e.key)).or_else(|| self.read_run(&[e])?.pop())
+    }
+
+    /// Whether the entry's bytes are kept in memory.
+    pub fn kept(&self, e: Entry) -> bool {
+        crate::keep::has((self.id, e.key))
+    }
+
+    /// A run of entries ([`runs`]) in one read, each kept if there is room for it.
+    pub fn read_run(&self, run: &[Entry]) -> Option<Vec<Arc<Vec<u8>>>> {
+        let (a, b) = (run.first()?, run.last()?);
+        let file = self.part(a.part)?;
+        let mut all = vec![0u8; (b.offset + b.len - a.offset) as usize];
+        read_at(&file, &mut all, a.offset as u64).ok()?;
+        crate::keep::count_read(all.len());
+        let out: Vec<Arc<Vec<u8>>> = match run {
+            [_] => vec![Arc::new(all)],
+            _ => run.iter().map(|e| Arc::new(all[(e.offset - a.offset) as usize..][..e.len as usize].to_vec())).collect(),
+        };
+        for (e, b) in run.iter().zip(&out) {
+            crate::keep::put((self.id, e.key), b);
+        }
+        Some(out)
+    }
+
+    /// Reads what is not yet kept of `entries` into memory, in as few reads as their places
+    /// allow, until `go` says no. False when it did.
+    pub fn ahead(&self, mut entries: Vec<Entry>, go: &dyn Fn() -> bool) -> bool {
+        entries.retain(|e| crate::keep::fits(e.len as usize) && !self.kept(*e));
+        entries.sort_unstable_by_key(|e| (e.part, e.offset));
+        entries.dedup();
+        for run in runs(&entries) {
+            if !go() {
+                return false;
+            }
+            self.read_run(&entries[run]);
+        }
+        true
+    }
+
+    /// The open file of a part.
+    fn part(&self, part: u16) -> Option<Arc<File>> {
+        if part as usize >= self.part_count {
+            return None;
+        }
+        // Opened under the lock: whoever else needs it waits, instead of opening it as well.
+        let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+        let open = pool.iter().rposition(|(p, _)| *p == part).and_then(|i| pool.remove(i));
+        let file = match open {
+            Some((_, f)) => f,
+            None => {
+                crate::keep::count_open();
+                Arc::new(File::open(self.dir.join(part_of(&self.stem, part))).ok()?)
+            }
+        };
+        pool.push_back((part, file.clone()));
+        if pool.len() > MAX_OPEN_PARTS {
+            pool.pop_front();
+        }
+        Some(file)
+    }
+}
+
+/// Textures `names` read into memory for later, until `go` says no (then false).
+pub fn ahead(cooked: &Path, names: &[String], go: &dyn Fn() -> bool) -> bool {
+    pack(cooked).is_none_or(|p| p.ahead(names.iter().filter_map(|n| p.entry(n)).collect(), go))
 }
 
 fn parse_index(b: &[u8]) -> Option<Vec<Entry>> {
@@ -737,6 +821,22 @@ mod tests {
         });
         assert!(pack.pool.lock().unwrap().len() <= MAX_OPEN_PARTS);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn neighbours_are_read_in_one_go() {
+        let e = |part, offset, len| Entry { key: offset as u64 + ((part as u64) << 32), part, offset, len };
+        let all = [
+            e(0, 0, 100),
+            e(0, 100, 50),
+            e(0, 150 + GAP, 10),         // a gap as large as may be
+            e(0, 161 + 2 * GAP, 10),     // one byte more
+            e(1, 171 + 2 * GAP, 10),     // another part
+            e(1, 1 << 20, RUN_BYTES),
+            e(1, (1 << 20) + RUN_BYTES, 1), // over the most
+        ];
+        assert_eq!(runs(&all), [0..3, 3..4, 4..5, 5..6, 6..7]);
+        assert!(runs(&[]).is_empty());
     }
 
     #[test]
