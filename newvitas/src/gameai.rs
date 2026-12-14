@@ -610,6 +610,16 @@ impl GameAi {
         true
     }
 
+    /// Whether a place lies in the area the AI walks now.
+    pub fn loaded_holds(&self, place: nvv_cooked::interiors::Place, pos: [f32; 3]) -> bool {
+        use nvv_cooked::interiors::Place;
+        let space = match place {
+            Place::Interior(c) => Space::Interior(c),
+            Place::Exterior(w) => Space::World(w),
+        };
+        self.ai.loaded().is_some_and(|l| l.holds(space, pos))
+    }
+
     /// The actor died or was disabled: the AI lets it go.
     pub fn drop_actor(&mut self, r: u32) {
         self.ai.agents.remove(&FormId(r));

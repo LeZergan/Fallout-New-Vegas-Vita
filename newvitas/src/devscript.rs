@@ -92,6 +92,12 @@ impl Script {
                 }
                 true
             }
+            "run" => {
+                if let Some(w) = world {
+                    w.dev_run(&words[1..].join(" "));
+                }
+                true
+            }
             "near" | "hour" | "free" | "give" => {
                 if let Some(w) = world {
                     let id = words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok()).unwrap_or(0);
@@ -114,7 +120,12 @@ impl Script {
                 info!("Script: finished");
                 return false;
             }
-            "say" => true,
+            "say" => {
+                // SAFETY: vitaGL's counters, written by this thread.
+                let (frame, spilled) = unsafe { (sys::nvv_unif_frame, sys::nvv_unif_spilled) };
+                info!("Script: uniforms: {:.2} MiB in the last frame, {:.1} MiB beside the ring so far", frame as f32 / 1048576.0, spilled as f32 / 1048576.0);
+                true
+            }
             other => {
                 warn!("Script: no command {other}");
                 true

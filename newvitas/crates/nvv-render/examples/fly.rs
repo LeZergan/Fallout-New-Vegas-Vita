@@ -25,9 +25,45 @@ const H: i32 = 544;
 const WASTELAND_NV: u32 = 0x000D_A726;
 
 #[allow(deprecated)]
+/// The shadows of the nearest people about `eye`, cast for the next frame.
+fn cast_shadows(r: &mut nvv_render::Renderer, actors: (&std::cell::RefCell<nvv_render::actors::ActorSet>, nvv_cooked::interiors::Place), coll: &mut nvv_phys::CollisionWorld, world: Option<&CookedWorld>, eye: Vec3, light: &Lighting, lamps: &[nvv_render::lamps::Lamp]) {
+    use nvv_render::shadows;
+    if r.shadows.is_none() {
+        r.shadows = Some(Box::new(shadows::Shadows::new(r).expect("shadows")));
+    }
+    let mut a = actors.0.borrow_mut();
+    let mut near: Vec<usize> = (0..a.placed.len()).filter(|&i| a.placed[i].place == actors.1 && !a.hidden.contains(&i)).collect();
+    near.sort_by(|&x, &y| a.states[x].pos.distance(eye).total_cmp(&a.states[y].pos.distance(eye)));
+    let power = light.sun_col.element_sum() / 3.0;
+    for i in near.into_iter().take(shadows::most(world.is_none())) {
+        let Some(view) = a.cast_shadow(r, i, &|c| shadows::light_at(c, light.sun_dir, power, lamps)) else {
+            println!("shadow: {:08X} casts none", a.placed[i].form_id);
+            continue;
+        };
+        let (lo, hi) = view.reach();
+        let mut ground = coll.triangles_in(lo, hi);
+        if let Some(w) = world {
+            shadows::land(&|x, y| w.height_at(x, y), lo, hi, &mut ground);
+        }
+        let left = if power > 0.4 || world.is_some() {
+            shadows::left(light.ambient, light.sun_col, -view.dir.z)
+        } else {
+            let lit = lamps.iter().fold(Vec3::ZERO, |sum, l| {
+                let d = l.at - view.centre;
+                sum + l.colour * (1.0 - (d.length() / l.radius).powi(2)).max(0.0) * d.normalize_or(Vec3::Z).z.max(0.0)
+            });
+            shadows::left_indoors(light.ambient + light.sun_col * light.sun_dir.z.max(0.0), lit)
+        };
+        println!("shadow: {:08X} at {:.0} of radius {:.0}, {} triangles, light left {left:.2}", a.placed[i].form_id, view.centre, view.radius, ground.len());
+        let dark = shadows::strength(view.centre.distance(eye) - view.radius, 9.0);
+        r.shadows.as_mut().unwrap().cast(view, left, dark, std::rc::Rc::new(ground));
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = std::path::PathBuf::from(&args[1]);
+    nvv_cooked::text::from_cooked(&dir);
     let out = &args[2];
     let radius: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
     let seconds: f32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(40.0);
@@ -184,12 +220,37 @@ fn main() {
     // at each hour (`<out>_h<hour>.png`) and exits.
     let sky = nvv_render::sky::Sky::load(&mut r, &dir).map(|s| s.expect("sky"));
     let water = nvv_render::water::Water::load(&mut r, &dir).map(|w| w.expect("water"));
-    let mut ui = if ["NVV_UI", "NVV_TALK", "NVV_PIPBOY", "NVV_MENU", "NVV_PROMPTS"].iter().any(|v| std::env::var(v).is_ok()) { nvv_render::ui::Ui::load(&mut r, &dir).map(|u| u.expect("ui")) } else { None };
+    let mut ui = if ["NVV_UI", "NVV_TALK", "NVV_PIPBOY", "NVV_MENU", "NVV_PROMPTS", "NVV_RACE"].iter().any(|v| std::env::var(v).is_ok()) { nvv_render::ui::Ui::load(&mut r, &dir).map(|u| u.expect("ui")) } else { None };
     // NVV_PROMPTS=1: the pad's buttons in the interface's key hints at the Vita's 960 × 544,
     // each screen as the game lays it out (the same fonts, sizes and places), over a loading
     // picture: `<out>_prompts_<screen>.png`, then a close-up at twice the size.
     if std::env::var("NVV_PROMPTS").is_ok() {
         prompt_shots(&mut r, ui.as_mut().expect("ui"), &dir, out);
+        return;
+    }
+    // NVV_RACE=<list>[:row],…: the race menu's lists on the Reflectron (`nvv_game::reflectron`),
+    // `<out>_race_<list>.png`; list 99 is the question.
+    if let Ok(lists) = std::env::var("NVV_RACE") {
+        use nvv_game::creator::{Creator, RaceMenu};
+        use nvv_render::thirdperson::{Arms, Legs, PlayerBody};
+        let u = ui.as_mut().expect("ui");
+        let machine = nvv_render::reflectron::Reflectron::load(&mut r, &dir).map_err(|e| println!("{e}")).ok();
+        if let Some(m) = &machine {
+            println!("face {:?} menu {:?} buttons {:?}", m.face, m.menu, m.buttons);
+        }
+        let creator = Creator::load(&dir);
+        let pick = creator.pick_of(false, creator.races_of(false).iter().position(|r| r.0 == 0x19).unwrap_or(0), 0).expect("a face");
+        let mut body = PlayerBody::load(&mut r, &dir).expect("player body");
+        let d = creator.layers(&pick, &[]).expect("layers");
+        body.set_layers(Some(nvv_render::actors::Layers { models: d.models, body: d.body, hands: d.hands, tints: d.tints }));
+        for l in lists.split(',') {
+            let (l, row) = l.split_once(':').unwrap_or((l, "0"));
+            let list: usize = l.parse().expect("a list");
+            let m = RaceMenu { list: list % 99, row: row.parse().expect("a row"), confirm: list == 99, ..RaceMenu::new(pick.clone()) };
+            body.update(Vec3::ZERO, std::f32::consts::FRAC_PI_2, Legs::Idle, Arms::None, 0.0);
+            nvv_game::reflectron::draw(&mut r, u, machine.as_ref(), &creator, &m, Some(&mut body), 0.0, if list == 3 { 1.0 } else { 0.0 });
+            save_png(&r, &format!("{out}_race_{list}.png"));
+        }
         return;
     }
     // NVV_MENU=1: the main menu (`nvv_game::mainmenu`) as the Vita draws it: its pages
@@ -830,6 +891,11 @@ fn main() {
     // NVV_INTERIORS=all|<part of a name>: enter each matching cooked interior through a door
     // that leads into it, render the arrival view (`<out>_<name>.png`), print its cost, exit.
     if let Ok(filter) = std::env::var("NVV_INTERIORS") {
+        // By the light of NVV_HOURS's first hour (noon).
+        let hour = std::env::var("NVV_HOURS").ok().and_then(|s| s.split(',').next()?.trim().parse().ok()).unwrap_or(12.0);
+        if let Some(s) = &sky {
+            r.emittance.update(&s.data, hour, None, None);
+        }
         use nvv_cooked::interiors::{InteriorData, Place};
         let text = std::fs::read_to_string(dir.join("interiors").join("interiors.txt")).expect("interiors.txt");
         let data = InteriorData::read(&text).expect("interiors.txt");
@@ -881,6 +947,17 @@ fn main() {
             if std::env::var("NVV_PBLIGHT").is_ok() {
                 ilight.point = [eye.x, eye.y, eye.z - 30.0, 768.0];
                 ilight.point_col = Vec3::new(194.0, 245.0, 209.0) / 255.0 * 1.2;
+            }
+            if let (Ok(_), Some(a)) = (std::env::var("NVV_SHADOWS"), actors.as_ref()) {
+                a.borrow_mut().sync = true;
+                let (planes, al) = (nvv_render::cooked::frustum_planes(&vp), nvv_render::sky::interior_actor_light(i));
+                scene.draw(&mut r, &vp, eye, &ilight, clear, 3500.0);
+                a.borrow_mut().draw(&mut r, Place::Interior(i.cell), &vp, &planes, eye, &al, 0.0, &|job| job());
+                let mut coll = nvv_phys::CollisionWorld::new(&dir, nvv_phys::Space::Interior(i.cell));
+                coll.update(eye, &|job| job());
+                coll.update(eye, &|job| job());
+                let lamps = a.borrow().lamps.get(&i.cell).cloned().unwrap_or_default();
+                cast_shadows(&mut r, (a, Place::Interior(i.cell)), &mut coll, None, eye, &al, &lamps);
             }
             scene.draw(&mut r, &vp, eye, &ilight, clear, 3500.0);
             // NVV_LOOSE=1: the interior's loose objects too (`actors/loose.txt`), drawn on
@@ -1043,7 +1120,16 @@ fn main() {
                 Some(i) => sky.frame_of(*h, &light, i, None),
                 None => sky.frame(*h, &light).unwrap(),
             };
+            r.emittance.update(&sky.data, *h, Some(sky.data.weathers[f.weather].id), None);
             let vp = proj * Mat4::look_at_rh(eye, eye + dir_v * 1000.0 + Vec3::new(0.0, 0.0, pitch), Vec3::Z);
+            // NVV_SHADOWS=1: the people's shadows, as the game casts them (`src/world.rs`).
+            if std::env::var("NVV_SHADOWS").is_ok() {
+                draw_world(&mut r, &world, lod.as_ref(), &vp, eye, &f.light, f.clear, 3500.0, 14000.0, &Environment { sky: None, water: None, actors: actor_env, spawn: None, seconds: 0.0 });
+                let mut coll = nvv_phys::CollisionWorld::new(&dir, nvv_phys::Space::Exterior(view_world));
+                coll.update(eye, &|job| job());
+                coll.update(eye, &|job| job());
+                cast_shadows(&mut r, actor_env.unwrap(), &mut coll, Some(&world), eye, &f.light, &[]);
+            }
             draw_world(&mut r, &world, lod.as_ref(), &vp, eye, &f.light, f.clear, 3500.0, 14000.0, &Environment { sky: Some((sky, &f)), water: water.as_ref(), actors: actor_env, spawn: None, seconds: std::env::var("NVV_T").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0) });
             // NVV_NVHUD=hud|pause|wait: the original's HUD, pause menu or wait menu over the
             // view (`nvv_game::hud`), instead of the test overlay below.

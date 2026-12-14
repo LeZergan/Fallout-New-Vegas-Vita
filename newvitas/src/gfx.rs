@@ -16,14 +16,59 @@ pub struct Gfx {
     pub phycont_pool: u32,
 }
 
-fn shader_compiler_present() -> bool {
-    Path::new("ur0:data/libshacccg.suprx").exists() || Path::new("ur0:data/external/libshacccg.suprx").exists()
+/// Where vitaGL looks for the shader compiler.
+const SHADER_COMPILER: [&str; 2] = ["ur0:data/libshacccg.suprx", "ur0:data/external/libshacccg.suprx"];
+
+/// Starts the shader compiler; without one nothing can be drawn, and the first shader crashed
+/// or the screen stayed empty: says so on the screen and ends the program. The log keeps its
+/// size and the moment, for a crash inside it.
+fn start_shader_compiler() {
+    let found: Vec<String> = SHADER_COMPILER.iter().filter_map(|p| Some(format!("{p}, {} bytes", std::fs::metadata(p).ok()?.len()))).collect();
+    crate::info!("Shader compiler: starting ({})", if found.is_empty() { "no libshacccg.suprx".to_string() } else { found.join("; ") });
+    if unsafe { sys::start_shader_compiler() } != 0 {
+        crate::info!("Shader compiler: ready");
+        return;
+    }
+    crate::error!("Shader compiler: libshacccg.suprx is missing or cannot be loaded; install it with ShaRKBR33D");
+    notice(include_bytes!("notice_shaders.bits"));
+    crate::log::shutdown();
+    unsafe { sys::sceKernelExitProcess(1) };
+}
+
+/// Shows a picture of 960 x 544 bits (`tools/notice_shaders.py`) until CROSS: needs no shader.
+fn notice(bits: &[u8]) {
+    // 960 x 544 x 4 bytes out of vitaGL's video memory (it has taken all there is), placed at
+    // a step of 256 KiB as memory blocks for the display are.
+    const STEP: usize = 256 * 1024;
+    unsafe {
+        let at = sys::vglAlloc((960 * 544 * 4 + STEP) as u32, sys::VGL_MEM_VRAM as _) as usize;
+        if at == 0 {
+            return;
+        }
+        let base = at.next_multiple_of(STEP) as *mut core::ffi::c_void;
+        let pixels = core::slice::from_raw_parts_mut(base as *mut u32, 960 * 544);
+        for (i, p) in pixels.iter_mut().enumerate() {
+            // ABGR: the game's amber on black.
+            *p = if bits[i / 8] >> (7 - i % 8) & 1 != 0 { 0xFF42_B6FF } else { 0xFF00_0000 };
+        }
+        let buf = sys::SceDisplayFrameBuf { size: core::mem::size_of::<sys::SceDisplayFrameBuf>() as u32, base, pitch: 960, pixelformat: 0, width: 960, height: 544 };
+        let mut pad = sys::SceCtrlData::default();
+        // A finger still on the button that started the app does not close it.
+        let mut released = false;
+        loop {
+            sys::sceDisplaySetFrameBuf(&buf, 1);
+            sys::sceKernelDelayThread(33_000);
+            sys::sceCtrlPeekBufferPositive(0, &mut pad, 1);
+            let down = pad.buttons & sys::SCE_CTRL_CROSS != 0;
+            if down && released {
+                return;
+            }
+            released |= !down;
+        }
+    }
 }
 
 pub fn init() -> Option<Gfx> {
-    if !shader_compiler_present() {
-        crate::error!("libshacccg.suprx not found in ur0:data/: vitaGL cannot compile shaders. Install it with ShaRKBR33D.");
-    }
     // vitaGL's garbage collector runs on core 2, away from the main thread.
     unsafe {
         sys::vglSetupGarbageCollector(0x1000_0101, cpu::core_mask(2));
@@ -80,6 +125,7 @@ pub fn init() -> Option<Gfx> {
     } else {
         crate::info!("{line}");
     }
+    start_shader_compiler();
     Some(Gfx { ram_pool, vram_pool, phycont_pool })
 }
 

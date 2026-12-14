@@ -53,6 +53,8 @@ pub struct Placement {
     pub primitive: bool,
     /// XRDS: a light reference's own radius (0 = the light's).
     pub radius: f32,
+    /// XEMI: the light or region its glow takes its colour from (0 = none).
+    pub emittance: u32,
 }
 
 impl Placement {
@@ -113,6 +115,7 @@ pub fn placement(r: &RecordData, remap: &dyn Fn(u32) -> u32) -> Option<Placement
         flags: r.header.flags,
         primitive: false,
         radius: 0.0,
+        emittance: 0,
     };
     let (mut saw_name, mut saw_data, mut saw_scale, mut saw_esp) = (false, false, false, false);
     r.visit(|sig, d| match sig {
@@ -135,6 +138,7 @@ pub fn placement(r: &RecordData, remap: &dyn Fn(u32) -> u32) -> Option<Placement
             RAGDOLLS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(std::collections::HashMap::new).insert(r.header.form_id, d.to_vec());
         }
         b"XRDS" if d.len() >= 4 => p.radius = f32_at(d, 0),
+        b"XEMI" if d.len() >= 4 => p.emittance = remap(u32_at(d, 0)),
         b"XESP" if !saw_esp && d.len() >= 5 => {
             p.enable_parent = remap(u32_at(d, 0));
             p.enable_opposite = d[4] & 1 != 0;
@@ -365,6 +369,7 @@ mod tests {
             flags: 0,
             primitive: false,
             radius: 0.0,
+            emittance: 0,
         };
         let m = p.rotation();
         // +x goes to −y under a clockwise quarter turn about z.
@@ -423,6 +428,15 @@ impl Light {
     pub fn shines(&self) -> bool {
         self.flags & (Self::NEGATIVE | Self::OFF_BY_DEFAULT) == 0 && self.radius > 0.0
     }
+}
+
+/// The weathers a region lists with their chances (RDWT, laid out as a climate's WLST:
+/// weather, chance, global) [documented: xEdit].
+pub fn region_weathers(r: &RecordData, remap: &dyn Fn(u32) -> u32) -> Vec<(u32, u32)> {
+    if &r.header.sig != b"REGN" {
+        return Vec::new();
+    }
+    r.find(b"RDWT").map_or(Vec::new(), |d| d.chunks_exact(12).map(|w| (remap(u32_at(w, 0)), u32_at(w, 4))).filter(|w| w.0 != 0).collect())
 }
 
 pub fn light(r: &RecordData) -> Option<Light> {

@@ -26,6 +26,8 @@ pub struct Look {
     pub layer: bool,
     /// Its texture as it is, no light on it.
     pub unlit: bool,
+    /// What its colour comes from (`nvv_cooked::Batch::emit`).
+    pub emit: u16,
     pub uv_scale: f32,
 }
 
@@ -36,8 +38,8 @@ struct Given {
     alpha_ref: f32,
     tex_alpha: f32,
     uv_scale: f32,
-    /// Unlit, and added to the picture.
-    mood: (bool, bool),
+    /// Unlit, added to the picture, and its emittance source.
+    mood: (bool, bool, u16),
 }
 
 /// What is set while packed batches are drawn one after the other.
@@ -111,6 +113,11 @@ impl Renderer {
 
     /// Draws `count` indices of a page from `first` on.
     pub fn draw_packed(&mut self, page: &Page, look: &Look, model: &Mat4, first: u32, count: u32) {
+        // A light that is out at this hour adds nothing: a porch lamp's beam by day.
+        let shines = self.emittance.color(look.emit).map(glam::Vec3::from);
+        if look.alpha == Alpha::Add && shines.is_some_and(|c| c.max_element() < 1.0 / 255.0) {
+            return;
+        }
         let tested = matches!(look.alpha, Alpha::Test(_));
         let blend = look.alpha.blended().then_some(look.alpha == Alpha::Add);
         let program = usize::from(tested || !self.split_alpha);
@@ -124,7 +131,7 @@ impl Renderer {
             },
             tex_alpha: if look.layer { 0.0 } else { 1.0 },
             uv_scale: look.uv_scale,
-            mood: (look.unlit, look.alpha == Alpha::Add),
+            mood: (look.unlit, look.alpha == Alpha::Add, look.emit),
         };
         let gl = &self.gl;
         let was = self.packed.set;
@@ -149,11 +156,11 @@ impl Renderer {
                 gl.uniform_1_f32(u.uv_scale.as_ref(), give.uv_scale);
             }
             // The last given, so the frame's own light where none was yet (`begin_packed`).
-            if had.map_or((false, false), |g| g.mood) != give.mood {
-                let (light, (unlit, adds)) = (&self.packed.light, give.mood);
+            if had.map_or((false, false, 0), |g| g.mood) != give.mood {
+                let (light, (unlit, adds, _)) = (&self.packed.light, give.mood);
                 let three = |at: &Option<glow::UniformLocation>, v: glam::Vec3| gl.uniform_3_f32(at.as_ref(), v.x, v.y, v.z);
                 let lit = |v: glam::Vec3, without: f32| if unlit { glam::Vec3::splat(without) } else { v };
-                three(&u.ambient, lit(light.ambient, 1.0));
+                three(&u.ambient, shines.filter(|_| unlit).unwrap_or(lit(light.ambient, 1.0)));
                 three(&u.sun_col, lit(light.sun_col, 0.0));
                 three(&u.point_col, lit(light.point_col, 0.0));
                 // What is added fades to nothing in the fog, and the picture under it has the
@@ -229,7 +236,7 @@ impl Renderer {
         self.packed.forget();
         self.packed.light = *light;
         for given in self.packed.given.iter_mut().flatten() {
-            given.mood = (false, false);
+            given.mood = (false, false, 0);
         }
         for (program, u) in &self.packed_programs {
             unsafe { crate::set_frame(&self.gl, *program, u, viewproj, camera, light) };

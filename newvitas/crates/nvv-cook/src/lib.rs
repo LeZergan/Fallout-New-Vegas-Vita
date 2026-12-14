@@ -9,6 +9,7 @@ pub mod shared;
 pub mod collision;
 
 use bake::{Batches, Ground, Key, Vertex};
+use nvv_cooked::emittance::Source;
 use nvv_cooked::{AlphaKind, CookedCell, Tier};
 use nvv_esm::typed::Placement;
 use nvv_esm::{SceneCell, Store};
@@ -208,6 +209,8 @@ struct Common {
     collision_models: Memo<String, Option<Arc<collision::ModelTris>>>,
     /// Model path → how its collision counts for loose objects (`nvv_cooked::loose`).
     body_counts: Memo<String, nvv_cooked::loose::Bodies>,
+    /// [`Cooker::emittance_sources`].
+    emittance: Memo<(), Arc<(Vec<Source>, HashMap<u32, u16>)>>,
 }
 
 /// Editor marker meshes the game never shows (XMarker, XMarkerHeading, COCMarkerHeading,
@@ -397,6 +400,34 @@ impl<'a> Cooker<'a> {
             }
             name
         })
+    }
+
+    /// The game's emittance sources (`nvv_cooked::emittance`), the same in every cook of the
+    /// same plugins: its lights and the regions with weathers, by their number.
+    fn emittance_sources(&self) -> Arc<(Vec<Source>, HashMap<u32, u16>)> {
+        self.common.emittance.get((), || {
+            let mut ids: Vec<u32> = self.store.of_type(b"LIGH").chain(self.store.of_type(b"REGN")).map(|l| l.form_id).collect();
+            ids.sort();
+            ids.dedup();
+            let mut all = (Vec::new(), HashMap::new());
+            for id in ids {
+                let Ok(Some(r)) = self.store.get(id) else { continue };
+                let source = match nvv_esm::typed::light(&r) {
+                    Some(l) => Some(Source::Light(l.color.map(|c| c as f32 / 255.0 * l.fade.max(0.0)))),
+                    None => Source::region(&nvv_esm::typed::region_weathers(&r, &self.store.remapper(r.plugin))),
+                };
+                if let (Some(s), true) = (source, all.0.len() < u16::MAX as usize) {
+                    all.0.push(s);
+                    all.1.insert(id, all.0.len() as u16);
+                }
+            }
+            Arc::new(all)
+        })
+    }
+
+    /// The number of the source a reference names, 0 for none.
+    fn emit_source(&self, emittance: u32) -> u16 {
+        if emittance == 0 { 0 } else { self.emittance_sources().1.get(&emittance).copied().unwrap_or(0) }
     }
 
     /// The texture of the light `part` gives off by itself (`relief::glow`), to be added to
@@ -682,10 +713,11 @@ impl<'a> Cooker<'a> {
                         _ => v,
                     }
                 };
-                let key = Key::new(chunk, tex, alpha, aref, tier).two_sided(part.two_sided).unlit(part.unlit);
+                let emit = if part.external_emittance { self.emit_source(p.emittance) } else { 0 };
+                let key = Key::new(chunk, tex, alpha, aref, tier).two_sided(part.two_sided).unlit(part.unlit).emit(if part.unlit { emit } else { 0 });
                 if let Some(name) = self.glow_texture(part, (alpha == AlphaKind::Test).then_some(aref), repeat_length(part) * p.scale.abs()) {
                     let tex = tex_slot(Some(name));
-                    batches.add(Key::new(chunk, tex, AlphaKind::Add, 0, tier).two_sided(part.two_sided).unlit(true), part.positions.len(), |i| vertex_of(part, i, &xf, origin), &part.indices, ground.as_ref());
+                    batches.add(Key::new(chunk, tex, AlphaKind::Add, 0, tier).two_sided(part.two_sided).unlit(true).emit(emit), part.positions.len(), |i| vertex_of(part, i, &xf, origin), &part.indices, ground.as_ref());
                     self.stats.glowing += 1;
                 }
                 if alpha == AlphaKind::Test {
@@ -1009,6 +1041,7 @@ impl<'a> Cooker<'a> {
         let dir = self.out.join("sky");
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("sky.txt"), sky.write())?;
+        std::fs::write(self.out.join(nvv_cooked::emittance::FILE), nvv_cooked::emittance::write(&self.emittance_sources().0))?;
 
         // Domes: model space as stored (about 500 units across), drawn around the camera.
         let mut batches = Batches::default();
@@ -1792,7 +1825,7 @@ fn marker_type(r: &nvv_esm::RecordData) -> u8 {
 }
 
 /// GMSTs the interface shows (the install's own language).
-pub const UI_STRINGS: [&str; 25] = [
+pub const UI_STRINGS: [&str; 53] = [
     "sTargetTypeOpenDoor",
     "sTargetTypeTalk",
     "sTargetTypeTake",
@@ -1826,13 +1859,117 @@ pub const UI_STRINGS: [&str; 25] = [
     "sMadeAt",
     "sSkillRequirement",
     "sIngredients",
+    // The prompts under the crosshair, a lock's levels, an item's figures, and the race
+    // menu's words.
+    "sSteal",
+    "sLocked",
+    "sTargetTypeSit",
+    "sTargetTypeSleep",
+    "sDisarmMine",
+    "sLockLevelNameVeryEasy",
+    "sLockLevelNameEasy",
+    "sLockLevelNameAverage",
+    "sLockLevelNameHard",
+    "sLockLevelNameVeryHard",
+    "sLockLevelNameImpossible",
+    "sInventoryWeightUpper",
+    "sInventoryValue",
+    "sSexMale",
+    "sSexFemale",
+    "sRace",
+    "sFace",
+    "sHair",
+    "sEyes",
+    "sShape",
+    "sTone",
+    "sAge",
+    "sDone",
+    "sBack",
+    "sNext",
+    "sRandom",
+    "sReset",
+    "sName",
 ];
 
 /// The same strings' built-in values, used when no plugin has the GMST: the English game keeps
 /// its interface defaults in the executable and only translated installs override them in
 /// the master [observed: the English FalloutNV.esm has none of these six GMSTs, the Spanish
 /// one had all of them].
-pub const UI_DEFAULTS: [&str; 25] = [
+/// The race menu's words, GMSTs and what stands for one that only the executable has (the
+/// English game's; New Vitas's own words) [the settings RaceSexMenu::_Create 0x007acb60 and
+/// AddFaceSliders 0x007afaf0 read].
+pub const RACE_STRINGS: [(&str, &str); 68] = [
+    ("sMale", "Male"),
+    ("sFemale", "Female"),
+    ("sBald", "Bald"),
+    ("sYes", "Yes"),
+    ("sNo", "No"),
+    ("sRSMSex", "Sex"),
+    ("sRSMRace", "Race"),
+    ("sRSMFace", "Face"),
+    ("sRSMHair", "Hair"),
+    ("sRSMPreset", "Preset:"),
+    ("sRSMCustom", "Custom"),
+    ("sRSMCustomize", "Customize"),
+    ("sRSMRandomize", "Randomize"),
+    ("sRSMAge", "Age"),
+    ("sRSMHairStyle", "Hair Style"),
+    ("sRSMHairColor", "Hair Color"),
+    ("sRSMFacialHair", "Facial Hair"),
+    ("sRSMEyeColor", "Eye Color"),
+    ("sRSMEyeSockets", "Eye Sockets"),
+    ("sRSMGeneral", "General"),
+    ("sRSMConfirmDone", "Are you happy with"),
+    ("sRSMCharacter", "this character"),
+    ("sRSMRedAbbrev", "R"),
+    ("sRSMGreenAbbrev", "G"),
+    ("sRSMBlueAbbrev", "B"),
+    ("sForehead", "Forehead"),
+    ("sBrow", "Brow"),
+    ("sNose", "Nose"),
+    ("sMouth", "Mouth"),
+    ("sCheeks", "Cheeks"),
+    ("sJaw", "Jaw"),
+    ("sChin", "Chin"),
+    ("sBeard", "Beard"),
+    ("sEyebrows", "Eyebrows"),
+    ("sEyeliner", "Eyeliner"),
+    ("sLips", "Lips"),
+    ("sRSMShapeOption01", "Higher/Lower"),
+    ("sRSMShapeOption02", "Inner Up/Down"),
+    ("sRSMShapeOption03", "Outer Up/Down"),
+    ("sRSMShapeOption04", "Lower/Higher"),
+    ("sRSMShapeOption05", "Flat/Pronounced"),
+    ("sRSMShapeOption06", "Thin/Wide"),
+    ("sRSMShapeOption07", "Concave/Convex"),
+    ("sRSMShapeOption09", "Forward/Back"),
+    ("sRSMShapeOption10", "Out/In"),
+    ("sRSMShapeOption11", "Retracted/Jutting"),
+    ("sRSMShapeOption12", "Shallow/Deep"),
+    ("sRSMShapeOption13", "Small/Large"),
+    ("sRSMShapeOption14", "Tall/Short"),
+    ("sRSMShapeOption15", "Wide/Thin"),
+    ("sRSMShapeOption16", "Down/Up"),
+    ("sRSMShapeOption19", "Together/Apart"),
+    ("sRSMShapeOption22", "Heavy/Light"),
+    ("sRSMShapeOption27", "Tilt Forward/Back"),
+    ("sRSMShapeOption30", "Slope High/Low"),
+    ("sRSMShapeOption36", "Large/Small"),
+    ("sRSMShapeOption40", "Underbite/Overbite"),
+    ("sRSMShapeOption42", "Bridge Depth"),
+    ("sRSMShapeOption45", "Flat/Pointed"),
+    ("sRSMShapeOption46", "Nostril Tilt"),
+    ("sRSMShapeOption48", "Nostrils Wide/Thin"),
+    ("sRSMShapeOption50", "Sellion Height"),
+    ("sRSMShapeOption54", "Short/Long"),
+    ("sRSMToneOption01", "Brightness"),
+    ("sRSMToneOption06", "Moustache"),
+    ("sRSMToneOption24", "Shade"),
+    ("sRSMToneOption25", "Blue Tint"),
+    ("sRSMToneOption26", "Yellow Tint"),
+];
+
+pub const UI_DEFAULTS: [&str; 53] = [
     "Open",
     "Talk",
     "Take",
@@ -1858,9 +1995,62 @@ pub const UI_DEFAULTS: [&str; 25] = [
     "Made At",
     "Skill",
     "Ingredients",
+    "Steal",
+    "Locked",
+    "Sit",
+    "Sleep",
+    "Disarm",
+    "Very Easy",
+    "Easy",
+    "Average",
+    "Hard",
+    "Very Hard",
+    "Requires Key",
+    "WG",
+    "VAL",
+    "Male",
+    "Female",
+    "Race",
+    "Face",
+    "Hair",
+    "Eyes",
+    "Shape",
+    "Tone",
+    "Age",
+    "Done",
+    "Back",
+    "Next",
+    "Random",
+    "Reset",
+    "Name",
+];
+
+/// The fonts `Fallout_default.ini` names in the original game, for a copy whose own list is
+/// missing or names files that are not there.
+const ORIGINAL_FONTS: &[(u32, &str)] = &[
+    (1, "glow_monofonto_large"),
+    (2, "monofonto_large"),
+    (3, "glow_monofonto_medium"),
+    (4, "monofonto_verylarge02_dialogs2"),
+    (5, "fixedsys_comp_uniform_width"),
+    (6, "glow_monofonto_vl_dialogs"),
+    (7, "baked-in_monofonto_large"),
+    (8, "glow_futura_caps_large"),
+    (9, "nvfont_test"),
 ];
 
 impl<'a> Cooker<'a> {
+    /// A font and its picture: the one the font file itself names [NVForever fonts.md §2.2:
+    /// a translation's may be called otherwise than the font], else the one called after it.
+    fn font_files(&mut self, fnt: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+        let fnt = fnt.trim().to_ascii_lowercase().replace('/', "\\");
+        let bytes = self.vfs.read(&fnt)?;
+        let named = fnv_font::Font::parse(&bytes).ok()?.tex_path();
+        let guessed = fnt.trim_end_matches(".fnt").to_string() + "_0_lod_a.tex";
+        let tex = [named, guessed].into_iter().find_map(|t| self.vfs.read(&t).filter(|b| fnv_font::Tex::parse(b).is_ok()))?;
+        Some((bytes, tex))
+    }
+
     /// Writes `ui/`: the nine interface fonts (`font<n>.fnt` and its `.tex` picture, as the
     /// game's `Fallout_default.ini` `sFontFile_<n>` names them) and `strings.txt` (`key=value`:
     /// the GMSTs of [`UI_STRINGS`] and `world` = the worldspace's FULL name).
@@ -1868,11 +2058,17 @@ impl<'a> Cooker<'a> {
         let dir = self.out.join("ui");
         std::fs::create_dir_all(dir.join("fonts"))?;
         let mut fonts = 0;
-        for (n, fnt) in font_files {
-            let fnt = fnt.to_ascii_lowercase().replace('/', "\\");
-            let Some(bytes) = self.vfs.read(&fnt) else { continue };
-            let tex = fnt.trim_end_matches(".fnt").to_string() + "_0_lod_a.tex";
-            let Some(tex_bytes) = self.vfs.read(&tex) else { continue };
+        // The copy's own font, else the original game's: a menu whose font is missing shows
+        // no text at all (New Vitas issue 11, a Polish copy's empty Pip-Boy).
+        let numbers: std::collections::BTreeSet<u32> = font_files.iter().map(|(n, _)| *n).chain(ORIGINAL_FONTS.iter().map(|(n, _)| *n)).collect();
+        for n in numbers {
+            let own = font_files.iter().rev().find(|(k, _)| *k == n).map(|(_, f)| f.clone());
+            let original = ORIGINAL_FONTS.iter().find(|(k, _)| *k == n).map(|(_, f)| format!("textures\\fonts\\{f}.fnt"));
+            let found = own.into_iter().chain(original).find_map(|f| self.font_files(&f));
+            let Some((bytes, tex_bytes)) = found else {
+                println!("  ui: font {n} is not in this copy of the game (its file or its picture)");
+                continue;
+            };
             std::fs::write(dir.join("fonts").join(format!("font{n}.fnt")), bytes)?;
             std::fs::write(dir.join("fonts").join(format!("font{n}.tex")), tex_bytes)?;
             fonts += 1;
@@ -1883,7 +2079,7 @@ impl<'a> Cooker<'a> {
         for loc in self.store.of_type(b"GMST").collect::<Vec<_>>() {
             let Ok(r) = self.store.read(&loc) else { continue };
             let Some(ed) = r.edid() else { continue };
-            if UI_STRINGS.contains(&ed.as_str()) {
+            if UI_STRINGS.contains(&ed.as_str()) || RACE_STRINGS.iter().any(|(k, _)| *k == ed) {
                 if let Some(v) = r.find(b"DATA") {
                     found.insert(ed, text_of(v));
                 }
@@ -1892,6 +2088,9 @@ impl<'a> Cooker<'a> {
         let mut lines = String::new();
         for (key, default) in UI_STRINGS.iter().zip(UI_DEFAULTS) {
             lines += &format!("{key}={}\n", found.get(*key).map_or(default, |v| v.as_str()));
+        }
+        for (key, default) in RACE_STRINGS {
+            lines += &format!("{key}={}\n", found.get(key).map_or(default, |v| v.as_str()));
         }
         if let Some(w) = self.store.get(world)? {
             if let Some(full) = w.find(b"FULL") {

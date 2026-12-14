@@ -672,6 +672,67 @@ impl ActorSet {
         a
     }
 
+    /// Draws actor `i`, as it was last shown, into the next shadow map: seen from
+    /// `light_at(its middle)`. The view it was drawn with; None when there is nothing to cast
+    /// (not shown yet, see-through, nothing loaded, no map left).
+    pub fn cast_shadow(&mut self, r: &mut Renderer, i: usize, light_at: &dyn Fn(Vec3) -> Vec3) -> Option<crate::shadows::View> {
+        if !r.shadows.as_ref()?.room() || self.hidden.contains(&i) || self.opacity.get(&i).is_some_and(|&o| o < 1.0) {
+            return None;
+        }
+        let p = self.placed.get(i)?.clone();
+        let st = self.states[i];
+        let sk = self.skeleton(&p.skeleton)?;
+        let local = self.shown.get(&i).map(|(_, l)| l).filter(|l| l.len() == sk.parents.len())?;
+        let mut world = compose(&sk, local);
+        let rag = self.ragdoll.get(&i);
+        let world_m = state_matrix(&p, &if rag.is_some() { ActorState { fall: 0.0, ..st } } else { st });
+        let world_m = self.adjust.get(&i).map_or(world_m, |a| world_m * *a);
+        if let Some(rag) = rag {
+            apply_ragdoll(&sk, &mut world, rag, &world_m);
+        }
+        let names = self.layers.get(&i).map_or_else(|| vec![p.model.clone()], |l| l.models.clone());
+        let models: Vec<Rc<ModelRt>> = names.iter().filter_map(|n| self.models.get(n).cloned().flatten()).collect();
+        let held = self.held.get(&i).filter(|_| !st.dead).and_then(|n| Some((self.models.get(n).cloned().flatten()?, *world.get(sk.weapon_bone?)?)));
+        // The body's middle and reach, from where its bones are.
+        let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+        for m in &models {
+            for &b in &m.palette {
+                if let Some(w) = world.get(b) {
+                    let at = world_m.transform_point3(w.translation.into());
+                    (lo, hi) = (lo.min(at), hi.max(at));
+                }
+            }
+        }
+        if lo.x > hi.x {
+            return None;
+        }
+        let own = models.iter().map(|m| m.radius).fold(0.0, f32::max) * p.scale.abs();
+        // A one-bone model (a robot's turret) is no bigger than its own bound.
+        let reach = ((hi - lo).length() * 0.5 + 14.0 * p.scale.abs()).max(if models.iter().all(|m| m.palette.len() < 4) { own } else { 0.0 });
+        let centre = (lo + hi) * 0.5;
+        let view = crate::shadows::View::new(centre, reach.clamp(10.0, 256.0), light_at(centre));
+        let mut sh = r.shadows.take()?;
+        sh.begin(r, &view);
+        unsafe {
+            begin(r);
+            let rows = |m: &[Mat4]| -> Vec<f32> { m.iter().flat_map(|m| (0..3).flat_map(move |k| m.row(k).to_array())).collect() };
+            for m in &models {
+                let pal: Vec<Mat4> = m.palette.iter().map(|&b| world_m * Mat4::from(world.get(b).copied().unwrap_or(Affine3A::IDENTITY) * sk.inv_bind_world.get(b).copied().unwrap_or(Affine3A::IDENTITY))).collect();
+                sh.bones(r, &rows(&pal));
+                let cuts = self.cut.get(&i).and_then(|c| c.get(names.first()?));
+                shadow_model(r, &sh, m, cuts);
+            }
+            if let Some((m, bone)) = &held {
+                sh.bones(r, &rows(&[world_m * Mat4::from(*bone)]));
+                shadow_model(r, &sh, m, None);
+            }
+            finish(r);
+        }
+        sh.finish(r);
+        r.shadows = Some(sh);
+        Some(view)
+    }
+
     /// Every bone of actor `i` in the world as it is drawn now (where a ragdoll starts) and
     /// its skeleton's file name.
     pub fn bones_world(&mut self, i: usize) -> Option<(String, Vec<Mat4>)> {
@@ -1207,6 +1268,11 @@ impl ActorSet {
         seconds: f32,
         spawn: &dyn Fn(Box<dyn FnOnce() + Send>),
     ) {
+        // The shadows on the world drawn so far, before the people.
+        if let Some(mut sh) = r.shadows.take() {
+            sh.draw(r, viewproj, camera, light);
+            r.shadows = Some(sh);
+        }
         self.collect(r);
         self.stats.drawn = 0;
         self.stats.triangles = 0;
@@ -1875,6 +1941,26 @@ unsafe fn finish(r: &mut Renderer) {
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_model(r: &mut Renderer, programs: &[(glow::Program, Uniforms); 2], m: &ModelRt, pal: &[f32], viewproj: &Mat4, world_m: &Mat4, camera: Vec3, light: &Lighting, tex_override: Option<glow::Texture>, face: Option<&[(usize, GpuPart)]>) -> u64 {
     draw_model_skin(r, programs, m, pal, viewproj, world_m, camera, light, tex_override, &SkinLook::default(), face, [None; 2], None)
+}
+
+/// The solid parts of a model into a shadow map (glass, glows and the like cast none).
+unsafe fn shadow_model(r: &mut Renderer, sh: &crate::shadows::Shadows, m: &ModelRt, cuts: Option<&CutSet>) {
+    use glow::HasContext;
+    if m.additive {
+        return;
+    }
+    for (k, part) in m.batches.iter().enumerate() {
+        if part.alpha.blended() || cuts.is_some_and(|c| m.file_index.get(k).is_some_and(|f| c.hide.contains(f))) {
+            continue;
+        }
+        sh.hole(r, if let Alpha::Test(t) = part.alpha { t as f32 / 255.0 } else { 0.0 });
+        let tex = part.texture.map_or(r.textures.white(), |i| r.textures.get(i));
+        r.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        crate::bind_part(&r.gl, part);
+        r.gl.draw_elements(glow::TRIANGLES, part.index_count, part.index_type, 0);
+        r.stats.draws += 1;
+        r.stats.triangles += part.triangles() as u64;
+    }
 }
 
 #[derive(Default)]

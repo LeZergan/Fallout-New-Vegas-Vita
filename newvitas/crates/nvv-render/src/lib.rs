@@ -10,11 +10,13 @@ pub mod cooked;
 pub mod packed;
 pub mod gxm_tex;
 pub mod scene;
+pub mod shadows;
 pub mod sky;
 pub mod water;
 pub mod actors;
 pub mod lamps;
 pub mod pipboy;
+pub mod reflectron;
 pub mod firstperson;
 pub mod thirdperson;
 pub mod ui;
@@ -338,11 +340,15 @@ pub struct Renderer {
     current: usize,
     /// false sends every part through the cutout program (the old single shader), to compare.
     pub split_alpha: bool,
+    /// What lights and regions make of the glows that name them, at the hour.
+    pub emittance: nvv_cooked::emittance::Emittance,
     sky: (glow::Program, SkyUniforms),
     /// The frame's.
     sky_grade: [f32; 12],
     /// Shared compiled skinning shader programs (plain, cutout) reused by actor rigs/models.
     pub(crate) actor_programs: Option<[(glow::Program, actors::Uniforms); 2]>,
+    /// The actors' shadows (None: not drawn).
+    pub shadows: Option<Box<shadows::Shadows>>,
     /// Built for vitaGL (shader prelude, texture path).
     pub(crate) vita: bool,
     pub textures: texture::TextureCache,
@@ -371,7 +377,7 @@ impl Renderer {
                 textures.gxm_direct = true; // full DXT mip chains through gxm_tex
                 textures.budget_bytes = 38 * 1024 * 1024;
             }
-            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, split_alpha: true, sky, sky_grade: NO_GRADE, actor_programs: None, vita, textures, stats: FrameStats::default() })
+            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, shadows: None, vita, textures, stats: FrameStats::default() })
         }
     }
 
@@ -463,6 +469,50 @@ impl Renderer {
             gl.enable_vertex_attrib_array(ATTR_NRM);
             gl.enable_vertex_attrib_array(ATTR_UV);
             gl.enable_vertex_attrib_array(ATTR_COL);
+        }
+    }
+
+    /// Draws models over what is on the screen with a camera of their own (the race menu's
+    /// machine): their own depth, the colours kept. Then [`Renderer::draw`] and
+    /// [`Renderer::end`].
+    pub fn begin_over(&mut self, viewproj: &Mat4, camera: Vec3, light: &Lighting) {
+        self.begin_overlay();
+        let gl = &self.gl;
+        unsafe {
+            for (program, u) in &self.programs {
+                set_frame(gl, *program, u, viewproj, camera, light);
+            }
+            gl.use_program(Some(self.programs[0].0));
+        }
+        self.current = 0;
+    }
+
+    /// The part of the screen drawn to (x, y from the top, width, height, in pixels of a
+    /// `height`-high picture whose width is the viewport's share of it), cleared to `clear`;
+    /// [`Renderer::end_window`] gives the whole screen back.
+    pub fn begin_window(&mut self, rect: [f32; 4], canvas: [f32; 2], clear: [f32; 4]) -> [i32; 4] {
+        self.leave_packed();
+        let gl = &self.gl;
+        unsafe {
+            let mut v = [0i32; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut v);
+            let (kx, ky) = (v[2] as f32 / canvas[0], v[3] as f32 / canvas[1]);
+            let w = [v[0] + (rect[0] * kx).round() as i32, v[1] + ((canvas[1] - rect[1] - rect[3]) * ky).round() as i32, (rect[2] * kx).round() as i32, (rect[3] * ky).round() as i32];
+            gl.viewport(w[0], w[1], w[2], w[3]);
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(w[0], w[1], w[2], w[3]);
+            gl.depth_mask(true);
+            gl.clear_color(clear[0], clear[1], clear[2], clear[3]);
+            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            v
+        }
+    }
+
+    pub fn end_window(&mut self, whole: [i32; 4]) {
+        self.leave_packed();
+        unsafe {
+            self.gl.disable(glow::SCISSOR_TEST);
+            self.gl.viewport(whole[0], whole[1], whole[2], whole[3]);
         }
     }
 

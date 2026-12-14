@@ -336,6 +336,11 @@ impl PlayerBody {
         }
     }
 
+    /// The body's shadow (`ActorSet::cast_shadow`).
+    pub fn cast_shadow(&mut self, r: &mut Renderer, light_at: &dyn Fn(Vec3) -> Vec3) -> Option<crate::shadows::View> {
+        self.set.cast_shadow(r, 0, light_at)
+    }
+
     /// Draws the body in the world.
     pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, planes: &[Vec4; 6], camera: Vec3, light: &Lighting) {
         self.set.draw(r, PLACE, viewproj, planes, camera, light, self.clock, &|_| {});

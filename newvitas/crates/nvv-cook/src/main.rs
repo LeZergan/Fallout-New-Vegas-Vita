@@ -155,7 +155,9 @@ fn main() {
     }
     if ui {
         // The game's own font list: `sFontFile_<n>` in Fallout_default.ini next to Data.
-        let ini = std::fs::read_to_string(data.join("..").join("Fallout_default.ini")).unwrap_or_default();
+        let ini = std::fs::read(data.join("..").join("Fallout_default.ini")).unwrap_or_default();
+        // A translated copy's comments are in its own code page, not UTF-8.
+        let ini = String::from_utf8_lossy(&ini);
         let fonts: Vec<(u32, String)> = ini
             .lines()
             .filter_map(|l| {

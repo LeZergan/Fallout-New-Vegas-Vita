@@ -11,6 +11,8 @@ flags=(NO_DEBUG=1 HAVE_SHADER_CACHE=1 HAVE_VERTEX_LAYOUT_CACHE=1)
 mkdir -p "$out/build"
 cp -r "$src/source" "$src/Makefile" "$out/build/"
 grep -rq "vglForceAllocAligned" "$src/source" || cp "$here/vitagl/nvv_alloc.c" "$out/build/source/"
+# Uniforms of frames still being drawn are never overwritten (see the patch).
+patch --batch --forward -p1 -d "$out/build" < "$here/vitagl/uniform_ring.patch"
 # An older vitashark has no shader association path; the game never sets one.
 if ! grep -q "shark_set_shader_association_path" "$VITASDK/arm-vita-eabi/include/vitashark.h"; then
     echo 'void shark_set_shader_association_path(const char *path) { (void)path; }' > "$out/build/source/nvv_shark.c"

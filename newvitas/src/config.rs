@@ -176,6 +176,8 @@ pub fn choose_profile(profile: Option<&str>) -> std::io::Result<()> {
 /// (150-500) to 1.8x this. 3,500 cut the worst view at Goodsprings from 461k to 307k triangles
 /// with 0.11% of the pixels changed (what goes is hidden behind houses and hills).
 pub const SMALL_DISTANCE: f32 = 3500.0;
+/// The shadows of people and creatures (`nvv_render::shadows`).
+pub const ACTOR_SHADOWS: bool = true;
 /// Main-thread time per frame for streamed cells' GPU uploads.
 pub const UPLOAD_BUDGET_MS: f32 = 4.0;
 

@@ -76,6 +76,8 @@ pub struct HudArt {
     pub crosshair: Option<usize>,
     /// The crosshair over something the player can use (`[> <]`), from the atlas.
     pub crosshair_filled: Option<usize>,
+    /// The double line with a stem over an item's weight and value in the prompt.
+    info_divider: Option<usize>,
     pause: Option<usize>,
     wait_meter: Option<usize>,
     /// The container, barter and quantity menus' pictures: the headings' arrows, the caps
@@ -150,6 +152,7 @@ impl HudArt {
             rad_bracket: load("rad_bracket.dds"),
             rad_pointer: load("rad_pointer.dds"),
             crosshair_filled: load_piece(r, &dir, "crosshair_filled"),
+            info_divider: load_piece(r, &dir, "info_divider"),
             message_bracket: load_piece(r, &dir, "message_bracket"),
             message_icon: load_piece(r, &dir, "message_icon"),
             achievement_icon: load_achievement_icon(r),
@@ -689,6 +692,56 @@ fn draw_enemy(ui: &mut Ui, art: &HudArt, e: &EnemyBar, a: f32) {
     }
     let mid = x0 + (inner.0 + inner.1) * 0.5;
     ui.text(FONT, px(mid), px(y0 + 53.0) - ui.baseline(FONT, UNIT), UNIT, c(1.0), Align::Center, &e.name);
+}
+
+/// The prompt under the crosshair: what the player can do with the thing there.
+pub struct Prompt {
+    /// The action ("Talk"), with the pad's button before it; empty: the name alone.
+    pub verb: String,
+    pub name: String,
+    /// An item's weight and value.
+    pub figures: Option<(f32, i32)>,
+    /// Someone else's: in the crime colour.
+    pub crime: bool,
+}
+
+/// Draws the prompt where the original has it, low on the view: the action's line 326.5
+/// units under the view's middle and the name's 40 lower, in font 7, their middles 3 units
+/// left and 1 right of the view's, the button ending 11 units before the action; for an
+/// item the double line and its weight and value under that [NVForever reticle.md §3:
+/// measured on the original's screens, `engine/nvf-play/src/reticle.rs`].
+pub fn draw_prompt(ui: &mut Ui, art: &HudArt, p: &Prompt) {
+    let col = if p.crime { HUD_ALT } else { AMBER };
+    let (cx, cy) = (VIEW_W * 0.5, 480.0);
+    let line = |ui: &mut Ui, x: f32, base: f32, align: Align, t: &str| ui.text(FONT, px(x), px(base) - ui.baseline(FONT, UNIT), UNIT, col, align, t);
+    let base = cy + 326.5;
+    if !p.verb.is_empty() {
+        line(ui, cx - 3.0, base, Align::Center, &p.verb);
+        let half = ui.measure(FONT, UNIT, &p.verb) / UNIT * 0.5;
+        line(ui, cx - 3.0 - half - 11.0, base, Align::Right, "X)");
+    }
+    line(ui, cx + 1.0, base + 40.0, Align::Center, &p.name);
+    if let Some((weight, value)) = p.figures {
+        let top = base + 40.0 + 8.5;
+        let stem = cx - 4.0;
+        if let Some(t) = art.info_divider {
+            ui.image(t, px(stem - 160.5), px(top), px(512.0), px(128.0), [0.0, 0.0, 1.0, 1.0], col);
+        }
+        let (wg, val) = (ui.string("sInventoryWeightUpper").to_string(), ui.string("sInventoryValue").to_string());
+        let y = top + 50.5;
+        let weight = if weight > 0.0 { figure(weight) } else { "--".to_string() };
+        let value = if value > 0 { value.to_string() } else { "--".to_string() };
+        line(ui, stem - 145.0, y, Align::Left, &wg);
+        line(ui, stem - 21.0, y, Align::Right, &weight);
+        line(ui, stem + 9.5, y, Align::Left, &val);
+        line(ui, stem + 135.0, y, Align::Right, &value);
+    }
+}
+
+/// A weight without trailing zeros ("2", "0.5", "0.25").
+fn figure(v: f32) -> String {
+    let t = format!("{v:.2}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// Ticks `which` of a bar starting at (`x`, `y`) pixels.

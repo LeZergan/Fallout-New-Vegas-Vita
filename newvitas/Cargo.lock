@@ -1614,6 +1614,7 @@ dependencies = [
  "fnv-bsa",
  "fnv-collide",
  "fnv-dds",
+ "fnv-font",
  "fnv-nif",
  "meshopt",
  "nvv-cooked",

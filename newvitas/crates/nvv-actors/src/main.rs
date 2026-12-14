@@ -29,6 +29,7 @@ mod creator;
 mod destruct;
 mod firstperson;
 mod ragdoll;
+mod reflectron;
 mod scriptsounds;
 mod scopes;
 mod spawns;
@@ -374,7 +375,9 @@ impl Out {
         // The ending's slides (`textures\interface\...`) fill the screen: whole too.
         let slide = lower.contains("\\interface\\");
         // The hands in view all the time: 512 px.
-        let skip = if lower.contains("pipboy3000") || screen || slide { 0 } else if lower.ends_with("_1st.dds") { 1 } else { SKIP_MIPS };
+        // The Reflectron fills the screen: 1024 px.
+        let machine = lower.contains("\\terminals\\nv_reflectron");
+        let skip = if lower.contains("pipboy3000") || screen || slide || machine && width <= 1024 { 0 } else if machine { 1 } else if lower.ends_with("_1st.dds") { 1 } else { SKIP_MIPS };
         let name = bytes.and_then(|b| nvv_cook::whole_texture(&mut self.vfs, path, b)).and_then(|(out, side)| {
             let name = nvv_cook::hash_name(path);
             self.wanted.insert(name.clone(), side >> skip);

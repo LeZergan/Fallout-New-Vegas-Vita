@@ -4,12 +4,12 @@
 
 use nvv_audio::Volume;
 
-pub const ROWS: [Row; 23] = [
+pub const ROWS: [Row; 25] = [
     Row::Difficulty, Row::Hardcore, Row::TrueIronSights, Row::SaveOnTravel, Row::SaveOnWait, Row::SaveOnRest,
-    Row::Brightness, Row::HudColor, Row::PipColor, Row::HudOpacity, Row::Crosshair, Row::Subtitles, Row::DialogueSubtitles,
+    Row::Brightness, Row::HudColor, Row::PipColor, Row::PipText, Row::HudOpacity, Row::Crosshair, Row::Subtitles, Row::DialogueSubtitles,
     Row::Volume(Volume::Master), Row::Volume(Volume::Effects), Row::Volume(Volume::Footsteps),
     Row::Volume(Volume::Voice), Row::Volume(Volume::Music), Row::Volume(Volume::Radio),
-    Row::Look, Row::InvertY, Row::Gyro, Row::Ds4,
+    Row::Look, Row::InvertY, Row::Gyro, Row::FreeBody, Row::Ds4,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,12 +42,16 @@ pub enum Row {
     Look,
     InvertY,
     Gyro,
+    /// In the third person the body turns the way it walks, and the view goes round it.
+    FreeBody,
     /// A DualShock 4 (or 3) through a Bluetooth plugin (ds34vita, ds4vita): its L1/R1,
     /// L3/R3 read, and the pad's ports 0 and 1 both read.
     Ds4,
     Brightness,
     HudColor,
     PipColor,
+    /// The size of the names in the Pip-Boy's lists.
+    PipText,
     HudOpacity,
     Crosshair,
     Subtitles,
@@ -62,9 +66,9 @@ impl Row {
     pub fn group(self) -> Group {
         match self {
             Row::Difficulty | Row::Hardcore | Row::TrueIronSights | Row::SaveOnTravel | Row::SaveOnWait | Row::SaveOnRest => Group::Gameplay,
-            Row::Brightness | Row::HudColor | Row::PipColor | Row::HudOpacity | Row::Crosshair | Row::Subtitles | Row::DialogueSubtitles => Group::Display,
+            Row::Brightness | Row::HudColor | Row::PipColor | Row::PipText | Row::HudOpacity | Row::Crosshair | Row::Subtitles | Row::DialogueSubtitles => Group::Display,
             Row::Volume(_) => Group::Audio,
-            Row::Look | Row::InvertY | Row::Gyro | Row::Ds4 => Group::Controls,
+            Row::Look | Row::InvertY | Row::Gyro | Row::FreeBody | Row::Ds4 => Group::Controls,
         }
     }
 
@@ -76,10 +80,12 @@ impl Row {
             Row::Look => "Look Sensitivity",
             Row::InvertY => "Invert Y Axis",
             Row::Gyro => "Gyro Aiming",
+            Row::FreeBody => "360 Movement",
             Row::Ds4 => "DualShock 4 Controller",
             Row::Brightness => "Brightness",
             Row::HudColor => "HUD Color",
             Row::PipColor => "Pip-Boy Color",
+            Row::PipText => "Pip-Boy List Text",
             Row::HudOpacity => "HUD Opacity",
             Row::Crosshair => "Crosshair",
             Row::Subtitles => "General Subtitles",
@@ -96,6 +102,9 @@ const VOLUMES: [(&str, &str); Volume::ALL.len()] = [
     ("volume_master", "Master"), ("volume_effects", "Effects"), ("volume_footsteps", "Footsteps"),
     ("volume_voice", "Voice"), ("volume_music", "Music"), ("volume_radio", "Radio"),
 ];
+
+/// The sizes of the Pip-Boy's lists: name and share of the full size.
+pub const PIP_TEXTS: [(&str, f32); 3] = [("Large", 1.0), ("Medium", 0.8), ("Small", 0.65)];
 
 /// The HUD colours to choose from: name and colour (the first is the game's amber).
 pub const HUD_COLORS: [(&str, [f32; 3]); 5] = [
@@ -118,6 +127,8 @@ pub struct Settings {
     pub look: u8,
     pub invert_y: bool,
     pub gyro: bool,
+    /// [`Row::FreeBody`]; off by default, as the original.
+    pub free_body: bool,
     /// A DualShock 4 through a Bluetooth plugin ([`Row::Ds4`]); off by default.
     pub ds4: bool,
     /// The picture's brightness, 1 … 10, 5 as cooked [the original's Display page has a
@@ -127,6 +138,8 @@ pub struct Settings {
     pub hud_color: u8,
     /// Old settings use the HUD color until a separate Pip-Boy color is chosen.
     pub pip_color: Option<u8>,
+    /// Index into [`PIP_TEXTS`].
+    pub pip_text: u8,
     pub hud_opacity: u8,
     pub crosshair: bool,
     pub subtitles: bool,
@@ -140,7 +153,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, ds4: false, brightness: 5, hud_color: 0, pip_color: None,
+            difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, free_body: false, ds4: false, brightness: 5, hud_color: 0, pip_color: None, pip_text: 0,
             hud_opacity: 100, crosshair: true, subtitles: true, dialogue_subtitles: true,
             save_on_travel: true, save_on_wait: true, save_on_rest: true, volumes: [100; Volume::ALL.len()],
         }
@@ -171,6 +184,11 @@ impl Settings {
         HUD_COLORS[self.pip_index()].1
     }
 
+    /// The Pip-Boy's list text against its full size.
+    pub fn pip_text_scale(&self) -> f32 {
+        PIP_TEXTS[self.pip_text as usize % PIP_TEXTS.len()].1
+    }
+
     pub fn apply_audio(&self, mixer: &mut nvv_audio::Mixer) {
         for volume in Volume::ALL {
             mixer.set_volume(volume, self.volumes[volume as usize] as f32 * 0.01);
@@ -187,6 +205,8 @@ impl Settings {
             Row::Look => self.look.to_string(),
             Row::InvertY => on(self.invert_y),
             Row::Gyro => on(self.gyro),
+            Row::FreeBody => on(self.free_body),
+            Row::PipText => PIP_TEXTS[self.pip_text as usize % PIP_TEXTS.len()].0.to_string(),
             Row::Ds4 => on(self.ds4),
             Row::Brightness => self.brightness.to_string(),
             Row::HudColor => HUD_COLORS[self.hud_color as usize % HUD_COLORS.len()].0.to_string(),
@@ -211,6 +231,8 @@ impl Settings {
             Row::Look => self.look = (self.look as i32 + by).clamp(1, 10) as u8,
             Row::InvertY => self.invert_y = !self.invert_y,
             Row::Gyro => self.gyro = !self.gyro,
+            Row::FreeBody => self.free_body = !self.free_body,
+            Row::PipText => self.pip_text = (self.pip_text as i32 + by).rem_euclid(PIP_TEXTS.len() as i32) as u8,
             Row::Ds4 => self.ds4 = !self.ds4,
             Row::Brightness => self.brightness = (self.brightness as i32 + by).clamp(1, 10) as u8,
             Row::HudColor => self.hud_color = (self.hud_color as i32 + by).rem_euclid(HUD_COLORS.len() as i32) as u8,
@@ -234,6 +256,8 @@ impl Settings {
             ("look", self.look),
             ("invert_y", self.invert_y as u8),
             ("gyro", self.gyro as u8),
+            ("free_body", self.free_body as u8),
+            ("pip_text", self.pip_text),
             ("ds4", self.ds4 as u8),
             ("brightness", self.brightness),
             ("hud_color", self.hud_color),
@@ -266,6 +290,8 @@ impl Settings {
                 ("look", Some(n)) => s.look = n.clamp(1, 10),
                 ("invert_y", Some(n)) => s.invert_y = n != 0,
                 ("gyro", Some(n)) => s.gyro = n != 0,
+                ("free_body", Some(n)) => s.free_body = n != 0,
+                ("pip_text", Some(n)) => s.pip_text = n % PIP_TEXTS.len() as u8,
                 ("ds4", Some(n)) => s.ds4 = n != 0,
                 ("brightness", Some(n)) => s.brightness = n.clamp(1, 10),
                 ("hud_color", Some(n)) => s.hud_color = n % HUD_COLORS.len() as u8,

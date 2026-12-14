@@ -48,6 +48,9 @@ pub struct Part {
     /// Shows its texture (times its vertex colours) as it is, no light on it: a
     /// `BSShaderNoLightingProperty` (neon, signs, glows).
     pub unlit: bool,
+    /// A reference's emittance source colours its light (shader flag bit 29,
+    /// "External_Emittance" [documented: nif.xml]).
+    pub external_emittance: bool,
     /// The light it gives off by itself ([`glow`]).
     pub glow: Option<Glow>,
     /// BSSegmentedTriShape segments as triangle ranges (object LOD blocks: one cell each).
@@ -266,14 +269,22 @@ pub fn two_sided(dec: &Decoded, shape: &Struct) -> bool {
 /// Helper geometry the game does not draw: a shape whose properties hold neither a shader
 /// property nor a texture (bone display boxes, collision proxies, a Securitron screen's
 /// root strip that stuck out of Victor's face) [observed: NVForever nif.md "Helper geometry
-/// without a shader", 434 shapes with only a NiMaterialProperty].
+/// without a shader", 434 shapes with only a NiMaterialProperty]. Nor is a shape drawn that
+/// only bends what lies behind it (shader flag bit 15, "Refraction": the heat under a Mr.
+/// Handy, explosion shells), which showed as white chunks: no surface in the original either
+/// [NVForever explosion-effects.md section 7, `fnv_pbr::shape::refracts`].
 pub(crate) fn helper_shape(dec: &Decoded, shape: &Struct) -> bool {
     let props = shape.refs("properties").unwrap_or(&[]);
     if props.is_empty() {
         return false;
     }
     let shaded = props.iter().any(|&p| dec.is_a(p as usize, "BSShaderProperty"));
-    !shaded && material(dec, shape).0.is_none()
+    (!shaded && material(dec, shape).0.is_none()) || shader_flag(dec, shape, 15)
+}
+
+/// Whether a shape's shader property sets this bit of its BSShaderFlags.
+fn shader_flag(dec: &Decoded, shape: &Struct, bit: u32) -> bool {
+    shape.refs("properties").unwrap_or(&[]).iter().any(|&p| dec.is_a(p as usize, "BSShaderProperty") && dec.get(p).and_then(|s| s.int("shader_flags")).is_some_and(|f| f & 1 << bit != 0))
 }
 
 /// Parses a NIF and flattens its visible, unskinned shapes into model space.
@@ -390,7 +401,7 @@ pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
         } else {
             None
         };
-        model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, two_sided: two_sided(&dec, shape), unlit, glow: if unlit { None } else { glow(&dec, shape) }, segments });
+        model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, two_sided: two_sided(&dec, shape), unlit, external_emittance: shader_flag(&dec, shape, 29), glow: if unlit { None } else { glow(&dec, shape) }, segments });
     }
     if model.parts.is_empty() {
         model.min = [0.0; 3];
@@ -440,6 +451,9 @@ pub struct OverlayPart {
     pub alpha: Option<(u16, u8)>,
     /// NiMaterialProperty emissive colour and alpha (white, 1 without one).
     pub material: [f32; 4],
+    /// The vertex colours' alpha counts (shader flag bit 3, "Vertex_Alpha" [documented:
+    /// nif.xml]).
+    pub vertex_alpha: bool,
 }
 
 /// The shapes of an overlay model in the model's space, in the file's order.
@@ -505,6 +519,7 @@ pub fn extract_overlay(data: &[u8], schema: &Schema) -> Result<Vec<OverlayPart>,
             texture,
             alpha,
             material: mat,
+            vertex_alpha: shader_flag(&dec, shape, 3),
         });
     }
     Ok(out)

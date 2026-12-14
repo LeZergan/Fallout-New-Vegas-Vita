@@ -281,6 +281,12 @@ impl Ui {
         Some(Ok(Ui { fonts, strings, program: built.0, tex_loc: built.1, half_loc: built.3, vbo: built.2, batches: Vec::new(), tint: None, opacity: 1.0, screen_fx: None, screen_copy: None, buttons, button_wide, button_size: 1.0, cjk }))
     }
 
+    /// Font `n`, else the nearest there is: text in another font is better than none.
+    fn font(&self, n: u32) -> Option<&(fnv_font::Font, Option<usize>)> {
+        let usable = |k: &u32| self.fonts.get(k).filter(|f| f.1.is_some());
+        usable(&n).or_else(|| [3u32, 2, 1, 7, 6].iter().find_map(usable))
+    }
+
     pub fn font_count(&self) -> usize {
         self.fonts.len()
     }
@@ -472,7 +478,7 @@ impl Ui {
 
     /// The width of a text in font `font` at `scale`.
     pub fn measure(&self, font: u32, scale: f32, text: &str) -> f32 {
-        let Some((f, tex)) = self.fonts.get(&font) else { return 0.0 };
+        let Some((f, tex)) = self.font(font) else { return 0.0 };
         let words = |t: &str| t.chars().map(|c| Self::shape(self.cjk.as_ref(), f, *tex, c).0.advance()).sum::<f32>() * scale;
         if self.buttons.is_empty() {
             return words(text);
@@ -546,7 +552,7 @@ impl Ui {
     /// How far under the top [`Ui::text`] is given a line of `font` at `scale` stands its
     /// base (the line the letters sit on).
     pub fn baseline(&self, font: u32, scale: f32) -> f32 {
-        self.fonts.get(&font).map_or(0.0, |(f, _)| f.size * 0.8 * scale)
+        self.font(font).map_or(0.0, |(f, _)| f.size * 0.8 * scale)
     }
 
     /// A line of text with its top at `y`.
@@ -554,7 +560,7 @@ impl Ui {
         if !self.buttons.is_empty() && self.buttons.iter().any(|(h, _)| text.contains(h)) {
             return self.text_with_buttons(font, x, y, scale, color, align, text);
         }
-        let Some((f, tex)) = self.fonts.get(&font) else { return };
+        let Some((f, tex)) = self.font(font) else { return };
         let base = f.size * 0.8 * scale;
         let glyphs: Vec<(fnv_font::Glyph, Option<usize>)> = text.chars().map(|c| Self::shape(self.cjk.as_ref(), f, *tex, c)).collect();
         let width: f32 = glyphs.iter().map(|g| g.0.advance()).sum::<f32>() * scale;
@@ -577,7 +583,7 @@ impl Ui {
     /// little more than a capital (its own width for that height), centred on the capitals,
     /// in the text's colour.
     fn text_with_buttons(&mut self, font: u32, x: f32, y: f32, scale: f32, color: [f32; 4], align: Align, text: &str) {
-        let Some((f, _)) = self.fonts.get(&font) else { return };
+        let Some((f, _)) = self.font(font) else { return };
         let (size, base) = (f.size, f.size * 0.8 * scale);
         let side = button_side(size, scale) * self.button_size;
         let width = self.measure(font, scale, text);

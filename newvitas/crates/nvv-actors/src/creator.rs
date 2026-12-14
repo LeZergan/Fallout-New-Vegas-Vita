@@ -131,6 +131,7 @@ fn space_tag(s: fnv_actor::creator::Space) -> &'static str {
 }
 
 pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &mut crate::Out) -> String {
+    println!("{}", crate::reflectron::cook(out));
     let cat = Catalogue::build(actors, true);
     let ctl = out.vfs.read(fnv_actor::creator::CTL_PATH);
     let creator = fnv_actor::creator::Creator::build(actors, |_| ctl.clone());

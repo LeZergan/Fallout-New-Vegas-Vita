@@ -448,6 +448,8 @@ enum Hit {
 
 pub struct PipBoy {
     pub open: bool,
+    /// The list names' share of their full size (Settings, "Pip-Boy List Text"); 0: full.
+    pub list_text: f32,
     pub tab: Tab,
     /// The sub-tab picked in each tab.
     pub sub: [usize; 3],
@@ -530,7 +532,7 @@ impl PipBoy {
         }
         markers.sort_by(|a, b| a.name.cmp(&b.name));
         let found = vec![false; markers.len()];
-        PipBoy { open: false, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), perks: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, card: None, active_quest: None, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, local_view: None, world_view: None, drawn_view: [None; 2], art: Art::default(), hits: Vec::new() }
+        PipBoy { open: false, list_text: 1.0, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), perks: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, card: None, active_quest: None, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, local_view: None, world_view: None, drawn_view: [None; 2], art: Art::default(), hits: Vec::new() }
     }
 
     /// Marks the markers within [`DISCOVER`] of `pos` (horizontally) found; returns the
@@ -1229,6 +1231,11 @@ impl PipBoy {
         }
     }
 
+    /// The size of the lists' names.
+    fn list_size(&self) -> f32 {
+        BODY * if self.list_text > 0.0 { self.list_text } else { 1.0 }
+    }
+
     /// A list of rows (name, value) with the picked one highlighted; touchable.
     fn list_page(&mut self, ui: &mut Ui, rows: &[(String, String)]) {
         let sel = self.sel.min(rows.len().saturating_sub(1));
@@ -1238,10 +1245,13 @@ impl PipBoy {
             if k == sel {
                 highlight(ui, 60.0, y - 4.0, 520.0, ROW_H - 4.0);
             }
-            ui.text(3, 75.0, y, BODY, AMBER, Align::Left, name);
-            ui.text(3, 565.0, y, BODY, AMBER, Align::Right, value);
+            let full = self.list_size();
+            ui.text(3, 565.0, y + (BODY - full) * 10.0, full, AMBER, Align::Right, value);
+            let (n, ns) = fitted_name(ui, name, 475.0 - ui.measure(3, full, value), full);
+            ui.text(3, 75.0, y + (BODY - ns) * 10.0, ns, AMBER, Align::Left, &n);
             self.hits.push(([60.0, y - 4.0, 845.0, ROW_H], Hit::Row(k)));
-        }        scroll_arrows(ui, start, rows.len());
+        }
+        scroll_arrows(ui, start, rows.len());
     }
 
     /// The ITEMS list: the names (cut to the list's width), the filled square of what is
@@ -1258,16 +1268,11 @@ impl PipBoy {
             if *worn {
                 ui.rect(68.0, y + 12.0, 18.0, 18.0, AMBER);
             }
-            let mut shown = name.clone();
-            if ui.measure(3, BODY, &shown) > room {
-                while !shown.is_empty() && ui.measure(3, BODY, &format!("{shown}...")) > room {
-                    shown.pop();
-                }
-                shown = format!("{}...", shown.trim_end());
-            }
-            ui.text(3, 95.0, y, BODY, AMBER, Align::Left, &shown);
+            let (shown, s) = fitted_name(ui, name, room, self.list_size());
+            ui.text(3, 95.0, y + (BODY - s) * 10.0, s, AMBER, Align::Left, &shown);
             self.hits.push(([60.0, y - 4.0, 845.0, ROW_H], Hit::Row(k)));
-        }        scroll_arrows(ui, start, rows.len());
+        }
+        scroll_arrows(ui, start, rows.len());
     }
 
     /// The selected item's picture (the game's `IM_ItemIcon`, the top of the right half)
@@ -1961,6 +1966,33 @@ fn effects_view(ui: &mut Ui, sp: &StatusPage) {
     }
 }
 
+/// An item's name within `room`: smaller down to three fifths of the lists' full size, then
+/// cut, but with its count kept ("Sunset Sarsap... (12)"): how many there are was cut off
+/// with the long names (New Vitas issue 14).
+fn fitted_name(ui: &Ui, text: &str, room: f32, scale: f32) -> (String, f32) {
+    let wide = ui.measure(3, scale, text);
+    if wide <= room {
+        return (text.to_string(), scale);
+    }
+    let s = (scale * room / wide.max(1.0)).max(BODY * 0.6).min(scale);
+    (cut_name(text, |t| ui.measure(3, s, t) <= room), s)
+}
+
+/// `text` cut in its name until it `fits`, its count in brackets at the end kept.
+fn cut_name(text: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(text) {
+        return text.to_string();
+    }
+    let at = text.rfind(" (").filter(|&i| text.ends_with(')') && text[i + 2..text.len() - 1].chars().all(|c| c.is_ascii_digit()));
+    let (name, count) = text.split_at(at.unwrap_or(text.len()));
+    let mut name = name.to_string();
+    let whole = |n: &str| format!("{}...{count}", n.trim_end());
+    while !name.is_empty() && !fits(&whole(&name)) {
+        name.pop();
+    }
+    whole(&name)
+}
+
 /// `text` within `room` at `scale` (font 3): smaller down to four fifths of it, then cut
 /// with "...".
 fn fitted(ui: &Ui, text: &str, room: f32, scale: f32) -> (String, f32) {
@@ -2011,6 +2043,15 @@ fn highlight(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_name_keeps_its_count() {
+        let fits = |n: usize| move |t: &str| t.chars().count() <= n;
+        assert_eq!(cut_name("Stimpak (12)", fits(12)), "Stimpak (12)");
+        assert_eq!(cut_name("Sunset Sarsaparilla (104)", fits(20)), "Sunset Sars... (104)");
+        assert_eq!(cut_name("Varmint Rifle (Night Scope)", fits(16)), "Varmint Rifle...");
+        assert_eq!(cut_name("\u{413}\u{440}\u{44f}\u{437}\u{43d}\u{430}\u{44f} (3)", fits(9)), "\u{413}\u{440}... (3)");
+    }
 
     fn pip() -> PipBoy {
         let places = vec![

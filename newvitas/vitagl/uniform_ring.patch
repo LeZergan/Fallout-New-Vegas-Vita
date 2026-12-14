@@ -1,0 +1,59 @@
+--- a/source/utils/gxm_utils.c	2026-12-14 15:48:55.809480100 +0300
++++ b/source/utils/gxm_utils.c	2026-12-14 15:48:56.070679500 +0300
+@@ -224,22 +224,43 @@
+ 	}
+ }
+ 
++// New Vitas: the ring wrapped over the uniforms of frames the GPU was still drawing. A crowd
++// fills its 2 MiB within the frames in flight (3.3 KiB a skinned part), and bone positions
++// were then read as fog and grade colours ("acid trip" interiors). What the frames in flight
++// hold is counted; past it the memory comes from the frame's own data pool, which grows.
++uint32_t nvv_unif_frame = 0; // Bytes asked for in the last whole frame
++uint32_t nvv_unif_spilled = 0; // Bytes that did not fit the ring since the start
+ void *vglReserveUniformCircularPoolBuffer(uint32_t size) {
+-	void *r;
+-	if (unif_idx + size >= UNIFORM_CIRCULAR_POOL_SIZE) {
+-#ifndef SKIP_ERROR_HANDLING
+-		static uint32_t last_frame_swap = 0;
+-		if (last_frame_swap == vgl_framecount) {
+-			vgl_log("%s:%d Circular Uniform Pool outage detected! Consider increasing UNIFORM_CIRCULAR_POOL_SIZE...\n", __FILE__, __LINE__);
++	static uint32_t held[DISPLAY_MAX_BUFFER_COUNT + 1]; // [0]: this frame, then the ones before it
++	static uint32_t asked = 0, frame = 0;
++	if (frame != vgl_framecount) {
++		uint32_t gone = vgl_framecount - frame;
++		for (uint32_t f = 0; f < gone && f <= DISPLAY_MAX_BUFFER_COUNT; f++) {
++			for (uint32_t i = DISPLAY_MAX_BUFFER_COUNT; i > 0; i--) {
++				held[i] = held[i - 1];
++			}
++			held[0] = 0;
+ 		}
+-		last_frame_swap = vgl_framecount;
+-#endif
+-		r = unif_pool;
+-		unif_idx = size;
+-	} else {
+-		r = (unif_pool + unif_idx);
+-		unif_idx += size;
++		frame = vgl_framecount;
++		nvv_unif_frame = asked;
++		asked = 0;
+ 	}
++	asked += size;
++	uint32_t wasted = unif_idx + size >= UNIFORM_CIRCULAR_POOL_SIZE ? UNIFORM_CIRCULAR_POOL_SIZE - unif_idx : 0;
++	uint32_t in_use = wasted + size;
++	for (uint32_t i = 0; i <= gxm_display_buffer_count; i++) {
++		in_use += held[i];
++	}
++	if (in_use >= UNIFORM_CIRCULAR_POOL_SIZE) {
++		nvv_unif_spilled += size;
++		return gpu_alloc_mapped_temp((size + 15) & ~15);
++	}
++	held[0] += wasted + size;
++	if (wasted) {
++		unif_idx = 0;
++	}
++	void *r = unif_pool + unif_idx;
++	unif_idx += size;
+ 	return r;
+ }
+ 

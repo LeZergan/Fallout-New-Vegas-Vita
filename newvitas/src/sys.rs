@@ -59,6 +59,18 @@ pub fn take_mods_request() -> bool {
 }
 
 pub const SCE_KERNEL_MEMBLOCK_TYPE_USER_RW: c_uint = 0x0c20_d060;
+pub const SCE_CTRL_CROSS: u32 = 0x0000_4000;
+
+/// A picture for the display (`psp2common/display.h`).
+#[repr(C)]
+pub struct SceDisplayFrameBuf {
+    pub size: u32,
+    pub base: *mut c_void,
+    pub pitch: u32,
+    pub pixelformat: u32,
+    pub width: u32,
+    pub height: u32,
+}
 pub const SCE_KERNEL_CPU_MASK_USER_0: c_int = 0x0001_0000;
 pub const SCE_KERNEL_CPU_MASK_USER_1: c_int = 0x0002_0000;
 pub const SCE_KERNEL_CPU_MASK_USER_2: c_int = 0x0004_0000;
@@ -236,6 +248,12 @@ extern "C" {
     // vitaGL
     pub fn vglSetupGarbageCollector(priority: c_int, affinity: c_int);
     pub fn vglSetCircularPoolSize(size: c_uint);
+    /// `vitagl/uniform_ring.patch`: uniform bytes of the last whole frame, and those that
+    /// did not fit vitaGL's 2 MiB ring beside the frames in flight.
+    #[cfg(feature = "devscript")]
+    pub static nvv_unif_frame: c_uint;
+    #[cfg(feature = "devscript")]
+    pub static nvv_unif_spilled: c_uint;
     pub fn vglInitWithCustomSizes(
         legacy_pool_size: c_int,
         width: c_int,
@@ -263,6 +281,11 @@ extern "C" {
     pub fn vglSwapBuffers(has_commondialog: u8);
     pub fn vglGetProcAddress(name: *const c_char) -> *mut c_void;
     pub fn vglMemFree(ty: c_uint) -> usize;
+    /// vitaGL's own start of the shader compiler (done at the first shader otherwise): 0 when
+    /// libshacccg.suprx cannot be loaded.
+    pub fn start_shader_compiler() -> u8;
+    pub fn vglAlloc(size: c_uint, ty: c_uint) -> *mut c_void;
+    pub fn sceDisplaySetFrameBuf(buf: *const SceDisplayFrameBuf, sync: c_int) -> c_int;
     pub fn glClearColor(r: f32, g: f32, b: f32, a: f32);
     pub fn glClear(mask: c_uint);
 }

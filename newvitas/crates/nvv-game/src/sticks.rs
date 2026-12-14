@@ -69,6 +69,23 @@ impl Sticks {
     }
 }
 
+/// Where the player's body faces in the third person with "360 Movement" on: the way it
+/// goes, turning there in about a fifth of a second; standing, it stays; not `free`, where
+/// the player looks [design: the original turns the body with the view].
+pub fn body_turn(now: f32, velocity: [f32; 2], look: f32, free: bool, dt: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let speed = velocity[0].hypot(velocity[1]);
+    let goal = match free {
+        true if speed > 20.0 => velocity[1].atan2(velocity[0]),
+        true => return now,
+        false => look,
+    };
+    let off = (goal - now + PI).rem_euclid(TAU) - PI;
+    // Back behind the sights faster than it turns to walk.
+    let step = off * (1.0 - (-(if free { 12.0 } else { 25.0 }) * dt).exp());
+    (now + step + PI).rem_euclid(TAU) - PI
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +146,16 @@ mod tests {
         }
         assert_eq!(s.centres()[0], 128.0);
         assert_eq!(out[0], 150);
+    }
+
+    #[test]
+    fn the_body_turns_the_way_it_goes() {
+        let turn = |from: f32, v: [f32; 2], look: f32, free: bool| (0..60).fold(from, |y, _| body_turn(y, v, look, free, DT));
+        // Walking toward the view: it faces it (-x); standing it stays; attacking it looks ahead.
+        assert!(turn(0.1, [-200.0, 0.0], 0.0, true).abs() > 3.1);
+        assert_eq!(turn(1.0, [0.0, 0.0], 0.0, true), 1.0);
+        assert!((turn(3.0, [-200.0, 0.0], 0.5, false) - 0.5).abs() < 0.01);
+        // The short way round across the half turn.
+        assert!(body_turn(3.1, [-1000.0, -50.0], 0.0, true, DT).abs() >= 3.1);
     }
 }

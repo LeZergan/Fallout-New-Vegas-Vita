@@ -740,6 +740,8 @@ pub struct RaceMenu {
     /// What it may change.
     pub limit: Limit,
     pub tab: usize,
+    /// The list shown, as the original numbers them (`reflectron.rs`).
+    pub list: usize,
     pub row: usize,
     /// The region chosen on the shape, detail and tone tabs.
     pub region: [usize; 3],
@@ -752,7 +754,7 @@ pub struct RaceMenu {
 
 impl RaceMenu {
     pub fn new(pick: Pick) -> RaceMenu {
-        RaceMenu { start: pick.clone(), pick, limit: Limit::All, tab: 0, row: 0, region: [0; 3], undo: Vec::new(), confirm: false, yes: true }
+        RaceMenu { start: pick.clone(), pick, limit: Limit::All, tab: 0, list: 0, row: 0, region: [0; 3], undo: Vec::new(), confirm: false, yes: true }
     }
 
     /// Remembers the pick before a change (64 deep; a run of steps on one row is one change).

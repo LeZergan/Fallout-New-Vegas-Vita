@@ -630,6 +630,9 @@ fn main() {
     // bottom, `[> <]` (NVForever reticle.md §2-§3), a piece of the same atlas.
     let cut = cut_atlas_pieces(&vfs, &hud, &[("glow_crosshair_filled.dds", "crosshair_filled")]);
     println!("filled crosshair: {cut} of 1");
+    // The line over an item's weight and value in the prompt (NVForever reticle.md §3).
+    let cut = cut_atlas_pieces(&vfs, &hud, &[("glow_hud_bottom_info_seperator_divider.dds", "info_divider")]);
+    println!("item figures' line: {cut} of 1");
     // The pad's buttons for the key hints, from the PlayStation Prompts mod's copy of the
     // shared atlas (Nexus Mods 86805, the player's own download: `NVV_PROMPTS_ATLAS`, its
     // `textures\interface\interfaceshared0.dds`): the pieces the original draws its pad's

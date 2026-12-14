@@ -356,6 +356,8 @@ pub struct World {
     /// (the pick and the row), and the player's own look as picked (drawn in layers).
     creator: nvv_game::creator::Creator,
     race_menu: Option<nvv_game::creator::RaceMenu>,
+    /// The machine it is shown on, read when the menu first opens.
+    reflectron: Option<nvv_render::reflectron::Reflectron>,
     /// The Reflectron's view: tilt, the whole body (SELECT) or the face, a drag over the
     /// picture, the right stick, a held slider's repeat, the last row changed (a run of steps
     /// is one Undo), and the face to remake (at most every tenth of a second).
@@ -497,6 +499,8 @@ pub struct World {
     blast_shake: (f32, f32, f32, f32),
     /// A blast's flash: where, its light's radius, its time left (seconds).
     blast_light: Option<(Vec3, f32, f32)>,
+    /// Who casts a shadow now.
+    shadowed: Vec<Shadowed>,
     /// The player's spread (PSp) for the sway, read every half second while scoped.
     psp: f32,
     psp_in: f32,
@@ -626,6 +630,10 @@ pub struct World {
     player_body: Option<nvv_render::thirdperson::PlayerBody>,
     body_motion: nvv_render::thirdperson::Locomotion,
     body_legs: nvv_render::thirdperson::Legs,
+    /// Where the body faces in the third person with "360 Movement" on, and how long it
+    /// still faces where the player looks after an attack.
+    body_yaw: f32,
+    body_faces: f32,
     /// The camera behind the player (SELECT on foot).
     third_person: bool,
     camera_boom: f32,
@@ -1126,7 +1134,9 @@ pub fn load() -> Option<World> {
     // a later menu, pinned to its own core or not: the card and the allocator are shared. It
     // starts with the main menu again.)
     let game_layer = crate::gamelayer::GameLayer::NotStarted;
+    crate::info!("Renderer: building the shaders");
     let mut r = renderer()?;
+    crate::info!("Renderer: ready");
     r.textures.budget_bytes = config::TEXTURE_BUDGET_BYTES;
     let blast_fx = crate::blastfx::BlastFx::load(&mut r, Path::new(config::cooked_dir()));
     let placed_fx = crate::blastfx::PlacedFx::load(&mut r, Path::new(config::cooked_dir()));
@@ -1534,6 +1544,7 @@ pub fn load() -> Option<World> {
             c
         },
         race_menu: None,
+        reflectron: None,
         preview_tilt: 0.0,
         preview_far: false,
         preview_zoom: 0.0,
@@ -1632,6 +1643,7 @@ pub fn load() -> Option<World> {
         scope_sway: None,
         blast_shake: (0.0, 0.0, 0.0, 0.0),
         blast_light: None,
+        shadowed: Vec::new(),
         psp: 0.0,
         psp_in: 0.0,
         since_shot: 10.0,
@@ -1732,6 +1744,8 @@ pub fn load() -> Option<World> {
         player_body,
         body_motion: nvv_render::thirdperson::Locomotion::default(),
         body_legs: nvv_render::thirdperson::Legs::Idle,
+        body_yaw: 0.0,
+        body_faces: 0.0,
         third_person: false,
         camera_boom: 1.0,
         talk_cam: 0.0,
@@ -3006,8 +3020,15 @@ impl World {
             }
             if ready && posture.is_none() && !dead && movement_dt > 0.0 {
                 let velocity = (self.body.pos - before).truncate() / movement_dt;
+                // "360 Movement": the body turns the way it goes; an attack or the sights
+                // turn it where the player looks, for a moment after too.
+                let attacks = self.aim > 0.02 || self.swing.is_some() || self.vats_throw.is_some() || matches!(self.gun.hands(self.player_body.as_ref().map_or(0.5, |b| b.attack_duration())), nvv_game::weapon::HandsPose::Shot(_));
+                self.body_faces = if attacks { 1.5 } else { (self.body_faces - movement_dt).max(0.0) };
+                let free = self.settings.free_body && self.third_person && self.body_faces <= 0.0 && self.vats.mode == nvv_game::vats::Mode::Off;
+                self.body_yaw = nvv_game::sticks::body_turn(self.body_yaw, velocity.to_array(), self.yaw, free, movement_dt);
+                let ahead = glam::Vec2::new(self.body_yaw.cos(), self.body_yaw.sin());
                 self.body_legs = self.body_motion.step(
-                    [velocity.dot(forward.truncate()), velocity.dot(right.truncate())],
+                    [velocity.dot(ahead), velocity.dot(glam::Vec2::new(ahead.y, -ahead.x))],
                     self.body.on_ground, self.body.swimming, self.sneaking, nvv_phys::RUN_SPEED * 0.7, movement_dt,
                 );
             }
@@ -3467,8 +3488,18 @@ impl World {
                 self.weather = Some(f.weather);
             }
         }
+        // What the glows that name a light or a region shine like now.
+        if let Some(sky) = self.sky.as_ref() {
+            let now = self.weather_sys.as_ref().map(|w| (w.current, w.previous.map(|p| (p, w.fade))));
+            self.renderer.emittance.update(&sky.data, self.hour, now.map(|n| n.0), now.and_then(|n| n.1));
+        }
         // The hand-made green only without the game's NightScopeISFX (applied with the modifiers).
         let nv_scope = self.active_scope() == Some(true) && self.imads.effect_of(NIGHT_SCOPE_ISFX, 0.0).is_none();
+        if let Some(cell) = self.inside.as_ref().map(|i| i.0) {
+            if let Some(light) = self.interiors.as_ref().and_then(|d| d.interior(cell)).map(nvv_render::sky::interior_actor_light) {
+                self.cast_shadows(&viewproj, cam, &light, Some(cell), dt);
+            }
+        }
         if let Some((cell, w, since, logged)) = &mut self.inside {
             w.update(&mut self.renderer, self.eye, &spawn_job);
             if !*logged && w.settled(self.eye) {
@@ -3591,6 +3622,9 @@ impl World {
             }
         }
         self.note("stream", t_stream);
+        let t_shadow = crate::now_us();
+        self.cast_shadows(&viewproj, cam, &light, None, dt);
+        self.note("shadow", t_shadow);
         let t_draw = crate::now_us();
         match &self.scene {
             Loaded::Streamed(w, lod) => draw_world(
@@ -3821,6 +3855,66 @@ impl World {
         }
     }
 
+    /// Actors a script put somewhere else (MoveTo, MoveToMarkerWithFade, a door a script
+    /// opened for them) are drawn there and walk on from there: `Game::teleported`, which
+    /// nothing read, so whoever was not walking with the AI at that moment stayed drawn at
+    /// the place they were cooked in (Meyers, made sheriff in the prison, never came to
+    /// Primm: nVPrimmDeputyConv's `NCRCFMeyersRef.MoveTo MeyersPrimmArrivalMarker`; New
+    /// Vitas issue 10). Once, at the start, also everyone the game has in another place
+    /// than the cook (a save keeps an actor's coordinates, not its cell).
+    fn follow_script_moves(&mut self) {
+        let Some(actors) = self.actors.as_ref() else { return };
+        let first = !self.status_done;
+        let Some(g) = self.game.game_mut() else { return };
+        let moved = g.take_teleported();
+        let mut to: Vec<(usize, u32, Place, Vec3, f32)> = moved.iter().filter_map(|r| self.ai_index.get(&r.0).map(|&i| (i, r.0))).filter_map(|(i, r)| self.game.ref_now(r).map(|(p, at, rot)| (i, r, p, at, rot))).collect();
+        if first {
+            let a = actors.borrow();
+            to.extend(a.placed.iter().enumerate().filter(|(_, p)| !moved.contains(&fnv_sim::FormId(p.form_id))).filter_map(|(i, p)| self.game.ref_now(p.form_id).filter(|(place, ..)| *place != p.place).map(|(place, at, rot)| (i, p.form_id, place, at, rot))));
+        }
+        if to.is_empty() {
+            return;
+        }
+        let here = self.here();
+        for (i, r, place, at, rot) in to {
+            let (dead, walks) = {
+                let mut a = actors.borrow_mut();
+                if i >= a.placed.len() {
+                    continue;
+                }
+                crate::info!("{} is moved by a script to {place:?} at ({:.0}, {:.0}, {:.0})", a.placed[i].name, at.x, at.y, at.z);
+                a.placed[i].place = place;
+                let s = &mut a.states[i];
+                s.pos = at;
+                s.rot_z = rot;
+                if self.npc_seats.remove(&i).is_some() {
+                    s.clip = nvv_render::actors::Clip::Idle;
+                    a.set_seat_clip(i, None);
+                }
+                let s = &a.states[i];
+                (s.dead, !s.dead && place == here && a.placed[i].aggression == 0 && !self.combat.arms.hostile.contains_key(&r) && !self.combat.fleeing.contains_key(&r))
+            };
+            if dead {
+                // The body lies where it was put, out of the ragdoll it had.
+                actors.borrow_mut().ragdoll.remove(&i);
+                self.pending_rag.retain(|&k| k != i);
+                if let Ok(mut rag) = self.ragdolls.lock() {
+                    rag.remove(r);
+                }
+            }
+            if let (Some(gai), Some(g)) = (self.gai.as_mut(), self.game.game_mut()) {
+                // Its walk starts again from there: at once in the loaded area, else with
+                // the area it is in.
+                gai.held.remove(&r);
+                gai.drop_actor(r);
+                if walks && gai.loaded_holds(place, at.to_array()) && g.present(fnv_sim::FormId(r)) {
+                    gai.add_actor(g, r);
+                }
+            }
+        }
+        self.actors_here = None;
+    }
+
     /// The actors' see-through look by script (`SetActorAlpha`: Dead Money's holograms,
     /// Elijah and Dean, Lonesome Road's Marked Men): read when the game's count of changes
     /// moves, handed to the drawn actors as their opacity.
@@ -3862,14 +3956,17 @@ impl World {
         }
     }
 
-    /// The RobCo Reflectron (the race and face menu, 1036) [NVForever character-creator.md
-    /// §4-§6]: six tabs (L/R or a touch), UP/DOWN pick a row, LEFT/RIGHT change it (held, a
-    /// slider keeps moving; a touch on its bar sets it), the right stick or a drag over the
-    /// picture turns and tilts the face, SELECT frames the face or the whole body, SQUARE
-    /// randomises, CIRCLE undoes, START resets, TRIANGLE is Done: "are you sure?" (CROSS yes,
-    /// CIRCLE no), then the look goes into the game and the menu closes.
+    /// The RobCo Reflectron (the race and face menu, 1036): the original's lists on the
+    /// machine's right screen (`nvv_game::reflectron`), the face on its left one. UP/DOWN pick
+    /// a line, CROSS takes it, LEFT/RIGHT move a slider (held, it keeps moving; a touch on its
+    /// bar sets it), CIRCLE is Back, TRIANGLE Next (Done on the last: the game's question,
+    /// then the look goes into the game and the menu closes), L/R or a touch on the machine's
+    /// buttons change the section, the right stick or a drag over the picture turns and tilts
+    /// the face, SELECT frames the face or the whole body. Beyond the original: SQUARE
+    /// randomises anywhere, START takes the last change back.
     fn race_menu_frame(&mut self, pressed: u32, touch: Option<(f32, f32)>) -> u32 {
-        use nvv_game::creator::{RaceMenu, TABS};
+        use nvv_game::creator::{RaceMenu, Row};
+        use nvv_game::reflectron::{self as menu, Item, Touch};
         let b = |m: u32| pressed & m != 0;
         if self.race_menu.is_none() {
             // From the player's look, else the first starting face (the player's record
@@ -3887,14 +3984,21 @@ impl World {
             let limit = self.game.race_menu_limit();
             crate::info!("Reflectron: open ({:?}, {:?}); {} controls", limit, pick, self.creator.fsliders[pick.female as usize].len());
             self.race_frames = 0;
-            let mut m = RaceMenu { limit, ..RaceMenu::new(pick) };
-            m.tab = self.creator.menu_tabs(&m)[0];
-            self.race_menu = Some(m);
+            self.race_menu = Some(RaceMenu { limit, list: menu::sections(limit)[0], ..RaceMenu::new(pick) });
             self.preview_turn = 0.0;
             self.preview_tilt = 0.0;
             self.preview_far = false;
             self.race_repeat = 0.0;
             self.race_drag = None;
+            if self.reflectron.is_none() {
+                self.reflectron = match nvv_render::reflectron::Reflectron::load(&mut self.renderer, std::path::Path::new(config::cooked_dir())) {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        crate::info!("Reflectron: no machine ({e})");
+                        None
+                    }
+                };
+            }
             self.refresh_player_layers(true);
         }
         let Some(mut m) = self.race_menu.clone() else { return 0 };
@@ -3902,23 +4006,17 @@ impl World {
         self.race_frames += 1;
         let before = m.pick.clone();
         let fresh_touch = touch.filter(|_| self.last_touch.is_none());
-        // The confirmation: CROSS (or its box) finishes, CIRCLE (or its box) goes back.
         if m.confirm {
-            if b(SCE_CTRL_LEFT) || b(SCE_CTRL_RIGHT) {
+            if b(SCE_CTRL_UP) || b(SCE_CTRL_DOWN) {
                 m.yes = !m.yes;
             }
             let mut answer = b(SCE_CTRL_CROSS).then_some(m.yes);
             if b(SCE_CTRL_CIRCLE) {
                 answer = Some(false);
             }
-            if let Some((x, y)) = fresh_touch {
-                if (RACE_CONFIRM_Y + 70.0..RACE_CONFIRM_Y + 110.0).contains(&y) {
-                    if (330.0..470.0).contains(&x) {
-                        answer = Some(true);
-                    } else if (490.0..630.0).contains(&x) {
-                        answer = Some(false);
-                    }
-                }
+            if let (Some((x, y)), Some(ui)) = (fresh_touch, self.ui.as_ref()) {
+                let (q, yes, no) = menu::question(ui, m.limit);
+                answer = nvv_game::menus::message_touch(ui, "", &q, &[&yes, &no], x, y).map(|k| k == 0).or(answer);
             }
             self.last_touch = touch;
             match answer {
@@ -3932,16 +4030,9 @@ impl World {
             self.race_menu = Some(m);
             return 0;
         }
-        // Tabs (those the menu's limit leaves).
-        let tabs = self.creator.menu_tabs(&m);
-        let mut tab = tabs.iter().position(|&t| t == m.tab).unwrap_or(0) as i32;
-        if b(SCE_CTRL_LTRIGGER) {
-            tab -= 1;
-        }
-        if b(SCE_CTRL_RTRIGGER) {
-            tab += 1;
-        }
-        let rows = self.creator.tab_rows(&m);
+        let (face_rect, screen, buttons) = menu::screens(self.reflectron.as_ref());
+        let words = |k: &str| self.ui.as_ref().map_or_else(|| k.to_string(), |u| u.string(k).to_string());
+        let rows = menu::entries(&self.creator, &m, &words).1;
         let n = rows.len().max(1);
         let mut row = m.row.min(n - 1);
         if b(SCE_CTRL_UP) {
@@ -3960,64 +4051,72 @@ impl World {
             self.race_repeat = 0.35;
         }
         // Held on a slider: it keeps moving, 15 steps a second.
-        let slider_row = matches!(rows.get(row), Some(nvv_game::creator::Row::Slider(_) | nvv_game::creator::Row::Channel(_)));
+        let fine = matches!(rows.get(row).map(|e| e.item), Some(Item::Slide(Row::Slider(_) | Row::Channel(_))));
         let held_dir = if self.held & SCE_CTRL_LEFT != 0 { -1 } else if self.held & SCE_CTRL_RIGHT != 0 { 1 } else { 0 };
-        if step == 0 && held_dir != 0 && slider_row {
+        if step == 0 && held_dir != 0 && fine {
             self.race_repeat -= dt;
             if self.race_repeat <= 0.0 {
                 self.race_repeat = 1.0 / 15.0;
                 step = held_dir;
             }
         }
-        let mut action: Option<&str> = None;
+        let mut take = b(SCE_CTRL_CROSS);
         let mut bar_at: Option<(usize, f32)> = None;
+        let mut random = b(SCE_CTRL_SQUARE);
+        let undo = b(SCE_CTRL_START);
+        let (mut back, mut next) = (b(SCE_CTRL_CIRCLE), b(SCE_CTRL_TRIANGLE));
+        let mut list = m.list;
+        let sections = menu::sections(m.limit);
+        if b(SCE_CTRL_LTRIGGER) || b(SCE_CTRL_RTRIGGER) {
+            let at = sections.iter().position(|&s| s == menu::section(list)).unwrap_or(0);
+            let by = if b(SCE_CTRL_RTRIGGER) { 1 } else { sections.len() - 1 };
+            list = sections[(at + by) % sections.len()];
+        }
+        let inside = |r: nvv_render::reflectron::Rect, x: f32, y: f32| (r[0]..r[0] + r[2]).contains(&x) && (r[1]..r[1] + r[3]).contains(&y);
         if let Some((x, y)) = fresh_touch {
-            if x >= RACE_PANEL_X {
-                if (RACE_TABS_Y..RACE_TABS_Y + 30.0).contains(&y) {
-                    let k = (((x - RACE_PANEL_X) / (RACE_PANEL_W / TABS.len() as f32)) as usize).min(TABS.len() - 1);
-                    if let Some(p) = tabs.iter().position(|&t| t == k) {
-                        tab = p as i32;
-                    }
-                } else if (RACE_BUTTONS_Y..RACE_BUTTONS_Y + 36.0).contains(&y) {
-                    let k = (((x - RACE_PANEL_X) / (RACE_PANEL_W / 4.0)) as usize).min(3);
-                    action = Some(["random", "undo", "reset", "done"][k]);
-                } else {
-                    let first = race_window(row, n);
-                    for k in first..(first + RACE_VISIBLE).min(n) {
-                        let ry = RACE_ROW_TOP + (k - first) as f32 * RACE_ROW_H;
-                        if y >= ry && y < ry + RACE_ROW_H {
-                            row = k;
-                            let bar = matches!(rows.get(k), Some(nvv_game::creator::Row::Slider(_) | nvv_game::creator::Row::Channel(_)));
-                            if bar && x >= RACE_BAR_X - 10.0 && x <= RACE_BAR_X + RACE_BAR_W + 10.0 {
-                                bar_at = Some((k, ((x - RACE_BAR_X) / RACE_BAR_W).clamp(0.0, 1.0)));
-                            } else if !bar {
-                                step = if x < RACE_PANEL_X + RACE_PANEL_W * 0.5 { -1 } else { 1 };
-                            }
+            if let Some(k) = buttons.iter().position(|&r| inside([r[0] - 6.0, r[1] - 22.0, r[2] + 12.0, r[3] + 34.0], x, y)).filter(|k| sections.contains(k)) {
+                list = k;
+            } else if inside(face_rect, x, y) {
+                self.race_drag = Some((x, y));
+            } else {
+                match screen.touch(&rows, row, x, y) {
+                    Some(Touch::Row(k)) => {
+                        row = k;
+                        match rows[k].item {
+                            // The presets move one at a time, by the half touched.
+                            Item::Slide(_) => {}
+                            _ => take = true,
                         }
                     }
+                    Some(Touch::Bar(k, f)) => {
+                        row = k;
+                        bar_at = Some((k, f));
+                        if let Some((at, _)) = rows[k].slider.as_ref().filter(|_| matches!(rows[k].item, Item::Slide(Row::Face | Row::HairColour))) {
+                            step = if f < *at { -1 } else { 1 };
+                        }
+                    }
+                    Some(Touch::Up) => row = row.saturating_sub(4),
+                    Some(Touch::Down) => row = (row + 4).min(n - 1),
+                    Some(Touch::Back) => back = true,
+                    Some(Touch::Next) => next = true,
+                    None => {}
                 }
-            } else {
-                self.race_drag = Some((x, y));
             }
         }
-        // A drag over the picture turns and tilts the face.
+        // A drag over the picture turns and tilts the face; one along a bar moves it.
         match (touch, self.race_drag) {
-            (Some((x, y)), Some((px, py))) if x < RACE_PANEL_X || fresh_touch.is_none() => {
+            (Some((x, y)), Some((px, py))) => {
                 self.preview_turn += (x - px) * 0.012;
                 self.preview_tilt = (self.preview_tilt + (y - py) * 0.004).clamp(-0.35, 0.6);
                 self.race_drag = Some((x, y));
             }
             (None, _) => self.race_drag = None,
-            _ => {}
-        }
-        // A touch dragged along a slider's bar keeps setting it.
-        if let (Some((x, y)), None, true) = (touch, bar_at, fresh_touch.is_none() && self.race_drag.is_none()) {
-            let first = race_window(row, n);
-            let ry = RACE_ROW_TOP + (row - first.min(row)) as f32 * RACE_ROW_H;
-            let bar = matches!(rows.get(row), Some(nvv_game::creator::Row::Slider(_) | nvv_game::creator::Row::Channel(_)));
-            if bar && x >= RACE_PANEL_X && y >= ry && y < ry + RACE_ROW_H {
-                bar_at = Some((row, ((x - RACE_BAR_X) / RACE_BAR_W).clamp(0.0, 1.0)));
+            (Some((x, y)), None) if fresh_touch.is_none() && fine => {
+                if let Some(Touch::Bar(k, f)) = screen.touch(&rows, row, x, y).filter(|t| matches!(t, Touch::Bar(k, _) if *k == row)) {
+                    bar_at = Some((k, f));
+                }
             }
+            _ => {}
         }
         self.last_touch = touch;
         // The right stick turns and tilts; SELECT frames the face or the body.
@@ -4030,69 +4129,67 @@ impl World {
         if b(SCE_CTRL_SELECT) {
             self.preview_far = !self.preview_far;
         }
-        if b(SCE_CTRL_SQUARE) {
-            action = Some("random");
+        let same_run = self.race_last_row == Some((m.list, row)) && !random && !undo && !take;
+        if let Some(e) = rows.get(row) {
+            match e.item {
+                Item::Slide(r) => match bar_at {
+                    Some((_, f)) if fine || matches!(r, Row::Slider(_) | Row::Channel(_)) => self.creator.set_row_fraction(&mut m, r, f),
+                    _ if step != 0 => self.creator.change(&mut m, r, step),
+                    _ => {}
+                },
+                Item::Open(l) if take => list = l,
+                Item::Random if take => random = true,
+                item if take => menu::choose(&self.creator, &mut m, item),
+                _ => {}
+            }
         }
-        if b(SCE_CTRL_CIRCLE) {
-            action = Some("undo");
+        if back {
+            if let Some(l) = menu::back_of(list, m.limit) {
+                list = l;
+            }
+        } else if next {
+            match menu::next_of(list, m.limit) {
+                Some(l) => list = l,
+                // Open half a second at least, so the opening's MenuMode 1036 block runs.
+                None if self.race_frames > 15 => {
+                    m.confirm = true;
+                    m.yes = true;
+                }
+                None => {}
+            }
         }
-        if b(SCE_CTRL_START) {
-            action = Some("reset");
+        if random {
+            let mut seed = self.race_frames.wrapping_mul(2_654_435_761) ^ (crate::now_us() as u32);
+            let mut rnd = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 8) as f32 / 16_777_216.0
+            };
+            m.pick = m.limit.keep(&m.pick, self.creator.randomize(&m.pick, &mut rnd));
         }
-        if b(SCE_CTRL_TRIANGLE) {
-            action = Some("done");
+        if undo {
+            if let Some(p) = m.undo.pop() {
+                m.pick = p;
+                self.race_menu = Some(m.clone());
+                self.refresh_player_layers(true);
+            }
         }
-        let tab = tabs[tab.rem_euclid(tabs.len() as i32) as usize];
-        if tab != m.tab {
-            m.tab = tab;
-            row = 0;
+        if list != m.list {
+            // Back on a list it came from: on the line that led away from it.
+            let from = m.list;
+            m.list = list;
+            row = menu::entries(&self.creator, &m, &words).1.iter().position(|e| e.item == Item::Open(from) || e.chosen == Some(true)).unwrap_or(0);
             self.sound.player("vats_part", 1, 0.3);
         }
         m.row = row;
-        let rows = self.creator.tab_rows(&m);
-        let same_run = self.race_last_row == Some((m.tab, row)) && action.is_none();
-        if let Some(r) = rows.get(m.row).copied() {
-            if let Some((k, f)) = bar_at {
-                if let Some(r) = rows.get(k).copied() {
-                    self.creator.set_row_fraction(&mut m, r, f);
-                }
-            } else if step != 0 {
-                self.creator.change(&mut m, r, step);
-            }
-        }
-        match action {
-            Some("random") => {
-                let mut seed = self.race_frames.wrapping_mul(2_654_435_761) ^ (crate::now_us() as u32);
-                let mut rnd = move || {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 17;
-                    seed ^= seed << 5;
-                    (seed >> 8) as f32 / 16_777_216.0
-                };
-                m.pick = m.limit.keep(&m.pick, self.creator.randomize(&m.pick, &mut rnd));
-            }
-            Some("undo") => {
-                if let Some(p) = m.undo.pop() {
-                    m.pick = p;
-                    self.race_menu = Some(m.clone());
-                    self.refresh_player_layers(true);
-                }
-            }
-            Some("reset") => m.pick = m.start.clone(),
-            // Open half a second at least, so the opening's MenuMode 1036 block runs.
-            Some("done") if self.race_frames > 15 => {
-                m.confirm = true;
-                m.yes = true;
-            }
-            _ => {}
-        }
         if m.pick != before {
-            if action != Some("undo") {
+            if !undo {
                 m.remember(&before, same_run);
             }
-            self.race_last_row = Some((m.tab, m.row));
+            self.race_last_row = Some((m.list, m.row));
             self.sound.player("vats_part", 1, 0.4);
-        } else if action.is_some() {
+        } else if random || undo || take {
             self.race_last_row = None;
         }
         let changed = m.pick != before;
@@ -4466,35 +4563,18 @@ impl World {
         Some((face, name))
     }
 
-    /// The Reflectron's picture: the player's body in its pick, facing the camera, framed on
-    /// the face (or, SELECT, the whole body) left of the panel [NVForever character-creator.md
-    /// §5: the face at 42 units turned 0.15, the body at 175; the point looked at follows],
-    /// turned and tilted by the right stick or a drag, lit by a warm key above and to the
-    /// left and a cool fill to the right.
-    fn draw_race_preview(&mut self, dt: f32) {
-        let Some(b) = self.player_body.as_mut() else { return };
+    /// The race menu: the face and the list on the machine's two screens, the machine over
+    /// them (`nvv_game::reflectron::draw`).
+    fn draw_race_menu(&mut self, m: &nvv_game::creator::RaceMenu, dt: f32) {
         use nvv_render::thirdperson::{Arms, Legs};
-        let yaw = std::f32::consts::FRAC_PI_2 + self.preview_turn;
-        b.update(Vec3::ZERO, yaw, Legs::Idle, Arms::None, dt);
         // Ease between the two framings.
         let want = if self.preview_far { 1.0 } else { 0.0 };
         self.preview_zoom += (want - self.preview_zoom) * (dt * 8.0).min(1.0);
-        let z = self.preview_zoom;
-        let dist = 42.0 + (175.0 - 42.0) * z;
-        let look_z = 120.0 - 2.0 - 56.0 * z;
-        let tilt = self.preview_tilt + 0.05;
-        let turn = 0.15 * (1.0 - z);
-        let at = Vec3::new(0.0, 0.0, look_z);
-        let eye = at + Vec3::new(turn.sin() * dist * tilt.cos(), turn.cos() * dist * tilt.cos(), dist * tilt.sin());
-        // The picture left of the panel: the projection's centre moved left.
-        let proj = Mat4::from_translation(Vec3::new(-0.42, 0.0, 0.0)) * Mat4::perspective_rh_gl(38f32.to_radians(), 960.0 / 544.0, 1.0, 2000.0);
-        let vp = proj * Mat4::look_at_rh(eye, at, Vec3::Z);
-        let key = (Vec3::new(-0.6, 0.9, 0.7)).normalize();
-        let light = nvv_render::Lighting { sun_dir: key, sun_col: Vec3::new(0.95, 0.85, 0.7), ambient: Vec3::new(0.38, 0.42, 0.5), fog_near: 100000.0, fog_far: 200000.0, ..nvv_render::Lighting::default() };
-        self.renderer.begin_overlay();
-        let planes = [glam::Vec4::ZERO; 6];
-        b.draw(&mut self.renderer, &vp, &planes, eye, &light);
-        self.renderer.end();
+        if let Some(b) = self.player_body.as_mut() {
+            b.update(Vec3::ZERO, std::f32::consts::FRAC_PI_2 + self.preview_turn, Legs::Idle, Arms::None, dt);
+        }
+        let Some(ui) = self.ui.as_mut() else { return };
+        nvv_game::reflectron::draw(&mut self.renderer, ui, self.reflectron.as_ref(), &self.creator, m, self.player_body.as_mut(), self.preview_tilt, self.preview_zoom);
     }
 
     /// Holotapes and radio conversations (`crate::gametapes`): each response in turn for
@@ -5085,6 +5165,7 @@ impl World {
             }
         }
         self.follow_teammates();
+        self.follow_script_moves();
         let Some(actors) = self.actors.as_ref() else { return };
         let here = self.here();
         if self.ai_index.is_empty() {
@@ -9702,6 +9783,16 @@ impl World {
         }
     }
 
+    /// A line of the game's script language, run as a quest's result script runs.
+    #[cfg(feature = "devscript")]
+    pub fn dev_run(&mut self, source: &str) {
+        if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
+            let ctx = fnv_game::game::RunCtx { self_ref: Some(fnv_sim::FormId::PLAYER_REF), action_ref: None, quest: None };
+            let r = g.run_source(source, ctx);
+            crate::info!("Script: {source}: {r:?}");
+        }
+    }
+
     #[cfg(feature = "devscript")]
     pub fn dev_free(&mut self) {
         if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
@@ -10142,6 +10233,106 @@ impl World {
         (cam, (point - cam).normalize_or(dir))
     }
 
+    /// Draws the shadow maps of this frame's shadows: the player's own when the body is seen,
+    /// then the nearest of the people about, until the place's number is full
+    /// [FNV decomp: `Main::DrawWorld_UpdateOffscreenBuffers` 0x00871290; its actors come in
+    /// the order of its process lists, nearest first is the port's]. One that is no longer
+    /// among them fades out in its place before another takes it, as the original's lights
+    /// behind its fences do (`ShadowSceneNode::SortShadowLights` 0x00b5cde0).
+    fn cast_shadows(&mut self, viewproj: &Mat4, cam: Vec3, light: &nvv_render::Lighting, cell: Option<u32>, dt: f32) {
+        use nvv_render::shadows;
+        if !config::ACTOR_SHADOWS {
+            return;
+        }
+        if self.renderer.shadows.is_none() {
+            match shadows::Shadows::new(&self.renderer) {
+                Ok(s) => self.renderer.shadows = Some(Box::new(s)),
+                Err(e) => {
+                    crate::info!("No shadows: {e}");
+                    return;
+                }
+            }
+        }
+        let here = self.here();
+        let most = shadows::most(cell.is_some());
+        let mut want: Vec<Option<usize>> = Vec::with_capacity(most);
+        if self.walking && ((self.third_person && self.vats.mode == nvv_game::vats::Mode::Off) || self.cine) && self.player_body.is_some() && (self.combat.dead_for.is_none() || self.player_rag) {
+            want.push(None);
+        }
+        let Some(actors) = self.actors.as_ref() else { return };
+        {
+            let a = actors.borrow();
+            let mut near: Vec<(f32, usize)> = self
+                .nearby
+                .actors
+                .iter()
+                .filter(|&&i| i < a.placed.len() && a.placed[i].place == here && !a.hidden.contains(&i) && a.opacity.get(&i).is_none_or(|&o| o >= 1.0))
+                .map(|&i| (a.states[i].pos.distance_squared(cam), i))
+                .filter(|(d, _)| *d < 1400.0 * 1400.0)
+                .collect();
+            near.sort_by(|x, y| x.0.total_cmp(&y.0));
+            want.extend(near.iter().take(most - want.len()).map(|(_, i)| Some(*i)));
+        }
+        self.shadowed.retain_mut(|s| {
+            s.age = if s.place == here && want.contains(&s.who) { (s.age + dt).min(shadows::FADE_TIME) } else { s.age.min(shadows::FADE_TIME) - dt };
+            s.place == here && s.age > 0.0
+        });
+        for who in want {
+            if self.shadowed.len() < most && self.shadowed.iter().all(|s| s.who != who) {
+                self.shadowed.push(Shadowed { who, place: here, age: dt.max(0.001), from: Vec3::INFINITY, dir: Vec3::ZERO, ground: Default::default() });
+            }
+        }
+        let planes = nvv_render::cooked::frustum_planes(viewproj);
+        let lamps: Vec<nvv_render::lamps::Lamp> = cell.and_then(|c| actors.borrow().lamps.get(&c).cloned()).unwrap_or_default();
+        let sun_power = light.sun_col.element_sum() / 3.0;
+        let mut shadowed = std::mem::take(&mut self.shadowed);
+        for s in &mut shadowed {
+            let light_at = |centre: Vec3| shadows::light_at(centre, light.sun_dir, sun_power, &lamps);
+            let seen = |c: Vec3, r: f32| planes.iter().all(|pl| pl.truncate().dot(c) + pl.w >= -r * pl.truncate().length());
+            let at = match s.who {
+                None => self.body.pos,
+                Some(i) => actors.borrow().states.get(i).map_or(Vec3::INFINITY, |s| s.pos),
+            };
+            // Neither the body nor anything it falls on is in view.
+            if !at.is_finite() || !seen(at, 420.0) {
+                continue;
+            }
+            let view = match s.who {
+                None => self.player_body.as_mut().and_then(|b| b.cast_shadow(&mut self.renderer, &light_at)),
+                Some(i) => actors.borrow_mut().cast_shadow(&mut self.renderer, i, &light_at),
+            };
+            let Some(view) = view else { continue };
+            // What it falls on, looked for again when it has moved.
+            const SLACK: f32 = 24.0;
+            if s.from.distance(view.centre) > SLACK * 0.5 || s.dir.dot(view.dir) < 0.998 {
+                let (lo, hi) = view.reach();
+                let (lo, hi) = (lo - SLACK, hi + SLACK);
+                let mut ground = self.collision.triangles_in(lo, hi);
+                if cell.is_none() {
+                    let scene = &self.scene;
+                    shadows::land(&|x, y| scene.height_at(x, y), lo, hi, &mut ground);
+                }
+                (s.from, s.dir, s.ground) = (view.centre, view.dir, std::rc::Rc::new(ground));
+            }
+            // What of the floor's light it takes away.
+            let sun = sun_power > 0.4 || cell.is_none();
+            let left = if sun {
+                shadows::left(light.ambient, light.sun_col, -view.dir.z)
+            } else {
+                let lit = lamps.iter().fold(Vec3::ZERO, |sum, l| {
+                    let d = l.at - view.centre;
+                    sum + l.colour * (1.0 - (d.length() / l.radius).powi(2)).max(0.0) * d.normalize_or(Vec3::Z).z.max(0.0)
+                });
+                shadows::left_indoors(light.ambient + light.sun_col * light.sun_dir.z.max(0.0), lit)
+            };
+            let dark = shadows::strength(view.centre.distance(cam) - view.radius, s.age);
+            if let Some(sh) = self.renderer.shadows.as_mut() {
+                sh.cast(view, left, dark, s.ground.clone());
+            }
+        }
+        self.shadowed = shadowed;
+    }
+
     /// The player's body in the third-person view.
     fn draw_body(&mut self, viewproj: &Mat4, cam: Vec3, light: &nvv_render::Lighting, dt: f32) {
         let third = self.third_person && self.vats.mode == nvv_game::vats::Mode::Off;
@@ -10192,7 +10383,10 @@ impl World {
                 HandsPose::Reloading(k) => Arms::Reload(k),
             }
         };
-        b.update(self.body.pos + self.body.draw_offset(), self.yaw, self.body_legs, arms, dt);
+        // A gun held by a body that faces elsewhere points ahead of it, not where the view does.
+        let turned = self.settings.free_body && third;
+        let arms = if turned && self.body_faces <= 0.0 && matches!(arms, Arms::Aim(_)) { Arms::Aim(0.0) } else { arms };
+        b.update(self.body.pos + self.body.draw_offset(), if turned { self.body_yaw } else { self.yaw }, self.body_legs, arms, dt);
         let planes = nvv_render::cooked::frustum_planes(viewproj);
         b.draw(&mut self.renderer, viewproj, &planes, cam, light);
         self.renderer.end();
@@ -13073,6 +13267,7 @@ impl World {
         // The loose object the crosshair is on (an item: CROSS takes it), and where the
         // held one's grip is on the screen.
         let item_prompt = self.item.filter(|_| self.holding.is_none()).map(|k| (self.loose.objs[k].item, self.loose.name(k).trim_matches('-').to_string()));
+        let item_figures = self.item.filter(|_| self.holding.is_none()).and_then(|k| self.game.item_facts(0x14, self.loose.objs[k].base)).map(|f| (f.weight, f.value));
         let held_at = self.loose_phys.grip_point().filter(|_| self.holding.is_some()).and_then(|p| {
             let c = self.last_viewproj * p.extend(1.0);
             (c.w > 1.0).then(|| ((c.x / c.w * 0.5 + 0.5) * 960.0, (1.0 - (c.y / c.w * 0.5 + 0.5)) * 544.0))
@@ -13260,6 +13455,7 @@ impl World {
                 ap: (self.vats.ap, self.vats.max_ap),
                 date: &pip_date,
             };
+            self.pipboy.list_text = self.settings.pip_text_scale();
             match self.rig.as_mut() {
                 Some(rig) => {
                     // The world dimmed, the menu into the glass's texture, the Pip-Boy over it,
@@ -13298,13 +13494,7 @@ impl World {
             return;
         }
         if let Some(m) = self.race_menu.clone() {
-            // The backdrop, the face over it, the panel over that.
-            ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 0.55]);
-            ui.draw(&mut self.renderer);
-            self.draw_race_preview(dt);
-            let Some(ui) = self.ui.as_mut() else { return };
-            draw_race_panel(ui, &self.creator, &m, self.preview_far);
-            ui.draw(&mut self.renderer);
+            self.draw_race_menu(&m, dt);
             return;
         }
         if let Some(c) = self.chargen.as_mut() {
@@ -13560,57 +13750,53 @@ impl World {
         let _ = target;
         // No text on the player's death: the original shows none (the user, 2026-12-02).
         let _ = stimpaks;
-        if let (None, Some((take, name))) = (&npc_name, item_prompt) {
-            let col = if take && item_owned { nvv_game::hud::HUD_ALT } else { AMBER };
-            if take {
-                let verb = if item_owned { "Steal".to_string() } else { ui.string("sTargetTypeTake").to_string() };
-                ui.text(3, 480.0, 300.0, 1.0, col, Align::Center, &format!("X) {verb}"));
-            }
-            if !name.is_empty() {
-                ui.text(3, 480.0, 326.0, 1.0, col, Align::Center, &name);
-            }
-        } else if let (None, Some(name)) = (&npc_name, corpse_name) {
-            let owned_box = chest_id.is_some() && chest_owned;
-            let col = if owned_box { nvv_game::hud::HUD_ALT } else { AMBER };
-            let verb = if let Some(lvl) = chest_lock {
-                let tag = if lvl >= 255 { "Requires Key" } else { fnv_game::lockpick::Level::of(lvl).name() };
-                if owned_box { format!("Pick Lock [{tag}] (Owned)") } else { format!("Pick Lock [{tag}]") }
-            } else if owned_box {
-                "Steal From".to_string()
-            } else {
-                ui.string("sSearch").to_string()
+        // A lock's level in the game's words ("Locked (Average)").
+        let locked = |ui: &nvv_render::ui::Ui, level: u8| {
+            use fnv_game::lockpick::Level;
+            let key = if level >= 255 { "sLockLevelNameImpossible" } else {
+                match Level::of(level) {
+                    Level::VeryEasy => "sLockLevelNameVeryEasy",
+                    Level::Easy => "sLockLevelNameEasy",
+                    Level::Average => "sLockLevelNameAverage",
+                    Level::Hard => "sLockLevelNameHard",
+                    Level::VeryHard => "sLockLevelNameVeryHard",
+                    Level::RequiresKey => "sLockLevelNameImpossible",
+                }
             };
-            ui.text(3, 480.0, 300.0, 1.0, col, Align::Center, &format!("X) {verb}"));
-            ui.text(3, 480.0, 326.0, 1.0, col, Align::Center, if name.is_empty() { "Body" } else { &name });
-        } else if let Some(name) = npc_name {
-            let col = if npc_steal { nvv_game::hud::HUD_ALT } else { AMBER };
-            let verb = if npc_steal { "Steal".to_string() } else { ui.string("sTargetTypeTalk").to_string() };
-            ui.text(3, 480.0, 300.0, 1.0, col, Align::Center, &format!("X) {verb}"));
-            ui.text(3, 480.0, 326.0, 1.0, col, Align::Center, &name);
+            format!("{} ({})", ui.string("sLocked"), ui.string(key))
+        };
+        use nvv_game::hud::Prompt;
+        let prompt = if let Some(name) = npc_name {
+            Some(Prompt { verb: ui.string(if npc_steal { "sSteal" } else { "sTargetTypeTalk" }).into(), name, figures: None, crime: npc_steal })
+        } else if let Some((take, name)) = item_prompt {
+            let crime = take && item_owned;
+            let verb = if take { ui.string(if crime { "sSteal" } else { "sTargetTypeTake" }).to_string() } else { String::new() };
+            Some(Prompt { verb, name, figures: item_figures.filter(|_| take), crime })
+        } else if let Some(name) = corpse_name {
+            let owned = chest_id.is_some() && chest_owned;
+            let verb = match chest_lock {
+                Some(level) => locked(ui, level as u8),
+                None => ui.string(if owned { "sSteal" } else if chest_id.is_some() { "sTargetTypeOpen" } else { "sSearch" }).to_string(),
+            };
+            Some(Prompt { verb, name, figures: None, crime: owned })
         } else if let Some(name) = self.terminal.and_then(|k| self.terminals.get(k)).map(|t| t.3.clone()) {
-            ui.text(3, 480.0, 300.0, 1.0, AMBER, Align::Center, "X) Use");
-            ui.text(3, 480.0, 326.0, 1.0, AMBER, Align::Center, &name);
+            Some(Prompt { verb: ui.string("sTargetTypeActivate").into(), name, figures: None, crime: false })
         } else if let Some((name, mine)) = self.activator.and_then(|k| self.activators.get(k)).map(|t| (t.3.clone(), self.mine_ids.contains(&t.0))) {
-            ui.text(3, 480.0, 300.0, 1.0, AMBER, Align::Center, if mine { "X) Disarm" } else { "X) Use" });
-            ui.text(3, 480.0, 326.0, 1.0, AMBER, Align::Center, &name);
+            Some(Prompt { verb: ui.string(if mine { "sDisarmMine" } else { "sTargetTypeActivate" }).into(), name, figures: None, crime: false })
         } else if let Some((name, bed)) = self.seat.and_then(|k| self.seats.get(k)).map(|t| (t.5.clone(), self.seat_beds.contains(&t.0))) {
-            let owned = bed && bed_owned;
-            let col = if owned { nvv_game::hud::HUD_ALT } else { AMBER };
-            let verb = if owned { "Sleep (Owned)".to_string() } else if bed { ui.string("sSleep").to_string() } else { "Sit".to_string() };
-            ui.text(3, 480.0, 300.0, 1.0, col, Align::Center, &format!("X) {verb}"));
-            ui.text(3, 480.0, 326.0, 1.0, col, Align::Center, &name);
+            Some(Prompt { verb: ui.string(if bed { "sTargetTypeSleep" } else { "sTargetTypeSit" }).into(), name, figures: None, crime: bed && bed_owned })
         } else if let Some(name) = door_name {
-            let owned_lock = door_owned && door_lock.is_some();
-            let col = if owned_lock { nvv_game::hud::HUD_ALT } else { AMBER };
-            let verb = if let Some(lvl) = door_lock {
-                let tag = if lvl >= 255 { "Requires Key" } else { fnv_game::lockpick::Level::of(lvl).name() };
-                format!("Unlock [{tag}]")
-            } else {
-                ui.string("sTargetTypeOpenDoor").to_string()
+            let verb = match door_lock {
+                Some(level) => locked(ui, level as u8),
+                None => ui.string("sTargetTypeOpenDoor").to_string(),
             };
             let name = if name.is_empty() { ui.string("world").to_string() } else { name };
-            ui.text(3, 480.0, 300.0, 1.0, col, Align::Center, &format!("X) {verb}"));
-            ui.text(3, 480.0, 326.0, 1.0, col, Align::Center, &name);
+            Some(Prompt { verb, name, figures: None, crime: door_owned && door_lock.is_some() })
+        } else {
+            None
+        };
+        if let Some(p) = prompt {
+            nvv_game::hud::draw_prompt(ui, &self.hud_art, &p);
         }
         ui.set_opacity(1.0);
         // A sleep's dark, then the Sleep / Wait menu over everything.
@@ -17011,6 +17197,18 @@ const MINE_BODY: u64 = 1 << 40;
 /// The same for a destructible loose object (its index in the list is added).
 const DEST_BODY: u64 = 1 << 41;
 
+/// One whose shadow is shown (`who`: an actor of the drawn set, or None for the player).
+struct Shadowed {
+    who: Option<usize>,
+    place: Place,
+    /// Seconds it has been there, going back down once it is no longer among the nearest.
+    age: f32,
+    /// Where the body and its light were when `ground`, what it falls on, was looked for.
+    from: Vec3,
+    dir: Vec3,
+    ground: std::rc::Rc<Vec<[Vec3; 3]>>,
+}
+
 /// What lies near the player (`World::refresh_nearby`): indices into the actors, the
 /// loot's containers, the activators, the seats and the terminals.
 #[derive(Default)]
@@ -17105,144 +17303,6 @@ fn slow_step(what: &str, since: u64) -> u64 {
         crate::info!("Slow: {what} took {ms:.0} ms in one frame");
     }
     now
-}
-
-/// The Reflectron's rows: where the first is and how tall each is.
-/// The Reflectron's panel at the right [NVForever character-creator.md §4]: the title and
-/// the look's name, the rows of the tab (a list row its value between arrows, a slider its
-/// label over a bar with its ends' words, a centre mark, the race's tick and the knob), the
-/// six tabs, the four buttons with their keys; the confirmation over it.
-const RACE_PANEL_X: f32 = 500.0;
-const RACE_PANEL_W: f32 = 440.0;
-const RACE_ROW_TOP: f32 = 84.0;
-const RACE_ROW_H: f32 = 40.0;
-/// How many rows the panel shows at once (the rest scroll).
-const RACE_VISIBLE: usize = 9;
-const RACE_TABS_Y: f32 = 450.0;
-const RACE_BUTTONS_Y: f32 = 486.0;
-const RACE_BAR_X: f32 = RACE_PANEL_X + 40.0;
-const RACE_BAR_W: f32 = RACE_PANEL_W - 80.0;
-const RACE_CONFIRM_Y: f32 = 200.0;
-
-/// The first row shown when the cursor is on `row` of `n`.
-fn race_window(row: usize, n: usize) -> usize {
-    (row + 1).saturating_sub(RACE_VISIBLE).min(n.saturating_sub(RACE_VISIBLE))
-}
-
-fn draw_race_panel(ui: &mut nvv_render::ui::Ui, c: &nvv_game::creator::Creator, m: &nvv_game::creator::RaceMenu, far: bool) {
-    use nvv_game::creator::{Row, TABS};
-    use nvv_render::ui::{Align, AMBER};
-    let a = |t: f32| [AMBER[0], AMBER[1], AMBER[2], t];
-    let lit = a(0.22);
-    let (x0, w) = (RACE_PANEL_X, RACE_PANEL_W);
-    let p = &m.pick;
-    ui.rect(x0, 16.0, w, 512.0, [0.01, 0.015, 0.01, 0.92]);
-    ui.rect(x0, 16.0, w, 2.0, AMBER);
-    ui.rect(x0, 526.0, w, 2.0, AMBER);
-    ui.text(1, x0 + 16.0, 26.0, 1.0, AMBER, Align::Left, "APPEARANCE");
-    let race = c.races_of(p.female).get(p.race).map(|r| r.3.clone()).unwrap_or_default();
-    ui.text(3, x0 + w - 16.0, 30.0, 0.8, a(0.8), Align::Right, &format!("{} {race}", if p.female { "Female" } else { "Male" }));
-    ui.rect(x0 + 12.0, 64.0, w - 24.0, 1.0, a(0.18));
-    let rows = c.tab_rows(m);
-    let n = rows.len();
-    let first = race_window(m.row, n);
-    for k in first..(first + RACE_VISIBLE).min(n) {
-        let y = RACE_ROW_TOP + (k - first) as f32 * RACE_ROW_H;
-        let r = rows[k];
-        if k == m.row {
-            ui.rect(x0 + 8.0, y, w - 24.0, RACE_ROW_H - 4.0, lit);
-            ui.rect(x0 + 12.0, y + 14.0, 6.0, 6.0, AMBER);
-        }
-        let label: String = c.row_label(m, r).chars().take(30).collect();
-        match c.row_fraction(p, r) {
-            Some(f) => {
-                ui.text(3, x0 + 24.0, y + 1.0, 0.72, AMBER, Align::Left, &label);
-                let value = c.row_value(m, r);
-                let (low, high) = value.split_once(" / ").map(|(l, h)| (l.to_string(), h.to_string())).unwrap_or((String::new(), value.clone()));
-                if matches!(r, Row::Slider(_)) && !low.is_empty() {
-                    ui.text(3, x0 + w - 20.0, y + 1.0, 0.6, a(0.6), Align::Right, &format!("{low} / {high}").chars().take(26).collect::<String>());
-                } else {
-                    ui.text(3, x0 + w - 20.0, y + 1.0, 0.72, a(0.8), Align::Right, &high);
-                }
-                let by = y + 26.0;
-                ui.text(3, RACE_BAR_X - 16.0, by - 8.0, 0.7, a(0.8), Align::Center, "<");
-                ui.text(3, RACE_BAR_X + RACE_BAR_W + 16.0, by - 8.0, 0.7, a(0.8), Align::Center, ">");
-                ui.rect(RACE_BAR_X, by, RACE_BAR_W, 2.0, a(0.45));
-                ui.rect(RACE_BAR_X + RACE_BAR_W * 0.5 - 1.0, by - 4.0, 2.0, 10.0, a(0.45));
-                if let Some(t) = c.race_fraction(p, r) {
-                    ui.rect(RACE_BAR_X + RACE_BAR_W * t - 1.0, by + 3.0, 2.0, 6.0, [0.85, 0.75, 0.5, 0.9]);
-                }
-                let kx = RACE_BAR_X + RACE_BAR_W * f;
-                let mid = RACE_BAR_X + RACE_BAR_W * 0.5;
-                ui.rect(mid.min(kx), by - 1.0, (kx - mid).abs(), 4.0, a(0.7));
-                ui.rect(kx - 3.0, by - 6.0, 6.0, 14.0, AMBER);
-            }
-            None => {
-                ui.text(3, x0 + 24.0, y + 9.0, 0.82, AMBER, Align::Left, &label);
-                ui.text(3, x0 + 236.0, y + 9.0, 0.82, a(0.8), Align::Center, "<");
-                ui.text(3, x0 + w - 24.0, y + 9.0, 0.82, a(0.8), Align::Center, ">");
-                if r == Row::HairColour {
-                    let cc = p.colour.map(|v| v as f32 / 255.0);
-                    ui.rect(x0 + 270.0, y + 8.0, 110.0, RACE_ROW_H - 18.0, [cc[0], cc[1], cc[2], 1.0]);
-                } else {
-                    let v: String = c.row_value(m, r).chars().take(18).collect();
-                    ui.text(3, x0 + 326.0, y + 9.0, 0.78, AMBER, Align::Center, &v);
-                }
-            }
-        }
-    }
-    // A scrollbar when the tab has more rows than fit.
-    if n > RACE_VISIBLE {
-        let track = RACE_VISIBLE as f32 * RACE_ROW_H;
-        ui.rect(x0 + w - 8.0, RACE_ROW_TOP, 2.0, track, a(0.2));
-        let th = track * RACE_VISIBLE as f32 / n as f32;
-        ui.rect(x0 + w - 9.0, RACE_ROW_TOP + track * first as f32 / n as f32, 4.0, th, a(0.8));
-    }
-    // The tabs (those its limit leaves out dimmed).
-    let tw = w / TABS.len() as f32;
-    let open = c.menu_tabs(m);
-    for (i, t) in TABS.iter().enumerate() {
-        let tx = x0 + tw * i as f32;
-        let on = i == m.tab;
-        if on {
-            ui.rect(tx + 4.0, RACE_TABS_Y + 26.0, tw - 8.0, 2.0, AMBER);
-        }
-        let col = if on {
-            AMBER
-        } else if open.contains(&i) {
-            a(0.5)
-        } else {
-            a(0.15)
-        };
-        ui.text(3, tx + tw * 0.5, RACE_TABS_Y + 4.0, 0.62, col, Align::Center, t);
-    }
-    // The buttons.
-    let bw = w / 4.0;
-    for (i, (t, k)) in [("RANDOM", "[]"), ("UNDO", "O"), ("RESET", "START"), ("DONE", "/\\")].iter().enumerate() {
-        let bx = x0 + bw * i as f32;
-        ui.rect(bx + 4.0, RACE_BUTTONS_Y, bw - 8.0, 34.0, if i == 3 { a(0.3) } else { a(0.12) });
-        if i == 3 {
-            ui.rect(bx + 4.0, RACE_BUTTONS_Y, bw - 8.0, 1.0, AMBER);
-            ui.rect(bx + 4.0, RACE_BUTTONS_Y + 33.0, bw - 8.0, 1.0, AMBER);
-        }
-        ui.text(3, bx + bw * 0.5, RACE_BUTTONS_Y + 2.0, 0.66, AMBER, Align::Center, t);
-        ui.text(3, bx + bw * 0.5, RACE_BUTTONS_Y + 18.0, 0.5, a(0.6), Align::Center, &format!("{k})"));
-    }
-    // The hints at the picture's foot.
-    ui.text(3, 24.0, 500.0, 0.6, a(0.7), Align::Left, &format!("L/R) Tabs   RSTICK) Turn (or drag)   SELECT) {}", if far { "Face" } else { "Body" }));
-    if m.confirm {
-        ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 0.6]);
-        ui.rect(300.0, RACE_CONFIRM_Y, 360.0, 124.0, [0.01, 0.015, 0.01, 0.97]);
-        ui.rect(300.0, RACE_CONFIRM_Y, 360.0, 2.0, AMBER);
-        ui.rect(300.0, RACE_CONFIRM_Y + 122.0, 360.0, 2.0, AMBER);
-        ui.text(3, 480.0, RACE_CONFIRM_Y + 22.0, 0.85, AMBER, Align::Center, "Are you sure you want to finish?");
-        for (i, (t, yes)) in [("YES  X)", true), ("NO  O)", false)].iter().enumerate() {
-            let bx = 330.0 + 160.0 * i as f32;
-            let on = m.yes == *yes;
-            ui.rect(bx, RACE_CONFIRM_Y + 70.0, 140.0, 40.0, if on { a(0.3) } else { a(0.1) });
-            ui.text(3, bx + 70.0, RACE_CONFIRM_Y + 80.0, 0.8, AMBER, Align::Center, t);
-        }
-    }
 }
 
 /// A piece to throw: its model (cooked about its centre), where its centre starts, its half
