@@ -9,7 +9,7 @@
 //!   on the player and the player's hits on actors go through `Game::hit`: the actor's
 //!   health, its death, the XP for it, the quests that wait on it.
 //! - Levels: when NVForever says a level is due, the level-up screen spends its skill points
-//!   (`SkillSheet`) and, every other level, takes a perk (`PerkSheet`).
+//!   and, every other level, takes a perk (`crate::gamelevelup`).
 
 use crate::gamelayer::GameLayer;
 use fnv_sim::FormId;
@@ -44,18 +44,6 @@ pub struct LevelView {
     pub this: f64,
     pub next: f64,
     pub due: bool,
-}
-
-/// The level-up screen's state: the skills page, then (every other level) the perks page.
-pub struct LevelUp {
-    pub level: i32,
-    pub skills: fnv_game::levelup::SkillSheet,
-    pub perks: Option<fnv_game::levelup::PerkSheet>,
-    /// Names: of each skill, and of each perk with its required level.
-    pub skill_names: Vec<String>,
-    pub perk_names: Vec<(String, u8)>,
-    pub on_perks: bool,
-    pub sel: usize,
 }
 
 pub(crate) fn tab_of(kind: fnv_sim::forms::ItemKind) -> Option<usize> {
@@ -377,28 +365,15 @@ impl GameLayer {
         Some(LevelView { level: s.level, xp: s.xp, this: s.this, next: s.next, due: fnv_game::experience::level_up_due(g) })
     }
 
-    /// A level is taken: the screen to spend its skill points and choose its perk.
-    pub fn begin_level_up(&mut self) -> Option<LevelUp> {
+    /// The level-up menu, when a level is due (and nobody fights or looks for the player:
+    /// `experience::hunters`) or a script opened it; not over another menu.
+    pub fn begin_level_up(&mut self) -> Option<crate::gamelevelup::LevelUp> {
         let GameLayer::Running(g, ..) = self else { return None };
-        let level = fnv_game::experience::level_up(g);
-        let skills = fnv_game::levelup::SkillSheet::of_player(g, level);
-        let skill_names = skills.skills.iter().map(|&s| fnv_game::chargen::skill_name(g, s)).collect();
-        let perks = fnv_game::levelup::perk_due(g, level).then(|| fnv_game::levelup::PerkSheet::of_player(g, level));
-        let perk_names = perks.as_ref().map_or(Vec::new(), |p| p.perks.iter().map(|&id| g.perk_def(id).map_or((g.data.name(id), 0), |d| (d.name.clone(), d.min_level))).collect());
-        Some(LevelUp { level, skills, perks, skill_names, perk_names, on_perks: false, sel: 0 })
-    }
-
-    /// The level-up screen is done: its skill points and perk taken, the menu closed.
-    pub fn finish_level_up(&mut self, lu: &LevelUp) -> String {
-        let GameLayer::Running(g, ..) = self else { return String::new() };
-        lu.skills.apply(g);
-        let mut perk = String::new();
-        if let Some(p) = &lu.perks {
-            p.apply(g);
-            perk = p.chosen.iter().filter_map(|id| g.perk_def(*id).map(|d| d.name.clone())).collect::<Vec<_>>().join(", ");
-        }
-        g.close_menu();
-        format!("Level {}: {} skill points spent{}", lu.level, lu.skills.points - lu.skills.remaining(), if perk.is_empty() { String::new() } else { format!(", perk {perk}") })
+        let asked = match g.menu {
+            Some(code) => code == fnv_game::game::menus::LEVEL_UP,
+            None => fnv_game::experience::level_up_due(g) && fnv_game::experience::hunters(g) == 0,
+        };
+        asked.then(|| crate::gamelevelup::LevelUp::begin(g))
     }
 }
 
@@ -432,7 +407,7 @@ impl GameLayer {
         let shown = |m: FormId| -> (String, String, Vec<String>) {
             let d = g.data.messages.get(&m);
             let title = d.and_then(|d| d.title.clone()).unwrap_or_default();
-            let text = d.and_then(|d| d.text.clone()).map(|t| crate::gamelayer::vita_controls(&g.expand_codes(&t))).unwrap_or_default();
+            let text = d.and_then(|d| d.text.clone()).map(|t| crate::gamelayer::shown_text(g, &t)).unwrap_or_default();
             (title, text, d.map(|d| d.buttons.clone()).unwrap_or_default())
         };
         if code == fnv_game::game::menus::MESSAGE {

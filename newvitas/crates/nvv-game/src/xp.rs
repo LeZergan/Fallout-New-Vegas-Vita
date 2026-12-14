@@ -4,7 +4,8 @@
 //! cap), and the player's health (`Game::max_health` at the start, plus
 //! `fAVDHealthLevelMult` a level).
 //!
-//! Not yet: skill points and perks at a level up.
+//! These count only without NVForever's game (no `game.snap`). With it, its own XP and the
+//! level-up menu (`src/gamelevelup.rs`: skill points, perks) are the player's.
 
 use std::collections::HashMap;
 use std::path::Path;

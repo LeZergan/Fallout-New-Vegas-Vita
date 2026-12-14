@@ -244,7 +244,23 @@ impl GameLayer {
         g.world.global(id).ok()
     }
 
-    /// Moves the game's clock to `hour` (New Vitas's day passing), not as a script would.
+    /// The day runs on by `hours` (`gamerest::run_clock`): the hour of day now.
+    pub fn run_clock(&mut self, hours: f32) -> Option<f32> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        crate::gamerest::run_clock(g, hours)
+    }
+
+    /// A trip of `distance` units at `speed` units a second passes (`gamerest`): its
+    /// hours and the calendar after it.
+    pub fn pass_trip(&mut self, distance: f32, speed: f32) -> Option<(f64, [f32; 5])> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let hours = crate::gamerest::travel_hours(distance, speed, g.time_scale());
+        let c = crate::gamerest::pass_trip(g, hours)?;
+        Some((hours, [c.year, c.month, c.day, c.hour, c.days_passed]))
+    }
+
+    /// Sets the game's clock to `hour`, not as a script would.
+    #[cfg(feature = "devscript")]
     pub fn set_game_hour(&mut self, hour: f32) {
         let GameLayer::Running(g, ..) = self else { return };
         if let Some((id, _)) = g.world.forms.global_by_edid(fnv_sim::clock::GAME_HOUR) {
@@ -417,12 +433,13 @@ impl GameLayer {
     }
 
     /// One hour of a wait or a sleep passes (wait-menu.md §7, as NVForever's engine): the
-    /// calendar moves on an hour (GameHour, GameDaysPassed, the date) and every actor the
-    /// periodic choice covers picks its package for the new hour. Returns the calendar.
-    pub fn pass_hour(&mut self) -> Option<[f32; 5]> {
+    /// calendar moves on an hour (GameHour, GameDaysPassed, the date), it passes for the
+    /// player's body, and every actor the periodic choice covers picks its package for the
+    /// new hour (`gamerest::pass_hour`; `last`: the last of the hours asked). Returns the
+    /// calendar.
+    pub fn pass_hour(&mut self, sleeping: bool, last: bool) -> Option<[f32; 5]> {
         let GameLayer::Running(g, ..) = self else { return None };
-        let c = g.world.advance_hours(1.0).ok()?;
-        g.choose_packages_now();
+        let c = crate::gamerest::pass_hour(g, sleeping, last)?;
         Some([c.year, c.month, c.day, c.hour, c.days_passed])
     }
 

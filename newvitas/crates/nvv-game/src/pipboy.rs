@@ -11,8 +11,8 @@
 //! - DATA: Local Map, World Map, Quests, Misc, Radio.
 //!
 //! The canvas is drawn into the Pip-Boy model's screen texture by the caller
-//! (`nvv_render::pipboy`). Map markers the player has found (within [`DISCOVER`] units
-//! [hypothesis: the distance]) can be fast travelled to from World Map.
+//! (`nvv_render::pipboy`). Map markers the player has found (within its own radius
+//! [decomp: UpdateCompass 0x00779070]) can be fast travelled to from World Map.
 //!
 //! Buttons: L/R change tab, LEFT/RIGHT the sub-tab, UP/DOWN pick, CROSS uses, CIRCLE or
 //! TRIANGLE closes. Touch: [`PipBoy::touch`] with a point on the canvas.
@@ -20,8 +20,12 @@
 use glam::Vec3;
 use nvv_render::ui::{Align, Ui, AMBER};
 
-/// A map marker is found within this distance [hypothesis].
+/// The distance a map marker the game does not hold is found within [design]; the others
+/// have their own (`PipBoy::discover_markers`).
 pub const DISCOVER: f32 = 1500.0;
+/// No marker is looked at farther off than the compass shows places, as in the original's
+/// UpdateCompass (`iMapMarkerVisibleDistance`, 10000 by default).
+const FARTHEST: f32 = 10_000.0;
 /// The canvas (the game's `_pipboy_width`, `_pipboy_height`).
 pub const CANVAS: (f32, f32) = (1024.0, 768.0);
 /// Rows of a list page.
@@ -151,6 +155,7 @@ pub struct Art {
     pub background: Option<usize>,
     pub scanlines: Option<usize>,
     pub body: [Option<usize>; 6],
+    pub body_broken: [Option<usize>; 6],
     pub face: Option<usize>,
     /// The map's pictures (`ui/map/`, from the game's interface textures): each marker type's
     /// icon (0 undiscovered, 1 City … 14 Vault) and its inverted form, the player's arrow
@@ -161,6 +166,30 @@ pub struct Art {
     pub node: Option<usize>,
 }
 
+/// The menu's own pictures under `ui/` and the game's textures they are copied from (the
+/// cooker's `nvv-loading`): the background (`menus\main\stats_menu.xml`), the Vault Boy's
+/// parts, whole and at condition 0, and his face [NVForever pipboy.md: `stats_player_<part>`,
+/// `stats_player_face`].
+pub const PICTURES: [(&str, &str); 14] = [
+    ("pipboy_bg", r"textures\interface\shared\background\pipboy.dds"),
+    ("vb_head", r"textures\interface\stats\head.dds"),
+    ("vb_torso", r"textures\interface\stats\torso.dds"),
+    ("vb_left_arm", r"textures\interface\stats\left_arm.dds"),
+    ("vb_right_arm", r"textures\interface\stats\right_arm.dds"),
+    ("vb_left_leg", r"textures\interface\stats\left_leg.dds"),
+    ("vb_right_leg", r"textures\interface\stats\right_leg.dds"),
+    ("vb_head_broken", r"textures\interface\stats\head_broken.dds"),
+    ("vb_torso_broken", r"textures\interface\stats\torso_broken.dds"),
+    ("vb_left_arm_broken", r"textures\interface\stats\left_arm_broken.dds"),
+    ("vb_right_arm_broken", r"textures\interface\stats\right_arm_broken.dds"),
+    ("vb_left_leg_broken", r"textures\interface\stats\left_leg_broken.dds"),
+    ("vb_right_leg_broken", r"textures\interface\stats\right_leg_broken.dds"),
+    ("vb_face", r"textures\interface\stats\face_00.dds"),
+];
+
+/// The Vault Boy's parts in [`Art::body`]'s order (and [`StatusPage::limbs`]').
+const BODY_PARTS: [&str; 6] = ["vb_head", "vb_torso", "vb_left_arm", "vb_right_arm", "vb_left_leg", "vb_right_leg"];
+
 impl Art {
     /// Reads the menu's pictures from `ui/` under the cooked folder (copied from the game's
     /// interface textures) into the renderer's texture cache; the missing ones stay None.
@@ -170,7 +199,8 @@ impl Art {
             let gl = &r.gl;
             r.textures.load_dds(gl, name, &b, 0)
         };
-        let body = ["vb_head", "vb_torso", "vb_left_arm", "vb_right_arm", "vb_left_leg", "vb_right_leg"].map(&mut load);
+        let body = BODY_PARTS.map(&mut load);
+        let body_broken = BODY_PARTS.map(|n| load(&format!("{n}_broken")));
         let (background, scanlines, face) = (load("pipboy_bg"), load("pipboy_scanlines"), load("vb_face"));
         let mut load_map = |name: String| -> Option<usize> {
             let b = std::fs::read(dir.join("ui").join("map").join(format!("{name}.dds"))).ok()?;
@@ -180,7 +210,7 @@ impl Art {
         let map_icon = std::array::from_fn(|k| load_map(format!("icon_{k}")));
         let map_icon_inv = std::array::from_fn(|k| load_map(format!("icon_{k}_inv")));
         let (cursor, node) = (load_map("cursor".into()), load_map("node".into()));
-        Art { background, scanlines, body, face, map_icon, map_icon_inv, cursor, node }
+        Art { background, scanlines, body, body_broken, face, map_icon, map_icon_inv, cursor, node }
     }
 }
 
@@ -538,13 +568,16 @@ impl PipBoy {
     /// Marks the markers within [`DISCOVER`] of `pos` (horizontally) found; returns the
     /// names newly found.
     pub fn discover(&mut self, world: u32, pos: Vec3) -> Vec<String> {
-        self.discover_markers(world, pos).into_iter().map(|i| self.markers[i].name.clone()).collect()
+        self.discover_markers(world, pos, &|_| DISCOVER).into_iter().map(|i| self.markers[i].name.clone()).collect()
     }
 
-    pub fn discover_markers(&mut self, world: u32, pos: Vec3) -> Vec<usize> {
+    /// Marks the markers nearer to `pos` (horizontally) than their own `reach` found, none
+    /// beyond [`FARTHEST`]; returns the indices newly found.
+    pub fn discover_markers(&mut self, world: u32, pos: Vec3, reach: &dyn Fn(&MapMarker) -> f32) -> Vec<usize> {
         let mut new = Vec::new();
         for (i, (m, f)) in self.markers.iter().zip(self.found.iter_mut()).enumerate() {
-            if !*f && m.world == world && m.pos.truncate().distance(pos.truncate()) < DISCOVER {
+            let away = m.pos.truncate().distance(pos.truncate());
+            if !*f && m.world == world && away < FARTHEST && away < reach(m) {
                 *f = true;
                 new.push(i);
             }
@@ -1006,7 +1039,10 @@ impl PipBoy {
         self.hits.clear();
         let (w, h) = CANVAS;
         match self.art.background {
-            Some(t) => ui.image(t, 0.0, 0.0, w, h, [0.0, 0.0, 1.0, 1.0], [AMBER[0], AMBER[1], AMBER[2], 0.35]),
+            Some(t) => {
+                ui.rect(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 1.0]);
+                ui.image(t, 0.0, 0.0, w, h, [0.0, 0.0, 1.0, 1.0], [AMBER[0], AMBER[1], AMBER[2], 0.35]);
+            }
             None => ui.rect(0.0, 0.0, w, h, [0.05, 0.035, 0.01, 1.0]),
         }
         self.headline(ui, st);
@@ -1629,7 +1665,7 @@ impl PipBoy {
     }
 
     /// CND: the Vault Boy, a bar beside each body part as long as its condition, "Crippled"
-    /// in its place at 0 (the part dim) [NVForever pipboy.md, Status CND].
+    /// in its place at 0 (the part's broken picture, else the whole one dim) [NVForever pipboy.md, Status CND].
     fn condition_view(&mut self, ui: &mut Ui, sp: &StatusPage) {
         let z = 1.45;
         let (px, py, pw) = (50.0, 110.0, 855.0);
@@ -1651,8 +1687,11 @@ impl PipBoy {
         ];
         let crippled = |k: usize| sp.limbs[k] <= 0.0;
         for (k, x, y, w, h, tw, th) in parts {
-            if let Some(t) = self.art.body[k] {
-                ui.image(t, x, y, w * z, h * z, [0.0, 0.0, w / tw, h / th], if crippled(k) { DIM } else { AMBER });
+            let uv = [0.0, 0.0, w / tw, h / th];
+            match (self.art.body_broken[k], self.art.body[k]) {
+                (Some(t), _) if crippled(k) => ui.image(t, x, y, w * z, h * z, uv, AMBER),
+                (_, Some(t)) => ui.image(t, x, y, w * z, h * z, uv, if crippled(k) { DIM } else { AMBER }),
+                _ => {}
             }
         }
         if let Some(t) = self.art.face {
@@ -2063,6 +2102,18 @@ mod tests {
         PipBoy::new(&places)
     }
 
+    /// Every picture the Vault Boy is drawn from is one the cooker copies (none was: the
+    /// Status page showed only his bars).
+    #[test]
+    fn the_cooker_copies_the_vault_boy() {
+        let cooked = |n: &str| PICTURES.iter().any(|(name, _)| *name == n);
+        for part in BODY_PARTS {
+            assert!(cooked(part) && cooked(&format!("{part}_broken")), "{part}");
+        }
+        assert!(cooked("vb_face") && cooked("pipboy_bg"));
+        assert!(PICTURES.iter().all(|(_, src)| src.starts_with(r"textures\interface\") && src.ends_with(".dds")));
+    }
+
     #[test]
     fn the_perks_page_lists_traits_and_ranks_but_not_hidden_perks() {
         let e = |name: &str, rank, ranks, hidden| PerkEntry { name: name.into(), rank, ranks, hidden };
@@ -2090,6 +2141,19 @@ mod tests {
         p.discover(MOJAVE, Vec3::new(-62000.0, 12000.0, 0.0));
         let names: Vec<&str> = p.list().iter().map(|&i| p.markers[i].name.as_str()).collect();
         assert_eq!(names, vec!["Goodsprings", "Goodsprings Cemetery"]);
+    }
+
+    #[test]
+    fn each_marker_is_found_within_its_own_reach() {
+        let mut p = pip();
+        let at = p.markers.iter().find(|m| m.name == "Goodsprings").unwrap().pos;
+        let reach = |m: &MapMarker| if m.name == "Goodsprings" { 4000.0 } else { 0.0 };
+        assert!(p.discover_markers(MOJAVE, at + Vec3::new(4100.0, 0.0, 0.0), &reach).is_empty());
+        let found = p.discover_markers(MOJAVE, at + Vec3::new(3900.0, 0.0, 900.0), &reach);
+        assert_eq!(found.iter().map(|&i| p.markers[i].name.as_str()).collect::<Vec<_>>(), ["Goodsprings"]);
+        assert!(p.discover_markers(MOJAVE, at, &|_| 0.0).is_empty());
+        let mut q = pip();
+        assert!(q.discover_markers(MOJAVE, at, &|_| 0.0).is_empty(), "disabled in the world");
     }
 
     #[test]

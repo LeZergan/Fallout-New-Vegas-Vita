@@ -198,7 +198,7 @@ pub struct World {
     seats_by_ref: HashMap<u32, Vec<usize>>,
     /// The level-up screen while it is up (phase 6), the player's health as last synced
     /// with NVForever, and the held gun's rounds as last synced (gun, rounds).
-    level_up: Option<crate::gameitems::LevelUp>,
+    level_up: Option<crate::gamelevelup::LevelUp>,
     /// A character-creation menu on screen (the opening's).
     chargen: Option<crate::gamechargen::Chargen>,
     race_frames: u32,
@@ -2215,7 +2215,7 @@ impl World {
         let real_dt = dt;
         let pressed = self.wait_frame(pressed, touch, real_dt);
         let pressed = self.lockpick_frame(pad, pressed, real_dt);
-        let pressed = self.level_up_frame(pressed, touch);
+        let pressed = self.level_up_frame(pressed, pad.buttons, touch, real_dt);
         let pressed = self.chargen_frame(pressed, touch);
         let pressed = self.nv_menu_frame(pressed, touch);
         let pressed = self.term_frame(pressed, touch);
@@ -3350,8 +3350,8 @@ impl World {
         self.discover(dt);
         // The game's clock and New Vitas's are one: a script that set GameHour (the
         // opening's 23:00, VCG00 stage 0; 8:00 as Doc Mitchell says goodbye, VCG01 stage
-        // 200) moves the sky's; New Vitas's passing day is written back, so the scripts and
-        // the people's schedules read the time of day (the game layer kept noon).
+        // 200) moves the sky's; the day passing here runs the game's calendar, so the
+        // scripts and the people's schedules read the time of day, and midnight the date.
         if let Some(h) = self.game.game_hour() {
             // The first time, the game's own (a new game's opening sets it before New Vitas
             // writes; a save brings its own).
@@ -3360,9 +3360,8 @@ impl World {
                 self.hour = h.rem_euclid(24.0);
             }
         }
-        self.hour = (self.hour + rate * dt).rem_euclid(24.0);
+        self.hour = self.game.run_clock(rate * dt).unwrap_or((self.hour + rate * dt).rem_euclid(24.0));
         if self.game.running() {
-            self.game.set_game_hour(self.hour);
             self.hour_written = Some(self.hour);
         }
         // The image space modifiers on screen (the scripts', the player's hit).
@@ -5810,114 +5809,86 @@ impl World {
         }
     }
 
-    /// The level-up screen (phase 6): opened when NVForever has a level due (on foot, no
-    /// menu up); UP/DOWN pick, RIGHT/LEFT spend or take back a skill point, CROSS goes on
-    /// (to the perks every other level), CROSS on a perk takes it; done, NVForever applies
-    /// it all. Returns the buttons left for the rest of the frame.
-    fn level_up_frame(&mut self, pressed: u32, touch: Option<(f32, f32)>) -> u32 {
-        if self.level_up.is_none() {
-            let free = self.walking && !self.pipboy.open && self.live.is_none() && self.picking.is_none() && self.combat.dead_for.is_none() && self.combat.engaged == 0;
-            if free && self.game.level_view().is_some_and(|l| l.due) {
+    /// The level-up menu (`crate::gamelevelup`), opened on foot with no other menu up:
+    /// UP/DOWN pick; RIGHT/LEFT (held: again and again) spend or take back a skill point;
+    /// CROSS takes or gives back a perk; TRIANGLE, START (or CROSS on the skills) go on
+    /// once the page is complete; CIRCLE goes back to the skills. Returns the buttons left
+    /// for the rest of the frame.
+    fn level_up_frame(&mut self, pressed: u32, held: u32, touch: Option<(f32, f32)>, dt: f32) -> u32 {
+        let Some(mut lu) = self.level_up.take() else {
+            let free = self.walking && !self.pipboy.open && self.live.is_none() && self.picking.is_none() && self.chargen.is_none() && self.nv_menu.is_none() && self.combat.dead_for.is_none() && self.combat.engaged == 0;
+            if free {
                 self.level_up = self.game.begin_level_up();
                 if let Some(lu) = &self.level_up {
-                    crate::info!("Level up: level {} ({} skill points, perk {})", lu.level, lu.skills.points, if lu.perks.is_some() { "this level" } else { "next level" });
+                    crate::info!("Level up: level {} ({} skill points, perk {})", lu.level, lu.skills.points, if lu.brings_perk() { "this level" } else { "next level" });
                 }
             }
             return pressed;
-        }
-        let Some(lu) = self.level_up.as_mut() else { return pressed };
-        let n = if lu.on_perks { lu.perk_names.len() } else { lu.skill_names.len() }.max(1);
-        if pressed & SCE_CTRL_UP != 0 {
+        };
+        let b = |m: u32| pressed & m != 0;
+        let n = lu.rows().max(1);
+        let was = lu.sel;
+        if b(SCE_CTRL_UP) {
             lu.sel = (lu.sel + n - 1) % n;
         }
-        if pressed & SCE_CTRL_DOWN != 0 {
+        if b(SCE_CTRL_DOWN) {
             lu.sel = (lu.sel + 1) % n;
         }
-        lu.sel = lu.sel.min(n - 1);
-        let mut touch_confirm = false;
-        let mut touch_back = false;
-        let mut touch_raise = false;
-        let mut touch_lower = false;
-        if let Some((tx, ty)) = touch {
-            let rows_from = 100.0;
-            let row_h = 26.0;
-            if !lu.on_perks {
-                if (150.0..=810.0).contains(&tx) && ty >= rows_from - 2.0 {
-                    let row = ((ty - (rows_from - 2.0)) / row_h) as usize;
-                    if row < lu.skill_names.len() {
-                        if tx >= 768.0 {
-                            lu.sel = row;
-                            touch_raise = true;
-                        } else if tx >= 728.0 {
-                            lu.sel = row;
-                            touch_lower = true;
-                        } else if lu.sel == row {
-                            touch_raise = true;
-                        } else {
-                            lu.sel = row;
-                        }
-                    }
-                }
-                if lu.skills.complete() && (640.0..=820.0).contains(&tx) && (468.0..=508.0).contains(&ty) {
-                    touch_confirm = true;
-                }
-            } else if let Some(p) = &lu.perks {
-                let fit = 15usize;
-                let start = lu.sel.saturating_sub(fit - 1);
-                if (150.0..=810.0).contains(&tx) && ty >= rows_from - 2.0 {
-                    let k = ((ty - (rows_from - 2.0)) / row_h) as usize;
-                    if k < fit && start + k < p.perks.len() {
-                        let i = start + k;
-                        if lu.sel == i {
-                            touch_confirm = true;
-                        } else {
-                            lu.sel = i;
-                        }
-                    }
-                }
-                if (150.0..=340.0).contains(&tx) && (468.0..=508.0).contains(&ty) {
-                    touch_back = true;
+        let again = lu.held_again(held & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT) != 0, dt);
+        let mut raise = b(SCE_CTRL_RIGHT) || again && held & SCE_CTRL_RIGHT != 0;
+        let mut lower = b(SCE_CTRL_LEFT) || again && held & SCE_CTRL_LEFT != 0;
+        let mut next = b(SCE_CTRL_TRIANGLE | SCE_CTRL_START) || !lu.on_perks && b(SCE_CTRL_CROSS);
+        let mut take = lu.on_perks && b(SCE_CTRL_CROSS);
+        let mut back = b(SCE_CTRL_CIRCLE);
+        if let Some((x, y)) = touch {
+            use level_up_place as at;
+            let inside = |r: [f32; 4]| x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3];
+            let row = at::first(lu.sel) + ((y - at::TOP).max(0.0) / at::ROW) as usize;
+            if inside(at::NEXT) {
+                next = true;
+            } else if inside(at::BACK) {
+                back = true;
+            } else if y >= at::TOP && (at::LEFT..=at::LEFT + at::WIDTH).contains(&x) && row < lu.rows().min(at::first(lu.sel) + at::ROWS) {
+                let same = lu.sel == row;
+                lu.sel = row;
+                if lu.on_perks {
+                    // The first tap reads a perk, the second takes it.
+                    take = same;
+                } else if x >= at::PLUS - 24.0 {
+                    raise = true;
+                } else if x >= at::MINUS - 24.0 {
+                    lower = true;
                 }
             }
         }
-        let mut done = false;
+        let mut changed = lu.sel != was;
         if !lu.on_perks {
-            if pressed & SCE_CTRL_RIGHT != 0 || touch_raise {
-                lu.skills.raise(lu.sel);
-            }
-            if pressed & SCE_CTRL_LEFT != 0 || touch_lower {
-                lu.skills.lower(lu.sel);
-            }
-            if (pressed & SCE_CTRL_CROSS != 0 || touch_confirm) && lu.skills.complete() {
-                match &lu.perks {
-                    Some(p) if !p.perks.is_empty() => {
-                        lu.on_perks = true;
-                        lu.sel = 0;
-                    }
-                    _ => done = true,
-                }
-            }
-        } else {
-            if pressed & SCE_CTRL_CIRCLE != 0 || touch_back {
-                lu.on_perks = false;
-                lu.sel = 0;
-            }
-            if pressed & SCE_CTRL_CROSS != 0 || touch_confirm {
-                if let Some(p) = lu.perks.as_mut() {
-                    if let Some(&id) = p.perks.get(lu.sel) {
-                        p.toggle(id);
-                    }
-                    done = p.complete();
+            changed |= raise && lu.skills.raise(lu.sel) || lower && lu.skills.lower(lu.sel);
+        } else if take {
+            changed |= lu.toggle_perk();
+        }
+        if changed {
+            self.sound.player("menu_focus", 1, 0.4);
+        }
+        let mut done = false;
+        if let Some(g) = self.game.game_mut() {
+            if back && lu.on_perks {
+                lu.back(g);
+                self.sound.player("menu_ok", 1, 0.6);
+            } else if next && lu.complete() {
+                done = lu.next(g);
+                self.sound.player("menu_ok", 1, 0.6);
+                if done {
+                    let line = lu.finish(g);
+                    crate::info!("{line}");
                 }
             }
         }
         if done {
-            if let Some(lu) = self.level_up.take() {
-                let l = self.game.finish_level_up(&lu);
-                crate::info!("{l}");
-                self.toast = Some((format!("Level {}", lu.level), 2.0));
-                self.health_seen = -1.0;
-            }
+            self.toast = Some((format!("{} {}", lu.words.level, lu.level), 2.0));
+            self.health_seen = -1.0;
+        } else {
+            self.level_up = Some(lu);
         }
         0
     }
@@ -10756,7 +10727,7 @@ impl World {
                 let mut t = t + dt;
                 while t >= HOUR_SECONDS && w.passed < w.hours {
                     t -= HOUR_SECONDS;
-                    match self.game.pass_hour() {
+                    match self.game.pass_hour(w.sleep, w.passed + 1 >= w.hours) {
                         Some(c) => {
                             w.passed += 1;
                             crate::info!("{}: hour {} of {} passed (GameHour {:.2}, GameDaysPassed {:.2})", if w.sleep { "sleep" } else { "wait" }, w.passed, w.hours, c[3], c[4]);
@@ -13489,7 +13460,9 @@ impl World {
             return;
         }
         if let Some(lu) = &self.level_up {
-            draw_level_up(ui, lu);
+            let of = if lu.on_perks { lu.perk_rows.get(lu.sel).map(|p| ("PERK", p.name.as_str())) } else { lu.skill_names.get(lu.sel).map(|n| ("AVIF", n.as_str())) };
+            let stat = of.and_then(|(kind, name)| self.item_icons.stat(&mut self.renderer, kind, name));
+            draw_level_up(ui, lu, stat);
             ui.draw(&mut self.renderer);
             return;
         }
@@ -15826,17 +15799,17 @@ impl World {
     }
 
     /// Fast travel to map marker `i`: not with enemies near; out of an interior first; the
-    /// clock moves on by the walk's time [hypothesis: distance at the run speed, at the
-    /// timescale].
+    /// clock and the player's body move on by the way's time (`gamerest::travel_hours`)
+    /// [hypothesis: the straight line at the run speed].
     fn fast_travel(&mut self, i: usize) {
         self.trip = true;
         if !self.body.on_ground && !self.body.swimming {
-            self.toast = Some(("You cannot fast travel while jumping or falling.".to_string(), 3.0));
+            self.toast = Some((self.game.said("sNoFastTravelInAir", "You cannot fast travel while jumping or falling."), 3.0));
             crate::info!("Fast travel refused: in air");
             return;
         }
         if self.combat.engaged > 0 || self.wait_refusal(false, None).is_some() {
-            self.toast = Some(("You cannot fast travel when enemies are nearby.".to_string(), 3.0));
+            self.toast = Some((self.game.said("sNoFastTravelHostileActorsNear", "You cannot fast travel when enemies are nearby."), 3.0));
             crate::info!("Fast travel refused: enemies near");
             return;
         }
@@ -15853,8 +15826,20 @@ impl World {
         let to_world = if self.world_cooked(m.world) { m.world } else { WASTELAND_NV };
         self.switch_world(to_world);
         self.collision.set_space(nvv_phys::Space::Exterior(to_world));
-        let hours = from.truncate().distance(m.map.truncate()) / nvv_phys::RUN_SPEED * config::TIMESCALE / 3600.0;
-        self.hour = (self.hour + hours).rem_euclid(24.0);
+        let way = from.truncate().distance(m.map.truncate());
+        let hours = match self.game.pass_trip(way, nvv_phys::RUN_SPEED) {
+            Some((hours, c)) => {
+                self.hour = c[3];
+                self.hour_written = Some(self.hour);
+                hours
+            }
+            // No game: New Vitas's own clock moves on.
+            None => {
+                let hours = crate::gamerest::travel_hours(way, nvv_phys::RUN_SPEED, f64::from(config::TIMESCALE));
+                self.hour = (self.hour + hours as f32).rem_euclid(24.0);
+                hours
+            }
+        };
         self.body = nvv_phys::Character::new(m.pos + Vec3::new(0.0, 0.0, 40.0));
         self.eye = self.body.eye();
         self.land_on_ground = true;
@@ -15875,12 +15860,14 @@ impl World {
             return;
         }
         self.discover_in = 0.5;
-        for index in self.pipboy.discover_markers(self.world, self.body.pos) {
+        let game = &self.game;
+        let reach = |m: &nvv_game::pipboy::MapMarker| game.marker_reach(m.world, m.pos, nvv_game::pipboy::DISCOVER);
+        for index in self.pipboy.discover_markers(self.world, self.body.pos, &reach) {
             let marker = &self.pipboy.markers[index];
-            self.game.discover_marker(marker.world, marker.pos);
+            let xp = self.game.find_marker(marker.world, marker.pos);
             let name = &marker.name;
-            crate::info!("Location found: {name}");
-            self.toast = Some((format!("{name} discovered"), 3.0));
+            crate::info!("Location found: {name}, {} XP", xp.unwrap_or(0));
+            self.toast = Some((format!("{} {name}", self.game.said("sDiscoveredText", "You have discovered")), 3.0));
         }
     }
 
@@ -16679,51 +16666,102 @@ pub struct LiveTalk {
 /// NVForever's Stimpak (ALCH 00015169).
 const STIMPAK: u32 = 0x0001_5169;
 
-/// The level-up screen: the skills with their values and the points left, or the perks
-/// offered (dim when the player does not meet them yet).
-fn draw_level_up(ui: &mut nvv_render::ui::Ui, lu: &crate::gameitems::LevelUp) {
+/// Where the level-up menu's pieces are (drawn and touched at the same places).
+mod level_up_place {
+    /// The list: its left edge, its width, its first row's top, a row's height, how many fit.
+    pub const LEFT: f32 = 96.0;
+    pub const WIDTH: f32 = 424.0;
+    pub const TOP: f32 = 104.0;
+    pub const ROW: f32 = 27.0;
+    pub const ROWS: usize = 13;
+    /// The middle of a skill row's "-", value and "+".
+    pub const MINUS: f32 = 392.0;
+    pub const VALUE: f32 = 440.0;
+    pub const PLUS: f32 = 490.0;
+    pub const BACK: [f32; 4] = [96.0, 466.0, 200.0, 42.0];
+    pub const NEXT: [f32; 4] = [320.0, 466.0, 200.0, 42.0];
+
+    /// The first row shown with `sel` picked.
+    pub fn first(sel: usize) -> usize {
+        sel.saturating_sub(ROWS - 1)
+    }
+}
+
+/// The level-up menu: the skills with their values, or the perks offered (dim when the
+/// player does not meet them yet); beside it the picked one's picture and words (`stat`:
+/// as cooked for the Pip-Boy; a perk's requirements and ranks come from the rules).
+fn draw_level_up(ui: &mut nvv_render::ui::Ui, lu: &crate::gamelevelup::LevelUp, stat: Option<(Option<usize>, String)>) {
+    use level_up_place as at;
     use nvv_render::ui::{Align, AMBER};
     let dim = [AMBER[0], AMBER[1], AMBER[2], 0.45];
+    let lit = [AMBER[0], AMBER[1], AMBER[2], 0.22];
     ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 0.7]);
-    ui.rect(120.0, 30.0, 720.0, 484.0, [0.02, 0.03, 0.02, 0.9]);
-    ui.rect(120.0, 30.0, 720.0, 2.0, AMBER);
-    ui.text(1, 480.0, 42.0, 1.2, AMBER, Align::Center, &format!("LEVEL {}", lu.level));
-    let rows_from = 100.0;
-    let row_h = 26.0;
-    if !lu.on_perks {
-        ui.text(3, 480.0, 72.0, 0.9, AMBER, Align::Center, &format!("Skill points left: {}   (RIGHT/LEFT, X when done)", lu.skills.remaining()));
-        for (i, name) in lu.skill_names.iter().enumerate() {
-            let y = rows_from + i as f32 * row_h;
-            if i == lu.sel {
-                ui.rect(150.0, y - 2.0, 660.0, row_h, [AMBER[0], AMBER[1], AMBER[2], 0.2]);
+    ui.rect(80.0, 24.0, 800.0, 496.0, [0.02, 0.03, 0.02, 0.92]);
+    ui.rect(80.0, 24.0, 800.0, 2.0, AMBER);
+    ui.rect(80.0, 518.0, 800.0, 2.0, AMBER);
+    ui.text(1, 480.0, 36.0, 1.1, AMBER, Align::Center, &lu.words.title);
+    ui.text(3, 480.0, 72.0, 0.9, AMBER, Align::Center, &lu.counter());
+    let start = at::first(lu.sel);
+    for (k, i) in (start..lu.rows()).take(at::ROWS).enumerate() {
+        let y = at::TOP + k as f32 * at::ROW;
+        if i == lu.sel {
+            ui.rect(at::LEFT, y - 2.0, at::WIDTH, at::ROW, lit);
+        }
+        // A long name gets smaller to fit its place.
+        let fitted = |ui: &nvv_render::ui::Ui, text: &str, room: f32| 0.95 * (room / ui.measure(3, 0.95, text).max(1.0)).min(1.0);
+        match &lu.perks {
+            Some(p) if lu.on_perks => {
+                let label = &lu.perk_rows[i].label;
+                if p.perks.get(i).is_some_and(|id| p.chosen.contains(id)) {
+                    ui.rect(at::LEFT + 8.0, y + 7.0, 10.0, 10.0, AMBER);
+                }
+                let size = fitted(ui, label, at::WIDTH - 36.0);
+                ui.text(3, at::LEFT + 26.0, y, size, if p.available.get(i) == Some(&true) { AMBER } else { dim }, Align::Left, label);
             }
-            let gained = lu.skills.value(i) - lu.skills.start[i];
-            ui.text(3, 170.0, y, 0.95, AMBER, Align::Left, name);
-            let v = if gained > 0 { format!("{} (+{gained})", lu.skills.value(i)) } else { lu.skills.value(i).to_string() };
-            ui.text(3, 718.0, y, 0.95, AMBER, Align::Right, &v);
-            ui.text(3, 750.0, y, 0.9, AMBER, Align::Center, "[-]");
-            ui.text(3, 792.0, y, 0.9, AMBER, Align::Center, "[+]");
-        }
-        if lu.skills.complete() {
-            ui.rect(650.0, 472.0, 160.0, 28.0, [AMBER[0], AMBER[1], AMBER[2], 0.16]);
-            ui.text(3, 730.0, 477.0, 0.95, AMBER, Align::Center, "Done (X)");
-        }
-    } else if let Some(p) = &lu.perks {
-        ui.text(3, 480.0, 72.0, 0.9, AMBER, Align::Center, &format!("{}   (X takes, O back)", fnv_game::levelup::perk_counter(p.left())));
-        let fit = 15usize;
-        let start = lu.sel.saturating_sub(fit - 1);
-        for (k, i) in (start..lu.perk_names.len()).take(fit).enumerate() {
-            let y = rows_from + k as f32 * row_h;
-            if i == lu.sel {
-                ui.rect(150.0, y - 2.0, 660.0, row_h, [AMBER[0], AMBER[1], AMBER[2], 0.2]);
+            _ => {
+                let name = &lu.skill_names[i];
+                let size = fitted(ui, name, at::MINUS - at::LEFT - 34.0);
+                ui.text(3, at::LEFT + 14.0, y, size, AMBER, Align::Left, name);
+                ui.text(3, at::VALUE, y, 0.95, AMBER, Align::Center, &lu.skills.value(i).to_string());
+                if lu.skills.can_lower(i) {
+                    ui.text(3, at::MINUS, y, 0.95, AMBER, Align::Center, "-");
+                }
+                if lu.skills.can_raise(i) {
+                    ui.text(3, at::PLUS, y, 0.95, AMBER, Align::Center, "+");
+                }
             }
-            let (name, min) = &lu.perk_names[i];
-            let ok = p.available.get(i).copied().unwrap_or(false);
-            let chosen = p.perks.get(i).is_some_and(|id| p.chosen.contains(id));
-            ui.text(3, 170.0, y, 0.95, if ok { AMBER } else { dim }, Align::Left, &format!("{}{name}", if chosen { "> " } else { "" }));
-            ui.text(3, 790.0, y, 0.95, if ok { AMBER } else { dim }, Align::Right, &format!("level {min}"));
         }
-        ui.text(3, 150.0, 477.0, 0.9, AMBER, Align::Left, "Back: Skills (O)");
+    }
+    let (picture, words) = stat.unwrap_or_default();
+    let words = match lu.perk_rows.get(lu.sel) {
+        Some(p) if lu.on_perks => p.info.clone(),
+        _ => words,
+    };
+    let (x, w, mut y) = (544.0, 320.0, at::TOP);
+    if let Some(t) = picture {
+        let size = 124.0;
+        ui.image(t, x + (w - size) * 0.5, y, size, size, [0.0, 0.0, 1.0, 1.0], AMBER);
+        y += size + 8.0;
+    }
+    let lines: Vec<String> = words.split('\n').flat_map(|p| if p.is_empty() { vec![String::new()] } else { nvv_cooked::text::wrap(p, w, |s: &str| ui.measure(3, 0.75, s)) }).collect();
+    // A description too long for its place is drawn smaller.
+    let room = 510.0 - y;
+    let k = (room / (lines.len() as f32 * 20.0).max(1.0)).clamp(0.7, 1.0);
+    for (i, l) in lines.iter().enumerate() {
+        let top = y + i as f32 * 20.0 * k;
+        if top + 20.0 * k > 512.0 {
+            break;
+        }
+        ui.text(3, x, top, 0.75 * k, AMBER, Align::Left, l);
+    }
+    let complete = lu.complete();
+    let mut button = |r: [f32; 4], on: bool, label: &str| {
+        ui.rect(r[0], r[1], r[2], r[3], if on { lit } else { [0.0, 0.0, 0.0, 0.4] });
+        ui.text(3, r[0] + r[2] * 0.5, r[1] + 10.0, 0.95, if on { AMBER } else { dim }, Align::Center, label);
+    };
+    button(at::NEXT, complete, &format!("/\\) {}", lu.next_word()));
+    if lu.on_perks {
+        button(at::BACK, true, &format!("O) {}", lu.words.back));
     }
 }
 

@@ -8,6 +8,7 @@ mod body_spacing;
 pub mod caravan;
 pub mod credits;
 pub mod combat;
+pub mod control_text;
 pub mod controls;
 pub mod creature_attacks;
 pub mod dialogue;

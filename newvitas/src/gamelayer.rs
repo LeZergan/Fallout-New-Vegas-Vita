@@ -251,18 +251,46 @@ impl GameLayer {
         Some(g.snapshot())
     }
 
-    /// Match a cooked Pip-Boy marker to its placed reference, then run the discovery challenges.
-    pub fn discover_marker(&mut self, world: u32, pos: glam::Vec3) {
-        let Self::Running(g, sync, _) = self else { return };
-        let Some(markers) = sync.markers.get(&world) else { return };
-        let nearest = markers.iter()
+    /// The placed reference of a cooked Pip-Boy marker.
+    fn marker_at(&self, world: u32, pos: glam::Vec3) -> Option<FormId> {
+        let Self::Running(_, sync, _) = self else { return None };
+        sync.markers.get(&world)?.iter()
             .map(|(at, id)| (at.distance_squared(pos.truncate()), *id))
             .filter(|(distance, _)| *distance < 4.0)
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((_, marker)) = nearest {
-            if g.player.found_markers.insert(marker) {
-                g.challenge_marker_found(marker);
-            }
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, marker)| marker)
+    }
+
+    /// A cooked Pip-Boy marker found before this run: its challenges, no experience.
+    pub fn discover_marker(&mut self, world: u32, pos: glam::Vec3) {
+        let Some(marker) = self.marker_at(world, pos) else { return };
+        let Self::Running(g, ..) = self else { return };
+        if g.player.found_markers.insert(marker) {
+            g.challenge_marker_found(marker);
+        }
+    }
+
+    /// How near a cooked Pip-Boy marker is found from (`gameplaces::reach`), 0 while it is
+    /// disabled; `unknown` for one the game does not hold.
+    pub fn marker_reach(&self, world: u32, pos: glam::Vec3, unknown: f32) -> f32 {
+        match (self, self.marker_at(world, pos)) {
+            (Self::Running(g, ..), Some(marker)) => crate::gameplaces::reach(g, marker).unwrap_or(0.0),
+            _ => unknown,
+        }
+    }
+
+    /// The player found a cooked Pip-Boy marker (`gameplaces::found`): the experience.
+    pub fn find_marker(&mut self, world: u32, pos: glam::Vec3) -> Option<i64> {
+        let marker = self.marker_at(world, pos)?;
+        let Self::Running(g, ..) = self else { return None };
+        crate::gameplaces::found(g, marker)
+    }
+
+    /// `gamewords::said`, or `english` without a game.
+    pub fn said(&self, key: &str, english: &str) -> String {
+        match self {
+            Self::Running(g, ..) => crate::gamewords::said(g, key, english),
+            _ => english.to_string(),
         }
     }
 
@@ -528,6 +556,7 @@ impl GameLayer {
 /// grew for the whole session before) turned into the HUD's notices.
 fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
     use fnv_game::trace::EventKind as E;
+    use crate::gamewords::{counted_item, said};
     use fnv_sim::FormId;
     let quest_name = |g: &fnv_game::Game<'static>, q: FormId| g.data.quests.get(&q).and_then(|d| d.name.clone()).filter(|n| !n.trim().is_empty());
     let item_name = |g: &fnv_game::Game<'static>, i: FormId| g.world.forms.get(i).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty());
@@ -562,18 +591,18 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
                 script_issue(sync, unit, format!("{name} failed: {error}"));
                 None
             }
-            E::QuestCompleted { quest } => quest_name(g, *quest).map(|n| format!("Quest completed: {n}")),
-            E::QuestFailed { quest } => quest_name(g, *quest).map(|n| format!("Quest failed: {n}")),
+            E::QuestCompleted { quest } => quest_name(g, *quest).map(|n| format!("{}: {n}", said(g, "sQuestCompletedText", "Quest completed"))),
+            E::QuestFailed { quest } => quest_name(g, *quest).map(|n| format!("{}: {n}", said(g, "sQuestFailed", "Quest failed"))),
             E::ObjectiveDisplayed { quest, index, on: true } => {
                 let text = g.data.quests.get(quest).and_then(|d| d.objectives.get(index)).and_then(|o| o.text.clone());
                 if let (true, Some(n)) = (sync.announced.insert(quest.0), quest_name(g, *quest)) {
-                    sync.notices.push(format!("Quest added: {n}"));
+                    sync.notices.push(format!("{}: {n}", said(g, "sQuestAddedText", "Quest added")));
                 }
                 text.map(|t| format!("> {t}"))
             }
-            E::ItemAdded { to, item, count, silent: false } if *to == FormId::PLAYER_REF => item_name(g, *item).map(|n| if *count > 1 { format!("{n} ({count}) added") } else { format!("{n} added") }),
-            E::ItemRemoved { from, item, count, silent: false } if *from == FormId::PLAYER_REF => item_name(g, *item).map(|n| if *count > 1 { format!("{n} ({count}) removed") } else { format!("{n} removed") }),
-            E::MessageShown { message, text: Some(t), buttons, .. } if buttons.is_empty() && !g.data.messages.get(message).is_some_and(|d| d.message_box) && !t.trim().is_empty() => Some(vita_controls(t)),
+            E::ItemAdded { to, item, count, silent: false } if *to == FormId::PLAYER_REF => item_name(g, *item).map(|n| counted_item(&n, *count, &said(g, "sAddItemtoInventory", "added"))),
+            E::ItemRemoved { from, item, count, silent: false } if *from == FormId::PLAYER_REF => item_name(g, *item).map(|n| counted_item(&n, *count, &said(g, "sRemoveItemfromInventory", "removed"))),
+            E::MessageShown { message, text: Some(t), buttons, .. } if buttons.is_empty() && !g.data.messages.get(message).is_some_and(|d| d.message_box) && !t.trim().is_empty() => Some(message_text(g, *message, t)),
             _ => None,
         };
         if let Some(l) = line {
@@ -595,7 +624,7 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
         let title = |c: FormId| g.data.challenge_defs.get(&c).map_or_else(|| g.data.name(c), |d| d.title(g));
         let text = match n {
             Notice::Progress { challenge, progress, threshold } => format!("{} {progress}/{threshold}", title(challenge)),
-            Notice::Completed { challenge } => format!("Challenge completed: {}", title(challenge)),
+            Notice::Completed { challenge } => format!("{}: {}", said(g, "sChallengeComplete", "Challenge completed"), title(challenge)),
         };
         crate::info!("Challenge: {text}");
         sync.notices.push(text);
@@ -697,69 +726,20 @@ impl GameLayer {
     }
 }
 
-/// The game's text with its control codes (`&sUActnMenumode;`, `&-sUActnForward;`…, the
-/// keys the original's settings name: "press" and the key, or the key alone with `-`)
-/// written as the Vita's controls in New Vitas [design: the original draws the PC key
-/// or the pad's button there]. Runs of the four movement codes read as the left stick, and
-/// the PC text's "The mouse" as the right stick. Unknown codes are left as written.
-pub fn vita_controls(text: &str) -> String {
-    if !text.contains("UActn") {
-        return text.to_string();
+/// The game's `text` as New Vitas shows it: its control codes as the Vita's controls
+/// (`nvv_game::control_text`), then the rest (`&PCName;`...) by the game. In this order: a
+/// translated copy has the controls' names as settings, which the game would write in
+/// their place ("Прыжок" for the key that jumps).
+pub fn shown_text(g: &fnv_game::Game, text: &str) -> String {
+    let word = |key: &str| Some(crate::gamewords::word(g, key, "")).filter(|w| !w.is_empty());
+    g.expand_codes(&nvv_game::control_text::vita_controls(text, &word))
+}
+
+/// A message's text as shown: from its record when that has control codes (the event's
+/// has the game's words for them already), unless numbers were written into it.
+fn message_text(g: &fnv_game::Game, message: FormId, event: &str) -> String {
+    match g.data.messages.get(&message).and_then(|d| d.text.as_deref()) {
+        Some(t) if t.contains("&s") && !t.contains('%') => shown_text(g, t),
+        _ => shown_text(g, event),
     }
-    let key = |name: &str| -> Option<&'static str> {
-        Some(match name {
-            "forward" | "back" | "sldleft" | "sldright" | "slideleft" | "slideright" => "the left stick",
-            "activate" => "X",
-            "grab" => "a finger held on the screen",
-            "attack" => "R",
-            "aim" | "block" => "L",
-            "jump" => "TRIANGLE",
-            "readyweapon" | "ready" => "SQUARE (hold)",
-            "reload" => "SQUARE",
-            "sneak" | "crouch" => "DOWN",
-            "menumode" | "pipboy" => "CIRCLE",
-            // The rear touch pad: drawn as the touch pad button (`TOUCH)`, nvv-render ui.rs).
-            "vats" => "TOUCH)",
-            "togglepov" | "pov" => "SELECT",
-            "run" | "togglerun" | "alwaysrun" => "the left stick pushed all the way",
-            "wait" | "rest" => "START",
-            "quickkeys" | "hotkeys" => "the D-pad",
-            _ => return None,
-        })
-    };
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    let mut last_stick = false;
-    while let Some(at) = rest.find('&') {
-        let tail = &rest[at + 1..];
-        let Some(end) = tail.find(';') else { break };
-        let code = &tail[..end];
-        let dash = code.starts_with('-');
-        let name = code.trim_start_matches('-').to_ascii_lowercase();
-        let Some(action) = name.strip_prefix("suactn").and_then(key) else {
-            out.push_str(&rest[..at + 1]);
-            rest = tail;
-            last_stick = false;
-            continue;
-        };
-        out.push_str(&rest[..at]);
-        let stick = action == "the left stick";
-        // The four movement keys in a row are one stick.
-        if !(stick && last_stick && rest[..at].is_empty()) {
-            if !dash && action.contains("pushed all the way") {
-                out.push_str("push the left stick all the way");
-            } else {
-                if !dash && !stick && !action.starts_with("the ") {
-                    out.push_str("press ");
-                } else if !dash && action.starts_with("the ") {
-                    out.push_str("use ");
-                }
-                out.push_str(action);
-            }
-        }
-        last_stick = stick;
-        rest = &tail[end + 1..];
-    }
-    out.push_str(rest);
-    out.replace("The mouse turns you", "The right stick turns you")
 }
