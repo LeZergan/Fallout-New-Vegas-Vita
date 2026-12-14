@@ -476,6 +476,7 @@ pub mod actors;
 pub mod blastfx;
 pub mod cjk;
 pub mod text;
+pub mod words;
 pub mod collision;
 pub mod interiors;
 pub mod loose;

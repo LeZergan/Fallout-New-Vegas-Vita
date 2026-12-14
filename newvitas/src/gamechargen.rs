@@ -15,7 +15,15 @@ use fnv_sim::FormId;
 use nvv_render::ui::{Align, Ui, AMBER};
 
 /// The name's keys, a row each; the last row is Delete and Done.
-pub const KEYS: [&str; 5] = ["ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz", "0123456789-' "];
+const KEYS: [&str; 5] = ["ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz", "0123456789-' "];
+/// The same for a copy in a Cyrillic code page: its own letters but Ё, which the game's font lacks (the Vita's
+/// keyboard has the rest).
+const CYRILLIC: [&str; 5] = ["АБВГДЕЖЗИЙКЛМНОП", "РСТУФХЦЧШЩЪЫЬЭЮЯ", "абвгдежзийклмноп", "рстуфхцчшщъыьэюя", "0123456789-' "];
+
+/// The keys of this copy's language.
+pub fn keys() -> &'static [&'static str; 5] {
+    if nvv_cooked::text::cyrillic() { &CYRILLIC } else { &KEYS }
+}
 
 pub enum Sheet {
     Name { text: String, row: usize, col: usize, limit: usize },
@@ -96,7 +104,7 @@ impl Chargen {
 
     fn rows(&self) -> usize {
         match &self.sheet {
-            Sheet::Name { .. } => KEYS.len() + 1,
+            Sheet::Name { .. } => keys().len() + 1,
             Sheet::Special { names, .. } => names.len(),
             Sheet::Tags { rows, .. } => rows.len(),
             Sheet::Traits { rows, .. } => rows.len(),
@@ -106,13 +114,13 @@ impl Chargen {
     /// A key of the name's keyboard typed (or Delete).
     pub fn type_key(&mut self, row: usize, col: usize) {
         let Sheet::Name { text, limit, .. } = &mut self.sheet else { return };
-        if row >= KEYS.len() {
+        if row >= keys().len() {
             if col == 0 {
                 text.pop();
             }
             return;
         }
-        if let Some(c) = KEYS[row].chars().nth(col) {
+        if let Some(c) = keys()[row].chars().nth(col) {
             if text.chars().count() < *limit {
                 text.push(c);
             }
@@ -127,12 +135,12 @@ impl Chargen {
         match &mut self.sheet {
             Sheet::Name { row, col, .. } => {
                 if up {
-                    *row = (*row + KEYS.len()) % (KEYS.len() + 1);
+                    *row = (*row + keys().len()) % (keys().len() + 1);
                 }
                 if down {
-                    *row = (*row + 1) % (KEYS.len() + 1);
+                    *row = (*row + 1) % (keys().len() + 1);
                 }
-                let width = if *row >= KEYS.len() { 2 } else { KEYS[*row].chars().count() };
+                let width = if *row >= keys().len() { 2 } else { keys()[*row].chars().count() };
                 if left {
                     *col = (*col + width - 1) % width;
                 }
@@ -142,10 +150,10 @@ impl Chargen {
                 *col = (*col).min(width - 1);
                 let (r, c) = (*row, *col);
                 if square {
-                    self.type_key(KEYS.len(), 0);
+                    self.type_key(keys().len(), 0);
                 }
                 if cross {
-                    if r >= KEYS.len() && c == 1 {
+                    if r >= keys().len() && c == 1 {
                         return Some(DONE);
                     }
                     self.type_key(r, c);
@@ -205,6 +213,12 @@ impl GameLayer {
         let special = SPECIALS.map(|c| nvv_game::pipboy::stat_value(fnv_game::functions::actor_value_capped(g, p, c))).collect();
         let skills = SKILLS.filter(|&c| c != BIG_GUNS).map(|c| (chargen::skill_name(g, c), nvv_game::pipboy::stat_value(fnv_game::functions::actor_value_capped(g, p, c)))).collect();
         Some((special, skills))
+    }
+
+    /// The seven S.P.E.C.I.A.L. names as the game's records write them.
+    pub fn special_names(&self) -> Vec<String> {
+        let GameLayer::Running(g, ..) = self else { return Vec::new() };
+        (0..7).map(|i| chargen::skill_name(g, chargen::special_code(i))).collect()
     }
 
     /// Whether the player is a woman (the game's: GetPCIsSex).
@@ -385,19 +399,22 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
             ui.text(1, 480.0, 98.0, 1.1, AMBER, Align::Center, &format!("{text}_"));
             let hint = c.notice.clone().map_or("(R) The Vita's keyboard".to_string(), |n| format!("{n}   (X) DONE   (R) Type again"));
             ui.text(3, 480.0, 140.0, 0.8, AMBER, Align::Center, &hint);
-            for (r, keys) in KEYS.iter().enumerate() {
-                for (k, ch) in keys.chars().enumerate() {
-                    let rect = [128.0 + k as f32 * 54.0, 160.0 + r as f32 * 50.0, 48.0, 44.0];
+            // Centred, thirteen keys of 54 to a row, more of them narrower.
+            let wide = keys().iter().map(|k| k.chars().count()).max().unwrap_or(1) as f32;
+            let step = (770.0 / wide).min(54.0);
+            for (r, line) in keys().iter().enumerate() {
+                for (k, ch) in line.chars().enumerate() {
+                    let rect = [480.0 + (k as f32 - wide * 0.5) * step, 160.0 + r as f32 * 50.0, step - 6.0, 44.0];
                     let on = *row == r && *col == k;
                     ui.rect(rect[0], rect[1], rect[2], rect[3], if on { lit } else { [0.0, 0.0, 0.0, 0.4] });
-                    ui.text(3, rect[0] + 24.0, rect[1] + 10.0, 1.0, AMBER, Align::Center, if ch == ' ' { "_" } else { &keys[k..k + ch.len_utf8()] });
+                    ui.text(3, rect[0] + (step - 6.0) * 0.5, rect[1] + 10.0, 1.0, AMBER, Align::Center, &if ch == ' ' { '_' } else { ch }.to_string());
                     c.hits.push((rect, r * 100 + k));
                 }
             }
-            let y = 160.0 + KEYS.len() as f32 * 50.0 + 6.0;
+            let y = 160.0 + keys().len() as f32 * 50.0 + 6.0;
             for (k, label) in [&words.delete, &words.done].into_iter().enumerate() {
                 let rect = [260.0 + k as f32 * 240.0, y, 200.0, 44.0];
-                let on = *row == KEYS.len() && *col == k;
+                let on = *row == keys().len() && *col == k;
                 ui.rect(rect[0], rect[1], rect[2], rect[3], if on { lit } else { [0.0, 0.0, 0.0, 0.4] });
                 ui.text(3, rect[0] + 100.0, rect[1] + 10.0, 1.0, if k == 1 && !complete { dim } else { AMBER }, Align::Center, label);
                 c.hits.push((rect, if k == 0 { DELETE } else { DONE }));

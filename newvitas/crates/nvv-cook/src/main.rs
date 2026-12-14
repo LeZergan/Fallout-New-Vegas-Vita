@@ -182,6 +182,12 @@ fn main() {
     if places {
         let n = cooker.cook_places(world).expect("cook places");
         println!("places: {n} map markers");
+        // Alone (a recook of the names): the other worldspaces' too, which `--worlds` writes.
+        let others: Vec<u32> = nvv_cooked::worlds::load(&out).iter().map(|w| w.id).filter(|w| *w != world).collect();
+        if !other_worlds && !others.is_empty() {
+            let n = cooker.cook_world_places(&others).expect("cook the other worlds' places");
+            println!("places: {n} map markers in {} other worldspaces", others.len());
+        }
     }
     if toggled {
         let t = Instant::now();

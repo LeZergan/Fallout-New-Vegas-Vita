@@ -354,6 +354,7 @@ pub fn draw_item_menu(ui: &mut Ui, art: &HudArt, m: &ItemMenu) {
     // The buttons: right-aligned 10 short of the other half's end, 670 and 715 down.
     let right = rx + HALF_W - 10.0;
     for (k, (label, pad, on)) in m.buttons.iter().enumerate() {
+        let label = &*ui.own(label);
         button(ui, v, right, 670.0 + 45.0 * k as f32, label, *pad, amber(if *on { 1.0 } else { DIM }));
     }
     if !m.subtitle.is_empty() {
@@ -698,13 +699,15 @@ fn draw_card(ui: &mut Ui, v: V, cx: f32, cy: f32, card: &Card) {
     for t in &card.tiles {
         let (x, y) = (cx + TILE_W * f32::from(t.col), cy + TILE_H * f32::from(t.row));
         frame(ui, x, y, TILE_W);
-        v.text(ui, 2, x + 5.0, y + 20.0, col, Align::Left, &t.title);
+        let title = ui.own(&t.title);
+        v.text(ui, 2, x + 5.0, y + 20.0, col, Align::Left, &title);
         v.text(ui, 2, x + TILE_W - 10.0, y + 20.0, col, Align::Right, &t.value);
     }
     let y = cy + TILE_H;
     if let Some(c) = card.condition {
         frame(ui, cx, y, TILE_W);
-        v.text(ui, 2, cx + 5.0, y + 20.0, col, Align::Left, "CND");
+        let cnd = ui.own("CND");
+        v.text(ui, 2, cx + 5.0, y + 20.0, col, Align::Left, &cnd);
         // The bar 62 in, 15 down, 20 high, 72 short of the tile.
         let (bx, by, bw, bh) = (cx + 62.0, y + 15.0, TILE_W - 72.0, 20.0);
         v.rect(ui, bx, by, bw, bh, [AMBER[0], AMBER[1], AMBER[2], 0.25]);
@@ -797,6 +800,7 @@ pub fn draw_recipe_menu(ui: &mut Ui, art: &HudArt, m: &RecipeMenu) {
     }
     let right = rx + HALF_W - 10.0;
     for (k, (label, pad, on)) in m.buttons.iter().enumerate() {
+        let label = &*ui.own(label);
         button(ui, v, right, 670.0 + 45.0 * k as f32, label, *pad, amber(if *on { 1.0 } else { DIM }));
     }
     if !m.subtitle.is_empty() {

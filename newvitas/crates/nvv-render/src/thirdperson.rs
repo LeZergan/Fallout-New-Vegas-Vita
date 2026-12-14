@@ -341,6 +341,30 @@ impl PlayerBody {
         self.set.cast_shadow(r, 0, light_at)
     }
 
+    /// Draws the body for the face menu: standing, without what the world has it do. The game
+    /// waits while the menu is open, and an idle under way (the opening's waking up in bed)
+    /// held the body lying out of the menu's window for as long.
+    pub fn draw_portrait(&mut self, r: &mut Renderer, viewproj: &Mat4, planes: &[Vec4; 6], camera: Vec3, light: &Lighting) {
+        let s = &mut self.set;
+        let kept = (s.idle_layer.remove(&0), s.adjust.remove(&0), s.look_at.remove(&0), s.nod.remove(&0), s.ragdoll.remove(&0), s.opacity.remove(&0));
+        // No blend into it or out of it.
+        s.cut(0);
+        self.draw(r, viewproj, planes, camera, light);
+        let s = &mut self.set;
+        fn back<T>(m: &mut HashMap<usize, T>, v: Option<T>) {
+            if let Some(v) = v {
+                m.insert(0, v);
+            }
+        }
+        back(&mut s.idle_layer, kept.0);
+        back(&mut s.adjust, kept.1);
+        back(&mut s.look_at, kept.2);
+        back(&mut s.nod, kept.3);
+        back(&mut s.ragdoll, kept.4);
+        back(&mut s.opacity, kept.5);
+        s.cut(0);
+    }
+
     /// Draws the body in the world.
     pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, planes: &[Vec4; 6], camera: Vec3, light: &Lighting) {
         self.set.draw(r, PLACE, viewproj, planes, camera, light, self.clock, &|_| {});

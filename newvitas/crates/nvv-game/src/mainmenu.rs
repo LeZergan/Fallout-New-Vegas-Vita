@@ -628,7 +628,7 @@ impl MainMenu {
         let top = (544.0 - item * listed.len() as f32) * 0.5;
         let keys_here = self.page == Page::Main;
         for (row, &i) in listed.iter().enumerate() {
-            let label = ENTRIES[i].1;
+            let label = &*ui.own(ENTRIES[i].1).to_uppercase();
             let y = top + row as f32 * item;
             let chosen = i == self.sel;
             if chosen && keys_here {

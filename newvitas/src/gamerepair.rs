@@ -229,9 +229,9 @@ pub fn draw_service(ui: &mut nvv_render::ui::Ui, svc: &RepairService, caps: u32)
     use nvv_render::ui::{Align, AMBER};
     let dim = [AMBER[0], AMBER[1], AMBER[2], 0.55];
     ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 0.88]);
-    ui.text(7, 480.0, 14.0, 1.0, AMBER, Align::Center, &format!("REPAIR - {}", svc.vendor_name.to_uppercase()));
+    ui.text(7, 480.0, 14.0, 1.0, AMBER, Align::Center, &format!("{} - {}", ui.word("sRepairServicesTitle", "REPAIR"), svc.vendor_name.to_uppercase()));
     ui.text(3, 920.0, 18.0, 0.9, AMBER, Align::Right, &format!("Caps {caps}"));
-    ui.text(3, 40.0, 18.0, 0.9, dim, Align::Left, &format!("Their Repair skill {:.0}", svc.skill));
+    ui.text(3, 40.0, 18.0, 0.9, dim, Align::Left, &format!("{} {:.0}", ui.word("sRepairSkill", "Repair skill"), svc.skill));
     if svc.rows.is_empty() {
         ui.text(3, 480.0, 240.0, 1.0, dim, Align::Center, "You carry nothing that needs mending.");
     }

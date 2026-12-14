@@ -33,7 +33,7 @@ const ROWS: usize = 8;
 const ROW_H: f32 = 58.0;
 const LIST_TOP: f32 = 130.0;
 /// Text sizes (font 3) [design: readable on the Vita's screen through the glass].
-const BODY: f32 = 2.1;
+const BODY: f32 = 1.7;
 const HEAD: f32 = 1.6;
 /// The headline's figures (their boxes are narrow).
 const FIGURES: f32 = 1.15;
@@ -157,6 +157,10 @@ pub struct Art {
     pub body: [Option<usize>; 6],
     pub body_broken: [Option<usize>; 6],
     pub face: Option<usize>,
+    /// The brackets over a limb's bar: the head's and torso's, a left limb's, a right one's.
+    pub bars: [Option<usize>; 3],
+    /// The radiation page's: the bracket, the one with the scale, the arrow.
+    pub rad: [Option<usize>; 3],
     /// The map's pictures (`ui/map/`, from the game's interface textures): each marker type's
     /// icon (0 undiscovered, 1 City … 14 Vault) and its inverted form, the player's arrow
     /// and the highlight box's dot.
@@ -170,7 +174,7 @@ pub struct Art {
 /// cooker's `nvv-loading`): the background (`menus\main\stats_menu.xml`), the Vault Boy's
 /// parts, whole and at condition 0, and his face [NVForever pipboy.md: `stats_player_<part>`,
 /// `stats_player_face`].
-pub const PICTURES: [(&str, &str); 14] = [
+pub const PICTURES: [(&str, &str); 20] = [
     ("pipboy_bg", r"textures\interface\shared\background\pipboy.dds"),
     ("vb_head", r"textures\interface\stats\head.dds"),
     ("vb_torso", r"textures\interface\stats\torso.dds"),
@@ -185,6 +189,13 @@ pub const PICTURES: [(&str, &str); 14] = [
     ("vb_left_leg_broken", r"textures\interface\stats\left_leg_broken.dds"),
     ("vb_right_leg_broken", r"textures\interface\stats\right_leg_broken.dds"),
     ("vb_face", r"textures\interface\stats\face_00.dds"),
+    // The brackets over the limbs' bars, the radiation's brackets and its arrow.
+    ("bar_head", r"textures\interface\vats\vats_head_divider.dds"),
+    ("bar_left", r"textures\interface\vats\vats_left_divider.dds"),
+    ("bar_right", r"textures\interface\vats\vats_right_divider.dds"),
+    ("rad_bracket", r"textures\interface\stats\rad_effects_bracket.dds"),
+    ("rad_scale", r"textures\interface\stats\rad_meter_bracket.dds"),
+    ("rad_arrow", r"textures\interface\shared\arrow\pointer_tail.dds"),
 ];
 
 /// The Vault Boy's parts in [`Art::body`]'s order (and [`StatusPage::limbs`]').
@@ -202,6 +213,8 @@ impl Art {
         let body = BODY_PARTS.map(&mut load);
         let body_broken = BODY_PARTS.map(|n| load(&format!("{n}_broken")));
         let (background, scanlines, face) = (load("pipboy_bg"), load("pipboy_scanlines"), load("vb_face"));
+        let bars = ["bar_head", "bar_left", "bar_right"].map(&mut load);
+        let rad = ["rad_bracket", "rad_scale", "rad_arrow"].map(&mut load);
         let mut load_map = |name: String| -> Option<usize> {
             let b = std::fs::read(dir.join("ui").join("map").join(format!("{name}.dds"))).ok()?;
             let gl = &r.gl;
@@ -210,7 +223,7 @@ impl Art {
         let map_icon = std::array::from_fn(|k| load_map(format!("icon_{k}")));
         let map_icon_inv = std::array::from_fn(|k| load_map(format!("icon_{k}_inv")));
         let (cursor, node) = (load_map("cursor".into()), load_map("node".into()));
-        Art { background, scanlines, body, body_broken, face, map_icon, map_icon_inv, cursor, node }
+        Art { background, scanlines, body, body_broken, face, bars, rad, map_icon, map_icon_inv, cursor, node }
     }
 }
 
@@ -503,6 +516,8 @@ pub struct PipBoy {
     /// NVForever's perks of the player and notes (name, text), set by the caller each frame
     /// while open.
     pub perks: Vec<String>,
+    /// The seven S.P.E.C.I.A.L. names as the copy writes them (English without any).
+    pub special_names: Vec<String>,
     pub notes: Vec<(String, String)>,
     /// The STATS General page's figures (the caller's, each frame the page shows), and
     /// whether it shows the reputations (the original's first list) or the statistics.
@@ -562,7 +577,7 @@ impl PipBoy {
         }
         markers.sort_by(|a, b| a.name.cmp(&b.name));
         let found = vec![false; markers.len()];
-        PipBoy { open: false, list_text: 1.0, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), perks: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, card: None, active_quest: None, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, local_view: None, world_view: None, drawn_view: [None; 2], art: Art::default(), hits: Vec::new() }
+        PipBoy { open: false, list_text: 1.0, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), perks: Vec::new(), special_names: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, card: None, active_quest: None, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, local_view: None, world_view: None, drawn_view: [None; 2], art: Art::default(), hits: Vec::new() }
     }
 
     /// Marks the markers within [`DISCOVER`] of `pos` (horizontally) found; returns the
@@ -773,7 +788,7 @@ impl PipBoy {
             return None;
         }
         match self.page().1 {
-            1 => SPECIAL.get(self.sel.min(SPECIAL.len() - 1)).map(|n| ("AVIF", n.to_string())),
+            1 => Some(("AVIF", self.special_name(self.sel.min(SPECIAL.len() - 1)))),
             2 => skills.get(self.sel.min(skills.len().checked_sub(1)?)).map(|(n, _)| ("AVIF", n.clone())),
             3 => {
                 let p = self.perks.get(self.sel.min(self.perks.len().checked_sub(1)?))?;
@@ -791,6 +806,10 @@ impl PipBoy {
             4 => self.general.karma.as_ref().map(|k| ("KARMA", k.picture.clone())),
             _ => None,
         }
+    }
+
+    fn special_name(&self, k: usize) -> String {
+        self.special_names.get(k).filter(|n| !n.is_empty()).map_or_else(|| SPECIAL[k].to_string(), Clone::clone)
     }
 
     /// The item the ITEMS list has selected, when it shows the inventory.
@@ -1049,7 +1068,7 @@ impl PipBoy {
         match self.page() {
             (Tab::Stats, 0) => self.status(ui, st),
             (Tab::Stats, 1) => {
-                let rows: Vec<(String, String)> = SPECIAL.iter().enumerate().map(|(k, n)| (n.to_string(), st.special.get(k).map_or("-".into(), |v| v.to_string()))).collect();
+                let rows: Vec<(String, String)> = (0..SPECIAL.len()).map(|k| (self.special_name(k), st.special.get(k).map_or("-".into(), |v| v.to_string()))).collect();
                 self.list_page(ui, &rows);
                 self.stat_panel(ui);
             }
@@ -1060,12 +1079,12 @@ impl PipBoy {
                 self.list_page(ui, &rows);
                 self.stat_panel(ui);
                 if st.points > 0 {
-                    ui.text(3, 75.0, 600.0, HEAD * 0.8, AMBER, Align::Left, &format!("Skill points: {} (X adds one)", st.points));
+                    ui.text(3, 75.0, 600.0, HEAD * 0.8, AMBER, Align::Left, &format!("{}: +{} X)", ui.own("Skills"), st.points));
                 }
             }
             (Tab::Stats, 3) => {
                 if self.perks.is_empty() {
-                    self.plain_rows(ui, &[("No perks yet".to_string(), String::new())]);
+                    // An empty page, as the original's.
                 } else {
                     let rows: Vec<(String, String)> = self.perks.iter().map(|p| (p.clone(), String::new())).collect();
                     self.list_page(ui, &rows);
@@ -1074,7 +1093,7 @@ impl PipBoy {
             }
             (Tab::Data, 3) => {
                 if self.notes.is_empty() {
-                    self.plain_rows(ui, &[("No notes".to_string(), String::new())]);
+                    // An empty page, as the original's.
                 } else {
                     let rows: Vec<(String, Option<bool>, bool)> = self.notes.iter().map(|n| (n.0.clone(), Some(false), false)).collect();
                     self.mark_list(ui, &rows);
@@ -1088,7 +1107,7 @@ impl PipBoy {
             (Tab::Items, _) if !self.inv.is_empty() => {
                 let items = self.inv_rows();
                 if items.is_empty() {
-                    self.plain_rows(ui, &[("Nothing".to_string(), String::new())]);
+                    // An empty page, as the original's.
                 } else {
                     // "Name (count)", a filled square before what is worn or held
                     // [NVForever pipboy.md §5].
@@ -1112,32 +1131,28 @@ impl PipBoy {
                                 Some(c) => self.item_card(ui, c),
                                 None => self.detail(ui, &fallback),
                             }
-                            // The Maintain, Mod, Drop and Hotkey hints at the top right as the original has them,
-                            // the word before its key (placed right-to-left with exact touch zones).
+                            // The buttons down the page's right edge, the word before its key
+                            // [documented: inventory_menu.xml, `IM_ButtonRect`].
                             let scale = HEAD * 0.72;
-                            let mut hints: Vec<(String, Option<Hit>)> = Vec::new();
+                            let mut hints: Vec<(&str, &str, Option<Hit>)> = vec![("Drop", "/\\)", Some(Hit::Drop(it_id)))];
+                            if it_tab <= 1 && self.card.as_ref().is_some_and(|c| c.condition.is_some()) {
+                                hints.push(("Repair", "[])", None));
+                            }
                             if it_tab <= 2 {
-                                hints.push(("Hotkey START)".into(), Some(Hit::Hotkey(it_id))));
+                                hints.push(("Hotkey", "START)", Some(Hit::Hotkey(it_id))));
                             }
-                            hints.push(("Drop /\\)".into(), Some(Hit::Drop(it_id))));
-                            if it_tab <= 1 {
-                                if it_tab == 0 && self.moddable {
-                                    hints.push(("Mod SELECT)".into(), None));
-                                }
-                                if let Some(c) = self.card.as_ref().and_then(|c| c.condition) {
-                                    let word = if c >= if it_tab == 0 { 0.75 } else { 0.5 } { "Maintain" } else { "Repair" };
-                                    hints.push((format!("{word} [])"), None));
-                                }
+                            if it_tab == 0 && self.moddable {
+                                hints.push(("Mod", "SELECT)", None));
                             }
-                            let mut rx = 905.0;
-                            let gap = 22.0;
-                            for (text, hit) in hints.into_iter().rev() {
-                                let tw = ui.measure(3, scale, &text).max(36.0);
-                                ui.text(3, rx, 96.0, scale, AMBER, Align::Right, &text);
+                            for (k, (word, key, hit)) in hints.into_iter().enumerate() {
+                                let text = format!("{} {key}", ui.own(word));
+                                let s = scale * (300.0 / ui.measure(3, scale, &text).max(1.0)).min(1.0);
+                                let y = 122.0 + k as f32 * 44.0;
+                                let tw = ui.measure(3, s, &text).max(36.0);
+                                ui.text(3, 900.0, y, s, AMBER, Align::Right, &text);
                                 if let Some(h) = hit {
-                                    self.hits.push(([rx - tw - 8.0, 88.0, tw + 16.0, 40.0], h));
+                                    self.hits.push(([900.0 - tw - 8.0, y - 8.0, tw + 16.0, 42.0], h));
                                 }
-                                rx -= tw + gap;
                             }
                         }
                     }
@@ -1174,7 +1189,7 @@ impl PipBoy {
             (Tab::Data, 1) => self.map_page(ui, st, false),
             (Tab::Data, 2) => {
                 if self.quests.is_empty() {
-                    self.plain_rows(ui, &[("No quests".to_string(), String::new())]);
+                    // An empty page, as the original's.
                 } else {
                     // The active quest's square filled (the one the player chose, else the
                     // first running one), done quests at half strength [NVForever pipboy.md
@@ -1193,7 +1208,7 @@ impl PipBoy {
             (Tab::Data, 4) => {
                 let rows: Vec<(String, Option<bool>, bool)> = self.radio.iter().map(|(n, on)| (n.clone(), Some(*on), false)).collect();
                 if rows.is_empty() {
-                    self.plain_rows(ui, &[("No signal".to_string(), String::new())]);
+                    // An empty page, as the original's.
                 } else {
                     self.mark_list(ui, &rows);
                 }
@@ -1213,58 +1228,80 @@ impl PipBoy {
     /// DT, Caps; DATA: the place and the time), as `stats_menu.xml` places them.
     fn headline(&self, ui: &mut Ui, st: &Status) {
         let y = 50.0;
-        let line = |ui: &mut Ui, x: f32, w: f32| ui.rect(x, y + 34.0, w, 3.0, AMBER);
-        line(ui, 50.0, 60.0);
-        ui.rect(50.0, y + 34.0, 3.0, 22.0, AMBER);
-        ui.text(1, 120.0, y + 8.0, 1.0, AMBER, Align::Left, TABS[tab_index(self.tab)].1);
-        let boxes: Vec<(f32, f32, String)> = match self.tab {
-            // The game's boxes (x 270, 380, 545, 690), widened for the larger figures.
+        let line = |ui: &mut Ui, x: f32, w: f32| ui.rect(x, y, w, 3.0, AMBER);
+        // The corner at the left, the title on the line, the line on to the first box.
+        line(ui, 50.0, 50.0);
+        fade_down(ui, 50.0, y, 50.0);
+        let title = ui.own(TABS[tab_index(self.tab)].1);
+        ui.text(1, 112.0, y - 14.0, 1.0, AMBER, Align::Left, &title);
+        let after = 124.0 + ui.measure(1, 1.0, &title);
+        let figures = |a: &str, b: String| (a.to_string(), b);
+        // The game's boxes: LVL 270, HP 380, AP 545, XP 690; Wg 265, HP 430, DT 595, Caps 715
+        // [documented: stats_menu.xml, inventory_menu.xml].
+        let boxes: Vec<(f32, f32, (String, String))> = match self.tab {
             Tab::Stats => vec![
-                (230.0, 110.0, format!("LVL {}", st.level)),
-                (350.0, 205.0, format!("HP {:.0}/{:.0}", st.health, st.max_health)),
-                (565.0, 135.0, format!("AP {:.0}/{:.0}", st.ap.0, st.ap.1)),
-                (710.0, 195.0, st.next_xp.map_or(format!("XP {}", st.xp), |n| format!("XP {}/{n}", st.xp))),
+                (270.0, 100.0, figures("LVL", st.level.to_string())),
+                (380.0, 155.0, figures("HP", format!("{:.0}/{:.0}", st.health, st.max_health))),
+                (545.0, 135.0, figures("AP", format!("{:.0}/{:.0}", st.ap.0, st.ap.1))),
+                (690.0, 215.0, figures("XP", st.next_xp.map_or(st.xp.to_string(), |n| format!("{}/{n}", st.xp)))),
             ],
-            // The game's boxes (Wg 215, HP 380, DT 545, Caps 665), moved for the larger figures.
             Tab::Items => vec![
-                (225.0, 160.0, format!("Wg {}/{}", st.weight.0.floor() as i32, st.weight.1.round() as i32)),
-                (395.0, 160.0, format!("HP {:.0}/{:.0}", st.health, st.max_health)),
-                (565.0, 120.0, format!("DT {:.1}", st.dt)),
-                (695.0, 210.0, format!("Caps {}", st.caps)),
+                (265.0, 155.0, figures("Wg", format!("{}/{}", st.weight.0.floor() as i32, st.weight.1.round() as i32))),
+                (430.0, 155.0, figures("HP", format!("{:.0}/{:.0}", st.health, st.max_health))),
+                (595.0, 110.0, figures("DT", format!("{:.1}", st.dt))),
+                (715.0, 190.0, figures("Caps", st.caps.to_string())),
             ],
             // The place right-aligned at 630, the date and time at 855 [documented:
             // map_menu.xml; NVForever pipboy.md §5.3].
-            Tab::Data => vec![(230.0, 400.0, st.location.to_string()), (640.0, 265.0, if st.date.is_empty() { format!("{}:{:02}", st.hour as u32, (st.hour.fract() * 60.0) as u32) } else { st.date.to_string() })],
+            Tab::Data => vec![(270.0, 360.0, (String::new(), st.location.to_string())), (640.0, 265.0, (String::new(), if st.date.is_empty() { format!("{}:{:02}", st.hour as u32, (st.hour.fract() * 60.0) as u32) } else { st.date.to_string() }))],
         };
-        for (x, w, text) in boxes {
+        if let Some((x, _, _)) = boxes.first() {
+            line(ui, after, (x - 10.0 - after).max(0.0));
+        }
+        for (x, w, (title, value)) in boxes {
             line(ui, x, w);
-            ui.rect(x + w - 3.0, y + 8.0, 3.0, 29.0, AMBER);
-            ui.text(3, x + w - 10.0, y + 12.0, FIGURES, AMBER, Align::Right, &text);
+            fade_down(ui, x + w - 3.0, y, 60.0);
+            // The title at the box's left, its figure at the right [documented: card_info.xml];
+            // both smaller when the larger words do not fit beside each other.
+            let title = ui.own(&title);
+            let room = w - if title.is_empty() { 17.0 } else { 27.0 };
+            let need = ui.measure(3, FIGURES, &title) + ui.measure(3, FIGURES, &value);
+            let s = FIGURES * (room / need.max(1.0)).min(1.0);
+            let ty = y + 14.0 + (FIGURES - s) * 12.0;
+            ui.text(3, x + 5.0, ty, s, AMBER, Align::Left, &title);
+            ui.text(3, x + w - 10.0, ty, s, AMBER, Align::Right, &value);
         }
     }
 
     /// The bottom tab bar: a line and the five sub-tabs, the one shown in a box.
     fn bottom_bar(&mut self, ui: &mut Ui) {
-        // Higher than the game's (the curved glass hides the canvas's bottom rows here).
-        let (y, x0, x1) = (640.0, 50.0, 905.0);
-        ui.rect(x0, y + 40.0, x1 - x0, 3.0, AMBER);
-        ui.rect(x0, y - 10.0, 3.0, 53.0, AMBER);
-        ui.rect(x1 - 3.0, y - 10.0, 3.0, 53.0, AMBER);
+        // Higher than the game's (the curved glass hides the canvas's bottom rows here). The
+        // names stand on the line, which breaks for each [documented: bottom_tab_bar.xml].
+        let (y, x0, w) = (662.0, 50.0, 855.0);
+        fade_up(ui, x0, y + 3.0, 60.0);
+        fade_up(ui, x0 + w - 3.0, y + 3.0, 60.0);
         let names = subtabs(self.tab);
-        let step = (x1 - x0) / 5.0;
         let shown = self.page().1;
+        let step = (w + 150.0) / 6.0;
+        // One size for the five; a name that is too long for its place is smaller still.
+        let names: Vec<String> = names.iter().map(|n| ui.own(n)).collect();
+        let widest = names.iter().map(|n| ui.measure(3, TAB, n)).fold(1.0, f32::max);
+        let s = TAB * ((step - 30.0) / widest).clamp(0.8, 1.0);
+        let mut from = x0;
         for (k, n) in names.iter().enumerate() {
-            let cx = x0 + step * (k as f32 + 0.5);
-            let tw = ui.measure(3, TAB, n) + 16.0;
+            let cx = x0 + step * (k + 1) as f32 - 75.0;
+            let s = s.min(s * (step - 24.0) / ui.measure(3, s, n).max(1.0));
+            let tw = ui.measure(3, s, n) + 22.0;
+            let (bx, by) = (cx - tw * 0.5, y - 24.0);
+            ui.rect(from, y, (bx - from).max(0.0), 3.0, AMBER);
+            from = bx + tw;
             if k == shown {
-                ui.rect(cx - tw * 0.5, y, tw, 40.0, [0.05, 0.03, 0.0, 1.0]);
-                for (rx, ry, rw, rh) in [(cx - tw * 0.5, y, tw, 3.0), (cx - tw * 0.5, y + 37.0, tw, 3.0), (cx - tw * 0.5, y, 3.0, 40.0), (cx + tw * 0.5 - 3.0, y, 3.0, 40.0)] {
-                    ui.rect(rx, ry, rw, rh, AMBER);
-                }
+                highlight(ui, bx, by, tw, 50.0);
             }
-            ui.text(3, cx, y + 8.0, TAB, if k == shown { AMBER } else { DIM }, Align::Center, n);
-            self.hits.push(([cx - step * 0.5, y - 10.0, step, 60.0], Hit::Sub(k)));
+            ui.text(3, cx, y - 14.0 + (TAB - s) * 12.0, s, AMBER, Align::Center, n);
+            self.hits.push(([cx - step * 0.5, y - 32.0, step, 66.0], Hit::Sub(k)));
         }
+        ui.rect(from, y, x0 + w - from, 3.0, AMBER);
     }
 
     /// The size of the lists' names.
@@ -1282,9 +1319,9 @@ impl PipBoy {
                 highlight(ui, 60.0, y - 4.0, 520.0, ROW_H - 4.0);
             }
             let full = self.list_size();
-            ui.text(3, 565.0, y + (BODY - full) * 10.0, full, AMBER, Align::Right, value);
+            ui.text(3, 565.0, y + 5.0 + (BODY - full) * 12.0, full, AMBER, Align::Right, value);
             let (n, ns) = fitted_name(ui, name, 475.0 - ui.measure(3, full, value), full);
-            ui.text(3, 75.0, y + (BODY - ns) * 10.0, ns, AMBER, Align::Left, &n);
+            ui.text(3, 75.0, y + 5.0 + (BODY - ns) * 12.0, ns, AMBER, Align::Left, &n);
             self.hits.push(([60.0, y - 4.0, 845.0, ROW_H], Hit::Row(k)));
         }
         scroll_arrows(ui, start, rows.len());
@@ -1302,10 +1339,10 @@ impl PipBoy {
                 highlight(ui, 60.0, y - 4.0, 485.0, ROW_H - 4.0);
             }
             if *worn {
-                ui.rect(68.0, y + 12.0, 18.0, 18.0, AMBER);
+                ui.rect(68.0, y + 14.0, 18.0, 18.0, AMBER);
             }
             let (shown, s) = fitted_name(ui, name, room, self.list_size());
-            ui.text(3, 95.0, y + (BODY - s) * 10.0, s, AMBER, Align::Left, &shown);
+            ui.text(3, 95.0, y + 5.0 + (BODY - s) * 12.0, s, AMBER, Align::Left, &shown);
             self.hits.push(([60.0, y - 4.0, 845.0, ROW_H], Hit::Row(k)));
         }
         scroll_arrows(ui, start, rows.len());
@@ -1319,7 +1356,7 @@ impl PipBoy {
     /// larger for the Vita's screen.
     fn item_card(&self, ui: &mut Ui, card: &crate::menus::Card) {
         if let Some(t) = card.icon {
-            ui.image(t, 625.0, 135.0, 255.0, 255.0, [0.0, 0.0, 1.0, 1.0], AMBER);
+            ui.image(t, 545.0, 222.0, 195.0, 195.0, [0.0, 0.0, 1.0, 1.0], AMBER);
         }
         let (x0, y0, w, h) = (555.0, 420.0, 350.0 / 3.0, 52.0);
         let frame = |ui: &mut Ui, x: f32, y: f32, ww: f32| {
@@ -1333,7 +1370,7 @@ impl PipBoy {
         for t in &card.tiles {
             let (x, y) = (x0 + w * f32::from(t.col), y0 + h * f32::from(t.row));
             frame(ui, x, y, w);
-            ui.text(3, x + 5.0, y + 12.0, s, AMBER, Align::Left, &t.title);
+            ui.text(3, x + 5.0, y + 12.0, s, AMBER, Align::Left, &ui.own(&t.title));
             ui.text(3, x + w - 12.0, y + 12.0, s, AMBER, Align::Right, &t.value);
         }
         // The condition and the ammunition each have a whole row here (the original puts
@@ -1341,7 +1378,7 @@ impl PipBoy {
         let mut y = y0 + h;
         if let Some(c) = card.condition {
             frame(ui, x0, y, w * 3.0);
-            ui.text(3, x0 + 5.0, y + 12.0, s, AMBER, Align::Left, "CND");
+            ui.text(3, x0 + 5.0, y + 12.0, s, AMBER, Align::Left, &ui.own("CND"));
             let (bx, by, bw, bh) = (x0 + 62.0, y + 15.0, w * 2.0, 22.0);
             ui.rect(bx, by, bw, bh, [AMBER[0], AMBER[1], AMBER[2], 0.25]);
             ui.rect(bx, by, bw * c.clamp(0.0, 1.0), bh, [AMBER[0] * 0.69, AMBER[1] * 0.69, AMBER[2] * 0.69, 1.0]);
@@ -1432,12 +1469,12 @@ impl PipBoy {
     /// The mod list: the weapon's name over its mods (a filled square before those on it,
     /// the carried count, what each does), the weapon's picture at the right, the hints.
     fn mods_page(&mut self, ui: &mut Ui, m: &ModList) {
-        ui.text(3, 75.0, LIST_TOP - 6.0, HEAD * 0.9, AMBER, Align::Left, &format!("Mods: {}", m.name));
+        ui.text(3, 75.0, LIST_TOP - 6.0, HEAD * 0.9, AMBER, Align::Left, &format!("{}: {}", ui.own("Mod"), m.name));
         let top = LIST_TOP + 42.0;
         let rows = ROWS - 1;
         let first = m.sel.saturating_sub(rows - 1);
         if m.rows.is_empty() {
-            ui.text(3, 75.0, top, BODY * 0.8, DIM, Align::Left, "No mods carried for it");
+            ui.text(3, 75.0, top, BODY * 0.8, DIM, Align::Left, &ui.own("None"));
         }
         for (k, r) in m.rows.iter().enumerate().skip(first).take(rows) {
             let y = top + (k - first) as f32 * ROW_H;
@@ -1449,9 +1486,9 @@ impl PipBoy {
             }
             let label = if r.count > 1 { format!("{} ({})", r.name, r.count) } else { r.name.clone() };
             let (n, ns) = fitted(ui, &label, 420.0, BODY * 0.7);
-            ui.text(3, 95.0, y, ns, AMBER, Align::Left, &n);
+            ui.text(3, 95.0, y - 1.0, ns, AMBER, Align::Left, &n);
             if !r.effect.is_empty() {
-                ui.text(3, 95.0, y + 28.0, HEAD * 0.65, DIM, Align::Left, &r.effect);
+                ui.text(3, 95.0, y + 25.0, HEAD * 0.6, DIM, Align::Left, &r.effect);
             }
             self.hits.push(([60.0, y - 4.0, 485.0, ROW_H], Hit::Row(k)));
         }
@@ -1469,7 +1506,7 @@ impl PipBoy {
                 ui.text(3, x, 470.0, FIGURES * 1.1, AMBER, Align::Left, &r.effect);
             }
         }
-        ui.text(3, 905.0, 598.0, HEAD * 0.75, DIM, Align::Right, "X) Attach / Remove   O) Back");
+        ui.text(3, 905.0, 598.0, HEAD * 0.75, DIM, Align::Right, &format!("X) {}   O) {}", ui.own("Mod"), ui.own("Back")));
     }
 
     /// The repair list: the item's name and condition over the parts (name, count, a bar of
@@ -1477,7 +1514,7 @@ impl PipBoy {
     /// after) under the item's picture, the hints.
     fn repair_page(&mut self, ui: &mut Ui, r: &RepairList) {
         let pct = |c: f32| format!("{}%", (c.clamp(0.0, 1.0) * 100.0).floor() as i32);
-        ui.text(3, 75.0, LIST_TOP - 6.0, HEAD * 0.9, AMBER, Align::Left, &format!("Repair {} ({})", r.name, pct(r.condition)));
+        ui.text(3, 75.0, LIST_TOP - 6.0, HEAD * 0.9, AMBER, Align::Left, &format!("{}: {} ({})", ui.own("Repair"), r.name, pct(r.condition)));
         let top = LIST_TOP + 42.0;
         let rows = ROWS - 1;
         let first = r.sel.saturating_sub(rows - 1);
@@ -1508,21 +1545,21 @@ impl PipBoy {
         if let Some(p) = r.parts.get(r.sel) {
             // CND now, the arrow, CND after, with the gain.
             let (x, y) = (590.0, 380.0);
-            ui.text(3, x, y, FIGURES * 1.1, AMBER, Align::Left, "CND");
+            ui.text(3, x, y, FIGURES * 1.1, AMBER, Align::Left, &ui.own("CND"));
             let bar = |ui: &mut Ui, yy: f32, c: f32| {
-                ui.rect(x + 80.0, yy + 8.0, 200.0, 22.0, [AMBER[0], AMBER[1], AMBER[2], 0.25]);
-                ui.rect(x + 80.0, yy + 8.0, 200.0 * c.clamp(0.0, 1.0), 22.0, AMBER);
+                ui.rect(x + 80.0, yy + 8.0, 150.0, 22.0, [AMBER[0], AMBER[1], AMBER[2], 0.25]);
+                ui.rect(x + 80.0, yy + 8.0, 150.0 * c.clamp(0.0, 1.0), 22.0, AMBER);
             };
             bar(ui, y, r.condition);
-            ui.text(3, x + 300.0, y, FIGURES, AMBER, Align::Left, &pct(r.condition));
-            ui.text(3, x + 180.0, y + 46.0, FIGURES * 1.2, AMBER, Align::Center, "v");
+            ui.text(3, 900.0, y, FIGURES, AMBER, Align::Right, &pct(r.condition));
+            ui.text(3, x + 155.0, y + 46.0, FIGURES * 1.2, AMBER, Align::Center, "v");
             bar(ui, y + 92.0, p.after);
-            ui.text(3, x, y + 92.0, FIGURES * 1.1, AMBER, Align::Left, "CND");
-            ui.text(3, x + 300.0, y + 92.0, FIGURES, AMBER, Align::Left, &pct(p.after));
+            ui.text(3, x, y + 92.0, FIGURES * 1.1, AMBER, Align::Left, &ui.own("CND"));
+            ui.text(3, 900.0, y + 92.0, FIGURES, AMBER, Align::Right, &pct(p.after));
             let gain = ((p.after - r.condition) * 100.0).floor() as i32;
-            ui.text(3, x + 180.0, y + 140.0, FIGURES * 1.1, AMBER, Align::Center, &format!("+{gain}%"));
+            ui.text(3, x + 155.0, y + 140.0, FIGURES * 1.1, AMBER, Align::Center, &format!("+{gain}%"));
         }
-        ui.text(3, 905.0, 598.0, HEAD * 0.75, DIM, Align::Right, "X) Repair   O) Back");
+        ui.text(3, 905.0, 598.0, HEAD * 0.75, DIM, Align::Right, &format!("X) {}   O) {}", ui.own("Repair"), ui.own("Back")));
     }
 
     /// Rows that are only shown (no picking).
@@ -1561,7 +1598,7 @@ impl PipBoy {
                     ui.rect(rx, ry, rw, rh, AMBER);
                 }
             }
-            ui.text(3, 102.0, y, HEAD, if k == view { AMBER } else { DIM }, Align::Center, name);
+            ui.text(3, 102.0, y, HEAD, if k == view { AMBER } else { DIM }, Align::Center, &ui.own(name));
             self.hits.push(([55.0, y - 6.0, 95.0, 46.0], Hit::View(k)));
         }
         // The hints at the top right, dim when there is none to use; the count left out
@@ -1573,26 +1610,31 @@ impl PipBoy {
             1 => vec![(hint(sp.counts[2], &sp.names[2], "X)"), sp.counts[2] > 0, 2), (hint(sp.counts[3], &sp.names[3], "[])"), sp.counts[3] > 0, 3)],
             _ => Vec::new(),
         };
-        for (k, (text, lit, item)) in hints.iter().enumerate() {
-            let y = 130.0 + k as f32 * 51.0;
-            ui.text(3, 895.0, y, HEAD * 0.9, if *lit { AMBER } else { DIM }, Align::Right, text);
-            self.hits.push(([655.0, y - 6.0, 245.0, 44.0], Hit::Hint(*item)));
-        }
-        if !self.msg.is_empty() {
-            ui.text(3, 895.0, 130.0 + hints.len() as f32 * 51.0, HEAD * 0.8, AMBER, Align::Right, &self.msg);
+        // Right-aligned at 900, beside the Vault Boy's head (they ran over it).
+        let room = 330.0;
+        let mut y = 128.0;
+        for (text, lit, item) in &hints {
+            let (t, s) = fitted(ui, text, room, HEAD * 0.9);
+            ui.text(3, 895.0, y, s, if *lit { AMBER } else { DIM }, Align::Right, &t);
+            self.hits.push(([655.0, y - 6.0, 245.0, 40.0], Hit::Hint(*item)));
+            y += 40.0;
         }
         if view == 0 {
-            let on = self.limb.map_or("Whole body", |k| LIMB_NAMES[k]);
-            let y = 130.0 + (hints.len() + !self.msg.is_empty() as usize) as f32 * 51.0;
-            ui.text(3, 895.0, y, HEAD * 0.75, AMBER, Align::Right, &format!("{} on: {on} (SELECT)", sp.names[0]));
+            let (t, s) = fitted(ui, &format!("{} SELECT)", ui.own("Switch Limbs")), room, HEAD * 0.75);
+            // Clear of the left arm's bar, at the page's foot.
+            ui.text(3, 900.0, 556.0, s, AMBER, Align::Right, &t);
+        }
+        if !self.msg.is_empty() {
+            // Under the CND, RAD, EFF column's foot, clear of the drawing.
+            ui.text(3, 62.0, 556.0, HEAD * 0.75, AMBER, Align::Left, &self.msg);
         }
         match view {
             0 => self.condition_view(ui, &sp),
-            1 => radiation_view(ui, &sp),
+            1 => radiation_view(ui, &self.art, &sp),
             2 => effects_view(ui, &sp),
-            k => need_view(ui, NEED_TITLES[k - 3], sp.needs[k - 3], &sp.need_stages[k - 3]),
+            k => need_view(ui, &self.art, NEED_TITLES[k - 3], sp.needs[k - 3], &sp.need_stages[k - 3]),
         }
-        ui.text(3, 480.0, 588.0, BODY, AMBER, Align::Center, &format!("{} - Level {}", st.name, st.level));
+        ui.text(3, 477.0, 590.0, HEAD * 0.85, AMBER, Align::Center, &format!("{} - {} {}", st.name, ui.own("Level"), st.level));
     }
 
     /// General: the reputations (names; the selected one's picture, title, fame and
@@ -1600,8 +1642,9 @@ impl PipBoy {
     /// "Karma: <alignment>", its picture, the title, the number); the switch at the top
     /// right names the other list [NVForever pipboy.md, General].
     fn general_page(&mut self, ui: &mut Ui) {
-        let switch = if self.general_reputations { "General []) " } else { "Reputation []) " };
-        ui.text(3, 895.0, 92.0, HEAD * 0.8, AMBER, Align::Right, switch);
+        let switch = if self.general_reputations { "General" } else { "Reputation" };
+        let switch = format!("{} [])", ui.own(switch));
+        ui.text(3, 900.0, 104.0, HEAD * 0.72, AMBER, Align::Right, &switch);
         let sel = self.sel.min(self.general_rows().saturating_sub(1));
         let rows: Vec<(String, String)> = if self.general_reputations {
             self.general.reputations.iter().map(|r| (r.name.clone(), String::new())).collect()
@@ -1609,7 +1652,7 @@ impl PipBoy {
             self.general.stats.clone()
         };
         if rows.is_empty() {
-            ui.text(3, 75.0, LIST_TOP, BODY * 0.85, DIM, Align::Left, if self.general_reputations { "No reputations yet" } else { "No statistics" });
+            ui.text(3, 75.0, LIST_TOP, BODY * 0.85, DIM, Align::Left, &ui.own("None"));
         }
         let start = if sel >= ROWS { sel + 1 - ROWS } else { 0 };
         for (k, (name, value)) in rows.iter().enumerate().skip(start).take(ROWS) {
@@ -1643,7 +1686,7 @@ impl PipBoy {
             }
         } else {
             match &self.general.karma {
-                Some(k) => vec![format!("Karma: {}", k.word), k.title.clone(), format!("Karma {}", k.value)],
+                Some(k) => vec![ui.own(&k.word), k.title.clone(), format!("Karma {}", k.value)],
                 None => vec!["Karma: --".to_string()],
             }
         };
@@ -1698,22 +1741,26 @@ impl PipBoy {
             let (fw, fh) = (48.0 * z, 64.0 * z);
             ui.image(t, hx + 21.0, hy + (hh - fh) * 0.5 + 16.0 * z, fw, fh, [0.0, 0.0, 48.0 / 64.0, 1.0], AMBER);
         }
-        // Each part's bar: head, torso, left arm (screen right), right arm, left leg, right
-        // leg.
-        let bars = [(hx + hw * 0.5 - 45.0, hy - 22.0), (tx + 190.0, ty + 120.0), (tx + 250.0, ty - 10.0), (tx - 150.0, ty - 10.0), (tx + 215.0, ty + 255.0), (tx - 110.0, ty + 255.0)];
-        for (k, (x, y)) in bars.into_iter().enumerate() {
-            self.hits.push(([x - 15.0, y - 34.0, 120.0, 56.0], Hit::Limb(k)));
+        // Each part's bar under its bracket, from the head's corner: head, torso, left arm
+        // (screen right), right arm, left leg, right leg [documented: stats_menu.xml,
+        // `stats_player_<part>_pct` and its meter]. "Crippled" in the bar's place at 0.
+        let mid = hx + (hw - 128.0) * 0.5;
+        let bars = [(mid, hy - 43.0, 0, 25.0), (mid, hy + hh, 0, 25.0), (hx + 150.0, hy + 44.0, 1, 51.0), (hx - 190.0, hy + 44.0, 2, 25.0), (hx + 150.0, hy + 285.0, 1, 51.0), (hx - 190.0, hy + 285.0, 2, 25.0)];
+        for (k, (x, y, side, inset)) in bars.into_iter().enumerate() {
+            let bx = x + inset;
+            self.hits.push(([bx - 15.0, y, 107.0, 60.0], Hit::Limb(k)));
             if self.limb == Some(k) {
-                for (rx, ry, rw, rh) in [(x - 8.0, y - 30.0, 106.0, 3.0), (x - 8.0, y + 19.0, 106.0, 3.0), (x - 8.0, y - 30.0, 3.0, 52.0), (x + 95.0, y - 30.0, 3.0, 52.0)] {
-                    ui.rect(rx, ry, rw, rh, AMBER);
-                }
+                highlight(ui, bx - 14.0, y + 12.0, 105.0, 38.0);
             }
             if crippled(k) {
-                ui.text(3, x + 45.0, y - 12.0, HEAD * 0.75, AMBER, Align::Center, "Crippled");
-            } else {
-                ui.rect(x, y, 90.0, 12.0, [AMBER[0], AMBER[1], AMBER[2], 0.2]);
-                ui.rect(x, y, 90.0 * sp.limbs[k].clamp(0.0, 1.0), 12.0, AMBER);
+                ui.text(3, bx + 38.0, y + 20.0, HEAD * 0.7, AMBER, Align::Center, &ui.word("sStatsCrippled", "Crippled"));
+                continue;
             }
+            if let Some(t) = self.art.bars[side] {
+                let tw = if side == 0 { 128.0 } else { 256.0 };
+                ui.image(t, x, y, tw, 60.0, [0.0, 0.0, 1.0, 60.0 / 128.0], AMBER);
+            }
+            ui.rect(bx, y + 25.0, 77.0 * sp.limbs[k].clamp(0.0, 1.0), 14.0, AMBER);
         }
     }
 
@@ -1918,68 +1965,56 @@ fn radio_panel(ui: &mut Ui, playing: bool, t: f32) {
 
 /// The selected row's box: lines all round at brightness 200 and a faint fill [documented:
 /// list_box.xml `lb_highlight_box`], with the canvas's 3-wide lines.
-/// RAD: "RAD RESIST" and its value, then the meter from 0 to 1000 rads with "500" and
-/// "1000" over it and the arrow at the player's rads [NVForever pipboy.md, Status RAD].
-fn radiation_view(ui: &mut Ui, sp: &StatusPage) {
-    let (x, w) = (215.0, 650.0);
-    ui.text(3, x, 300.0, HEAD, AMBER, Align::Left, "RAD RESIST");
-    ui.text(3, x + w, 300.0, HEAD, AMBER, Align::Right, &format!("{}%", sp.rad_resist.round() as i32));
-    ui.rect(x, 352.0, w, 3.0, DIM);
-    let y = 470.0;
-    // The scale, its marks at 0, 500 and 1000.
-    ui.rect(x, y, w, 4.0, AMBER);
-    for (k, label) in [(0.0, ""), (0.5, "500"), (1.0, "1000")] {
-        let mx = x + w * k;
-        ui.rect(mx - 1.5, y - 22.0, 3.0, 26.0, AMBER);
-        if !label.is_empty() {
-            ui.text(3, mx, y - 62.0, HEAD * 0.8, AMBER, Align::Center, label);
-        }
-    }
-    for k in 1..10 {
-        if k != 5 {
-            ui.rect(x + w * k as f32 / 10.0 - 1.0, y - 10.0, 2.0, 14.0, DIM);
-        }
-    }
-    let f = (sp.rads / RAD_MAX).clamp(0.0, 1.0);
-    ui.rect(x, y - 8.0, w * f, 12.0, [AMBER[0], AMBER[1], AMBER[2], 0.55]);
-    // The arrow under the scale, the rads under it once there are some.
-    let ax = x + w * f;
-    for (k, half) in [(0.0, 2.0), (6.0, 5.0), (12.0, 8.0), (18.0, 11.0)] {
-        ui.rect(ax - half, y + 10.0 + k, half * 2.0, 6.0, AMBER);
-    }
-    if sp.rads >= 1.0 {
-        ui.text(3, ax.clamp(x + 40.0, x + w - 40.0), y + 40.0, HEAD * 0.8, AMBER, Align::Center, &format!("{} RADS", sp.rads.floor() as i32));
-    }
-    if !sp.rad_stage.is_empty() {
-        ui.text(3, x + w * 0.5, y + 85.0, HEAD * 0.85, AMBER, Align::Center, &sp.rad_stage);
-    }
+/// RAD: the resistance in its bracket at the left, the scale from 0 to 1000 at the right
+/// with "0", "500" and "1000" over it and the arrow at the player's rads [documented:
+/// stats_menu.xml, `stats_rad_resist`, `stats_rad_meter`].
+fn radiation_view(ui: &mut Ui, art: &Art, sp: &StatusPage) {
+    let resist = (ui.own("RAD RESIST"), format!("{}%", sp.rad_resist.round() as i32));
+    let name = ui.own("RAD");
+    scale_view(ui, art, Some(resist), &name, sp.rads, &sp.rad_stage);
 }
 
-/// A Hardcore need: its name, the meter from 0 to 1000 with "500" and "1000" over it, the
-/// arrow at the need's points and the stage it has reached [design: as the RAD view's
-/// meter; NVForever's snapshot gives the needs "the same scale"].
-fn need_view(ui: &mut Ui, title: &str, value: f32, stage: &str) {
-    let (x, w) = (215.0, 650.0);
-    ui.text(3, x, 300.0, HEAD, AMBER, Align::Left, title);
-    ui.text(3, x + w, 300.0, HEAD, AMBER, Align::Right, &format!("{}", value.max(0.0).floor() as i32));
-    ui.rect(x, 352.0, w, 3.0, DIM);
-    let y = 470.0;
-    ui.rect(x, y, w, 4.0, AMBER);
-    for (k, label) in [(0.0, ""), (0.5, "500"), (1.0, "1000")] {
-        let mx = x + w * k;
-        ui.rect(mx - 1.5, y - 22.0, 3.0, 26.0, AMBER);
-        if !label.is_empty() {
-            ui.text(3, mx, y - 62.0, HEAD * 0.8, AMBER, Align::Center, label);
+/// A Hardcore need: the same scale, its name over the stage it has reached.
+fn need_view(ui: &mut Ui, art: &Art, title: &str, value: f32, stage: &str) {
+    scale_view(ui, art, None, "", value, if stage.is_empty() { title } else { stage });
+}
+
+/// The meter page: a bracket with a name and a figure at the left, the scale and its arrow.
+fn scale_view(ui: &mut Ui, art: &Art, side: Option<(String, String)>, name: &str, value: f32, stage: &str) {
+    const ZOOM: f32 = 1.3;
+    // The page's corner, the scale's row; a little smaller words than the lists'.
+    let (px, y, s) = (50.0, 470.0, HEAD * 0.85);
+    let (bw, bh) = (512.0 * ZOOM, 128.0 * ZOOM);
+    let x = px + 855.0 - bw;
+    let left = 83.0 * ZOOM;
+    if let Some((label, figure)) = side {
+        // Cut at its left by the page's edge, as the original clips it.
+        let w = 855.0 - bw + left - 10.0;
+        if let Some(t) = art.rad[0] {
+            let u = 1.0 - w / bw;
+            ui.image(t, px, y, w, bh, [u, 0.0, 1.0, 1.0], AMBER);
         }
+        let fw = ui.measure(3, s, &figure);
+        ui.text(3, px + w - 20.0, y + 20.0, s, AMBER, Align::Right, &figure);
+        let (t, ts) = fitted(ui, &label, w - fw - 34.0, s);
+        ui.text(3, px, y + 20.0 + (s - ts) * 12.0, ts, AMBER, Align::Left, &t);
     }
-    let f = (value / RAD_MAX).clamp(0.0, 1.0);
-    ui.rect(x, y - 8.0, w * f, 12.0, [AMBER[0], AMBER[1], AMBER[2], 0.55]);
-    let ax = x + w * f;
-    for (k, half) in [(0.0, 2.0), (6.0, 5.0), (12.0, 8.0), (18.0, 11.0)] {
-        ui.rect(ax - half, y + 10.0 + k, half * 2.0, 6.0, AMBER);
+    if let Some(t) = art.rad[1] {
+        ui.image(t, x, y, bw, bh, [0.0, 0.0, 1.0, 1.0], AMBER);
     }
+    let (zero, full) = (x + 186.0 * ZOOM, x + 482.0 * ZOOM);
+    ui.text(3, x + left, y + 20.0, s, AMBER, Align::Left, name);
+    ui.text(3, zero, y - 36.0, s, AMBER, Align::Center, "0");
+    ui.text(3, (zero + full) * 0.5, y - 36.0, s, AMBER, Align::Center, &format!("{}", RAD_MAX as i32 / 2));
+    ui.text(3, x + bw, y - 36.0, s, AMBER, Align::Right, &format!("{}", RAD_MAX as i32));
+    let (aw, ah) = (22.0 * ZOOM, 40.0 * ZOOM);
+    let ax = zero - aw * 0.5 + (full - zero) * (value / RAD_MAX).clamp(0.0, 1.0);
+    if let Some(t) = art.rad[2] {
+        ui.image(t, ax, y + 30.0, aw, ah, [0.0, 0.0, 22.0 / 64.0, 40.0 / 64.0], AMBER);
+    }
+    ui.text(3, ax - 4.0, y + 30.0 + ah - 26.0, s, AMBER, Align::Right, &format!("{}", value.max(0.0).floor() as i32));
     if !stage.is_empty() {
-        ui.text(3, x + w * 0.5, y + 85.0, HEAD * 0.85, AMBER, Align::Center, stage);
+        ui.text(3, (x + left + x + bw) * 0.5, 300.0, s, AMBER, Align::Center, stage);
     }
 }
 
@@ -1988,14 +2023,15 @@ fn need_view(ui: &mut Ui, title: &str, value: f32, stage: &str) {
 fn effects_view(ui: &mut Ui, sp: &StatusPage) {
     let (x, w) = (170.0, 735.0);
     if sp.effects.is_empty() {
-        ui.text(3, x + w * 0.5, 330.0, BODY * 0.8, AMBER, Align::Center, "No Effects");
+        ui.text(3, x + w * 0.5, 330.0, BODY * 0.8, AMBER, Align::Center, &ui.word("sStatsNoEffects", "No Effects"));
         return;
     }
     let shown = sp.effects.len().min(7);
     let top = 350.0 - shown as f32 * 28.0;
     for (k, (name, text)) in sp.effects.iter().take(shown).enumerate() {
         let y = top + k as f32 * 56.0;
-        let (n, ns) = fitted(ui, name, 275.0, HEAD * 0.85);
+        let ns = HEAD * 0.85 * (275.0 / ui.measure(3, HEAD * 0.85, name).max(1.0)).clamp(0.62, 1.0);
+        let (n, ns) = fitted(ui, name, 275.0, ns);
         ui.text(3, x + 15.0, y + 10.0, ns, AMBER, Align::Left, &n);
         let (t, ts) = fitted(ui, text, w - 330.0, HEAD * 0.8);
         ui.text(3, x + 320.0, y + 10.0, ts, AMBER, Align::Left, &t);
@@ -2066,6 +2102,20 @@ fn scroll_arrows(ui: &mut Ui, start: usize, total: usize) {
     }
     if start + ROWS < total {
         tri(ui, 40.0, LIST_TOP + ROWS as f32 * ROW_H - 10.0, true);
+    }
+}
+
+/// A line falling from `y`, fading out over `h` (the game's `vertical_fade_line.xml`).
+fn fade_down(ui: &mut Ui, x: f32, y: f32, h: f32) {
+    for k in 0..10 {
+        ui.rect(x, y + h * k as f32 / 10.0, 3.0, h / 10.0, [AMBER[0], AMBER[1], AMBER[2], 1.0 - k as f32 / 10.0]);
+    }
+}
+
+/// A line rising from `y`, fading out over `h`.
+fn fade_up(ui: &mut Ui, x: f32, y: f32, h: f32) {
+    for k in 0..10 {
+        ui.rect(x, y - h * (k + 1) as f32 / 10.0, 3.0, h / 10.0, [AMBER[0], AMBER[1], AMBER[2], 1.0 - k as f32 / 10.0]);
     }
 }
 

@@ -385,7 +385,7 @@ impl NeedLook {
 /// The need words and where each ends on the HP line [NVForever hud.md §13: "H20, FOD,
 /// SLP, RAD, LMB"; their right ends at 145, 186, 226, 266, 308 of 1280 × 720, in the
 /// interface's 960-unit height].
-const NEED_WORDS: [&str; 5] = ["H20", "FOD", "SLP", "RAD", "LMB"];
+const NEED_WORDS: [&str; 5] = ["H2O", "FOD", "SLP", "RAD", "LMB"];
 const NEED_RIGHT: [f32; 5] = [193.0, 248.0, 301.0, 355.0, 411.0];
 
 /// A mark on the compass: its bearing (degrees clockwise from north) and what it is.
@@ -484,7 +484,7 @@ pub fn draw_hud(ui: &mut Ui, art: &HudArt, v: &HudView) {
             ui.rect(px(lx + 17.0), px(top + 66.0), px(343.0), px(3.0), amber(1.0));
         }
     }
-    ui.text(FONT, px(lx + 23.0), px(top + 6.0), UNIT, amber(1.0), Align::Left, "HP");
+    ui.text(FONT, px(lx + 23.0), px(top + 6.0), UNIT, amber(1.0), Align::Left, &ui.own("HP"));
     for (k, look) in v.needs.iter().enumerate() {
         let Some(look) = look else { continue };
         let red = |al: f32| [HUD_ALT[0], HUD_ALT[1], HUD_ALT[2], a * al];
@@ -495,7 +495,7 @@ pub fn draw_hud(ui: &mut Ui, art: &HudArt, v: &HudView) {
             // From 128/255 to full on a 0.6 s cosine.
             NeedLook::Flashing => red(0.75 + 0.25 * (v.time * std::f32::consts::TAU / 0.6).cos()),
         };
-        ui.text(FONT, px(NEED_RIGHT[k]), px(top + 6.0), UNIT, col, Align::Right, NEED_WORDS[k]);
+        ui.text(FONT, px(NEED_RIGHT[k]), px(top + 6.0), UNIT, col, Align::Right, &ui.own(NEED_WORDS[k]));
     }
     let lit = (v.health.clamp(0.0, 1.0) * TICKS as f32).floor() as usize;
     draw_ticks(ui, art, px(lx + HP_X), px(top + BAR_TOP), 0..lit, bar_col);
@@ -506,7 +506,7 @@ pub fn draw_hud(ui: &mut Ui, art: &HudArt, v: &HudView) {
     if let Some(w) = v.sneak {
         // Centred at the top, its line 51 down the view, font 7 [observed: NVForever hud.md §9].
         let col = if w.warning() { [HUD_ALT[0], HUD_ALT[1], HUD_ALT[2], a] } else { amber(1.0) };
-        ui.text(FONT, 480.0, px(51.0) - ui.baseline(FONT, UNIT), UNIT, col, Align::Center, w.text());
+        ui.text(FONT, 480.0, px(51.0) - ui.baseline(FONT, UNIT), UNIT, col, Align::Center, &ui.own(w.text()));
     }
     if let Some(e) = &v.enemy {
         draw_enemy(ui, art, e, a);
@@ -520,7 +520,7 @@ pub fn draw_hud(ui: &mut Ui, art: &HudArt, v: &HudView) {
             ui.rect(px(rx + 15.0), px(top + 66.0), px(357.0), px(3.0), amber(1.0));
         }
     }
-    ui.text(FONT, px(rx + 355.0), px(top + 6.0), UNIT, amber(1.0), Align::Right, "AP");
+    ui.text(FONT, px(rx + 355.0), px(top + 6.0), UNIT, amber(1.0), Align::Right, &ui.own("AP"));
     let lit = (v.ap.clamp(0.0, 1.0) * TICKS as f32).floor() as usize;
     draw_ticks(ui, art, px(rx + AP_X), px(top + BAR_TOP), (TICKS - lit)..TICKS, bar_col);
     if v.ap_queued > 0.0 {
@@ -536,7 +536,7 @@ pub fn draw_hud(ui: &mut Ui, art: &HudArt, v: &HudView) {
         // "CND" ending 11 before the bar, the bar over its ground at x 130-190 (17 before
         // the divider at 207), 2 above the line "CND" stands on, the jamming arrows at
         // three quarters [NVForever hud.md §4].
-        ui.text(FONT, px(rx + 119.0), px(top + 80.0), UNIT, amber(1.0), Align::Right, "CND");
+        ui.text(FONT, px(rx + 119.0), px(top + 80.0), UNIT, amber(1.0), Align::Right, &ui.own("CND"));
         let (bx, by, bw, bh) = (px(rx + 130.0), px(top + 84.0), px(60.0), px(20.0));
         ui.rect(bx, by, bw, bh, [AMBER[0] * 100.0 / 255.0, AMBER[1] * 100.0 / 255.0, AMBER[2] * 100.0 / 255.0, a]);
         ui.rect(bx, by, bw * c.clamp(0.0, 1.0), bh, bar_col);
@@ -799,7 +799,7 @@ pub fn draw_column(ui: &mut Ui, entries: &[(&str, bool)], sel: usize, keys_here:
         }
         let bright = *on && (keys_here || chosen);
         let col = if bright { AMBER } else { [AMBER[0] * 0.5, AMBER[1] * 0.5, AMBER[2] * 0.5, 0.5] };
-        ui.text(FONT, right - px(20.0), y + px(10.0), UNIT, col, Align::Right, label);
+        ui.text(FONT, right - px(20.0), y + px(10.0), UNIT, col, Align::Right, &ui.own(label).to_uppercase());
     }
 }
 
@@ -836,7 +836,9 @@ pub fn draw_wait(ui: &mut Ui, art: &HudArt, question: &str, shown: u32, hours_li
     // The box: 860 × 400 in the middle, its background dark.
     let (bw, bh) = (px(860.0), px(400.0));
     let (x0, y0) = ((960.0 - bw) * 0.5, (544.0 - bh) * 0.5);
-    ui.rect(x0 - px(10.0), y0 - px(30.0), bw + px(20.0), bh + px(60.0), [0.0, 0.0, 0.0, 0.55]);
+    // [documented: sleep_wait_menu.xml: 940 x 520, 40 and 60 out of it; the buttons end at
+    // 838, 265 and 310 down, the time 330 down]
+    ui.rect(x0 - px(40.0), y0 - px(60.0), px(940.0), px(520.0), [0.0, 0.0, 0.0, 0.63]);
     let line = px(3.0).max(1.5);
     ui.rect(x0, y0, bw, line, amber(1.0));
     ui.rect(x0, y0 + bh - line, bw, line, amber(1.0));
@@ -865,11 +867,11 @@ pub fn draw_wait(ui: &mut Ui, art: &HudArt, question: &str, shown: u32, hours_li
         ui.rect(mx - half, sy + px(10.0) + row as f32 * px(2.5), half * 2.0, px(2.5), amber(1.0));
     }
     ui.text(FONT, 480.0, sy + sh + px(10.0), UNIT * 1.15, amber(1.0), Align::Center, hours_line);
-    ui.text(3, 480.0, sy + sh + px(80.0), UNIT * 1.4, amber(1.0), Align::Center, date_line);
+    ui.text(3, 480.0, y0 + px(330.0), UNIT * 1.4, amber(1.0), Align::Center, date_line);
     // The buttons at the right, one over the other, the key after the word.
-    let bx = x0 + bw + px(6.0);
-    ui.text(FONT, bx, y0 + bh - px(115.0), UNIT, amber(if passing { 0.45 } else { 1.0 }), Align::Right, &format!("{accept} X)"));
-    ui.text(FONT, bx, y0 + bh - px(65.0), UNIT, amber(1.0), Align::Right, &format!("{cancel} O)"));
+    let bx = x0 + px(838.0);
+    ui.text(FONT, bx, y0 + px(275.0), UNIT, amber(if passing { 0.45 } else { 1.0 }), Align::Right, &format!("{accept} X)"));
+    ui.text(FONT, bx, y0 + px(320.0), UNIT, amber(1.0), Align::Right, &format!("{cancel} O)"));
 }
 
 #[cfg(test)]

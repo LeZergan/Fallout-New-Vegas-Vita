@@ -487,33 +487,24 @@ impl Renderer {
         self.current = 0;
     }
 
-    /// The part of the screen drawn to (x, y from the top, width, height, in pixels of a
-    /// `height`-high picture whose width is the viewport's share of it), cleared to `clear`;
-    /// [`Renderer::end_window`] gives the whole screen back.
-    pub fn begin_window(&mut self, rect: [f32; 4], canvas: [f32; 2], clear: [f32; 4]) -> [i32; 4] {
+    /// Draws from here cover only `rect` of a `canvas` (a screen's units), as if it were the
+    /// whole picture; returns the viewport to give [`Renderer::end_window`]. What is drawn may
+    /// still run over the edges, and has to be covered.
+    pub fn begin_window(&mut self, rect: [f32; 4], canvas: [f32; 2]) -> [i32; 4] {
         self.leave_packed();
         let gl = &self.gl;
         unsafe {
             let mut v = [0i32; 4];
             gl.get_parameter_i32_slice(glow::VIEWPORT, &mut v);
             let (kx, ky) = (v[2] as f32 / canvas[0], v[3] as f32 / canvas[1]);
-            let w = [v[0] + (rect[0] * kx).round() as i32, v[1] + ((canvas[1] - rect[1] - rect[3]) * ky).round() as i32, (rect[2] * kx).round() as i32, (rect[3] * ky).round() as i32];
-            gl.viewport(w[0], w[1], w[2], w[3]);
-            gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(w[0], w[1], w[2], w[3]);
-            gl.depth_mask(true);
-            gl.clear_color(clear[0], clear[1], clear[2], clear[3]);
-            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            gl.viewport(v[0] + (rect[0] * kx).round() as i32, v[1] + ((canvas[1] - rect[1] - rect[3]) * ky).round() as i32, (rect[2] * kx).round() as i32, (rect[3] * ky).round() as i32);
             v
         }
     }
 
     pub fn end_window(&mut self, whole: [i32; 4]) {
         self.leave_packed();
-        unsafe {
-            self.gl.disable(glow::SCISSOR_TEST);
-            self.gl.viewport(whole[0], whole[1], whole[2], whole[3]);
-        }
+        unsafe { self.gl.viewport(whole[0], whole[1], whole[2], whole[3]) };
     }
 
     /// Draws one part with a model matrix. `terrain_layer` uses only the vertex alpha.

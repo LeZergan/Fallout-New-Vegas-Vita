@@ -1898,7 +1898,16 @@ pub const UI_STRINGS: [&str; 53] = [
 /// The race menu's words, GMSTs and what stands for one that only the executable has (the
 /// English game's; New Vitas's own words) [the settings RaceSexMenu::_Create 0x007acb60 and
 /// AddFaceSliders 0x007afaf0 read].
-pub const RACE_STRINGS: [(&str, &str); 68] = [
+pub const RACE_STRINGS: [(&str, &str); 76] = [
+    // The wait menu, lock picking, the Pip-Boy and repairs.
+    ("sHour", "hour"),
+    ("sHours", "hours"),
+    ("sForceLock", "Force Lock"),
+    ("sLockpickSkillText", "Lockpick"),
+    ("sStatsCrippled", "Crippled"),
+    ("sStatsNoEffects", "No Effects"),
+    ("sRepairServicesTitle", "REPAIR"),
+    ("sRepairSkill", "Repair skill"),
     ("sMale", "Male"),
     ("sFemale", "Female"),
     ("sBald", "Bald"),
@@ -2079,7 +2088,7 @@ impl<'a> Cooker<'a> {
         for loc in self.store.of_type(b"GMST").collect::<Vec<_>>() {
             let Ok(r) = self.store.read(&loc) else { continue };
             let Some(ed) = r.edid() else { continue };
-            if UI_STRINGS.contains(&ed.as_str()) || RACE_STRINGS.iter().any(|(k, _)| *k == ed) {
+            if UI_STRINGS.contains(&ed.as_str()) || RACE_STRINGS.iter().any(|(k, _)| *k == ed) || nvv_cooked::words::WORDS.iter().any(|(_, k)| *k == ed) {
                 if let Some(v) = r.find(b"DATA") {
                     found.insert(ed, text_of(v));
                 }
@@ -2088,6 +2097,12 @@ impl<'a> Cooker<'a> {
         let mut lines = String::new();
         for (key, default) in UI_STRINGS.iter().zip(UI_DEFAULTS) {
             lines += &format!("{key}={}\n", found.get(*key).map_or(default, |v| v.as_str()));
+        }
+        // Only what this copy has: the English word stands where a setting is missing.
+        for (_, key) in nvv_cooked::words::WORDS {
+            if let Some(v) = found.get(key).filter(|_| !UI_STRINGS.contains(&key) && !RACE_STRINGS.iter().any(|(k, _)| *k == key)) {
+                lines += &format!("{key}={v}\n");
+            }
         }
         for (key, default) in RACE_STRINGS {
             lines += &format!("{key}={}\n", found.get(key).map_or(default, |v| v.as_str()));

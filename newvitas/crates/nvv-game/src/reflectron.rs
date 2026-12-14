@@ -434,10 +434,11 @@ pub fn question(ui: &Ui, limit: Limit) -> (String, String, String) {
 
 /// The player's body on the left screen, facing the camera, framed on the face (`zoom` 0) or
 /// the whole body (1) [NVForever character-creator.md §5: the face at 42 units turned 0.15,
-/// the body at 175; the point looked at follows], lit by a warm key above and to the left
-/// and a cool fill.
+/// the body at 175; the point looked at follows], lit by the menu's
+/// own lamp, a neutral grey of 0.75 (@fnv 0x007fc970, forenderedmenuracesex.cpp:
+/// `SetEffectColor(0.75, 0.75, 0.75)`), from above and to the left; the fill is a hypothesis.
 fn draw_face(r: &mut Renderer, body: Option<&mut PlayerBody>, window: Rect, tilt: f32, zoom: f32) {
-    let whole = r.begin_window(window, [960.0, 544.0], [0.012, 0.03, 0.02, 1.0]);
+    let whole = r.begin_window(window, [960.0, 544.0]);
     if let Some(b) = body {
         let dist = 42.0 + (200.0 - 42.0) * zoom;
         let tilt = tilt + 0.05;
@@ -446,9 +447,9 @@ fn draw_face(r: &mut Renderer, body: Option<&mut PlayerBody>, window: Rect, tilt
         let eye = at + Vec3::new(turn.sin() * dist * tilt.cos(), turn.cos() * dist * tilt.cos(), dist * tilt.sin());
         let vp = Mat4::perspective_rh_gl(38f32.to_radians(), window[2] / window[3], 1.0, 2000.0) * Mat4::look_at_rh(eye, at, Vec3::Z);
         let key = Vec3::new(-0.6, 0.9, 0.7).normalize();
-        let light = Lighting { sun_dir: key, sun_col: Vec3::new(0.95, 0.85, 0.7), ambient: Vec3::new(0.38, 0.42, 0.5), fog_near: 100000.0, fog_far: 200000.0, ..Lighting::default() };
+        let light = Lighting { sun_dir: key, sun_col: Vec3::splat(0.75), ambient: Vec3::splat(0.45), fog_near: 100000.0, fog_far: 200000.0, ..Lighting::default() };
         r.begin_overlay();
-        b.draw(r, &vp, &[Vec4::ZERO; 6], eye, &light);
+        b.draw_portrait(r, &vp, &[Vec4::ZERO; 6], eye, &light);
         r.end();
     }
     r.end_window(whole);
@@ -460,8 +461,14 @@ fn draw_face(r: &mut Renderer, body: Option<&mut PlayerBody>, window: Rect, tilt
 pub fn draw(r: &mut Renderer, ui: &mut Ui, machine: Option<&Reflectron>, c: &Creator, m: &RaceMenu, body: Option<&mut PlayerBody>, tilt: f32, zoom: f32) {
     let (face, screen, buttons) = screens(machine);
     ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 1.0]);
+    ui.rect(face[0], face[1], face[2], face[3], [0.012, 0.03, 0.02, 1.0]);
     ui.draw(r);
     draw_face(r, body, face, tilt, zoom);
+    // What ran over the window's edges.
+    let (right, bottom) = (face[0] + face[2], face[1] + face[3]);
+    for [x, y, w, h] in [[0.0, 0.0, 960.0, face[1]], [0.0, bottom, 960.0, 544.0 - bottom], [0.0, face[1], face[0], face[3]], [right, face[1], 960.0 - right, face[3]]] {
+        ui.rect(x, y, w, h, [0.0, 0.0, 0.0, 1.0]);
+    }
     let (title, rows) = entries(c, m, &|k: &str| ui.string(k).to_string());
     let back = back_of(m.list, m.limit).map(|_| ui.string("sBack").to_string());
     let next = ui.string(if next_of(m.list, m.limit).is_some() { "sNext" } else { "sDone" }).to_string();

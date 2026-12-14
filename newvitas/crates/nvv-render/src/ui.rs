@@ -333,6 +333,20 @@ impl Ui {
         self.strings.get(key).map_or(key, |s| s.as_str())
     }
 
+    /// An English word of the interface in the copy's own language (`nvv_cooked::words`);
+    /// as it is when it is no such word or the copy has none.
+    pub fn own(&self, english: &str) -> String {
+        match nvv_cooked::words::setting(english) {
+            Some(key) => self.word(key, english),
+            None => english.to_string(),
+        }
+    }
+
+    /// [`Ui::string`], `english` where the cooked strings lack it (an older cook).
+    pub fn word(&self, key: &str, english: &str) -> String {
+        self.strings.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or(english).to_string()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn quad_as(&mut self, texture: Option<usize>, additive: bool, x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32; 4], color: [f32; 4]) {
         let b = match self.batches.last_mut() {

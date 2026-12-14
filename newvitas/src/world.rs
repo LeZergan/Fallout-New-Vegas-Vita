@@ -4178,6 +4178,7 @@ impl World {
             // Back on a list it came from: on the line that led away from it.
             let from = m.list;
             m.list = list;
+            let words = |k: &str| self.ui.as_ref().map_or_else(|| k.to_string(), |u| u.string(k).to_string());
             row = menu::entries(&self.creator, &m, &words).1.iter().position(|e| e.item == Item::Open(from) || e.chosen == Some(true)).unwrap_or(0);
             self.sound.player("vats_part", 1, 0.3);
         }
@@ -4337,16 +4338,19 @@ impl World {
             if let Some(pair) = self.custom_face(p) {
                 out.push(pair);
             }
-            return out;
         }
+        // The hair and the beard are cooked unfitted: fitted to a starting face as it is too
+        // (the scalp showed through the hair of the women's first face) [@fnv 0x00655320
+        // BSFaceGenManager::AttachHairToHead takes the hair's own `.egm`, bsfacegenmanager.cpp].
+        let whole = p.own.is_some();
         let face_steps = self.creator.face_steps(p).unwrap_or_default();
         let part_steps = self.creator.part_steps(p);
         // The skin: remade when its values change.
-        let skin_tex = self.face_skin(p, &pre);
+        let skin_tex = if whole { self.face_skin(p, &pre) } else { None };
         for m in drawn {
-            let (fgm, steps, tex) = if *m == pre.face {
+            let (fgm, steps, tex) = if whole && *m == pre.face {
                 (format!("{:08X}.fgm", pre.npc), &face_steps, skin_tex.clone())
-            } else if p.eyes.and_then(|e| self.creator.eyes.get(&(pre.npc, e))) == Some(m) {
+            } else if whole && p.eyes.and_then(|e| self.creator.eyes.get(&(pre.npc, e))) == Some(m) {
                 (format!("{:08X}e.fgm", pre.npc), &face_steps, None)
             } else if self.creator.hairs.iter().any(|h| h.model == *m || h.hat.as_deref() == Some(m.as_str())) || self.creator.beards.iter().any(|b| b.1 == *m) {
                 (format!("{m}.fgm"), &part_steps, None)
@@ -7623,7 +7627,7 @@ impl World {
     /// traits menus the opening's scripts open, answered here; Done (TRIANGLE or START, or
     /// its button) writes the sheet into the game and closes the menu.
     fn chargen_frame(&mut self, pressed: u32, touch: Option<(f32, f32)>) -> u32 {
-        use crate::gamechargen::{Sheet, DELETE, DONE, KEYS};
+        use crate::gamechargen::{Sheet, keys, DELETE, DONE};
         // The Vita's keyboard up while the name menu went away: its name is still the
         // player's when it comes back.
         if self.ime.is_some() && !matches!(self.chargen.as_ref().map(|c| &c.sheet), Some(Sheet::Name { .. })) {
@@ -7717,7 +7721,7 @@ impl World {
         if typed {
             // The cursor on DONE, so CROSS takes the name.
             if let Sheet::Name { row, col, .. } = &mut c.sheet {
-                *row = KEYS.len();
+                *row = keys().len();
                 *col = 1;
             }
         }
@@ -7726,7 +7730,7 @@ impl World {
             let name = matches!(c.sheet, Sheet::Name { .. });
             match hit {
                 Some(DONE) => done = true,
-                Some(DELETE) => c.type_key(KEYS.len(), 0),
+                Some(DELETE) => c.type_key(keys().len(), 0),
                 Some(w) if name => c.type_key(w / 100, w % 100),
                 Some(w) if w >= 2000 => {
                     if let Sheet::Special { sheet, .. } = &mut c.sheet {
@@ -8929,9 +8933,9 @@ impl World {
             ui.rect(px(bx + 370.0 + i as f32 * 5.0), px(by + bh) - t, px(5.0), t, faint(a));
         }
         let rows = [
-            ("Lockpick", format!("{:.0}", lp.skill)),
-            ("Bobby Pins", format!("{}", lp.pins.max(0))),
-            ("Lock Level", lp.level.name().to_string()),
+            (ui.word("sLockpickSkillText", "Lockpick"), format!("{:.0}", lp.skill)),
+            (ui.own("Bobby Pins").trim_end_matches(':').to_string(), format!("{}", lp.pins.max(0))),
+            (ui.word("sLockLevelText", "Lock Level"), ui.word(&format!("sLockLevelName{}", lp.level.name().replace(' ', "")), lp.level.name())),
         ];
         for (j, (label, value)) in rows.iter().enumerate() {
             let y = px(by + 35.0 + 45.0 * j as f32) - px(12.0);
@@ -8953,11 +8957,11 @@ impl World {
         let mut by2 = by + 72.0;
         if self.game.running() {
             let can = lp.turn == 0.0 && lp.phase == Phase::Picking;
-            let line = format!("Force Lock [{:.0}%]  []) ", lp.force_chance());
+            let line = format!("{} [{:.0}%]  []) ", ui.word("sForceLock", "Force Lock"), lp.force_chance());
             ui.text(7, bright, px(by2) - px(12.0), k, if can { AMBER } else { faint(0.5) }, Align::Right, &line);
             by2 += 47.0;
         }
-        ui.text(7, bright, px(by2) - px(12.0), k, AMBER, Align::Right, "Exit  O) ");
+        ui.text(7, bright, px(by2) - px(12.0), k, AMBER, Align::Right, &format!("{}  O) ", ui.word("sExit", "Exit")));
         // The pin's controls, faint under the lock (a Vita's own, not in the original).
         ui.text(7, cx, px(bottom - 10.0) - px(30.0), k * 0.8, faint(0.6), Align::Center, "Drag the pin / left stick");
     }
@@ -9673,7 +9677,7 @@ impl World {
             for (j, (label, key, lit, hit)) in rows.into_iter().enumerate() {
                 let y = (130.0 + 47.0 * j as f32 + 5.0) * k;
                 let col = if lit { amber } else { faint(0.5) };
-                let line = format!("{label}  {key}");
+                let line = format!("{}  {key}", ui.own(label));
                 ui.text(7, right - 20.0 * k, y, k, col, Align::Right, &line);
                 if hit != usize::MAX - 10 && lit {
                     self.vats_hits.push(([right - 220.0 * k, y - 4.0 * k, 220.0 * k, 44.0 * k], hit));
@@ -13384,6 +13388,9 @@ impl World {
             // STATS' S.P.E.C.I.A.L. and Skills: the game's current values (the Vigor Tester's,
             // the tags', the traits' and perks'); New Vitas's own start values without it.
             let nv_stats = self.game.player_stats();
+            if self.pipboy.special_names.is_empty() {
+                self.pipboy.special_names = self.game.special_names();
+            }
             let (pip_special, pip_skills) = match &nv_stats {
                 Some((sp, sk)) => (sp.as_slice(), sk.as_slice()),
                 None => (self.xp_rules.special.as_slice(), self.xp_rules.skills.as_slice()),
@@ -13779,7 +13786,7 @@ impl World {
         if let Some((sleep, hours, passed, passing, ends_at)) = wait_view {
             let left = if passing { hours - passed } else { hours };
             let end = if passing { ends_at } else { clock_now + hours as f32 };
-            let hours_line = format!("{left} {} ({})", if left == 1 { "hour" } else { "hours" }, clock_text(end));
+            let hours_line = format!("{left} {} ({})", if left == 1 { ui.word("sHour", "hour") } else { ui.word("sHours", "hours") }, clock_text(end));
             let date_line = calendar.map_or_else(String::new, |[year, month, day, hour, _]| format!("{}.{}.{:02}, {}", day as i32, month as i32 + 1, (year as i32).rem_euclid(100), clock_text(hour)));
             let question = ui.string("sHowManyWait").to_string();
             let accept = ui.string(if sleep { "sSleep" } else { "sWait" }).to_string();
@@ -14437,8 +14444,8 @@ impl World {
         // A page's question, or Quit's.
         let question = match (&p.ask, p.quit) {
             (Some((Ask::Overwrite(s), yes)), _) => Some((format!("Overwrite {}?", s.meta.kind.label()), *yes)),
-            (Some((Ask::Delete(s), yes)), _) => Some((format!("Delete {}?", s.meta.kind.label()), *yes)),
-            (None, Some(yes)) => Some(("Quit to the main menu?".to_string(), yes)),
+            (Some((Ask::Delete(s), yes)), _) => Some((format!("{} ({})", ui.own("Delete this game?"), s.meta.kind.label()), *yes)),
+            (None, Some(yes)) => Some((ui.own("Quit to the main menu?"), yes)),
             _ => None,
         };
         if let Some((save_page, sel)) = &p.save {
@@ -14454,7 +14461,7 @@ impl World {
             let rows = 6usize;
             let first = sel.saturating_sub(rows - 1);
             let top = 40.0 + 6.0 * 24.0 + 10.0;
-            let labels: Vec<String> = std::iter::once("NEW SAVE".to_string())
+            let labels: Vec<String> = std::iter::once(ui.own("NEW SAVE"))
                 .chain(save_page.iter().map(|s| {
                     let place = if s.meta.place.is_empty() { String::new() } else { format!(", {}", s.meta.place) };
                     format!("{}{place}", s.meta.kind.label())
@@ -14467,8 +14474,9 @@ impl World {
                 }
                 ui.text(7, x1 - 20.0 * K, y + 10.0 * K, K, if j == *sel { AMBER } else { dim }, Align::Right, label);
             }
-            let hint = if *sel == 0 { "X) Save   O) Back" } else { "X) Overwrite   []) Delete   O) Back" };
-            ui.text(3, x1 - 20.0 * K, 544.0 - 34.0, 0.9, dim, Align::Right, hint);
+            let (save, back) = (ui.own("SAVE"), ui.own("Back"));
+            let hint = if *sel == 0 { format!("X) {save}   O) {back}") } else { format!("X) {save}   []) {}   O) {back}", ui.own("Delete")) };
+            ui.text(3, x1 - 20.0 * K, 544.0 - 34.0, 0.9, dim, Align::Right, &hint);
         }
         if let Some((text, yes)) = question {
             // The question left of the column, YES and NO under it.
@@ -14481,7 +14489,7 @@ impl World {
                 if on {
                     nvv_game::hud::highlight(ui, x1 - w, y, w - 5.0 * K, item);
                 }
-                ui.text(7, x1 - 20.0 * K, y + 10.0 * K, K, AMBER, Align::Right, label);
+                ui.text(7, x1 - 20.0 * K, y + 10.0 * K, K, AMBER, Align::Right, &ui.own(label).to_uppercase());
             }
         }
         if let Some((slots, sel)) = &p.load {

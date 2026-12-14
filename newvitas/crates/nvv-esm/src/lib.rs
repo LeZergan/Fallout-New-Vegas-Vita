@@ -285,9 +285,12 @@ impl Store {
         self.exterior.get(&(world, x, y)).map(|&i| &self.cells[i as usize])
     }
 
-    /// Reads every record in a cell's children groups (all plugins), decompressed.
+    /// Reads every record in a cell's children groups (all plugins), decompressed. A later
+    /// plugin's version of a record takes the place of the earlier one (a translation's map
+    /// markers were listed twice, in both languages).
     pub fn load_cell(&self, cell: &Cell) -> io::Result<CellContents> {
-        let mut records = Vec::new();
+        let mut records: Vec<RecordData> = Vec::new();
+        let mut by_id: HashMap<u32, usize> = HashMap::new();
         let mut bytes_read = 0u64;
         for span in &cell.children {
             let plugin = &self.plugins[span.plugin as usize];
@@ -297,7 +300,13 @@ impl Store {
             scan::visit_group_records(&buf, span.offset, &mut |rec_bytes, offset| {
                 let mut data = decode_record(rec_bytes, offset, span.plugin)?;
                 data.header.form_id = plugin.remap_form(data.header.form_id);
-                records.push(data);
+                match by_id.entry(data.header.form_id) {
+                    std::collections::hash_map::Entry::Occupied(e) => records[*e.get()] = data,
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(records.len());
+                        records.push(data);
+                    }
+                }
                 Ok(())
             })?;
         }

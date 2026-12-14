@@ -39,6 +39,11 @@ pub fn single_byte(c: char) -> Option<u8> {
     fnv_util::text::code_page().code_of(c)
 }
 
+/// Whether this copy's text is in the Cyrillic code page.
+pub fn cyrillic() -> bool {
+    fnv_util::text::code_page() == CodePage::Windows1251
+}
+
 /// Whether a line may break before or after `c` with no space: a Chinese, Japanese or Korean
 /// character (their text has no spaces between words).
 pub fn breaks_alone(c: char) -> bool {
