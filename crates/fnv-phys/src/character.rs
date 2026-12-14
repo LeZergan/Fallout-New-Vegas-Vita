@@ -1511,7 +1511,10 @@ fn step_up_move(
         q.cast_ray_and_get_normal(&ray, (c.params.step_height + STEP_TOP_BELOW) * k, true).filter(|(_, r)| r.normal.z >= walkable).map(|(_, r)| (from.z + c.params.step_height * k - r.time_of_impact) / k)
     };
     let feet_z = feet.z / k;
-    let on_top = [feet, feet + dir * (STEP_PROBE * k)].into_iter().any(|p| top(p).is_some_and(|z| z > feet_z - STEP_TOP_BELOW && z < feet_z + STEP_TOP_ABOVE));
+    // The top must also lie at most `step_height` above `base`, the limit `on_crest` keeps.
+    // The cone perches its feet up to `STEP_TOP_ABOVE` under a top `STEP_PROBE` ahead, so
+    // without it a 49-unit truck bed was climbed in three 23-unit perches, each a "step".
+    let on_top = [feet, feet + dir * (STEP_PROBE * k)].into_iter().any(|p| top(p).is_some_and(|z| z > feet_z - STEP_TOP_BELOW && z < feet_z + STEP_TOP_ABOVE && z <= base + c.params.step_height + CREST_EPS));
     if (low || !on_top || offset > 0.0) && !on_crest(q, c, &down, dir, base, k) {
         return None;
     }

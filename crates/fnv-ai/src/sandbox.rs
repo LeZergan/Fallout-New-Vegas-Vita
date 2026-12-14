@@ -6,20 +6,22 @@
 //! - the package's flags switch behaviours off (record bits "No Eating", "No Sleeping",
 //!   "No Conversation", "No Idle Markers", "No Furniture", "No Wandering");
 //! - objects are taken from within the package's radius; an object just used is not
-//!   chosen again at once; each kind of behaviour has a weight that drops to zero when
-//!   the kind was just chosen and grows back while others are;
+//!   chosen again at once; each kind of behaviour has a weight, set to 1 when the kind is
+//!   chosen and grown by 1 (at most 255) at every choice, and each target scores its
+//!   kind's weight, all targets of a kind alike [decomp: SelectSandboxActivity
+//!   @fnv 0x009f4700];
 //! - sleep: a start time rolled between `fSandboxSleepStartMin` (19) and
 //!   `fSandboxSleepStartMax` (1), a duration between `fSandboxSleepDurationMin` (6) and
 //!   `fSandboxSleepDurationMax` (10) hours, rolled when the package starts and again
 //!   each day;
 //! - meals: breakfast starting 6–9, lunch 11–14, dinner 17–20, lasting 0.5–2 hours
 //!   (`fSandboxBreakfastMin` …), rolled the same way;
-//! - low-energy actors spend more time sitting and eating, high-energy ones wandering
-//!   and idling.
+//! - energy lengthens a behaviour's duration and does not enter the choice [decomp:
+//!   AiFormulas::ComputeRandomSandboxSubProcessDuration @fnv 0x006435c0; its
+//!   `fSandboxEnergyMult*` defaults are not known here, so the durations below stay ours].
 //!
 //! What is ours, because the documentation gives no numbers ("various gamesettings and
-//! formulas"): how an object is scored (nearer is better), how fast weights grow back,
-//! how long each behaviour lasts, how long an object with no way to it stays out of the
+//! formulas"): the weights' starting value (1), how long each behaviour lasts, how long an object with no way to it stays out of the
 //! choices (`RETRY_DELAYS`), when the object just used comes back as the only one open
 //! (`SOLE_OBJECT_AGAIN_AFTER`, #1505), that an actor without a bed in its area does not
 //! sleep, that an actor does not choose an idle marker whose idles are all another
@@ -257,6 +259,35 @@ pub struct Sandbox {
     /// Choices made in a meal window with no free seat, so no meal (#2011): for reports
     /// and smoke tests. Not saved.
     seatless_meals: u32,
+    /// The location reference the area is round, when the package's location is one.
+    /// Not saved: a load starts again at the package's own location.
+    location: Option<FormId>,
+    /// `Game::time` after which the area moves on to the location's linked reference
+    /// (`iNextTimeToChangeLocations`); None when it is not due to move (0xFFFFFFFF).
+    change_at: Option<f64>,
+}
+
+/// What the area's location does this choice ([`location_step`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LocationStep {
+    Stay,
+    /// Start the wait: due at this `Game::time`.
+    Wait(f64),
+    /// Move on to this linked reference.
+    MoveTo(FormId),
+}
+
+/// The linked-location rule of a sandbox: `SandBoxActorPackageData::IsLocationCheckDue`
+/// @fnv 0x009f3c10 (move to the location's linked ref, not itself, once `now` is past the
+/// due time, and clear it) and the arrival check of the sandbox update @fnv 0x009f4700
+/// (fnv_decomp sandboxpackage.cpp: within the radius with no due time and a linked ref, due
+/// at `now + XPRD seconds`, or at once without patrol data).
+fn location_step(now: f64, location: FormId, change_at: Option<f64>, inside: bool, linked: Option<FormId>, wait: Option<f32>) -> LocationStep {
+    match (change_at, linked) {
+        (Some(t), Some(next)) if now > t && next != location => LocationStep::MoveTo(next),
+        (None, Some(_)) if inside => LocationStep::Wait(now + wait.map_or(0.0, f64::from)),
+        _ => LocationStep::Stay,
+    }
 }
 
 /// A sandbox's day as a save keeps it ([`crate::progress`]): where its random numbers
@@ -305,6 +336,20 @@ impl ActivityTuning {
     }
 }
 
+/// A kind's odds: its number of targets times its weight, each choice item scoring 1
+/// (SelectSandboxActivity @fnv 0x009f4700).
+fn kind_odds(weights: [f32; 3], targets: [usize; 3], open: [bool; 3]) -> [f32; 3] {
+    std::array::from_fn(|k| if open[k] { weights[k] * targets[k] as f32 } else { 0.0 })
+}
+
+/// After a choice every weight grows by one, a byte at most 255, and the chosen kind's is
+/// set to 1 (SelectSandboxActivity @fnv 0x009f4700, `cProcedureWeight`).
+fn chosen_kind(weights: &mut [f32; 3], kind: usize) {
+    for (k, w) in weights.iter_mut().enumerate() {
+        *w = if k == kind { 1.0 } else { (*w + 1.0).min(255.0) };
+    }
+}
+
 fn hdist(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
@@ -323,6 +368,7 @@ impl Sandbox {
             centre,
             radius,
             rng: Rng((actor.0 as u64) << 32 | package.0 as u64),
+            // The constructor is not in the decomp: all kinds start alike [hypothesis].
             weights: [1.0; 3],
             last_object: None,
             other_since: None,
@@ -339,9 +385,48 @@ impl Sandbox {
             chosen_at: 0.0,
             points: false,
             seatless_meals: 0,
+            location: None,
+            change_at: None,
         };
+        // `InitLocation` @fnv sandboxpackage.cpp (case 6 tail): a location with a linked ref
+        // is due to move on XPRD seconds after the start.
+        if let Goal::Near { reference: Some(r), .. } = goal {
+            s.location = Some(*r);
+            if let Some(p) = game.world.placed.get(*r).filter(|p| p.linked.is_some()) {
+                s.change_at = Some(game.time + p.patrol_idle.map_or(0.0, f64::from));
+            }
+        }
         s.roll(game);
         s
+    }
+
+    /// The location reference the area is round now (it follows linked refs).
+    pub fn location(&self) -> Option<FormId> {
+        self.location
+    }
+
+    /// Moves the area on along the location's linked references when due (see
+    /// [`location_step`]). True when it moved.
+    fn follow_location(&mut self, game: &Game, at: Place) -> bool {
+        let Some(location) = self.location else { return false };
+        let placed = game.world.placed.get(location);
+        let linked = placed.and_then(|p| p.linked);
+        let wait = placed.and_then(|p| p.patrol_idle);
+        let inside = self.radius.is_infinite() || hdist(at.pos, self.centre.pos) <= self.radius;
+        match location_step(game.time, location, self.change_at, inside, linked, wait) {
+            LocationStep::Stay => false,
+            LocationStep::Wait(t) => {
+                self.change_at = Some(t);
+                false
+            }
+            LocationStep::MoveTo(next) => {
+                let Some(place) = goal::place_of_ref(game, next) else { return false };
+                self.location = Some(next);
+                self.centre = place;
+                self.change_at = None;
+                true
+            }
+        }
     }
 
     /// Roll the day's sleep and meal times (when the package starts, then once a day).
@@ -434,6 +519,7 @@ impl Sandbox {
             .into_iter()
             .flatten()
             .filter(|r| self.failed_objects.get(r).is_none_or(|f| game.time >= f.retry_at) && taken.get(r).is_none_or(|a| *a == actor))
+            .filter(|r| owner_allows_ref(game, actor, **r))
             .filter_map(|r| {
                 let p = refs.get(*r)?;
                 let near = self.radius.is_infinite() || hdist(p.pos, self.centre.pos) <= self.radius;
@@ -503,6 +589,7 @@ impl Sandbox {
     pub fn next(&mut self, game: &Game, nav: &NavGraph, taken: &BTreeMap<FormId, FormId>, actor: FormId, at: Place, eligibility: &mut Eligibility) -> Choice {
         self.interrupted = false;
         self.roll(game);
+        self.follow_location(game, at);
         self.chosen_at = game.time;
         let cal = game.world.calendar().ok();
         let (hour, days) = cal.map_or((12.0, 0.0), |c| (c.hour, c.days_passed));
@@ -558,16 +645,15 @@ impl Sandbox {
         let seats: Vec<_> = seats.into_iter().filter(|o| again || fresh(o)).collect();
         let markers: Vec<_> = markers.into_iter().filter(|o| again || fresh(o)).collect();
         let spot = if self.allowed.wandering { self.wander_spot(nav, at) } else { None };
-        // Energy: the less of it, the more sitting; the more, the more walking about.
         let e = self.energy;
-        let lean = [1.5 - e, 0.5 + e, 0.5 + e];
+        // SandboxPackageOperations::SelectSandboxActivity (@fnv 0x009f4700, decomp
+        // src/fallout/ai/sandboxpackage.cpp): every choice item scores 1 (AddActivationChoice
+        // @fnv 0x009f5070 and ScanSandboxTargets add each with score 1; wandering is one item
+        // with no target) times its procedure's weight, so a kind's odds are its number of
+        // targets times its weight, and the targets of a kind are equally likely. Energy does
+        // not enter the choice (it lengthens the duration only, AiFormulas @fnv 0x006435c0).
         let open = [self.allowed.furniture && !seats.is_empty(), self.allowed.idle_markers && !markers.is_empty(), spot.is_some()];
-        let mut w = [0.0f32; 3];
-        for k in 0..3 {
-            if open[k] {
-                w[k] = self.weights[k] * lean[k];
-            }
-        }
+        let mut w = kind_odds(self.weights, [seats.len(), markers.len(), 1], open);
         // A kind just chosen has weight zero; it is still taken when nothing else is open.
         if w.iter().sum::<f32>() <= 0.0 {
             for k in 0..3 {
@@ -587,23 +673,16 @@ impl Sandbox {
             roll < 0.0
         });
         let kind = kind.unwrap_or_else(|| (0..3).rfind(|k| w[*k] > 0.0).unwrap_or(WANDER));
-        for (k, wk) in self.weights.iter_mut().enumerate() {
-            *wk = if k == kind { 0.0 } else { (*wk + 0.5).min(1.0) };
-        }
-        // Within a kind, nearer objects are likelier.
+        // Same function: every procedure's weight grows by one (a byte, at most 255) and the
+        // chosen one's is set to 1.
+        chosen_kind(&mut self.weights, kind);
+        // Within a kind every target is as likely (each item scores 1).
         let sample = self.rng.next();
         let chance = self.rng.next();
         let wander_sample = self.rng.next();
         let pick = |list: &[&(FormId, [f32; 3], f32)]| -> (FormId, [f32; 3], f32) {
-            let score = |o: &&(FormId, [f32; 3], f32)| 1.0 / (1.0 + hdist(o.1, at.pos) / 256.0);
-            let mut roll = chance * list.iter().map(score).sum::<f32>();
-            **list
-                .iter()
-                .find(|o| {
-                    roll -= score(o);
-                    roll < 0.0
-                })
-                .unwrap_or(&list[list.len() - 1])
+            let n = ((chance * list.len() as f32) as usize).min(list.len() - 1);
+            *list[n]
         };
         match kind {
             FURNITURE => {
@@ -760,6 +839,22 @@ mod game_settings_tests {
         test(&mut game, &mut sandbox);
     }
 
+    /// IsLocationCheckDue @fnv 0x009f3c10 and the arrival check @fnv 0x009f4700.
+    #[test]
+    fn a_linked_location_moves_on_after_its_patrol_wait() {
+        let (here, next) = (FormId(0x10), FormId(0x11));
+        // Arrived, no due time yet: due XPRD seconds later; without XPRD at once.
+        assert_eq!(location_step(100.0, here, None, true, Some(next), Some(30.0)), LocationStep::Wait(130.0));
+        assert_eq!(location_step(100.0, here, None, true, Some(next), None), LocationStep::Wait(100.0));
+        // Not there yet, or no link: nothing.
+        assert_eq!(location_step(100.0, here, None, false, Some(next), Some(30.0)), LocationStep::Stay);
+        assert_eq!(location_step(100.0, here, Some(0.0), true, None, Some(30.0)), LocationStep::Stay);
+        // Due only once past the time, and never to itself.
+        assert_eq!(location_step(130.0, here, Some(130.0), true, Some(next), Some(30.0)), LocationStep::Stay);
+        assert_eq!(location_step(130.5, here, Some(130.0), true, Some(next), Some(30.0)), LocationStep::MoveTo(next));
+        assert_eq!(location_step(130.5, here, Some(130.0), true, Some(here), Some(30.0)), LocationStep::Stay);
+    }
+
     #[test]
     fn live_duration_base_and_per_activity_multipliers_scale_the_previous_cadences() {
         use ActivityTuning::{Furniture, IdleMarker, Wandering};
@@ -811,6 +906,58 @@ mod game_settings_tests {
     }
 }
 
+/// Whether the sandboxing `actor` may use `r` (a bed, seat, other furniture or idle marker,
+/// the only kinds [`Sandbox::objects`] serves) as far as ownership goes.
+// AddActivationChoice (@fnv 0x009f5070, decomp src/fallout/ai/sandboxpackage.cpp): idle
+// markers, beds, seats, other furniture and food become sandbox targets only when
+// `!GetOwner() || IsAnOwner(actor, 1)`. TESObjectREFR::GetOwner (@fnv 0x00567790, decomp
+// src/fallout_shared/tesobjectrefr.cpp): the reference's own owner; a furniture reference
+// never falls back to its cell's owner, anything else does. TESObjectREFR::IsAnOwner
+// (@fnv 0x005785e0, same file): the owner is the actor's base, or a faction the actor is in
+// (HasFaction: any rank).
+fn owner_allows_ref(game: &Game, actor: FormId, r: FormId) -> bool {
+    let refs = game.world.placed;
+    let furniture = refs.get(r).is_some_and(|p| game.data.furniture.contains_key(&p.base));
+    let owner = game.ownership(r).filter(|o| !(furniture && o.from_cell)).map(|o| o.owner);
+    let base = fnv_game::functions::base_of(game, actor);
+    owner_allows(owner, actor, base, |f| fnv_game::functions::faction_rank(game, actor, f) >= 0)
+}
+
+/// [`owner_allows_ref`]'s rule once the owner is known: no owner, the actor (or its base)
+/// is the owner, or the owner is a faction the actor is in.
+fn owner_allows(owner: Option<FormId>, actor: FormId, base: Option<FormId>, in_faction: impl Fn(FormId) -> bool) -> bool {
+    match owner {
+        None => true,
+        Some(o) => o == actor || Some(o) == base || in_faction(o),
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::owner_allows;
+    use fnv_sim::FormId;
+
+    const ACTOR: FormId = FormId(0x1000);
+    const BASE: FormId = FormId(0x2000);
+    const OTHER: FormId = FormId(0x3000);
+    const FACTION: FormId = FormId(0x4000);
+
+    #[test]
+    fn unowned_and_own_objects_are_allowed_another_npcs_are_not() {
+        let none = |_| false;
+        assert!(owner_allows(None, ACTOR, Some(BASE), none));
+        assert!(owner_allows(Some(BASE), ACTOR, Some(BASE), none));
+        assert!(owner_allows(Some(ACTOR), ACTOR, Some(BASE), none));
+        assert!(!owner_allows(Some(OTHER), ACTOR, Some(BASE), none));
+    }
+
+    #[test]
+    fn a_faction_owner_admits_its_members_only() {
+        assert!(owner_allows(Some(FACTION), ACTOR, Some(BASE), |f| f == FACTION));
+        assert!(!owner_allows(Some(FACTION), ACTOR, Some(BASE), |_| false));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::clip_fits;
@@ -834,5 +981,31 @@ mod tests {
         // No skeleton read, or a path without two folders.
         assert!(clip_fits("", "Creatures\\Protectron\\IdleAnims\\MTSpecialIdle_Halt.kf"));
         assert!(clip_fits("Characters\\_Male\\skeleton.nif", "idle.kf"));
+    }
+}
+
+#[cfg(test)]
+mod weight_tests {
+    use super::{chosen_kind, kind_odds};
+
+    /// SelectSandboxActivity (@fnv 0x009f4700): chosen kind back to 1, the others one up,
+    /// capped at 255 as the original's byte.
+    #[test]
+    fn weights_follow_the_original_recurrence() {
+        let mut w = [1.0; 3];
+        chosen_kind(&mut w, 0);
+        assert_eq!(w, [1.0, 2.0, 2.0]);
+        chosen_kind(&mut w, 2);
+        assert_eq!(w, [2.0, 3.0, 1.0]);
+        let mut w = [255.0, 254.0, 1.0];
+        chosen_kind(&mut w, 2);
+        assert_eq!(w, [255.0, 255.0, 1.0]);
+    }
+
+    /// Each target scores its kind's weight: three seats at weight 2 outweigh one wander
+    /// at weight 5; a closed kind has no odds.
+    #[test]
+    fn odds_are_targets_times_weight() {
+        assert_eq!(kind_odds([2.0, 4.0, 5.0], [3, 0, 1], [true, false, true]), [6.0, 0.0, 5.0]);
     }
 }

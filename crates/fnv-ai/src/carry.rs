@@ -3014,7 +3014,14 @@ impl Ai {
         } else {
             self.taken.iter().chain(self.markers.iter()).map(|(o, u)| (*o, *u)).collect()
         };
+        let location = sb.location();
         let choice = sb.next(game, nav, &held, actor, at, &mut self.furniture);
+        // The area moved on to the location's linked ref (IsLocationCheckDue @fnv 0x009f3c10):
+        // the place to stay at moves with it, or `way_to` walks the actor back to the old one.
+        if let (Some(r), true, Some(Goal::Near { .. })) = (sb.location(), sb.location() != location, &a.goal) {
+            let (place, radius) = sb.area();
+            a.goal = Some(Goal::Near { place, radius, reference: Some(r) });
+        }
         // A guard's small area reaches its spots closer than the usual arrival distance.
         let reach = sb.reach();
         // Up from what it was on, unless it stays on the same thing; the furniture it

@@ -763,9 +763,9 @@ impl<'a> Game<'a> {
         let placed = self.world.placed;
         let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
         let mut out: BTreeSet<FormId> = BTreeSet::new();
-        for c in &self.loaded_cells {
-            out.extend(placed.by_cell.get(c).into_iter().flatten().filter(|r| is_actor(r)));
-        }
+        // Vita adaptation: the same references, from this game's kept answer
+        // ([`PlacedActors`]) instead of one table lookup per placed reference per tick.
+        self.placed_actors.extend_cells(placed, &self.loaded_cells, &mut out);
         out.extend(self.moved.iter().filter(|r| is_actor(r)));
         // Actors scripts created (PlaceAtMe) choose packages as placed ones do.
         out.extend(self.created_actors());
@@ -793,9 +793,94 @@ impl<'a> Game<'a> {
             return;
         }
         self.end_timed_packages();
+        self.run_missed_packages();
         for a in self.package_actors() {
             if self.present(a) && !self.extra.get(&a).is_some_and(|e| e.dead) && !self.ai_off(a) {
                 self.update_package(a);
+            }
+        }
+    }
+
+    /// Vita adaptation (2026-12-11), port of the original's missed packages: when the clock
+    /// moved on by more than an hour since the package choice last looked (a wait, a sleep,
+    /// fast travel, a script's GameHour), each actor runs, in schedule order, the Must
+    /// Complete packages of its list whose whole window fell inside the skip and whose
+    /// conditions pass: each becomes current (its begin script and OnPackageStart, the one
+    /// before it ending with its change script) and meets its goal (its end script and
+    /// OnPackageDone). The normal choice follows. Not for an actor whose current package
+    /// still holds (Must Complete, Must Reach Location).
+    /// Decomp: LowProcess::Update @fnv 0x0090c360 calls LowProcess::UpdateMissedPackages
+    /// @fnv 0x0090c3e0 on a large time step (skipped when the current package is Must
+    /// Complete or Must Reach Location); the list comes from Actor::GetMissedPacks
+    /// @fnv 0x00881470 → PackageList::FindMissedPackages @fnv 0x0067ec40 (Must Complete
+    /// only, scanned hour by hour from the last look to now, month / date / weekday /
+    /// start hour checked, the current package and repeats left out, sorted by schedule).
+    /// Differences [design]: only packages with a starting hour whose window ended inside
+    /// the skip (one still open at the end is the normal choice's); the move to each
+    /// package's location is left to the layer that places actors after a skip
+    /// (`fnv_ai::Ai::hour_jumped`, the arrival); its per-actor gate
+    /// (HasActorCompletedPackage @fnv 0x00677760, a process flag) is not modelled. Budget:
+    /// a skip of at most 7 days is scanned, 16 packages per actor.
+    pub(crate) fn run_missed_packages(&mut self) {
+        const MAX_DAYS: f64 = 7.0;
+        const MAX_PER_ACTOR: usize = 16;
+        let Ok(cal) = self.world.calendar() else { return };
+        let now = cal.days_passed as f64;
+        let Some(last) = self.package_days.replace(now) else { return };
+        let span_h = (now - last) * 24.0;
+        if !self.runs_packages() || span_h <= 1.05 {
+            return;
+        }
+        let Some(clock) = self.package_clock() else { return };
+        let (year, month0, day) = (cal.year as i64, (cal.month as i64).clamp(0, 11), (cal.day as i64).max(1));
+        // Hours on the clock face counted from midnight of today: now and the last look.
+        let to_h = clock.hour;
+        let from_h = to_h - span_h.min(MAX_DAYS * 24.0);
+        for a in self.package_actors() {
+            if !self.present(a) || self.extra.get(&a).is_some_and(|e| e.dead) || self.ai_off(a) || self.in_player_conversation(a) {
+                continue;
+            }
+            if self.package_held(a).is_some() {
+                continue;
+            }
+            let current = self.extra.get(&a).and_then(|e| e.current_package);
+            let mut missed: Vec<(f64, FormId)> = Vec::new();
+            for p in self.package_list(a) {
+                let Some(def) = self.package_def(&p) else { continue };
+                let s = def.schedule;
+                if !def.has(flags::MUST_COMPLETE) || s.hour < 0 || s.duration == 0 || Some(p) == current {
+                    continue;
+                }
+                // The latest start at or before now, then earlier days while in the skip.
+                let mut start = (to_h / 24.0).floor() * 24.0 + s.hour as f64;
+                if start > to_h {
+                    start -= 24.0;
+                }
+                while start > from_h {
+                    if start + s.duration as f64 <= to_h {
+                        let back = ((to_h / 24.0).floor() - (start / 24.0).floor()) as i64;
+                        let today = day_back(year, month0, day, clock.today.day_of_week as i64, back);
+                        let yesterday = day_back(year, month0, day, clock.today.day_of_week as i64, back + 1);
+                        if s.allows(&Clock { hour: s.hour as f64, today, yesterday }) {
+                            missed.push((start, p));
+                            break;
+                        }
+                    }
+                    start -= 24.0;
+                }
+            }
+            missed.sort_by(|x, y| x.0.total_cmp(&y.0));
+            missed.truncate(MAX_PER_ACTOR);
+            for (_, p) in missed {
+                if !self.package_conditions_pass(a, p) {
+                    continue;
+                }
+                let what = format!("missed package {p} of {a} run after a skip of {span_h:.1} h");
+                self.emit(EventKind::Skipped { unit: "packages".into(), what });
+                self.set_package(a, Some(p));
+                if self.extra.get(&a).and_then(|e| e.current_package) == Some(p) {
+                    self.package_goal_met(a);
+                }
             }
         }
     }
@@ -807,6 +892,7 @@ impl<'a> Game<'a> {
     pub(crate) fn tick_packages(&mut self) {
         let Some(interval) = self.cfg.package_interval.filter(|i| *i > 0.0) else { return };
         self.end_timed_packages();
+        self.run_missed_packages();
         if self.time < self.package_scan_due {
             return;
         }
@@ -858,4 +944,214 @@ impl<'a> Game<'a> {
 /// LVLC), whose placed reference stands for one of its entries (`crate::templates`).
 pub fn is_actor_base(forms: &fnv_sim::FormStore, base: FormId) -> bool {
     matches!(forms.sig(base), Some(s) if [b"NPC_", b"CREA", b"LVLN", b"LVLC"].contains(&&s))
+}
+
+/// Vita adaptation: the most cells [`PlacedActors`] keeps.
+pub const PLACED_ACTOR_CELLS: usize = 64;
+/// Vita adaptation: the most actor references [`PlacedActors`] keeps, over all its cells.
+pub const PLACED_ACTOR_IDS: usize = 4096;
+
+/// Vita adaptation: the placed actor references (ACHR, ACRE) of the cells one [`Game`]
+/// asked about, kept so [`Game::package_actors`] does not look every placed reference
+/// of every loaded cell up on every tick.
+///
+/// Why a kept list is right: a `Game` borrows its reference table for its whole life
+/// (`World::placed`), so the table cannot be edited while this value exists, and a new
+/// `Game` starts with nothing kept. An entry is also tied to the table and to the cell
+/// list it was read from (addresses and length), so a `World::placed` that is pointed at
+/// another table reads fresh. A host that edits a borrowed table in place must call
+/// [`PlacedActors::forget`] after the edit.
+///
+/// Budget: at most [`PLACED_ACTOR_CELLS`] cells and [`PLACED_ACTOR_IDS`] references,
+/// reserved once and never grown. When they do not fit, when the reservation fails or
+/// the lists are already borrowed, the cell is filtered as before and nothing is kept; a
+/// cell that did not fit empties the kept lists once so the cells asked for now find room.
+///
+/// A `RefCell`, borrowed once per ask: a `std::sync::Mutex` is a kernel object on the
+/// Vita, and the rules ask on every tick.
+#[derive(Default)]
+pub struct PlacedActors(std::cell::RefCell<KeptActors>);
+
+#[derive(Default)]
+struct KeptActors {
+    cells: Vec<KeptCell>,
+    ids: Vec<FormId>,
+    refused: u32,
+}
+
+struct KeptCell {
+    table: usize,
+    cell: FormId,
+    list: usize,
+    len: usize,
+    start: usize,
+    count: usize,
+}
+
+impl PlacedActors {
+    /// Nothing is kept any more (the table was edited in place).
+    pub fn forget(&self) {
+        if let Ok(mut kept) = self.0.try_borrow_mut() {
+            kept.cells.clear();
+            kept.ids.clear();
+        }
+    }
+
+    /// Cells and references kept now, and how often a cell did not fit.
+    pub fn kept(&self) -> (usize, usize, u32) {
+        self.0.try_borrow().map_or((0, 0, 0), |k| (k.cells.len(), k.ids.len(), k.refused))
+    }
+
+    /// Adds the actor references placed in `cell` to `out`: what filtering
+    /// `placed.by_cell[cell]` by each reference's signature gives.
+    pub fn extend_into(&self, placed: &fnv_sim::RefTable, cell: FormId, out: &mut BTreeSet<FormId>) {
+        match self.0.try_borrow_mut() {
+            Ok(mut kept) => kept.extend_into(placed, cell, out),
+            Err(_) => fresh(placed, cell, out),
+        }
+    }
+
+    /// [`PlacedActors::extend_into`] for each of `cells`, with one borrow of the kept lists.
+    pub fn extend_cells(&self, placed: &fnv_sim::RefTable, cells: &BTreeSet<FormId>, out: &mut BTreeSet<FormId>) {
+        match self.0.try_borrow_mut() {
+            Ok(mut kept) => cells.iter().for_each(|c| kept.extend_into(placed, *c, out)),
+            Err(_) => cells.iter().for_each(|c| fresh(placed, *c, out)),
+        }
+    }
+}
+
+/// The filter as upstream runs it, with nothing kept.
+fn fresh(placed: &fnv_sim::RefTable, cell: FormId, out: &mut BTreeSet<FormId>) {
+    let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
+    out.extend(placed.by_cell.get(&cell).into_iter().flatten().copied().filter(|r| is_actor(r)));
+}
+
+impl KeptActors {
+    fn extend_into(&mut self, placed: &fnv_sim::RefTable, cell: FormId, out: &mut BTreeSet<FormId>) {
+        let kept = self;
+        let Some(list) = placed.by_cell.get(&cell) else { return };
+        let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
+        let (table, at, len) = (placed as *const fnv_sim::RefTable as usize, list.as_ptr() as usize, list.len());
+        if let Some(c) = kept.cells.iter().find(|c| c.table == table && c.cell == cell && c.list == at && c.len == len) {
+            let ids = &kept.ids[c.start..c.start + c.count];
+            debug_assert!(ids.iter().copied().eq(list.iter().copied().filter(|r| is_actor(r))), "kept actors of cell {cell} differ from its list");
+            out.extend(ids.iter().copied());
+            return;
+        }
+        // Not kept: read the list as before, and keep the answer when it fits.
+        if kept.ids.capacity() < PLACED_ACTOR_IDS {
+            let _ = kept.ids.try_reserve_exact(PLACED_ACTOR_IDS);
+        }
+        if kept.cells.capacity() < PLACED_ACTOR_CELLS {
+            let _ = kept.cells.try_reserve_exact(PLACED_ACTOR_CELLS);
+        }
+        let start = kept.ids.len();
+        let mut fits = kept.cells.len() < PLACED_ACTOR_CELLS.min(kept.cells.capacity());
+        for r in list.iter().copied().filter(|r| is_actor(r)) {
+            out.insert(r);
+            if fits {
+                fits = kept.ids.len() < PLACED_ACTOR_IDS.min(kept.ids.capacity());
+                if fits {
+                    kept.ids.push(r);
+                }
+            }
+        }
+        if fits {
+            let count = kept.ids.len() - start;
+            kept.cells.push(KeptCell { table, cell, list: at, len, start, count });
+        } else {
+            kept.cells.clear();
+            kept.ids.clear();
+            kept.refused = kept.refused.saturating_add(1);
+        }
+    }
+}
+
+/// The calendar day `back` days before (year, month 0–11, day of month, weekday 0–6)
+/// (`Game::run_missed_packages`).
+fn day_back(year: i64, month0: i64, day: i64, dow: i64, back: i64) -> Day {
+    let (mut y, mut m, mut d) = (year, month0, day - back.max(0));
+    while d < 1 {
+        m -= 1;
+        if m < 0 {
+            m = 11;
+            y -= 1;
+        }
+        d += fnv_sim::clock::days_in_month(y, m);
+    }
+    Day { day_of_week: (dow - back).rem_euclid(7) as u8, month: m as u8, day: d as u8 }
+}
+
+#[cfg(test)]
+mod missed_package_tests {
+    use crate::data::{ActorDef, GameData};
+    use crate::game::{Game, GameConfig};
+    use crate::package::{flags, PackageDef, PackageType, Schedule};
+    use crate::trace::EventKind;
+    use fnv_esm::{LoadOrder, Schema};
+    use fnv_script::FunctionTable;
+    use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
+
+    /// LowProcess::UpdateMissedPackages @fnv 0x0090c3e0 (via FindMissedPackages
+    /// @fnv 0x0067ec40): a Must Complete Travel 08:00 for 2 h, skipped by a jump of the
+    /// clock from 07:00 to 12:00, runs once (chosen, then its goal met) before the actor
+    /// takes its normal package; a jump that does not cover its whole window runs nothing.
+    #[test]
+    fn a_must_complete_window_inside_a_skip_runs_once() {
+        let plugins: &[fnv_esm::Plugin] = &[];
+        let lo = LoadOrder::new(plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalog: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let mut data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalog, &refs);
+        let hour = FormId(0x8103);
+        let days = FormId(0x8104);
+        for (i, (edid, v)) in [("GameYear", 2281.0), ("GameMonth", 9.0), ("GameDay", 19.0), ("GameHour", 7.0), ("GameDaysPassed", 1.0)].into_iter().enumerate() {
+            let id = FormId(0x8100 + i as u32);
+            forms.edids.insert(edid.to_ascii_lowercase(), id);
+            forms.globals.insert(id, v);
+        }
+        let (cell, must, plain, base) = (FormId(0x8001), FormId(0x8002), FormId(0x8004), FormId(0x8003));
+        let schedule = Schedule { hour: 8, duration: 2, ..Schedule::default() };
+        data.package_defs.insert(must, PackageDef { ty: PackageType::Travel, flags: flags::MUST_COMPLETE, schedule, ..PackageDef::default() });
+        data.package_defs.insert(plain, PackageDef::default());
+        data.actors.insert(base, ActorDef { packages: vec![must, plain], ..Default::default() });
+        data.sigs.insert(base, *b"NPC_");
+        forms.sigs.insert(base, *b"NPC_");
+        let cfg = GameConfig { package_interval: Some(10.0), ..Default::default() };
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+        g.loaded_cells.insert(cell);
+        let actor = g.create_at(base, Some(cell), [0.0; 3], [0.0; 3]).unwrap();
+        let ran = |g: &Game, from: usize| {
+            g.events[from..].iter().filter(|e| matches!(&e.kind, EventKind::PackageChosen { actor: a, package: Some(p) } if *a == actor && *p == must)).count()
+        };
+
+        g.time = 1.0;
+        g.tick_packages();
+        assert_eq!(g.extra[&actor].current_package, Some(plain));
+
+        // 07:00 → 12:00 (five hours, as a wait or fast travel moves the clock).
+        let from = g.events.len();
+        g.world.set_global(hour, 12.0).unwrap();
+        g.world.set_global(days, 1.0 + 5.0 / 24.0).unwrap();
+        g.choose_packages_now();
+        assert_eq!(ran(&g, from), 1, "the missed Must Complete package runs once");
+        assert_eq!(g.extra[&actor].current_package, Some(plain), "then the normal choice");
+        // The same moment again: nothing more.
+        let from = g.events.len();
+        g.choose_packages_now();
+        assert_eq!(ran(&g, from), 0);
+
+        // 12:00 → 09:00 next day (21 h): the window 08–10 is still open at the end, so
+        // the normal choice takes it, not the missed list.
+        let from = g.events.len();
+        g.world.set_global(hour, 9.0).unwrap();
+        g.world.set_global(days, 2.0 + 2.0 / 24.0).unwrap();
+        g.choose_packages_now();
+        assert!(!g.events[from..].iter().any(|e| matches!(&e.kind, EventKind::Skipped { what, .. } if what.starts_with("missed package"))));
+        assert_eq!(g.extra[&actor].current_package, Some(must));
+    }
 }

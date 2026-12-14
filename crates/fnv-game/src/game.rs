@@ -2399,6 +2399,9 @@ pub struct Game<'a> {
     pub(crate) placed_effect_actors: Option<crate::abilities::PlacedEffectActors<'a>>,
     /// Scripted references a script moved (they may have left their authored cell).
     pub moved: BTreeSet<FormId>,
+    /// Placed actor references by cell, kept for this game's life
+    /// ([`crate::ai::PlacedActors`]); not saved.
+    pub placed_actors: crate::ai::PlacedActors,
     /// References other than the player that a script put somewhere (MoveTo or a door) since the
     /// layer that moves actors last took them ([`Game::take_teleported`]): it has to
     /// start them again from where they are now. Not saved.
@@ -2718,6 +2721,11 @@ pub struct Game<'a> {
     empty_ref_traced: BTreeSet<(u32, u16)>,
     /// Game time of the next scan for actors whose package choice is due (`crate::ai`).
     pub(crate) package_scan_due: f64,
+    /// GameDaysPassed when the package choice last looked (`Game::tick_packages`,
+    /// `Game::choose_packages_now`); a later look more than an hour on runs the Must
+    /// Complete packages the skip missed (`Game::run_missed_packages`, @fnv 0x0090c360).
+    /// Not saved.
+    pub(crate) package_days: Option<f64>,
     /// Actors choosing their package now (`Game::select_package`): a condition of one
     /// of their packages that asks for the current package gets the one they had
     /// rather than starting the choice again (`Game::current_package`). Not saved.
@@ -3748,6 +3756,7 @@ impl<'a> Game<'a> {
             loaded_cells: BTreeSet::new(),
             placed_effect_actors: None,
             moved: BTreeSet::new(),
+            placed_actors: Default::default(),
             teleported: BTreeSet::new(),
             rotations: BTreeMap::new(),
             turned: BTreeSet::new(),
@@ -3849,6 +3858,7 @@ impl<'a> Game<'a> {
             stop_run: false,
             empty_ref_traced: BTreeSet::new(),
             package_scan_due: 0.0,
+            package_days: None,
             choosing_package: Vec::new(),
             softlock_seen: Default::default(),
         };
