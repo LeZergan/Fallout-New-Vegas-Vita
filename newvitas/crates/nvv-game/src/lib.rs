@@ -19,6 +19,7 @@ pub mod gyro;
 pub mod loot;
 pub mod mainmenu;
 pub mod menus;
+pub mod tables;
 pub mod sound;
 pub mod music;
 pub mod nav;

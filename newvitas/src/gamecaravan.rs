@@ -12,7 +12,9 @@
 
 use crate::gamelayer::GameLayer;
 use fnv_game::caravan::{self as car, Bet, Card, End, Event, Game as Table, Help, Move, Phase, Record, CAPS, MIN_DECK, OPPONENT, PLAYER, TRACKS};
-use nvv_game::caravan::{page_start, pay_plan, step_cursor, wrap, Payment, Purse, CURRENCY};
+use nvv_game::caravan::{page_start, pay_plan, step_cursor, Payment, Purse, CURRENCY};
+use nvv_game::menus::Pad;
+use nvv_game::tables::{self, TableArt};
 use fnv_sim::FormId;
 use nvv_render::ui::{Align, Ui, AMBER};
 use rand_chacha::ChaCha8Rng;
@@ -23,7 +25,7 @@ const THINK: f32 = 1.0;
 
 /// The deck builder's grid: cards across and rows down a page.
 const DECK_COLS: usize = 8;
-const DECK_ROWS: usize = 6;
+const DECK_ROWS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stage {
@@ -228,7 +230,7 @@ impl GameLayer {
         s.think = THINK;
         s.hand = 0;
         s.pick = Pick::Hand;
-        s.status = "The opponent goes first.".into();
+        s.status = String::new();
         crate::info!("Caravan: game {} against {}: ante {ante}", s.record.won + s.record.lost + 1, s.name);
         self.caravan_help(s, Help::Starting);
     }
@@ -266,14 +268,8 @@ impl GameLayer {
         s.record = record;
         s.stage = Stage::Results;
         s.pick = Pick::Hand;
-        s.status = match (winner, end) {
-            (PLAYER, End::Sold) => format!("You sold two of three caravans and win {ante} caps."),
-            (PLAYER, End::OutOfCards) => format!("Your opponent is out of cards. You win {ante} caps."),
-            (PLAYER, End::Forfeit) => format!("Your opponent gives up. You win {ante} caps."),
-            (_, End::Sold) => format!("Your opponent sold two of three caravans. You lose {ante} caps."),
-            (_, End::OutOfCards) => format!("You are out of cards. You lose {ante} caps."),
-            (_, End::Forfeit) => format!("You forfeit. You lose {ante} caps."),
-        };
+        let _ = end;
+        s.status = if winner == PLAYER { format!("{{You win!}} +{ante}") } else { format!("{{You lose!}} -{ante}") };
         crate::info!("Caravan: {} wins ({end:?}); ante {ante}; record {}/{} against {}, net {}", if winner == PLAYER { "the player" } else { s.name.as_str() }, record.won, record.lost, s.name, record.net());
     }
 
@@ -296,7 +292,7 @@ impl GameLayer {
     /// One move made (by the player or the opponent): what it did, and the winner if it
     /// ended the game.
     fn caravan_apply(s: &mut CaravanSession, by: usize, m: Move) -> Option<(usize, End)> {
-        let who = if by == PLAYER { "You" } else { s.name.as_str() }.to_string();
+        let who = if by == PLAYER { "{You}" } else { s.name.as_str() }.to_string();
         let t = s.game.as_mut()?;
         match t.apply(by, m) {
             Ok(events) => {
@@ -304,12 +300,12 @@ impl GameLayer {
                 let mut line = String::new();
                 for e in events {
                     match e {
-                        Event::Played { card, side, track, .. } => line = format!("{who} played {} on {} caravan {}.", card.short(), if side == PLAYER { "your" } else { "their" }, track + 1),
-                        Event::Discarded { .. } => line = format!("{who} discarded a card."),
-                        Event::TrackDiscarded { track, .. } => line = format!("{who} threw away caravan {}.", track + 1),
-                        Event::Removed { cards, .. } => line += &format!(" {} cards left the table.", cards.len()),
+                        Event::Played { card, side, track, .. } => line = format!("{who}: {{card %s, {} caravan %d.|{}|{}}}", if side == PLAYER { "your" } else { "their" }, card.short(), track + 1),
+                        Event::Discarded { .. } => line = format!("{who}: {{a card discarded.}}"),
+                        Event::TrackDiscarded { track, .. } => line = format!("{who}: {{caravan %d thrown away.|{}}}", track + 1),
+                        Event::Removed { cards, .. } => line += &format!(" {{Cards taken off: %d.|{}}}", cards.len()),
                         Event::OpeningOver => {
-                            line += " The opening is over: the contract war begins.";
+                            line += " {The opening is over.}";
                             s.pending_help = Some(Help::War);
                         }
                         Event::Over { winner, end } => over = Some((winner, end)),
@@ -322,7 +318,8 @@ impl GameLayer {
                 over
             }
             Err(e) => {
-                s.status = format!("Not allowed ({e:?}).");
+                s.status = "That cannot be done now.".into();
+                crate::info!("Caravan: not allowed ({e:?})");
                 None
             }
         }
@@ -388,11 +385,11 @@ impl GameLayer {
                 }
                 if square {
                     s.player_deck = car::randomize(&s.owned, &mut s.rng);
-                    s.status = format!("A random deck of {} cards.", s.player_deck.len());
+                    s.status = format!("{{Cards in the deck:}} {}", s.player_deck.len());
                 }
                 if triangle {
                     if s.player_deck.len() < MIN_DECK {
-                        s.status = format!("Your Caravan deck needs at least {MIN_DECK} cards.");
+                        s.status = "You need at least 30 cards to play Caravan.".to_string();
                     } else {
                         s.status.clear();
                         self.caravan_begin(s);
@@ -429,15 +426,20 @@ impl GameLayer {
                     return false;
                 }
                 if circle {
-                    if self.caravan_forfeit_press(s) {
-                        return false;
-                    }
+                    // Back to the hand from placing a card; from the hand, out of the game.
                     if s.pick != Pick::Hand {
                         s.pick = Pick::Hand;
+                    } else {
+                        self.caravan_forfeit_press(s);
                     }
                     return false;
                 }
-                s.forfeit_armed = false;
+                // Any other button takes the question back (not merely the next frame: the
+                // game could not be left on the player's own turn).
+                if s.forfeit_armed && (left || right || cross || square || triangle) {
+                    s.forfeit_armed = false;
+                    s.status.clear();
+                }
                 let Some(t) = s.game.as_ref() else { return true };
                 let hand_n = t.sides[PLAYER].hand.len();
                 if hand_n == 0 {
@@ -453,7 +455,7 @@ impl GameLayer {
                         if cross {
                             let targets: Vec<Move> = t.moves_for(PLAYER).into_iter().filter(|m| matches!(m, Move::Play { card, .. } if *card == s.hand)).collect();
                             if targets.is_empty() {
-                                s.status = "That card cannot go anywhere now.".into();
+                                s.status = "That cannot be done now.".into();
                             } else {
                                 s.pick = Pick::Target(targets, 0);
                             }
@@ -466,7 +468,7 @@ impl GameLayer {
                             let first = (0..TRACKS).find(|&k| t.legal(PLAYER, Move::DiscardTrack { track: k }).is_ok());
                             match first {
                                 Some(k) => s.pick = Pick::Track(k),
-                                None => s.status = "No caravan can be thrown away now.".into(),
+                                None => s.status = "That cannot be done now.".into(),
                             }
                         }
                     }
@@ -503,78 +505,129 @@ impl GameLayer {
         }
     }
 
-    /// CIRCLE in the game: the first press asks, the second gives up. True when it did.
-    fn caravan_forfeit_press(&mut self, s: &mut CaravanSession) -> bool {
+    /// CIRCLE in the game: the first press asks, the second gives up.
+    fn caravan_forfeit_press(&mut self, s: &mut CaravanSession) {
         if !s.forfeit_armed {
             s.forfeit_armed = true;
-            s.status = "Press O again to forfeit the game.".into();
-            return true;
+            s.status = "If you leave now you lose your wager.".into();
+            return;
         }
         if let Some(t) = s.game.as_mut() {
             t.forfeit(PLAYER);
         }
         self.caravan_settle(s, OPPONENT, End::Forfeit);
-        true
     }
 }
 
-fn suit_red(c: &Card) -> bool {
-    matches!(c.suit, car::Suit::Hearts | car::Suit::Diamonds)
+/// A card's place in the sheet of faces.
+fn cell(c: &Card) -> usize {
+    let suit = match c.suit {
+        car::Suit::Clubs => 0,
+        car::Suit::Diamonds => 1,
+        car::Suit::Hearts => 2,
+        car::Suit::Spades => 3,
+        car::Suit::Joker => return tables::JOKER,
+    };
+    let rank = match c.rank {
+        car::Rank::Num(n) => n as usize,
+        car::Rank::Jack => 11,
+        car::Rank::Queen => 12,
+        car::Rank::King => 13,
+        car::Rank::Joker => return tables::JOKER,
+    };
+    tables::card_cell(suit, rank)
 }
 
-fn card_box(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, c: &Card, lit: bool) {
-    ui.rect(x, y, w, h, [0.93, 0.9, 0.82, 1.0]);
-    if lit {
-        for (rx, ry, rw, rh) in [(x - 3.0, y - 3.0, w + 6.0, 3.0), (x - 3.0, y + h, w + 6.0, 3.0), (x - 3.0, y, 3.0, h), (x + w, y, 3.0, h)] {
-            ui.rect(rx, ry, rw, rh, AMBER);
-        }
+/// A card's height to its width.
+const TALL: f32 = 1.42;
+/// The right-hand column: the pot and the record above, the news, the buttons below.
+const SIDE_X: f32 = 690.0;
+
+fn card(ui: &mut Ui, art: &TableArt, c: &Card, x: f32, y: f32, w: f32, light: f32) {
+    art.card(ui, cell(c), &c.short(), x, y, w, w * TALL, light);
+}
+
+/// The news in the right-hand column, its lines broken to its width; where the next may start.
+fn side_news(ui: &mut Ui, top: f32, line: &str) -> f32 {
+    let line = ui.phrase(line);
+    let lines = nvv_game::dialogue::wrap(ui, 3, 0.9, 960.0 - SIDE_X - 36.0, &line);
+    for (k, l) in lines.iter().take(6).enumerate() {
+        ui.text(3, 936.0, top + 22.0 * k as f32, 0.9, AMBER, Align::Right, l);
     }
-    let col = if suit_red(c) { [0.75, 0.1, 0.08, 1.0] } else { [0.08, 0.08, 0.08, 1.0] };
-    ui.text(3, x + w * 0.5, y + h * 0.5 - 12.0, 1.2, col, Align::Center, &c.short());
+    top + 22.0 * lines.len().min(6) as f32
+}
+
+/// Titles and figures down the right-hand column from its top, 45 of the interface's units
+/// apart [documented: caravan_game_menu.xml].
+fn side_info(ui: &mut Ui, rows: &[(String, String)]) {
+    for (k, (title, figure)) in rows.iter().enumerate() {
+        let y = 14.0 + 27.0 * k as f32;
+        // A long title smaller, clear of its figure.
+        let room = 936.0 - SIDE_X - 28.0 - ui.measure(3, 1.0, figure);
+        let k = (room / ui.measure(3, 1.0, title.trim()).max(1.0)).min(1.0);
+        ui.text(3, SIDE_X + 18.0, y + 9.0 * (1.0 - k), k, AMBER, Align::Left, title.trim());
+        ui.text(3, 936.0, y, 1.0, AMBER, Align::Right, figure);
+    }
+}
+
+fn side_shade(ui: &mut Ui) {
+    for k in 0..4 {
+        ui.rect(SIDE_X - 12.0 + 4.0 * k as f32, 0.0, 4.0, 544.0, [0.0, 0.0, 0.0, 0.15 + 0.15 * k as f32]);
+    }
+    ui.rect(SIDE_X + 4.0, 0.0, 960.0 - SIDE_X - 4.0, 544.0, [0.0, 0.0, 0.0, 0.74]);
+}
+
+/// A pile of cards face down.
+fn pile(ui: &mut Ui, art: &TableArt, cards: usize, x: f32, y: f32, w: f32) {
+    for k in 0..cards.div_ceil(12).min(4) {
+        art.card(ui, tables::BACK, "", x - 2.0 * k as f32, y - 2.0 * k as f32, w, w * TALL, 1.0);
+    }
 }
 
 /// The screen.
-pub fn draw(ui: &mut Ui, s: &CaravanSession, caps: u32) {
-    let dim = [AMBER[0], AMBER[1], AMBER[2], 0.55];
-    ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 0.88]);
-    ui.text(7, 480.0, 12.0, 1.0, AMBER, Align::Center, &format!("CARAVAN - {}", s.name.to_uppercase()));
-    ui.text(3, 920.0, 16.0, 0.9, AMBER, Align::Right, &format!("Caps and money {caps}"));
-    ui.text(3, 40.0, 16.0, 0.9, dim, Align::Left, &format!("Won {}  Lost {}  Net {}", s.record.won, s.record.lost, s.record.net()));
+pub fn draw(ui: &mut Ui, art: &TableArt, s: &CaravanSession, caps: u32) {
+    art.surface(ui, [0.2, 0.15, 0.1, 1.0], None);
     match s.stage {
         Stage::Bet => {
-            ui.text(3, 480.0, 120.0, 1.1, AMBER, Align::Center, &format!("{} bids {} caps", s.name, s.bet.bid));
-            ui.text(3, 480.0, 170.0, 1.1, AMBER, Align::Center, &format!("Your ante: {} caps", s.bet.ante));
-            ui.text(3, 480.0, 210.0, 1.0, dim, Align::Center, &format!("The pot: {} caps", s.bet.pot()));
-            ui.text(3, 480.0, 270.0, 0.9, dim, Align::Center, &format!("Your deck: {} cards   Theirs: {} cards", s.player_deck.len(), s.opp_deck.len()));
-            let accept = if s.bet.can_accept() { "X) Play Caravan" } else { "(raise the ante to play)" };
-            ui.text(3, 480.0, 490.0, 0.85, AMBER, Align::Center, &format!("LEFT/RIGHT) Ante  []) Auto match  {accept}  O) Leave"));
+            pile(ui, art, s.opp_deck.len(), 430.0, 60.0, 100.0);
+            pile(ui, art, s.player_deck.len().max(MIN_DECK), 430.0, 250.0, 100.0);
+            tables::info_box(ui, &[(format!("{}:", s.name), s.bet.bid.to_string()), (ui.own("Ante:"), s.bet.ante.to_string()), (ui.own("The pot:"), s.bet.pot().to_string()), (ui.own("Funds:"), caps.to_string())]);
+            tables::buttons(ui, &[("Match", Pad::Square, true), ("Raise", Pad::Sides, s.bet.can_raise()), ("Accept", Pad::Cross, s.bet.can_accept()), ("Exit", Pad::Circle, true)]);
+            let line = ui.phrase(&s.status);
+            tables::news(ui, &line);
         }
         Stage::Deck => {
             let in_deck = s.player_deck.len();
-            ui.text(3, 480.0, 56.0, 1.0, if in_deck >= MIN_DECK { AMBER } else { [1.0, 0.5, 0.4, 1.0] }, Align::Center, &format!("YOUR DECK: {in_deck} cards (at least {MIN_DECK}), {} owned", s.owned.len()));
             let first = page_start(s.cursor, DECK_COLS, DECK_ROWS, s.owned.len());
+            let (w, dx, dy) = (70.0, 81.0, 130.0);
             for k in 0..DECK_COLS * DECK_ROWS {
                 let i = first + k;
                 let Some(c) = s.owned_cards.get(i) else { break };
-                let (col, row) = (k % DECK_COLS, k / DECK_COLS);
-                let (x, y) = (40.0 + col as f32 * 110.0, 86.0 + row as f32 * 56.0);
+                let (x, y) = (28.0 + (k % DECK_COLS) as f32 * dx, 16.0 + (k / DECK_COLS) as f32 * dy);
                 let used = s.owned.get(i).is_some_and(|f| s.player_deck.contains(f));
-                card_box(ui, x, y, 100.0, 46.0, c, i == s.cursor);
-                if !used {
-                    ui.rect(x, y, 100.0, 46.0, [0.0, 0.0, 0.0, 0.62]);
-                } else {
-                    ui.rect(x, y, 100.0, 4.0, AMBER);
+                card(ui, art, c, x, y, w, if used { 1.0 } else { 0.38 });
+                if i == s.cursor {
+                    tables::frame(ui, x, y, w, w * TALL);
                 }
             }
+            side_shade(ui);
             let pages = s.owned.len().div_ceil(DECK_COLS * DECK_ROWS).max(1);
-            ui.text(3, 920.0, 56.0, 0.8, dim, Align::Right, &format!("Page {} of {pages}", first / (DECK_COLS * DECK_ROWS) + 1));
-            ui.text(3, 480.0, 436.0, 0.9, AMBER, Align::Center, &s.status);
-            ui.text(3, 480.0, 490.0, 0.8, AMBER, Align::Center, "D-PAD) Move  X) Add / take out  []) Random deck  TRIANGLE) Play Caravan  O) Back");
+            let rows = [(ui.own("Cards in the deck:"), format!("{in_deck}/{MIN_DECK}")), (ui.own("All cards:"), s.owned.len().to_string()), (String::new(), format!("{}/{pages}", first / (DECK_COLS * DECK_ROWS) + 1))];
+            side_info(ui, &rows);
+            if !s.status.is_empty() && !s.status.starts_with('{') {
+                side_news(ui, 130.0, &s.status);
+            }
+            tables::buttons(ui, &[("Select card", Pad::Cross, true), ("Random", Pad::Square, true), ("Play Caravan", Pad::Triangle, in_deck >= MIN_DECK), ("Back", Pad::Circle, true)]);
         }
         Stage::Results => {
-            ui.text(3, 480.0, 180.0, 1.1, AMBER, Align::Center, &s.status);
-            ui.text(3, 480.0, 240.0, 1.0, dim, Align::Center, &format!("Record against {}: won {}, lost {}, caps won {}, caps lost {}, biggest pot {}", s.name, s.record.won, s.record.lost, s.record.winnings, s.record.losses, s.record.biggest_pot));
-            ui.text(3, 480.0, 490.0, 0.85, AMBER, Align::Center, "X) Continue");
+            let r = &s.record;
+            tables::info_box(ui, &[(ui.own("Total wins/losses:"), format!("{}/{}", r.won, r.lost)), (ui.own("Winnings:"), r.winnings.to_string()), (ui.own("Losses:"), r.losses.to_string()), (ui.own("Biggest pot won:"), r.biggest_pot.to_string())]);
+            tables::buttons(ui, &[("CONTINUE", Pad::Cross, true)]);
+            let line = ui.phrase(&s.status);
+            let k = 1.2 * (860.0 / ui.measure(7, 1.2, &line).max(1.0)).min(1.0);
+            let w = ui.measure(7, k, &line);
+            ui.rect(480.0 - w * 0.5 - 30.0, 150.0, w + 60.0, 70.0, [0.0, 0.0, 0.0, 0.72]);
+            ui.text(7, 480.0, 164.0, k, AMBER, Align::Center, &line);
         }
         Stage::Play => {
             let Some(t) = s.game.as_ref() else { return };
@@ -590,53 +643,78 @@ pub fn draw(ui: &mut Ui, s: &CaravanSession, caps: u32) {
                     _ => None,
                 },
             };
-            for (side, base_y) in [(OPPONENT, 44.0f32), (PLAYER, 236.0f32)] {
+            let w = 58.0;
+            let h = w * TALL;
+            let room = 178.0;
+            for (side, base_y) in [(OPPONENT, 8.0f32), (PLAYER, 240.0f32)] {
                 for k in 0..TRACKS {
-                    let x = 30.0 + k as f32 * 300.0;
+                    let x = 64.0 + k as f32 * 206.0;
                     let c = &t.sides[side].caravans[k];
-                    let won = t.track_winner(k) == Some(side);
-                    let here = aimed.is_some_and(|(sd, tk, _)| sd == side && tk == k);
-                    ui.rect(x, base_y, 280.0, 180.0, [0.1, 0.09, 0.06, 0.9]);
-                    ui.rect(x, base_y, 280.0, 2.0, if here || won { AMBER } else { dim });
-                    let tag = if c.sold() { " SOLD" } else if c.over() { " OVER" } else { "" };
-                    ui.text(3, x + 8.0, base_y + 6.0, 0.9, if here { AMBER } else { dim }, Align::Left, &format!("{} {}: {}{tag}", if side == PLAYER { "Yours" } else { "Theirs" }, k + 1, c.value()));
-                    // The last cards that fit, the aimed one among them.
-                    let n = c.cards.len();
-                    let rows = 6usize;
-                    let start = match aimed {
-                        Some((sd, tk, Some(on))) if sd == side && tk == k && on + 1 < n.saturating_sub(rows) + 1 => on,
-                        _ => n.saturating_sub(rows),
-                    };
-                    for (j, p) in c.cards.iter().enumerate().skip(start).take(rows) {
-                        let y = base_y + 32.0 + (j - start) as f32 * 24.0;
-                        let hit = matches!(aimed, Some((sd, tk, Some(on))) if sd == side && tk == k && on == j);
-                        if hit {
-                            ui.rect(x + 4.0, y - 2.0, 272.0, 24.0, [AMBER[0], AMBER[1], AMBER[2], 0.3]);
+                    let here = aimed.filter(|&(sd, tk, _)| sd == side && tk == k).map(|a| a.2);
+                    let next = matches!((&s.pick, here), (Pick::Target(..), Some(None)));
+                    let n = c.cards.len() + next as usize;
+                    let step = if n > 1 { ((room - h) / (n - 1) as f32).min(27.0) } else { 0.0 };
+                    for (j, p) in c.cards.iter().enumerate() {
+                        let y = base_y + step * j as f32;
+                        card(ui, art, &p.card, x, y, w, 1.0);
+                        // Its Jacks, Queens, Kings and Jokers beside it, each over the last.
+                        let side_step = (92.0 / p.faces.len().max(1) as f32).min(24.0);
+                        for (f, face) in p.faces.iter().enumerate() {
+                            card(ui, art, face, x + side_step * (f + 1) as f32, y, w, 1.0);
                         }
-                        let faces: String = p.faces.iter().map(|f| format!(" +{}", f.short())).collect();
-                        ui.text(3, x + 10.0, y, 0.9, if suit_red(&p.card) { [1.0, 0.45, 0.4, 1.0] } else { [0.95, 0.95, 0.9, 1.0] }, Align::Left, &format!("{}{faces}", p.card.short()));
+                        if here == Some(Some(j)) {
+                            tables::frame(ui, x, y, w + side_step * p.faces.len() as f32, h);
+                        }
                     }
+                    let last = base_y + step * n.saturating_sub(1) as f32;
+                    if next {
+                        ui.rect(x, last, w, h, [AMBER[0], AMBER[1], AMBER[2], 0.2]);
+                        tables::frame(ui, x, last, w, h);
+                    } else if here == Some(None) {
+                        tables::frame(ui, x - 4.0, base_y - 4.0, w + 8.0, h + last - base_y + 8.0);
+                    } else if c.cards.is_empty() {
+                        for (rx, ry, rw, rh) in [(x, base_y, w, 1.0), (x, base_y + h, w, 1.0), (x, base_y, 1.0, h), (x + w, base_y, 1.0, h)] {
+                            ui.rect(rx, ry, rw, rh, [AMBER[0], AMBER[1], AMBER[2], 0.45]);
+                        }
+                    }
+                    // The caravan's worth beside it: bright when sold, red when overloaded,
+                    // framed for the side that has the pair.
+                    let col = if c.over() { [1.0, 0.3, 0.2, 1.0] } else if c.sold() { AMBER } else { [AMBER[0] * 0.75, AMBER[1] * 0.75, AMBER[2] * 0.75, 1.0] };
+                    let (vx, vy) = (x - 52.0, if side == OPPONENT { 164.0 } else { 240.0 });
+                    ui.rect(vx, vy, 44.0, 28.0, [0.0, 0.0, 0.0, 0.7]);
+                    if t.track_winner(k) == Some(side) {
+                        tables::frame(ui, vx, vy, 44.0, 28.0);
+                    }
+                    ui.text(3, vx + 22.0, vy + 2.0, 1.1, col, Align::Center, &c.value().to_string());
                 }
             }
-            ui.text(3, 30.0, 424.0, 0.9, dim, Align::Left, &format!("Decks: yours {}  theirs {}", t.sides[PLAYER].deck.len(), t.sides[OPPONENT].deck.len()));
-            ui.text(3, 930.0, 424.0, 0.9, AMBER, Align::Right, &if t.turn == OPPONENT { format!("{} is thinking...", s.name) } else if t.phase == Phase::Opening { "Your turn: start your caravans".to_string() } else { "Your turn".to_string() });
-            ui.text(3, 480.0, 446.0, 0.9, AMBER, Align::Center, &s.status);
-            for (i, c) in t.sides[PLAYER].hand.iter().enumerate() {
-                card_box(ui, 36.0 + i as f32 * 112.0, 470.0, 100.0, 44.0, c, i == s.hand);
+            // The hand along the bottom, the chosen card raised.
+            let hand = &t.sides[PLAYER].hand;
+            let (cw, n) = (74.0, hand.len().max(1) as f32);
+            let step = ((SIDE_X - 44.0 - cw) / (n - 1.0).max(1.0)).min(80.0);
+            let turn = t.turn == PLAYER;
+            for (i, c) in hand.iter().enumerate() {
+                let chosen = i == s.hand;
+                let (x, y) = (20.0 + step * i as f32, if chosen { 424.0 } else { 438.0 });
+                card(ui, art, c, x, y, cw, if turn { 1.0 } else { 0.6 });
+                if chosen && turn {
+                    tables::frame(ui, x, y, cw, cw * TALL);
+                }
             }
-            ui.text(3, 480.0, 520.0, 0.7, dim, Align::Center, "X) Choose / place  []) Discard card  TRIANGLE) Throw away a caravan  O) Back (twice: forfeit)");
+            side_shade(ui);
+            let rows = [(ui.own("The pot:"), s.bet.pot().to_string()), (ui.own("Net:"), s.record.net().to_string()), (ui.own("Win/Loss:"), format!("{}/{}", s.record.won, s.record.lost)), (ui.own("Cards in the deck:"), t.sides[PLAYER].deck.len().to_string())];
+            side_info(ui, &rows);
+            let at = side_news(ui, 140.0, &s.status);
+            if !turn && t.winner.is_none() {
+                side_news(ui, at + 10.0, "Opponent's move");
+            }
+            let placing = !matches!(s.pick, Pick::Hand);
+            tables::buttons(ui, &[(if placing { "Place card" } else { "Select card" }, Pad::Cross, turn), ("Discard card", Pad::Square, turn), ("Discard track", Pad::Triangle, turn), (if placing { "Back" } else { "Leave the game" }, Pad::Circle, true)]);
         }
     }
     // A help message, once, over the screen it explains.
     if let Some((title, text)) = s.help.as_ref() {
-        ui.rect(120.0, 80.0, 720.0, 380.0, [0.04, 0.035, 0.02, 0.97]);
-        for (rx, ry, rw, rh) in [(120.0, 80.0, 720.0, 2.0), (120.0, 458.0, 720.0, 2.0), (120.0, 80.0, 2.0, 380.0), (838.0, 80.0, 2.0, 380.0)] {
-            ui.rect(rx, ry, rw, rh, AMBER);
-        }
-        ui.text(7, 480.0, 96.0, 1.0, AMBER, Align::Center, title);
-        for (i, line) in wrap(text, 66).iter().take(15).enumerate() {
-            ui.text(3, 150.0, 140.0 + i as f32 * 20.0, 0.8, [0.95, 0.92, 0.8, 1.0], Align::Left, line);
-        }
-        ui.text(3, 480.0, 432.0, 0.8, AMBER, Align::Center, "X) Close");
+        let close = ui.phrase("{Close}  X)");
+        nvv_game::menus::draw_message(ui, title, text, &[&close], Some(0));
     }
 }

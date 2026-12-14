@@ -13,6 +13,7 @@
 //! near <REF hex> distance the player that far from a placed actor, facing it
 //! hour h                  the time of day
 //! give <item hex>         one of it for the player (the Pip-Boy: 00015038)
+//! term | lock | use <REF hex>  opens a terminal, a lock, or activates
 //! free                    the controls a quest took, given back
 //! shot name               ux0:data/newvitas/shots/name.tga
 //! say words               a line in the log
@@ -98,13 +99,14 @@ impl Script {
                 }
                 true
             }
-            "near" | "hour" | "free" | "give" => {
+            "near" | "hour" | "free" | "give" | "term" | "lock" | "use" => {
                 if let Some(w) = world {
                     let id = words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok()).unwrap_or(0);
                     match words[0].as_str() {
                         "near" => w.dev_near(id, num(2, 600.0)),
                         "hour" => w.dev_hour(num(1, 12.0)),
                         "give" => w.dev_give(id),
+                        "term" | "lock" | "use" => w.dev_use(&words[0], id),
                         _ => w.dev_free(),
                     }
                 }

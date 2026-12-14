@@ -196,12 +196,12 @@ impl GameLayer {
     pub fn repair_service_pay(&mut self, svc: &mut RepairService) {
         let Some(row) = svc.rows.get(svc.sel).cloned() else { return };
         let Some((to, cost)) = row.quote else {
-            svc.msg = format!("{} cannot mend that any further.", svc.vendor_name);
+            svc.msg = format!("{{Cannot repair past %.0f%s|{:.0}|%}}", row.condition * 100.0);
             return;
         };
         let caps = self.service_caps();
         if caps < cost {
-            svc.msg = "You cannot afford that.".into();
+            svc.msg = "You don't have enough caps.".into();
             return;
         }
         let Some(g) = self.game_mut() else { return };
@@ -209,7 +209,7 @@ impl GameLayer {
         let _ = g.world.remove_item(FormId::PLAYER_REF, fnv_game::repair::CAPS, cost as i32);
         let _ = g.world.add_item(vendor, fnv_game::repair::CAPS, cost as i32);
         let ok = g.world.inventory_mut(FormId::PLAYER_REF).is_ok_and(|inv| inv.set_condition_one(FormId(row.item), row.extra, to));
-        svc.msg = if ok { format!("{} mended for {cost} caps.", row.name) } else { "It could not be mended.".into() };
+        svc.msg = if ok { format!("{}: {{Cost: %d caps|{cost}}}", row.name) } else { "It could not be mended.".into() };
         crate::info!("Repair service: {} {:.0}% -> {:.0}% for {cost} caps ({})", row.name, row.condition * 100.0, to * 100.0, svc.vendor_name);
         self.repair_service_rows(svc);
     }
@@ -224,34 +224,10 @@ impl GameLayer {
     }
 }
 
-/// The service screen: the rows with their quotes.
-pub fn draw_service(ui: &mut nvv_render::ui::Ui, svc: &RepairService, caps: u32) {
-    use nvv_render::ui::{Align, AMBER};
-    let dim = [AMBER[0], AMBER[1], AMBER[2], 0.55];
-    ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 0.88]);
-    ui.text(7, 480.0, 14.0, 1.0, AMBER, Align::Center, &format!("{} - {}", ui.word("sRepairServicesTitle", "REPAIR"), svc.vendor_name.to_uppercase()));
-    ui.text(3, 920.0, 18.0, 0.9, AMBER, Align::Right, &format!("Caps {caps}"));
-    ui.text(3, 40.0, 18.0, 0.9, dim, Align::Left, &format!("{} {:.0}", ui.word("sRepairSkill", "Repair skill"), svc.skill));
-    if svc.rows.is_empty() {
-        ui.text(3, 480.0, 240.0, 1.0, dim, Align::Center, "You carry nothing that needs mending.");
-    }
-    let per = 12usize;
-    let first = svc.sel.saturating_sub(per - 1).min(svc.rows.len().saturating_sub(per));
-    for (j, r) in svc.rows.iter().enumerate().skip(first).take(per) {
-        let y = 70.0 + (j - first) as f32 * 32.0;
-        if j == svc.sel {
-            ui.rect(30.0, y - 4.0, 900.0, 30.0, [AMBER[0], AMBER[1], AMBER[2], 0.25]);
-        }
-        let n = if r.count > 1 { format!(" x{}", r.count) } else { String::new() };
-        let col = if r.quote.is_some() { AMBER } else { dim };
-        ui.text(3, 44.0, y, 0.95, col, Align::Left, &format!("{}{n}", r.name));
-        ui.text(3, 560.0, y, 0.95, col, Align::Right, &format!("{:.0}%", r.condition * 100.0));
-        let price = match r.quote {
-            Some((to, cost)) => format!("-> {:.0}%   {cost} caps", to * 100.0),
-            None => "beyond their skill".to_string(),
-        };
-        ui.text(3, 916.0, y, 0.95, col, Align::Right, &price);
-    }
-    ui.text(3, 480.0, 470.0, 0.9, AMBER, Align::Center, &svc.msg);
-    ui.text(3, 480.0, 508.0, 0.85, AMBER, Align::Center, "UP/DOWN) Choose  X) Repair  O) Leave");
+/// Draws the service ([`nvv_game::menus::draw_repair_service`]); `icon` is the chosen thing's.
+pub fn draw_service(ui: &mut nvv_render::ui::Ui, svc: &RepairService, caps: u32, icon: Option<usize>) {
+    use nvv_game::menus::{draw_repair_service, RepairRow};
+    let rows: Vec<RepairRow> = svc.rows.iter().map(|r| RepairRow { name: if r.count > 1 { format!("{} ({})", r.name, r.count) } else { r.name.clone() }, condition: r.condition, quote: r.quote }).collect();
+    let skill = format!("{}: {} {:.0}", svc.vendor_name, ui.own("Repair Skill"), svc.skill);
+    draw_repair_service(ui, &rows, svc.sel, &skill, caps, icon, &svc.msg);
 }

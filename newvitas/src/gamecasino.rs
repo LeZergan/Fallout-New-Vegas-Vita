@@ -5,12 +5,14 @@
 //! goes into the player's chips and the casino's earnings (the winnings levels its scripts
 //! read, the ban at the max winnings).
 //!
-//! Drawn for the Vita's screen in the interface's amber: the cards, the wheel's felt, the
-//! reels as the rules give them [design: the original's 3D tables are not drawn].
+//! Drawn from above with the game's own cards, felts and reels (`nvv_game::tables`), the
+//! figures and buttons where the original's menus have them.
 
 use crate::gamelayer::GameLayer;
 use fnv_game::{blackjack as bj, casino, roulette as rl, slots as sl};
 use fnv_sim::FormId;
+use nvv_game::menus::Pad;
+use nvv_game::tables::{self, TableArt, TableKind};
 use nvv_render::ui::{Align, Ui, AMBER};
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
@@ -29,6 +31,8 @@ pub struct CasinoSession {
     pub bet: u32,
     pub kind: Kind,
     pub msg: String,
+    /// Its deck's back (`tables::BACK` on).
+    back: usize,
     rng: ChaCha8Rng,
 }
 
@@ -40,6 +44,14 @@ pub enum Step {
 }
 
 impl CasinoSession {
+    pub fn table(&self) -> TableKind {
+        match self.kind {
+            Kind::Blackjack(_) => TableKind::Blackjack,
+            Kind::Roulette { .. } => TableKind::Roulette,
+            Kind::Slots { .. } => TableKind::Slots,
+        }
+    }
+
     pub fn title(&self) -> &'static str {
         match self.kind {
             Kind::Blackjack(_) => "BLACKJACK",
@@ -82,7 +94,13 @@ impl GameLayer {
             1 => Kind::Roulette { table: rl::Table::new(min_bet, max_bet), point: "B10".into(), last: None },
             _ => Kind::Slots { limits: sl::Limits::new(min_bet, max_bet), reel: sl::reel(&def.reel_stops), stops: [0; sl::REELS], win: None },
         };
-        Some(Ok(CasinoSession { casino: casino_id.0, name, chip: chip.map_or(0, |c| c.0), max_winnings: max, bet: min_bet, kind, msg: String::new(), rng }))
+        Some(Ok(CasinoSession { casino: casino_id.0, name, chip: chip.map_or(0, |c| c.0), max_winnings: max, bet: min_bet, kind, msg: String::new(), back: tables::back_of(def.back_texture.as_deref().unwrap_or("")), rng }))
+    }
+
+    /// The casino's count of the player's winnings.
+    pub fn casino_earned(&self, s: &CasinoSession) -> i64 {
+        let GameLayer::Running(g, ..) = self else { return 0 };
+        g.player.casino_earnings.get(&FormId(s.casino)).copied().unwrap_or(0) as i64
     }
 
     /// The player's chips of the session's casino.
@@ -116,7 +134,7 @@ impl GameLayer {
                 use bj::{Action, Phase};
                 let playing = t.phase == Phase::Playing;
                 if circle && !playing {
-                    return Step::Leave(format!("Left the {} table", s.name));
+                    return Step::Leave(String::new());
                 }
                 if !playing {
                     if left || right {
@@ -129,7 +147,10 @@ impl GameLayer {
                                 s.msg = String::new();
                                 net = settled(&ev);
                             }
-                            Err(e) => s.msg = format!("No deal ({e:?})"),
+                            Err(e) => {
+                                crate::info!("Blackjack: no deal ({e:?})");
+                                s.msg = "That bet cannot be made.".into();
+                            }
                         }
                     }
                 } else {
@@ -152,24 +173,27 @@ impl GameLayer {
                     if let Some(a) = action.filter(|a| legal.allows(*a)) {
                         match t.act(a, chips) {
                             Ok(ev) => net = settled(&ev),
-                            Err(e) => s.msg = format!("Not now ({e:?})"),
+                            Err(e) => {
+                                crate::info!("Blackjack: {e:?}");
+                                s.msg = "That cannot be done now.".into();
+                            }
                         }
                     }
                 }
                 if let Some(n) = net {
                     s.msg = match n {
-                        n if n > 0 => format!("You win {n}"),
+                        n if n > 0 => format!("{{You win}} {n}"),
                         0 => "Push".into(),
-                        n => format!("You lose {}", -n),
+                        n => format!("{{You lose}} {}", -n),
                     };
                 }
             }
             Kind::Roulette { table, point, last } => {
                 if circle {
                     if table.total() == 0 {
-                        return Step::Leave(format!("Left the {} roulette table", s.name));
+                        return Step::Leave(String::new());
                     }
-                    s.msg = "Take your chips off ([]) or spin (TRIANGLE) first".into();
+                    s.msg = "Take back your bets or spin first.".into();
                 }
                 let step = |p: &str, dx: f32, dy: f32| rl::neighbour(p, dx, dy);
                 let moved = if left {
@@ -185,33 +209,38 @@ impl GameLayer {
                 };
                 if let Some(p) = moved {
                     *point = p;
+                    // The news line goes back to the place's own words.
+                    s.msg.clear();
                 }
                 if l || r {
                     s.bet = table.step_bet(s.bet, r);
                 }
                 if cross {
                     match table.place(point, s.bet, chips) {
-                        Ok(on) => s.msg = format!("{on} on {}", rl::spot(point).map_or(point.clone(), |sp| sp.label())),
-                        Err(e) => s.msg = format!("Not placed ({e:?})"),
+                        Ok(on) => s.msg = format!("{}   [{on}]", spot_words(point)),
+                        Err(e) => {
+                            crate::info!("Roulette: not placed ({e:?})");
+                            s.msg = "That bet cannot be made.".into();
+                        }
                     }
                 }
                 if square {
                     if let Ok(back) = table.remove(point) {
-                        s.msg = format!("{back} taken back");
+                        s.msg = format!("{}   [-{back}]", spot_words(point));
                     }
                 }
                 if triangle && table.total() > 0 {
                     let pocket = rl::spin(&mut s.rng);
                     let (_, n) = table.settle(pocket);
                     *last = Some(pocket);
-                    let colour = rl::colour(pocket).name();
-                    s.msg = format!("{} {colour}: {}", rl::pocket_name(pocket), if n > 0 { format!("you win {n}") } else if n == 0 { "even".into() } else { format!("you lose {}", -n) });
+                    let colour = rl::colour(pocket).name().to_lowercase();
+                    s.msg = format!("{} {{{colour}}}: {}", rl::pocket_name(pocket), if n > 0 { format!("{{You win}} {n}") } else if n == 0 { "{You break even}".into() } else { format!("{{You lose}} {}", -n) });
                     net = Some(n);
                 }
             }
             Kind::Slots { limits, reel, stops, win } => {
                 if circle {
-                    return Step::Leave(format!("Left the {} slot machine", s.name));
+                    return Step::Leave(String::new());
                 }
                 if left || right {
                     s.bet = limits.step(s.bet, right, chips);
@@ -219,7 +248,7 @@ impl GameLayer {
                 if cross {
                     let bet = limits.clamp(s.bet, chips);
                     if bet > chips || chips == 0 {
-                        s.msg = "Not enough chips".into();
+                        s.msg = "{Chips:} 0".into();
                     } else {
                         *stops = sl::spin(&mut s.rng, reel.len().max(1));
                         let line = stops.map(|k| reel.get(k).copied().unwrap_or(0));
@@ -227,8 +256,8 @@ impl GameLayer {
                         *win = Some(m);
                         let n = bet as i64 * m as i64 - bet as i64;
                         s.msg = match sl::win_name(line) {
-                            Some(w) if m > 0 => format!("{w}! You win {}", bet as i64 * m as i64),
-                            _ => format!("You lose {bet}"),
+                            Some(_) if m > 0 => format!("{{You win}} {}", bet as i64 * m as i64),
+                            _ => format!("{{You lose}} {bet}"),
                         };
                         net = Some(n);
                     }
@@ -252,7 +281,8 @@ fn settled(ev: &[bj::Event]) -> Option<i64> {
     })
 }
 
-fn card_text(c: bj::Card) -> (String, bool) {
+/// A card's place in the sheet and its name.
+fn cell(c: bj::Card) -> (usize, String) {
     let r = match c.rank() {
         1 => "A".to_string(),
         11 => "J".into(),
@@ -260,118 +290,168 @@ fn card_text(c: bj::Card) -> (String, bool) {
         13 => "K".into(),
         n => n.to_string(),
     };
-    let suit = ["C", "D", "H", "S"][c.suit() as usize];
-    (format!("{r}{suit}"), matches!(c.suit(), 1 | 2))
+    let suit = c.suit() as usize;
+    (tables::card_cell(suit, c.rank() as usize), format!("{r}{}", ["C", "D", "H", "S"][suit.min(3)]))
 }
 
-/// A card at (`x`, `y`): a pale face with its rank and suit (red for hearts and diamonds),
-/// or its back.
-fn draw_card(ui: &mut Ui, x: f32, y: f32, card: Option<bj::Card>) {
-    let (w, h) = (56.0, 80.0);
-    match card {
-        Some(c) => {
-            ui.rect(x, y, w, h, [0.93, 0.9, 0.82, 1.0]);
-            let (t, red) = card_text(c);
-            let col = if red { [0.75, 0.1, 0.08, 1.0] } else { [0.08, 0.08, 0.08, 1.0] };
-            ui.text(3, x + w * 0.5, y + h * 0.5 - 14.0, 1.3, col, Align::Center, &t);
-        }
-        None => {
-            ui.rect(x, y, w, h, [0.35, 0.12, 0.08, 1.0]);
-            ui.rect(x + 4.0, y + 4.0, w - 8.0, h - 8.0, [0.55, 0.2, 0.12, 1.0]);
-        }
+/// A card on the casino's tables, in pixels.
+const CARD: [f32; 2] = [76.0, 108.0];
+
+/// A hand about (`cx`, `y`), its cards overlapping so that each one's corner shows.
+#[allow(clippy::too_many_arguments)]
+fn draw_hand(ui: &mut Ui, art: &TableArt, cards: &[Option<bj::Card>], back: usize, cx: f32, y: f32, room: f32, light: f32) {
+    let (w, h) = (CARD[0], CARD[1]);
+    let n = cards.len().max(1) as f32;
+    let step = if n > 1.0 { ((room - w) / (n - 1.0)).min(w * 0.62) } else { 0.0 };
+    let x0 = cx - (w + step * (n - 1.0)) * 0.5;
+    for (k, c) in cards.iter().enumerate() {
+        let (at, name) = c.map_or((tables::BACK + back, String::new()), cell);
+        art.card(ui, at, &name, x0 + step * k as f32, y, w, h, light);
     }
 }
 
-/// Draws the game over the view.
-pub fn draw(ui: &mut Ui, s: &CasinoSession, chips: u32) {
-    let dim = [AMBER[0], AMBER[1], AMBER[2], 0.55];
-    ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 0.85]);
-    ui.text(7, 480.0, 18.0, 1.0, AMBER, Align::Center, &format!("{} - {}", s.name.to_uppercase(), s.title()));
-    ui.text(3, 920.0, 20.0, 1.0, AMBER, Align::Right, &format!("Chips {chips}"));
-    ui.text(3, 920.0, 46.0, 1.0, AMBER, Align::Right, &format!("Bet {}", s.bet));
-    let hints: String;
+/// The roulette felt's print in its picture (1024 x 512): the left edge of the numbers'
+/// first column, a bet point's unit in texels across and down, the third row's middle
+/// [observed: nv_roulette02.dds against the points' places, `rl::place`].
+const FELT: (f32, f32, f32, f32) = (93.5, 17.83, 18.2, 51.0);
+/// Where that picture lies on the screen.
+const FELT_BOX: [f32; 4] = [120.0, 46.0, 720.0, 350.0];
+
+/// Where a place of the points' model lies on the screen.
+fn felt_at(x: f32, y: f32) -> (f32, f32) {
+    let (u, v) = (FELT.0 + (x + 24.0) * FELT.1, FELT.3 + (10.67 - y) * FELT.2);
+    (FELT_BOX[0] + u / 1024.0 * FELT_BOX[2], FELT_BOX[1] + v / 512.0 * FELT_BOX[3])
+}
+
+/// Draws the game over the view; `earned` is the casino's count of the player's winnings.
+pub fn draw(ui: &mut Ui, art: &TableArt, s: &CasinoSession, chips: u32, earned: i64) {
+    let mut info = vec![(ui.own("Current bet:"), s.bet.to_string())];
+    let mut news = ui.phrase(&s.msg);
+    let hints: Vec<(&str, Pad, bool)>;
     match &s.kind {
         Kind::Blackjack(t) => {
-            use bj::Phase;
-            ui.text(3, 80.0, 80.0, 1.0, AMBER, Align::Left, "Dealer");
-            for (k, c) in t.dealer.iter().enumerate() {
-                let up = k != 1 || t.hole_shown || t.phase != Phase::Playing;
-                draw_card(ui, 80.0 + k as f32 * 66.0, 110.0, up.then_some(*c));
+            use bj::{Action, Phase};
+            // The print faces the dealer in its picture: turned to the player.
+            art.surface(ui, [0.07, 0.25, 0.15, 1.0], Some(([0.0, 118.0, 960.0, 240.0], [1.0, 1.0, 0.0, 0.0])));
+            let playing = t.phase == Phase::Playing;
+            let shown: Vec<Option<bj::Card>> = t.dealer.iter().enumerate().map(|(k, c)| (k != 1 || t.hole_shown || !playing).then_some(*c)).collect();
+            draw_hand(ui, art, &shown, s.back, 480.0, 18.0, 420.0, 1.0);
+            if !t.dealer.is_empty() && (t.hole_shown || !playing) {
+                total(ui, 480.0, 130.0, &bj::total(&t.dealer).0.to_string(), true);
             }
-            if t.hole_shown || t.phase != Phase::Playing {
-                if !t.dealer.is_empty() {
-                    ui.text(3, 80.0 + t.dealer.len() as f32 * 66.0 + 20.0, 140.0, 1.1, AMBER, Align::Left, &format!("{}", bj::total(&t.dealer).0));
-                }
-            }
+            let n = t.hands.len().max(1) as f32;
+            let room = (560.0 / n).min(330.0);
             for (h, hand) in t.hands.iter().enumerate() {
-                let y = 260.0 + h as f32 * 110.0;
-                let active = h == t.active && t.phase == Phase::Playing;
+                let cx = 480.0 + (h as f32 - (n - 1.0) * 0.5) * (room + 20.0);
+                let active = !playing || h == t.active;
+                let cards: Vec<Option<bj::Card>> = hand.cards.iter().map(|c| Some(*c)).collect();
+                draw_hand(ui, art, &cards, s.back, cx, 300.0, room, if active { 1.0 } else { 0.6 });
                 let (tot, soft) = hand.total();
-                let state = hand.outcome.map_or(String::new(), |o| format!(" - {}", o.name()));
-                ui.text(3, 80.0, y - 30.0, 1.0, if active { AMBER } else { dim }, Align::Left, &format!("Hand {} ({}{}), bet {}{state}", h + 1, tot, if soft { " soft" } else { "" }, hand.bet));
-                for (k, c) in hand.cards.iter().enumerate() {
-                    draw_card(ui, 80.0 + k as f32 * 66.0, y, Some(*c));
-                }
+                let state = hand.outcome.map_or(String::new(), |o| format!("  {}", ui.own(o.name())));
+                let own = if t.hands.len() > 1 { format!(" ({})", hand.bet) } else { String::new() };
+                total(ui, cx, 414.0, &format!("{tot}{}{own}{state}", if soft && tot < 21 { "*" } else { "" }), active);
             }
-            hints = if t.phase == Phase::Playing { "X) Hit  []) Stay  TRIANGLE) Double  L) Split  R) Surrender".into() } else { "LEFT/RIGHT) Bet  X) Deal  O) Leave".into() };
+            hints = if playing {
+                let l = t.legal(chips);
+                let mut h = vec![("Hit", Pad::Cross, l.allows(Action::Hit)), ("Stay", Pad::Square, l.allows(Action::Stay)), ("Double", Pad::Triangle, l.allows(Action::Double)), ("Split", Pad::L, l.allows(Action::Split)), ("Surrender", Pad::R, l.allows(Action::Surrender))];
+                h.retain(|r| r.2 || matches!(r.1, Pad::Cross | Pad::Square));
+                h
+            } else {
+                vec![("Deal", Pad::Cross, true), ("Bet", Pad::Sides, true), ("Exit", Pad::Circle, true)]
+            };
         }
         Kind::Roulette { table, point, last } => {
-            // The felt: every bet point where the table puts it, the numbers in their
-            // colours, the chosen point boxed, the chips on each.
-            let (cx, cy, k) = (480.0, 250.0, 15.5);
-            let at = |p: &str| rl::place(p).map(|(x, y)| (cx + x * k, cy - y * k));
+            art.surface(ui, [0.07, 0.25, 0.15, 1.0], Some((FELT_BOX, [0.0, 0.0, 1.0, 1.0])));
             for p in rl::points() {
-                let Some((x, y)) = at(&p) else { continue };
-                let Some(spot) = rl::spot(&p) else { continue };
-                let straight = spot.numbers.len() == 1 && !p.starts_with('S');
-                if straight {
-                    let n = spot.numbers[0];
-                    let red = rl::REDS.contains(&n);
-                    ui.rect(x - 14.0, y - 18.0, 28.0, 36.0, if red { [0.55, 0.08, 0.06, 1.0] } else { [0.12, 0.12, 0.12, 1.0] });
-                    ui.text(3, x, y - 10.0, 0.75, [1.0, 1.0, 1.0, 1.0], Align::Center, &rl::pocket_name(n));
-                } else if p.starts_with('S') {
-                    ui.rect(x - 26.0, y - 14.0, 52.0, 28.0, [0.05, 0.25, 0.1, 1.0]);
-                    let label = spot.label();
-                    let short: String = label.chars().take(7).collect();
-                    ui.text(3, x, y - 8.0, 0.6, [1.0, 1.0, 1.0, 1.0], Align::Center, &short);
+                let Some((x, y)) = rl::place(&p).map(|(x, y)| felt_at(x, y)) else { continue };
+                if art.print.is_none() {
+                    if let Some(spot) = rl::spot(&p).filter(|s| s.numbers.len() == 1 || p.starts_with('S')) {
+                        ui.text(3, x, y - 10.0, 0.7, [1.0; 4], Align::Center, &spot.label());
+                    }
                 }
                 let on = table.on(&p);
                 if on > 0 {
-                    ui.rect(x - 9.0, y - 9.0, 18.0, 18.0, AMBER);
-                    ui.text(3, x, y - 7.0, 0.55, [0.0, 0.0, 0.0, 1.0], Align::Center, &on.to_string());
+                    chip(ui, x, y, &on.to_string());
                 }
             }
-            if let Some((x, y)) = at(point) {
-                for (rx, ry, rw, rh) in [(x - 16.0, y - 20.0, 32.0, 2.0), (x - 16.0, y + 18.0, 32.0, 2.0), (x - 16.0, y - 20.0, 2.0, 40.0), (x + 14.0, y - 20.0, 2.0, 40.0)] {
-                    ui.rect(rx, ry, rw, rh, AMBER);
-                }
+            if let Some((x, y)) = rl::place(point).map(|(x, y)| felt_at(x, y)) {
+                tables::frame(ui, x - 15.0, y - 15.0, 30.0, 30.0);
             }
-            let label = rl::spot(point).map_or(point.clone(), |sp| format!("{} (pays {} to 1)", sp.label(), sp.payout()));
-            ui.text(3, 480.0, 428.0, 1.0, AMBER, Align::Center, &label);
-            ui.text(3, 80.0, 46.0, 1.0, AMBER, Align::Left, &format!("On the table {}", table.total()));
+            if news.is_empty() {
+                news = ui.phrase(&spot_words(point));
+            }
+            info.push((ui.own("Total bet:"), table.total().to_string()));
             if let Some(p) = last {
-                ui.text(3, 80.0, 20.0, 1.0, AMBER, Align::Left, &format!("Last: {} {}", rl::pocket_name(*p), rl::colour(*p).name()));
+                let c = match rl::colour(*p) {
+                    rl::Colour::Red => [0.6, 0.07, 0.05, 1.0],
+                    rl::Colour::Black => [0.05, 0.05, 0.05, 1.0],
+                    rl::Colour::Green => [0.05, 0.4, 0.12, 1.0],
+                };
+                ui.rect(20.0, 8.0, 52.0, 34.0, c);
+                tables::frame(ui, 20.0, 8.0, 52.0, 34.0);
+                ui.text(3, 46.0, 13.0, 1.1, [1.0; 4], Align::Center, &rl::pocket_name(*p));
             }
-            hints = "PAD) Point  L/R) Bet  X) Place  []) Take back  TRIANGLE) Spin  O) Leave".into();
+            let any = table.total() > 0;
+            hints = vec![("Place bet", Pad::Cross, true), ("Remove bet", Pad::Square, table.on(point) > 0), ("Spin", Pad::Triangle, any), ("Decrease bet", Pad::L, true), ("Increase bet", Pad::R, true), ("Exit", Pad::Circle, !any)];
         }
         Kind::Slots { reel, stops, win, .. } => {
+            ui.rect(0.0, 0.0, 960.0, 544.0, [0.035, 0.035, 0.04, 1.0]);
+            // The machine's window, its plate behind the reels [observed:
+            // nv_slotmachine-minigame01.dds].
+            let at = [150.0, 48.0, 660.0, 372.0];
+            match art.print {
+                Some(t) => TableArt::part(ui, t, at, [0.117, 0.473, 0.467, 0.706]),
+                None => ui.rect(at[0], at[1], at[2], at[3], [0.35, 0.05, 0.04, 1.0]),
+            }
+            let (w, h) = (164.0, 82.0);
+            let n = reel.len().max(1);
             for (k, &stop) in stops.iter().enumerate() {
-                let x = 240.0 + k as f32 * 170.0;
-                ui.rect(x, 170.0, 150.0, 150.0, [0.1, 0.08, 0.04, 1.0]);
-                for (rx, ry, rw, rh) in [(x, 170.0, 150.0, 3.0), (x, 317.0, 150.0, 3.0), (x, 170.0, 3.0, 150.0), (x + 147.0, 170.0, 3.0, 150.0)] {
-                    ui.rect(rx, ry, rw, rh, AMBER);
+                let x = 480.0 + (k as f32 - 1.0) * (w + 8.0) - w * 0.5;
+                for row in 0..3usize {
+                    let sym = reel.get((stop + n + row - 1) % n).copied().unwrap_or(0) as usize;
+                    let name = ui.own(sl::NAMES.get(sym).copied().unwrap_or("?"));
+                    art.symbol(ui, sym, &name, x, 113.0 + row as f32 * h, w, h, if row == 1 { 1.0 } else { 0.42 });
                 }
-                let sym = reel.get(stop).copied().unwrap_or(0);
-                ui.text(3, x + 75.0, 230.0, 1.3, AMBER, Align::Center, sl::NAMES.get(sym as usize).copied().unwrap_or("?"));
+                // The drum's curve: dark at the top and the bottom.
+                for e in 0..5 {
+                    let a = 0.5 * (1.0 - e as f32 / 5.0);
+                    ui.rect(x, 113.0 + e as f32 * 9.0, w, 9.0, [0.0, 0.0, 0.0, a]);
+                    ui.rect(x, 113.0 + 3.0 * h - (e + 1) as f32 * 9.0, w, 9.0, [0.0, 0.0, 0.0, a]);
+                }
             }
-            if let Some(m) = win.filter(|m| *m > 0) {
-                ui.text(3, 480.0, 350.0, 1.2, AMBER, Align::Center, &format!("x{m}"));
+            if win.is_some_and(|m| m > 0) {
+                tables::frame(ui, 480.0 - 1.5 * w - 12.0, 113.0 + h, 3.0 * w + 24.0, h);
             }
-            hints = "LEFT/RIGHT) Bet  X) Spin  O) Leave".into();
+            hints = vec![("Spin", Pad::Cross, true), ("Bet", Pad::Sides, true), ("Exit", Pad::Circle, true)];
         }
     }
-    if !s.msg.is_empty() {
-        ui.text(3, 480.0, 460.0, 1.1, AMBER, Align::Center, &s.msg);
-    }
-    ui.text(3, 480.0, 505.0, 0.9, dim, Align::Center, &hints);
+    info.push((ui.own("Chips:"), chips.to_string()));
+    info.push((format!("{}:", s.name), format!("{earned:+}")));
+    tables::info_box(ui, &info);
+    tables::buttons(ui, &hints);
+    tables::news(ui, &news);
+}
+
+/// A hand's total on a dark strip under it.
+fn total(ui: &mut Ui, cx: f32, y: f32, line: &str, lit: bool) {
+    let w = ui.measure(3, 1.0, line) + 18.0;
+    ui.rect(cx - w * 0.5, y, w, 25.0, [0.0, 0.0, 0.0, 0.72]);
+    let a = if lit { 1.0 } else { 0.55 };
+    ui.text(3, cx, y + 2.0, 1.0, [AMBER[0], AMBER[1], AMBER[2], a], Align::Center, line);
+}
+
+/// A stack of chips on the felt with its worth.
+fn chip(ui: &mut Ui, x: f32, y: f32, worth: &str) {
+    ui.disk([x + 1.5, y + 2.0], 12.0, 0.0, None, [0.0, 0.0, 0.0, 0.5]);
+    ui.disk([x, y], 12.0, 0.0, None, [0.9, 0.88, 0.8, 1.0]);
+    ui.disk([x, y], 9.5, 0.0, None, [0.13, 0.2, 0.5, 1.0]);
+    ui.text(3, x, y - 9.0, 0.62, [1.0; 4], Align::Center, worth);
+}
+
+/// A bet's words for `Ui::phrase`: its kind in braces, its numbers, what it pays.
+fn spot_words(point: &str) -> String {
+    rl::spot(point).map_or(String::new(), |sp| {
+        let kind = sp.kind.name();
+        format!("{}   {}:1", sp.label().replacen(kind, &format!("{{{kind}}}"), 1), sp.payout())
+    })
 }

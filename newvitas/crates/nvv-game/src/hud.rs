@@ -585,8 +585,8 @@ fn draw_radiation(ui: &mut Ui, art: &HudArt, value: &str, rads: f32, a: f32) {
     let word_end = at(342.7);
     let ws = UNIT * 0.9;
     let vs = UNIT * 1.35;
-    ui.text(FONT, word_end, base - ui.baseline(FONT, ws), ws, col, Align::Right, "RAD/SEC");
-    let vx = word_end - ui.measure(FONT, ws, "RAD/SEC") - px(8.0 * S);
+    ui.text(FONT, word_end, base - ui.baseline(FONT, ws), ws, col, Align::Right, &ui.own("RAD/SEC"));
+    let vx = word_end - ui.measure(FONT, ws, &ui.own("RAD/SEC")) - px(8.0 * S);
     ui.text(FONT, vx, base - ui.baseline(FONT, vs), vs, col, Align::Right, value);
 }
 

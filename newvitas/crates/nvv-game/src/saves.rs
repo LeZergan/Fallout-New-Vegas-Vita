@@ -28,6 +28,15 @@ impl Kind {
         }
     }
 
+    /// [`Kind::label`] with the interface's words in braces (`Ui::phrase`).
+    pub fn phrase(self) -> String {
+        match self {
+            Kind::Auto => "{Autosave}".into(),
+            Kind::Quick => "{Quicksave}".into(),
+            Kind::Manual(n) => format!("{{Save}} {n}"),
+        }
+    }
+
     /// As the load list names it [as the original's: "Autosave", "Quicksave", "Save 12"].
     pub fn label(self) -> String {
         match self {

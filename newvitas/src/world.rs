@@ -509,6 +509,8 @@ pub struct World {
     /// The companion wheel while up (a teammate activated), and its pictures (loaded while open).
     wheel: Option<WheelSession>,
     wheel_art: Option<nvv_game::wheel::WheelArt>,
+    /// The open table game's pictures, and whose they are.
+    table_art: Option<(nvv_game::tables::TableKind, nvv_game::tables::TableArt)>,
     /// The Settings page's values (`settings.txt`), and whether the game has been given
     /// the difficulty.
     settings: nvv_game::settings::Settings,
@@ -1649,6 +1651,7 @@ pub fn load() -> Option<World> {
         since_shot: 10.0,
         wheel: None,
         wheel_art: None,
+        table_art: None,
         settings,
         settings_applied: false,
         hud_needs: [None; 5],
@@ -2208,6 +2211,7 @@ impl World {
         let pressed = self.wheel_frame(pressed, pad, touch, dt);
         let pressed = self.casino_frame(pressed);
         let pressed = self.caravan_frame(pressed, dt);
+        self.table_pictures();
         let pressed = self.repair_service_frame(pressed, touch);
         let pressed = self.act_menu_frame(pressed, touch);
         let pressed = self.pipboy_button(pressed, pad.buttons & SCE_CTRL_CIRCLE != 0, dt);
@@ -3103,9 +3107,8 @@ impl World {
         } else if let (None, None, Some(k), true, Some(level)) = (self.npc, self.corpse, self.chest, cross, self.chest.and_then(|k| self.loot.containers[k].lock)) {
             // Locked: picked with the Lockpick skill at the lock's level or more.
             let skill = self.xp_rules.skills.iter().find(|s| s.0 == "Lockpick").map_or(0, |s| s.1);
-            let name = fnv_game::lockpick::Level::of(level).name();
             if (skill as u8) < level {
-                self.toast = Some((format!("{name} lock: Lockpick {level} needed ({skill})"), 2.5));
+                self.toast = Some((format!("{{This lock requires a Lockpick skill of %d to pick.|{level}}}"), 2.5));
             } else if self.items.pins == 0 {
                 self.toast = Some(("No bobby pins".to_string(), 2.0));
             } else {
@@ -5726,7 +5729,7 @@ impl World {
         let start = now.and_then(|a| ids.iter().position(|&x| x == a)).unwrap_or(0);
         let next = (1..ids.len()).map(|k| ids[(start + k) % ids.len()]).find(|&a| self.game.item_count(a) > 0);
         let Some(next) = next else {
-            self.toast = Some(("No other ammunition".to_string(), 1.5));
+            self.toast = Some(("No ammunition left".to_string(), 1.5));
             return;
         };
         self.ammo_sel.insert(self.gun.def.id, next);
@@ -5767,7 +5770,7 @@ impl World {
         if self.gun.def.thrown && self.game.running() && self.ammo_seen.0 == id && self.game.item_count(id) <= 0 && self.gun.mag == 0 {
             // The last one thrown: another carried weapon comes to hand.
             crate::info!("No more {}", self.gun.def.name);
-            self.toast = Some((format!("No more {}", self.gun.def.name), 2.0));
+            self.toast = Some(("No ammunition left".to_string(), 2.0));
             self.ammo_seen = (u32::MAX, 0);
             let next = self.carried.iter().map(|c| c.0).find(|&c| c != id && self.game.item_count(c) > 0);
             if let Some(next) = next {
@@ -5995,7 +5998,7 @@ impl World {
                 let roll = self.roll();
                 match self.game.steal(s.container, r.id, r.count, s.side == 0, roll) {
                     crate::gamesteal::Steal::Done(k) => {
-                        s.msg = format!("{} {}{}", if s.side == 0 { "Stole" } else { "Placed" }, r.name, if k > 1 { format!(" ({k})") } else { String::new() });
+                        s.msg = format!("{}{} {}", r.name, if k > 1 { format!(" ({k})") } else { String::new() }, if s.side == 0 { "{added}" } else { "{removed}" });
                         s.moved.push((r.name.clone(), if s.side == 0 { k } else { -k }));
                         self.mobility_in = 0.0;
                         self.sound.player("menu_ok", 1, 0.5);
@@ -6038,7 +6041,7 @@ impl World {
                 let (from, to) = if s.side == 0 { (s.container, me) } else { (me, s.container) };
                 let k = self.game.loot_move(from, to, r.id, r.count);
                 if k > 0 {
-                    s.msg = format!("{} {}{}", if s.side == 0 { "Took" } else { "Put in" }, r.name, if k > 1 { format!(" ({k})") } else { String::new() });
+                    s.msg = format!("{}{} {}", r.name, if k > 1 { format!(" ({k})") } else { String::new() }, if s.side == 0 { "{added}" } else { "{removed}" });
                     s.moved.push((r.name.clone(), if s.side == 0 { k } else { -k }));
                     self.mobility_in = 0.0;
                     self.sound.player("menu_ok", 1, 0.5);
@@ -6395,7 +6398,7 @@ impl World {
                     self.hotkeys_push();
                     self.hotkey_last = Some(k);
                     crate::info!("Hotkeys: assigned {name} ({id:08X}) to key {}", k + 1);
-                    self.toast = Some((format!("Hotkey {}: {name}", k + 1), 1.8));
+                    self.toast = Some((format!("{{Hotkey}} {}: {name}", k + 1), 1.8));
                     self.sound.player("menu_ok", 1, 0.7);
                     finish(self, &w);
                     return 0;
@@ -6409,27 +6412,27 @@ impl World {
                 w.picker = None;
                 w.sel = k;
                 w.lit(k);
-                w.msg = format!("Hotkey {}: {name}", k + 1);
+                w.msg = format!("{{Hotkey}} {}: {name}", k + 1);
                 self.sound.player("menu_ok", 1, 0.7);
             }
             Command::Clear(k) => {
                 self.hotkeys[k] = None;
                 self.hotkeys_push();
                 w.lit(k);
-                w.msg = format!("Hotkey {} cleared", k + 1);
+                w.msg = format!("{{Hotkey}} {}: {{None}}", k + 1);
                 self.sound.player("menu_prevnext", 1, 0.6);
             }
             Command::Swap(a, c) => {
                 self.hotkeys.swap(a, c);
                 self.hotkeys_push();
                 w.lit(c);
-                w.msg = format!("Hotkeys {} and {} swapped", a + 1, c + 1);
+                w.msg = format!("{{Hotkey}} {} > {}", a + 1, c + 1);
                 self.sound.player("menu_prevnext", 1, 0.6);
             }
             Command::AutoFill => {
                 let n = self.auto_fill_hotkeys();
                 self.hotkeys_push();
-                w.msg = if n > 0 { format!("{n} hotkey(s) filled") } else { "Nothing more to put in".into() };
+                w.msg = if n > 0 { format!("{{Hotkey}}: {n}") } else { "None".into() };
                 self.sound.player(if n > 0 { "menu_ok" } else { "menu_cancel" }, 1, 0.5);
             }
             Command::List(k) => {
@@ -6450,6 +6453,19 @@ impl World {
         if let Some(mut art) = self.wheel_art.take() {
             art.free(&mut self.renderer);
         }
+    }
+
+    /// The open table game's pictures in memory, and no others: read as the game opens, given
+    /// back as it closes.
+    fn table_pictures(&mut self) {
+        let want = self.casino.as_ref().map(|s| s.table()).or(self.caravan.as_ref().map(|_| nvv_game::tables::TableKind::Caravan));
+        if self.table_art.as_ref().map(|a| a.0) == want {
+            return;
+        }
+        if let Some((_, mut art)) = self.table_art.take() {
+            art.free(&mut self.renderer);
+        }
+        self.table_art = want.map(|k| (k, nvv_game::tables::TableArt::load(&mut self.renderer, Path::new(config::cooked_dir()), k)));
     }
 
     /// A casino game a table's or a machine's script asked for: opened (or the casino's
@@ -6501,9 +6517,11 @@ impl World {
                 self.casino = Some(s);
             }
             crate::gamecasino::Step::Leave(line) => {
-                crate::info!("Casino: {line}");
+                crate::info!("Casino: left {line}");
                 self.sound.player("menu_cancel", 1, 0.6);
-                self.notices.push_back((line, NOTICE_TIME));
+                if !line.is_empty() {
+                    self.notices.push_back((line, NOTICE_TIME));
+                }
                 self.refresh_carried();
             }
         }
@@ -8492,7 +8510,7 @@ impl World {
                     // Refused, the world going on: the game's UIVATSEnterFail (its
                     // `ui_menu_cancel.wav`) [NVForever vats-classic.md §2].
                     if self.vats.ap + 0.001 < cost {
-                        self.toast = Some(("Not enough AP".to_string(), 1.5));
+                        self.toast = Some(("{Low} {AP}".to_string(), 1.5));
                         self.sound.player("menu_cancel", 1, 0.8);
                         return pressed;
                     }
@@ -8513,7 +8531,7 @@ impl World {
                             return 0;
                         }
                     }
-                    self.toast = Some(("No target".to_string(), 1.5));
+                    self.toast = Some(("{Target}: {None}".to_string(), 1.5));
                     self.sound.player("menu_cancel", 1, 0.8);
                     crate::info!("V.A.T.S.: no target (UIVATSEnterFail)");
                 }
@@ -8838,7 +8856,7 @@ impl World {
                     self.open_loot(id, &name);
                 } else {
                     let got = self.loot.take(id, &self.gun.def.ammo, &mut self.gun.reserve, &mut self.items);
-                    self.toast = Some((format!("Unlocked: {}", nvv_game::loot::Loot::describe(&got)), 2.5));
+                    self.toast = Some((nvv_game::loot::Loot::describe(&got), 2.5));
                 }
             }
         }
@@ -8951,7 +8969,7 @@ impl World {
         }
         ui.rect(x, y, t, h, col);
         ui.rect(x + w - t, y, t, h, col);
-        ui.text(7, x + w * 0.5, y + h * 0.5 - px(14.0), k, col, Align::Center, "Turn  L)");
+        ui.text(7, x + w * 0.5, y + h * 0.5 - px(14.0), k, col, Align::Center, &ui.phrase("{Turn}  L)"));
         // Force Lock and Exit, right-aligned, the first 72 under the box's top.
         let bright = px(right - 50.0);
         let mut by2 = by + 72.0;
@@ -8963,7 +8981,7 @@ impl World {
         }
         ui.text(7, bright, px(by2) - px(12.0), k, AMBER, Align::Right, &format!("{}  O) ", ui.word("sExit", "Exit")));
         // The pin's controls, faint under the lock (a Vita's own, not in the original).
-        ui.text(7, cx, px(bottom - 10.0) - px(30.0), k * 0.8, faint(0.6), Align::Center, "Drag the pin / left stick");
+        ui.text(7, cx, px(bottom - 10.0) - px(30.0), k * 0.8, faint(0.6), Align::Center, &ui.own("Drag the pin / left stick"));
     }
 
     /// Draws the lock over everything (after the HUD drew its queue).
@@ -9752,6 +9770,21 @@ impl World {
     }
 
     #[cfg(feature = "devscript")]
+    pub fn dev_use(&mut self, what: &str, id: u32) {
+        match what {
+            "term" => match self.game.term_open(id, "Terminal") {
+                Ok(s) => self.term = Some(s),
+                Err(e) => crate::info!("Script: term {id:08X}: {e}"),
+            },
+            "lock" => match self.game.lock_opening(id) {
+                Ok(Some((level, pins))) => self.start_lockpick(Pick::Ref(id, "Lock".into()), level, pins),
+                r => crate::info!("Script: lock {id:08X}: {r:?}"),
+            },
+            _ => crate::info!("Script: use {id:08X}: {:?}", self.game.activate_ref(id)),
+        }
+    }
+
+    #[cfg(feature = "devscript")]
     pub fn dev_give(&mut self, item: u32) {
         if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
             let _ = g.world.add_item(fnv_sim::FormId::PLAYER_REF, fnv_sim::FormId(item), 1);
@@ -10506,7 +10539,7 @@ impl World {
         self.hud_condition = Some(condition);
         if broke {
             crate::info!("Weapon broke: {}", self.gun.def.name);
-            self.toast = Some((format!("{} is broken", self.gun.def.name), 3.0));
+            self.toast = Some(("Your weapon has broken.".to_string(), 3.0));
             self.gun.broken = true;
             if self.game.is_equipped(id) {
                 let _ = self.game.use_item(id);
@@ -10516,7 +10549,7 @@ impl World {
             }
         } else if condition < 0.25 && self.weapon_warned != Some(id) {
             self.weapon_warned = Some(id);
-            self.toast = Some((format!("{} is almost broken", self.gun.def.name), 2.5));
+            self.toast = Some(("Your weapon is in very poor condition.".to_string(), 2.5));
         }
         broke
     }
@@ -10605,7 +10638,7 @@ impl World {
             broke
         }) && self.gun.def.id != nvv_game::weapon::FISTS_ID {
             crate::info!("Weapon broke: {}", self.gun.def.name);
-            self.toast = Some((format!("{} is broken", self.gun.def.name), 3.0));
+            self.toast = Some(("Your weapon has broken.".to_string(), 3.0));
             self.equip_now(nvv_game::weapon::FISTS_ID);
         }
         crate::info!("Melee: strike within {range:.0} units (damage x{:.2})", self.strike_scale);
@@ -13076,9 +13109,9 @@ impl World {
                 self.combat.max_health = self.xp_rules.max_health(self.progress.level);
                 self.combat.health += self.combat.max_health - before;
                 crate::info!("Level up: level {}, health {:.0}", self.progress.level, self.combat.max_health);
-                self.toast = Some((format!("Level {}!", self.progress.level), 3.0));
+                self.toast = Some((format!("{{Level}} {}", self.progress.level), 3.0));
             } else if xp > 0 {
-                self.toast = Some((format!("+{xp} XP"), 1.5));
+                self.toast = Some((format!("+{xp} {{XP}}"), 1.5));
             }
         }
         // New Vitas's own count (no rules: the rules' lines are above).
@@ -13257,7 +13290,7 @@ impl World {
         let pause_details: Vec<String> = match self.pause.as_ref() {
             Some(Pause { save: Some((slots, sel)), .. }) => match sel.checked_sub(1).and_then(|k| slots.get(k)) {
                 Some(s) => self.save_info(s).details,
-                None => vec![format!("New save: Save {}", nvv_game::saves::next_number(&saves_root())), self.place_label(self.here())],
+                None => vec![self.phrase(&format!("{{Save}} {}", nvv_game::saves::next_number(&saves_root()))), self.place_label(self.here())],
             },
             Some(p) => p.load.as_ref().and_then(|(slots, sel)| slots.get(*sel)).map(|s| self.save_info(s).details).unwrap_or_default(),
             None => Vec::new(),
@@ -13399,7 +13432,10 @@ impl World {
             let pip_date = self.game.calendar().map_or_else(String::new, |[year, month, day, hour, _]| format!("{}.{}.{:02}, {}", month as i32 + 1, day as i32, (year as i32).rem_euclid(100), clock_text(hour)));
             let (pip_health, pip_max_health) = self.game.player_health().unwrap_or((self.combat.health, self.combat.max_health));
             let g = &self.gun;
-            let pip_name = self.game.player_name().unwrap_or_else(|| "Courier".into());
+            let pip_name = match self.game.player_name() {
+                Some(n) if n != "Courier" => n,
+                _ => ui.own("Courier"),
+            };
             let st = nvv_game::pipboy::Status {
                 name: &pip_name,
                 health: pip_health,
@@ -13509,7 +13545,10 @@ impl World {
         }
         if let Some(s) = &self.casino {
             let chips = self.game.casino_chips(s);
-            crate::gamecasino::draw(ui, s, chips);
+            let earned = self.game.casino_earned(s);
+            if let Some((_, art)) = &self.table_art {
+                crate::gamecasino::draw(ui, art, s, chips, earned);
+            }
             ui.draw(&mut self.renderer);
             return;
         }
@@ -13521,7 +13560,8 @@ impl World {
         if self.repair_svc.is_some() {
             let caps = self.game.service_caps();
             if let Some(s) = &self.repair_svc {
-                crate::gamerepair::draw_service(ui, s, caps);
+                let icon = s.rows.get(s.sel).map(|r| r.item).and_then(|id| self.item_icons.show(&mut self.renderer, id));
+                crate::gamerepair::draw_service(ui, s, caps, icon);
             }
             ui.draw(&mut self.renderer);
             return;
@@ -13529,7 +13569,9 @@ impl World {
         if self.caravan.is_some() {
             let caps = self.game.caravan_caps();
             if let Some(s) = &self.caravan {
-                crate::gamecaravan::draw(ui, s, caps);
+                if let Some((_, art)) = &self.table_art {
+                    crate::gamecaravan::draw(ui, art, s, caps);
+                }
             }
             ui.draw(&mut self.renderer);
             return;
@@ -13801,7 +13843,7 @@ impl World {
         }
         if let Some((name, left)) = self.toast.as_mut() {
             let a = (*left).min(1.0);
-            ui.text(1, 480.0, 60.0, 1.0, [AMBER[0], AMBER[1], AMBER[2], a], Align::Center, name);
+            ui.text(1, 480.0, 60.0, 1.0, [AMBER[0], AMBER[1], AMBER[2], a], Align::Center, &ui.phrase(name));
             *left -= dt;
             if *left <= 0.0 {
                 self.toast = None;
@@ -13858,6 +13900,11 @@ impl World {
         })
     }
 
+    /// `Ui::phrase`; as written without an interface.
+    fn phrase(&self, line: &str) -> String {
+        self.ui.as_ref().map_or_else(|| nvv_cooked::words::phrase(line, str::to_string), |u| u.phrase(line))
+    }
+
     /// What the load list shows of a save: its row (its name and where) and the details
     /// above the list (who, level, where, the game's hour, the time played).
     fn save_info(&self, s: &nvv_game::saves::Slot) -> nvv_game::mainmenu::SaveInfo {
@@ -13868,8 +13915,8 @@ impl World {
             m.place.clone()
         };
         nvv_game::mainmenu::SaveInfo {
-            row: format!("{}, {place}", m.kind.label()),
-            details: vec![format!("{}, Level {}", m.name, m.level), place, format!("{}   Played {}", m.hour_text(), m.played_text())],
+            row: format!("{}, {place}", self.phrase(&m.kind.phrase())),
+            details: vec![self.phrase(&format!("{}, {{Level}} {}", m.name, m.level)), place, self.phrase(&format!("{}   {{Time played}} {}", m.hour_text(), m.played_text()))],
         }
     }
 
@@ -14153,7 +14200,7 @@ impl World {
                 match ask {
                     Ask::Overwrite(slot) => {
                         let label = slot.meta.kind.label();
-                        p.msg = if self.write_slot(slot.meta.kind, true) { format!("Saved: {label}") } else { "Cannot save now".into() };
+                        p.msg = if self.write_slot(slot.meta.kind, true) { "Save successful.".to_string() } else { "Cannot save now".into() };
                         crate::info!("Pause menu: {label} overwritten");
                         p.save = None;
                     }
@@ -14224,7 +14271,7 @@ impl World {
             } else if ok && sel == 0 {
                 self.sound.player("menu_ok", 1, 0.6);
                 let k = nvv_game::saves::next_number(&saves_root());
-                p.msg = if self.write_slot(nvv_game::saves::Kind::Manual(k), true) { format!("Saved: Save {k}") } else { "Cannot save now".into() };
+                p.msg = if self.write_slot(nvv_game::saves::Kind::Manual(k), true) { "Save successful.".to_string() } else { "Cannot save now".into() };
             } else if ok {
                 self.sound.player("menu_ok", 1, 0.6);
                 p.ask = Some((Ask::Overwrite(slots[sel - 1].clone()), false));
@@ -14405,13 +14452,13 @@ impl World {
         let left = right - width;
         let item = 48.0 * K;
         ui.rect(left - 30.0 * K, 0.0, width + 30.0 * K, 544.0, [0.0, 0.0, 0.0, 0.63]);
-        ui.text(7, left + 10.0 * K, 40.0, K, AMBER, Align::Left, "SETTINGS");
+        ui.text(7, left + 10.0 * K, 40.0, K, AMBER, Align::Left, &ui.own("SETTINGS").to_uppercase());
         let group = ROWS[row].group();
         let first = group.first();
         let section_width = width / Group::LABELS.len() as f32;
         for (j, label) in Group::LABELS.into_iter().enumerate() {
             let col = if j == group as usize { AMBER } else { dim };
-            ui.text(3, left + (j as f32 + 0.5) * section_width, 70.0, 0.84, col, Align::Center, label);
+            ui.text(3, left + (j as f32 + 0.5) * section_width, 70.0, 0.84, col, Align::Center, &ui.own(label));
         }
         for (j, r) in ROWS.iter().enumerate().skip(first).take_while(|(_, r)| r.group() == group) {
             let y = 106.0 + (j - first) as f32 * item;
@@ -14421,10 +14468,10 @@ impl World {
             let locked = *r == Row::Hardcore && hardcore.is_none();
             let col = if j == row && !locked { AMBER } else { dim };
             let value = if locked { "In game".to_string() } else { settings.value(*r, hardcore.unwrap_or(false)) };
-            ui.text(7, left + 15.0 * K, y + 10.0 * K, K, col, Align::Left, r.label());
-            ui.text(7, right - 20.0 * K, y + 10.0 * K, K, col, Align::Right, &value);
+            ui.text(7, left + 15.0 * K, y + 10.0 * K, K, col, Align::Left, &ui.own(r.label()));
+            ui.text(7, right - 20.0 * K, y + 10.0 * K, K, col, Align::Right, &ui.own(&value));
         }
-        ui.text(3, right - 20.0 * K, 510.0, 0.78, dim, Align::Right, "L/R) Category   LEFT/RIGHT) Change   O) Back");
+        ui.text(3, right - 20.0 * K, 510.0, 0.78, dim, Align::Right, &ui.phrase("L/R) {SETTINGS}   LEFT/RIGHT) {Select}   O) {Back}"));
     }
 
     fn draw_pause(ui: &mut nvv_render::ui::Ui, art: &nvv_game::hud::HudArt, p: &Pause, details: &[String]) {
@@ -14439,12 +14486,12 @@ impl World {
         let (item, right) = (48.0 * K, 960.0 - 50.0 * K);
         let left = right - 375.0 * K;
         if !p.msg.is_empty() && !page {
-            ui.text(3, right - 20.0 * K, (544.0 + item * PAUSE_ENTRIES.len() as f32) * 0.5 + 8.0, 1.0, AMBER, Align::Right, &p.msg);
+            ui.text(3, right - 20.0 * K, (544.0 + item * PAUSE_ENTRIES.len() as f32) * 0.5 + 8.0, 1.0, AMBER, Align::Right, &ui.phrase(&p.msg));
         }
         // A page's question, or Quit's.
         let question = match (&p.ask, p.quit) {
-            (Some((Ask::Overwrite(s), yes)), _) => Some((format!("Overwrite {}?", s.meta.kind.label()), *yes)),
-            (Some((Ask::Delete(s), yes)), _) => Some((format!("{} ({})", ui.own("Delete this game?"), s.meta.kind.label()), *yes)),
+            (Some((Ask::Overwrite(s), yes)), _) => Some((format!("{} ({})", ui.own("Overwrite this game?"), ui.phrase(&s.meta.kind.phrase())), *yes)),
+            (Some((Ask::Delete(s), yes)), _) => Some((format!("{} ({})", ui.own("Delete this game?"), ui.phrase(&s.meta.kind.phrase())), *yes)),
             (None, Some(yes)) => Some((ui.own("Quit to the main menu?"), yes)),
             _ => None,
         };
@@ -14456,7 +14503,8 @@ impl World {
             let x0 = x1 - w;
             ui.rect(x0 - 30.0 * K, 0.0, w + 30.0 * K, 544.0, [0.0, 0.0, 0.0, 0.63]);
             for (k, d) in details.iter().enumerate() {
-                ui.text(3, x0 + 10.0 * K, 40.0 + k as f32 * 24.0, 0.95, AMBER, Align::Left, d);
+                let s = 0.95 * ((w - 20.0 * K) / ui.measure(3, 0.95, d).max(1.0)).min(1.0);
+                ui.text(3, x0 + 10.0 * K, 40.0 + k as f32 * 24.0, s, AMBER, Align::Left, d);
             }
             let rows = 6usize;
             let first = sel.saturating_sub(rows - 1);
@@ -14464,7 +14512,7 @@ impl World {
             let labels: Vec<String> = std::iter::once(ui.own("NEW SAVE"))
                 .chain(save_page.iter().map(|s| {
                     let place = if s.meta.place.is_empty() { String::new() } else { format!(", {}", s.meta.place) };
-                    format!("{}{place}", s.meta.kind.label())
+                    format!("{}{place}", ui.phrase(&s.meta.kind.phrase()))
                 }))
                 .collect();
             for (j, label) in labels.iter().enumerate().skip(first).take(rows) {
@@ -14500,7 +14548,8 @@ impl World {
             let x0 = x1 - w;
             ui.rect(x0 - 30.0 * K, 0.0, w + 30.0 * K, 544.0, [0.0, 0.0, 0.0, 0.63]);
             for (k, d) in details.iter().enumerate() {
-                ui.text(3, x0 + 10.0 * K, 40.0 + k as f32 * 24.0, 0.95, AMBER, Align::Left, d);
+                let s = 0.95 * ((w - 20.0 * K) / ui.measure(3, 0.95, d).max(1.0)).min(1.0);
+                ui.text(3, x0 + 10.0 * K, 40.0 + k as f32 * 24.0, s, AMBER, Align::Left, d);
             }
             let rows = 6usize;
             let first = sel.saturating_sub(rows - 1);
@@ -14511,9 +14560,9 @@ impl World {
                     nvv_game::hud::highlight(ui, x0, y, w - 5.0 * K, item);
                 }
                 let place = if s.meta.place.is_empty() { String::new() } else { format!(", {}", s.meta.place) };
-                ui.text(7, x1 - 20.0 * K, y + 10.0 * K, K, if j == *sel { AMBER } else { dim }, Align::Right, &format!("{}{place}", s.meta.kind.label()));
+                ui.text(7, x1 - 20.0 * K, y + 10.0 * K, K, if j == *sel { AMBER } else { dim }, Align::Right, &format!("{}{place}", ui.phrase(&s.meta.kind.phrase())));
             }
-            ui.text(3, x1 - 20.0 * K, 544.0 - 34.0, 0.9, dim, Align::Right, "X) Load   []) Delete   O) Back");
+            ui.text(3, x1 - 20.0 * K, 544.0 - 34.0, 0.9, dim, Align::Right, &ui.phrase("X) {LOAD}   []) {Delete}   O) {Back}"));
         }
     }
 
@@ -15176,7 +15225,7 @@ impl World {
         if self.game.running() {
             // NVForever's Stimpak: from its inventory, its own healing.
             if self.game.item_count(STIMPAK) == 0 {
-                self.toast = Some(("No Stimpaks".to_string(), 1.5));
+                self.toast = Some(("{Stimpak}: 0".to_string(), 1.5));
             } else if let Some(l) = self.game.use_item_on(STIMPAK, limb.map(|k| 25 + k as u16)) {
                 let l = match limb {
                     Some(k) => format!("{l} ({})", nvv_game::pipboy::LIMB_NAMES[k]),
@@ -15188,7 +15237,7 @@ impl World {
             return;
         }
         if self.items.stimpaks == 0 {
-            self.toast = Some(("No Stimpaks".to_string(), 1.5));
+            self.toast = Some(("{Stimpak}: 0".to_string(), 1.5));
             return;
         }
         if self.combat.health >= self.combat.max_health && self.healing.left <= 0.0 {
@@ -15203,7 +15252,7 @@ impl World {
             self.sound.effect(std::slice::from_ref(f), 0.8);
         }
         crate::info!("Stimpak used: +{:.0} health over {:.0} s, {} left", s.heal * s.seconds, s.seconds, self.items.stimpaks);
-        self.toast = Some((format!("Stimpak ({} left)", self.items.stimpaks), 1.5));
+        self.toast = Some((format!("{{Stimpak}} ({})", self.items.stimpaks), 1.5));
     }
 
     /// Pip-Boy buttons: TRIANGLE opens it on foot (not talking or dead); while open it takes
@@ -16816,12 +16865,12 @@ fn draw_hacking(ui: &mut nvv_render::ui::Ui, title: &str, h: &crate::gameterm::H
     ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.03, 0.01, 0.95]);
     ui.text(3, 40.0, 24.0, 0.9, green, Align::Left, title);
     let state = match p.state {
-        fnv_game::hacking::State::Guessing => "Password required",
-        fnv_game::hacking::State::Granted => fnv_game::hacking::words::GRANTED,
-        fnv_game::hacking::State::LockedOut => "Locked out",
+        fnv_game::hacking::State::Guessing => ui.own("ENTER PASSWORD NOW"),
+        fnv_game::hacking::State::Granted => ui.own("Exact match!"),
+        fnv_game::hacking::State::LockedOut => ui.own("Locked out"),
     };
-    ui.text(3, 40.0, 52.0, 0.9, green, Align::Left, state);
-    let attempts = format!("{} attempt(s) left: {}", p.attempts, "# ".repeat(p.attempts as usize));
+    ui.text(3, 40.0, 52.0, 0.9, green, Align::Left, &state);
+    let attempts = format!("{} {} {}", p.attempts, ui.own("ATTEMPT(S) LEFT:"), "# ".repeat(p.attempts as usize));
     ui.text(3, 40.0, 92.0, 0.9, green, Align::Left, &attempts);
     let (cols, top, rh, cw) = hack_layout(ui);
     let lit = p.span(p.target(h.cursor));
@@ -16850,7 +16899,7 @@ fn draw_hacking(ui: &mut nvv_render::ui::Ui, title: &str, h: &crate::gameterm::H
     for (k, l) in lines.iter().enumerate() {
         ui.text(3, x, bottom - (k + 1) as f32 * rh, 0.9, green, Align::Left, l);
     }
-    ui.text(3, 920.0, 512.0, 0.8, dim, Align::Right, "D-pad move  L/R column  X pick  O leave");
+    ui.text(3, 920.0, 512.0, 0.8, dim, Align::Right, &ui.phrase("X) {Select}   O) {Exit}"));
 }
 
 fn terminal_menu_top(ui: &nvv_render::ui::Ui, s: &crate::gameterm::TermSession, v: &crate::gameterm::TermView) -> f32 {
@@ -16876,7 +16925,7 @@ fn draw_terminal(ui: &mut nvv_render::ui::Ui, s: &crate::gameterm::TermSession, 
             ui.text(3, 60.0, y, 0.9, green, Align::Left, l);
             y += 24.0;
         }
-        ui.text(3, 900.0, 510.0, 0.85, dim, Align::Right, "X / O: back");
+        ui.text(3, 900.0, 510.0, 0.85, dim, Align::Right, &ui.phrase("O) {Back}"));
         return;
     }
     for l in nvv_game::dialogue::wrap(ui, 3, 0.9, 840.0, &v.text).iter().take(6) {
@@ -16902,7 +16951,7 @@ fn draw_terminal(ui: &mut nvv_render::ui::Ui, s: &crate::gameterm::TermSession, 
         y += 28.0;
     }
     let _ = AMBER;
-    ui.text(3, 900.0, 510.0, 0.85, dim, Align::Right, "UP/DOWN, X: choose    O: back");
+    ui.text(3, 900.0, 510.0, 0.85, dim, Align::Right, &ui.phrase("X) {Select}   O) {Back}"));
 }
 
 /// The barter screen: the merchant's wares on the left, the player's on the right (the side
@@ -17662,7 +17711,7 @@ fn draw_act_menu(ui: &mut nvv_render::ui::Ui, m: &ActMenu) {
         }
         ui.text(3, 480.0, y + 2.0, 1.0, AMBER, Align::Center, l);
     }
-    ui.text(3, 480.0, y0 + h + 10.0, 0.8, [AMBER[0], AMBER[1], AMBER[2], 0.7], Align::Center, "UP/DOWN) Choose  X) Select  O) Back");
+    ui.text(3, 480.0, y0 + h + 10.0, 0.8, [AMBER[0], AMBER[1], AMBER[2], 0.7], Align::Center, &ui.phrase("X) {Select}   O) {Back}"));
 }
 
 impl World {

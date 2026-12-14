@@ -263,6 +263,121 @@ fn only_first_letter(px: &mut [u8], w: usize, h: usize) -> bool {
     true
 }
 
+/// A DXT picture's size and blocks at mip level `level`, the colours alone (DXT1, 8 bytes a
+/// block; DXT3 and DXT5 lose their alpha, their blocks put in DXT1's four-colour order).
+fn colour_blocks(bytes: &[u8], level: u32) -> Option<(usize, usize, Vec<[u8; 8]>)> {
+    let h = fnv_dds::DdsHeader::parse(bytes).ok()?;
+    let f = h.format().ok()?;
+    if level >= h.levels() {
+        return None;
+    }
+    let size = f.block_bytes()?;
+    if !matches!(bytes.get(84..88)?, b"DXT1" | b"DXT3" | b"DXT5") {
+        return None;
+    }
+    let mut at = h.data_offset();
+    for l in 0..level {
+        let (w, hh) = h.level_dims(l);
+        at += f.level_size(w, hh);
+    }
+    let (w, hh) = h.level_dims(level);
+    let data = bytes.get(at..at + f.level_size(w, hh))?;
+    let blocks = data
+        .chunks_exact(size)
+        .map(|b| {
+            let mut c: [u8; 8] = b[size - 8..].try_into().unwrap();
+            let (a, z) = (u16::from_le_bytes([c[0], c[1]]), u16::from_le_bytes([c[2], c[3]]));
+            if size == 16 && a < z {
+                // Four colours always there; here only when the first end is the greater:
+                // the ends swapped, each texel's number turned with them (0-1, 2-3).
+                c = [c[2], c[3], c[0], c[1], c[4] ^ 0x55, c[5] ^ 0x55, c[6] ^ 0x55, c[7] ^ 0x55];
+            }
+            c
+        })
+        .collect();
+    Some((w.div_ceil(4) as usize, hh.div_ceil(4) as usize, blocks))
+}
+
+/// A DXT1 file without mip levels from its blocks (`bw` across).
+fn dxt1_file(bw: usize, blocks: &[[u8; 8]]) -> Vec<u8> {
+    let (w, h) = (bw as u32 * 4, (blocks.len() / bw) as u32 * 4);
+    let mut out = vec![0u8; 128];
+    let mut put = |at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put(0, u32::from_le_bytes(*b"DDS "));
+    put(4, 124);
+    put(8, 0x0008_1007);
+    put(12, h);
+    put(16, w);
+    put(20, blocks.len() as u32 * 8);
+    put(28, 1);
+    put(76, 32);
+    put(80, 4);
+    put(84, u32::from_le_bytes(*b"DXT1"));
+    put(108, 0x1000);
+    for b in blocks {
+        out.extend_from_slice(b);
+    }
+    out
+}
+
+/// The table games' pictures ([`nvv_game::tables`]) into `dir`, their blocks as they are (no
+/// new compression): the sheet of the cards with jokers and backs (64 x 128 a card), the
+/// reels' symbols, the felts, the Caravan table's boards, the slot machine's front.
+fn cook_tables(vfs: &fnv_vfs::Vfs, dir: &std::path::Path) -> usize {
+    use nvv_game::tables::{BACK, JOKER, SHEET_COLS, SHEET_ROWS};
+    std::fs::create_dir_all(dir).expect("ui/tables");
+    let read = |p: &str, level: u32| match vfs.read(p) {
+        Some(Ok(b)) => colour_blocks(&b, level),
+        _ => None,
+    };
+    let mut made = 0;
+    // A sheet of equal cells, each from a file of its own.
+    let mut sheet = |name: &str, cols: usize, rows: usize, (cw, ch): (usize, usize), cells: &[(usize, String, u32)]| {
+        let mut out = vec![[0u8; 8]; cols * cw * rows * ch];
+        for (cell, path, level) in cells {
+            match read(path, *level) {
+                Some((w, h, b)) if (w, h) == (cw, ch) => {
+                    let (x0, y0) = (cell % cols * cw, cell / cols * ch);
+                    for y in 0..ch {
+                        let at = (y0 + y) * cols * cw + x0;
+                        out[at..at + cw].copy_from_slice(&b[y * cw..(y + 1) * cw]);
+                    }
+                }
+                _ => println!("  missing: {path}"),
+            }
+        }
+        std::fs::write(dir.join(name), dxt1_file(cols * cw, &out)).expect("table sheet");
+        made += 1;
+    };
+    let deck = r"textures\terminals\nv_playingcards";
+    let mut cards: Vec<(usize, String, u32)> = Vec::new();
+    for (s, suit) in ["c", "d", "h", "s"].iter().enumerate() {
+        cards.extend((1..=13).map(|r| (nvv_game::tables::card_cell(s, r), format!(r"{deck}\deckc\cardc_{suit}{r:02}.dds"), 1)));
+    }
+    cards.extend([(JOKER, "deckc\\cardc_j01"), (JOKER + 1, "deckc\\cardc_j02"), (BACK, "deckc\\cardc_back1"), (BACK + 1, "deckg\\cardg_back"), (BACK + 2, "deckt\\cardt_back"), (BACK + 3, "decku\\cardu_back")].map(|(k, n)| (k, format!(r"{deck}\{n}.dds"), 1)));
+    sheet("cards.dds", SHEET_COLS, SHEET_ROWS, (16, 32), &cards);
+    // Bell, BAR, Seven, Lemon, Grapes, Orange, Cherry: the rules' order.
+    let symbols: Vec<(usize, String, u32)> = [1, 2, 3, 4, 6, 7, 5].iter().enumerate().map(|(k, n)| (k, format!(r"textures\terminals\nv_slotmachine\nv_slotmachine-symbol{n}.dds"), 0)).collect();
+    sheet("symbols.dds", 4, 2, (64, 32), &symbols);
+    // Whole pictures or their upper rows: (file, level, the share of the height kept).
+    for (name, path, level, keep) in [
+        ("roulette.dds", r"textures\terminals\nv_roulette\nv_roulette02.dds", 0, 2),
+        ("baize.dds", r"textures\terminals\nv_blackjack\nv_blackjack-table02.dds", 1, 1),
+        ("blackjack.dds", r"textures\terminals\nv_blackjack\nv_blackjack-table03.dds", 1, 1),
+        ("boards.dds", r"textures\terminals\nv_caravan\nv_caravan-table01.dds", 1, 1),
+        ("slot.dds", r"textures\terminals\nv_slotmachine\nv_slotmachine-minigame01.dds", 0, 1),
+    ] {
+        match read(path, level) {
+            Some((w, h, b)) => {
+                std::fs::write(dir.join(name), dxt1_file(w, &b[..w * (h / keep)])).expect("table picture");
+                made += 1;
+            }
+            None => println!("  missing: {path}"),
+        }
+    }
+    made
+}
+
 /// Writes a picture as `<name>.rgba`: width and height as little-endian u32s, the texels.
 fn write_rgba(path: &std::path::Path, w: usize, h: usize, px: &[u8]) {
     let mut out = Vec::with_capacity(8 + px.len());
@@ -633,6 +748,8 @@ fn main() {
         }
     }
     println!("hotkeys menu pictures: {hotkey_pictures} of {}", hotkey_wanted.len());
+    let tables = cook_tables(&vfs, &std::path::PathBuf::from(&args[1]).join("ui").join("tables"));
+    println!("table games' pictures: {tables} of 7");
     // The corner messages' bracket and default icon, pieces of the interface's shared atlas
     // (NVForever corner-messages.md §2.1, §2.2, §5), cut out as `<name>.rgba` (width and
     // height, little-endian u32s, then the RGBA texels).

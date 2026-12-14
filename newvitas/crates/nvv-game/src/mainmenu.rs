@@ -688,8 +688,8 @@ impl MainMenu {
             }
             Page::ConfirmNew | Page::ConfirmDelete(_) => {
                 let (warning, question) = match self.page {
-                    Page::ConfirmDelete(j) => ("It cannot be undone.".to_string(), format!("Delete {}?", self.saves.get(j).map_or("the save", |s| s.row.split(',').next().unwrap_or("the save")))),
-                    _ => ("Its autosave will replace the one there.".to_string(), "Start a new game?".to_string()),
+                    Page::ConfirmDelete(j) => (self.saves.get(j).map_or(String::new(), |s| s.row.split(',').next().unwrap_or_default().to_string()), ui.own("Delete this game?")),
+                    _ => (ui.own("All unsaved data will be lost."), format!("{}?", ui.own("New Game"))),
                 };
                 let x1 = left - 10.0 * k;
                 let x0 = x1 - CONFIRM_WIDTH * k;
@@ -702,7 +702,7 @@ impl MainMenu {
                     if on {
                         highlight(ui, x0, y, CONFIRM_WIDTH * k - 5.0 * k, item);
                     }
-                    ui.text(FONT, x1 - TEXT_IN * k, y + TEXT_DOWN * k, k, amber(1.0), Align::Right, label);
+                    ui.text(FONT, x1 - TEXT_IN * k, y + TEXT_DOWN * k, k, amber(1.0), Align::Right, &ui.own(label).to_uppercase());
                     self.hits.push(([x0, y, CONFIRM_WIDTH * k, item], hit));
                 }
             }
@@ -772,28 +772,29 @@ impl MainMenu {
         let hint_h = 24.0;
         match self.page {
             Page::Main => {
-                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, "(X) SELECT");
+                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, &ui.phrase("(X) {Select}"));
             }
             Page::Load => {
-                let back_w = 90.0;
-                let del_w = 130.0;
-                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, "(O) BACK");
-                ui.text(SMALL, right - back_w, y, k, amber(0.6), Align::Right, "([]) DELETE");
-                ui.text(SMALL, right - back_w - del_w, y, k, amber(0.6), Align::Right, "(L/R) PAGE   (X) LOAD");
+                let (back, delete) = (ui.phrase("(O) {Back}"), ui.phrase("([]) {Delete}"));
+                let back_w = ui.measure(SMALL, k, &back) + 24.0;
+                let del_w = ui.measure(SMALL, k, &delete) + 24.0;
+                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, &back);
+                ui.text(SMALL, right - back_w, y, k, amber(0.6), Align::Right, &delete);
+                ui.text(SMALL, right - back_w - del_w, y, k, amber(0.6), Align::Right, &ui.phrase("(X) {LOAD}"));
                 self.hits.push(([right - back_w, y - 6.0, back_w, hint_h], Hit::Back));
                 self.hits.push(([right - back_w - del_w, y - 6.0, del_w, hint_h], Hit::Delete));
             }
             Page::Mods => {
-                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, "(X) PLAY WITH IT    (O) BACK");
+                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, &ui.phrase("(X) {Select}    (O) {Back}"));
                 self.hits.push(([right - 90.0, y - 6.0, 90.0, hint_h], Hit::Back));
             }
             Page::Import if self.importing => {}
             Page::Import => {
-                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, "(X) IMPORT AND PLAY    (O) BACK");
+                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, &ui.phrase("(X) {LOAD}    (O) {Back}"));
                 self.hits.push(([right - 90.0, y - 6.0, 90.0, hint_h], Hit::Back));
             }
             _ => {
-                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, "(X) SELECT    (O) BACK");
+                ui.text(SMALL, right, y, k, amber(0.6), Align::Right, &ui.phrase("(X) {Select}    (O) {Back}"));
                 self.hits.push(([right - 90.0, y - 6.0, 90.0, hint_h], Hit::Back));
             }
         }

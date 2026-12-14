@@ -233,7 +233,8 @@ pub fn draw(ui: &mut Ui, art: &WheelArt, buttons: &[Button], sel: Option<usize>,
         pic(ui, if picked { on } else { off }, slice.icon[0], slice.icon[1], ICON, ICON, with(if b.enabled { 1.0 } else { DISABLED }));
     }
     let cx = SIZE / 2.0;
-    centred(ui, 1, TITLE, cx, TITLE_Y, Some(TITLE_WRAP), bright);
+    let title = ui.own(TITLE);
+    centred(ui, 1, &title, cx, TITLE_Y, Some(TITLE_WRAP), bright);
     let picked = sel.and_then(|i| buttons.get(i)).filter(|_| !exit);
     let words = if exit { Some((EXIT.to_string(), true)) } else { picked.map(|b| (b.label.clone(), b.enabled)) };
     if let Some((words, enabled)) = words {

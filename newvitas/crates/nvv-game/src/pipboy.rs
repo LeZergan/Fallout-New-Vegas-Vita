@@ -1157,7 +1157,7 @@ impl PipBoy {
                         }
                     }
                     if !self.msg.is_empty() {
-                        ui.text(3, 75.0, 598.0, HEAD * 0.75, AMBER, Align::Left, &self.msg);
+                        ui.text(3, 75.0, 598.0, HEAD * 0.75, AMBER, Align::Left, &ui.phrase(&self.msg));
                     }
                 }
             }
@@ -1499,7 +1499,7 @@ impl PipBoy {
         }
         if let Some(r) = m.rows.get(m.sel) {
             let (x, w) = (590.0, 300.0);
-            for (k, l) in crate::dialogue::wrap(ui, 3, 1.05, w, if r.attached { "On the weapon: CROSS takes it off and gives it back." } else { "CROSS attaches it (the mod is used up)." }).iter().enumerate() {
+            for (k, l) in crate::dialogue::wrap(ui, 3, 1.05, w, &ui.own(if r.attached { "On the weapon: take it off and get it back." } else { "Attach: the mod is used up." })).iter().enumerate() {
                 ui.text(3, x, 380.0 + k as f32 * 28.0, 1.05, AMBER, Align::Left, l);
             }
             if !r.effect.is_empty() {
@@ -1626,13 +1626,13 @@ impl PipBoy {
         }
         if !self.msg.is_empty() {
             // Under the CND, RAD, EFF column's foot, clear of the drawing.
-            ui.text(3, 62.0, 556.0, HEAD * 0.75, AMBER, Align::Left, &self.msg);
+            ui.text(3, 62.0, 556.0, HEAD * 0.75, AMBER, Align::Left, &ui.phrase(&self.msg));
         }
         match view {
             0 => self.condition_view(ui, &sp),
             1 => radiation_view(ui, &self.art, &sp),
             2 => effects_view(ui, &sp),
-            k => need_view(ui, &self.art, NEED_TITLES[k - 3], sp.needs[k - 3], &sp.need_stages[k - 3]),
+            k => need_view(ui, &self.art, &ui.own(NEED_TITLES[k - 3]), sp.needs[k - 3], &sp.need_stages[k - 3]),
         }
         ui.text(3, 477.0, 590.0, HEAD * 0.85, AMBER, Align::Center, &format!("{} - {} {}", st.name, ui.own("Level"), st.level));
     }
@@ -1681,7 +1681,7 @@ impl PipBoy {
         let centre = x + w * 0.5;
         let lines: Vec<String> = if self.general_reputations {
             match self.general.reputations.get(sel) {
-                Some(r) => vec![r.name.clone(), r.title.clone(), format!("Fame {}, Infamy {}", r.fame, r.infamy)],
+                Some(r) => vec![r.name.clone(), r.title.clone(), format!("{} {}, {} {}", ui.own("Fame"), r.fame, ui.own("Infamy"), r.infamy)],
                 None => Vec::new(),
             }
         } else {
@@ -1768,7 +1768,7 @@ impl PipBoy {
     /// Map (the same picture around the player).
     fn map_page(&mut self, ui: &mut Ui, st: &Status, local: bool) {
         let Some(m) = self.map else {
-            ui.text(3, 480.0, 360.0, BODY, AMBER, Align::Center, "No map");
+            ui.text(3, 480.0, 360.0, BODY, AMBER, Align::Center, &ui.own("None"));
             return;
         };
         let (x, y, w, h) = MAP_RECT;

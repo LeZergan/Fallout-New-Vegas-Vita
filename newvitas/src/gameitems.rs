@@ -166,11 +166,11 @@ impl GameLayer {
                         .then_some((c.amount, (e.duration - e.elapsed).max(0.0)))
                 }).fold((0.0f64, 0.0f64), |(rate, time), (r, t)| (rate + r, time.max(t)));
                 if healing.0 > 0.0 {
-                    Some(format!("{name}: healing over time ({:.0}s)", healing.1.ceil()))
+                    Some(format!("{name}: {{healing over time}} ({:.0})", healing.1.ceil()))
                 } else if gained > 0.0 {
-                    Some(format!("{name}: +{gained:.0} HP"))
+                    Some(format!("{name}: +{gained:.0} {{HP}}"))
                 } else {
-                    Some(format!("Used {name}"))
+                    Some(format!("{{Used}} {name}"))
                 }
             }
             // A skill book is read and used up: its skill's permanent value rises by the
@@ -393,11 +393,11 @@ impl GameLayer {
     pub fn open_menu(&self) -> Option<MenuView> {
         let GameLayer::Running(g, ..) = self else { return None };
         let code = g.menu?;
-        // Menus New Vitas draws itself: the level-up, barter, recipe menus, the companion
+        // Menus New Vitas draws itself: the level-up, barter, recipe, repair service and Caravan menus, the companion
         // wheel (`crate::gamewheel`) and the Sleep/Wait menu (`World::wait_frame`; opened in
         // the game only for its scripts' MenuMode 1012 blocks: shown as a box "(menu 1012)"
         // over the Vita's own Wait menu, device 2026-12-01).
-        if code == fnv_game::game::menus::LEVEL_UP || code == fnv_game::game::menus::BARTER || code == fnv_game::crafting::RECIPE_MENU || code == fnv_game::companion_wheel::MENU_CODE || code == fnv_game::game::menus::SLEEP_WAIT {
+        if code == fnv_game::game::menus::LEVEL_UP || code == fnv_game::game::menus::BARTER || code == fnv_game::crafting::RECIPE_MENU || code == fnv_game::companion_wheel::MENU_CODE || code == fnv_game::game::menus::SLEEP_WAIT || code == fnv_game::repair::REPAIR_SERVICES_MENU || code == fnv_game::caravan::MENU_CODE {
             return None;
         }
         // The perks' choice list for an activation is drawn by New Vitas (`crate::gameact`).

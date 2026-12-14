@@ -8,6 +8,9 @@ use crate::gamelayer::GameLayer;
 use fnv_game::terminal::{self, Opening};
 use fnv_sim::FormId;
 
+/// The Science skill's actor value [documented: GECK wiki actor values].
+const SCIENCE: u16 = 40;
+
 /// A terminal being used: the reference, the menus opened (bases, the top one last), the
 /// last result, the note shown, the item picked.
 pub struct TermSession {
@@ -217,7 +220,7 @@ impl GameLayer {
             O::NotLocked => Ok(None),
             O::Refused(Refusal::RequiresKey) => Err("Requires a key".into()),
             O::Refused(Refusal::Broken) => Err("The lock is broken".into()),
-            O::Refused(Refusal::Skill { needed }) => Err(format!("Lockpick {needed:.0} needed ({skill:.0})")),
+            O::Refused(Refusal::Skill { needed }) => Err(format!("{{This lock requires a Lockpick skill of %d to pick.|{needed:.0}}}")),
             O::Refused(Refusal::NoPins) => Err("No bobby pins".into()),
         }
     }
@@ -483,6 +486,7 @@ impl GameLayer {
         g.present(FormId(r))
     }
 
+    /// CROSS on terminal `r`: its menu or the hacking game, else why not (`Ui::phrase`).
     pub fn term_open(&mut self, r: u32, name: &str) -> Result<TermSession, String> {
         let GameLayer::Running(g, ..) = self else { return Err("the game layer is not running".into()) };
         let reference = FormId(r);
@@ -499,7 +503,8 @@ impl GameLayer {
                 crate::info!("Terminal: hacking {} ({} words of {} letters)", difficulty.name(), puzzle.words.len(), puzzle.password().len());
                 Ok(TermSession { reference: r, name: name.to_string(), stack: vec![base], result: String::new(), note: None, sel: 0, hack: Some(HackSession { puzzle, cursor, granted_for: None, rng }) })
             }
-            Some(Opening::Refused(why)) => Err(format!("Locked: {why:?}")),
+            Some(Opening::Refused(fnv_game::hacking::Refusal::Science { needed })) => Err(format!("{{This terminal needs %s at %d.|{}|{needed:.0}}}", fnv_game::chargen::skill_name(g, SCIENCE))),
+            Some(Opening::Refused(fnv_game::hacking::Refusal::RequiresKey)) => Err("Requires a key".to_string()),
             Some(Opening::LockedOut) => Err("Locked out".to_string()),
             None => Err("not a terminal".to_string()),
         }

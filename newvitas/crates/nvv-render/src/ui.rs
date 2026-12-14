@@ -338,8 +338,15 @@ impl Ui {
     pub fn own(&self, english: &str) -> String {
         match nvv_cooked::words::setting(english) {
             Some(key) => self.word(key, english),
+            None if self.string("sYes").trim() == "Да" => nvv_cooked::words::russian(english).unwrap_or(english).to_string(),
             None => english.to_string(),
         }
+    }
+
+    /// A line with the interface's words in braces, in the copy's own language
+    /// (`nvv_cooked::words::phrase`).
+    pub fn phrase(&self, line: &str) -> String {
+        nvv_cooked::words::phrase(line, |w| self.own(w))
     }
 
     /// [`Ui::string`], `english` where the cooked strings lack it (an older cook).

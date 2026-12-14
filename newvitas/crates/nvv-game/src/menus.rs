@@ -61,7 +61,7 @@ fn text_base(font: u32) -> f32 {
 /// Interface units to the Vita's pixels: `k` pixels a unit, unit (`ax`, `ay`) at pixel
 /// (`px`, `py`) (the view's middle for the menus).
 #[derive(Clone, Copy)]
-struct V {
+pub(crate) struct V {
     k: f32,
     ax: f32,
     ay: f32,
@@ -75,13 +75,13 @@ impl V {
     }
     /// `scale` times the original's size, unit (`ax`, `ay`) kept where the original
     /// draws it.
-    fn about(scale: f32, ax: f32, ay: f32) -> V {
+    pub(crate) fn about(scale: f32, ax: f32, ay: f32) -> V {
         V { k: UNIT * scale, ax, ay, px: ax * UNIT, py: ay * UNIT }
     }
-    fn x(self, u: f32) -> f32 {
+    pub(crate) fn x(self, u: f32) -> f32 {
         self.px + (u - self.ax) * self.k
     }
-    fn y(self, u: f32) -> f32 {
+    pub(crate) fn y(self, u: f32) -> f32 {
         self.py + (u - self.ay) * self.k
     }
     fn l(self, u: f32) -> f32 {
@@ -99,15 +99,15 @@ impl V {
     }
     /// A text box's words at (`x`, `top`) units, standing on the original's line.
     #[allow(clippy::too_many_arguments)]
-    fn text(self, ui: &mut Ui, font: u32, x: f32, top: f32, color: [f32; 4], align: Align, s: &str) {
+    pub(crate) fn text(self, ui: &mut Ui, font: u32, x: f32, top: f32, color: [f32; 4], align: Align, s: &str) {
         let y = self.y(top) + self.l(text_base(font)) - ui.baseline(font, self.k);
         ui.text(font, self.x(x), y, self.k, color, align, s);
     }
     /// A text's width in units.
-    fn measure(self, ui: &Ui, font: u32, s: &str) -> f32 {
+    pub(crate) fn measure(self, ui: &Ui, font: u32, s: &str) -> f32 {
         ui.measure(font, self.k, s) / self.k
     }
-    fn rect(self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+    pub(crate) fn rect(self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
         ui.rect(self.x(x), self.y(y), self.l(w), self.l(h), color);
     }
     /// A line along `y` from `x0` to `x1`.
@@ -130,7 +130,7 @@ impl V {
         }
     }
     /// The shared black backing with soft edges about `soft` units wide.
-    fn backing(self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, alpha: f32, soft: f32) {
+    pub(crate) fn backing(self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, alpha: f32, soft: f32) {
         const STEPS: usize = 5;
         let c = |a: f32| [0.0, 0.0, 0.0, alpha * a];
         self.rect(ui, x + soft, y + soft, w - 2.0 * soft, h - 2.0 * soft, c(1.0));
@@ -159,11 +159,15 @@ pub enum Pad {
     Circle,
     Square,
     Triangle,
+    L,
+    R,
+    /// The pad's left and right.
+    Sides,
 }
 
 /// A button's words and its pad hint, right-aligned at `right` units, its text box's top
 /// at `top`: `Take All □)`.
-fn button(ui: &mut Ui, v: V, right: f32, top: f32, label: &str, pad: Pad, color: [f32; 4]) {
+pub(crate) fn button(ui: &mut Ui, v: V, right: f32, top: f32, label: &str, pad: Pad, color: [f32; 4]) {
     // The pad's buttons as pictures (the PlayStation Prompts mod's): the hint in the line.
     if ui.has_buttons() {
         let hint = match pad {
@@ -171,7 +175,19 @@ fn button(ui: &mut Ui, v: V, right: f32, top: f32, label: &str, pad: Pad, color:
             Pad::Circle => "O)",
             Pad::Square => "[])",
             Pad::Triangle => "TRIANGLE)",
+            Pad::L => "L)",
+            Pad::R => "R)",
+            Pad::Sides => "LEFT/RIGHT)",
         };
+        v.text(ui, 2, right, top, color, Align::Right, &format!("{label} {hint}"));
+        return;
+    }
+    if let Some(hint) = match pad {
+        Pad::L => Some("L)"),
+        Pad::R => Some("R)"),
+        Pad::Sides => Some("</>)"),
+        _ => None,
+    } {
         v.text(ui, 2, right, top, color, Align::Right, &format!("{label} {hint}"));
         return;
     }
@@ -200,6 +216,7 @@ fn button(ui: &mut Ui, v: V, right: f32, top: f32, label: &str, pad: Pad, color:
                 v.rect(ui, cx - w * 0.5, base - s + k as f32 * s / 5.0, w, s / 5.0, color);
             }
         }
+        Pad::L | Pad::R | Pad::Sides => {}
     }
     v.text(ui, 2, gx - v.measure(ui, 2, " "), top, color, Align::Right, label);
 }
@@ -329,16 +346,17 @@ pub fn draw_item_menu(ui: &mut Ui, art: &HudArt, m: &ItemMenu) {
             let (ax, ay) = (lx + 449.0 + if to_player { 20.0 } else { 0.0 }, 260.0);
             let pic = if to_player { art.caps_sell } else { art.caps_buy };
             if let Some(t) = pic {
-                let px = ax - if to_player { 25.0 } else { 0.0 };
-                ui.image(t, v.x(px), v.y(ay), v.l(120.0), v.l(360.0), [0.0, 0.0, 1.0, 1.0], col);
+                let px = ax + 10.0 - if to_player { 25.0 } else { 0.0 };
+                ui.image(t, v.x(px), v.y(ay - 15.0), v.l(120.0), v.l(360.0), [0.0, 0.0, 1.0, 1.0], col);
             }
-            let fx = ax + 60.0 + if to_player { 7.5 } else { 0.0 };
-            v.text(ui, 6, fx, ay + 140.0, col, Align::Center, &amount.to_string());
+            // The figure and its word stand in the arrow.
+            let fx = ax + 32.5 + if to_player { 7.5 } else { 0.0 };
+            v.text(ui, 6, fx, ay + 50.0, col, Align::Center, &amount.to_string());
             let word = match ui.string("sInventoryCaps").trim() {
                 "sInventoryCaps" | "" => "Caps".to_string(),
                 w => w.to_string(),
             };
-            v.text(ui, 2, fx, ay + 182.0, col, Align::Center, &word);
+            v.text(ui, 2, fx + 2.5, ay + 93.5, col, Align::Center, &word);
         }
     }
     if let Some(card) = m.card {
@@ -358,7 +376,7 @@ pub fn draw_item_menu(ui: &mut Ui, art: &HudArt, m: &ItemMenu) {
         button(ui, v, right, 670.0 + 45.0 * k as f32, label, *pad, amber(if *on { 1.0 } else { DIM }));
     }
     if !m.subtitle.is_empty() {
-        v.text(ui, 2, VIEW_W * 0.5, 800.0, amber(1.0), Align::Center, m.subtitle);
+        v.text(ui, 2, VIEW_W * 0.5, 800.0, amber(1.0), Align::Center, &ui.phrase(m.subtitle));
     }
 }
 
@@ -516,7 +534,22 @@ struct MessageLayout {
     list_h: f32,
 }
 
-fn message_layout(ui: &Ui, v: V, title: &str, text: &str, buttons: &[&str]) -> MessageLayout {
+/// The message's scale and layout: the menus' scale, smaller where a long text would run off
+/// the view (the original scrolls it instead) [design].
+fn message_layout(ui: &Ui, title: &str, text: &str, buttons: &[&str]) -> (V, MessageLayout) {
+    let mut scale = MENU_SCALE;
+    loop {
+        let v = V { k: UNIT * scale, ..V::new() };
+        let m = message_layout_at(ui, v, title, text, buttons);
+        let bottom = m.list_y + m.list_h + 20.0;
+        if scale <= 0.75 || (v.y(m.y - 24.0) >= 0.0 && v.y(bottom + 4.0) <= 544.0 && m.shown >= m.lines.len()) {
+            return (v, m);
+        }
+        scale -= 0.05;
+    }
+}
+
+fn message_layout_at(ui: &Ui, v: V, title: &str, text: &str, buttons: &[&str]) -> MessageLayout {
     let wrap_at = 620.0;
     let mut lines: Vec<String> = Vec::new();
     for para in text.split('\n') {
@@ -538,7 +571,8 @@ fn message_layout(ui: &Ui, v: V, title: &str, text: &str, buttons: &[&str]) -> M
     let row_h = LINE_H + ROW_PAD;
     let list_h = row_h * buttons.len() as f32;
     let mut h = 43.0 + text_h + 20.0 + list_h + 20.0;
-    let room = 960.0 - 120.0;
+    // As much as the view holds at this scale, the title above the box and the ends clear.
+    let room = 544.0 / v.k - 60.0;
     let mut shown = lines.len();
     while h > room && shown > 1 {
         shown -= 1;
@@ -552,9 +586,8 @@ fn message_layout(ui: &Ui, v: V, title: &str, text: &str, buttons: &[&str]) -> M
 
 /// Hit-tests a front screen tap `(px, py)` against [`draw_message`]'s button rows.
 pub fn message_touch(ui: &Ui, title: &str, text: &str, buttons: &[&str], px: f32, py: f32) -> Option<usize> {
-    let v = V::new();
+    let (v, m) = message_layout(ui, title, text, buttons);
     let (ux, uy) = (v.inv_x(px), v.inv_y(py));
-    let m = message_layout(ui, v, title, text, buttons);
     let mid = m.x + m.w * 0.5 + 3.5;
     let fw = m.list_w.max(180.0);
     if ux >= mid - fw * 0.5 && ux <= mid + fw * 0.5 {
@@ -645,7 +678,8 @@ fn list(ui: &mut Ui, v: V, hx: f32, hy: f32, half: &Half, sel: Option<usize>, wr
         }
         if r.equipped || r.offered {
             // A 25 × 25 square at (15, 15): filled for what is worn, open for an offer.
-            let (sx, sy, s) = (row_x + 15.0, y + 15.0, 25.0);
+            // (the square within the picture, clear of the name).
+            let (sx, sy, s) = (row_x + 17.0, y + 19.0, 17.0);
             if r.equipped && !r.offered {
                 v.rect(ui, sx, sy, s, s, col);
             } else {
@@ -811,8 +845,7 @@ pub fn draw_recipe_menu(ui: &mut Ui, art: &HudArt, m: &RecipeMenu) {
 /// The message box: `title` (none for an empty one), the text, the buttons one under
 /// the other, `sel` framed (none before a choice).
 pub fn draw_message(ui: &mut Ui, title: &str, text: &str, buttons: &[&str], sel: Option<usize>) {
-    let v = V::new();
-    let m = message_layout(ui, v, title, text, buttons);
+    let (v, m) = message_layout(ui, title, text, buttons);
     let (x, y, w, h, tw) = (m.x, m.y, m.w, m.h, m.tw);
     // The backing: a tenth wider and three tenths taller, soft above and below.
     v.backing(ui, x - w * 0.05, y - h * 0.15, w * 1.1, h * 1.3, 0.9, 30.0);
@@ -846,6 +879,103 @@ pub fn draw_message(ui: &mut Ui, title: &str, text: &str, buttons: &[&str], sel:
     v.hline(ui, x, x + w, bottom, col);
     v.fade(ui, x + LINE * 0.5, bottom, -40.0, col);
     v.fade(ui, x + w - LINE * 0.5, bottom, -40.0, col);
+}
+
+/// A thing a repair vendor lists.
+pub struct RepairRow {
+    pub name: String,
+    pub condition: f32,
+    /// The condition it would be raised to and the price; none: beyond the vendor.
+    pub quote: Option<(f32, u32)>,
+}
+
+/// The repair vendor's menu: the list with each thing's condition at the left, the chosen
+/// one's picture, its condition now and after, the price, the buttons at the right
+/// [documented: repair_services_menu.xml].
+#[allow(clippy::too_many_arguments)]
+pub fn draw_repair_service(ui: &mut Ui, rows: &[RepairRow], sel: usize, skill: &str, caps: u32, icon: Option<usize>, msg: &str) {
+    let v = V::new();
+    let (w, h) = (1020.0, 680.0);
+    let (x, y) = ((VIEW_W - w) * 0.5, (960.0 - h) * 0.5);
+    v.backing(ui, x - 55.0, y - 115.0, 1134.0, 910.0, BACKING, 25.0);
+    let col = amber(1.0);
+    // The headline: the title in its line, the vendor's skill and the caps under it.
+    let title = ui.own("REPAIR");
+    let tw = v.measure(ui, 6, &title);
+    let money = format!("{} {caps}", ui.own("Caps"));
+    let split = (w - 10.0 - v.measure(ui, 2, &money) - 35.0).min(860.0);
+    v.hline(ui, x, x + 50.0, y, col);
+    v.text(ui, 6, x + 70.0, y - 13.0, col, Align::Left, &title);
+    v.hline(ui, x + 90.0 + tw, x + split, y, col);
+    v.hline(ui, x + split + 10.0, x + w, y, col);
+    for fx in [x + LINE * 0.5, x + split, x + w - LINE * 0.5] {
+        v.fade(ui, fx, y, 40.0, col);
+    }
+    v.text(ui, 2, x + split - 15.0, y + 20.0, col, Align::Right, skill);
+    v.text(ui, 2, x + w - 15.0, y + 20.0, col, Align::Right, &money);
+    let (list_x, list_y, list_h) = (x + 17.0, y + 60.0, 580.0);
+    if rows.is_empty() {
+        v.text(ui, 2, x + 45.0, y + 75.0, col, Align::Left, &ui.own("No items to repair"));
+    }
+    let lines: Vec<Vec<String>> = rows.iter().map(|r| crate::dialogue::wrap(ui, 2, v.k, v.l(310.0), &r.name)).collect();
+    let heights: Vec<f32> = lines.iter().map(|l| LINE_H + PITCH * (l.len().max(1) - 1) as f32 + ROW_PAD).collect();
+    let upto: f32 = heights.iter().take(sel + 1).sum();
+    let mut top = list_y - (upto - list_h).max(0.0);
+    for (i, r) in rows.iter().enumerate() {
+        let rh = heights[i];
+        if top >= list_y - 0.5 && top + rh <= list_y + list_h + 0.5 {
+            if i == sel {
+                highlight(ui, v.x(list_x), v.y(top), v.l(443.0), v.l(rh - 1.0));
+            }
+            let c = amber(if r.quote.is_some() { 1.0 } else { DIM });
+            for (k, l) in lines[i].iter().enumerate() {
+                v.text(ui, 2, list_x + 40.0, top + ROW_PAD + PITCH * k as f32, c, Align::Left, l);
+            }
+            meter(ui, v, list_x + 370.0, top + 20.0, 60.0, 16.0, r.condition);
+        }
+        top += rh;
+    }
+    if let Some(r) = rows.get(sel) {
+        if let Some(t) = icon {
+            ui.image(t, v.x(x + 520.0), v.y(y + 30.0), v.l(330.0), v.l(330.0), [0.0, 0.0, 1.0, 1.0], col);
+        }
+        let (sx, sy) = (x + 485.0, y + 380.0);
+        let cnd = ui.own("CND");
+        let part = |ui: &mut Ui, top: f32, c: f32| {
+            v.hline(ui, sx, sx + 380.0, top, col);
+            v.fade(ui, sx + 380.0, top, 40.0, col);
+            v.text(ui, 2, sx + 10.0, top + 18.0, col, Align::Left, &cnd);
+            meter(ui, v, sx + 85.0, top + 18.0, 150.0, 20.0, c);
+            v.text(ui, 2, sx + 360.0, top + 18.0, col, Align::Right, &format!("{:.0}%", c * 100.0));
+        };
+        part(ui, sy, r.condition);
+        if let Some((to, cost)) = r.quote {
+            v.text(ui, 2, sx + 160.0, sy + 85.0, col, Align::Center, &format!("{:+.0}%", (to - r.condition) * 100.0));
+            triangle(ui, v, sx + 263.0, sy + 72.0, 40.0, 40.0, false, col);
+            part(ui, sy + 140.0, to);
+            let price = ui.phrase(&format!("{{Cost: %d caps|{cost}}}"));
+            v.text(ui, 6, sx, sy + 230.0, col, Align::Left, &price);
+        }
+        if !msg.is_empty() {
+            let at = if r.quote.is_some() { 280.0 } else { 160.0 };
+            v.text(ui, 2, sx, sy + at, col, Align::Left, &ui.phrase(msg));
+        }
+    }
+    let can = rows.get(sel).is_some_and(|r| r.quote.is_some());
+    for (k, (word, pad, on)) in [("Repair", Pad::Cross, can), ("Exit", Pad::Circle, true)].into_iter().enumerate() {
+        let word = ui.own(word);
+        button(ui, v, x + w - 10.0, y + 75.0 + 47.0 * k as f32, &word, pad, amber(if on { 1.0 } else { DIM }));
+    }
+    v.hline(ui, x, x + w, y + h, col);
+    v.fade(ui, x + LINE * 0.5, y + h, -40.0, col);
+    v.fade(ui, x + w - LINE * 0.5, y + h, -40.0, col);
+}
+
+/// A condition bar: its whole length faint, its share bright.
+#[allow(clippy::too_many_arguments)]
+fn meter(ui: &mut Ui, v: V, x: f32, y: f32, w: f32, h: f32, share: f32) {
+    v.rect(ui, x, y, w, h, [AMBER[0], AMBER[1], AMBER[2], 64.0 / 255.0]);
+    v.rect(ui, x, y, w * share.clamp(0.0, 1.0), h, amber(1.0));
 }
 
 /// The quantity prompt ("How many?") over a menu: `amount` of `most`, the meter, its

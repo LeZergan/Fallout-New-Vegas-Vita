@@ -397,7 +397,7 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
             ui.rect(260.0, 92.0, 440.0, 44.0, [0.0, 0.0, 0.0, 0.6]);
             ui.rect(260.0, 134.0, 440.0, 2.0, AMBER);
             ui.text(1, 480.0, 98.0, 1.1, AMBER, Align::Center, &format!("{text}_"));
-            let hint = c.notice.clone().map_or("(R) The Vita's keyboard".to_string(), |n| format!("{n}   (X) DONE   (R) Type again"));
+            let hint = c.notice.clone().map_or(ui.phrase("(R) {The Vita's keyboard}"), |n| ui.phrase(&format!("{n}   (X) {{Done}}   (R) {{The Vita's keyboard}}")));
             ui.text(3, 480.0, 140.0, 0.8, AMBER, Align::Center, &hint);
             // Centred, thirteen keys of 54 to a row, more of them narrower.
             let wide = keys().iter().map(|k| k.chars().count()).max().unwrap_or(1) as f32;

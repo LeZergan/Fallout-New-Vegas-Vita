@@ -769,7 +769,7 @@ pub fn draw(ui: &mut Ui, w: &HotkeyWheel, slots: &[SlotView; SLOTS], art: &Hotke
     } else if s.id.is_some() {
         s.label.clone()
     } else {
-        format!("Hotkey {} is empty", w.sel + 1)
+        format!("{} {}: {}", ui.own("Hotkey"), w.sel + 1, ui.own("None"))
     };
     let name = clip(ui, 1, 0.85, &name, 600.0);
     ui.text(1, MID.0, PANEL_Y + PANEL + 6.0, 0.85, AMBER, Align::Center, &name);
@@ -783,15 +783,15 @@ pub fn draw(ui: &mut Ui, w: &HotkeyWheel, slots: &[SlotView; SLOTS], art: &Hotke
         ui.image(p, x, y, side, side, [0.0, 0.0, 1.0, 1.0], AMBER);
     }
     if s.id.is_some() || w.sel == AMMO_SWAP {
-        ui.text(3, 152.0, 310.0, 0.8, with(0.8), Align::Center, &format!("HOTKEY {}", w.sel + 1));
+        ui.text(3, 152.0, 310.0, 0.8, with(0.8), Align::Center, &format!("{} {}", ui.own("Hotkey"), w.sel + 1));
     }
 
     // Right: the list, else the selected key's figures.
     match &w.picker {
         Some(p) => {
-            ui.text(3, LIST_X, LIST_Y - 30.0, 0.85, AMBER, Align::Left, &format!("PUT IN HOTKEY {}", p.key + 1));
+            ui.text(3, LIST_X, LIST_Y - 30.0, 0.85, AMBER, Align::Left, &format!("{} {}", ui.own("Hotkey"), p.key + 1));
             if p.rows.is_empty() {
-                ui.text(3, LIST_X, LIST_Y + 6.0, 0.8, with(0.7), Align::Left, "Nothing carried fits");
+                ui.text(3, LIST_X, LIST_Y + 6.0, 0.8, with(0.7), Align::Left, &ui.own("None"));
             }
             for (row, item) in p.rows.iter().enumerate().skip(p.top).take(ROWS) {
                 let y = LIST_Y + (row - p.top) as f32 * ROW_H;
@@ -830,7 +830,7 @@ pub fn draw(ui: &mut Ui, w: &HotkeyWheel, slots: &[SlotView; SLOTS], art: &Hotke
     }
 
     if !w.msg.is_empty() {
-        ui.text(3, MID.0, 480.0, 0.85, AMBER, Align::Center, &w.msg);
+        ui.text(3, MID.0, 480.0, 0.85, AMBER, Align::Center, &ui.phrase(&w.msg));
     }
     let hint = if w.picker.is_some() {
         "UP/DOWN) Choose   X) Put in   O) Back"
