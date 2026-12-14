@@ -489,6 +489,43 @@ impl GameLayer {
         g.combat_style(FormId(r)).map_or((1.0, 1.0), |s| s.semi_auto_delay_mult)
     }
 
+    /// How actor `r`'s combat style keeps its range and uses cover.
+    pub fn combat_tactics(&self, r: u32) -> nvv_game::tactics::Style {
+        let GameLayer::Running(g, ..) = self else { return Default::default() };
+        g.combat_style(FormId(r)).map_or_else(Default::default, |s| nvv_game::tactics::Style {
+            range_mult: s.range_mult,
+            cover_radius: s.cover_search_radius,
+            cover_chance: s.take_cover_chance,
+            wait: s.wait_timer,
+            wait_to_fire: s.wait_to_fire_timer,
+            fire: s.fire_timer,
+        })
+    }
+
+    /// How actor `r`'s combat style times its blows with `weapon` (None: its body).
+    pub fn melee_style(&mut self, r: u32, weapon: Option<u32>) -> nvv_game::tactics::MeleeStyle {
+        use fnv_game::combat_style::{melee_attack_chance, Opponent};
+        let unarmed = weapon.is_none_or(|w| self.is_unarmed(w));
+        let GameLayer::Running(g, ..) = self else { return Default::default() };
+        let Some(style) = g.combat_style(FormId(r)) else { return Default::default() };
+        let code = if unarmed { fnv_game::actor_values::UNARMED } else { fnv_game::actor_values::MELEE_WEAPONS };
+        let skill = g.actor_value_now(FormId(r), code) as f32;
+        let chance = |attacking, blocking| melee_attack_chance(&style, skill, weapon.is_none(), Opponent { attacking, blocking, ..Default::default() });
+        nvv_game::tactics::MeleeStyle {
+            attack: [false, true].map(|a| [false, true].map(|b| chance(a, b))),
+            hold: style.hold_timer,
+        }
+    }
+
+    /// Weapon `weapon`'s ranges, its projectile's and its explosion's.
+    pub fn weapon_reach(&self, weapon: u32) -> nvv_game::tactics::Reach {
+        let (Some(cd), Some(s)) = (data(), self.weapon_stats(weapon)) else { return Default::default() };
+        let chain = cd.forms.chain(FormId(weapon), None);
+        let projectile = chain.as_ref().and_then(|c| c.projectile).and_then(|p| cd.forms.projectiles.get(&p));
+        let blast = chain.as_ref().and_then(|c| c.explosion).and_then(|e| cd.forms.explosions.get(&e));
+        nvv_game::tactics::Reach { min: s.min_range, max: s.max_range, projectile: projectile.map_or(0.0, |p| p.range), blast: blast.map_or(0.0, |e| e.radius), fixed: s.has_flag("Range - Fixed") }
+    }
+
     pub fn vats_attack_cost(&mut self, weapon: u32, base: f32) -> f32 {
         use fnv_combat::damage::PerkHooks;
         let Some(g) = self.game_mut() else { return base };

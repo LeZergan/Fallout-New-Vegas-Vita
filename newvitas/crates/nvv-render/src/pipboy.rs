@@ -8,7 +8,7 @@
 //! draws the 1024 × 768 canvas into, over the part of the texture the glass's coordinates use
 //! (u 0..0.753, v 0..0.762 [observed: the glass shape's texture coordinates]).
 //!
-//! `ui/pipboy.txt` (made with the bake in `fly.rs`) holds where the glass and the three
+//! [`GAME_LAYOUT`] (or `ui/pipboy.txt`, made with the bake in `fly.rs`) holds where the glass and the three
 //! buttons are on the 960 × 544 screen in the held pose, for touch and the button glow.
 
 use crate::actors::{ActorSet, ActorState, Clip};
@@ -39,6 +39,10 @@ fn zoomed(x: f32, y: f32) -> (f32, f32) {
 /// The glass's texture coordinates reach this far.
 const SCREEN_UV: (f32, f32) = (0.753, 0.762);
 const FOV_43: f32 = 47.0;
+
+/// Where they are on the game's own Pip-Boy (measured with the bake). No cook step writes
+/// `ui/pipboy.txt`; a file put there, for another Pip-Boy, goes before this.
+const GAME_LAYOUT: Layout = Layout { glass: [295.0, 55.0, 761.0, 409.0], buttons: [(465.0, 437.0), (530.0, 437.0), (594.0, 437.0)] };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
@@ -100,7 +104,7 @@ impl PipBoyRig {
     pub fn load(r: &mut Renderer, dir: &Path) -> Result<PipBoyRig, String> {
         let text = std::fs::read_to_string(dir.join("actors").join("pipboy.txt")).map_err(|e| format!("actors/pipboy.txt (nvv-actors --pipboy): {e}"))?;
         let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string())).ok_or(format!("pipboy.txt: no {k}"));
-        let mut layout = std::fs::read_to_string(dir.join("ui").join("pipboy.txt")).ok().and_then(|t| Layout::parse(&t)).ok_or("ui/pipboy.txt missing or wrong")?;
+        let mut layout = std::fs::read_to_string(dir.join("ui").join("pipboy.txt")).ok().and_then(|t| Layout::parse(&t)).unwrap_or(GAME_LAYOUT);
         // Where the glass and the buttons are once zoomed.
         let (x0, y0) = zoomed(layout.glass[0], layout.glass[1]);
         let (x1, y1) = zoomed(layout.glass[2], layout.glass[3]);

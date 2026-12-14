@@ -43,6 +43,8 @@ pub struct Part {
     /// Archive path of the diffuse texture (`textures\...dds`).
     pub texture: Option<String>,
     pub alpha: Option<Alpha>,
+    /// Drawn from both sides ([`two_sided`]).
+    pub two_sided: bool,
     /// BSSegmentedTriShape segments as triangle ranges (object LOD blocks: one cell each).
     pub segments: Option<Vec<std::ops::Range<usize>>>,
 }
@@ -191,6 +193,16 @@ pub(crate) fn material_lit(dec: &Decoded, shape: &Struct) -> (Option<String>, Op
     (texture, alpha, unlit)
 }
 
+/// Whether the original draws both sides of a shape: its NiStencilProperty's draw mode is 3,
+/// DRAW_BOTH (bits 10-11 of its flags); without one, back faces are culled [documented:
+/// nif.xml StencilDrawMode; NVForever fnv-pbr `stencil_double_sided`].
+pub fn two_sided(dec: &Decoded, shape: &Struct) -> bool {
+    shape.refs("properties").unwrap_or(&[]).iter().any(|&p| {
+        dec.is_a(p as usize, "NiStencilProperty")
+            && dec.get(p).and_then(|s| s.int("draw_mode").or_else(|| s.int("flags").map(|f| f >> 10))).is_some_and(|m| m & 3 == 3)
+    })
+}
+
 /// Helper geometry the game does not draw: a shape whose properties hold neither a shader
 /// property nor a texture (bone display boxes, collision proxies, a Securitron screen's
 /// root strip that stuck out of Victor's face) [observed: NVForever nif.md "Helper geometry
@@ -309,7 +321,7 @@ pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
         } else {
             None
         };
-        model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, segments });
+        model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, two_sided: two_sided(&dec, shape), segments });
     }
     if model.parts.is_empty() {
         model.min = [0.0; 3];

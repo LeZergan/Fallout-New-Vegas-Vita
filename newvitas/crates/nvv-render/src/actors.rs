@@ -316,6 +316,8 @@ pub struct ActorStats {
 
 pub struct ActorSet {
     dir: PathBuf,
+    /// The interiors' lamps by cell: what moves in a room is lit by them ([`crate::lamps`]).
+    pub lamps: HashMap<u32, Vec<crate::lamps::Lamp>>,
     /// Each actor's walk clip (`actors/walk.txt`), when cooked.
     pub walk: Vec<Option<String>>,
     /// Actors not in the world now (disabled by the game's scripts): not drawn, shot or
@@ -470,6 +472,7 @@ impl ActorSet {
             .collect();
         Some(Ok(ActorSet {
             dir: dir.to_path_buf(),
+            lamps: crate::lamps::read(dir),
             placed,
             walk,
             hidden,
@@ -523,6 +526,7 @@ impl ActorSet {
         let (clip_tx, clip_rx) = channel();
         Ok(ActorSet {
             dir: dir.to_path_buf(),
+            lamps: HashMap::new(),
             placed: Vec::new(),
             walk: Vec::new(),
             hidden: Default::default(),
@@ -1216,9 +1220,16 @@ impl ActorSet {
             return;
         }
         let mut drew_any = false;
+        let lamps = match place {
+            Place::Interior(cell) => self.lamps.remove(&cell).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let room_light = light;
         for i in near {
             let p = self.placed[i].clone();
             let st = self.states[i];
+            // Lit at the chest.
+            let light = &crate::lamps::lit(room_light, &lamps, st.pos + Vec3::Z * 80.0 * p.scale);
             let (Some(sk), Some(m)) = (self.skeleton(&p.skeleton), self.model(r, &p.model, spawn)) else { continue };
             // In layers: each layer's model (all in before it is drawn so), and the skins.
             let layered: Option<(Vec<Rc<ModelRt>>, [Option<usize>; 2], Vec<Option<[f32; 3]>>)> = self.layers.get(&i).cloned().and_then(|l| {
@@ -1394,6 +1405,7 @@ impl ActorSet {
                 unsafe { begin(r) };
                 drew_any = true;
             }
+            let light = &crate::lamps::lit(room_light, &lamps, o.world.transform_point3(m.center));
             self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, None) };
         }
         // The loose objects: within their distance (a small one nearer) and the view.
@@ -1416,6 +1428,7 @@ impl ActorSet {
                 unsafe { begin(r) };
                 drew_any = true;
             }
+            let light = &crate::lamps::lit(room_light, &lamps, o.world.transform_point3(m.center));
             self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, None) };
         }
         self.loose = loose;
@@ -1458,7 +1471,11 @@ impl ActorSet {
                 unsafe { begin(r) };
                 drew_any = true;
             }
+            let light = &crate::lamps::lit(room_light, &lamps, o.world.transform_point3(m.center));
             self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &pal, viewproj, &o.world, camera, light, None, None) };
+        }
+        if let (Place::Interior(cell), false) = (place, lamps.is_empty()) {
+            self.lamps.insert(cell, lamps);
         }
         self.animated = animated;
         if drew_any {

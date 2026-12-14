@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Builds out/newvitas.vpk with cargo and the VitaSDK alone (no WSL, no cargo-vita).
+
+Usage: python tools/build_vpk.py [--sdk <VitaSDK folder>] [--vitagl <folder of libvitaGL.a>]
+       [--thin] [--jobs N] [--cargo-prefix "<words>"]
+
+The same steps as build-vpk.sh: the ELF, kept unstripped in out/ for crash dumps, then
+strip, vita-elf-create, vita-make-fself, vita-mksfoex and vita-pack-vpk. `--thin` links with
+thin LTO (minutes faster, for trying things out). The SDK is $VITASDK unless named.
+"""
+import argparse
+import os
+import pathlib
+import shlex
+import shutil
+import subprocess
+import sys
+
+TARGET = "armv7-sony-vita-newlibeabihf"
+TITLE_ID, TITLE = "NVTS00001", "New Vitas"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sdk", default=os.environ.get("VITASDK"))
+    ap.add_argument("--vitagl", help="folder of the libvitaGL.a to link (build_vitagl.sh) instead of the SDK's")
+    ap.add_argument("--thin", action="store_true")
+    ap.add_argument("--features", default="", help="cargo features (devscript: scripted test runs)")
+    ap.add_argument("--jobs", type=int, default=0)
+    ap.add_argument("--cargo-prefix", default="", help="words put before `cargo` (a build lock)")
+    a = ap.parse_args()
+    if not a.sdk:
+        ap.error("name the VitaSDK with --sdk or $VITASDK")
+    sdk = pathlib.Path(a.sdk).resolve()
+    here = pathlib.Path(__file__).resolve().parent.parent
+    out = here / "out"
+    out.mkdir(exist_ok=True)
+    env = dict(os.environ, VITASDK=sdk.as_posix(), PATH=f"{sdk / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    env["CARGO_PROFILE_RELEASE_LTO"] = "thin" if a.thin else "fat"
+    if a.vitagl:
+        env["NVV_VITAGL"] = pathlib.Path(a.vitagl).resolve().as_posix()
+    if a.thin:
+        env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "16"
+    env.setdefault("TARGET_CC", "arm-vita-eabi-gcc")
+    env.setdefault("TARGET_CXX", "arm-vita-eabi-g++")
+
+    def run(*cmd, cwd=here):
+        print("+", " ".join(str(c) for c in cmd), flush=True)
+        subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, check=True)
+
+    def tool(name):
+        found = shutil.which(name, path=env["PATH"])
+        if not found:
+            sys.exit(f"{name} is not in {sdk / 'bin'}")
+        return found
+
+    schemas = here / "static" / "schemas" / "nif"
+    schemas.mkdir(parents=True, exist_ok=True)
+    for f in (here.parent / "nvforever" / "schemas" / "nif").glob("*.json"):
+        shutil.copy2(f, schemas / f.name)
+    run(sys.executable, "tools/build_livearea.py", "static")
+
+    cargo = [*shlex.split(a.cargo_prefix), "cargo", "+nightly", "build", "--release", "-p", "newvitas",
+             "--manifest-path", here / "Cargo.toml", "--target", TARGET, "-Z", "build-std=std,panic_unwind"]
+    if a.features:
+        cargo += ["--features", a.features]
+    if a.jobs:
+        cargo += ["-j", a.jobs]
+    run(*cargo, cwd=os.getcwd())
+    target = pathlib.Path(env.get("CARGO_TARGET_DIR", here / "target")) / TARGET / "release"
+    built = next((p for p in (target / "newvitas.elf", target / "newvitas") if p.exists()), None)
+    if built is None:
+        sys.exit(f"no newvitas.elf in {target}")
+    whole, elf, velf, eboot, sfo, vpk = (out / n for n in ("newvitas.unstripped.elf", "newvitas.elf", "newvitas.velf", "eboot.bin", "param.sfo", "newvitas.vpk"))
+    shutil.copy2(built, whole)
+    run(tool("arm-vita-eabi-strip"), "-g", whole, "-o", elf)
+    run(tool("vita-elf-create"), elf, velf)
+    run(tool("vita-make-fself"), velf, eboot)
+    # ATTRIBUTE2=12: the extended memory mode, as cargo-vita sets it.
+    run(tool("vita-mksfoex"), "-d", "ATTRIBUTE2=12", "-s", f"TITLE_ID={TITLE_ID}", TITLE, sfo)
+    pack = [tool("vita-pack-vpk"), "-s", sfo, "-b", eboot]
+    static = here / "static"
+    for f in sorted(p for p in static.rglob("*") if p.is_file()):
+        pack += ["--add", f"{f.relative_to(here).as_posix()}={f.relative_to(static).as_posix()}"]
+    run(*pack, vpk)
+    for f in (elf, velf, sfo):
+        f.unlink()
+    print(f"{vpk}: {vpk.stat().st_size / 1048576:.1f} MiB")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

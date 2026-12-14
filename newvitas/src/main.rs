@@ -4,6 +4,8 @@
 mod audio;
 mod config;
 mod cpu;
+#[cfg(feature = "devscript")]
+mod devscript;
 mod formats;
 mod gameachievements;
 mod gamequestevents;
@@ -210,6 +212,8 @@ fn main() {
     let motion = input::Motion::start();
     let mut ds4 = input::Ds4::default();
     let mut touching = false;
+    #[cfg(feature = "devscript")]
+    let mut script = devscript::Script::read();
     // A finger on the rear pad since when (µs) and where it went down: a tap is a short
     // touch that hardly moved (the fingers holding the Vita rest on the pad: V.A.T.S. came
     // and went with them, observed 2026-11-28).
@@ -235,6 +239,12 @@ fn main() {
             pad.ly = 128;
             pad.rx = 128;
             pad.ry = 128;
+        }
+        #[cfg(feature = "devscript")]
+        if let Some(s) = script.as_mut() {
+            if !s.step(&mut pad, world.as_mut(), (interval as f32 / 1e6).min(0.1)) {
+                break;
+            }
         }
         let quit = world.as_ref().is_some_and(|w| w.quit_requested());
         // START is the game's pause menu (`World::pause_frame`); QUIT there ends the run.
@@ -296,6 +306,10 @@ fn main() {
         }
         let cpu = now_us() - start;
         jobs::add_main_busy(cpu);
+        #[cfg(feature = "devscript")]
+        if let Some(s) = script.as_mut() {
+            s.drawn();
+        }
         gfx::present();
 
         if frame > 1 {

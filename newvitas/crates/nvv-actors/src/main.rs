@@ -75,22 +75,70 @@ fn pose_of(t: &fnv_nif::scene::Transform) -> Pose {
     Pose { t: t.translation, q: quat(&t.rotation), s: t.scale }
 }
 
+/// The file a model of `key` is cooked into.
+fn model_name(key: &str) -> String {
+    format!("{}.nvm", short_hash(key))
+}
+
 pub(crate) fn short_hash(key: &str) -> String {
     nvv_cook::hash_name(key).trim_end_matches(".dds").to_string()
 }
 
 mod creature_attacks;
 
+/// `outfits.txt` with the models of `empty` as `-`, and without the people whose head is one.
+fn without_models(outfits: &str, empty: &HashSet<String>) -> String {
+    let mut gone = HashSet::new();
+    let mut text = String::new();
+    for line in outfits.lines() {
+        let f: Vec<&str> = line.split(' ').map(|w| if empty.contains(w) { "-" } else { w }).collect();
+        if f[0] == "npc" && f.get(2) == Some(&"-") {
+            gone.insert(f[1]);
+        }
+        if !f.get(1).is_some_and(|r| gone.contains(r)) {
+            text += &f.join(" ");
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// A cooked model in memory.
+struct Model {
+    file: ModelFile,
+    /// The body part of each triangle of each batch.
+    parts: Vec<Vec<u16>>,
+    /// Head parts with face morphs: (batch, first vertex, vertex count, morph set).
+    face_parts: Vec<(usize, usize, usize, String)>,
+}
+
+/// The positions of a model's vertices, batch after batch.
+pub(crate) fn positions(m: &ModelFile) -> Vec<f32> {
+    let vertices = m.batches.iter().flat_map(|b| b.vertices.chunks_exact(fmt::VERTEX_BYTES));
+    vertices.flat_map(|v| [0, 4, 8].map(|k| f32::from_le_bytes(v[k..k + 4].try_into().unwrap()))).collect()
+}
+
+/// A model to bake later.
+struct Job {
+    key: String,
+    skeleton: String,
+    parts: Vec<PartSpec>,
+    hat: bool,
+    skin: Option<Skin>,
+}
+
 struct Out {
     dir: PathBuf,
     vfs: nvv_cook::Vfs,
-    schema: fnv_nif::schema::Schema,
+    schema: std::sync::Arc<fnv_nif::schema::Schema>,
     skeletons: HashMap<String, Option<(String, Skeleton)>>,
     models: HashMap<String, Option<String>>,
     anims: HashMap<String, Option<String>>,
     /// A cooked clip's length and text keys (seconds from its start), by cooked name.
     clip_keys: HashMap<String, (f32, Vec<(f32, String)>)>,
     textures: HashMap<String, Option<String>>,
+    /// The size each is to be kept at (`nvv_cooked::wanted`), written when this goes.
+    wanted: HashMap<String, u32>,
     stats: BTreeMap<&'static str, usize>,
     /// Shapes with these textures are left out of models (the Pip-Boy's screen glow).
     skip_textures: Vec<String>,
@@ -103,9 +151,148 @@ struct Out {
     face_sets: HashMap<String, Option<String>>,
     /// `actors/faces.txt`: where the head parts lie in the cooked models.
     face_lines: Vec<String>,
+    /// Set in the workers of [`Out::on_helpers`]: the files they read lately, by path.
+    kept: Option<HashMap<String, Option<std::sync::Arc<Vec<u8>>>>>,
+    /// Those workers, kept for the next call.
+    helpers: Vec<Out>,
+    /// Such a worker that only measures ([`Out::positions_of`]) and cooks no face morphs.
+    measuring: bool,
+    /// Set (to the skeleton's path) while models are only listed for [`Out::bake_queue`].
+    defer: Option<String>,
+    queue: Vec<Job>,
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        nvv_cooked::wanted::add(&self.dir, &self.wanted).expect("the textures' sizes");
+    }
 }
 
 impl Out {
+    fn new(dir: PathBuf, vfs: nvv_cook::Vfs, schema: impl Into<std::sync::Arc<fnv_nif::schema::Schema>>) -> Out {
+        Out {
+            dir,
+            vfs,
+            schema: schema.into(),
+            skeletons: HashMap::new(),
+            models: HashMap::new(),
+            anims: HashMap::new(),
+            clip_keys: HashMap::new(),
+            textures: HashMap::new(),
+            wanted: HashMap::new(),
+            stats: BTreeMap::new(),
+            skip_textures: Vec::new(),
+            keep_textures: Vec::new(),
+            texture_swap: None,
+            face_sets: HashMap::new(),
+            face_lines: Vec::new(),
+            kept: None,
+            helpers: Vec::new(),
+            measuring: false,
+            defer: None,
+            queue: Vec::new(),
+        }
+    }
+
+    /// A model part's file.
+    fn part_file(&mut self, path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+        let Some(kept) = self.kept.as_mut() else { return self.vfs.read(path).map(std::sync::Arc::new) };
+        if let Some(b) = kept.get(path) {
+            return b.clone();
+        }
+        if kept.len() >= 128 {
+            kept.clear();
+        }
+        let b = self.vfs.read(path).map(std::sync::Arc::new);
+        kept.insert(path.to_string(), b.clone());
+        b
+    }
+
+    /// Runs `job` on every item on many threads, each with an `Out` of its own; the results
+    /// in the items' order.
+    fn on_helpers<T: Sync, R: Send>(&mut self, items: &[T], job: impl Fn(&mut Out, &T) -> R + Sync) -> Vec<R> {
+        let n = nvv_cook::shared::threads().min(items.len());
+        while self.helpers.len() < n {
+            self.helpers.push(Out::new(self.dir.clone(), self.vfs.reopen(), self.schema.clone()));
+        }
+        let mut helpers = std::mem::take(&mut self.helpers);
+        for h in &mut helpers[..n] {
+            h.textures.clone_from(&self.textures);
+            h.skip_textures.clone_from(&self.skip_textures);
+            h.keep_textures.clone_from(&self.keep_textures);
+            h.texture_swap.clone_from(&self.texture_swap);
+            h.kept = Some(HashMap::new());
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
+            let running: Vec<_> = helpers[..n]
+                .iter_mut()
+                .map(|h| {
+                    let (next, job) = (&next, &job);
+                    s.spawn(move || {
+                        let mut mine = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(item) = items.get(i) else { return mine };
+                            mine.push((i, job(h, item)));
+                        }
+                    })
+                })
+                .collect();
+            running.into_iter().flat_map(|r| r.join().expect("cook worker")).collect()
+        });
+        self.helpers = helpers;
+        done.sort_by_key(|(i, _)| *i);
+        done.into_iter().map(|(_, r)| r).collect()
+    }
+
+    /// The vertex positions (x, y, z, batch after batch) [`Out::model`] would cook for each
+    /// of `looks`, in their order, without writing a model. The creator compares hundreds of
+    /// shapes of each face this way.
+    pub(crate) fn positions_of(&mut self, sk: &Skeleton, hat: bool, looks: &[(Vec<PartSpec>, Skin)]) -> Vec<Option<Vec<f32>>> {
+        self.on_helpers(looks, |h, (parts, skin)| {
+            h.measuring = true;
+            let shapes = h.shapes(sk, parts, hat, Some(skin));
+            let at = shapes.map(|s| positions(&h.model_file(sk, &s).file));
+            h.measuring = false;
+            at
+        })
+    }
+
+    /// Bakes the models listed while `defer` was set. Their names were given out already;
+    /// the ones that had nothing to draw come back.
+    fn bake_queue(&mut self) -> HashSet<String> {
+        self.defer = None;
+        let jobs = std::mem::take(&mut self.queue);
+        let skeletons = std::mem::take(&mut self.skeletons);
+        let baked = self.on_helpers(&jobs, |h, j| {
+            let sk = skeletons.get(&j.skeleton).and_then(|s| s.as_ref())?;
+            let name = match h.shapes(&sk.1, &j.parts, j.hat, j.skin.as_ref()) {
+                Some(shapes) => h.write_model(&j.key, &sk.1, &shapes),
+                None => None,
+            };
+            name.map(|_| std::mem::take(&mut h.face_lines))
+        });
+        self.skeletons = skeletons;
+        for h in &mut self.helpers {
+            for (k, n) in std::mem::take(&mut h.stats) {
+                *self.stats.entry(k).or_default() += n;
+            }
+            self.textures.extend(h.textures.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        let mut empty = HashSet::new();
+        for (j, lines) in jobs.iter().zip(baked) {
+            match lines {
+                Some(l) => self.face_lines.extend(l),
+                None => {
+                    self.models.insert(j.key.clone(), None);
+                    empty.insert(model_name(&j.key));
+                }
+            }
+        }
+        empty
+    }
+
     /// When the weapon reaches the hand in equip clip `clip` (its `Attach` key, else its
     /// first `prn:` key naming the right hand, else its start) or leaves it in unequip clip
     /// `clip` (its `Detach` key, else its first `prn:` key naming another bone, else its
@@ -188,8 +375,9 @@ impl Out {
         // The ending's slides (`textures\interface\...`) fill the screen: whole too.
         let slide = lower.contains("\\interface\\");
         let skip = if lower.contains("pipboy3000") || screen || slide { 0 } else { SKIP_MIPS };
-        let name = bytes.and_then(|b| nvv_cook::strip_mips(&b, skip)).and_then(|out| {
+        let name = bytes.and_then(|b| nvv_cook::whole_texture(&b)).and_then(|(out, side)| {
             let name = nvv_cook::hash_name(path);
+            self.wanted.insert(name.clone(), side >> skip);
             let p = nvv_cooked::texture_path(&self.dir, &name);
             std::fs::create_dir_all(p.parent()?).ok()?;
             std::fs::write(p, out).ok()?;
@@ -361,10 +549,27 @@ impl Out {
         if let Some(m) = self.models.get(key) {
             return m.clone();
         }
+        if let Some(skeleton) = &self.defer {
+            let name = model_name(key);
+            self.queue.push(Job { key: key.to_string(), skeleton: skeleton.clone(), parts: parts.to_vec(), hat, skin: skin.cloned() });
+            self.models.insert(key.to_string(), Some(name.clone()));
+            return Some(name);
+        }
+        match self.shapes(sk, parts, hat, skin) {
+            Some(shapes) => self.write_model(key, sk, &shapes),
+            None => {
+                self.models.insert(key.to_string(), None);
+                None
+            }
+        }
+    }
+
+    /// The shapes of one appearance in the skeleton's bind pose; None when nothing is left.
+    fn shapes(&mut self, sk: &Skeleton, parts: &[PartSpec], hat: bool, skin: Option<&Skin>) -> Option<Vec<ActorShape>> {
         let mut shapes: Vec<ActorShape> = Vec::new();
         let face = skin.and_then(|s| s.shape.clone());
         for PartSpec { model, texture, tint, skin_mul, filter } in parts {
-            let Some(bytes) = self.vfs.read(model) else {
+            let Some(bytes) = self.part_file(model) else {
                 self.bump("part models missing");
                 continue;
             };
@@ -473,15 +678,30 @@ impl Out {
         if !self.keep_textures.is_empty() {
             shapes.retain(|s| s.texture.as_deref().is_some_and(|t| self.keep_textures.iter().any(|k| t.ends_with(k.as_str()))));
         }
-        if shapes.is_empty() {
-            self.models.insert(key.to_string(), None);
-            return None;
-        }
-        self.write_model(key, sk, &shapes)
+        (!shapes.is_empty()).then_some(shapes)
     }
 
     /// Writes the model of `shapes` (bound to `sk`'s bones) as `actors/models/<hash of key>.nvm`.
     pub(crate) fn write_model(&mut self, key: &str, sk: &Skeleton, shapes: &[ActorShape]) -> Option<String> {
+        let Model { file, parts, face_parts } = self.model_file(sk, shapes);
+        let name = model_name(key);
+        for (b, first, n, set) in face_parts {
+            self.face_lines.push(format!("{name} {b} {first} {n} {set}"));
+        }
+        self.write("models", &name, &file.to_packed());
+        // The sidecar: only where something can go (a skinned body: partitions seen).
+        if parts.iter().any(|b| b.iter().any(|&p| p != fmt::NO_PART)) {
+            let stem = name.trim_end_matches(".nvm");
+            self.write("parts", &format!("{stem}.nvp"), &nvv_cooked::actors::PartsFile { batches: parts }.to_packed());
+            self.bump("models with body parts");
+        }
+        self.bump("models");
+        self.models.insert(key.to_string(), Some(name.clone()));
+        Some(name)
+    }
+
+    /// The model of `shapes`, in memory.
+    fn model_file(&mut self, sk: &Skeleton, shapes: &[ActorShape]) -> Model {
         // Palette: the skeleton bones the shapes use.
         let mut palette: Vec<u16> = Vec::new();
         let mut slot: HashMap<u16, u8> = HashMap::new();
@@ -543,7 +763,7 @@ impl Out {
                     file.batches.len() - 1
                 }
             };
-            if !s.source.is_empty() && !s.cap {
+            if !s.source.is_empty() && !s.cap && !self.measuring {
                 let first = file.batches[i].vertices.len() / fmt::VERTEX_BYTES;
                 if let Some(set) = faces::morph_set(self, &s.source, &s.name, n, sk) {
                     face_parts.push((i, first, n, set));
@@ -601,20 +821,7 @@ impl Out {
         if overflow > 0 {
             self.bump("models past the 64-bone palette (weights moved to an ancestor)");
         }
-        let name = format!("{}.nvm", short_hash(key));
-        for (b, first, n, set) in face_parts {
-            self.face_lines.push(format!("{name} {b} {first} {n} {set}"));
-        }
-        self.write("models", &name, &file.to_packed());
-        // The sidecar: only where something can go (a skinned body: partitions seen).
-        if parts.iter().any(|b| b.iter().any(|&p| p != fmt::NO_PART)) {
-            let stem = name.trim_end_matches(".nvm");
-            self.write("parts", &format!("{stem}.nvp"), &nvv_cooked::actors::PartsFile { batches: parts }.to_packed());
-            self.bump("models with body parts");
-        }
-        self.bump("models");
-        self.models.insert(key.to_string(), Some(name.clone()));
-        Some(name)
+        Model { file, parts, face_parts }
     }
 }
 
@@ -709,6 +916,7 @@ pub(crate) fn face_texture(out: &mut Out, head_model: &str, base: &str, fgts: &[
 }
 
 /// One part of an appearance to cook.
+#[derive(Clone)]
 pub(crate) struct PartSpec {
     pub(crate) model: String,
     /// Replaces the diffuse texture of every shape (race parts, hair, eyes).
@@ -1094,22 +1302,7 @@ fn main() {
     let out_dir = PathBuf::from(&args[3]);
     let names: Vec<&str> = args[4..].iter().map(|s| s.as_str()).collect();
     if creature_attacks_only {
-        let mut out = Out {
-            dir: out_dir,
-            vfs: nvv_cook::Vfs::open(&data, &names),
-            schema: nif_schema,
-            skeletons: HashMap::new(),
-            models: HashMap::new(),
-            anims: HashMap::new(),
-            clip_keys: HashMap::new(),
-            textures: HashMap::new(),
-            stats: BTreeMap::new(),
-            skip_textures: Vec::new(),
-            keep_textures: Vec::new(),
-            texture_swap: None,
-            face_sets: HashMap::new(),
-            face_lines: Vec::new(),
-        };
+        let mut out = Out::new(out_dir, nvv_cook::Vfs::open(&data, &names), nif_schema);
         let (rigs, clips) = creature_attacks::cook(&mut out).expect("creature attack clips");
         println!("creature attacks: {clips} clips with a Hit key on {rigs} skeletons");
         return;
@@ -1138,43 +1331,13 @@ fn main() {
         return;
     }
     if weatherfx_only {
-        let mut out = Out {
-            dir: out_dir.clone(),
-            vfs: nvv_cook::Vfs::open(&data, &names),
-            schema: nif_schema,
-            skeletons: HashMap::new(),
-            models: HashMap::new(),
-            anims: HashMap::new(),
-            clip_keys: HashMap::new(),
-            textures: HashMap::new(),
-            stats: BTreeMap::new(),
-            skip_textures: Vec::new(),
-            keep_textures: Vec::new(),
-            texture_swap: None,
-            face_sets: HashMap::new(),
-            face_lines: Vec::new(),
-        };
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
         println!("{}", weatherfx::cook(&lo, &schema, &mut out));
         return;
     }
     if soun_only {
         // The sounds scripts play: `sound/script_sounds.txt` and their files.
-        let mut out = Out {
-            dir: out_dir.clone(),
-            vfs: nvv_cook::Vfs::open(&data, &names),
-            schema: nif_schema,
-            skeletons: HashMap::new(),
-            models: HashMap::new(),
-            anims: HashMap::new(),
-            clip_keys: HashMap::new(),
-            textures: HashMap::new(),
-            stats: BTreeMap::new(),
-            skip_textures: Vec::new(),
-            keep_textures: Vec::new(),
-            texture_swap: None,
-            face_sets: HashMap::new(),
-            face_lines: Vec::new(),
-        };
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
         let t = Instant::now();
         println!("{} in {:.1} s", scriptsounds::cook(&lo, &mut out), t.elapsed().as_secs_f32());
         return;
@@ -1182,22 +1345,7 @@ fn main() {
     if idles_only {
         // The idle tree's clips (IDLE records) for what the game asks actors to play:
         // `actors/idles.txt` and the clips in `actors/anims`.
-        let mut out = Out {
-            dir: out_dir.clone(),
-            vfs: nvv_cook::Vfs::open(&data, &names),
-            schema: nif_schema,
-            skeletons: HashMap::new(),
-            models: HashMap::new(),
-            anims: HashMap::new(),
-            clip_keys: HashMap::new(),
-            textures: HashMap::new(),
-            stats: BTreeMap::new(),
-            skip_textures: Vec::new(),
-            keep_textures: Vec::new(),
-            texture_swap: None,
-            face_sets: HashMap::new(),
-            face_lines: Vec::new(),
-        };
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
         let t = Instant::now();
         println!("{} in {:.1} s; {:?}", idles::cook(&lo, &schema, &mut out), t.elapsed().as_secs_f32(), out.stats);
         return;
@@ -1205,22 +1353,7 @@ fn main() {
     if pipboy_only {
         // The Pip-Boy on the player's arm, for baking the open Pip-Boy's picture: the
         // first-person skeleton, the arm model, its raising clip (`pipboy.kf`).
-        let mut out = Out {
-            dir: out_dir.clone(),
-            vfs: nvv_cook::Vfs::open(&data, &names),
-            schema: nif_schema,
-            skeletons: HashMap::new(),
-            models: HashMap::new(),
-            anims: HashMap::new(),
-            clip_keys: HashMap::new(),
-            textures: HashMap::new(),
-            stats: BTreeMap::new(),
-            skip_textures: Vec::new(),
-            keep_textures: Vec::new(),
-            texture_swap: None,
-            face_sets: HashMap::new(),
-            face_lines: Vec::new(),
-        };
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
         let skel = "meshes\\characters\\_1stperson\\skeleton.nif";
         let Some((skel_name, sk)) = out.skeleton(skel) else {
             eprintln!("pipboy: no {skel}");
@@ -1295,22 +1428,7 @@ fn main() {
         return;
     }
     if footsteps_only {
-        let mut out = Out {
-            dir: out_dir.clone(),
-            vfs: nvv_cook::Vfs::open(&data, &names),
-            schema: nif_schema,
-            skeletons: HashMap::new(),
-            models: HashMap::new(),
-            anims: HashMap::new(),
-            clip_keys: HashMap::new(),
-            textures: HashMap::new(),
-            stats: BTreeMap::new(),
-            skip_textures: Vec::new(),
-            keep_textures: Vec::new(),
-            texture_swap: None,
-            face_sets: HashMap::new(),
-            face_lines: Vec::new(),
-        };
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
         let listing = out.vfs.list("sound\\fx\\");
         match footsteps::cook(&lo, &mut out, &listing) {
             Ok(t) => print!("{t}"),
@@ -1322,22 +1440,7 @@ fn main() {
         return;
     }
     if let Some(edid) = weapon {
-        let mut out = Out {
-            dir: out_dir.clone(),
-            vfs: nvv_cook::Vfs::open(&data, &names),
-            schema: nif_schema,
-            skeletons: HashMap::new(),
-            models: HashMap::new(),
-            anims: HashMap::new(),
-            clip_keys: HashMap::new(),
-            textures: HashMap::new(),
-            stats: BTreeMap::new(),
-            skip_textures: Vec::new(),
-            keep_textures: Vec::new(),
-            texture_swap: None,
-            face_sets: HashMap::new(),
-            face_lines: Vec::new(),
-        };
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
         let listing = out.vfs.list("sound\\fx\\");
         match weapon::cook(&lo, &schema, &mut out, &edid, &listing) {
             Ok(t) => print!("{t}"),
@@ -1352,22 +1455,7 @@ fn main() {
         // Every weapon the player can hold: the 9mm pistol and the guns the hostile actors
         // carry (`actors/arms.txt`), each into `weapon/<id>.txt` (its numbers, model, sounds
         // and the player's clips for it), listed in `weapon/list.txt`.
-        let mut out = Out {
-            dir: out_dir.clone(),
-            vfs: nvv_cook::Vfs::open(&data, &names),
-            schema: nif_schema,
-            skeletons: HashMap::new(),
-            models: HashMap::new(),
-            anims: HashMap::new(),
-            clip_keys: HashMap::new(),
-            textures: HashMap::new(),
-            stats: BTreeMap::new(),
-            skip_textures: Vec::new(),
-            keep_textures: Vec::new(),
-            texture_swap: None,
-            face_sets: HashMap::new(),
-            face_lines: Vec::new(),
-        };
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
         let combat = fnv_combat::CombatForms::build(&lo, &schema);
         if scopes_only {
             print!("{}", scopes::cook(&combat, &mut out));
@@ -1566,22 +1654,7 @@ fn main() {
         .map(|d| d.interiors.iter().map(|i| i.cell).collect())
         .unwrap_or_default();
 
-    let mut out = Out {
-        dir: out_dir.clone(),
-        vfs: nvv_cook::Vfs::open(&data, &names),
-        schema: nif_schema,
-        skeletons: HashMap::new(),
-        models: HashMap::new(),
-        anims: HashMap::new(),
-        clip_keys: HashMap::new(),
-        textures: HashMap::new(),
-        stats: BTreeMap::new(),
-        skip_textures: Vec::new(),
-        keep_textures: Vec::new(),
-        texture_swap: None,
-        face_sets: HashMap::new(),
-        face_lines: Vec::new(),
-    };
+    let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
     if let Some(edid) = &firstperson {
         match firstperson::cook(&lo, &schema, &actors, &resolver, &mut out, edid) {
             Ok(t) => print!("{t}"),
@@ -1871,6 +1944,7 @@ fn main() {
             continue;
         }
         let Some((skel_name, sk)) = out.skeleton(&skel_path) else { continue };
+        out.defer = Some(skel_path.clone());
         if let Some(id) = body_forms.body_parts_for(FormId(resolved_base), &skel_path) {
             gore_map.insert(base, id.0);
         }
@@ -1992,6 +2066,15 @@ fn main() {
             out.bump("creatures placed");
         }
     }
+    println!("listed {} actors and {} models in {:.1} s", placed.len(), out.queue.len(), t1.elapsed().as_secs_f32());
+    let empty = out.bake_queue();
+    if !empty.is_empty() {
+        // Nothing to draw: those actors are left out, and those layers are none.
+        let before = placed.len();
+        placed.retain(|p| !empty.contains(&p.model));
+        *out.stats.entry("models empty").or_default() += before - placed.len();
+        outfits_txt = without_models(&outfits_txt, &empty);
+    }
     let text: String = placed.iter().map(|p| p.line() + "\n").collect();
     std::fs::create_dir_all(out_dir.join(fmt::ACTOR_DIR)).unwrap();
     std::fs::write(out_dir.join(fmt::ACTOR_DIR).join("actors.txt"), text).unwrap();
@@ -2007,4 +2090,16 @@ fn main() {
     println!("faces: {} head parts in models", out.face_lines.len());
     println!("sounds: {} lines, {} sound records", sounds_txt.lines().count(), sound_cache.len());
     println!("cooked in {:.1} s: {:?}", t1.elapsed().as_secs_f32(), out.stats);
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::without_models;
+
+    #[test]
+    fn empty_models_leave_the_outfits() {
+        let empty = ["b.nvm".to_string(), "h.nvm".to_string()].into();
+        let text = "npc 1 a.nvm b.nvm - - - 5\nwear 1 5 b.nvm h\nnpc 2 h.nvm - - - - -\nwear 2 5 a.nvm -\n";
+        assert_eq!(without_models(text, &empty), "npc 1 a.nvm - - - - 5\nwear 1 5 - h\n");
+    }
 }

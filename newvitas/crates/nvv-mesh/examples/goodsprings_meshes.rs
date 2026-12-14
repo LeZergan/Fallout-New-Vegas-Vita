@@ -122,7 +122,7 @@ fn main() {
         if let (Some(land), Some(grid)) = (&sc.land, sc.grid) {
             let p = nvv_mesh::terrain::cell_parts(land, grid, &resolve);
             tparts += p.len();
-            tverts += p.iter().map(|x| x.positions.len()).sum::<usize>();
+            tverts += p.iter().map(|x| x.1.positions.len()).sum::<usize>();
         }
     }
     println!("terrain: {tparts} parts, {tverts} vertices in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);

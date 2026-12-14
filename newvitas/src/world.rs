@@ -22,6 +22,8 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
+/// A weapon's third-person walks, as `NpcGun::step_clips` lists them.
+const STEP_CLIPS: [&str; 4] = ["tp_forward", "tp_backward", "tp_left", "tp_right"];
 /// The death's sting, SOUN MUSDeath (`fx\mus\mus_death.wav`).
 const MUS_DEATH: u32 = 0x0007_8595;
 const WASTELAND_NV: u32 = 0x000D_A726;
@@ -44,11 +46,12 @@ const PITCH_LIMIT: f32 = 89.0 * std::f32::consts::PI / 180.0;
 const DOOR_REACH: f32 = 260.0;
 /// Camera height over the arrival point of a door.
 const EYE_HEIGHT: f32 = 110.0;
-/// Interiors whose cooked file is larger than this make room by freeing the exterior first.
 /// Seconds between autosaves.
 const SAVE_EVERY: f32 = 60.0;
 
-const BIG_INTERIOR_BYTES: u64 = 12 * 1024 * 1024;
+/// Interiors whose cooked file is larger than this (some 25 MiB on the GPU) make room by
+/// freeing the exterior first.
+const BIG_INTERIOR_BYTES: u64 = 10 * 1024 * 1024;
 
 /// The night-vision scopes' image space modifier, `NightScopeISFX` [NVForever
 /// weapon-scopes.md §4].
@@ -1007,7 +1010,7 @@ fn renderer() -> Option<Renderer> {
 }
 
 fn load_lod(r: &mut Renderer, start: Vec3) -> Option<CookedWorld> {
-    if !Path::new(config::cooked_dir()).join(nvv_cooked::DISTANT_DIR).is_dir() {
+    if !nvv_cooked::worldpak::has(Path::new(config::cooked_dir()), nvv_cooked::DISTANT_DIR) {
         crate::warn!("World: no distant LOD in {}/lod (cook it with nvv-cook --lod)", config::cooked_dir());
         return None;
     }
@@ -1594,7 +1597,7 @@ pub fn load() -> Option<World> {
             for l in std::fs::read_to_string(Path::new(config::cooked_dir()).join("interiors").join("lights.txt")).unwrap_or_default().lines() {
                 let f: Vec<f32> = l.split(' ').skip(1).filter_map(|v| v.parse().ok()).collect();
                 let Some(cell) = l.split(' ').next().and_then(|c| u32::from_str_radix(c, 16).ok()) else { continue };
-                if f.len() == 5 {
+                if f.len() >= 5 {
                     m.entry(cell).or_default().push((Vec3::new(f[0], f[1], f[2]), f[3], f[4]));
                 }
             }
@@ -2850,6 +2853,8 @@ impl World {
                 crate::info!("Sneak: {}", if self.sneaking { "crouched" } else { "standing" });
             }
             self.combat.sneaking = self.sneaking;
+            self.combat.player_attacking = self.melee.swing.is_some() || (self.trigger_held && !self.holstered);
+            self.combat.player_blocking = self.block > 0.45 && !self.holstered;
             // Crouched, backwards, drawn weapon, armor class, crippled legs, and encumbrance speeds.
             let pace = if self.sneaking { nvv_phys::SNEAK_FRACTION } else { 1.0 };
             let (fwd, side) = (-stick(pad.ly), stick(pad.lx));
@@ -3508,6 +3513,11 @@ impl World {
                     self.renderer.end();
                 }
                 let al = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i)));
+                // The player's hands and gun by the lamps where the player stands.
+                let al = match self.actors.as_ref().map(|a| a.borrow()) {
+                    Some(a) => nvv_render::lamps::lit(&al, a.lamps.get(cell).map_or(&[], Vec::as_slice), self.eye),
+                    None => al,
+                };
                 self.draw_body(&viewproj, cam, &al, dt);
                 self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
                 self.draw_gun(dir, &al);
@@ -9636,6 +9646,66 @@ impl World {
         self.menu.is_some()
     }
 
+    #[cfg(feature = "devscript")]
+    pub fn dev_menu_ready(&self) -> bool {
+        self.menu.is_some() && (self.game.running() || self.game.ready())
+    }
+
+    /// The world is shown and the controls work.
+    #[cfg(feature = "devscript")]
+    pub fn dev_playing(&self) -> bool {
+        self.intro.is_none() && self.menu.is_none() && self.game.running() && !self.waiting_for_saved_game() && self.opening_wait.is_none()
+            && self.travel_loading.is_none() && !self.inside.as_ref().is_some_and(|i| !i.3)
+    }
+
+    /// Off the opening's bed and camera, or any seat.
+    #[cfg(feature = "devscript")]
+    fn dev_stand(&mut self) {
+        (self.opening_cam, self.seat, self.seated, self.seat_move) = (None, None, None, None);
+    }
+
+    #[cfg(feature = "devscript")]
+    pub fn dev_near(&mut self, r: u32, far: f32) {
+        let Some((place, at)) = self.actors.as_ref().and_then(|a| {
+            let a = a.borrow();
+            let i = a.placed.iter().position(|p| p.form_id == r)?;
+            Some((a.placed[i].place, a.states[i].pos))
+        }) else {
+            crate::warn!("Script: no actor {r:08X}");
+            return;
+        };
+        // South of it, facing north.
+        self.dev_stand();
+        self.enter(place, at + Vec3::new(0.0, -far, 60.0), 0.0);
+    }
+
+    #[cfg(feature = "devscript")]
+    pub fn dev_hour(&mut self, h: f32) {
+        self.hour = h;
+        self.game.set_game_hour(h);
+        self.hour_written = Some(h);
+    }
+
+    #[cfg(feature = "devscript")]
+    pub fn dev_give(&mut self, item: u32) {
+        if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
+            let _ = g.world.add_item(fnv_sim::FormId::PLAYER_REF, fnv_sim::FormId(item), 1);
+        }
+    }
+
+    #[cfg(feature = "devscript")]
+    pub fn dev_free(&mut self) {
+        if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
+            g.player.controls_disabled = [false; 7];
+        }
+    }
+
+    #[cfg(feature = "devscript")]
+    pub fn dev_go(&mut self, inside: bool, id: u32, at: [f32; 3], degrees: f32) {
+        self.dev_stand();
+        self.enter(if inside { Place::Interior(id) } else { Place::Exterior(id) }, Vec3::from(at), degrees.to_radians());
+    }
+
     pub fn quit_requested(&self) -> bool {
         self.quit
     }
@@ -10304,7 +10374,9 @@ impl World {
         let (forward, right) = if counter { (0.0, 0.0) } else { (forward, right) };
         // The weapon's power attack override (WEAP DNAM) plays for the standing one.
         let power_override = data.forms.weapons.get(&fnv_sim::FormId(self.gun.def.id)).and_then(|w| w.power_attack_override.as_deref());
-        let input = MeleeInput { trigger: self.trigger_held || vats_swing, dt, forward, right, first: "attackright", rolls, power_override, blocking, instant_power: counter };
+        // The Ripper, the Chainsaw: held, they strike on at their fire rate.
+        let automatic = self.game.weapon_stats(self.gun.def.id).filter(|w| w.automatic && w.fire_rate > 0.0).map(|w| 1.0 / w.fire_rate);
+        let input = MeleeInput { trigger: self.trigger_held || vats_swing, dt, forward, right, first: "attackright", rolls, power_override, blocking, instant_power: counter, automatic };
         let provisional = self.swing_timing("attack");
         let mut strike = None;
         for e in self.melee.tick(input, &data.tuning, provisional) {
@@ -14456,6 +14528,10 @@ impl World {
             if !g.paced {
                 if let Some(s) = self.game.weapon_stats(id) {
                     (g.paced, g.automatic, g.fire_rate, g.semi_delay) = (true, s.automatic, s.fire_rate, s.semi_auto_fire_delay);
+                    g.reach = self.game.weapon_reach(id);
+                    if let Some(def) = self.npc_weapons.entry(id).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), id)) {
+                        g.step_clips = STEP_CLIPS.map(|c| def.clips.get(c).cloned());
+                    }
                 }
             }
             return true;
@@ -14499,6 +14575,8 @@ impl World {
             automatic: stats.automatic,
             fire_rate: stats.fire_rate,
             semi_delay: stats.semi_auto_fire_delay,
+            reach: self.game.weapon_reach(id),
+            step_clips: STEP_CLIPS.map(clip),
         });
         true
     }
@@ -15430,6 +15508,10 @@ impl World {
                 let mult = self.game.semi_auto_delay_mult(r);
                 self.combat.delay_mult.insert(r, mult);
             }
+            // Who can walk keeps its range, dodges and takes cover as its combat style says.
+            if !self.combat.tactics.contains_key(&r) && self.gai.as_ref().is_some_and(|g| !g.cannot_walk.contains(&r)) {
+                self.combat.tactics.insert(r, nvv_game::tactics::Fighter::new(self.game.combat_tactics(r)));
+            }
             if self.combat.committed_weapon(r).is_some() {
                 return;
             }
@@ -15440,6 +15522,9 @@ impl World {
                         if (*min..=*max).contains(&distance))
             });
             let gun = throw.or_else(|| held.filter(|&id| self.register_npc_weapon(id)));
+            if !self.combat.strikers.contains_key(&r) {
+                self.combat.strikers.insert(r, nvv_game::tactics::Striker::new(self.game.melee_style(r, gun)));
+            }
             let was = self.combat.arms.hostile.get(&r).copied();
             self.combat.peaceful.remove(&r);
             if let Some(a) = &self.actors {
@@ -15749,7 +15834,7 @@ impl World {
                 l.clear(&mut self.renderer);
             }
             *cw = CookedWorld::new(Path::new(config::cooked_dir()), w, scene_stream());
-            *lod = (w == WASTELAND_NV && Path::new(config::cooked_dir()).join(nvv_cooked::DISTANT_DIR).is_dir())
+            *lod = (w == WASTELAND_NV && nvv_cooked::worldpak::has(Path::new(config::cooked_dir()), nvv_cooked::DISTANT_DIR))
                 .then(|| CookedWorld::new_lod(Path::new(config::cooked_dir()), WASTELAND_NV, lod_stream()));
         }
         self.world = w;
@@ -15894,7 +15979,7 @@ impl World {
         match to {
             Place::Interior(cell) => {
                 let dir = Path::new(config::cooked_dir());
-                let size = std::fs::metadata(dir.join("interiors").join(nvv_cooked::interiors::file_name(cell))).map_or(0, |m| m.len());
+                let size = nvv_cooked::worldpak::size(dir, &dir.join("interiors").join(nvv_cooked::interiors::file_name(cell))).unwrap_or(0);
                 if size > BIG_INTERIOR_BYTES {
                     // Room on the GPU for a big interior: the exterior streams back on the way out.
                     if let Loaded::Streamed(w, lod) = &mut self.scene {

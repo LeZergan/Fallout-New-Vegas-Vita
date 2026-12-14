@@ -148,9 +148,9 @@ impl CollisionWorld {
                     Space::Exterior(w) => nvv_cooked::collision::cell_path(&self.dir, w, g),
                     Space::Interior(cell) => nvv_cooked::collision::interior_path(&self.dir, cell),
                 };
-                let (tx, epoch) = (self.tx.clone(), self.epoch);
+                let (dir, tx, epoch) = (self.dir.clone(), self.tx.clone(), self.epoch);
                 spawn(Box::new(move || {
-                    let mesh = std::fs::read(&path).ok().and_then(|b| CollisionFile::from_bytes(&b).ok()).map(|f| Mesh::from_file(&f));
+                    let mesh = nvv_cooked::worldpak::read(&dir, &path).and_then(|b| CollisionFile::from_bytes(&b).ok()).map(|f| Mesh::from_file(&f));
                     let _ = tx.send((epoch, (g, mesh)));
                 }));
             }

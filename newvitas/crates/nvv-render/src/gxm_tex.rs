@@ -11,30 +11,7 @@
 //! - `vglForceAllocAligned(.., for_gpu)` allocates it in vitaGL's GPU pools and
 //!   `vglSetupTexture(GL_TEXTURE_2D, data, format, SWIZZLED, w, h, levels)` installs it.
 
-/// Copies `bw`×`bh` blocks of `block` bytes from row-major `src` into swizzled `dst`.
-/// Both block counts must be powers of two.
-pub fn swizzle_blocks(dst: &mut [u8], src: &[u8], bw: u32, bh: u32, block: usize) {
-    let tile = bw.min(bh).max(1);
-    let low = tile * tile - 1;
-    let xmask: u32 = 0xAAAA_AAAA | !low;
-    let ymask: u32 = 0x5555_5555 | !low;
-    let mut yt: u32 = 0;
-    for y in 0..bh {
-        let mut xt: u32 = 0;
-        for x in 0..bw {
-            let d = (xt.wrapping_add(yt)) as usize * block;
-            let s = (y * bw + x) as usize * block;
-            dst[d..d + block].copy_from_slice(&src[s..s + block]);
-            xt = xt.wrapping_sub(xmask) & xmask;
-        }
-        yt = yt.wrapping_sub(ymask) & ymask;
-    }
-}
-
-/// Block grid of one level.
-pub fn blocks(w: u32, h: u32) -> (u32, u32) {
-    (w.div_ceil(4).max(1), h.div_ceil(4).max(1))
-}
+pub use nvv_cooked::gputex::{blocks, swizzle_blocks};
 
 /// Builds the swizzled chain of `levels` (each: width, height, row-major block data).
 /// None when a level's size does not match its dimensions or a block grid is not a power of two.

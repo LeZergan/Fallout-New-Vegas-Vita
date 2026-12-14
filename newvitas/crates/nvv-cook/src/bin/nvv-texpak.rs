@@ -1,7 +1,9 @@
 //! nvv-texpak: packs the cooked textures (`cooked/textures/xx/<hash>.dds`) into
 //! `cooked/textures/textures.000`, `.001`, ... and `textures.idx` (`nvv_cooked::texpak`), so
 //! the Vita reads a cell's textures from a few open files instead of opening each one.
-//! Also packs `actors/{models,anims,parts}` into `cooked/packs/`.
+//! They are stored for its GPU on the way (`nvv_cooked::gputex`).
+//! Also packs the cells, collision and navmeshes into `cooked/world/` (`nvv_cooked::worldpak`)
+//! and `actors/{models,anims,parts}` into `cooked/packs/`.
 //! Existing pack entries are merged with any new/updated loose files; packed loose hash
 //! files are deleted once verified unless `--keep-loose` is passed.
 //!
@@ -16,6 +18,23 @@ fn main() {
     };
     let cooked = std::path::Path::new(dir);
     let clean_loose = !keep_loose;
+    // The world first: the textures go in the order its cells need them.
+    let t = std::time::Instant::now();
+    match nvv_cooked::worldpak::write(cooked, clean_loose) {
+        Ok(m) => println!(
+            "world: {} files, {:.1} MiB in {} parts ({} written, {} loose cleaned), in {:.1} s",
+            m.textures,
+            m.bytes as f64 / 1048576.0,
+            m.parts,
+            m.written,
+            m.cleaned,
+            t.elapsed().as_secs_f32()
+        ),
+        Err(e) => {
+            eprintln!("nvv-texpak: world: {e}");
+            std::process::exit(1);
+        }
+    }
     let t = std::time::Instant::now();
     match nvv_cooked::texpak::write_clean(cooked, clean_loose) {
         Ok(m) => println!(

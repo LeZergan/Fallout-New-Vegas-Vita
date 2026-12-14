@@ -220,7 +220,7 @@ impl Scene {
             if let Some(h) = &land.heights {
                 scene.heights.insert(grid, h.clone());
             }
-            for part in nvv_mesh::terrain::cell_parts(land, grid, &|ltex| ltex_diffuse(store, ltex)) {
+            for (_, part) in nvv_mesh::terrain::cell_parts(land, grid, &|ltex| ltex_diffuse(store, ltex)) {
                 let tex = texture_index(r, vfs, &part.texture, skip_mips, &mut st);
                 if let Ok(g) = r.upload_part(&part, tex) {
                     st.mesh_bytes += part.positions.len() * crate::VERTEX_BYTES as usize + part.indices.len() * 2;

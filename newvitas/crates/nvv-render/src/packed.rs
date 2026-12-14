@@ -1,0 +1,214 @@
+//! Draws cooked geometry: pages of packed vertices that many batches share.
+//!
+//! Going from one batch to the next sets only what differs. On the Vita every state change,
+//! uniform or buffer costs the one thread that may call GL, and vitaGL builds the vertex
+//! layout and uploads the uniforms anew after each.
+
+use crate::{Lighting, Renderer, ATTR_COL, ATTR_NRM, ATTR_POS, ATTR_UV};
+use glam::Mat4;
+use glow::HasContext;
+use nvv_cooked::{COLOR_AT, NORMAL_AT, UV_AT, VERTEX_BYTES};
+use nvv_mesh::Alpha;
+
+/// A cooked page on the GPU ([`nvv_cooked::Page`]).
+pub struct Page {
+    vbo: glow::Buffer,
+    ibo: glow::Buffer,
+}
+
+/// How a batch is drawn. Batches of one look may go in one draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    pub texture: Option<usize>,
+    pub alpha: Alpha,
+    pub two_sided: bool,
+    /// Terrain layers: only the vertex alpha counts.
+    pub layer: bool,
+    pub uv_scale: f32,
+}
+
+/// The values one of the two programs was last given.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Given {
+    model: [f32; 16],
+    alpha_ref: f32,
+    tex_alpha: f32,
+    uv_scale: f32,
+}
+
+/// What is set while packed batches are drawn one after the other.
+#[derive(Clone, Copy)]
+struct Set {
+    program: usize,
+    page: glow::Buffer,
+    texture: glow::Texture,
+    two_sided: bool,
+    /// Blended, and then whether additively.
+    blend: Option<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    given: [Option<Given>; 2],
+    set: Option<Set>,
+}
+
+impl State {
+    /// The programs were given other values elsewhere.
+    pub(crate) fn forget(&mut self) {
+        self.set = None;
+    }
+}
+
+impl Renderer {
+    /// Room on the GPU for a page, to be filled with [`Self::fill_page`].
+    pub fn create_page(&mut self, vertex_bytes: usize, index_bytes: usize) -> Result<Page, String> {
+        self.leave_packed();
+        let gl = &self.gl;
+        unsafe {
+            let vbo = gl.create_buffer()?;
+            let ibo = match gl.create_buffer() {
+                Ok(b) => b,
+                Err(e) => {
+                    gl.delete_buffer(vbo);
+                    return Err(e);
+                }
+            };
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_size(glow::ARRAY_BUFFER, vertex_bytes as i32, glow::STATIC_DRAW);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
+            gl.buffer_data_size(glow::ELEMENT_ARRAY_BUFFER, index_bytes as i32, glow::STATIC_DRAW);
+            Ok(Page { vbo, ibo })
+        }
+    }
+
+    /// Writes a part of a page not drawn yet: its vertices' or its indices' bytes from `at` on.
+    pub fn fill_page(&mut self, page: &Page, indices: bool, at: usize, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.leave_packed();
+        let (target, buffer) = if indices { (glow::ELEMENT_ARRAY_BUFFER, page.ibo) } else { (glow::ARRAY_BUFFER, page.vbo) };
+        unsafe {
+            self.gl.bind_buffer(target, Some(buffer));
+            self.gl.buffer_sub_data_u8_slice(target, at as i32, bytes);
+        }
+    }
+
+    pub fn delete_page(&mut self, page: Page) {
+        self.leave_packed();
+        unsafe {
+            self.gl.delete_buffer(page.vbo);
+            self.gl.delete_buffer(page.ibo);
+        }
+    }
+
+    /// Draws `count` indices of a page from `first` on.
+    pub fn draw_packed(&mut self, page: &Page, look: &Look, model: &Mat4, first: u32, count: u32) {
+        let tested = matches!(look.alpha, Alpha::Test(_));
+        let blend = look.alpha.blended().then_some(look.alpha == Alpha::Add);
+        let program = usize::from(tested || !self.split_alpha);
+        let texture = look.texture.map_or(self.textures.white(), |i| self.textures.get(i));
+        let give = Given {
+            model: model.to_cols_array(),
+            alpha_ref: match look.alpha {
+                Alpha::Opaque => -1.0,
+                Alpha::Test(t) => t as f32 / 255.0,
+                Alpha::Blend | Alpha::Add => 0.004,
+            },
+            tex_alpha: if look.layer { 0.0 } else { 1.0 },
+            uv_scale: look.uv_scale,
+        };
+        let gl = &self.gl;
+        let was = self.packed.set;
+        let same = |f: &dyn Fn(&Set) -> bool| was.as_ref().is_some_and(f);
+        unsafe {
+            if !same(&|s| s.program == program) {
+                gl.use_program(Some(self.packed_programs[program].0));
+            }
+            let u = &self.packed_programs[program].1;
+            let had = self.packed.given[program];
+            let differs = |f: &dyn Fn(&Given) -> bool| had.as_ref().is_none_or(f);
+            if differs(&|g| g.model != give.model) {
+                gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &give.model);
+            }
+            if tested && differs(&|g| g.alpha_ref != give.alpha_ref) {
+                gl.uniform_1_f32(u.alpha_ref.as_ref(), give.alpha_ref);
+            }
+            if differs(&|g| g.tex_alpha != give.tex_alpha) {
+                gl.uniform_1_f32(u.tex_alpha.as_ref(), give.tex_alpha);
+            }
+            if differs(&|g| g.uv_scale != give.uv_scale) {
+                gl.uniform_1_f32(u.uv_scale.as_ref(), give.uv_scale);
+            }
+            // The reference is only set where it is read.
+            let alpha_ref = if tested { give.alpha_ref } else { had.map_or(f32::NAN, |g| g.alpha_ref) };
+            self.packed.given[program] = Some(Given { alpha_ref, ..give });
+
+            if !same(&|s| s.blend == blend) {
+                match blend {
+                    Some(additive) => {
+                        gl.enable(glow::BLEND);
+                        gl.blend_func(glow::SRC_ALPHA, if additive { glow::ONE } else { glow::ONE_MINUS_SRC_ALPHA });
+                        gl.depth_mask(false);
+                    }
+                    None => {
+                        gl.disable(glow::BLEND);
+                        gl.depth_mask(true);
+                    }
+                }
+            }
+            if !same(&|s| s.two_sided == look.two_sided) {
+                if look.two_sided {
+                    gl.disable(glow::CULL_FACE);
+                } else {
+                    gl.enable(glow::CULL_FACE);
+                    gl.cull_face(glow::BACK);
+                    gl.front_face(glow::CCW);
+                }
+            }
+            if !same(&|s| s.texture == texture) {
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            }
+            if !same(&|s| s.page == page.vbo) {
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(page.vbo));
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(page.ibo));
+                let stride = VERTEX_BYTES as i32;
+                gl.vertex_attrib_pointer_f32(ATTR_POS, 3, glow::SHORT, false, stride, 0);
+                gl.vertex_attrib_pointer_f32(ATTR_NRM, 2, glow::BYTE, true, stride, NORMAL_AT as i32);
+                gl.vertex_attrib_pointer_f32(ATTR_UV, 2, glow::SHORT, false, stride, UV_AT as i32);
+                gl.vertex_attrib_pointer_f32(ATTR_COL, 4, glow::UNSIGNED_BYTE, true, stride, COLOR_AT as i32);
+                if was.is_none() {
+                    for a in [ATTR_POS, ATTR_NRM, ATTR_UV, ATTR_COL] {
+                        gl.enable_vertex_attrib_array(a);
+                    }
+                }
+            }
+            gl.draw_elements(glow::TRIANGLES, count as i32, glow::UNSIGNED_SHORT, first as i32 * 2);
+        }
+        self.packed.set = Some(Set { program, page: page.vbo, texture, two_sided: look.two_sided, blend });
+        self.stats.draws += 1;
+        self.stats.triangles += (count / 3) as u64;
+    }
+
+    /// Ends a row of packed draws: the state as the other parts of the renderer expect it.
+    /// Cheap when none is under way.
+    pub fn leave_packed(&mut self) {
+        if self.packed.set.take().is_some() {
+            unsafe {
+                self.gl.disable(glow::CULL_FACE);
+                self.gl.disable(glow::BLEND);
+                self.gl.depth_mask(true);
+            }
+            self.current = usize::MAX;
+        }
+    }
+
+    /// Gives both programs the frame's camera and light.
+    pub(crate) fn begin_packed(&mut self, viewproj: &Mat4, camera: glam::Vec3, light: &Lighting) {
+        self.packed.forget();
+        for (program, u) in &self.packed_programs {
+            unsafe { crate::set_frame(&self.gl, *program, u, viewproj, camera, light) };
+        }
+    }
+}

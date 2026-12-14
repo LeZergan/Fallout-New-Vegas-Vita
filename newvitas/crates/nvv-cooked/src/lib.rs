@@ -1,25 +1,45 @@
-//! Cooked cells: everything static in one exterior cell, baked on the PC into a few GPU-ready
-//! batches (one per texture, alpha mode and tier), so the Vita draws a cell in a few calls and
-//! parses no NIF. Derived from the user's own game files; never distributed.
+//! Cooked cells: everything static in one exterior cell or interior, baked on the PC into what
+//! the Vita's GPU takes as it is, so the Vita parses no NIF and draws a cell in few calls.
+//! Derived from the user's own game files; never distributed.
 //!
-//! Layout (little endian):
+//! The geometry lies in pages: one vertex and one index buffer that many batches share, so
+//! that going from one batch to the next binds nothing (vitaGL keeps the vertex layout it
+//! built as long as the buffer stays the same). A batch is one look (texture, alpha mode,
+//! tier, sides) in one 1024-unit chunk: a range of its page's indices, and up to three more
+//! ranges that draw it with fewer triangles from farther away.
+//!
+//! Layout (little endian), packed as `codec` says:
 //! ```text
-//! "NVC1" u32 version | u32 world | i32 x | i32 y | f32 origin[3]
+//! "NVC2" | u32 world | i32 x | i32 y | f32 origin[3]
 //! u32 n_textures, then per texture: u16 len + UTF-8 file name (in the cooked tex/ folder)
 //! u8 has_heights, then 33*33 f32 heights (world units) when set
+//! u32 n_pages, then per page: u32 n_vertices | u32 n_indices
 //! u32 n_batches, then per batch:
-//!   u16 texture (0xFFFF = none) | u8 alpha kind (0 opaque, 1 test, 2 blend) | u8 alpha ref
-//!   u8 tier | 3 pad | f32 center[3] (cell-local) | f32 radius
-//!   u32 n_vertices | u32 n_indices | vertices (24 B each) | u16 indices
+//!   u16 texture (0xFFFF = none) | u8 alpha kind (0 opaque, 1 test, 2 blend, 3 add) | u8 alpha ref
+//!   u8 tier | u8 cell | u8 flags (1 = two-sided) | u8 uv exponent | u16 page | u16 0
+//!   f32 center[3] (cell-local) | f32 radius | 4 x (u32 first index | u32 index count)
+//! every page's vertices (16 B each), then every page's u16 indices
 //! ```
-//! Vertex (24 B): i16 position[3] in cell-local units × 2 (0.5-unit steps, ±16384 units around
-//! the origin), i16 pad, i8 normal[3] + pad (normalized), f32 uv[2], u8 colour[4].
+//! Vertex (16 B): i16 position[3] in half units around the origin (so +-16384 units), i8
+//! normal[2] (octahedral), i16 uv[2] in steps of 2^exponent / 2048, u8 colour[4].
 
 use std::io::{self, Read, Write};
 
-pub const MAGIC: &[u8; 4] = b"NVC1";
-pub const VERSION: u32 = 1;
-pub const VERTEX_BYTES: usize = 24;
+pub const MAGIC: &[u8; 4] = b"NVC2";
+pub const VERTEX_BYTES: usize = 16;
+/// Where a vertex holds its normal, texture coordinates and colour.
+pub const NORMAL_AT: usize = 6;
+pub const UV_AT: usize = 8;
+pub const COLOR_AT: usize = 12;
+/// Texture repeats per stored step, at exponent 0.
+pub const UV_STEP: f32 = 1.0 / 2048.0;
+/// A batch's index ranges: as baked, then at most this far from it in world units.
+pub const LOD_ERRORS: [f32; 4] = [0.0, 2.0, 4.0, 8.0];
+/// `alpha_ref` of an opaque batch that is the solid part of alpha-tested shapes: drawn without
+/// the test, after the opaque world like the rest of them.
+pub const SOLID_CUTOUT: u8 = 1;
+/// The most vertices of a page (its indices are u16).
+pub const PAGE_VERTICES: usize = 65_535;
 /// World units per stored position step.
 pub const POS_SCALE: f32 = 0.5;
 pub const NO_TEXTURE: u16 = 0xFFFF;
@@ -61,7 +81,7 @@ pub enum AlphaKind {
     Add = 3,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Batch {
     pub texture: u16,
     pub alpha: AlphaKind,
@@ -71,42 +91,88 @@ pub struct Batch {
     /// LOD squares the cell an object block segment belongs to, as (dx << 2) | dy (x-major,
     /// world.md §7), or NO_CELL for the terrain.
     pub cell: u8,
+    /// Seen from both sides (NiStencilProperty DRAW_BOTH); else only from its front.
+    pub two_sided: bool,
+    /// The stored texture coordinates count steps of `UV_STEP * 2^uv_exp`.
+    pub uv_exp: u8,
     pub center: [f32; 3],
     pub radius: f32,
+    pub page: u16,
+    /// What to draw, by level ([`LOD_ERRORS`]); a level that saves little repeats the one before.
+    pub lods: [Span; 4],
+}
+
+/// A range of a page's indices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub first: u32,
+    pub count: u32,
+}
+
+/// One vertex and one index buffer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Page {
     pub vertices: Vec<u8>,
     pub indices: Vec<u16>,
 }
 
-impl Batch {
+impl Page {
     pub fn vertex_count(&self) -> usize {
         self.vertices.len() / VERTEX_BYTES
     }
 }
 
-#[derive(Clone, Debug, Default)]
+impl Batch {
+    /// Texture repeats per stored step.
+    pub fn uv_scale(&self) -> f32 {
+        UV_STEP * (1u32 << self.uv_exp.min(15)) as f32
+    }
+
+    pub fn triangles(&self) -> usize {
+        self.lods[0].count as usize / 3
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CookedCell {
     pub world: u32,
     pub grid: (i32, i32),
     pub origin: [f32; 3],
     pub textures: Vec<String>,
     pub heights: Option<Vec<f32>>,
+    pub pages: Vec<Page>,
     pub batches: Vec<Batch>,
 }
 
-/// Appends one vertex. `pos` is cell-local (world minus origin).
-pub fn pack_vertex(out: &mut Vec<u8>, pos: [f32; 3], normal: [f32; 3], uv: [f32; 2], color: [u8; 4]) {
+/// A unit vector as two bytes: its place on an octahedron unfolded onto a square (the
+/// vertex shader folds it back).
+pub fn octahedral(n: [f32; 3]) -> [i8; 2] {
+    let l = n[0].abs() + n[1].abs() + n[2].abs();
+    if l < 1e-6 {
+        return [0, 0];
+    }
+    let (x, y) = (n[0] / l, n[1] / l);
+    let side = |v: f32| if v >= 0.0 { 1.0 } else { -1.0 };
+    let (x, y) = if n[2] < 0.0 { ((1.0 - y.abs()) * side(x), (1.0 - x.abs()) * side(y)) } else { (x, y) };
+    [(x * 127.0).round() as i8, (y * 127.0).round() as i8]
+}
+
+/// Appends one vertex. `pos` is cell-local (world minus origin), `uv` in texture repeats.
+pub fn pack_vertex(out: &mut Vec<u8>, pos: [f32; 3], normal: [f32; 3], uv: [f32; 2], uv_exp: u8, color: [u8; 4]) {
+    let short = |v: f32| (v.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16).to_le_bytes();
     for p in pos {
-        let q = (p / POS_SCALE).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-        out.extend_from_slice(&q.to_le_bytes());
+        out.extend_from_slice(&short(p / POS_SCALE));
     }
-    out.extend_from_slice(&0i16.to_le_bytes());
-    for n in normal {
-        out.push(((n.clamp(-1.0, 1.0) * 127.0).round() as i8) as u8);
+    out.extend(octahedral(normal).map(|v| v as u8));
+    for t in uv {
+        out.extend_from_slice(&short(t / (UV_STEP * (1u32 << uv_exp) as f32)));
     }
-    out.push(0);
-    out.extend_from_slice(&uv[0].to_le_bytes());
-    out.extend_from_slice(&uv[1].to_le_bytes());
     out.extend_from_slice(&color);
+}
+
+/// The smallest exponent that holds texture coordinates up to `reach` repeats from 0.
+pub fn uv_exp_for(reach: f32) -> u8 {
+    (0..12).find(|e| reach <= 32_000.0 * UV_STEP * (1u32 << e) as f32).unwrap_or(12)
 }
 
 /// Cell-local positions this format can hold.
@@ -133,23 +199,29 @@ pub fn cell_path(dir: &std::path::Path, sub: &str, world: u32, grid: (i32, i32))
     dir.join(sub).join(shard).join(file_name(world, grid))
 }
 
-/// Magic of a packed (zlib-compressed) cooked file: `NVZ1`, the unpacked length (u32), then the
-/// zlib stream. Cooked cells pack to about 42% of their size.
+/// Magic of a file packed by an earlier cook (zlib): `NVZ1`, the unpacked length (u32), then
+/// the zlib stream. Still read; new files are `NVZ2` ([`codec`]).
 const PACK_MAGIC: &[u8; 4] = b"NVZ1";
 
 /// Packs a cooked file's bytes.
 pub fn pack(bytes: &[u8]) -> Vec<u8> {
-    use flate2::write::ZlibEncoder;
-    let mut out = Vec::with_capacity(bytes.len() / 2 + 16);
-    out.extend_from_slice(PACK_MAGIC);
-    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    let mut z = ZlibEncoder::new(out, flate2::Compression::new(6));
-    z.write_all(bytes).expect("writing to memory");
-    z.finish().expect("writing to memory")
+    codec::pack(bytes)
+}
+
+/// Packs a small file as tightly as zlib can (`NVZ1`): the lip movements are 52,000 files of
+/// a few hundred bytes, read one at a time.
+pub fn pack_small(bytes: &[u8]) -> Vec<u8> {
+    let mut e = flate2::write::ZlibEncoder::new(PACK_MAGIC.to_vec(), flate2::Compression::best());
+    e.get_mut().extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    e.write_all(bytes).and_then(|()| e.finish()).expect("zlib into memory")
 }
 
 /// The bytes of a cooked file, unpacked when it is packed.
 pub fn unpack(bytes: &[u8]) -> io::Result<std::borrow::Cow<'_, [u8]>> {
+    match codec::open(bytes)? {
+        None => {}
+        Some((filter, len, payload)) => return codec::unfilter(filter, len, payload).map(std::borrow::Cow::Owned),
+    }
     if bytes.len() < 8 || &bytes[..4] != PACK_MAGIC {
         return Ok(std::borrow::Cow::Borrowed(bytes));
     }
@@ -165,123 +237,206 @@ pub fn unpack(bytes: &[u8]) -> io::Result<std::borrow::Cow<'_, [u8]>> {
 /// Cells per side of a LOD square (the game's level-4 terrain chunks and object blocks).
 pub const LOD_CELLS: i32 = 4;
 
+/// Reads little endian values from the front of a slice.
+struct Take<'a>(&'a [u8]);
+
+impl<'a> Take<'a> {
+    fn bytes(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        let (a, b) = self.0.split_at_checked(n).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "cooked cell: cut short"))?;
+        self.0 = b;
+        Ok(a)
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.bytes(1)?[0])
+    }
+    fn u16(&mut self) -> io::Result<u16> {
+        Ok(u16::from_le_bytes(self.bytes(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+    fn f32(&mut self) -> io::Result<f32> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+}
+
+fn bad(m: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, m.to_string())
+}
+
 impl CookedCell {
-    pub fn write(&self, w: &mut impl Write) -> io::Result<()> {
-        w.write_all(MAGIC)?;
-        w.write_all(&VERSION.to_le_bytes())?;
-        w.write_all(&self.world.to_le_bytes())?;
-        w.write_all(&self.grid.0.to_le_bytes())?;
-        w.write_all(&self.grid.1.to_le_bytes())?;
-        for o in self.origin {
-            w.write_all(&o.to_le_bytes())?;
+    /// Puts batches of their own, each with its vertices and its levels' indices, into pages,
+    /// in the order given. A page has the first level of all its batches, then the second and
+    /// so on: batches of one look that are seen together are one range, so one draw.
+    pub fn add_batches(&mut self, batches: impl IntoIterator<Item = (Batch, Vec<u8>, [Vec<u16>; 4])>) {
+        // The open page's batches: where each is, its first vertex, its levels.
+        let mut open: Vec<(usize, u16, [Vec<u16>; 4])> = Vec::new();
+        for (mut b, vertices, levels) in batches {
+            let n = vertices.len() / VERTEX_BYTES;
+            if self.pages.last().is_none_or(|p| p.vertex_count() + n > PAGE_VERTICES) || (open.is_empty() && !self.batches.is_empty()) {
+                self.close_page(&mut open);
+                self.pages.push(Page::default());
+            }
+            b.page = (self.pages.len() - 1) as u16;
+            let page = self.pages.last_mut().unwrap();
+            open.push((self.batches.len(), page.vertex_count() as u16, levels));
+            page.vertices.extend_from_slice(&vertices);
+            self.batches.push(b);
         }
-        w.write_all(&(self.textures.len() as u32).to_le_bytes())?;
+        self.close_page(&mut open);
+    }
+
+    fn close_page(&mut self, open: &mut Vec<(usize, u16, [Vec<u16>; 4])>) {
+        let Some(page) = self.pages.last_mut() else { return };
+        for l in 0..4 {
+            for (i, base, levels) in open.iter() {
+                let indices = &levels[l];
+                let lods = &mut self.batches[*i].lods;
+                lods[l] = if l > 0 && indices.is_empty() {
+                    lods[l - 1]
+                } else {
+                    let first = page.indices.len() as u32;
+                    page.indices.extend(indices.iter().map(|i| base + i));
+                    Span { first, count: indices.len() as u32 }
+                };
+            }
+        }
+        open.clear();
+    }
+
+    /// The file bytes of this cell, packed: the head as it is, then what is alike side by side
+    /// (the vertices in columns, the indices as differences).
+    pub fn to_packed(&self) -> io::Result<Vec<u8>> {
+        let mut w = Vec::new();
+        w.extend_from_slice(MAGIC);
+        w.extend_from_slice(&self.world.to_le_bytes());
+        w.extend_from_slice(&self.grid.0.to_le_bytes());
+        w.extend_from_slice(&self.grid.1.to_le_bytes());
+        self.origin.iter().for_each(|o| w.extend_from_slice(&o.to_le_bytes()));
+        w.extend_from_slice(&(self.textures.len() as u32).to_le_bytes());
         for t in &self.textures {
-            w.write_all(&(t.len() as u16).to_le_bytes())?;
-            w.write_all(t.as_bytes())?;
+            w.extend_from_slice(&(t.len() as u16).to_le_bytes());
+            w.extend_from_slice(t.as_bytes());
         }
+        let mut runs = Vec::new();
         match &self.heights {
             Some(h) if h.len() == LAND_VERTS => {
-                w.write_all(&[1])?;
-                for v in h {
-                    w.write_all(&v.to_le_bytes())?;
-                }
+                w.push(1);
+                runs.push((w.len(), 0));
+                h.iter().for_each(|v| w.extend_from_slice(&v.to_le_bytes()));
+                runs.push((LAND_VERTS * 4, 4));
             }
-            _ => w.write_all(&[0])?,
+            _ => {
+                w.push(0);
+                runs.push((w.len(), 0));
+            }
         }
-        w.write_all(&(self.batches.len() as u32).to_le_bytes())?;
+        let at = w.len();
+        w.extend_from_slice(&(self.pages.len() as u32).to_le_bytes());
+        for p in &self.pages {
+            w.extend_from_slice(&(p.vertex_count() as u32).to_le_bytes());
+            w.extend_from_slice(&(p.indices.len() as u32).to_le_bytes());
+        }
+        w.extend_from_slice(&(self.batches.len() as u32).to_le_bytes());
+        runs.push((w.len() - at, 0));
         for b in &self.batches {
-            w.write_all(&b.texture.to_le_bytes())?;
-            w.write_all(&[b.alpha as u8, b.alpha_ref, b.tier as u8, b.cell, 0, 0])?;
-            for c in b.center {
-                w.write_all(&c.to_le_bytes())?;
-            }
-            w.write_all(&b.radius.to_le_bytes())?;
-            w.write_all(&(b.vertex_count() as u32).to_le_bytes())?;
-            w.write_all(&(b.indices.len() as u32).to_le_bytes())?;
-            w.write_all(&b.vertices)?;
-            for i in &b.indices {
-                w.write_all(&i.to_le_bytes())?;
+            w.extend_from_slice(&b.texture.to_le_bytes());
+            w.extend_from_slice(&[b.alpha as u8, b.alpha_ref, b.tier as u8, b.cell, b.two_sided as u8, b.uv_exp]);
+            w.extend_from_slice(&(b.page as u32).to_le_bytes());
+            b.center.iter().chain([&b.radius]).for_each(|v| w.extend_from_slice(&v.to_le_bytes()));
+            for l in b.lods {
+                w.extend_from_slice(&l.first.to_le_bytes());
+                w.extend_from_slice(&l.count.to_le_bytes());
             }
         }
-        Ok(())
+        runs.push((self.batches.len() * BATCH_BYTES, BATCH_BYTES as u32));
+        for p in &self.pages {
+            w.extend_from_slice(&p.vertices);
+            runs.push((p.vertices.len(), VERTEX_BYTES as u32));
+        }
+        for p in &self.pages {
+            p.indices.iter().for_each(|i| w.extend_from_slice(&i.to_le_bytes()));
+            runs.push((p.indices.len() * 2, codec::INDICES));
+        }
+        Ok(codec::pack_runs(&w, &runs))
     }
 
     /// Reads a cooked file's bytes, packed or not.
     pub fn from_bytes(bytes: &[u8]) -> io::Result<CookedCell> {
         let raw = unpack(bytes)?;
-        CookedCell::read(&mut &raw[..])
-    }
-
-    /// The file bytes of this cell, packed.
-    pub fn to_packed(&self) -> io::Result<Vec<u8>> {
-        let mut raw = Vec::new();
-        self.write(&mut raw)?;
-        Ok(pack(&raw))
-    }
-
-    pub fn read(r: &mut impl Read) -> io::Result<CookedCell> {
-        let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
-        let mut b4 = [0u8; 4];
-        let mut u32_ = |r: &mut dyn Read| -> io::Result<u32> {
-            r.read_exact(&mut b4)?;
-            Ok(u32::from_le_bytes(b4))
-        };
-        let mut magic = [0u8; 4];
-        r.read_exact(&mut magic)?;
-        if &magic != MAGIC {
-            return Err(bad("not a cooked cell"));
+        let mut r = Take(&raw);
+        let mut cell = CookedCell::read_head(&mut r)?;
+        if r.u8()? == 1 {
+            cell.heights = Some(r.bytes(LAND_VERTS * 4)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect());
         }
-        if u32_(r)? != VERSION {
-            return Err(bad("cooked cell version"));
+        let n = r.u32()? as usize;
+        let mut counts = Vec::new();
+        for _ in 0..n {
+            counts.push((r.u32()? as usize, r.u32()? as usize));
         }
-        let world = u32_(r)?;
-        let grid = (u32_(r)? as i32, u32_(r)? as i32);
-        let origin = [f32::from_bits(u32_(r)?), f32::from_bits(u32_(r)?), f32::from_bits(u32_(r)?)];
-        let n_tex = u32_(r)? as usize;
-        let mut textures = Vec::with_capacity(n_tex);
-        for _ in 0..n_tex {
-            let mut l = [0u8; 2];
-            r.read_exact(&mut l)?;
-            let mut s = vec![0u8; u16::from_le_bytes(l) as usize];
-            r.read_exact(&mut s)?;
-            textures.push(String::from_utf8(s).map_err(|_| bad("texture name"))?);
+        if counts.iter().any(|c| c.0 > PAGE_VERTICES) {
+            return Err(bad("cooked cell: page too big"));
         }
-        let mut flag = [0u8; 1];
-        r.read_exact(&mut flag)?;
-        let heights = if flag[0] == 1 {
-            let mut raw = vec![0u8; LAND_VERTS * 4];
-            r.read_exact(&mut raw)?;
-            Some(raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
-        } else {
-            None
-        };
-        let n_batches = u32_(r)? as usize;
-        let mut batches = Vec::with_capacity(n_batches);
-        for _ in 0..n_batches {
-            let mut head = [0u8; 8];
-            r.read_exact(&mut head)?;
-            let texture = u16::from_le_bytes([head[0], head[1]]);
-            let alpha = match head[2] {
+        for _ in 0..r.u32()? {
+            let texture = r.u16()?;
+            let alpha = match r.u8()? {
                 1 => AlphaKind::Test,
                 2 => AlphaKind::Blend,
                 3 => AlphaKind::Add,
                 _ => AlphaKind::Opaque,
             };
-            let center = [f32::from_bits(u32_(r)?), f32::from_bits(u32_(r)?), f32::from_bits(u32_(r)?)];
-            let radius = f32::from_bits(u32_(r)?);
-            let nv = u32_(r)? as usize;
-            let ni = u32_(r)? as usize;
-            let mut vertices = vec![0u8; nv * VERTEX_BYTES];
-            r.read_exact(&mut vertices)?;
-            let mut raw = vec![0u8; ni * 2];
-            r.read_exact(&mut raw)?;
-            let indices = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            batches.push(Batch { texture, alpha, alpha_ref: head[3], tier: Tier::from_u8(head[4]), cell: head[5], center, radius, vertices, indices });
+            let (alpha_ref, tier, cell_index) = (r.u8()?, Tier::from_u8(r.u8()?), r.u8()?);
+            let (two_sided, uv_exp, page) = (r.u8()? & 1 != 0, r.u8()?, r.u32()? as u16);
+            let center = [r.f32()?, r.f32()?, r.f32()?];
+            let radius = r.f32()?;
+            let mut lods = [Span::default(); 4];
+            for l in &mut lods {
+                *l = Span { first: r.u32()?, count: r.u32()? };
+                let end = l.first.checked_add(l.count).ok_or_else(|| bad("cooked cell: batch out of its page"))? as usize;
+                if counts.get(page as usize).is_none_or(|c| end > c.1) {
+                    return Err(bad("cooked cell: batch out of its page"));
+                }
+            }
+            cell.batches.push(Batch { texture, alpha, alpha_ref, tier, cell: cell_index, two_sided, uv_exp, center, radius, page, lods });
         }
-        Ok(CookedCell { world, grid, origin, textures, heights, batches })
+        for c in &counts {
+            cell.pages.push(Page { vertices: r.bytes(c.0 * VERTEX_BYTES)?.to_vec(), indices: Vec::new() });
+        }
+        for (p, c) in cell.pages.iter_mut().zip(&counts) {
+            p.indices = r.bytes(c.1.saturating_mul(2))?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        }
+        Ok(cell)
+    }
+
+    /// The names of the textures a cooked file (its bytes) uses.
+    pub fn texture_names(bytes: &[u8]) -> io::Result<Vec<String>> {
+        let raw = unpack(bytes)?;
+        Ok(CookedCell::read_head(&mut Take(&raw))?.textures)
+    }
+
+    /// The part before the heights, pages and batches.
+    fn read_head(r: &mut Take) -> io::Result<CookedCell> {
+        let magic = r.bytes(4)?;
+        if magic == b"NVC1" {
+            return Err(bad("a cell of an earlier cook: run the cooker again"));
+        }
+        if magic != MAGIC {
+            return Err(bad("not a cooked cell"));
+        }
+        let world = r.u32()?;
+        let grid = (r.u32()? as i32, r.u32()? as i32);
+        let origin = [r.f32()?, r.f32()?, r.f32()?];
+        let mut textures = Vec::new();
+        for _ in 0..r.u32()? {
+            let n = r.u16()? as usize;
+            textures.push(String::from_utf8(r.bytes(n)?.to_vec()).map_err(|_| bad("texture name"))?);
+        }
+        Ok(CookedCell { world, grid, origin, textures, ..Default::default() })
     }
 }
+
+/// A batch in the file.
+const BATCH_BYTES: usize = 60;
 
 /// Folder of the cooked textures inside the cooked folder.
 pub const TEXTURE_DIR: &str = "textures";
@@ -295,15 +450,23 @@ pub fn texture_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     dir.join(TEXTURE_DIR).join(shard).join(name)
 }
 
-/// A cooked texture's bytes: from the texture pack when there is one (`texpak`, made by
+/// A cooked texture's bytes (a DDS file, or stored for the GPU: `gputex`): from the texture pack when there is one (`texpak`, made by
 /// `nvv-texpak`), else from its loose file (`texture_path`).
 pub fn read_texture(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
     if let Some(b) = texpak::prefetched_texture(name) {
         return Some(b);
     }
-    texpak::pack(dir).and_then(|p| p.read(name)).or_else(|| std::fs::read(texture_path(dir, name)).ok())
+    let b = texpak::pack(dir).and_then(|p| p.read(name)).or_else(|| std::fs::read(texture_path(dir, name)).ok())?;
+    match unpack(&b).ok()? {
+        std::borrow::Cow::Owned(raw) => Some(raw),
+        std::borrow::Cow::Borrowed(_) => Some(b),
+    }
 }
 
+pub mod codec;
+pub mod gputex;
+pub mod wanted;
+pub mod worldpak;
 pub mod actors;
 pub mod blastfx;
 pub mod cjk;
@@ -333,40 +496,73 @@ mod tests {
         assert_eq!(&unpack(&data).unwrap()[..], &data[..]); // unpacked files pass through
     }
 
+    fn batch(tier: Tier) -> Batch {
+        Batch {
+            texture: 0,
+            alpha: AlphaKind::Test,
+            alpha_ref: 128,
+            tier,
+            cell: 7,
+            two_sided: true,
+            uv_exp: 2,
+            center: [1.0, 2.0, 3.0],
+            radius: 9.0,
+            page: 0,
+            lods: Default::default(),
+        }
+    }
+
     #[test]
     fn round_trip() {
         let mut v = Vec::new();
-        pack_vertex(&mut v, [1.0, -2.5, 300.0], [0.0, 0.0, 1.0], [0.25, 4.0], [1, 2, 3, 4]);
-        let cell = CookedCell {
+        for z in 0..4 {
+            pack_vertex(&mut v, [1.0, -2.5, 300.0 + z as f32], [0.0, 0.0, -1.0], [0.25, 4.0], 0, [1, 2, 3, 4]);
+        }
+        let mut cell = CookedCell {
             world: 0xDA726,
             grid: (-18, 0),
             origin: [-73728.0, 0.0, 8000.0],
             textures: vec!["abc.dds".into()],
-            heights: Some(vec![1.5; LAND_VERTS]),
-            batches: vec![Batch {
-                texture: 0,
-                alpha: AlphaKind::Test,
-                alpha_ref: 128,
-                tier: Tier::Small,
-                cell: 7,
-                center: [1.0, 2.0, 3.0],
-                radius: 9.0,
-                vertices: v.clone(),
-                indices: vec![0, 0, 0],
-            }],
+            heights: Some((0..LAND_VERTS).map(|h| h as f32 * 1.5).collect()),
+            ..Default::default()
         };
-        let mut bytes = Vec::new();
-        cell.write(&mut bytes).unwrap();
-        let back = CookedCell::read(&mut bytes.as_slice()).unwrap();
-        assert_eq!(back.grid, (-18, 0));
-        assert_eq!(back.textures, vec!["abc.dds".to_string()]);
-        assert_eq!(back.batches[0].vertices, v);
-        assert_eq!(back.batches[0].tier, Tier::Small);
-        assert_eq!(back.batches[0].cell, 7);
-        assert_eq!(back.batches[0].alpha, AlphaKind::Test);
-        assert_eq!(back.heights.unwrap()[5], 1.5);
+        cell.add_batches([
+            (batch(Tier::Small), v.clone(), [vec![0, 1, 2, 1, 2, 3], vec![], vec![0, 1, 3], vec![]]),
+            (batch(Tier::Large), v.clone(), [vec![2, 1, 3], vec![], vec![], vec![]]),
+        ]);
+        let (a, b) = (cell.batches[0].lods, cell.batches[1].lods);
+        assert_eq!(a, [Span { first: 0, count: 6 }, Span { first: 0, count: 6 }, Span { first: 9, count: 3 }, Span { first: 9, count: 3 }]);
+        // The first levels of both side by side.
+        assert_eq!(b, [Span { first: 6, count: 3 }; 4]);
+        assert_eq!(cell.pages[0].indices[6..9], [6, 5, 7]);
+        let bytes = cell.to_packed().unwrap();
+        assert_eq!(CookedCell::from_bytes(&bytes).unwrap(), cell);
+        assert_eq!(CookedCell::from_bytes(&unpack(&bytes).unwrap()).unwrap(), cell);
+        // Cut short or bent, it is an error, not a crash.
+        let raw = unpack(&bytes).unwrap().to_vec();
+        for n in 0..raw.len() {
+            assert!(CookedCell::from_bytes(&raw[..n]).is_err());
+        }
+        cell.batches[1].lods[2].count = 40;
+        assert!(CookedCell::from_bytes(&cell.to_packed().unwrap()).is_err());
+
+        assert_eq!(v.len(), 4 * VERTEX_BYTES);
         assert_eq!(i16::from_le_bytes([v[0], v[1]]), 2); // 1.0 / 0.5
-        assert_eq!(v[8] as i8, 0);
-        assert_eq!(v[10] as i8, 127);
+        assert_eq!(i16::from_le_bytes([v[UV_AT], v[UV_AT + 1]]), 512);
+        assert_eq!(v[COLOR_AT..VERTEX_BYTES], [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_full_page_is_followed_by_another() {
+        let mut cell = CookedCell::default();
+        let big = || (batch(Tier::Large), vec![0; 40_000 * VERTEX_BYTES], [vec![0u16, 1, 39_999], vec![], vec![], vec![]]);
+        cell.add_batches([big(), big()]);
+        assert_eq!((cell.pages.len(), cell.batches[0].page, cell.batches[1].page), (2, 0, 1));
+        assert_eq!(cell.pages[1].indices, [0, 1, 39_999]);
+    }
+
+    #[test]
+    fn wide_texture_coordinates_get_a_coarser_step() {
+        assert_eq!((uv_exp_for(15.0), uv_exp_for(16.0), uv_exp_for(100.0)), (0, 1, 3));
     }
 }

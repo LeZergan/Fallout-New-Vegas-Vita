@@ -248,18 +248,21 @@ impl ModelFile {
             w_f32(&mut w, *v);
         }
         w_u32(&mut w, self.batches.len() as u32);
+        let (mut runs, mut at) = (Vec::new(), 0);
         for b in &self.batches {
             w_u16(&mut w, b.texture);
             w.push(b.alpha);
             w.push(b.alpha_ref);
             w_u32(&mut w, (b.vertices.len() / VERTEX_BYTES) as u32);
             w_u32(&mut w, b.indices.len() as u32);
+            runs.extend([(w.len() - at, 0), (b.vertices.len(), VERTEX_BYTES as u32), (b.indices.len() * 2, crate::codec::INDICES)]);
+            at = w.len() + b.vertices.len() + b.indices.len() * 2;
             w.extend_from_slice(&b.vertices);
             for &i in &b.indices {
                 w_u16(&mut w, i);
             }
         }
-        crate::pack(&w)
+        crate::codec::pack_runs(&w, &runs)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> io::Result<ModelFile> {
@@ -299,6 +302,9 @@ impl ModelFile {
     }
 }
 
+/// A pose in a file: translation, rotation, scale.
+const POSE_BYTES: usize = 8 * 4;
+
 impl AnimFile {
     pub fn to_packed(&self) -> Vec<u8> {
         let mut w = b"NVK1".to_vec();
@@ -308,12 +314,15 @@ impl AnimFile {
         for &b in &self.bones {
             w_u16(&mut w, b);
         }
+        // A bone's pose beside the same bone's a frame before.
+        let head = w.len();
         for f in &self.frames {
             for p in f {
                 w_pose(&mut w, p);
             }
         }
-        crate::pack(&w)
+        let stride = (self.bones.len() * POSE_BYTES) as u32;
+        crate::codec::pack_runs(&w, &[(head, 0), (w.len() - head, stride)])
     }
 
     pub fn from_bytes(bytes: &[u8]) -> io::Result<AnimFile> {

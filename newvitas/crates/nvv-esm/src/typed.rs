@@ -273,13 +273,16 @@ pub struct CellInfo {
     pub flags: u8,
     pub water_height: Option<f32>,
     pub lighting: Option<CellLighting>,
+    /// Exterior: the landscape quadrants that are not drawn, one bit each.
+    pub hidden_land: u32,
 }
 
-/// CELL DATA, XCLW and XCLL [documented: schemas/fnv/world.json].
+/// CELL DATA, XCLC, XCLW and XCLL [documented: schemas/fnv/world.json].
 pub fn cell_info(r: &RecordData) -> CellInfo {
     let mut c = CellInfo { edid: r.edid(), ..Default::default() };
     let _ = r.visit(|sig, d| match sig {
         b"DATA" if !d.is_empty() => c.flags = d[0],
+        b"XCLC" if d.len() >= 12 => c.hidden_land = u32::from_le_bytes([d[8], d[9], d[10], d[11]]) & 15,
         b"XCLW" if d.len() >= 4 => c.water_height = Some(f32_at(d, 0)),
         b"XCLL" if d.len() >= 28 => {
             c.lighting = Some(CellLighting {

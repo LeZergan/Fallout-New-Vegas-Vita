@@ -8,18 +8,21 @@
 //!
 //! Drawing culls per batch (frustum and distance by tier: small, medium, large).
 
-use crate::{GpuPart, Lighting, Renderer};
+use crate::packed::{Look, Page};
+use crate::{Lighting, Renderer};
 use glam::{Mat4, Vec3, Vec4};
-use nvv_cooked::{AlphaKind, CookedCell, Tier};
+use nvv_cooked::{AlphaKind, CookedCell, Span, Tier};
 use nvv_mesh::Alpha;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 pub struct Batch {
-    pub part: GpuPart,
+    look: Look,
+    page: u16,
+    lods: [Span; 4],
     pub tier: Tier,
     /// The cooked batch's cell byte (LOD squares: the cell of an object block segment).
     pub cell: u8,
@@ -27,10 +30,37 @@ pub struct Batch {
     pub radius: f32,
 }
 
+/// When a batch is drawn, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// Opaque objects, then the terrain: the GPU shades only what shows.
+    Objects,
+    Terrain,
+    /// Alpha-tested objects, over the depth already laid down.
+    Cutout,
+    TerrainLayers,
+    Blended,
+}
+
+impl Pass {
+    fn of(b: &nvv_cooked::Batch) -> Pass {
+        match (b.tier, b.alpha) {
+            (Tier::TerrainBase, _) => Pass::Terrain,
+            (Tier::TerrainLayer, _) => Pass::TerrainLayers,
+            (_, AlphaKind::Opaque) if b.alpha_ref != nvv_cooked::SOLID_CUTOUT => Pass::Objects,
+            (_, AlphaKind::Opaque | AlphaKind::Test) => Pass::Cutout,
+            (_, AlphaKind::Blend | AlphaKind::Add) => Pass::Blended,
+        }
+    }
+}
+
 pub struct Cell {
     pub grid: (i32, i32),
     pub matrix: Mat4,
+    pages: Vec<Page>,
+    /// In drawing order, those of each pass together.
     pub batches: Vec<Batch>,
+    passes: [std::ops::Range<usize>; 5],
     /// Unique texture slots retained by this cell (released when the cell is freed).
     tex_ids: Vec<usize>,
     /// Vertex + index bytes uploaded for this cell.
@@ -54,7 +84,7 @@ pub struct CookedStats {
 
 /// Where cooked cells live: `<dir>/cells/*.nvc`, `<dir>/tex/*.dds`.
 pub fn available(dir: &Path) -> bool {
-    dir.join(nvv_cooked::EXTERIOR_DIR).is_dir() && dir.join(nvv_cooked::TEXTURE_DIR).is_dir()
+    nvv_cooked::worldpak::has(dir, nvv_cooked::EXTERIOR_DIR) && dir.join(nvv_cooked::TEXTURE_DIR).is_dir()
 }
 
 fn to_alpha(b: &nvv_cooked::Batch) -> Alpha {
@@ -111,8 +141,8 @@ fn retain_cell_textures(r: &mut Renderer, ids: &[Option<usize>]) -> Vec<usize> {
 }
 
 fn free_cell(r: &mut Renderer, cell: Cell) {
-    for b in cell.batches {
-        r.delete_part(b.part);
+    for p in cell.pages {
+        r.delete_page(p);
     }
     for id in cell.tex_ids {
         r.textures.release(id);
@@ -120,43 +150,84 @@ fn free_cell(r: &mut Renderer, cell: Cell) {
 }
 
 fn new_cell(cooked: &CookedCell) -> Cell {
-    let origin = Vec3::from(cooked.origin);
     Cell {
         grid: cooked.grid,
-        matrix: Mat4::from_translation(origin) * Mat4::from_scale(Vec3::splat(nvv_cooked::POS_SCALE)),
-        batches: Vec::with_capacity(cooked.batches.len()),
+        matrix: Mat4::from_translation(Vec3::from(cooked.origin)) * Mat4::from_scale(Vec3::splat(nvv_cooked::POS_SCALE)),
+        pages: Vec::with_capacity(cooked.pages.len()),
+        batches: Vec::new(),
+        passes: Default::default(),
         tex_ids: Vec::new(),
         gpu_bytes: 0,
         heights: cooked.heights.clone(),
     }
 }
 
-/// LAND uses world-space repeats. Removing a whole number of tiles per batch preserves
-/// GL_REPEAT and the mip derivatives while keeping fractional UVs precise on the Vita.
-fn rebase_land_uvs(vertices: &mut [u8]) {
-    const UV: usize = 12;
-    const STRIDE: usize = nvv_cooked::VERTEX_BYTES;
-    let Some(first) = vertices.get(..STRIDE) else { return };
-    let uv = |vertex: &[u8], axis: usize| f32::from_le_bytes(vertex[axis..axis + 4].try_into().unwrap());
-    let origin = [uv(first, UV).floor(), uv(first, UV + 4).floor()];
-    for vertex in vertices.chunks_exact_mut(STRIDE) {
-        for (axis, tile) in origin.iter().enumerate() {
-            let offset = UV + axis * 4;
-            let local = uv(vertex, offset) - tile;
-            vertex[offset..offset + 4].copy_from_slice(&local.to_le_bytes());
+/// Copied to the GPU at once, at most: about a third of a millisecond on the Vita.
+const SLICE: usize = 128 * 1024;
+
+/// Uploads the next slice of a cell's pages; `at` is how far the open page is. False once
+/// all are there.
+fn upload_slice(r: &mut Renderer, cell: &mut Cell, cooked: &mut CookedCell, at: &mut usize) -> bool {
+    loop {
+        // The open page is the last one made.
+        let open = cell.pages.len().checked_sub(1);
+        if let Some((page, data)) = open.map(|i| (&cell.pages[i], &mut cooked.pages[i])) {
+            let (vertices, indices) = (data.vertices.len(), data.indices.len() * 2);
+            if *at < vertices + indices {
+                let (bytes, from) = if *at < vertices { (&data.vertices[..], *at) } else { (crate::index_bytes(&data.indices), *at - vertices) };
+                let slice = &bytes[from..(from + SLICE).min(bytes.len())];
+                r.fill_page(page, *at >= vertices, from, slice);
+                *at += slice.len();
+                return true;
+            }
+            // On the GPU: the heap has it back.
+            *data = Default::default();
         }
+        let Some(next) = cooked.pages.get(cell.pages.len()) else { return false };
+        let (vertices, indices) = (next.vertices.len(), next.indices.len() * 2);
+        let Ok(page) = r.create_page(vertices, indices) else {
+            // No room for it: what it holds is not drawn.
+            let lost = cell.pages.len() as u16;
+            cooked.batches.retain(|b| b.page < lost);
+            return false;
+        };
+        cell.pages.push(page);
+        cell.gpu_bytes += vertices + indices;
+        *at = 0;
     }
 }
 
-fn upload_batch(r: &mut Renderer, cell: &mut Cell, origin: Vec3, b: &nvv_cooked::Batch, tex_ids: &[Option<usize>], st: &mut CookedStats) {
-    let texture = tex_ids.get(b.texture as usize).copied().flatten();
-    if let Ok(part) = r.upload_cooked(&b.vertices, &b.indices, texture, to_alpha(b)) {
-        st.batches += 1;
-        st.vertices += b.vertex_count();
-        st.triangles += b.indices.len() / 3;
-        cell.gpu_bytes += b.vertices.len() + b.indices.len() * 2;
-        cell.batches.push(Batch { part, tier: b.tier, cell: b.cell, center: origin + Vec3::from(b.center), radius: b.radius });
+/// The cell's batches, once its textures and pages are there.
+fn place_batches(cell: &mut Cell, cooked: &CookedCell, tex_ids: &[Option<usize>], st: &mut CookedStats) {
+    let origin = Vec3::from(cooked.origin);
+    let mut order: Vec<&nvv_cooked::Batch> = cooked.batches.iter().collect();
+    order.sort_by_key(|b| Pass::of(b) as u8); // as they are in the file already
+    for (pass, range) in cell.passes.iter_mut().enumerate() {
+        let at = |p: usize| order.partition_point(|b| (Pass::of(b) as usize) < p);
+        *range = at(pass)..at(pass + 1);
     }
+    for b in order {
+        st.batches += 1;
+        st.triangles += b.triangles();
+        let look = Look {
+            texture: tex_ids.get(b.texture as usize).copied().flatten(),
+            alpha: to_alpha(b),
+            two_sided: b.two_sided,
+            layer: b.tier == Tier::TerrainLayer,
+            uv_scale: b.uv_scale(),
+        };
+        cell.batches.push(Batch { look, page: b.page, lods: b.lods, tier: b.tier, cell: b.cell, center: origin + Vec3::from(b.center), radius: b.radius });
+    }
+}
+
+/// A cell with its textures loaded already, uploaded whole.
+fn upload_whole(r: &mut Renderer, mut cooked: CookedCell, tex_ids: &[Option<usize>], st: &mut CookedStats) -> Cell {
+    let mut cell = new_cell(&cooked);
+    st.vertices += cooked.pages.iter().map(|p| p.vertex_count()).sum::<usize>();
+    let mut at = 0;
+    while upload_slice(r, &mut cell, &mut cooked, &mut at) {}
+    place_batches(&mut cell, &cooked, tex_ids, st);
+    cell
 }
 
 #[derive(Default)]
@@ -183,17 +254,12 @@ impl CookedScene {
                     .textures
                     .iter()
                     .map(|n| {
-                        let data = load.textures.iter().find(|(name, _)| name == n).and_then(|(_, d)| d.as_deref());
+                        let data = load.textures.iter().find(|(name, _)| name == n).and_then(|(_, d)| d.get()).and_then(|d| d.as_deref());
                         texture_from(r, dir, n, data, false, &mut st)
                     })
                     .collect();
-                let mut cell = new_cell(&load.cooked);
-                let origin = Vec3::from(load.cooked.origin);
-                for b in &load.cooked.batches {
-                    upload_batch(r, &mut cell, origin, b, &tex_ids, &mut st);
-                }
                 st.cells += 1;
-                scene.cells.push(cell);
+                scene.cells.push(upload_whole(r, load.cooked, &tex_ids, &mut st));
             }
         }
         st.ms = t.elapsed().as_secs_f32() * 1000.0;
@@ -213,7 +279,7 @@ impl CookedScene {
     /// None when it has no file.
     pub fn load_interior(r: &mut Renderer, dir: &Path, cell: u32) -> Option<CookedScene> {
         let t = Instant::now();
-        let bytes = std::fs::read(dir.join("interiors").join(nvv_cooked::interiors::file_name(cell))).ok()?;
+        let bytes = nvv_cooked::worldpak::read(dir, &dir.join("interiors").join(nvv_cooked::interiors::file_name(cell)))?;
         let cooked = CookedCell::from_bytes(&bytes).ok()?;
         let mut st = CookedStats { file_bytes: bytes.len(), ..Default::default() };
         let tex_ids: Vec<Option<usize>> = cooked
@@ -227,12 +293,9 @@ impl CookedScene {
                 texture_from(r, dir, n, data.as_deref(), true, &mut st)
             })
             .collect();
-        let mut c = new_cell(&cooked);
-        c.tex_ids = retain_cell_textures(r, &tex_ids);
-        let origin = Vec3::from(cooked.origin);
-        for b in &cooked.batches {
-            upload_batch(r, &mut c, origin, b, &tex_ids, &mut st);
-        }
+        let retained = retain_cell_textures(r, &tex_ids);
+        let mut c = upload_whole(r, cooked, &tex_ids, &mut st);
+        c.tex_ids = retained;
         st.cells = 1;
         st.ms = t.elapsed().as_secs_f32() * 1000.0;
         Some(CookedScene { cells: vec![c], stats: st })
@@ -252,12 +315,35 @@ impl CookedScene {
     }
 }
 
+/// A texture file's bytes (None: no such file), shared by the cells read at the same time.
+pub type TextureFile = Arc<OnceLock<Option<Vec<u8>>>>;
+
+/// The texture files being read or waiting to be uploaded, so that neighbouring cells (which
+/// share most of their textures) read each file once. An entry lives as long as a load holds it.
+type InFlight = HashMap<(PathBuf, String), Weak<OnceLock<Option<Vec<u8>>>>>;
+
+/// The shared file of texture `name`, read or not yet.
+fn in_flight(dir: &Path, name: &str) -> TextureFile {
+    static FILES: OnceLock<Mutex<InFlight>> = OnceLock::new();
+    let mut files = FILES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let key = (dir.to_path_buf(), name.to_string());
+    if let Some(f) = files.get(&key).and_then(Weak::upgrade) {
+        return f;
+    }
+    if files.len() >= 512 {
+        files.retain(|_, f| f.strong_count() > 0);
+    }
+    let f = TextureFile::default();
+    files.insert(key, Arc::downgrade(&f));
+    f
+}
+
 /// A cell file and the texture files it names, read off the main thread.
 pub struct CellLoad {
     pub grid: (i32, i32),
     pub cooked: CookedCell,
     /// (name, bytes) for textures not known to be loaded when the read started.
-    pub textures: Vec<(String, Option<Vec<u8>>)>,
+    pub textures: Vec<(String, TextureFile)>,
     pub file_bytes: usize,
     pub read_ms: f32,
 }
@@ -278,59 +364,52 @@ const TEXTURE_READERS: usize = 3;
 /// A texture reader thread's stack: a file read and a Vec, far below the 2 MiB default.
 const READER_STACK: usize = 128 * 1024;
 
-/// Reads one cooked file of `dir/sub` and the textures it names that are not `known`.
-fn read_path(dir: &Path, path: &Path, grid: (i32, i32), known: Option<&Mutex<HashSet<String>>>) -> Option<CellLoad> {
-    let t = Instant::now();
-    let bytes = std::fs::read(path).ok()?;
-    let mut cooked = CookedCell::from_bytes(&bytes).ok()?;
-    if cooked.heights.is_some() {
-        for batch in &mut cooked.batches {
-            if matches!(batch.tier, Tier::TerrainBase | Tier::TerrainLayer) {
-                rebase_land_uvs(&mut batch.vertices);
-            }
-        }
+/// Reads texture files, in the order they lie in the pack (a part is opened once, and read
+/// forwards).
+fn read_textures(dir: &Path, mut names: Vec<String>) -> Vec<(String, TextureFile)> {
+    if let Some(pack) = nvv_cooked::texpak::pack(dir) {
+        names.sort_by_cached_key(|n| pack.entry(n).map_or((u16::MAX, u32::MAX), |e| (e.part, e.offset)));
     }
-    let names: Vec<&String> = cooked.textures.iter().filter(|n| !known.is_some_and(|k| k.lock().unwrap().contains(*n))).collect();
-    let read = |chunk: &[&String]| -> Vec<(String, Option<Vec<u8>>)> { chunk.iter().map(|n| ((*n).clone(), nvv_cooked::read_texture(dir, n))).collect() };
-    let textures = if names.len() < 8 {
-        read(&names)
+    names.dedup();
+    let files: Vec<(String, TextureFile)> = names.into_iter().map(|n| { let f = in_flight(dir, &n); (n, f) }).collect();
+    let read = |chunk: &[(String, TextureFile)]| {
+        for (n, f) in chunk {
+            f.get_or_init(|| nvv_cooked::read_texture(dir, n));
+        }
+    };
+    if files.len() < 8 {
+        read(&files);
     } else {
         // The readers on small stacks (a file read needs little), and a chunk read here
         // when its thread cannot be made: three cells read at once made nine threads with
         // the default 2 MiB stacks, more than the Vita had left at boot, and the failed
         // thread aborted the run (crash dump 2026-11-29 19:08).
-        let per = names.len().div_ceil(TEXTURE_READERS);
+        let read = &read;
         std::thread::scope(|s| {
-            let mut here = Vec::new();
-            let mut handles = Vec::new();
-            for c in names.chunks(per) {
-                match std::thread::Builder::new().name("nv_texread".into()).stack_size(READER_STACK).spawn_scoped(s, move || read(c)) {
-                    Ok(h) => handles.push(h),
-                    Err(_) => here.extend(read(c)),
+            let mut chunks = files.chunks(files.len().div_ceil(TEXTURE_READERS));
+            let own = chunks.next();
+            for c in chunks {
+                if std::thread::Builder::new().name("nv_texread".into()).stack_size(READER_STACK).spawn_scoped(s, move || read(c)).is_err() {
+                    read(c);
                 }
             }
-            here.extend(handles.into_iter().flat_map(|h| h.join().unwrap_or_default()));
-            here
-        })
-    };
-    Some(CellLoad { grid, cooked, textures, file_bytes: bytes.len(), read_ms: t.elapsed().as_secs_f32() * 1000.0 })
+            own.into_iter().for_each(read);
+        });
+    }
+    files
 }
 
-#[cfg(test)]
-#[test]
-fn land_rebase_preserves_repeat_phase_and_uv_gradients() {
-    let mut packed = Vec::new();
-    for uv in [[-947.0, 1040.0], [-946.5, 1040.5], [-947.5, 1041.0]] {
-        nvv_cooked::pack_vertex(&mut packed, [0.0; 3], [0.0, 0.0, 1.0], uv, [255; 4]);
-    }
-    rebase_land_uvs(&mut packed);
-    for (vertex, expected) in packed.chunks_exact(nvv_cooked::VERTEX_BYTES)
-        .zip([[0.0, 0.0], [0.5, 0.5], [-0.5, 1.0]])
-    {
-        let u = f32::from_le_bytes(vertex[12..16].try_into().unwrap());
-        let v = f32::from_le_bytes(vertex[16..20].try_into().unwrap());
-        assert_eq!([u, v], expected);
-    }
+/// Reads one cooked file of `dir/sub` and the textures it names that are not `known`.
+fn read_path(dir: &Path, path: &Path, grid: (i32, i32), known: Option<&Mutex<HashSet<String>>>) -> Option<CellLoad> {
+    let t = Instant::now();
+    let bytes = nvv_cooked::worldpak::read(dir, path)?;
+    let cooked = CookedCell::from_bytes(&bytes).ok()?;
+    let names: Vec<String> = {
+        let known = known.map(|k| k.lock().unwrap_or_else(|e| e.into_inner()));
+        cooked.textures.iter().filter(|n| !known.as_ref().is_some_and(|k| k.contains(*n))).cloned().collect()
+    };
+    let textures = read_textures(dir, names);
+    Some(CellLoad { grid, cooked, textures, file_bytes: bytes.len(), read_ms: t.elapsed().as_secs_f32() * 1000.0 })
 }
 
 #[derive(Default, Clone, Debug)]
@@ -351,8 +430,75 @@ pub struct StreamStats {
 struct Uploading {
     load: CellLoad,
     cell: Cell,
+    /// The cell's textures uploaded so far, in the file's order.
     tex_ids: Vec<Option<usize>>,
-    next: usize,
+    /// How far the page being uploaded is, bytes.
+    at: usize,
+}
+
+/// How far ahead of a moving camera cells are asked for, seconds: about what a dense cell
+/// takes from the memory card to the screen.
+const LOOK_AHEAD: f32 = 3.0;
+/// A jump, not a movement (units per second; a running player does about 400).
+const JUMP_SPEED: f32 = 20_000.0;
+
+/// The camera's smoothed speed over the ground, for asking for cells before it is there.
+#[derive(Default)]
+struct Motion {
+    last: Option<(Vec3, Instant)>,
+    velocity: glam::Vec2,
+}
+
+impl Motion {
+    fn step(&mut self, camera: Vec3, now: Instant) {
+        if let Some((p, t)) = self.last {
+            let dt = now.duration_since(t).as_secs_f32();
+            if dt <= 0.0 {
+                return;
+            }
+            let v = (camera - p).truncate() / dt;
+            if v.length() > JUMP_SPEED || dt > 1.0 {
+                self.velocity = glam::Vec2::ZERO;
+            } else {
+                self.velocity += (v - self.velocity) * (dt / 0.5).min(1.0);
+            }
+        }
+        self.last = Some((camera, now));
+    }
+
+    /// Where the camera will be, at most one grid step (`size` units) away.
+    fn ahead(&self, camera: Vec3, size: f32) -> Vec3 {
+        camera + (self.velocity * LOOK_AHEAD).clamp_length_max(size).extend(0.0)
+    }
+}
+
+fn ring(a: (i32, i32), b: (i32, i32), step: i32) -> i32 {
+    (a.0 - b.0).abs().max((a.1 - b.1).abs()) / step
+}
+
+/// Whether a loaded square stays: inside the unload ring of where the camera is, and, unless
+/// it is wanted there now, of where it is going. Walking on, the squares behind make room for
+/// those ahead, so no more are loaded at once than without looking ahead.
+fn kept(g: (i32, i32), centre: (i32, i32), ahead: (i32, i32), step: i32, radius: i32, unload: i32) -> bool {
+    let d = ring(g, centre, step);
+    d <= radius || (d <= unload && ring(g, ahead, step) <= unload)
+}
+
+/// The squares to have: those around the camera first, then those around where it is going;
+/// each nearest first to `p`, the place it is going.
+fn wanted_squares(centre: (i32, i32), ahead: (i32, i32), p: Vec3, step: i32, radius: i32) -> Vec<(i32, i32)> {
+    let around = |c: (i32, i32)| (-radius..=radius).flat_map(move |dy| (-radius..=radius).map(move |dx| (c.0 + dx * step, c.1 + dy * step)));
+    let size = step as f32 * 4096.0;
+    let far = |g: (i32, i32)| {
+        let mid = glam::Vec2::new(g.0 as f32, g.1 as f32) * 4096.0 + size / 2.0;
+        mid.distance_squared(p.truncate())
+    };
+    let mut all: Vec<(i32, i32)> = around(centre).collect();
+    if ahead != centre {
+        all.extend(around(ahead).filter(|g| ring(*g, centre, step) > radius));
+    }
+    all.sort_by(|a, b| (ring(*a, centre, step) > radius).cmp(&(ring(*b, centre, step) > radius)).then(far(*a).total_cmp(&far(*b))).then(a.cmp(b)));
+    all
 }
 
 pub struct StreamConfig {
@@ -405,6 +551,9 @@ pub struct CookedWorld {
     rx: Receiver<((i32, i32), Option<CellLoad>)>,
     queue: VecDeque<CellLoad>,
     uploading: Option<Uploading>,
+    motion: Motion,
+    /// What freed cells still hold on the GPU, given back within the frame's budget.
+    dying: Vec<Cell>,
     pub stats: StreamStats,
 }
 
@@ -439,6 +588,8 @@ impl CookedWorld {
             rx,
             queue: VecDeque::new(),
             uploading: None,
+            motion: Motion::default(),
+            dying: Vec::new(),
             stats: StreamStats::default(),
         }
     }
@@ -476,6 +627,10 @@ impl CookedWorld {
         if let Some(u) = self.uploading.take() {
             free_cell(r, u.cell);
         }
+        for cell in self.dying.drain(..) {
+            free_cell(r, cell);
+        }
+        self.motion = Motion::default();
         self.queue.clear();
         self.stats.resident = 0;
         self.stats.resident_gpu_bytes = 0;
@@ -494,35 +649,30 @@ impl CookedWorld {
         let st = self.kind.step();
         let mut tex_changed = false;
 
-        // Free what is beyond the unload ring.
-        let far: Vec<(i32, i32)> = self
-            .cells
-            .keys()
-            .copied()
-            .filter(|g| (g.0 - centre.0).abs() > self.cfg.unload_radius * st || (g.1 - centre.1).abs() > self.cfg.unload_radius * st)
-            .collect();
+        // Look ahead where there is room between the load and the unload ring.
+        self.motion.step(camera, Instant::now());
+        let (radius, unload) = (self.cfg.radius, self.cfg.unload_radius);
+        let looks = unload > radius && !matches!(self.kind, Kind::Interior(_));
+        let going = if looks { self.motion.ahead(camera, st as f32 * 4096.0) } else { camera };
+        let ahead = self.key_of(going);
+
+        // Free what is beyond the unload ring: out of the world now, off the GPU below.
+        let far: Vec<(i32, i32)> = self.cells.keys().copied().filter(|&g| !kept(g, centre, ahead, st, radius, unload)).collect();
         for g in far {
             if let Some(cell) = self.cells.remove(&g) {
-                free_cell(r, cell);
+                self.dying.push(cell);
                 self.stats.unloaded += 1;
-                tex_changed = true;
             }
         }
 
-        // Request what is missing, nearest first.
-        let mut wanted = Vec::new();
-        for dy in -self.cfg.radius..=self.cfg.radius {
-            for dx in -self.cfg.radius..=self.cfg.radius {
-                let g = (centre.0 + dx * st, centre.1 + dy * st);
-                let busy = self.uploading.as_ref().is_some_and(|u| u.load.grid == g) || self.queue.iter().any(|l| l.grid == g);
-                if !self.cells.contains_key(&g) && !self.pending.contains(&g) && !self.missing.contains(&g) && !busy {
-                    wanted.push((dx * dx + dy * dy, g));
-                }
-            }
-        }
-        wanted.sort();
+        // Request what is missing.
+        let mut wanted = wanted_squares(centre, ahead, going, st, radius);
+        wanted.retain(|g| {
+            let busy = self.uploading.as_ref().is_some_and(|u| u.load.grid == *g) || self.queue.iter().any(|l| l.grid == *g);
+            !self.cells.contains_key(g) && !self.pending.contains(g) && !self.missing.contains(g) && !busy
+        });
         let in_flight = self.pending.len() + self.queue.len() + usize::from(self.uploading.is_some());
-        for (_, g) in wanted.into_iter().take(self.cfg.max_in_flight.saturating_sub(in_flight)) {
+        for g in wanted.into_iter().take(self.cfg.max_in_flight.saturating_sub(in_flight)) {
             self.pending.insert(g);
             self.stats.requested += 1;
             let (dir, world, tx, known) = (self.dir.clone(), self.world, self.tx.clone(), self.known_textures.clone());
@@ -541,9 +691,9 @@ impl CookedWorld {
         while let Ok((g, load)) = self.rx.try_recv() {
             self.pending.remove(&g);
             match load {
-                Some(l) => {
+                Some(mut l) => {
                     self.stats.read_ms_max = self.stats.read_ms_max.max(l.read_ms);
-                    self.stats.totals.file_bytes += l.file_bytes;
+                    self.stats.totals.file_bytes += std::mem::take(&mut l.file_bytes);
                     self.queue.push_back(l);
                 }
                 None => {
@@ -553,48 +703,74 @@ impl CookedWorld {
             }
         }
 
-        // Upload within the budget: textures of a cell first, then its batches.
+        // Within the budget: give back what freed cells held, then upload, a cell's textures
+        // first, then its pages in slices. The clock is read after every texture and slice.
         let t = Instant::now();
         let budget = self.cfg.upload_budget_ms;
         while t.elapsed().as_secs_f32() * 1000.0 < budget {
+            let Some(cell) = self.dying.last_mut() else { break };
+            match cell.pages.pop() {
+                Some(p) => r.delete_page(p),
+                None => {
+                    free_cell(r, self.dying.pop().unwrap());
+                    tex_changed = true;
+                }
+            }
+        }
+        while t.elapsed().as_secs_f32() * 1000.0 < budget {
             if self.uploading.is_none() {
-                // Nearest queued cell still wanted; drop the ones the camera left behind.
-                let reach = self.cfg.unload_radius * st;
-                self.queue.retain(|l| (l.grid.0 - centre.0).abs() <= reach && (l.grid.1 - centre.1).abs() <= reach);
-                let Some(i) = (0..self.queue.len()).min_by_key(|&i| {
-                    let g = self.queue[i].grid;
-                    (g.0 - centre.0).pow(2) + (g.1 - centre.1).pow(2)
-                }) else {
+                // The queued cell wanted most; drop the ones the camera left behind.
+                self.queue.retain(|l| kept(l.grid, centre, ahead, st, radius, unload));
+                let order = wanted_squares(centre, ahead, going, st, radius);
+                let rank = |g: (i32, i32)| order.iter().position(|o| *o == g).unwrap_or(usize::MAX);
+                let Some(i) = (0..self.queue.len()).min_by_key(|&i| rank(self.queue[i].grid)) else {
                     break;
                 };
-                let load = self.queue.remove(i).unwrap();
-                let mut st = std::mem::take(&mut self.stats.totals);
-                let dir = &self.dir;
-                let tex_ids: Vec<Option<usize>> = load
-                    .cooked
-                    .textures
-                    .iter()
-                    .map(|n| {
-                        let data = load.textures.iter().find(|(name, _)| name == n).and_then(|(_, d)| d.as_deref());
-                        texture_from(r, dir, n, data, true, &mut st)
-                    })
-                    .collect();
-                self.stats.totals = st;
-                let mut cell = new_cell(&load.cooked);
-                cell.tex_ids = retain_cell_textures(r, &tex_ids);
-                tex_changed = true;
-                self.uploading = Some(Uploading { load, cell, tex_ids, next: 0 });
+                let mut load = self.queue.remove(i).unwrap();
+                // Textures on the GPU when the cell was read and evicted since: read again on
+                // a worker, not here.
+                let gone: Vec<String> = {
+                    let known = self.known_textures.lock().unwrap_or_else(|e| e.into_inner());
+                    load.cooked.textures.iter().filter(|n| !known.contains(*n) && !load.textures.iter().any(|(name, _)| name == *n)).cloned().collect()
+                };
+                if !gone.is_empty() {
+                    self.pending.insert(load.grid);
+                    let (dir, tx) = (self.dir.clone(), self.tx.clone());
+                    spawn(Box::new(move || {
+                        load.textures.extend(read_textures(&dir, gone));
+                        let _ = tx.send((load.grid, Some(load)));
+                    }));
+                    continue;
+                }
+                let cell = new_cell(&load.cooked);
+                let tex_ids = Vec::with_capacity(load.cooked.textures.len());
+                self.uploading = Some(Uploading { load, cell, tex_ids, at: 0 });
                 continue;
             }
             let u = self.uploading.as_mut().unwrap();
-            if u.next < u.load.cooked.batches.len() {
-                let origin = Vec3::from(u.load.cooked.origin);
-                let mut st = std::mem::take(&mut self.stats.totals);
-                upload_batch(r, &mut u.cell, origin, &u.load.cooked.batches[u.next], &u.tex_ids, &mut st);
-                self.stats.totals = st;
-                u.next += 1;
-            } else {
-                let done = self.uploading.take().unwrap();
+            if let Some(name) = u.load.cooked.textures.get(u.tex_ids.len()) {
+                let file = u.load.textures.iter().position(|(n, _)| n == name);
+                let data = file.and_then(|i| u.load.textures[i].1.get()).and_then(|d| d.as_deref());
+                let id = texture_from(r, &self.dir, name, data, true, &mut self.stats.totals);
+                u.tex_ids.push(id);
+                // Held from now on: nothing may evict it before the cell is whole.
+                if let Some(id) = id.filter(|id| !u.cell.tex_ids.contains(id)) {
+                    r.textures.retain(id);
+                    u.cell.tex_ids.push(id);
+                }
+                // Its bytes are on the GPU: the heap has them back now, not with the cell.
+                if let Some(i) = file {
+                    u.load.textures.swap_remove(i);
+                }
+                tex_changed = true;
+            } else if u.cell.pages.is_empty() && u.at == 0 {
+                self.stats.totals.vertices += u.load.cooked.pages.iter().map(|p| p.vertex_count()).sum::<usize>();
+                if !upload_slice(r, &mut u.cell, &mut u.load.cooked, &mut u.at) {
+                    u.at = usize::MAX;
+                }
+            } else if u.at == usize::MAX || !upload_slice(r, &mut u.cell, &mut u.load.cooked, &mut u.at) {
+                let mut done = self.uploading.take().unwrap();
+                place_batches(&mut done.cell, &done.load.cooked, &done.tex_ids, &mut self.stats.totals);
                 self.stats.totals.cells += 1;
                 self.stats.loaded += 1;
                 self.cells.insert(done.cell.grid, done.cell);
@@ -669,45 +845,36 @@ pub fn draw_world(
     env: &Environment,
 ) {
     let planes = frustum_planes(viewproj);
-    let medium_distance = (small_distance * 1.8).min(object_far);
-    let near_visible = |b: &Batch| -> bool {
-        let limit = match b.tier {
-            Tier::Small => small_distance,
-            Tier::Medium => medium_distance,
-            _ => object_far,
-        };
-        b.center.distance(camera) - b.radius < limit && sphere_visible(&planes, b.center, b.radius)
+    let view = View::new(viewproj, &planes, camera, [object_far, (small_distance * 1.8).min(object_far), small_distance], r.lod_pixels);
+    let far_view = View { reach: [light.fog_far; 3], ..view };
+    // Nearest first: an alpha-tested surface hides nothing behind it, but is hidden itself.
+    let mut cells: Vec<&Cell> = near.cells.values().collect();
+    let away = |c: &Cell| (Vec3::from(c.matrix.w_axis.truncate()) - camera).truncate().length_squared();
+    cells.sort_by(|a, b| away(a).total_cmp(&away(b)));
+    let squares: Vec<&Cell> = lod.map_or(Vec::new(), |l| l.cells.values().collect());
+    let all = |_: &Batch| true;
+    let replaced = |sq: &Cell, b: &Batch| -> bool {
+        if b.cell == nvv_cooked::NO_CELL {
+            (0..4).any(|dx| (0..4).any(|dy| near.is_loaded((sq.grid.0 + dx, sq.grid.1 + dy))))
+        } else {
+            near.is_loaded((sq.grid.0 + (b.cell >> 2) as i32, sq.grid.1 + (b.cell & 3) as i32))
+        }
     };
-    let far_visible = |b: &Batch| b.center.distance(camera) - b.radius < light.fog_far && sphere_visible(&planes, b.center, b.radius);
-    let is_object = |b: &Batch| matches!(b.tier, Tier::Large | Tier::Medium | Tier::Small);
-    let is_test = |b: &Batch| matches!(b.part.alpha, Alpha::Test(_));
     r.begin(viewproj, camera, light, clear);
 
-    // Opaque first (the plain shader keeps the GPU's hidden-surface removal), then alpha-tested
-    // parts (the cutout shader) over the depth already laid down, then terrain layers and blends.
-    for cell in near.cells.values() {
-        for b in cell.batches.iter().filter(|b| is_object(b) && b.part.alpha == Alpha::Opaque && near_visible(b)) {
-            r.draw(&b.part, &cell.matrix, false);
-        }
+    // Opaque first (the plain shader keeps the GPU's hidden-surface removal), then what is
+    // alpha-tested over the depth already laid down, the sky where nothing is yet, then
+    // terrain layers and blends.
+    for cell in &cells {
+        view.draw(r, cell, Pass::Objects, all);
     }
-    for cell in near.cells.values() {
-        for b in cell.batches.iter().filter(|b| b.tier == Tier::TerrainBase && near_visible(b)) {
-            r.draw(&b.part, &cell.matrix, false);
-        }
+    for cell in &cells {
+        view.draw(r, cell, Pass::Terrain, all);
     }
-    let lod_object_shown = |sq: &Cell, b: &Batch| -> bool {
-        if b.cell == nvv_cooked::NO_CELL {
-            !(0..4).any(|dx| (0..4).any(|dy| near.is_loaded((sq.grid.0 + dx, sq.grid.1 + dy))))
-        } else {
-            !near.is_loaded((sq.grid.0 + (b.cell >> 2) as i32, sq.grid.1 + (b.cell & 3) as i32))
-        }
-    };
-    if let Some(lod) = lod {
-        for sq in lod.cells.values() {
-            for b in sq.batches.iter().filter(|b| is_object(b) && !is_test(b) && far_visible(b) && lod_object_shown(sq, b)) {
-                r.draw(&b.part, &sq.matrix, false);
-            }
-        }
+    for sq in &squares {
+        far_view.draw(r, sq, Pass::Objects, |b| !replaced(sq, b));
+    }
+    if !squares.is_empty() {
         // Rectangle around the loaded cells.
         let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         for g in near.cells.keys() {
@@ -717,33 +884,24 @@ pub fn draw_world(
             rect = [0.0; 4];
         }
         r.set_sink(rect, 2000.0);
-        for sq in lod.cells.values() {
-            for b in sq.batches.iter().filter(|b| b.tier == Tier::TerrainBase && far_visible(b)) {
-                r.draw(&b.part, &sq.matrix, false);
-            }
+        for sq in &squares {
+            far_view.draw(r, sq, Pass::Terrain, all);
         }
         r.set_sink([0.0; 4], 0.0);
+    }
+    for cell in &cells {
+        view.draw(r, cell, Pass::Cutout, all);
+    }
+    for sq in &squares {
+        far_view.draw(r, sq, Pass::Cutout, |b| !replaced(sq, b));
     }
     if let Some((sky, frame)) = env.sky {
         sky.draw(r, frame, camera, light.fog_far);
     }
-    for cell in near.cells.values() {
-        for b in cell.batches.iter().filter(|b| is_object(b) && is_test(b) && near_visible(b)) {
-            r.draw(&b.part, &cell.matrix, false);
-        }
+    for cell in &cells {
+        view.draw(r, cell, Pass::TerrainLayers, all);
     }
-    if let Some(lod) = lod {
-        for sq in lod.cells.values() {
-            for b in sq.batches.iter().filter(|b| is_object(b) && is_test(b) && far_visible(b) && lod_object_shown(sq, b)) {
-                r.draw(&b.part, &sq.matrix, false);
-            }
-        }
-    }
-    for cell in near.cells.values() {
-        for b in cell.batches.iter().filter(|b| b.tier == Tier::TerrainLayer && near_visible(b)) {
-            r.draw(&b.part, &cell.matrix, true);
-        }
-    }
+    r.leave_packed();
     if let Some((actors, place)) = env.actors {
         let inline = |job: Box<dyn FnOnce() + Send>| job();
         actors.borrow_mut().draw(r, place, viewproj, &planes, camera, light, env.seconds, env.spawn.unwrap_or(&inline));
@@ -752,10 +910,9 @@ pub fn draw_world(
         let sky = env.sky.map_or([light.fog_col.x, light.fog_col.y, light.fog_col.z], |(_, f)| crate::sky::Sky::horizon(f));
         water.draw(r, viewproj, &planes, camera, light, &crate::water::WaterLight { sky, seconds: env.seconds });
     }
-    for cell in near.cells.values() {
-        for b in cell.batches.iter().filter(|b| is_object(b) && b.part.alpha.blended() && near_visible(b)) {
-            r.draw(&b.part, &cell.matrix, false);
-        }
+    // Blends over each other want the farthest first.
+    for cell in cells.iter().rev() {
+        view.draw(r, cell, Pass::Blended, all);
     }
     r.end();
 }
@@ -786,34 +943,130 @@ fn draw_cells<'a>(
     small_distance: f32,
 ) {
     let planes = frustum_planes(viewproj);
-    let medium_distance = (small_distance * 1.8).min(light.fog_far);
-    let visible = |b: &Batch| -> bool {
-        let limit = match b.tier {
-            Tier::Small => small_distance,
-            Tier::Medium => medium_distance,
-            _ => light.fog_far,
-        };
-        b.center.distance(camera) - b.radius < limit && sphere_visible(&planes, b.center, b.radius)
-    };
+    let far = light.fog_far;
+    let view = View::new(viewproj, &planes, camera, [far, (small_distance * 1.8).min(far), small_distance], r.lod_pixels);
     r.begin(viewproj, camera, light, clear);
-    // Opaque first (the plain shader keeps the GPU's hidden-surface removal), then alpha-tested
-    // objects, terrain layers and blends (as in draw_world).
-    let object = |b: &Batch| matches!(b.tier, Tier::Large | Tier::Medium | Tier::Small);
-    let passes: [&dyn Fn(&Batch) -> bool; 5] = [
-        &|b| object(b) && b.part.alpha == Alpha::Opaque,
-        &|b| b.tier == Tier::TerrainBase,
-        &|b| object(b) && matches!(b.part.alpha, Alpha::Test(_)),
-        &|b| b.tier == Tier::TerrainLayer,
-        &|b| object(b) && b.part.alpha.blended(),
-    ];
-    for (pass, wanted) in passes.iter().enumerate() {
+    for pass in [Pass::Objects, Pass::Terrain, Pass::Cutout, Pass::TerrainLayers, Pass::Blended] {
         for cell in cells.clone() {
-            for b in cell.batches.iter().filter(|b| wanted(b) && visible(b)) {
-                r.draw(&b.part, &cell.matrix, pass == 3);
-            }
+            view.draw(r, cell, pass, |_| true);
         }
     }
     r.end();
+}
+
+/// Where the world is seen from.
+#[derive(Clone, Copy)]
+struct View<'a> {
+    planes: &'a [Vec4; 6],
+    camera: Vec3,
+    /// How far large, medium and small objects are drawn.
+    reach: [f32; 3],
+    /// From how far on each level of a batch stays within [`LOD_PIXELS`].
+    levels: [f32; 4],
+}
+
+/// How far off a level may look, in pixels of the Vita's screen (`Renderer::lod_pixels`):
+/// 3% to 5% fewer triangles than at 1, and 3 saves no more. The cook keeps thin shapes whole
+/// in every level (`nvv-cook`'s `bake::Shapes`); before it did, rails vanished from here on.
+pub const LOD_PIXELS: f32 = 2.0;
+/// Half the Vita's screen height, pixels.
+const SCREEN_HALF: f32 = 272.0;
+/// Indices drawn out of view to join two ranges: 170 vertices or so cost the GPU less than
+/// another draw costs the CPU.
+const BRIDGE: u32 = 384;
+
+/// Whether a batch is drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Seen {
+    /// At this level.
+    At(usize),
+    /// Out of the view: not needed, but no harm.
+    Beside,
+    /// Must not show: too far for its size, or another one stands for it.
+    Never,
+}
+
+/// The ranges of one look to draw next.
+#[derive(Clone, Copy)]
+struct Run {
+    /// The batch it began with.
+    batch: usize,
+    level: usize,
+    first: u32,
+    /// Where what is seen ends, and the batches out of view after it.
+    end: u32,
+    reach: u32,
+}
+
+impl<'a> View<'a> {
+    fn new(viewproj: &Mat4, planes: &'a [Vec4; 6], camera: Vec3, reach: [f32; 3], pixels: f32) -> View<'a> {
+        // Pixels a unit takes up at distance 1: the projection's vertical scale.
+        let up = Vec3::new(viewproj.x_axis.y, viewproj.y_axis.y, viewproj.z_axis.y).length() * SCREEN_HALF;
+        View { planes, camera, reach, levels: nvv_cooked::LOD_ERRORS.map(|e| e * up / pixels) }
+    }
+
+    fn sees(&self, b: &Batch) -> Seen {
+        let reach = match b.tier {
+            Tier::Small => self.reach[2],
+            Tier::Medium => self.reach[1],
+            _ => self.reach[0],
+        };
+        let away = b.center.distance(self.camera) - b.radius;
+        if away >= reach {
+            Seen::Never
+        } else if !sphere_visible(self.planes, b.center, b.radius) {
+            Seen::Beside
+        } else {
+            Seen::At((1..4).rev().find(|&l| away >= self.levels[l]).unwrap_or(0))
+        }
+    }
+
+    /// Draws one pass of a cell: its batches in view that are `wanted`, in as few draws as
+    /// their places in the pages allow.
+    fn draw(&self, r: &mut Renderer, cell: &Cell, pass: Pass, wanted: impl Fn(&Batch) -> bool) {
+        let mut flush = |run: Option<Run>| {
+            if let Some(run) = run {
+                let b = &cell.batches[run.batch];
+                if let Some(page) = cell.pages.get(b.page as usize) {
+                    r.draw_packed(page, &b.look, &cell.matrix, run.first, run.end - run.first);
+                }
+            }
+        };
+        let seen = |b: &Batch| if wanted(b) { self.sees(b) } else { Seen::Never };
+        runs(&cell.batches, cell.passes[pass as usize].clone(), seen, &mut flush);
+    }
+}
+
+/// Goes through `range` of a cell's batches and gives each run of indices to draw to `flush`.
+fn runs(batches: &[Batch], range: std::ops::Range<usize>, seen: impl Fn(&Batch) -> Seen, flush: &mut dyn FnMut(Option<Run>)) {
+    let mut run: Option<Run> = None;
+    for i in range {
+        let b = &batches[i];
+        let joins = |run: &Run| {
+            let a = &batches[run.batch];
+            a.page == b.page && a.look == b.look
+        };
+        match seen(b) {
+            Seen::At(level) => {
+                let span = b.lods[level];
+                let end = span.first + span.count;
+                match run.as_mut().filter(|r| joins(r) && span.first == r.reach) {
+                    Some(r) => (r.level, r.end, r.reach) = (level, end, end),
+                    None => flush(run.replace(Run { batch: i, level, first: span.first, end, reach: end })),
+                }
+            }
+            Seen::Beside => {
+                if let Some(r) = run.as_mut().filter(|r| joins(r)) {
+                    let span = b.lods[r.level];
+                    if span.first == r.reach && span.first + span.count - r.end <= BRIDGE {
+                        r.reach = span.first + span.count;
+                    }
+                }
+            }
+            Seen::Never => {}
+        }
+    }
+    flush(run);
 }
 
 pub fn frustum_planes(m: &Mat4) -> [Vec4; 6] {
@@ -824,4 +1077,126 @@ pub fn frustum_planes(m: &Mat4) -> [Vec4; 6] {
 
 fn sphere_visible(planes: &[Vec4; 6], c: Vec3, r: f32) -> bool {
     planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r * p.truncate().length())
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Batches of 30 indices a level, the first levels side by side, then the second.
+    fn row(textures: &[usize]) -> Vec<Batch> {
+        let n = textures.len() as u32;
+        let look = |t: usize| Look { texture: Some(t), alpha: Alpha::Opaque, two_sided: false, layer: false, uv_scale: 1.0 };
+        let span = |i: u32, l: u32| Span { first: (l * n + i) * 30, count: 30 };
+        (0..n)
+            .map(|i| Batch { look: look(textures[i as usize]), page: 0, lods: [span(i, 0), span(i, 1), span(i, 1), span(i, 1)], tier: Tier::Large, cell: i as u8, center: Vec3::ZERO, radius: 1.0 })
+            .collect()
+    }
+
+    fn drawn(batches: &[Batch], seen: &[Seen]) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        runs(batches, 0..batches.len(), |b| seen[b.cell as usize], &mut |r| out.extend(r.map(|r| (r.first, r.end))));
+        out
+    }
+
+    #[test]
+    fn neighbours_of_one_look_go_in_one_draw() {
+        use Seen::*;
+        let b = row(&[1, 1, 1, 2, 2]);
+        assert_eq!(drawn(&b, &[At(0); 5]), [(0, 90), (90, 150)]);
+        // Out of view between two seen: bridged; at the ends: left out.
+        assert_eq!(drawn(&b, &[At(0), Beside, At(0), Beside, At(0)]), [(0, 90), (120, 150)]);
+        assert_eq!(drawn(&b, &[Beside, At(0), Beside, Beside, Beside]), [(30, 60)]);
+        // What must not show is never bridged.
+        assert_eq!(drawn(&b, &[At(0), Never, At(0), Never, Never]), [(0, 30), (60, 90)]);
+        // Levels lie apart.
+        assert_eq!(drawn(&b, &[At(0), At(1), At(1), Never, At(3)]), [(0, 30), (180, 240), (270, 300)]);
+        assert!(drawn(&b, &[Beside; 5]).is_empty());
+    }
+
+    #[test]
+    fn a_level_is_taken_where_its_error_is_under_the_pixels_allowed() {
+        let vp = Mat4::perspective_rh_gl(60f32.to_radians(), 960.0 / 544.0, 10.0, 30000.0);
+        let planes = frustum_planes(&vp);
+        let view = View::new(&vp, &planes, Vec3::ZERO, [14000.0, 6000.0, 3500.0], 1.0);
+        let mut b = row(&[1]).remove(0);
+        let up = SCREEN_HALF / 30f32.to_radians().tan();
+        for (z, level) in [(500.0, 0), (2.0 * up - 10.0, 0), (2.0 * up + 10.0, 1), (4.0 * up + 10.0, 2), (8.0 * up + 10.0, 3)] {
+            b.center = Vec3::new(0.0, 0.0, -z);
+            assert_eq!(view.sees(&b), Seen::At(level), "{z}");
+        }
+        b.center.z = -15000.0;
+        assert_eq!(view.sees(&b), Seen::Never);
+        b.center.z = 5000.0;
+        assert_eq!(view.sees(&b), Seen::Beside);
+        b.tier = Tier::Small;
+        assert_eq!(view.sees(&b), Seen::Never);
+        // Three pixels allowed: the same levels at a third of the distance.
+        b.tier = Tier::Large;
+        let view = View::new(&vp, &planes, Vec3::ZERO, [14000.0, 6000.0, 3500.0], 3.0);
+        for (z, level) in [(2.0 * up / 3.0 - 10.0, 0), (2.0 * up / 3.0 + 10.0, 1), (8.0 * up / 3.0 + 10.0, 3)] {
+            b.center = Vec3::new(0.0, 0.0, -z);
+            assert_eq!(view.sees(&b), Seen::At(level), "{z}");
+        }
+    }
+
+    fn walk(v: glam::Vec2, start: Vec3) -> (Motion, Vec3) {
+        let (mut m, t) = (Motion::default(), Instant::now());
+        let mut p = start;
+        for i in 0..90 {
+            m.step(p, t + Duration::from_millis(33 * i));
+            p += (v * 0.033).extend(0.0);
+        }
+        (m, p)
+    }
+
+    #[test]
+    fn standing_still_wants_the_ring_nearest_first() {
+        let p = Vec3::new(2048.0, 2048.0, 0.0);
+        let w = wanted_squares((0, 0), (0, 0), p, 1, 1);
+        assert_eq!(w.len(), 9);
+        assert_eq!(w[0], (0, 0));
+    }
+
+    #[test]
+    fn moving_asks_for_the_cells_ahead_after_those_around() {
+        let (m, p) = walk(glam::Vec2::new(1500.0, 0.0), Vec3::new(-2000.0, 2048.0, 0.0));
+        let going = m.ahead(p, 4096.0);
+        let (c, a) = (CookedWorld::grid_of(p), CookedWorld::grid_of(going));
+        assert_eq!((c, a), ((0, 0), (1, 0)));
+        let w = wanted_squares(c, a, going, 1, 1);
+        assert_eq!(w.len(), 12);
+        assert!(w[..9].iter().all(|g| ring(*g, c, 1) <= 1));
+        assert!(w[9..].iter().all(|g| g.0 == 2));
+    }
+
+    #[test]
+    fn looking_ahead_loads_no_more_cells_than_before() {
+        // Everything once loaded around the walk: what stays is what stayed before, at most.
+        let (c, a) = ((0, 0), (1, 0));
+        let held = |a| (-3..=3).flat_map(|y| (-3..=3).map(move |x| (x, y))).filter(|&g| kept(g, c, a, 1, 1, 2)).count();
+        assert!(held(a) <= held(c));
+        // The wanted cells are never freed.
+        assert!(wanted_squares(c, a, Vec3::ZERO, 1, 1).into_iter().all(|g| kept(g, c, a, 1, 1, 2)));
+    }
+
+    #[test]
+    fn a_jump_is_no_movement() {
+        let (mut m, t) = (Motion::default(), Instant::now());
+        m.step(Vec3::ZERO, t);
+        m.step(Vec3::new(50_000.0, 0.0, 0.0), t + Duration::from_millis(33));
+        assert_eq!(m.velocity, glam::Vec2::ZERO);
+    }
+
+    #[test]
+    fn cells_read_together_share_a_texture_file() {
+        let dir = Path::new("no-such-folder");
+        let (a, b) = (in_flight(dir, "x"), in_flight(dir, "x"));
+        assert!(Arc::ptr_eq(&a, &b));
+        a.get_or_init(|| Some(vec![1]));
+        assert_eq!(b.get(), Some(&Some(vec![1])));
+        drop((a, b));
+        assert!(in_flight(dir, "x").get().is_none());
+    }
 }

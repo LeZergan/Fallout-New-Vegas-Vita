@@ -37,13 +37,20 @@ pub fn grow_budget() -> u32 {
     let before = query_free().user;
     let mut total = 0u32;
     let mut last_err = 0u32;
-    for step in config::GROW_STEPS {
+    let mut free = before;
+    'steps: for step in config::GROW_STEPS {
         loop {
             let ret = unsafe { sys::sceAppMgrGrowMemory(step, 1) };
             if ret < 0 {
                 last_err = ret as u32;
                 break;
             }
+            // A system that says yes and gives nothing (Vita3K does, every time).
+            let now = query_free().user;
+            if now <= free {
+                break 'steps;
+            }
+            free = now;
             total += step;
         }
     }

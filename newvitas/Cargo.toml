@@ -6,6 +6,10 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
 
+[features]
+# The scripted test runs (src/devscript.rs): never in a build for players.
+devscript = []
+
 [dependencies]
 # NVForever's format crates (clean-room, GPL-3.0-or-later), from the local clone.
 fnv-bsa = { path = "../nvforever/crates/fnv-bsa" }

@@ -11,7 +11,7 @@ use fnv_nav::graph::{EdgeKind, NONE as GNONE};
 use fnv_nav::record::tri_flags;
 use fnv_nav::{NavGraph, NavRecords};
 use fnv_world::WorldIndex;
-use nvv_cooked::nav::{exterior_path, interior_path, NavFile, NavTri, NONE};
+use nvv_cooked::nav::{exterior_path, interior_path, NavFile, NavTri, COVER_EDGE, NONE};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -76,7 +76,7 @@ fn main() {
     for (&t, &k) in &key_of_tri {
         by_key.entry(k).or_default().push(t);
     }
-    let (mut bytes, mut tris, mut seams, mut too_big) = (0usize, 0usize, 0usize, 0usize);
+    let (mut bytes, mut tris, mut seams, mut too_big, mut cover) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for (key, mut list) in by_key {
         list.sort();
         let mut file = NavFile::default();
@@ -108,7 +108,14 @@ fn main() {
                     }
                 }
             }
-            file.tris.push(NavTri { id: t, v, next, flags: tri.flags });
+            let mut flags = tri.flags & !COVER_EDGE.iter().fold(0, |m, b| m | b);
+            for k in 0..3 {
+                if tri.cover && tri.kind[k] == EdgeKind::Boundary {
+                    flags |= COVER_EDGE[k];
+                    cover += 1;
+                }
+            }
+            file.tris.push(NavTri { id: t, v, next, flags });
         }
         if !ok {
             too_big += 1;
@@ -127,7 +134,7 @@ fn main() {
     }
     let exteriors = key_of_tri.values().filter(|k| matches!(k, Key::Ext(..))).count();
     println!(
-        "cooked {tris} triangles ({exteriors} outside) with {seams} seam edges, {:.1} MiB packed{}, in {:.1} s",
+        "cooked {tris} triangles ({exteriors} outside) with {seams} seam edges and {cover} cover edges, {:.1} MiB packed{}, in {:.1} s",
         bytes as f32 / 1048576.0,
         if too_big > 0 { format!(", {too_big} cells over 65,535 vertices left out") } else { String::new() },
         t0.elapsed().as_secs_f32()

@@ -127,6 +127,49 @@ fn clean(s: &str) -> String {
     s.replace(['\n', '\r'], " ")
 }
 
+/// An NPC's conversation: its topics in the order found, what each says and offers.
+struct Graph {
+    order: Vec<String>,
+    nodes: BTreeMap<String, Node>,
+    /// Conversations run to find it.
+    runs: usize,
+}
+
+/// Breadth first over the topics of `actor`, each topic once; None when it has no greeting.
+fn graph(gd: &fnv_game::GameData, forms: &fnv_sim::FormStore, refs: &fnv_sim::RefTable, actor: u32) -> Option<Graph> {
+    let root = run(gd, forms, refs, actor, &[])?;
+    let mut runs = 1;
+    let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
+    let mut order: Vec<String> = vec!["GREETING".to_string()];
+    let mut seen: HashSet<String> = HashSet::from(["GREETING".to_string()]);
+    let mut queue: VecDeque<(String, Vec<usize>)> = VecDeque::new();
+    for (i, c) in root.choices.iter().enumerate() {
+        if !c.goodbye && seen.insert(c.topic.clone()) {
+            queue.push_back((c.topic.clone(), vec![i]));
+        }
+    }
+    nodes.insert("GREETING".to_string(), root);
+    while let Some((topic, path)) = queue.pop_front() {
+        if nodes.len() >= MAX_NODES {
+            break;
+        }
+        runs += 1;
+        let Some(node) = run(gd, forms, refs, actor, &path) else { continue };
+        if path.len() < MAX_DEPTH {
+            for (i, c) in node.choices.iter().enumerate() {
+                if !c.goodbye && seen.insert(c.topic.clone()) {
+                    let mut p = path.clone();
+                    p.push(i);
+                    queue.push_back((c.topic.clone(), p));
+                }
+            }
+        }
+        order.push(topic.clone());
+        nodes.insert(topic, node);
+    }
+    Some(Graph { order, nodes, runs })
+}
+
 fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
@@ -181,45 +224,35 @@ fn main() {
     }
     npcs.truncate(max_npcs);
     let t = Instant::now();
+    // Every conversation starts from its own new game, so they run many at once; the files
+    // are written afterwards, in the NPCs' order.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut graphs: Vec<(usize, Option<Graph>)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..nvv_cook::shared::threads().min(npcs.len().max(1)))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((r, _)) = npcs.get(i) else { return mine };
+                        mine.push((i, graph(&gd, &forms, &refs, *r)));
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().expect("conversation worker")).collect()
+    });
+    graphs.sort_by_key(|(i, _)| *i);
     let (mut runs, mut written, mut silent) = (0usize, 0usize, 0usize);
-    for (r, name) in &npcs {
-        let Some(root) = run(&gd, &forms, &refs, *r, &[]) else {
+    for ((r, name), (_, graph)) in npcs.iter().zip(graphs) {
+        let Some(Graph { order, nodes, runs: n }) = graph else {
             silent += 1;
             continue;
         };
-        runs += 1;
-        // Breadth first over topics, each topic once.
-        let mut nodes: BTreeMap<String, (Node, usize)> = BTreeMap::new();
-        let mut order: Vec<String> = vec!["GREETING".to_string()];
-        let mut seen: HashSet<String> = HashSet::from(["GREETING".to_string()]);
-        let mut queue: VecDeque<(String, Vec<usize>)> = VecDeque::new();
-        for (i, c) in root.choices.iter().enumerate() {
-            if !c.goodbye && seen.insert(c.topic.clone()) {
-                queue.push_back((c.topic.clone(), vec![i]));
-            }
-        }
-        nodes.insert("GREETING".to_string(), (root, 0));
-        while let Some((topic, path)) = queue.pop_front() {
-            if nodes.len() >= MAX_NODES {
-                break;
-            }
-            runs += 1;
-            let Some(node) = run(&gd, &forms, &refs, *r, &path) else { continue };
-            if path.len() < MAX_DEPTH {
-                for (i, c) in node.choices.iter().enumerate() {
-                    if !c.goodbye && seen.insert(c.topic.clone()) {
-                        let mut p = path.clone();
-                        p.push(i);
-                        queue.push_back((c.topic.clone(), p));
-                    }
-                }
-            }
-            order.push(topic.clone());
-            nodes.insert(topic, (node, path.len()));
-        }
+        runs += n;
         let mut text = format!("npc {r:08X} {}\n", clean(name));
         for topic in &order {
-            let Some((node, _)) = nodes.get(topic) else { continue };
+            let Some(node) = nodes.get(topic) else { continue };
             text += &format!("node {topic}\n");
             for (l, said) in &node.lines {
                 let v = voice_file(&gd, &refs, &bank, &out_dir, *said, &mut voice_stats);

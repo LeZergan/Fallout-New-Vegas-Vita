@@ -12,6 +12,9 @@ use std::io;
 
 pub const NAV_DIR: &str = "nav";
 pub const NONE: u32 = u32::MAX;
+/// Bits of [`NavTri::flags`] the game's own leave free: edge 0, 1, 2 is an outer edge of a
+/// cover triangle (a rock, a wall, a car stands beyond it: NVForever `cover_edges_near`).
+pub const COVER_EDGE: [u16; 3] = [1 << 12, 1 << 13, 1 << 14];
 const MAGIC: &[u8; 4] = b"NVN1";
 const TRI_BYTES: usize = 4 + 6 + 12 + 2;
 
@@ -30,11 +33,11 @@ pub struct NavFile {
 }
 
 /// The Mojave (WastelandNV): its cells' files keep their first names.
-const MOJAVE: u32 = 0x000D_A726;
+pub const MAIN_WORLD: u32 = 0x000D_A726;
 
 /// File of an exterior cell of worldspace `world`, relative to the cooked folder.
 pub fn exterior_path(world: u32, x: i32, y: i32) -> String {
-    if world == MOJAVE {
+    if world == MAIN_WORLD {
         format!("{NAV_DIR}/ext/{x}_{y}.nvn")
     } else {
         format!("{NAV_DIR}/ext/{world:08X}_{x}_{y}.nvn")
@@ -67,7 +70,7 @@ impl NavFile {
             }
             b.extend_from_slice(&t.flags.to_le_bytes());
         }
-        crate::pack(&b)
+        crate::codec::pack_runs(&b, &[(12, 0), (self.vertices.len() * 12, 12), (self.tris.len() * TRI_BYTES, TRI_BYTES as u32)])
     }
 
     pub fn from_bytes(bytes: &[u8]) -> io::Result<NavFile> {

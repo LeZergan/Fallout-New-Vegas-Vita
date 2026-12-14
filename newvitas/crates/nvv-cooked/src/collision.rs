@@ -28,26 +28,41 @@ pub fn interior_path(dir: &std::path::Path, cell: u32) -> std::path::PathBuf {
 
 impl CollisionFile {
     pub fn to_packed(&self) -> Vec<u8> {
-        let mut w = b"NVX2".to_vec();
+        let mut w = b"NVX3".to_vec();
         for v in self.origin {
             w.extend_from_slice(&v.to_le_bytes());
         }
         w.extend_from_slice(&(self.triangles.len() as u32).to_le_bytes());
         w.extend_from_slice(&self.see_through.min(self.triangles.len() as u32).to_le_bytes());
-        for t in &self.triangles {
-            for p in t {
-                for v in p {
-                    w.extend_from_slice(&v.to_le_bytes());
-                }
-            }
+        // Each corner once, in the order met, and the triangles as how far back from the
+        // newest corner each of theirs lies (0: a new one).
+        let mut seen: std::collections::HashMap<[u32; 3], u32> = std::collections::HashMap::new();
+        let (mut corners, mut back) = (Vec::new(), Vec::with_capacity(self.triangles.len() * 12));
+        for p in self.triangles.iter().flatten() {
+            let new = seen.len() as u32;
+            let i = *seen.entry(p.map(f32::to_bits)).or_insert_with(|| {
+                p.iter().for_each(|v| corners.extend_from_slice(&v.to_le_bytes()));
+                new
+            });
+            back.extend_from_slice(&(seen.len() as u32 - 1 - i + u32::from(i != new)).to_le_bytes());
         }
-        crate::pack(&w)
+        w.extend_from_slice(&(seen.len() as u32).to_le_bytes());
+        let runs = [(w.len(), 0), (corners.len(), 12)];
+        w.extend_from_slice(&corners);
+        // The distances' four bytes apart: the high ones are almost all zero.
+        for k in 0..4 {
+            w.extend(back.iter().skip(k).step_by(4));
+        }
+        crate::codec::pack_runs(&w, &runs)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> io::Result<CollisionFile> {
         let raw = crate::unpack(bytes)?;
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "collision file");
-        // NVX1 (before 2026-12-02) has no see-through count.
+        if raw.len() >= 28 && &raw[..4] == b"NVX3" {
+            return CollisionFile::indexed(&raw).ok_or_else(bad);
+        }
+        // NVX1 (before 2026-12-02) has no see-through count; both hold each corner in full.
         let v2 = raw.len() >= 24 && &raw[..4] == b"NVX2";
         if !v2 && (raw.len() < 20 || &raw[..4] != b"NVX1") {
             return Err(bad());
@@ -67,6 +82,36 @@ impl CollisionFile {
             })
             .collect();
         Ok(CollisionFile { origin, triangles, see_through })
+    }
+
+    fn indexed(raw: &[u8]) -> Option<CollisionFile> {
+        let u = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+        let f = |o: usize| f32::from_bits(u(o));
+        let (n, see_through, corners) = (u(16) as usize, u(20), u(24) as usize);
+        let (points, back) = raw[28..].split_at_checked(corners.checked_mul(12)?)?;
+        let m = n.checked_mul(3)?;
+        if see_through as usize > n || back.len() != m.checked_mul(4)? {
+            return None;
+        }
+        let point = |i: usize| -> [f32; 3] { std::array::from_fn(|k| f32::from_le_bytes(points[i * 12 + k * 4..i * 12 + k * 4 + 4].try_into().unwrap())) };
+        let mut met = 0usize;
+        let mut triangles = Vec::with_capacity(n);
+        for t in 0..n {
+            let mut tri = [[0.0; 3]; 3];
+            for (k, p) in tri.iter_mut().enumerate() {
+                let i = t * 3 + k;
+                let d = u32::from_le_bytes([back[i], back[m + i], back[2 * m + i], back[3 * m + i]]) as usize;
+                met += usize::from(d == 0);
+                // One back from the next new corner's place is the newest.
+                let at = if d == 0 { met.checked_sub(1)? } else { met.checked_sub(d)? };
+                if at >= corners {
+                    return None;
+                }
+                *p = point(at);
+            }
+            triangles.push(tri);
+        }
+        Some(CollisionFile { origin: [f(4), f(8), f(12)], triangles, see_through })
     }
 }
 

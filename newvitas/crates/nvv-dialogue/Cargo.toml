@@ -25,6 +25,7 @@ fnv-ai = { path = "../../../nvforever/crates/fnv-ai" }
 fnv-nav = { path = "../../../nvforever/crates/fnv-nav" }
 nvv-audio = { path = "../nvv-audio" }
 nvv-cooked = { path = "../nvv-cooked" }
+nvv-cook = { path = "../nvv-cook" }
 fnv-world = { path = "../../../nvforever/crates/fnv-world" }
 fnv-save = { path = "../../../nvforever/crates/fnv-save" }
 nvv-fos = { path = "../nvv-fos" }

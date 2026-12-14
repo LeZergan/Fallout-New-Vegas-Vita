@@ -11,6 +11,7 @@
 //! reference-counted (`retain`/`release`) and evicted in LRU order once `refs == 0`.
 
 use crate::gxm_tex;
+use nvv_cooked::gputex::{full_chain, GpuTexture};
 use glow::HasContext;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -215,10 +216,6 @@ pub struct TextureCache {
     /// Vita: build DXT mip chains in GPU order and install them with vglSetupTexture.
     pub gxm_direct: bool,
     pub stats: TextureStats,
-}
-
-fn full_chain(w: u32, h: u32) -> u32 {
-    32 - w.max(h).max(1).leading_zeros()
 }
 
 impl TextureCache {
@@ -497,7 +494,43 @@ impl TextureCache {
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
     }
 
+    /// A texture stored for the GPU (`nvv_cooked::gputex`): on the Vita one copy.
+    fn upload_stored(&mut self, gl: &glow::Context, t: &GpuTexture) -> Option<(glow::Texture, usize)> {
+        let (glf, gxmf) = match t.dxt {
+            1 => (DXT1_RGBA, gxm_tex::GXM_UBC1_ABGR),
+            3 => (DXT3, gxm_tex::GXM_UBC2_ABGR),
+            _ => (DXT5, gxm_tex::GXM_UBC3_ABGR),
+        };
+        unsafe {
+            let tex = gl.create_texture().ok()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            if self.gxm_direct && t.levels > 1 {
+                Self::set_sampling(gl, true); // before install: vitaGL keeps the mip count only then
+                if gxm_tex::install(t.chain, gxmf, t.width, t.height, t.levels) {
+                    Self::set_sampling(gl, true);
+                    self.stats.direct_chains += 1;
+                    return Some((tex, t.chain.len()));
+                }
+            }
+            let mut uploaded = 0;
+            let levels = t.rows();
+            for (l, (w, h, data)) in levels.iter().take(self.max_levels as usize).enumerate() {
+                gl.compressed_tex_image_2d(glow::TEXTURE_2D, l as i32, glf as i32, *w as i32, *h as i32, 0, data.len() as i32, data);
+                uploaded += data.len();
+            }
+            let whole = levels.len() <= self.max_levels as usize;
+            if !whole {
+                self.stats.single_level += 1;
+            }
+            Self::set_sampling(gl, whole);
+            Some((tex, uploaded))
+        }
+    }
+
     fn upload_raw(&mut self, gl: &glow::Context, bytes: &[u8], skip_mips: u32) -> Option<(glow::Texture, usize)> {
+        if let Some(t) = GpuTexture::parse(bytes) {
+            return self.upload_stored(gl, &t);
+        }
         let h = fnv_dds::DdsHeader::parse(bytes).ok()?;
         if h.is_cubemap() {
             return None;

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds vitaGL with New Vitas's options: build_vitagl.sh <vitaGL source> <out folder> [vita3k]
+# ($VITASDK must be set). The source is copied, never changed. build_vpk.py --vitagl <out folder>
+# links it instead of the SDK's.
+set -euo pipefail
+src="$1"; out="$2"; here="$(cd "$(dirname "$0")/.." && pwd)"
+export PATH="$VITASDK/bin:$PATH"
+flags=(NO_DEBUG=1 HAVE_SHADER_CACHE=1 HAVE_VERTEX_LAYOUT_CACHE=1)
+[[ "${3:-}" == vita3k ]] && flags+=(HAVE_VITA3K_SUPPORT=1)
+mkdir -p "$out/build"
+cp -r "$src/source" "$src/Makefile" "$out/build/"
+grep -rq "vglForceAllocAligned" "$src/source" || cp "$here/vitagl/nvv_alloc.c" "$out/build/source/"
+# An older vitashark has no shader association path; the game never sets one.
+if ! grep -q "shark_set_shader_association_path" "$VITASDK/arm-vita-eabi/include/vitashark.h"; then
+    echo 'void shark_set_shader_association_path(const char *path) { (void)path; }' > "$out/build/source/nvv_shark.c"
+    sed -i '1i void shark_set_shader_association_path(const char *path);' "$out/build/source/vgl.c"
+fi
+make -C "$out/build" -j8 "${flags[@]}"
+cp "$out/build/libvitaGL.a" "$out/"

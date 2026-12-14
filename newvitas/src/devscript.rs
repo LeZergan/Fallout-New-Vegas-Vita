@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A scripted run for testing (feature `devscript`, not in a player's build): the lines of
+//! `ux0:data/newvitas/script.txt`, one after the other, work the controls, move the player
+//! and keep pictures of the game's own framebuffer.
+//!
+//! ```text
+//! wait 2                  seconds
+//! wait-menu               until the main menu takes its input
+//! wait-play               until the world is shown and the controls work (300 s at most)
+//! press cross [seconds]   a button (0.1 s unless told), several joined with +
+//! stick lx ly rx ry secs  the sticks, 0..255
+//! go <world hex> x y z degrees          / in <interior hex> x y z degrees
+//! near <REF hex> distance the player that far from a placed actor, facing it
+//! hour h                  the time of day
+//! give <item hex>         one of it for the player (the Pip-Boy: 00015038)
+//! free                    the controls a quest took, given back
+//! shot name               ux0:data/newvitas/shots/name.tga
+//! say words               a line in the log
+//! quit
+//! ```
+
+use crate::{config, info, sys, warn, world::World};
+use std::io::Write;
+
+pub struct Script {
+    lines: std::collections::VecDeque<Vec<String>>,
+    /// Seconds the line under way has run.
+    t: f32,
+    /// The picture wanted, and the frames still to read before the one kept: Vita3K copies
+    /// a surface back to the Vita's memory only once a program has been seen reading it.
+    shot: Option<(String, u32)>,
+}
+
+fn button(name: &str) -> u32 {
+    name.split('+')
+        .map(|b| match b {
+            "select" => 0x1,
+            "start" => 0x8,
+            "up" => 0x10,
+            "right" => 0x20,
+            "down" => 0x40,
+            "left" => 0x80,
+            "l" => 0x100,
+            "r" => 0x200,
+            "triangle" => 0x1000,
+            "circle" => 0x2000,
+            "cross" => 0x4000,
+            "square" => 0x8000,
+            _ => {
+                warn!("Script: no button {b}");
+                0
+            }
+        })
+        .fold(0, |a, b| a | b)
+}
+
+impl Script {
+    pub fn read() -> Option<Self> {
+        let text = std::fs::read_to_string(format!("{}/script.txt", config::DATA_DIR)).ok()?;
+        let lines: std::collections::VecDeque<_> =
+            text.lines().map(|l| l.split_whitespace().map(str::to_string).collect::<Vec<_>>()).filter(|w| w.first().is_some_and(|w| !w.starts_with('#'))).collect();
+        info!("Script: {} lines", lines.len());
+        Some(Self { lines, t: 0.0, shot: None })
+    }
+
+    /// One frame: what the pad holds now. False: the script ends the run.
+    pub fn step(&mut self, pad: &mut sys::SceCtrlData, world: Option<&mut World>, dt: f32) -> bool {
+        self.t += dt;
+        let Some(words) = self.lines.front().cloned() else { return true };
+        let num = |i: usize, or: f32| words.get(i).and_then(|w| w.parse::<f32>().ok()).unwrap_or(or);
+        let t = self.t;
+        let done = match words[0].as_str() {
+            "wait" => t >= num(1, 1.0),
+            "wait-menu" => world.is_some_and(|w| w.dev_menu_ready()) || t > 300.0,
+            "wait-play" => world.is_some_and(|w| w.dev_playing()) || t > 300.0,
+            "press" => {
+                // Let go for a moment after, so that two presses in a row are two.
+                let held = num(2, 0.1);
+                if t <= held {
+                    pad.buttons |= button(words.get(1).map_or("", String::as_str));
+                }
+                t > held + 0.1
+            }
+            "stick" => {
+                (pad.lx, pad.ly, pad.rx, pad.ry) = (num(1, 128.0) as u8, num(2, 128.0) as u8, num(3, 128.0) as u8, num(4, 128.0) as u8);
+                t >= num(5, 1.0)
+            }
+            "go" | "in" => {
+                let id = words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok());
+                if let (Some(w), Some(id)) = (world, id) {
+                    w.dev_go(words[0] == "in", id, [num(2, 0.0), num(3, 0.0), num(4, 0.0)], num(5, 0.0));
+                }
+                true
+            }
+            "near" | "hour" | "free" | "give" => {
+                if let Some(w) = world {
+                    let id = words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok()).unwrap_or(0);
+                    match words[0].as_str() {
+                        "near" => w.dev_near(id, num(2, 600.0)),
+                        "hour" => w.dev_hour(num(1, 12.0)),
+                        "give" => w.dev_give(id),
+                        _ => w.dev_free(),
+                    }
+                }
+                true
+            }
+            "shot" => {
+                if t <= dt {
+                    self.shot = words.get(1).map(|n| (n.clone(), 8));
+                }
+                self.shot.is_none()
+            }
+            "quit" => {
+                info!("Script: finished");
+                return false;
+            }
+            "say" => true,
+            other => {
+                warn!("Script: no command {other}");
+                true
+            }
+        };
+        if done {
+            info!("Script: {} ({t:.1} s)", words.join(" "));
+            self.lines.pop_front();
+            self.t = 0.0;
+        }
+        true
+    }
+
+    /// The frame is drawn and not shown yet: the picture asked for is read off it.
+    pub fn drawn(&mut self) {
+        let Some((name, left)) = self.shot.take() else { return };
+        let (w, h) = (960u16, 544u16);
+        let mut px = vec![0u8; w as usize * h as usize * 4];
+        extern "C" {
+            fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, out: *mut u8);
+        }
+        unsafe { glReadPixels(0, 0, w as i32, h as i32, 0x1908, 0x1401, px.as_mut_ptr()) }; // GL_RGBA, GL_UNSIGNED_BYTE
+        if left > 0 {
+            self.shot = Some((name, left - 1));
+            return;
+        }
+        let mut head = [0u8; 18];
+        head[2] = 2;
+        head[12..14].copy_from_slice(&w.to_le_bytes());
+        head[14..16].copy_from_slice(&h.to_le_bytes());
+        head[16] = 32;
+        px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+        let dir = format!("{}/shots", config::DATA_DIR);
+        let _ = std::fs::create_dir_all(&dir);
+        if let Err(e) = std::fs::File::create(format!("{dir}/{name}.tga")).and_then(|mut f| f.write_all(&head).and_then(|_| f.write_all(&px))) {
+            warn!("Script: {name} not written: {e}");
+        }
+    }
+}

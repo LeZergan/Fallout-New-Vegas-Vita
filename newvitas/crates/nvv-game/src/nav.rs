@@ -9,7 +9,7 @@
 
 use glam::{Vec2, Vec3};
 use nvv_cooked::interiors::Place;
-use nvv_cooked::nav::{exterior_path, interior_path, NavFile, NONE};
+use nvv_cooked::nav::{exterior_path, interior_path, NavFile, COVER_EDGE, NONE};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -33,6 +33,8 @@ struct Tri {
     p: [Vec3; 3],
     next: [u32; 3],
     centre: Vec3,
+    /// Which edges have cover beyond them.
+    cover: [bool; 3],
 }
 
 /// A cell's triangles and a bucket grid over them for point lookups.
@@ -51,7 +53,7 @@ impl NavCell {
             .iter()
             .map(|t| {
                 let p = t.v.map(|v| Vec3::from(f.vertices[v as usize]));
-                Tri { id: t.id, p, next: t.next, centre: (p[0] + p[1] + p[2]) / 3.0 }
+                Tri { id: t.id, p, next: t.next, centre: (p[0] + p[1] + p[2]) / 3.0, cover: COVER_EDGE.map(|b| t.flags & b != 0) }
             })
             .collect();
         let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
@@ -140,7 +142,7 @@ impl NavWorld {
 
     /// Whether any navmesh was cooked.
     pub fn available(dir: &Path) -> bool {
-        dir.join(nvv_cooked::nav::NAV_DIR).is_dir()
+        nvv_cooked::worldpak::has(dir, nvv_cooked::nav::NAV_DIR)
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -156,7 +158,7 @@ impl NavWorld {
             Key::Ext(w, x, y) => exterior_path(w, x, y),
             Key::Int(c) => interior_path(c),
         };
-        let bytes = std::fs::read(dir.join(rel)).ok()?;
+        let bytes = nvv_cooked::worldpak::read(dir, &dir.join(rel))?;
         NavFile::from_bytes(&bytes).ok().map(|f| NavCell::build(&f))
     }
 
@@ -261,6 +263,54 @@ impl NavWorld {
     pub fn height_at(&self, pos: Vec3) -> Option<f32> {
         let t = self.tri(self.tri_at(pos)?)?;
         Some(plane_z(&t.p, pos.truncate()))
+    }
+
+    /// The walkable point nearest `at` (seen from above), within `within` of it and about its
+    /// height.
+    pub fn footing(&self, at: Vec3, within: f32) -> Option<Vec3> {
+        if let Some(z) = self.height_at(at) {
+            return Some(at.truncate().extend(z));
+        }
+        let p = at.truncate();
+        let mut best: Option<(f32, Vec3)> = None;
+        for c in self.cells.values() {
+            for t in &c.tris {
+                if t.p.iter().all(|v| v.x < p.x - within) || t.p.iter().all(|v| v.x > p.x + within) || t.p.iter().all(|v| v.y < p.y - within) || t.p.iter().all(|v| v.y > p.y + within) {
+                    continue;
+                }
+                for k in 0..3 {
+                    let (a, b) = (t.p[k], t.p[(k + 1) % 3]);
+                    let along = (b - a).truncate();
+                    let share = ((p - a.truncate()).dot(along) / along.length_squared().max(1e-6)).clamp(0.0, 1.0);
+                    let q = a.lerp(b, share);
+                    let d = q.truncate().distance(p);
+                    if d <= within && (-BELOW..=ABOVE).contains(&(q.z - at.z)) && best.is_none_or(|(b, _)| d < b) {
+                        best = Some((d, q));
+                    }
+                }
+            }
+        }
+        best.map(|(_, q)| q)
+    }
+
+    /// The navmesh's edges with cover beyond them whose middles lie within `radius` of `at`
+    /// (NVForever `NavGraph::cover_edges_near`).
+    pub fn cover_edges(&self, at: Vec3, radius: f32) -> Vec<crate::tactics::Side> {
+        let mut out = Vec::new();
+        for t in self.cells.values().flat_map(|c| &c.tris) {
+            for k in (0..3).filter(|k| t.cover[*k]) {
+                let (a, b) = (t.p[k], t.p[(k + 1) % 3]);
+                let middle = (a + b) * 0.5;
+                let along = (b - a).truncate();
+                if middle.truncate().distance(at.truncate()) > radius || along.length() < 1.0 {
+                    continue;
+                }
+                let n = Vec2::new(along.y, -along.x).normalize();
+                let inward = (t.centre - middle).truncate().dot(n) > 0.0;
+                out.push(crate::tactics::Side { a, b, out: if inward { -n } else { n } });
+            }
+        }
+        out
     }
 
     /// A path from `from` to `to` over the loaded navmesh: waypoints (the start left out,
@@ -466,6 +516,22 @@ mod tests {
         let w = NavWorld::from_files(vec![ell()]);
         let p = w.path(Vec3::new(50.0, 20.0, 10.0), Vec3::new(60.0, 380.0, 10.0)).expect("a path");
         assert_eq!(p.len(), 1, "{p:?}");
+    }
+
+    #[test]
+    fn footing_and_cover_edges() {
+        let mut f = ell();
+        // Edge 1 of triangle 0 (b to c: x = 100, y 0 to 100) has a wall beyond it.
+        f.tris[0].flags = COVER_EDGE[1];
+        let w = NavWorld::from_files(vec![f]);
+        assert_eq!(w.footing(Vec3::new(50.0, 50.0, 12.0), 1.0), Some(Vec3::new(50.0, 50.0, 10.0)));
+        let p = w.footing(Vec3::new(120.0, 50.0, 10.0), 30.0).expect("the edge beside it");
+        assert!((p - Vec3::new(100.0, 50.0, 10.0)).length() < 1e-3, "{p}");
+        assert_eq!(w.footing(Vec3::new(150.0, 50.0, 10.0), 30.0), None);
+        let c = w.cover_edges(Vec3::new(50.0, 50.0, 10.0), 200.0);
+        assert_eq!(c.len(), 1);
+        assert!((c[0].out - Vec2::X).length() < 1e-3, "out of the navmesh: {:?}", c[0]);
+        assert!(w.cover_edges(Vec3::new(50.0, 350.0, 10.0), 200.0).is_empty());
     }
 
     #[test]

@@ -7,11 +7,13 @@
 //! buildings must not go through it.
 
 pub mod cooked;
+pub mod packed;
 pub mod gxm_tex;
 pub mod scene;
 pub mod sky;
 pub mod water;
 pub mod actors;
+pub mod lamps;
 pub mod pipboy;
 pub mod firstperson;
 pub mod thirdperson;
@@ -39,7 +41,13 @@ uniform highp vec4 u_sink_rect;
 uniform highp float u_sink;
 uniform highp vec4 u_point;
 attribute highp vec3 a_pos;
+#ifdef PACKED
+// Cooked vertices: the normal on an unfolded octahedron, texture coordinates in steps.
+attribute mediump vec2 a_nrm;
+uniform highp float u_uv_scale;
+#else
 attribute mediump vec3 a_nrm;
+#endif
 attribute highp vec2 a_uv;
 attribute lowp vec4 a_col;
 varying highp vec2 v_uv;
@@ -53,14 +61,25 @@ void main() {
     highp float inside = step(u_sink_rect.x, wp.x) * step(wp.x, u_sink_rect.z) * step(u_sink_rect.y, wp.y) * step(wp.y, u_sink_rect.w);
     wp.z -= u_sink * inside;
     gl_Position = u_viewproj * wp;
-    mediump vec3 n = normalize((u_model * vec4(a_nrm, 0.0)).xyz);
+#ifdef PACKED
+    mediump vec3 nrm = vec3(a_nrm, 1.0 - abs(a_nrm.x) - abs(a_nrm.y));
+    mediump float under = max(-nrm.z, 0.0);
+    nrm.xy -= under * (step(0.0, a_nrm) * 2.0 - 1.0);
+#else
+    mediump vec3 nrm = a_nrm;
+#endif
+    mediump vec3 n = normalize((u_model * vec4(nrm, 0.0)).xyz);
     v_light = max(dot(n, u_sun_dir), 0.0);
     // The point light: half-Lambert (so a face turned a little away still catches it) by
     // a fall-off to its radius; none at radius 0.
     highp vec3 pd = u_point.xyz - wp.xyz;
     highp float pl = length(pd);
     v_point = (0.5 + 0.5 * dot(n, pd / max(pl, 1.0))) * clamp(1.0 - pl / max(u_point.w, 1.0), 0.0, 1.0) * step(1.0, u_point.w);
+#ifdef PACKED
+    v_uv = a_uv * u_uv_scale;
+#else
     v_uv = a_uv;
+#endif
     v_col = a_col;
     v_fog = clamp((length(wp.xyz - u_camera) - u_fog_near) / (u_fog_far - u_fog_near), 0.0, 1.0);
 }
@@ -148,9 +167,6 @@ pub const VERTEX_BYTES: i32 = 36;
 pub enum Layout {
     /// 36 B: position 3f, normal 3f, uv 2f, colour 4ub (parts built at run time).
     Full,
-    /// 24 B cooked: position 3 × i16 (× `nvv_cooked::POS_SCALE`, in the model matrix),
-    /// normal 3 × i8 normalized, uv 2f, colour 4ub.
-    Cooked,
     /// 36 B actor vertex (`nvv_cooked::actors`): position 3f, normal 3 × i8, uv 2f, colour 4ub,
     /// palette slots 4ub, weights 4ub normalized.
     Actor,
@@ -233,6 +249,8 @@ struct Uniforms {
     tex: Option<glow::UniformLocation>,
     alpha_ref: Option<glow::UniformLocation>,
     tex_alpha: Option<glow::UniformLocation>,
+    /// Packed vertices only.
+    uv_scale: Option<glow::UniformLocation>,
     ambient: Option<glow::UniformLocation>,
     sun_col: Option<glow::UniformLocation>,
     fog_col: Option<glow::UniformLocation>,
@@ -272,6 +290,11 @@ pub struct Renderer {
     pub gl: glow::Context,
     /// [plain, cutout]: without and with `discard`.
     programs: [(glow::Program, Uniforms); 2],
+    /// The same two for cooked pages ([`packed`]).
+    packed_programs: [(glow::Program, Uniforms); 2],
+    packed: packed::State,
+    /// How far off cooked geometry may be drawn from afar, in pixels (`cooked::LOD_PIXELS`).
+    pub lod_pixels: f32,
     /// Index into `programs` of the program in use this frame.
     current: usize,
     /// false sends every part through the cutout program (the old single shader), to compare.
@@ -299,6 +322,7 @@ impl Renderer {
             let prelude = if vita { PRELUDE_VITA } else { PRELUDE_DESKTOP };
             let plain = build_program(&gl, prelude, vita, "")?;
             let cutout = build_program(&gl, prelude, vita, "#define CUTOUT\n")?;
+            let packed_programs = [build_program(&gl, prelude, vita, "#define PACKED\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n")?];
             let sky = build_sky_program(&gl, prelude, vita)?;
             let mut textures = texture::TextureCache::new(&gl);
             if vita {
@@ -306,12 +330,13 @@ impl Renderer {
                 textures.gxm_direct = true; // full DXT mip chains through gxm_tex
                 textures.budget_bytes = 38 * 1024 * 1024;
             }
-            Ok(Renderer { gl, programs: [plain, cutout], current: 0, split_alpha: true, sky, actor_programs: None, vita, textures, stats: FrameStats::default() })
+            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, split_alpha: true, sky, actor_programs: None, vita, textures, stats: FrameStats::default() })
         }
     }
 
     /// Uploads one part. Indices go as u16 when the part allows it.
     pub fn upload_part(&mut self, part: &Part, texture: Option<usize>) -> Result<GpuPart, String> {
+        self.leave_packed();
         let n = part.positions.len();
         let mut bytes = Vec::with_capacity(n * VERTEX_BYTES as usize);
         for i in 0..n {
@@ -354,8 +379,9 @@ impl Renderer {
         }
     }
 
-    /// Uploads a cooked batch as it is stored (24-byte vertices, u16 indices).
-    pub fn upload_cooked(&mut self, vertices: &[u8], indices: &[u16], texture: Option<usize>, alpha: Alpha) -> Result<GpuPart, String> {
+    /// Uploads an actor batch (36-byte actor vertices, u16 indices).
+    pub fn upload_actor(&mut self, vertices: &[u8], indices: &[u16], texture: Option<usize>, alpha: Alpha) -> Result<GpuPart, String> {
+        self.leave_packed();
         let gl = &self.gl;
         unsafe {
             let vbo = gl.create_buffer()?;
@@ -363,40 +389,20 @@ impl Renderer {
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertices, glow::STATIC_DRAW);
             let ibo = gl.create_buffer()?;
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
-            let idx: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &idx, glow::STATIC_DRAW);
-            Ok(GpuPart { layout: Layout::Cooked, vbo, ibo, index_count: indices.len() as i32, index_type: glow::UNSIGNED_SHORT, texture, alpha })
+            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, index_bytes(indices), glow::STATIC_DRAW);
+            Ok(GpuPart { layout: Layout::Actor, vbo, ibo, index_count: indices.len() as i32, index_type: glow::UNSIGNED_SHORT, texture, alpha })
         }
-    }
-
-    /// Uploads an actor batch (36-byte actor vertices, u16 indices).
-    pub fn upload_actor(&mut self, vertices: &[u8], indices: &[u16], texture: Option<usize>, alpha: Alpha) -> Result<GpuPart, String> {
-        let mut p = self.upload_cooked(vertices, indices, texture, alpha)?;
-        p.layout = Layout::Actor;
-        Ok(p)
     }
 
     pub fn begin(&mut self, viewproj: &Mat4, camera: Vec3, light: &Lighting, clear: [f32; 4]) {
         self.stats = FrameStats::default();
+        self.begin_packed(viewproj, camera, light);
         let gl = &self.gl;
         unsafe {
             gl.clear_color(clear[0], clear[1], clear[2], clear[3]);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
             for (program, u) in &self.programs {
-                gl.use_program(Some(*program));
-                gl.uniform_matrix_4_f32_slice(u.viewproj.as_ref(), false, &viewproj.to_cols_array());
-                gl.uniform_3_f32(u.camera.as_ref(), camera.x, camera.y, camera.z);
-                gl.uniform_3_f32(u.sun_dir.as_ref(), light.sun_dir.x, light.sun_dir.y, light.sun_dir.z);
-                gl.uniform_3_f32(u.sun_col.as_ref(), light.sun_col.x, light.sun_col.y, light.sun_col.z);
-                gl.uniform_3_f32(u.ambient.as_ref(), light.ambient.x, light.ambient.y, light.ambient.z);
-                gl.uniform_3_f32(u.fog_col.as_ref(), light.fog_col.x, light.fog_col.y, light.fog_col.z);
-                gl.uniform_1_f32(u.fog_near.as_ref(), light.fog_near);
-                gl.uniform_1_f32(u.fog_far.as_ref(), light.fog_far);
-                gl.uniform_4_f32(u.sink_rect.as_ref(), 0.0, 0.0, 0.0, 0.0);
-                gl.uniform_1_f32(u.sink.as_ref(), 0.0);
-                gl.uniform_1_i32(u.tex.as_ref(), 0);
-                set_grade(gl, &u.grade, &light.grade);
-                set_point(gl, &u.point, &u.point_col, light);
+                set_frame(gl, *program, u, viewproj, camera, light);
             }
             {
                 let (program, u) = &self.sky;
@@ -420,6 +426,7 @@ impl Renderer {
 
     /// Draws one part with a model matrix. `terrain_layer` uses only the vertex alpha.
     pub fn draw(&mut self, part: &GpuPart, model: &Mat4, terrain_layer: bool) {
+        self.leave_packed();
         let (alpha_ref, blend) = match part.alpha {
             Alpha::Opaque => (-1.0, false),
             Alpha::Test(t) => (t as f32 / 255.0, false),
@@ -459,10 +466,12 @@ impl Renderer {
     /// so the GPU shades only the sky that shows.
     /// Makes the next `draw` switch back to the world programs (after a module used its own).
     pub(crate) fn release_program(&mut self) {
+        self.leave_packed();
         self.current = usize::MAX;
     }
 
     pub fn draw_sky(&mut self, part: &GpuPart, model: &Mat4, paint: SkyPaint) {
+        self.leave_packed();
         let gl = &self.gl;
         let (program, u) = &self.sky;
         unsafe {
@@ -500,9 +509,10 @@ impl Renderer {
     /// Lowers every vertex inside `rect` (min x, min y, max x, max y, world units) by `amount`
     /// for the draws that follow; amount 0 turns it off.
     pub fn set_sink(&mut self, rect: [f32; 4], amount: f32) {
+        self.leave_packed();
         let gl = &self.gl;
         unsafe {
-            for (program, u) in &self.programs {
+            for (program, u) in self.programs.iter().chain(&self.packed_programs) {
                 gl.use_program(Some(*program));
                 gl.uniform_4_f32(u.sink_rect.as_ref(), rect[0], rect[1], rect[2], rect[3]);
                 gl.uniform_1_f32(u.sink.as_ref(), amount);
@@ -517,6 +527,7 @@ impl Renderer {
     /// Rewrites a part's vertices from the start (the same layout and count or fewer):
     /// a speaking face's moved vertices.
     pub fn update_vertices(&mut self, part: &GpuPart, bytes: &[u8]) {
+        self.leave_packed();
         unsafe {
             self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(part.vbo));
             self.gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
@@ -533,6 +544,7 @@ impl Renderer {
     /// Draws over the frame with its own depth (the Pip-Boy): the depth cleared, the 3D
     /// state set as [`Renderer::begin`] sets it, the colour kept.
     pub fn begin_overlay(&mut self) {
+        self.leave_packed();
         let gl = &self.gl;
         unsafe {
             gl.depth_mask(true);
@@ -550,6 +562,7 @@ impl Renderer {
     }
 
     pub fn end(&mut self) {
+        self.leave_packed();
         unsafe {
             self.gl.depth_mask(true);
             self.gl.disable(glow::BLEND);
@@ -634,13 +647,6 @@ pub(crate) unsafe fn bind_part(gl: &glow::Context, part: &GpuPart) {
             gl.vertex_attrib_pointer_f32(ATTR_UV, 2, glow::FLOAT, false, VERTEX_BYTES, 24);
             gl.vertex_attrib_pointer_f32(ATTR_COL, 4, glow::UNSIGNED_BYTE, true, VERTEX_BYTES, 32);
         }
-        Layout::Cooked => {
-            let stride = nvv_cooked::VERTEX_BYTES as i32;
-            gl.vertex_attrib_pointer_f32(ATTR_POS, 3, glow::SHORT, false, stride, 0);
-            gl.vertex_attrib_pointer_f32(ATTR_NRM, 3, glow::BYTE, true, stride, 8);
-            gl.vertex_attrib_pointer_f32(ATTR_UV, 2, glow::FLOAT, false, stride, 12);
-            gl.vertex_attrib_pointer_f32(ATTR_COL, 4, glow::UNSIGNED_BYTE, true, stride, 20);
-        }
         Layout::Actor => {
             let stride = nvv_cooked::actors::VERTEX_BYTES as i32;
             gl.vertex_attrib_pointer_f32(ATTR_POS, 3, glow::FLOAT, false, stride, 0);
@@ -651,6 +657,30 @@ pub(crate) unsafe fn bind_part(gl: &glow::Context, part: &GpuPart) {
             gl.vertex_attrib_pointer_f32(ATTR_WEIGHTS, 4, glow::UNSIGNED_BYTE, true, stride, 32);
         }
     }
+}
+
+/// u16 indices as the bytes GL takes (both targets are little endian).
+pub(crate) fn index_bytes(indices: &[u16]) -> &[u8] {
+    // SAFETY: any u16 is two valid bytes, and bytes need no alignment.
+    unsafe { std::slice::from_raw_parts(indices.as_ptr().cast(), std::mem::size_of_val(indices)) }
+}
+
+/// Gives a world program the frame's camera and light, and no sinking.
+pub(crate) unsafe fn set_frame(gl: &glow::Context, program: glow::Program, u: &Uniforms, viewproj: &Mat4, camera: Vec3, light: &Lighting) {
+    gl.use_program(Some(program));
+    gl.uniform_matrix_4_f32_slice(u.viewproj.as_ref(), false, &viewproj.to_cols_array());
+    gl.uniform_3_f32(u.camera.as_ref(), camera.x, camera.y, camera.z);
+    gl.uniform_3_f32(u.sun_dir.as_ref(), light.sun_dir.x, light.sun_dir.y, light.sun_dir.z);
+    gl.uniform_3_f32(u.sun_col.as_ref(), light.sun_col.x, light.sun_col.y, light.sun_col.z);
+    gl.uniform_3_f32(u.ambient.as_ref(), light.ambient.x, light.ambient.y, light.ambient.z);
+    gl.uniform_3_f32(u.fog_col.as_ref(), light.fog_col.x, light.fog_col.y, light.fog_col.z);
+    gl.uniform_1_f32(u.fog_near.as_ref(), light.fog_near);
+    gl.uniform_1_f32(u.fog_far.as_ref(), light.fog_far);
+    gl.uniform_4_f32(u.sink_rect.as_ref(), 0.0, 0.0, 0.0, 0.0);
+    gl.uniform_1_f32(u.sink.as_ref(), 0.0);
+    gl.uniform_1_i32(u.tex.as_ref(), 0);
+    set_grade(gl, &u.grade, &light.grade);
+    set_point(gl, &u.point, &u.point_col, light);
 }
 
 /// Sets the four grade uniforms (rows of the 3×3, then the offset).
@@ -727,6 +757,7 @@ unsafe fn build_program(gl: &glow::Context, prelude: &str, vita: bool, defines: 
         tex: loc("u_tex"),
         alpha_ref: loc("u_alpha_ref"),
         tex_alpha: loc("u_tex_alpha"),
+        uv_scale: loc("u_uv_scale"),
         ambient: loc("u_ambient"),
         sun_col: loc("u_sun_col"),
         fog_col: loc("u_fog_col"),

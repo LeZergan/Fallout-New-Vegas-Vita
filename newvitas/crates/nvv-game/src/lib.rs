@@ -42,6 +42,7 @@ pub mod creator;
 pub mod gore;
 pub mod hotkeys;
 pub mod sticks;
+pub mod tactics;
 pub mod jpeg;
 pub mod decals;
 pub mod mines;

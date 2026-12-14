@@ -32,6 +32,10 @@ fn main() {
     let radius: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
     let seconds: f32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(40.0);
     let heading: f32 = args.get(5).and_then(|s| s.parse::<f32>().ok()).unwrap_or(45.0).to_radians();
+    // NVV_LOD_PX, NVV_SMALL, NVV_FAR: how far off far geometry may look (pixels) and how far
+    // small and large objects are drawn, to compare.
+    let detail = |name: &str, usual: f32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(usual);
+    let (small, far) = (detail("NVV_SMALL", 3500.0), detail("NVV_FAR", 14000.0));
     let use_lod = args.get(6).is_some_and(|s| s == "1");
 
     let event_loop = EventLoop::new().unwrap();
@@ -70,6 +74,7 @@ fn main() {
         gl.viewport(0, 0, W, H);
     }
     let mut r = Renderer::new(gl, false).unwrap();
+    r.lod_pixels = detail("NVV_LOD_PX", nvv_render::cooked::LOD_PIXELS);
     r.split_alpha = std::env::var("NVV_SINGLE_SHADER").is_err();
     // NVV_CREATOR=1: the Reflectron's face (the game's preview view) for a few picks,
     // `<out>_creator_<n>.png`, and exits.
@@ -1674,8 +1679,8 @@ Stimpak 4")),
         let secs = f as f32 / 30.0;
         let frame = hour.and_then(|h| sky.as_ref().and_then(|s| s.frame(h, &light)));
         match (&sky, &frame) {
-            (Some(s), Some(f)) => draw_world(&mut r, &world, lod.as_ref(), &vp, eye, &f.light, f.clear, 3500.0, 14000.0, &Environment { sky: Some((s, f)), water: water.as_ref(), actors: actor_env, spawn: None, seconds: secs }),
-            _ => draw_world(&mut r, &world, lod.as_ref(), &vp, eye, &light, [0.62, 0.70, 0.80, 1.0], 3500.0, 14000.0, &Environment { water: water.as_ref(), actors: actor_env, spawn: None, ..Default::default() }),
+            (Some(s), Some(f)) => draw_world(&mut r, &world, lod.as_ref(), &vp, eye, &f.light, f.clear, small, far, &Environment { sky: Some((s, f)), water: water.as_ref(), actors: actor_env, spawn: None, seconds: secs }),
+            _ => draw_world(&mut r, &world, lod.as_ref(), &vp, eye, &light, [0.62, 0.70, 0.80, 1.0], small, far, &Environment { water: water.as_ref(), actors: actor_env, spawn: None, ..Default::default() }),
         }
         max_tris = max_tris.max(r.stats.triangles);
         max_draws = max_draws.max(r.stats.draws);

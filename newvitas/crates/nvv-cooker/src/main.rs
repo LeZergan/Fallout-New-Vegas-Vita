@@ -7,7 +7,10 @@
 //! Usage: nvv-cooker [--game <Fallout New Vegas folder or its Data>] [--out <folder>]
 //!                   [--from <step>] [--only <step>] [--steps <file>] [--list]
 //!                   [--profile <name> --mods <a.esp,b.esm,...>] [--code-page <1252|1251|1250|936>]
-//!                   [--card <X:> | --copy | --no-copy]
+//!                   [--jobs <n>] [--card <X:> | --copy | --no-copy]
+//!
+//! Steps that do not need each other run side by side, `--jobs` of them at most (each holds the
+//! game's records in memory, up to 2 GB), and the long ones use every processor themselves.
 //!
 //! The Vita: at the end it looks for the card VitaShell shows over USB (ux0: as a drive) and,
 //! run in its own window, asks whether to copy the cooked folder to it (robocopy: only what
@@ -37,6 +40,7 @@ mod logic;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// The steps, built in (`--steps` reads another list).
@@ -65,23 +69,40 @@ struct Step {
     tool: String,
     args: Vec<String>,
     optional: bool,
+    /// The steps it waits for (their places in the list).
+    after: Vec<usize>,
 }
 
-fn parse_steps(text: &str) -> Vec<Step> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|l| {
-            let mut words = l.split_whitespace();
-            let first = words.next()?;
-            let (optional, name) = match first.strip_prefix('?') {
-                Some(n) => (true, n.to_string()),
-                None => (false, first.to_string()),
-            };
-            let tool = words.next()?.to_string();
-            Some(Step { name, tool, args: words.map(str::to_string).collect(), optional })
-        })
-        .collect()
+/// The list's steps, or what is wrong with it.
+fn parse_steps(text: &str) -> Result<Vec<Step>, String> {
+    let mut steps: Vec<Step> = Vec::new();
+    // The last step without brackets: the next such step waits for it.
+    let mut last: Option<usize> = None;
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let mut words = l.split_whitespace();
+        let first = words.next().unwrap_or_default();
+        let (optional, first) = first.strip_prefix('?').map_or((false, first), |n| (true, n));
+        let (name, after) = match first.split_once('[') {
+            None => {
+                let after = last.into_iter().collect();
+                last = Some(steps.len());
+                (first, after)
+            }
+            Some((name, list)) => {
+                let list = list.strip_suffix(']').ok_or_else(|| format!("step {first}: no closing bracket"))?;
+                let after = if list == "*" {
+                    (0..steps.len()).collect()
+                } else {
+                    let place = |n: &str| steps.iter().position(|s| s.name == n).ok_or_else(|| format!("step {name} waits for {n}, which is not above it"));
+                    list.split('+').map(place).collect::<Result<_, _>>()?
+                };
+                (name, after)
+            }
+        };
+        let tool = words.next().ok_or_else(|| format!("step {name} names no tool"))?.to_string();
+        steps.push(Step { name: name.to_string(), tool, args: words.map(str::to_string).collect(), optional, after });
+    }
+    Ok(steps)
 }
 
 fn main() {
@@ -91,7 +112,7 @@ fn main() {
         Some(p) => std::fs::read_to_string(&p).unwrap_or_else(|e| fail(&format!("cannot read {p}: {e}"))),
         None => STEPS.to_string(),
     };
-    let steps = parse_steps(&steps_text);
+    let steps = parse_steps(&steps_text).unwrap_or_else(|e| fail(&e));
     if args.iter().any(|a| a == "--list") {
         for s in &steps {
             println!("{}{:12} {} {}", if s.optional { "?" } else { " " }, s.name, s.tool, s.args.join(" "));
@@ -200,7 +221,7 @@ mods {}
             fail(&format!("no step named {n} (nvv-cooker --list shows them)"));
         }
     }
-    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(out.join("cook-log.txt")).ok();
+    let log: Log = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(out.join("cook-log.txt")).ok());
     let fill = |a: &str| -> Vec<String> {
         if a == "{plugins}" {
             return plugins.iter().map(|p| p.to_string()).collect();
@@ -214,86 +235,100 @@ mods {}
     };
 
     let total = Instant::now();
-    let mut started = from.is_none();
-    let mut skipped_optional = Vec::new();
+    let first = from.as_ref().and_then(|f| steps.iter().position(|s| &s.name == f)).unwrap_or(0);
+    let mut state: Vec<State> = Vec::new();
     for (k, s) in steps.iter().enumerate() {
-        if let Some(o) = &only {
-            if &s.name != o {
-                continue;
-            }
-        } else if !started {
-            if Some(&s.name) == from.as_ref() {
-                started = true;
-            } else {
-                continue;
-            }
-        }
-        let marker = done_dir.join(&s.name);
         // `--from`: that step and those after it run again, done or not.
-        if only.is_none() && from.is_none() && marker.exists() {
+        let run = match &only {
+            Some(o) => &s.name == o,
+            None => k >= first && (from.is_some() || !done_dir.join(&s.name).exists()),
+        };
+        if !run && only.is_none() && k >= first {
             println!("[{}/{}] {}: done before", k + 1, steps.len(), s.name);
-            continue;
         }
-        // A step reading the logic plugins after they were dropped (a cook done, run again
-        // with --from): they are made again first (a second's work).
-        if s.tool != "@logic" && s.args.iter().any(|a| a.contains("{logic}")) && !logic_dir.join(plugins[0]).is_file() {
-            println!("  (the logic plugins are made again first)");
-            if let Err(e) = logic::write(&data, &logic_dir, &plugins) {
-                fail(&format!("the logic plugins: {e}"));
-            }
-        }
+        state.push(if run { State::Waiting } else { State::Done });
+    }
+    // A step run again makes what others wait for anew, so its marker goes first: a cook cut
+    // short would take it for done.
+    for (s, _) in steps.iter().zip(&state).filter(|(_, st)| **st == State::Waiting) {
+        let _ = std::fs::remove_file(done_dir.join(&s.name));
+    }
+    let jobs = opt("--jobs").and_then(|n| n.parse::<usize>().ok()).unwrap_or_else(default_jobs).max(1);
+    let run_step = |k: usize| -> (bool, f32) {
+        let s = &steps[k];
         let args: Vec<String> = s.args.iter().flat_map(|a| fill(a)).collect();
         println!("\n[{}/{}] {} ...", k + 1, steps.len(), s.name);
-        note(&mut log, &format!("== step {} ({} {})", s.name, s.tool, args.join(" ")));
+        note(&log, &format!("== step {} ({} {})", s.name, s.tool, args.join(" ")));
         let t = Instant::now();
-        let ok = if s.tool == "@achievements" {
-            let res = achievements::schema_file(&steam_dirs())
+        let result = match s.tool.as_str() {
+            "@achievements" => achievements::schema_file(&steam_dirs())
                 .ok_or_else(|| "Steam's copy of the game's achievement list is not on this PC".to_string())
-                .and_then(|f| achievements::write(&f, &out));
-            match res {
-                Ok(l) => {
-                    println!("  {l}");
-                    note(&mut log, &l);
-                    true
-                }
-                Err(e) => {
-                    println!("  {e}");
-                    note(&mut log, &e);
-                    false
-                }
-            }
-        } else if s.tool == "@logic" {
-            match logic::write(&data, &logic_dir, &plugins) {
-                Ok(lines) => {
-                    for l in lines {
-                        println!("  {l}");
-                        note(&mut log, &l);
-                    }
-                    true
-                }
-                Err(e) => {
-                    println!("  error: {e}");
-                    note(&mut log, &format!("error: {e}"));
-                    false
-                }
-            }
-        } else {
-            run_tool(&here, &s.tool, &args, &mut log)
+                .and_then(|f| achievements::write(&f, &out))
+                .map(|l| vec![l]),
+            "@logic" => logic::write(&data, &logic_dir, &plugins).map_err(|e| format!("error: {e}")),
+            tool => run_tool(&here, tool, &args, &s.name, &log).then(Vec::new).ok_or_else(String::new),
         };
-        let secs = t.elapsed().as_secs_f32();
-        if ok {
-            let _ = std::fs::write(&marker, format!("{secs:.0} s\n"));
-            println!("  {} done in {}", s.name, duration(secs));
-            note(&mut log, &format!("done in {secs:.0} s"));
-        } else if s.optional {
-            println!("  {} did not work; going on without it", s.name);
-            skipped_optional.push(s.name.clone());
-        } else {
-            println!("\nThe step {} failed after {}. Its output is in {}.", s.name, duration(secs), out.join("cook-log.txt").display());
-            println!("Run nvv-cooker again to go on from there (the steps done are kept).");
-            wait_if_own_window();
-            std::process::exit(1);
+        let ok = result.is_ok();
+        for l in result.unwrap_or_else(|e| vec![e]).iter().filter(|l| !l.is_empty()) {
+            say(&s.name, l, &log);
         }
+        (ok, t.elapsed().as_secs_f32())
+    };
+    let mut skipped_optional = Vec::new();
+    let mut failed: Option<(usize, f32)> = None;
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, bool, f32)>();
+        let mut running = 0;
+        loop {
+            // A step that failed lets those running end, and starts no other.
+            while failed.is_none() && running < jobs {
+                let ready = |k: &usize| state[*k] == State::Waiting && steps[*k].after.iter().all(|&a| state[a] == State::Done);
+                let Some(k) = (0..steps.len()).find(ready) else { break };
+                let s = &steps[k];
+                // A step reading the logic plugins after they were dropped (a cook done, run
+                // again with --from): they are made again first (a second's work).
+                if s.tool != "@logic" && s.args.iter().any(|a| a.contains("{logic}")) && !logic_dir.join(plugins[0]).is_file() {
+                    println!("  (the logic plugins are made again first)");
+                    if let Err(e) = logic::write(&data, &logic_dir, &plugins) {
+                        fail(&format!("the logic plugins: {e}"));
+                    }
+                }
+                state[k] = State::Running;
+                running += 1;
+                let (tx, run_step) = (tx.clone(), &run_step);
+                scope.spawn(move || {
+                    let (ok, secs) = run_step(k);
+                    let _ = tx.send((k, ok, secs));
+                });
+            }
+            if running == 0 {
+                break;
+            }
+            let Ok((k, ok, secs)) = rx.recv() else { break };
+            running -= 1;
+            state[k] = State::Done;
+            let s = &steps[k];
+            if ok {
+                let _ = std::fs::write(done_dir.join(&s.name), format!("{secs:.0} s\n"));
+                let left = state.iter().filter(|st| **st != State::Done).count();
+                println!("  {} done in {} ({left} to go)", s.name, duration(secs));
+                note(&log, &format!("{} done in {secs:.0} s", s.name));
+            } else if s.optional {
+                println!("  {} did not work; going on without it", s.name);
+                skipped_optional.push(s.name.clone());
+            } else if failed.is_none() {
+                failed = Some((k, secs));
+                if running > 0 {
+                    println!("\nThe step {} failed; waiting for the others running ...", s.name);
+                }
+            }
+        }
+    });
+    if let Some((k, secs)) = failed {
+        println!("\nThe step {} failed after {}. Its output is in {}.", steps[k].name, duration(secs), out.join("cook-log.txt").display());
+        println!("Run nvv-cooker again to go on from there (the steps done are kept).");
+        wait_if_own_window();
+        std::process::exit(1);
     }
     // The logic copies are work files (`hostility` reads them too): dropped once every step is done.
     if steps.iter().all(|s| done_dir.join(&s.name).exists()) {
@@ -385,8 +420,31 @@ fn plugin_masters(path: &Path) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Runs `tool` (an executable next to the cooker) with `args`, its output shown and logged.
-fn run_tool(here: &Path, tool: &str, args: &[String], log: &mut Option<std::fs::File>) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Waiting,
+    Running,
+    Done,
+}
+
+/// The cook's log file, written by every step running.
+type Log = Mutex<Option<std::fs::File>>;
+
+/// Steps run side by side: three, fewer on a small processor (they come on top of the cell
+/// cook, which uses every processor).
+fn default_jobs() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 3)
+}
+
+/// A step's line, on the screen and in the log.
+fn say(step: &str, line: &str, log: &Log) {
+    println!("  {step}: {line}");
+    note(log, &format!("{step}: {line}"));
+}
+
+/// Runs `tool` (an executable next to the cooker) with `args` for `step`, its output shown and
+/// logged.
+fn run_tool(here: &Path, tool: &str, args: &[String], step: &str, log: &Log) -> bool {
     let exe = here.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
     if !exe.is_file() {
         println!("  {} is missing next to the cooker", exe.display());
@@ -419,8 +477,7 @@ fn run_tool(here: &Path, tool: &str, args: &[String], log: &mut Option<std::fs::
         .collect();
     drop(tx);
     for l in rx {
-        println!("  {l}");
-        note(log, &l);
+        say(step, &l, log);
     }
     for r in readers {
         let _ = r.join();
@@ -438,8 +495,8 @@ fn run_tool(here: &Path, tool: &str, args: &[String], log: &mut Option<std::fs::
     }
 }
 
-fn note(log: &mut Option<std::fs::File>, line: &str) {
-    if let Some(f) = log.as_mut() {
+fn note(log: &Log, line: &str) {
+    if let Some(f) = log.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         let _ = writeln!(f, "{line}");
     }
 }
@@ -818,5 +875,35 @@ mod tests {
         }
         assert_eq!(plugin_masters(&dm).unwrap(), vec!["FalloutNV.esm".to_string()]);
         assert!(profile_name("My_Mods-1").is_some() && profile_name("").is_none() && profile_name("a b").is_none());
+    }
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+
+    #[test]
+    fn the_built_in_list_is_sound() {
+        let steps = parse_steps(STEPS).unwrap();
+        assert_eq!(steps.len(), 43);
+        let k = |n: &str| steps.iter().position(|s| s.name == n).unwrap();
+        // Every step waits only for steps above it, so every one gets its turn.
+        assert!(steps.iter().enumerate().all(|(i, s)| s.after.iter().all(|&a| a < i)));
+        assert_eq!(steps[k("gamesnap")].after, [k("logic")]);
+        // The main line goes on past the steps beside it.
+        assert_eq!(steps[k("survey")].after, [k("logic")]);
+        assert_eq!(steps[k("loading")].after, [k("creator")]);
+        // The cells leave out what the objects' lists name, and those need the survey's.
+        assert_eq!((&steps[k("objects")].after[..], &steps[k("destruct")].after[..]), (&[k("survey")][..], &[k("objects")][..]));
+        assert_eq!(steps[k("world")].after, [k("destruct")]);
+        assert_eq!(steps[k("texpak")].after.len(), steps.len() - 1);
+        assert!(steps[k("achievements")].optional);
+    }
+
+    #[test]
+    fn a_list_naming_an_unknown_step_is_refused() {
+        assert!(parse_steps("a tool\nb[c] tool").is_err());
+        assert!(parse_steps("a tool\nb[a tool").is_err());
+        assert!(parse_steps("a").is_err());
     }
 }

@@ -31,7 +31,7 @@ impl Place {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Interior {
     pub cell: u32,
     pub name: String,

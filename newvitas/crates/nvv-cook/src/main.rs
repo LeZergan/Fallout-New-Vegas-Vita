@@ -27,7 +27,7 @@ fn main() {
         .unwrap_or((-18, 0));
     let radius: i32 = opt("--radius").and_then(|s| s.parse().ok()).unwrap_or(2);
     let cells_opt = opt("--cells");
-    let skip_mips: u32 = opt("--skip-mips").and_then(|s| s.parse().ok()).unwrap_or(2);
+    let skip_mips: u32 = opt("--skip-mips").and_then(|s| s.parse().ok()).unwrap_or(0);
     let lod = args.iter().position(|a| a == "--lod").map(|i| args.remove(i)).is_some();
     // --all: every exterior cell of the worldspace's grid (-64..63), instead of a block.
     let all = args.iter().position(|a| a == "--all").map(|i| args.remove(i)).is_some();
@@ -57,6 +57,8 @@ fn main() {
     let animated = args.iter().position(|a| a == "--animated").map(|i| args.remove(i)).is_some();
     // --lights: the interiors' lamps for the detection light (`interiors/lights.txt`).
     let lamps = args.iter().position(|a| a == "--lights").map(|i| args.remove(i)).is_some();
+    // --survey: only the lists of the worldspaces and interiors to cook (`Cooker::survey`).
+    let survey = args.iter().position(|a| a == "--survey").map(|i| args.remove(i)).is_some();
     let interiors: Option<usize> = opt_interiors(&mut args);
     if args.len() < 4 {
         eprintln!("usage: nvv-cook <Data dir> <nif schema dir> <out dir> [--world HEX] [--center X,Y] [--radius N] [--skip-mips N] <plugin>...");
@@ -68,11 +70,17 @@ fn main() {
     let plugins: Vec<&str> = args[3..].iter().map(|s| s.as_str()).collect();
 
     let t = Instant::now();
-    let store = nvv_esm::Store::open(&data, &plugins, 16 << 20).expect("record store");
+    let store = nvv_esm::Store::open(&data, &plugins, 256 << 20).expect("record store");
     let schema = fnv_nif::schema::Schema::load_dir(&schema_dir).expect("nif schema");
     let vfs = Vfs::open(&data, &plugins);
     let mut cooker = Cooker::new(&store, vfs, schema, out.clone(), skip_mips);
     cooker.prepare_dirs().expect("output folders");
+
+    if survey {
+        let (worlds, rooms) = cooker.survey(world, dlc, interiors.unwrap_or(usize::MAX)).expect("survey");
+        println!("survey: {worlds} worldspaces besides the Mojave and {rooms} interiors to cook, in {:.1} s", t.elapsed().as_secs_f32());
+        return;
+    }
 
     let (center, radius) = if all { ((0, 0), 64) } else { (center, radius) };
     // --cells "x,y;x,y;...": those cells only (the ones a change touches).
@@ -86,30 +94,26 @@ fn main() {
         Some(l) => l.clone(),
         None => (-radius..=radius).flat_map(|dy| (-radius..=radius).map(move |dx| (center.0 + dx, center.1 + dy))).collect(),
     };
-    {
-        for (x, y) in grid {
-            let Some(cell) = store.exterior_cell(world, x, y) else { continue };
-            let scene = store.load_scene_cell(cell).expect("cell");
+    cooker
+        .fan_out(&grid, |c, &(x, y)| {
+            let Some(cell) = c.store.exterior_cell(world, x, y) else { return Ok(()) };
+            let scene = c.store.load_scene_cell(cell)?;
             if !only_collision {
-                cooker.cook_cell(world, &scene).expect("cook cell");
+                c.cook_cell(world, &scene)?;
             }
             if collision || only_collision {
-                cooker.cook_collision_cell(world, &scene).expect("cook collision");
+                c.cook_collision_cell(world, &scene)?;
             }
-        }
-    }
+            Ok(())
+        })
+        .expect("cook cells");
     let cells_done = cooker.stats.clone();
     if lod {
         // The game's level-4 distant LOD over WastelandNV's whole grid (cells -64..63).
         let t = Instant::now();
-        let mut squares = 0;
-        for y in (-64..64).step_by(4) {
-            for x in (-64..64).step_by(4) {
-                if cooker.cook_lod_square(world, "wastelandnv", x, y).expect("cook LOD square") {
-                    squares += 1;
-                }
-            }
-        }
+        let all: Vec<(i32, i32)> = (-64..64).step_by(4).flat_map(|y| (-64..64).step_by(4).map(move |x| (x, y))).collect();
+        let made = cooker.fan_out(&all, |c, &(x, y)| c.cook_lod_square(world, "wastelandnv", x, y)).expect("cook LOD squares");
+        let squares = made.iter().filter(|m| **m).count();
         let s = &cooker.stats;
         println!(
             "LOD: {squares} squares in {:.1} s -> {} batches, {} triangles, {:.1} MiB",
@@ -138,9 +142,7 @@ fn main() {
             .and_then(|t| nvv_cooked::interiors::InteriorData::read(&t).ok())
             .map(|d| d.interiors.iter().map(|i| i.cell).collect())
             .unwrap_or_default();
-        for id in ids {
-            cooker.cook_collision_interior(id).expect("cook interior collision");
-        }
+        cooker.fan_out(&ids, |c, &id| c.cook_collision_interior(id)).expect("cook interior collision");
         let c = &cooker.collision_stats;
         println!(
             "collision: {} files, {} triangles, {:.1} MiB, {} models with collision, in {:.1} s",
@@ -185,24 +187,20 @@ fn main() {
         if !worlds.contains(&world) {
             worlds.insert(0, world);
         }
-        let (mut redone, mut refs) = (0usize, 0usize);
-        for &w in &worlds {
-            for (x, y) in cooker.world_cells(w).expect("world cells") {
-                if !nvv_cooked::cell_path(&out, nvv_cooked::EXTERIOR_DIR, w, (x, y)).exists() {
-                    continue;
+        let cells = cooked_cells(&cooker, &out, &worlds);
+        let refs_of = cooker
+            .fan_out(&cells, |c, &(w, (x, y))| {
+                let Some(cell) = c.store.exterior_cell(w, x, y) else { return Ok(0) };
+                let scene = c.store.load_scene_cell(cell)?;
+                let n = scene.placements.iter().filter(|p| !p.initially_disabled() && !p.primitive && c.is_toggled(p)).count();
+                if n > 0 {
+                    c.cook_cell(w, &scene)?;
+                    c.cook_collision_cell(w, &scene)?;
                 }
-                let Some(cell) = store.exterior_cell(w, x, y) else { continue };
-                let scene = store.load_scene_cell(cell).expect("cell");
-                let n = scene.placements.iter().filter(|p| !p.initially_disabled() && !p.primitive && cooker.is_toggled(p)).count();
-                if n == 0 {
-                    continue;
-                }
-                refs += n;
-                redone += 1;
-                cooker.cook_cell(w, &scene).expect("cook cell");
-                cooker.cook_collision_cell(w, &scene).expect("cook collision");
-            }
-        }
+                Ok(n)
+            })
+            .expect("cook toggled cells");
+        let (redone, refs) = (refs_of.iter().filter(|n| **n > 0).count(), refs_of.iter().sum::<usize>());
         println!("toggled: {redone} exterior cells cooked again without the {refs} references that follow an enable parent, in {:.1} s", t.elapsed().as_secs_f32());
     }
     if lamps {
@@ -215,41 +213,40 @@ fn main() {
         if !worlds.contains(&world) {
             worlds.insert(0, world);
         }
-        let (mut cells, mut rooms) = (0usize, 0usize);
-        for &w in &worlds {
-            for (x, y) in cooker.world_cells(w).expect("world cells") {
-                if !nvv_cooked::cell_path(&out, nvv_cooked::EXTERIOR_DIR, w, (x, y)).exists() {
-                    continue;
+        let list = cooked_cells(&cooker, &out, &worlds);
+        let redone = cooker
+            .fan_out(&list, |c, &(w, (x, y))| {
+                let Some(cell) = c.store.exterior_cell(w, x, y) else { return Ok(false) };
+                let scene = c.store.load_scene_cell(cell)?;
+                let held = c.persistent_at(w, (x, y))?;
+                let apart = |p: &nvv_esm::typed::Placement| c.animated.contains(&p.form_id) || (!p.initially_disabled() && !p.primitive && c.is_toggled(p));
+                if !scene.placements.iter().any(apart) && !held.iter().any(apart) {
+                    return Ok(false);
                 }
-                let Some(cell) = store.exterior_cell(w, x, y) else { continue };
-                let scene = store.load_scene_cell(cell).expect("cell");
-                let here = scene.placements.iter().any(|p| cooker.animated.contains(&p.form_id) || (!p.initially_disabled() && !p.primitive && cooker.is_toggled(p)));
-                let held: Vec<nvv_esm::typed::Placement> = cooker.persistent_at(w, (x, y)).expect("persistent").to_vec();
-                let persistent = held.iter().any(|p| cooker.animated.contains(&p.form_id) || (!p.initially_disabled() && !p.primitive && cooker.is_toggled(p)));
-                if !here && !persistent {
-                    continue;
-                }
-                cells += 1;
-                cooker.cook_cell(w, &scene).expect("cook cell");
-                cooker.cook_collision_cell(w, &scene).expect("cook collision");
-            }
-        }
+                c.cook_cell(w, &scene)?;
+                c.cook_collision_cell(w, &scene)?;
+                Ok(true)
+            })
+            .expect("cook animated cells");
+        let cells = redone.iter().filter(|r| **r).count();
         let ids: Vec<u32> = std::fs::read_to_string(out.join("interiors").join("interiors.txt"))
             .ok()
             .and_then(|t| nvv_cooked::interiors::InteriorData::read(&t).ok())
             .map(|d| d.interiors.iter().map(|i| i.cell).collect())
             .unwrap_or_default();
-        let mut stats = nvv_cook::InteriorStats::default();
-        for id in ids {
-            let Some(cell) = store.cell(id) else { continue };
-            let scene = store.load_scene_cell(cell).expect("interior");
-            if !scene.placements.iter().any(|p| cooker.animated.contains(&p.form_id) || (!p.initially_disabled() && !p.primitive && cooker.is_toggled(p))) {
-                continue;
-            }
-            rooms += 1;
-            cooker.bake_interior(id, cell, &scene, &mut stats).expect("bake interior");
-            cooker.cook_collision_interior(id).expect("interior collision");
-        }
+        let redone = cooker
+            .fan_out(&ids, |c, &id| {
+                let Some(cell) = c.store.cell(id) else { return Ok(false) };
+                let scene = c.store.load_scene_cell(cell)?;
+                if !scene.placements.iter().any(|p| c.animated.contains(&p.form_id) || (!p.initially_disabled() && !p.primitive && c.is_toggled(p))) {
+                    return Ok(false);
+                }
+                c.bake_interior(id, cell, &scene, &mut nvv_cook::InteriorStats::default())?;
+                c.cook_collision_interior(id)?;
+                Ok(true)
+            })
+            .expect("cook animated interiors");
+        let rooms = redone.iter().filter(|r| **r).count();
         println!("animated: {} references moving in place; {cells} exterior cells and {rooms} interiors cooked again without them, in {:.1} s", cooker.animated.len(), t.elapsed().as_secs_f32());
     }
     if other_worlds {
@@ -260,16 +257,18 @@ fn main() {
             let info = cooker.world_info(w);
             let cells = if worlds_meta { Vec::new() } else { cooker.world_cells(w).expect("world cells") };
             let before = cooker.stats.clone();
-            for &(x, y) in &cells {
-                // Cooked before: kept (the add-ons' run leaves the Vegas worlds as they are).
-                if nvv_cooked::cell_path(&out, nvv_cooked::EXTERIOR_DIR, w, (x, y)).exists() {
-                    continue;
-                }
-                let Some(cell) = store.exterior_cell(w, x, y) else { continue };
-                let scene = store.load_scene_cell(cell).expect("cell");
-                cooker.cook_cell(w, &scene).expect("cook cell");
-                cooker.cook_collision_cell(w, &scene).expect("cook collision");
-            }
+            cooker
+                .fan_out(&cells, |c, &(x, y)| {
+                    // Cooked before: kept, unless everything is cooked (`--all`).
+                    if !all && nvv_cooked::worldpak::size(&c.out, &nvv_cooked::cell_path(&c.out, nvv_cooked::EXTERIOR_DIR, w, (x, y))).is_some() {
+                        return Ok(());
+                    }
+                    let Some(cell) = c.store.exterior_cell(w, x, y) else { return Ok(()) };
+                    let scene = c.store.load_scene_cell(cell)?;
+                    c.cook_cell(w, &scene)?;
+                    c.cook_collision_cell(w, &scene)
+                })
+                .expect("cook world cells");
             println!(
                 "world {w:08X} {} ({}): {} cells, {} batches, {:.1} MiB",
                 info.edid,
@@ -344,6 +343,7 @@ fn main() {
     if !cooker.stats.markers_skipped.is_empty() {
         println!("editor markers left out: {:?}", cooker.stats.markers_skipped);
     }
+    cooker.write_wanted().expect("wanted.txt");
     let s = &cooker.stats;
     println!(
         "cooked {} cells in {:.1} s: {} instances of {} models ({} failed, {} SpeedTree skipped, {} trees as billboards, {} out of range) -> {} batches, {} vertices, {} triangles, {:.1} MiB of cells",
@@ -361,7 +361,11 @@ fn main() {
         s.cell_bytes as f32 / 1048576.0
     );
     println!(
-        "textures: {} cooked ({} missing), {:.1} MiB -> {:.1} MiB with {skip_mips} mips dropped | output {}",
+        "  from afar {} / {} / {} triangles; left out {} empty or repeated, {} under the ground, {} clear; {} alpha-tested ones are solid",
+        s.far_triangles[0], s.far_triangles[1], s.far_triangles[2], s.empty_triangles, s.buried_triangles, s.clear_triangles, s.solid_triangles
+    );
+    println!(
+        "textures: {} cooked ({} missing), {:.1} MiB -> {:.1} MiB before packing | output {}",
         s.textures,
         s.textures_missing,
         s.texture_bytes_in as f32 / 1048576.0,
@@ -376,4 +380,17 @@ fn opt_interiors(args: &mut Vec<String>) -> Option<usize> {
     let n = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(60);
     args.drain(i..(i + 2).min(args.len()));
     Some(n)
+}
+
+/// The exterior cells of `worlds` worth cooking whose files are there.
+fn cooked_cells(cooker: &Cooker, out: &std::path::Path, worlds: &[u32]) -> Vec<(u32, (i32, i32))> {
+    let mut list = Vec::new();
+    for &w in worlds {
+        for g in cooker.world_cells(w).expect("world cells") {
+            if nvv_cooked::worldpak::size(out, &nvv_cooked::cell_path(out, nvv_cooked::EXTERIOR_DIR, w, g)).is_some() {
+                list.push((w, g));
+            }
+        }
+    }
+    list
 }

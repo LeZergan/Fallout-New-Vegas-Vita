@@ -20,6 +20,12 @@ fn main() {
         return; // host builds (cargo check/test on the PC) link nothing of the Vita
     }
     let sdk = std::env::var("VITASDK").expect("set VITASDK to the hard-float VitaSDK (see vita-env.sh)");
+    // Our own vitaGL before the SDK's (tools/build_vitagl.sh).
+    println!("cargo:rerun-if-env-changed=NVV_VITAGL");
+    if let Ok(own) = std::env::var("NVV_VITAGL") {
+        println!("cargo:rerun-if-changed={own}/libvitaGL.a");
+        println!("cargo:rustc-link-search=native={own}");
+    }
     println!("cargo:rustc-link-search=native={sdk}/arm-vita-eabi/lib");
     // A page of room after the code segment for vita-elf-create (see vita-gap.ld).
     let gap = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("vita-gap.ld");

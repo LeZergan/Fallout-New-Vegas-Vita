@@ -114,7 +114,19 @@ impl Pack {
 
     pub fn entry(&self, name: &str) -> Option<Entry> {
         let key = if self.any_ext { key_of_any(name)? } else { key_of(name)? };
+        self.find(key)
+    }
+
+    /// The entry of a key.
+    pub fn find(&self, key: u64) -> Option<Entry> {
         self.entries.binary_search_by_key(&key, |e| e.key).ok().map(|i| self.entries[i])
+    }
+
+    /// The entries as they lie in the parts.
+    pub fn in_order(&self) -> Vec<Entry> {
+        let mut all = self.entries.clone();
+        all.sort_by_key(|e| (e.part, e.offset));
+        all
     }
 
     /// The texture's bytes, None when the pack lacks it or its part cannot be read.
@@ -328,7 +340,16 @@ pub fn write_clean(cooked: &Path, clean_loose: bool) -> io::Result<Made> {
             }
         }
     }
-    let made = write_files(&tex, "textures", false, files, clean_loose)?;
+    let wanted = crate::wanted::read(cooked);
+    let stored = |key: u64, b: &[u8]| {
+        let small = wanted.get(&key).and_then(|&side| crate::wanted::shrink(b, side));
+        let of = small.as_deref().unwrap_or(b);
+        match crate::gputex::prepare(of) {
+            std::borrow::Cow::Owned(s) => Some(s),
+            std::borrow::Cow::Borrowed(_) => small,
+        }
+    };
+    let made = write_files(&tex, "textures", false, files, clean_loose, &place_order(cooked), Some(&stored))?;
     if clean_loose {
         for shard in shards {
             // `remove_dir` succeeds only when the shard folder is empty.
@@ -364,9 +385,47 @@ pub fn write_folder_clean(dir: &Path, out: &Path, stem: &str, clean_loose: bool)
         }
     }
     std::fs::create_dir_all(out)?;
-    let made = write_files(out, stem, true, files, clean_loose)?;
+    let made = write_files(out, stem, true, files, clean_loose, &HashMap::new(), None)?;
     evict_cached_pack(dir);
     Ok(made)
+}
+
+/// Where each texture goes in the pack: in the order a walk over the world needs them (the
+/// cells along a Z-curve, worldspace by worldspace, then the distant squares, then the
+/// interiors), so that what a cell needs lies together. In the order of their hashes a cell's
+/// textures were spread over every part, and each part opened costs the Vita some 57 ms.
+/// A texture no cell names is left out (it goes last).
+fn place_order(cooked: &Path) -> HashMap<u64, u32> {
+    use crate::worldpak;
+    let mut order = HashMap::new();
+    let mut take = |cell: &[u8]| {
+        for name in crate::CookedCell::texture_names(cell).unwrap_or_default() {
+            if let Some(k) = key_of(&name) {
+                let next = order.len() as u32;
+                order.entry(k).or_insert(next);
+            }
+        }
+    };
+    // From the world pack as it lies; collision and navmeshes are no cells and name none.
+    match worldpak::pack(cooked) {
+        Some(p) => p.in_order().into_iter().filter_map(|e| p.read_entry(e)).for_each(|b| take(&b)),
+        None => worldpak::loose_cells(cooked).iter().filter_map(|p| std::fs::read(p).ok()).for_each(|b| take(&b)),
+    }
+    order
+}
+
+/// `000DA726_-18_0` → the worldspace and the grid.
+pub(crate) fn parse_grid(stem: &str) -> Option<(u32, (i32, i32))> {
+    let mut p = stem.split('_');
+    let world = u32::from_str_radix(p.next()?, 16).ok()?;
+    let grid = (p.next()?.parse().ok()?, p.next()?.parse().ok()?);
+    p.next().is_none().then_some((world, grid))
+}
+
+/// A cell's place on the Z-curve: neighbours are mostly close to each other on it.
+pub(crate) fn z_curve(x: i32, y: i32) -> u64 {
+    let spread = |v: i32| (0..16).fold(0u64, |a, b| a | ((v as i64 + 32768) as u64 >> b & 1) << (2 * b));
+    spread(x) | spread(y) << 1
 }
 
 enum Source {
@@ -374,7 +433,12 @@ enum Source {
     Packed(Entry),
 }
 
-fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files: Vec<(u64, PathBuf, u64)>, clean_loose: bool) -> io::Result<Made> {
+/// What the file of a key is stored as in a pack (None: as it is).
+pub(crate) type Convert<'a> = &'a (dyn Fn(u64, &[u8]) -> Option<Vec<u8>> + Sync);
+
+/// Packs `loose_files` (key, path, length) and what the pack has already, in `order` (the rest
+/// after it, as it lay), each stored as `convert` makes it.
+pub(crate) fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files: Vec<(u64, PathBuf, u64)>, clean_loose: bool, order: &HashMap<u64, u32>, convert: Option<Convert>) -> io::Result<Made> {
     let out = out.to_path_buf();
     loose_files.sort_by_key(|f| f.0);
     loose_files.dedup_by_key(|f| f.0);
@@ -389,50 +453,62 @@ fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files: Vec<(u64,
             }
         }
     }
-    items.sort_by_key(|(k, _)| *k);
+    let lay: HashMap<u64, usize> = old_pack.iter().flat_map(|p| p.in_order()).enumerate().map(|(i, e)| (e.key, i)).collect();
+    items.sort_by_key(|(k, _)| (order.get(k).copied().unwrap_or(u32::MAX), lay.get(k).copied().unwrap_or(usize::MAX), *k));
 
     let mut made = Made { textures: items.len(), ..Made::default() };
-    let mut idx: Vec<u8> = Vec::with_capacity(12 + items.len() * ENTRY_BYTES);
-    idx.extend_from_slice(MAGIC);
-    idx.extend_from_slice(&VERSION.to_le_bytes());
-    idx.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    let mut entries: Vec<Entry> = Vec::with_capacity(items.len());
 
     let mut part: u16 = 0;
     let mut buf: Vec<u8> = Vec::with_capacity(PART_BYTES as usize);
     let mut staged: Vec<(u16, PathBuf)> = Vec::new();
-    for (key, src) in &items {
-        let len = match src {
-            Source::Loose(_, l) => *l,
-            Source::Packed(e) => e.len as u64,
-        };
-        if !buf.is_empty() && buf.len() as u64 + len > PART_BYTES {
-            if let Some(p) = stage_part(&out, stem, part, &buf)? {
-                staged.push((part, p));
-                made.written += 1;
-            }
-            part += 1;
-            buf.clear();
-        }
-        let bytes = match src {
+    let load = |(key, src): &(u64, Source)| -> io::Result<Vec<u8>> {
+        let b = match src {
             Source::Loose(path, expected) => {
                 let b = std::fs::read(path)?;
                 if b.len() as u64 != *expected {
-                    return Err(io::Error::new(io::ErrorKind::Other, format!("{} changed while packing", path.display())));
+                    return Err(io::Error::other(format!("{} changed while packing", path.display())));
                 }
                 b
             }
             Source::Packed(e) => old_pack
                 .as_ref()
                 .and_then(|p| p.read_entry(*e))
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, format!("cannot read entry {:016x} from existing {stem} pack", e.key)))?,
+                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, format!("cannot read entry {key:016x} from existing {stem} pack")))?,
         };
-        idx.extend_from_slice(&key.to_le_bytes());
-        idx.extend_from_slice(&part.to_le_bytes());
-        idx.extend_from_slice(&0u16.to_le_bytes());
-        idx.extend_from_slice(&(buf.len() as u32).to_le_bytes());
-        idx.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&bytes);
-        made.bytes += len;
+        Ok(convert.and_then(|c| c(*key, &b)).unwrap_or(b))
+    };
+    // Read and converted many at once, put in one after the other.
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    for group in items.chunks(threads * 16) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let loaded: Vec<OnceLock<io::Result<Vec<u8>>>> = group.iter().map(|_| OnceLock::new()).collect();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    while let Some((item, slot)) = {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        group.get(i).zip(loaded.get(i))
+                    } {
+                        let _ = slot.set(load(item));
+                    }
+                });
+            }
+        });
+        for ((key, _), bytes) in group.iter().zip(loaded) {
+            let bytes = bytes.into_inner().expect("every file of the group was loaded")?;
+            if !buf.is_empty() && buf.len() as u64 + bytes.len() as u64 > PART_BYTES {
+                if let Some(p) = stage_part(&out, stem, part, &buf)? {
+                    staged.push((part, p));
+                    made.written += 1;
+                }
+                part += 1;
+                buf.clear();
+            }
+            entries.push(Entry { key: *key, part, offset: buf.len() as u32, len: bytes.len() as u32 });
+            made.bytes += bytes.len() as u64;
+            buf.extend_from_slice(&bytes);
+        }
     }
     if !buf.is_empty() {
         if let Some(p) = stage_part(&out, stem, part, &buf)? {
@@ -453,7 +529,19 @@ fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files: Vec<(u64,
     for stale in made.parts..old_parts {
         let _ = std::fs::remove_file(out.join(part_of(stem, stale as u16)));
     }
-    // The index last, renamed into place whole.
+    // The index last (by key, whatever the files' order), renamed into place whole.
+    entries.sort_by_key(|e| e.key);
+    let mut idx: Vec<u8> = Vec::with_capacity(12 + entries.len() * ENTRY_BYTES);
+    idx.extend_from_slice(MAGIC);
+    idx.extend_from_slice(&VERSION.to_le_bytes());
+    idx.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for e in &entries {
+        idx.extend_from_slice(&e.key.to_le_bytes());
+        idx.extend_from_slice(&e.part.to_le_bytes());
+        idx.extend_from_slice(&0u16.to_le_bytes());
+        idx.extend_from_slice(&e.offset.to_le_bytes());
+        idx.extend_from_slice(&e.len.to_le_bytes());
+    }
     let tmp = out.join(format!("{stem}.idx.tmp"));
     std::fs::File::create(&tmp)?.write_all(&idx)?;
     let idx_dst = out.join(format!("{stem}.idx"));
@@ -489,6 +577,35 @@ fn stage_part(out: &Path, stem: &str, part: u16, bytes: &[u8]) -> io::Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cells_textures_lie_together() {
+        let dir = std::env::temp_dir().join(format!("nvv_placepak_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Each cell names the hashes another order would keep apart.
+        let name = |k: u64| format!("{k:016x}.dds");
+        for (grid, keys) in [((-1, 0), [9u64, 1]), ((0, 0), [5, 2])] {
+            let cell = crate::CookedCell { world: 7, grid, textures: keys.iter().map(|k| name(*k)).collect(), ..Default::default() };
+            let p = crate::cell_path(&dir, crate::EXTERIOR_DIR, 7, grid);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, cell.to_packed().unwrap()).unwrap();
+            assert_eq!(crate::CookedCell::texture_names(&std::fs::read(&p).unwrap()).unwrap(), cell.textures);
+        }
+        for k in [1u64, 2, 3, 5, 9] {
+            let p = crate::texture_path(&dir, &name(k));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, [k as u8; 4]).unwrap();
+        }
+        write(&dir).unwrap();
+        let pack = Pack::open(&dir.join(crate::TEXTURE_DIR)).unwrap();
+        let mut by_place: Vec<(u32, u64)> = pack.entries.iter().map(|e| (e.offset, e.key)).collect();
+        by_place.sort();
+        assert_eq!(by_place.iter().map(|e| e.1).collect::<Vec<_>>(), [9, 1, 5, 2, 3]);
+        assert_eq!(pack.read(&name(5)), Some(vec![5; 4]));
+        // Packed again from the pack itself: nothing to write.
+        assert_eq!(write(&dir).unwrap().written, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_folder_packs_and_reads_back() {

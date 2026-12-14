@@ -45,6 +45,25 @@ pub struct SkyFrame {
     clouds: [[f32; 3]; 4],
 }
 
+/// A sky batch's positions (in the file's steps) and colours; the sky shader reads no more.
+fn dome_part(cooked: &CookedCell, b: &nvv_cooked::Batch) -> Part {
+    let page = &cooked.pages[b.page as usize];
+    let short = |v: &[u8], at: usize| i16::from_le_bytes([v[at], v[at + 1]]) as f32;
+    let mut part = Part { alpha: Some(Alpha::Blend), ..Default::default() };
+    let mut place = std::collections::HashMap::new();
+    for &i in &page.indices[b.lods[0].first as usize..(b.lods[0].first + b.lods[0].count) as usize] {
+        let at = *place.entry(i).or_insert_with(|| {
+            let v = &page.vertices[i as usize * nvv_cooked::VERTEX_BYTES..][..nvv_cooked::VERTEX_BYTES];
+            part.positions.push([short(v, 0), short(v, 2), short(v, 4)]);
+            part.uvs.push([0, 2].map(|k| short(v, nvv_cooked::UV_AT + k) * b.uv_scale()));
+            part.colors.push(v[nvv_cooked::COLOR_AT..].try_into().unwrap());
+            part.positions.len() as u32 - 1
+        });
+        part.indices.push(at);
+    }
+    part
+}
+
 impl Sky {
     /// Loads `dir/sky/sky.txt` and `sky.nvc` and uploads the domes and textures; None when
     /// the folder has no sky.
@@ -60,7 +79,7 @@ impl Sky {
         let mut parts = Vec::new();
         let mut radius: f32 = 1.0;
         for b in &cooked.batches {
-            let part = r.upload_cooked(&b.vertices, &b.indices, None, Alpha::Blend)?;
+            let part = r.upload_part(&dome_part(&cooked, b), None)?;
             if b.cell == 0 {
                 radius = radius.max(b.radius);
             }

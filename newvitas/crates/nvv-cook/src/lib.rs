@@ -1,15 +1,20 @@
 //! Cooking: exterior cells baked into `nvv_cooked` files, with their textures cut down to fit
 //! the Vita. Runs on the PC over the user's own game files; the output stays on their devices.
 
+pub mod bake;
+pub mod cutout;
+pub mod shared;
 pub mod collision;
 
-use nvv_cooked::{pack_vertex, AlphaKind, Batch, CookedCell, Tier};
+use bake::{Batches, Ground, Key, Vertex};
+use nvv_cooked::{AlphaKind, CookedCell, Tier};
 use nvv_esm::typed::Placement;
 use nvv_esm::{SceneCell, Store};
 use nvv_mesh::{Alpha, Model, Part};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use shared::Memo;
+use std::sync::Arc;
 
 /// Objects whose bounding radius (scaled) is below this many units are drawn only up close.
 pub const SMALL_RADIUS: f32 = 150.0;
@@ -18,9 +23,6 @@ pub const MEDIUM_RADIUS: f32 = 500.0;
 /// Batches are grouped per square of this many units inside a cell, so the frustum and the
 /// distance limits cull a part of a cell instead of all of it.
 pub const CHUNK: f32 = 1024.0;
-/// Vertices per batch at most (a single larger part keeps its own batch): smaller uploads let
-/// the Vita stream cells within its per-frame upload budget (one 1.5 MiB batch took 20 ms).
-pub const MAX_BATCH_VERTICES: usize = 16384;
 
 /// The game's archives, lowest precedence first (same order as the runtime), and, for a
 /// mod profile's cook, the Data folder's loose files over them.
@@ -30,6 +32,8 @@ pub struct Vfs {
     /// --mods`): as in the game, a loose file wins over every archive. A vanilla cook leaves
     /// them out so that a copy holding other mods' loose files still cooks the plain game.
     loose: Option<std::path::PathBuf>,
+    /// The archives' files, to open them again for another thread ([`Vfs::reopen`]).
+    paths: Vec<PathBuf>,
 }
 
 /// Whether this cook reads the Data folder's loose files (a mod profile's cook).
@@ -56,7 +60,17 @@ impl Vfs {
             names.push(format!("{stem} - Sounds.bsa"));
         }
         let loose = loose_data().then(|| data_dir.to_path_buf());
-        Vfs { archives: names.iter().filter_map(|n| fnv_bsa::Archive::open(data_dir.join(n)).ok()).collect(), loose }
+        let paths = names.iter().map(|n| data_dir.join(n)).filter(|p| p.is_file()).collect();
+        Vfs::of(paths, loose)
+    }
+
+    fn of(paths: Vec<PathBuf>, loose: Option<PathBuf>) -> Vfs {
+        Vfs { archives: paths.iter().filter_map(|p| fnv_bsa::Archive::open(p).ok()).collect(), loose, paths }
+    }
+
+    /// The same files open once more, for another thread to read at its own place.
+    pub fn reopen(&self) -> Vfs {
+        Vfs::of(self.paths.clone(), self.loose.clone())
     }
 
     /// A loose file under the Data folder (`meshes\x.nif`), when this cook reads them.
@@ -136,6 +150,15 @@ pub struct CookStats {
     pub batches: usize,
     pub vertices: usize,
     pub triangles: usize,
+    /// Triangles of the three levels drawn from farther away.
+    pub far_triangles: [usize; 3],
+    /// Triangles left out: without an area or repeated; under the landscape.
+    pub empty_triangles: usize,
+    /// Alpha-tested triangles drawn without the test (solid in their texture), and left out
+    /// (clear in it).
+    pub solid_triangles: usize,
+    pub clear_triangles: usize,
+    pub buried_triangles: usize,
     pub cell_bytes: usize,
     pub textures: usize,
     pub textures_missing: usize,
@@ -146,29 +169,41 @@ pub struct CookStats {
 pub struct Cooker<'a> {
     pub store: &'a Store,
     pub vfs: Vfs,
-    pub schema: fnv_nif::schema::Schema,
+    pub schema: Arc<fnv_nif::schema::Schema>,
     pub out: PathBuf,
     pub skip_mips: u32,
-    models: HashMap<String, Option<Rc<Model>>>,
-    /// TREE base → its billboard as a two-quad model.
-    trees: HashMap<u32, Option<Rc<Model>>>,
-    /// Source texture path → cooked file name (None when it could not be read).
-    textures: HashMap<String, Option<String>>,
-    /// Per worldspace, its persistent references by the grid cell they stand in.
-    persistent: HashMap<u32, HashMap<(i32, i32), Vec<Placement>>>,
-    /// Model path → its static collision triangles (model space).
-    collision_models: HashMap<String, Option<Rc<collision::ModelTris>>>,
-    /// Model path → how its collision counts for loose objects (`nvv_cooked::loose`).
-    body_counts: HashMap<String, nvv_cooked::loose::Bodies>,
+    common: Arc<Common>,
+    /// Open archives of workers that ended, for the next ones.
+    spare: Vec<Vfs>,
     /// References drawn on their own because they move in place (`actors/objects.txt`,
     /// `nvv-actors --objects`): doors that open where they stand, activators scripts
     /// animate. Their look and collision stay out of the cells' bake.
-    pub animated: std::collections::HashSet<u32>,
+    pub animated: Arc<std::collections::HashSet<u32>>,
     /// References scripts disable or enable (`actors/script_toggled.txt`): drawn as loose
     /// objects, out of the bake (`Cooker::is_toggled`).
-    pub script_toggled: nvv_cooked::loose::ScriptToggled,
+    pub script_toggled: Arc<nvv_cooked::loose::ScriptToggled>,
     pub collision_stats: collision::CollisionStats,
     pub stats: CookStats,
+}
+
+/// What the cells have in common, worked out once for every worker (`shared`).
+#[derive(Default)]
+struct Common {
+    models: Memo<String, Option<Arc<Model>>>,
+    /// TREE base → its billboard as a two-quad model.
+    trees: Memo<u32, Option<Arc<Model>>>,
+    /// Source texture path → cooked file name (None when it could not be read).
+    textures: Memo<String, Option<(String, u32)>>,
+    /// Source texture path -> where it is solid and where clear.
+    coverage: Memo<String, Option<Arc<cutout::Coverage>>>,
+    /// Cooked texture name → the side it is to be kept at.
+    wanted: std::sync::Mutex<HashMap<String, u32>>,
+    /// Per worldspace, its persistent references by the grid cell they stand in.
+    persistent: Memo<u32, Arc<HashMap<(i32, i32), Vec<Placement>>>>,
+    /// Model path → its static collision triangles (model space).
+    collision_models: Memo<String, Option<Arc<collision::ModelTris>>>,
+    /// Model path → how its collision counts for loose objects (`nvv_cooked::loose`).
+    body_counts: Memo<String, nvv_cooked::loose::Bodies>,
 }
 
 /// Editor marker meshes the game never shows (XMarker, XMarkerHeading, COCMarkerHeading,
@@ -198,6 +233,14 @@ pub fn hash_name(path: &str) -> String {
     format!("{h:016x}.dds")
 }
 
+/// A texture as the steps write it, and its longer side: whole, as
+/// `nvv_cooked::wanted` has it cut when it is packed.
+pub fn whole_texture(bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
+    let h = fnv_dds::DdsHeader::parse(bytes).ok()?;
+    let (w, hh) = h.level_dims(0);
+    Some((bytes.to_vec(), w.max(hh) as u32))
+}
+
 /// A DDS without its `skip` largest levels (header sizes and mip count patched).
 pub fn strip_mips(bytes: &[u8], skip: u32) -> Option<Vec<u8>> {
     let h = fnv_dds::DdsHeader::parse(bytes).ok()?;
@@ -220,129 +263,6 @@ pub fn strip_mips(bytes: &[u8], skip: u32) -> Option<Vec<u8>> {
     out[28..32].copy_from_slice(&(levels - skip).to_le_bytes());
     out.extend_from_slice(bytes.get(offset..)?);
     Some(out)
-}
-
-struct Builder {
-    cell: u8,
-    texture: u16,
-    alpha: AlphaKind,
-    alpha_ref: u8,
-    tier: Tier,
-    vertices: Vec<u8>,
-    indices: Vec<u16>,
-    min: [f32; 3],
-    max: [f32; 3],
-}
-
-impl Builder {
-    fn count(&self) -> usize {
-        self.vertices.len() / nvv_cooked::VERTEX_BYTES
-    }
-
-    /// Triangle order for the post-transform vertex cache, then vertices in first-use order
-    /// (meshoptimizer). The picture does not change; the GPU transforms and fetches less.
-    fn optimize(&mut self) {
-        let n = self.count();
-        if n == 0 || self.indices.is_empty() {
-            return;
-        }
-        let idx: Vec<u32> = self.indices.iter().map(|&i| i as u32).collect();
-        let idx = meshopt::optimize_vertex_cache(&idx, n);
-        // Vertices in first-use order (meshopt-rs 0.4's fetch remap is shortened to the unique
-        // count, so it cannot be indexed by old vertex: done here instead).
-        let vb = nvv_cooked::VERTEX_BYTES;
-        let mut remap = vec![u32::MAX; n];
-        let mut vertices = Vec::with_capacity(self.vertices.len());
-        let mut next = 0u32;
-        let indices: Vec<u16> = idx
-            .iter()
-            .map(|&old| {
-                let slot = &mut remap[old as usize];
-                if *slot == u32::MAX {
-                    *slot = next;
-                    next += 1;
-                    let o = old as usize * vb;
-                    vertices.extend_from_slice(&self.vertices[o..o + vb]);
-                }
-                *slot as u16
-            })
-            .collect();
-        self.vertices = vertices; // unreferenced vertices are dropped
-        self.indices = indices;
-    }
-    fn finish(mut self) -> Batch {
-        self.optimize();
-        let c = [(self.min[0] + self.max[0]) * 0.5, (self.min[1] + self.max[1]) * 0.5, (self.min[2] + self.max[2]) * 0.5];
-        let r = ((self.max[0] - self.min[0]).powi(2) + (self.max[1] - self.min[1]).powi(2) + (self.max[2] - self.min[2]).powi(2)).sqrt() * 0.5;
-        Batch {
-            texture: self.texture,
-            alpha: self.alpha,
-            alpha_ref: self.alpha_ref,
-            tier: self.tier,
-            cell: self.cell,
-            center: c,
-            radius: r,
-            vertices: self.vertices,
-            indices: self.indices,
-        }
-    }
-}
-
-/// (chunk, texture, alpha, alpha ref, tier)
-type Key = (u8, u16, AlphaKind, u8, Tier);
-
-/// Groups parts by (texture, alpha, tier) into batches of at most 65,535 vertices.
-#[derive(Default)]
-struct Batches {
-    open: HashMap<Key, Builder>,
-    done: Vec<Batch>,
-}
-
-impl Batches {
-    #[allow(clippy::too_many_arguments)]
-    fn add(&mut self, key: Key, n: usize, mut vertex: impl FnMut(usize) -> ([f32; 3], [f32; 3], [f32; 2], [u8; 4]), indices: &[u32]) {
-        if n > u16::MAX as usize {
-            return; // a single part this large does not exist in the base game's scenery
-        }
-        let full = self.open.get(&key).is_some_and(|b| b.count() > 0 && b.count() + n > MAX_BATCH_VERTICES);
-        if full {
-            let b = self.open.remove(&key).unwrap();
-            self.done.push(b.finish());
-        }
-        let b = self.open.entry(key).or_insert_with(|| Builder {
-            cell: key.0,
-            texture: key.1,
-            alpha: key.2,
-            alpha_ref: key.3,
-            tier: key.4,
-            vertices: Vec::new(),
-            indices: Vec::new(),
-            min: [f32::MAX; 3],
-            max: [f32::MIN; 3],
-        });
-        let base = b.count() as u16;
-        for i in 0..n {
-            let (p, nrm, uv, c) = vertex(i);
-            for k in 0..3 {
-                b.min[k] = b.min[k].min(p[k]);
-                b.max[k] = b.max[k].max(p[k]);
-            }
-            pack_vertex(&mut b.vertices, p, nrm, uv, c);
-        }
-        b.indices.extend(indices.iter().map(|&i| base + i as u16));
-    }
-
-    fn finish(mut self) -> Vec<Batch> {
-        let mut keys: Vec<Key> = self.open.keys().copied().collect();
-        keys.sort();
-        for k in keys {
-            let b = self.open.remove(&k).unwrap();
-            self.done.push(b.finish());
-        }
-        // Draw order inside a cell: terrain bases, layers, then objects; stable by key.
-        self.done.sort_by_key(|b| (b.tier as u8, b.alpha as u8, b.texture));
-        self.done
-    }
 }
 
 /// Chunk index (0..16) of a cell-local point (origin at the cell centre).
@@ -377,48 +297,90 @@ impl<'a> Cooker<'a> {
         Cooker {
             store,
             vfs,
-            schema,
+            schema: Arc::new(schema),
             skip_mips,
-            models: HashMap::new(),
-            trees: HashMap::new(),
-            textures: HashMap::new(),
-            persistent: HashMap::new(),
-            collision_models: HashMap::new(),
-            body_counts: HashMap::new(),
-            animated: std::fs::read_to_string(out.join(nvv_cooked::actors::ACTOR_DIR).join("objects.txt")).map(|t| nvv_cooked::objects::Objects::refs(&t)).unwrap_or_default(),
-            script_toggled: nvv_cooked::loose::ScriptToggled::load(&out),
+            common: Default::default(),
+            spare: Vec::new(),
+            animated: std::fs::read_to_string(out.join(nvv_cooked::actors::ACTOR_DIR).join("objects.txt")).map(|t| nvv_cooked::objects::Objects::refs(&t)).unwrap_or_default().into(),
+            script_toggled: Arc::new(nvv_cooked::loose::ScriptToggled::load(&out)),
             out,
             collision_stats: Default::default(),
             stats: CookStats::default(),
         }
     }
 
-    /// Cooked file name of a texture, cooking it the first time.
-    fn texture(&mut self, path: &str) -> Option<String> {
-        self.texture_skip(path, self.skip_mips)
+    /// A cooker for one more thread: the same inputs and shared results, its own archives
+    /// and counts (`take_back` adds them up).
+    fn worker(&mut self) -> Cooker<'a> {
+        Cooker {
+            store: self.store,
+            vfs: self.spare.pop().unwrap_or_else(|| self.vfs.reopen()),
+            schema: self.schema.clone(),
+            out: self.out.clone(),
+            skip_mips: self.skip_mips,
+            common: self.common.clone(),
+            spare: Vec::new(),
+            animated: self.animated.clone(),
+            script_toggled: self.script_toggled.clone(),
+            collision_stats: Default::default(),
+            stats: Default::default(),
+        }
     }
 
+    fn take_back(&mut self, w: Cooker<'a>) {
+        self.stats.add(w.stats);
+        self.collision_stats.add(&w.collision_stats);
+        self.spare.push(w.vfs);
+    }
+
+    /// Cooks a texture that repeats every `length` units on a surface, to be kept at the size
+    /// that needs (`nvv_cooked::wanted`), and at two levels under its own or 256 at least.
+    fn texture(&mut self, path: &str, length: f32) -> Option<String> {
+        let (name, full) = self.texture_whole(path)?;
+        self.want(&name, nvv_cooked::wanted::side_for(length).max((full >> 2).min(256)) >> self.skip_mips);
+        Some(name)
+    }
+
+    /// Cooks a texture to be kept without its `skip` largest levels.
     fn texture_skip(&mut self, path: &str, skip: u32) -> Option<String> {
-        if let Some(known) = self.textures.get(path) {
-            return known.clone();
-        }
-        let name = self.vfs.read(path).and_then(|bytes| {
-            let out = strip_mips(&bytes, skip)?;
-            let name = hash_name(path);
-            let path = nvv_cooked::texture_path(&self.out, &name);
-            std::fs::create_dir_all(path.parent()?).ok()?;
-            std::fs::write(path, &out).ok()?;
-            self.stats.texture_bytes_in += bytes.len();
-            self.stats.texture_bytes_out += out.len();
-            Some(name)
-        });
-        if name.is_some() {
-            self.stats.textures += 1;
-        } else {
-            self.stats.textures_missing += 1;
-        }
-        self.textures.insert(path.to_string(), name.clone());
-        name
+        let (name, full) = self.texture_whole(path)?;
+        self.want(&name, full >> skip);
+        Some(name)
+    }
+
+    fn want(&self, name: &str, side: u32) {
+        let mut wanted = self.common.wanted.lock().unwrap_or_else(|e| e.into_inner());
+        let w = wanted.entry(name.to_string()).or_default();
+        *w = side.max(*w);
+    }
+
+    /// Writes the sizes the cooked textures are to be kept at; after the cook.
+    pub fn write_wanted(&self) -> std::io::Result<()> {
+        nvv_cooked::wanted::add(&self.out, &self.common.wanted.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Cooked file name of a texture and its longer side, cooking it the first time: whole,
+    /// as steps beside this one may want more of it.
+    fn texture_whole(&mut self, path: &str) -> Option<(String, u32)> {
+        let common = self.common.clone();
+        common.textures.get(path.to_string(), || {
+            let name = self.vfs.read(path).and_then(|bytes| {
+                let (out, side) = whole_texture(&bytes)?;
+                let name = hash_name(path);
+                let path = nvv_cooked::texture_path(&self.out, &name);
+                std::fs::create_dir_all(path.parent()?).ok()?;
+                std::fs::write(path, &out).ok()?;
+                self.stats.texture_bytes_in += bytes.len();
+                self.stats.texture_bytes_out += out.len();
+                Some((name, side))
+            });
+            if name.is_some() {
+                self.stats.textures += 1;
+            } else {
+                self.stats.textures_missing += 1;
+            }
+            name
+        })
     }
 
     /// Reference `p`'s model in the pose the reference stores (`XRGD` "Ragdoll Bones"), as
@@ -429,7 +391,7 @@ impl<'a> Cooker<'a> {
     /// more (a skeleton part with the whole skeleton's entries); the nodes without a body
     /// follow their parents. None (the file's own pose) when it does not fit. The cave's
     /// skeletons stood in the file's pose, upright with their arms out (2026-11-29).
-    fn posed_model(&mut self, p: &Placement, path: &str) -> Option<Rc<Model>> {
+    fn posed_model(&mut self, p: &Placement, path: &str) -> Option<Arc<Model>> {
         let base = self.store.get(p.base).ok().flatten()?;
         if !matches!(&base.header.sig, b"MSTT" | b"STAT" | b"MISC" | b"CONT") {
             return None;
@@ -473,35 +435,37 @@ impl<'a> Cooker<'a> {
             let r = ref_rotation(*ang);
             pose.insert(name, (*pos, [r[0][0], r[0][1], r[0][2], r[1][0], r[1][1], r[1][2], r[2][0], r[2][1], r[2][2]]));
         }
-        nvv_mesh::extract_posed(&bytes, &self.schema, &pose).ok().map(Rc::new)
+        nvv_mesh::extract_posed(&bytes, &self.schema, &pose).ok().map(Arc::new)
     }
 
-    fn model(&mut self, path: &str) -> Option<Rc<Model>> {
-        if !self.models.contains_key(path) {
-            let m = self.vfs.read(path).and_then(|b| nvv_mesh::extract(&b, &self.schema).ok()).map(Rc::new);
+    fn model(&mut self, path: &str) -> Option<Arc<Model>> {
+        let common = self.common.clone();
+        common.models.get(path.to_string(), || {
+            let m = self.vfs.read(path).and_then(|b| nvv_mesh::extract(&b, &self.schema).ok()).map(Arc::new);
             match &m {
                 Some(_) => self.stats.models += 1,
                 None => self.stats.models_failed += 1,
             }
-            self.models.insert(path.to_string(), m);
-        }
-        self.models.get(path).and_then(|m| m.clone())
+            m
+        })
     }
 
     /// A SpeedTree as its billboard on two crossed upright quads, BNAM wide and high (× the
     /// reference's scale through its transform), foot at the origin, alpha-tested at 128.
     /// The game has no tree meshes in its archives; its billboards are side views of the trees
     /// (spec-notes/speedtree.md §6).
-    fn tree_model(&mut self, base: u32, spt_path: &str) -> Option<Rc<Model>> {
-        if let Some(known) = self.trees.get(&base) {
-            return known.clone();
-        }
+    fn tree_model(&mut self, base: u32, spt_path: &str) -> Option<Arc<Model>> {
+        let common = self.common.clone();
+        common.trees.get(base, || self.make_tree(base, spt_path))
+    }
+
+    fn make_tree(&self, base: u32, spt_path: &str) -> Option<Arc<Model>> {
         let size = self.store.get(base).ok().flatten().and_then(|r| nvv_esm::typed::tree_billboard_size(&r));
         let texture = nvv_esm::typed::tree_billboard_texture(spt_path);
-        let model = match (size, texture) {
+        match (size, texture) {
             (Some((w, h)), Some(tex)) if w > 0.0 && h > 0.0 => {
                 let hw = w * 0.5;
-                let mut part = Part { texture: Some(tex), alpha: Some(Alpha::Test(128)), ..Default::default() };
+                let mut part = Part { texture: Some(tex), alpha: Some(Alpha::Test(128)), two_sided: true, ..Default::default() };
                 for (a, b) in [([-hw, 0.0], [hw, 0.0]), ([0.0, -hw], [0.0, hw])] {
                     let base_i = part.positions.len() as u32;
                     for (xy, z, uv) in [(a, 0.0, [0.0, 1.0]), (b, 0.0, [1.0, 1.0]), (b, h, [1.0, 0.0]), (a, h, [0.0, 0.0])] {
@@ -512,12 +476,10 @@ impl<'a> Cooker<'a> {
                     }
                     part.indices.extend_from_slice(&[base_i, base_i + 1, base_i + 2, base_i, base_i + 2, base_i + 3]);
                 }
-                Some(Rc::new(Model { parts: vec![part], min: [-hw, -hw, 0.0], max: [hw, hw, h] }))
+                Some(Arc::new(Model { parts: vec![part], min: [-hw, -hw, 0.0], max: [hw, hw, h] }))
             }
             _ => None,
-        };
-        self.trees.insert(base, model.clone());
-        model
+        }
     }
 
     /// Bakes one decoded cell and writes `cells/<world>_<x>_<y>.nvc`.
@@ -529,31 +491,42 @@ impl<'a> Cooker<'a> {
         // The worldspace's persistent references standing in this cell (doors among them) live
         // in its persistent cell, not in the grid cell's own groups.
         let mut placements = cell.placements.clone();
-        placements.extend(self.persistent_at(world, grid)?.iter().copied());
-        let cooked = self.bake(world, grid, origin, cell.land.as_ref(), &placements);
+        placements.extend(self.persistent_at(world, grid)?);
+        let cooked = self.bake(world, grid, origin, cell.land.as_ref(), &placements, cell.info.hidden_land);
         let bytes = cooked.to_packed()?;
         self.stats.cell_bytes += bytes.len();
         write_file(&nvv_cooked::cell_path(&self.out, nvv_cooked::EXTERIOR_DIR, world, grid), &bytes)
     }
 
     /// The persistent references of `world` standing in grid cell `grid`.
-    pub fn persistent_at(&mut self, world: u32, grid: (i32, i32)) -> std::io::Result<&[Placement]> {
-        if !self.persistent.contains_key(&world) {
+    pub fn persistent_at(&mut self, world: u32, grid: (i32, i32)) -> std::io::Result<Vec<Placement>> {
+        let store = self.store;
+        let mut failed = None;
+        let by_grid = self.common.persistent.get(world, || {
             let mut by_grid: HashMap<(i32, i32), Vec<Placement>> = HashMap::new();
-            for c in self.store.persistent_cells(world) {
-                for p in self.store.load_scene_cell(c)?.placements {
-                    let g = ((p.pos[0] / 4096.0).floor() as i32, (p.pos[1] / 4096.0).floor() as i32);
-                    by_grid.entry(g).or_default().push(p);
+            for c in store.persistent_cells(world) {
+                match store.load_scene_cell(c) {
+                    Ok(scene) => {
+                        for p in scene.placements {
+                            let g = ((p.pos[0] / 4096.0).floor() as i32, (p.pos[1] / 4096.0).floor() as i32);
+                            by_grid.entry(g).or_default().push(p);
+                        }
+                    }
+                    Err(e) => failed = Some(e),
                 }
             }
-            self.persistent.insert(world, by_grid);
+            Arc::new(by_grid)
+        });
+        // Whoever met the error stops the cook, so the short list is never used for long.
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(by_grid.get(&grid).cloned().unwrap_or_default()),
         }
-        Ok(self.persistent[&world].get(&grid).map_or(&[][..], |v| v.as_slice()))
     }
 
     /// Bakes landscape and placed objects around `origin` into a cooked cell.
-    fn bake(&mut self, world: u32, grid: (i32, i32), origin: [f32; 3], land: Option<&nvv_esm::typed::Land>, placements: &[Placement]) -> CookedCell {
-        self.bake_lit(world, grid, origin, land, placements, None)
+    fn bake(&mut self, world: u32, grid: (i32, i32), origin: [f32; 3], land: Option<&nvv_esm::typed::Land>, placements: &[Placement], hidden_land: u32) -> CookedCell {
+        self.bake_lit(world, grid, origin, land, placements, None, hidden_land)
     }
 
     /// [`Self::bake`], with `light` multiplied into the vertex colours when given.
@@ -565,6 +538,7 @@ impl<'a> Cooker<'a> {
         land: Option<&nvv_esm::typed::Land>,
         placements: &[Placement],
         light: Option<&LightBake>,
+        hidden_land: u32,
     ) -> CookedCell {
         let heights = land.and_then(|l| l.heights.as_ref());
         let mut texture_names: Vec<String> = Vec::new();
@@ -573,9 +547,9 @@ impl<'a> Cooker<'a> {
         let local = |p: [f32; 3]| [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
 
         // Resolves a source texture path to an index in this cell's table.
-        let mut tex_slot = |cooker: &mut Self, path: &Option<String>| -> u16 {
+        let mut tex_slot = |cooker: &mut Self, path: &Option<String>, length: f32| -> u16 {
             let Some(path) = path else { return nvv_cooked::NO_TEXTURE };
-            let Some(name) = cooker.texture(path) else { return nvv_cooked::NO_TEXTURE };
+            let Some(name) = cooker.texture(path, length) else { return nvv_cooked::NO_TEXTURE };
             *texture_index.entry(name.clone()).or_insert_with(|| {
                 texture_names.push(name);
                 (texture_names.len() - 1) as u16
@@ -585,16 +559,20 @@ impl<'a> Cooker<'a> {
         // Terrain.
         if let Some(land) = land {
             let store = self.store;
-            for part in nvv_mesh::terrain::cell_parts(land, grid, &|l| ltex_diffuse(store, l)) {
-                let tex = tex_slot(self, &part.texture);
+            for (layer, part) in nvv_mesh::terrain::cell_parts(land, grid, &|l| ltex_diffuse(store, l)) {
+                let tex = tex_slot(self, &part.texture, LAND_REPEAT);
                 let (alpha, aref) = alpha_key(part.alpha);
                 let tier = if alpha == AlphaKind::Blend { Tier::TerrainLayer } else { Tier::TerrainBase };
                 // A terrain part is one quadrant: its centre picks the chunk.
                 let c = part.positions[part.positions.len() / 2];
                 let chunk = chunk_of([c[0] - origin[0], c[1] - origin[1]]);
-                batches.add((chunk, tex, alpha, aref, tier), part.positions.len(), |i| (local(part.positions[i]), part.normals[i], part.uvs[i], part.colors[i]), &part.indices);
+                let key = Key::new(chunk, tex, alpha, aref, tier).layer(layer);
+                batches.add(key, part.positions.len(), |i| (local(part.positions[i]), part.normals[i], part.uvs[i], part.colors[i]), &part.indices, None);
             }
         }
+
+        // What lies under the landscape is never seen, unless the cell hides part of it.
+        let ground = heights.filter(|_| hidden_land == 0).and_then(|h| Ground::new(h, origin[2]));
 
         // Objects.
         for p in placements {
@@ -652,30 +630,89 @@ impl<'a> Cooker<'a> {
             }
             self.stats.instances += 1;
             for part in &model.parts {
-                let tex = tex_slot(self, &part.texture);
+                let tex = tex_slot(self, &part.texture, repeat_length(part) * p.scale.abs());
                 let (alpha, aref) = alpha_key(part.alpha);
                 let xf = Xform::of(p);
-                batches.add(
-                    (chunk, tex, alpha, aref, tier),
-                    part.positions.len(),
-                    |i| {
-                        let v = vertex_of(part, i, &xf, origin);
-                        match light {
-                            Some(l) => (v.0, v.1, v.2, l.lit([v.0[0] + origin[0], v.0[1] + origin[1], v.0[2] + origin[2]], v.1, v.3)),
-                            None => v,
-                        }
-                    },
-                    &part.indices,
-                );
+                let vertex = |i: usize| {
+                    let v = vertex_of(part, i, &xf, origin);
+                    match light {
+                        Some(l) => (v.0, v.1, v.2, l.lit([v.0[0] + origin[0], v.0[1] + origin[1], v.0[2] + origin[2]], v.1, v.3)),
+                        None => v,
+                    }
+                };
+                let key = Key::new(chunk, tex, alpha, aref, tier).two_sided(part.two_sided);
+                if alpha == AlphaKind::Test {
+                    let split = self.split_cutout(part, aref);
+                    self.stats.solid_triangles += split.0.len() / 3;
+                    self.stats.clear_triangles += (part.indices.len() - split.0.len() - split.1.len()) / 3;
+                    if !split.0.is_empty() {
+                        batches.add(key.solid(), part.positions.len(), vertex, &split.0, ground.as_ref());
+                    }
+                    if !split.1.is_empty() {
+                        batches.add(key, part.positions.len(), vertex, &split.1, ground.as_ref());
+                    }
+                } else {
+                    batches.add(key, part.positions.len(), vertex, &part.indices, ground.as_ref());
+                }
             }
         }
 
-        let batches = batches.finish();
         self.stats.cells += 1;
-        self.stats.batches += batches.len();
-        self.stats.vertices += batches.iter().map(|b| b.vertex_count()).sum::<usize>();
-        self.stats.triangles += batches.iter().map(|b| b.indices.len() / 3).sum::<usize>();
-        CookedCell { world, grid, origin, textures: texture_names, heights: heights.map(|h| h.to_vec()), batches }
+        let mut cell = CookedCell { world, grid, origin, textures: texture_names, heights: heights.map(|h| h.to_vec()), ..Default::default() };
+        self.finish_batches(batches, &mut cell);
+        cell
+    }
+
+    /// An alpha-tested part's triangles that are solid in its texture, then those that need the
+    /// test; the clear ones are in neither. All of them need it when few are solid: a batch
+    /// more costs more than it saves.
+    fn split_cutout(&mut self, part: &Part, alpha_ref: u8) -> (Vec<u32>, Vec<u32>) {
+        use cutout::Look;
+        let Some(path) = &part.texture else { return (Vec::new(), part.indices.clone()) };
+        let common = self.common.clone();
+        let coverage = common.coverage.get(path.clone(), || self.vfs.read(path).and_then(|b| cutout::Coverage::of(&b)).map(Arc::new));
+        let Some(coverage) = coverage else { return (Vec::new(), part.indices.clone()) };
+        let (mut solid, mut tested) = (Vec::new(), Vec::new());
+        let (mut solid_area, mut tested_area) = (0.0, 0.0);
+        for t in part.indices.chunks_exact(3) {
+            let at = [t[0] as usize, t[1] as usize, t[2] as usize];
+            if at.iter().any(|&i| i >= part.positions.len()) {
+                continue;
+            }
+            let full = at.iter().all(|&i| part.colors.get(i).is_none_or(|c| c[3] == 255));
+            let area = {
+                let [a, b, c] = at.map(|i| part.positions[i]);
+                let (u, v): ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| b[k] - a[k]), std::array::from_fn(|k| c[k] - a[k]));
+                (0..3).map(|k| (u[(k + 1) % 3] * v[(k + 2) % 3] - u[(k + 2) % 3] * v[(k + 1) % 3]).powi(2)).sum::<f32>().sqrt()
+            };
+            match coverage.look(at.map(|i| part.uvs.get(i).copied().unwrap_or_default()), alpha_ref) {
+                Look::Clear => {}
+                Look::Solid if full => {
+                    solid.extend_from_slice(t);
+                    solid_area += area;
+                }
+                _ => {
+                    tested.extend_from_slice(t);
+                    tested_area += area;
+                }
+            }
+        }
+        if solid_area < 0.15 * (solid_area + tested_area) {
+            tested.append(&mut solid);
+        }
+        (solid, tested)
+    }
+
+    fn finish_batches(&mut self, batches: Batches, cell: &mut CookedCell) {
+        self.stats.empty_triangles += batches.saved.empty + batches.saved.repeated;
+        self.stats.buried_triangles += batches.saved.buried;
+        batches.finish(cell);
+        self.stats.batches += cell.batches.len();
+        self.stats.vertices += cell.pages.iter().map(|p| p.vertex_count()).sum::<usize>();
+        self.stats.triangles += cell.batches.iter().map(|b| b.triangles()).sum::<usize>();
+        for (n, l) in self.stats.far_triangles.iter_mut().zip(1..4) {
+            *n += cell.batches.iter().map(|b| b.lods[l].count as usize / 3).sum::<usize>();
+        }
     }
 
     fn instance_fits(&self, model: &Model, p: &Placement, origin: [f32; 3]) -> bool {
@@ -762,7 +799,7 @@ impl<'a> Cooker<'a> {
                 )
             };
             if *is_terrain {
-                batches.add((nvv_cooked::NO_CELL, tex, AlphaKind::Opaque, 0, Tier::TerrainBase), p.positions.len(), vertex, &p.indices);
+                batches.add(Key::new(nvv_cooked::NO_CELL, tex, AlphaKind::Opaque, 0, Tier::TerrainBase), p.positions.len(), vertex, &p.indices, None);
                 any = true;
                 continue;
             }
@@ -787,7 +824,7 @@ impl<'a> Cooker<'a> {
                     });
                     idx.push(n);
                 }
-                batches.add((cell, tex, AlphaKind::Test, 128, Tier::Large), used.len(), |k| vertex(used[k] as usize), &idx);
+                batches.add(Key::new(cell, tex, AlphaKind::Test, 128, Tier::Large).two_sided(p.two_sided), used.len(), |k| vertex(used[k] as usize), &idx, None);
                 any = true;
             }
         }
@@ -810,7 +847,8 @@ impl<'a> Cooker<'a> {
                     let xf = Xform::of(pl);
                     for part in &model.parts {
                         let tex = match &part.texture {
-                            Some(path) => match self.texture(path) {
+                            // Billboards of far trees.
+                            Some(path) => match self.texture(path, 1.0) {
                                 Some(name) => *texture_index.entry(name.clone()).or_insert_with(|| {
                                     texture_names.push(name);
                                     (texture_names.len() - 1) as u16
@@ -819,7 +857,7 @@ impl<'a> Cooker<'a> {
                             },
                             None => nvv_cooked::NO_TEXTURE,
                         };
-                        batches.add((cell_index, tex, AlphaKind::Test, 128, Tier::Large), part.positions.len(), |i| vertex_of(part, i, &xf, origin), &part.indices);
+                        batches.add(Key::new(cell_index, tex, AlphaKind::Test, 128, Tier::Large).two_sided(true), part.positions.len(), |i| vertex_of(part, i, &xf, origin), &part.indices, None);
                         any = true;
                     }
                 }
@@ -828,11 +866,8 @@ impl<'a> Cooker<'a> {
         if !any {
             return Ok(false);
         }
-        let batches = batches.finish();
-        self.stats.batches += batches.len();
-        self.stats.vertices += batches.iter().map(|b| b.vertex_count()).sum::<usize>();
-        self.stats.triangles += batches.iter().map(|b| b.indices.len() / 3).sum::<usize>();
-        let cooked = CookedCell { world, grid: (x, y), origin, textures: texture_names, heights: None, batches };
+        let mut cooked = CookedCell { world, grid: (x, y), origin, textures: texture_names, ..Default::default() };
+        self.finish_batches(batches, &mut cooked);
         let bytes = cooked.to_packed()?;
         self.stats.cell_bytes += bytes.len();
         write_file(&nvv_cooked::cell_path(&self.out, nvv_cooked::DISTANT_DIR, world, (x, y)), &bytes)?;
@@ -926,14 +961,14 @@ impl<'a> Cooker<'a> {
         for (path, first_cell) in [(r"meshes\sky\atmosphere.nif", 0u8), (r"meshes\sky\clouds.nif", 1u8)] {
             let model = self.model(path).ok_or_else(|| bad(path))?;
             for (i, part) in model.parts.iter().enumerate() {
-                let key = (first_cell + i as u8, nvv_cooked::NO_TEXTURE, AlphaKind::Blend, 0, Tier::Large);
-                batches.add(key, part.positions.len(), |k| vertex_of(part, k, &identity, [0.0; 3]), &part.indices);
+                let key = Key::new(first_cell + i as u8, nvv_cooked::NO_TEXTURE, AlphaKind::Blend, 0, Tier::Large).two_sided(true);
+                batches.add(key, part.positions.len(), |k| vertex_of(part, k, &identity, [0.0; 3]), &part.indices, None);
             }
         }
-        let batches = batches.finish();
-        stats.mesh_batches = batches.len();
-        stats.mesh_triangles = batches.iter().map(|b| b.indices.len() / 3).sum();
-        let cooked = CookedCell { world, grid: (0, 0), origin: [0.0; 3], textures: Vec::new(), heights: None, batches };
+        let mut cooked = CookedCell { world, ..Default::default() };
+        batches.finish(&mut cooked);
+        stats.mesh_batches = cooked.batches.len();
+        stats.mesh_triangles = cooked.batches.iter().map(|b| b.triangles()).sum();
         std::fs::write(dir.join("sky.nvc"), cooked.to_packed()?)?;
         Ok(stats)
     }
@@ -1022,6 +1057,16 @@ pub struct InteriorStats {
     pub bytes: usize,
     pub out_of_range: usize,
     pub lights: usize,
+}
+
+impl InteriorStats {
+    pub fn add(&mut self, o: &InteriorStats) {
+        self.interiors += o.interiors;
+        self.doors += o.doors;
+        self.bytes += o.bytes;
+        self.out_of_range += o.out_of_range;
+        self.lights += o.lights;
+    }
 }
 
 /// An interior's light, summed per vertex at cook time in display values: ambient, the
@@ -1329,7 +1374,8 @@ impl<'a> Cooker<'a> {
     }
 
     /// The lamps of the cooked interiors for the detection light at run time
-    /// (`interiors/lights.txt`: `<cell> <x> <y> <z> <radius> <brightest channel 0-1>`), the
+    /// (`interiors/lights.txt`: `<cell> <x> <y> <z> <radius> <brightest channel 0-1>
+    /// <r> <g> <b>`; the colours light what moves in the room, `nvv_render::lamps`), the
     /// lights the interiors' bake counts. Returns how many.
     pub fn cook_interior_lamps(&mut self) -> std::io::Result<usize> {
         let ids: Vec<u32> = std::fs::read_to_string(self.out.join("interiors").join("interiors.txt"))
@@ -1350,8 +1396,8 @@ impl<'a> Cooker<'a> {
                 }
                 let k = li.fade.max(0.0) / 255.0;
                 let c = li.color.iter().map(|&c| c as f32 * k).fold(0.0f32, f32::max).min(1.0);
-                text += &format!("{id:08X} {:.0} {:.0} {:.0} {:.0} {:.3}
-", p.pos[0], p.pos[1], p.pos[2], radius, c);
+                let [r, g, b] = [0, 1, 2].map(|i| li.color[i] as f32 * k);
+                text += &format!("{id:08X} {:.0} {:.0} {:.0} {:.0} {:.3} {r:.3} {g:.3} {b:.3}\n", p.pos[0], p.pos[1], p.pos[2], radius, c);
                 n += 1;
             }
         }
@@ -1396,7 +1442,7 @@ impl<'a> Cooker<'a> {
         }
         stats.lights += bake.lights.len();
         let before = self.stats.out_of_range_instances;
-        let cooked = self.bake_lit(0, (0, 0), origin, None, &shown, Some(&bake));
+        let cooked = self.bake_lit(0, (0, 0), origin, None, &shown, Some(&bake), 0);
         stats.out_of_range += self.stats.out_of_range_instances - before;
         let bytes = cooked.to_packed()?;
         stats.bytes += bytes.len();
@@ -1417,14 +1463,11 @@ impl<'a> Cooker<'a> {
         })
     }
 
-    /// Cooks the interiors reached through doors from the cooked exterior cells of `worlds`
-    /// (the first the Mojave, the others those its doors lead to), following doors between
-    /// interiors and worldspaces, at most `limit` cells: `interiors/<FormID>.nvc` and
-    /// `interiors/interiors.txt` (`nvv_cooked::interiors`). A door whose destination is in no
-    /// cooked place is left out.
-    pub fn cook_interiors(&mut self, worlds: &[u32], limit: usize) -> std::io::Result<InteriorStats> {
+    /// The interiors reached through doors from the exterior cells of `worlds` that are
+    /// `standing` (cooked, or to be), in the order met and at most `limit`, and every door
+    /// between two of those places.
+    fn walk_doors(&self, worlds: &[u32], limit: usize, standing: impl Fn(u32, (i32, i32)) -> bool) -> std::io::Result<(Vec<u32>, nvv_cooked::interiors::InteriorData)> {
         use nvv_cooked::interiors::{Door, InteriorData, Place};
-        let mut stats = InteriorStats::default();
         // Destination door → where it stands.
         let places = self.ref_places()?;
         let mut data = InteriorData::default();
@@ -1436,7 +1479,7 @@ impl<'a> Cooker<'a> {
         for &world in worlds {
             for (p, dest, dest_pos, dest_rot_z) in self.doors_of(Place::Exterior(world))? {
                 let g = ((p.pos[0] / 4096.0).floor() as i32, (p.pos[1] / 4096.0).floor() as i32);
-                if !nvv_cooked::cell_path(&self.out, nvv_cooked::EXTERIOR_DIR, world, g).exists() {
+                if !standing(world, g) {
                     continue;
                 }
                 let Some(to) = to_place(dest) else { continue };
@@ -1449,13 +1492,14 @@ impl<'a> Cooker<'a> {
             }
         }
 
-        std::fs::create_dir_all(self.out.join("interiors"))?;
+        let mut walked: Vec<u32> = Vec::new();
         while let Some(id) = queue.pop_front() {
-            if data.interiors.len() >= limit {
+            if walked.len() >= limit {
                 break;
             }
-            let Some(cell) = self.store.cell(id) else { continue };
-            let scene = self.store.load_scene_cell(cell)?;
+            if self.store.cell(id).is_none() {
+                continue;
+            }
             // Doors out of this interior.
             for (p, dest, dest_pos, dest_rot_z) in self.doors_of(Place::Interior(id))? {
                 let Some(to) = to_place(dest) else { continue };
@@ -1466,15 +1510,60 @@ impl<'a> Cooker<'a> {
                 }
                 data.doors.push(Door { form_id: p.form_id, at: Place::Interior(id), pos: p.pos, to, dest_pos, dest_rot_z });
             }
-            data.interiors.push(self.bake_interior(id, cell, &scene, &mut stats)?);
+            walked.push(id);
         }
-        // Keep only doors whose interior was cooked (or that lead outside).
-        let cooked: std::collections::HashSet<u32> = data.interiors.iter().map(|i| i.cell).collect();
+        let reached: std::collections::HashSet<u32> = walked.iter().copied().collect();
         let ok = |p: &Place| match p {
             Place::Exterior(w) => worlds.contains(w),
-            Place::Interior(c) => cooked.contains(c),
+            Place::Interior(c) => reached.contains(c),
         };
         data.doors.retain(|d| ok(&d.at) && ok(&d.to));
+        Ok((walked, data))
+    }
+
+    /// Lists what the cook will hold before any of it is baked (`worlds.txt`,
+    /// `interiors/interiors.txt` with nothing but the cells' numbers), so that the steps
+    /// deciding which references are drawn on their own (`nvv-actors --objects`,
+    /// `--destruct`) run first and each cell is baked once. The bake writes both anew.
+    pub fn survey(&mut self, world: u32, dlc: bool, limit: usize) -> std::io::Result<(usize, usize)> {
+        let found = self.reachable_worlds(world, dlc)?;
+        let mut worlds = vec![world];
+        worlds.extend(&found);
+        let infos: Vec<_> = worlds.iter().map(|&w| self.world_info(w)).collect();
+        std::fs::write(self.out.join(nvv_cooked::worlds::FILE), nvv_cooked::worlds::write(&infos))?;
+        let mut cells: std::collections::HashSet<(u32, (i32, i32))> = Default::default();
+        for &w in &found {
+            cells.extend(self.world_cells(w)?.into_iter().map(|g| (w, g)));
+        }
+        let (walked, mut data) = self.walk_doors(&worlds, limit, |w, g| if w == world { self.store.exterior_cell(w, g.0, g.1).is_some() } else { cells.contains(&(w, g)) })?;
+        data.interiors = walked.iter().map(|&cell| nvv_cooked::interiors::Interior { cell, name: "-".into(), ..Default::default() }).collect();
+        std::fs::create_dir_all(self.out.join("interiors"))?;
+        std::fs::write(self.out.join("interiors").join("interiors.txt"), data.write())?;
+        Ok((found.len(), walked.len()))
+    }
+
+    /// Cooks the interiors reached through doors from the cooked exterior cells of `worlds`
+    /// (the first the Mojave, the others those its doors lead to), following doors between
+    /// interiors and worldspaces, at most `limit` cells: `interiors/<FormID>.nvc` and
+    /// `interiors/interiors.txt` (`nvv_cooked::interiors`). A door whose destination is in no
+    /// cooked place is left out.
+    pub fn cook_interiors(&mut self, worlds: &[u32], limit: usize) -> std::io::Result<InteriorStats> {
+        let mut stats = InteriorStats::default();
+        // The doors are followed first (the interiors' order is the walk's), then baked many
+        // at once.
+        let (walked, mut data) = self.walk_doors(worlds, limit, |w, g| nvv_cooked::worldpak::size(&self.out, &nvv_cooked::cell_path(&self.out, nvv_cooked::EXTERIOR_DIR, w, g)).is_some())?;
+        std::fs::create_dir_all(self.out.join("interiors"))?;
+        let baked = self.fan_out(&walked, |c, &id| {
+            let cell = c.store.cell(id).expect("walked above");
+            let scene = c.store.load_scene_cell(cell)?;
+            let mut stats = InteriorStats::default();
+            let interior = c.bake_interior(id, cell, &scene, &mut stats)?;
+            Ok((interior, stats))
+        })?;
+        for (interior, s) in baked {
+            data.interiors.push(interior);
+            stats.add(&s);
+        }
         stats.interiors = data.interiors.len();
         stats.doors = data.doors.len();
         std::fs::write(self.out.join("interiors").join("interiors.txt"), data.write())?;
@@ -1781,12 +1870,32 @@ impl Xform {
     }
 }
 
-fn vertex_of(part: &Part, i: usize, xf: &Xform, origin: [f32; 3]) -> ([f32; 3], [f32; 3], [f32; 2], [u8; 4]) {
+fn vertex_of(part: &Part, i: usize, xf: &Xform, origin: [f32; 3]) -> Vertex {
     let w = xf.point(part.positions[i]);
     let n = xf.normal(part.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]));
     let uv = part.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
     let c = part.colors.get(i).copied().unwrap_or([255; 4]);
     ([w[0] - origin[0], w[1] - origin[1], w[2] - origin[2]], n, uv, c)
+}
+
+/// The landscape's textures repeat every two vertices (`nvv_mesh::terrain`).
+const LAND_REPEAT: f32 = 256.0;
+
+/// How many units of a part's surface its texture covers once: the mean over its area.
+fn repeat_length(part: &Part) -> f32 {
+    let (mut sum, mut all) = (0f64, 0f64);
+    for t in part.indices.chunks_exact(3) {
+        let at = [t[0] as usize, t[1] as usize, t[2] as usize];
+        let (Some(p), Some(uv)) = (at.iter().map(|&i| part.positions.get(i)).collect::<Option<Vec<_>>>(), at.iter().map(|&i| part.uvs.get(i)).collect::<Option<Vec<_>>>()) else { continue };
+        let side = |a: usize, k: usize| (p[a][k] - p[0][k]) as f64;
+        let area = (0..3).map(|k| (side(1, (k + 1) % 3) * side(2, (k + 2) % 3) - side(1, (k + 2) % 3) * side(2, (k + 1) % 3)).powi(2)).sum::<f64>().sqrt();
+        let flat = ((uv[1][0] - uv[0][0]) as f64 * (uv[2][1] - uv[0][1]) as f64 - (uv[1][1] - uv[0][1]) as f64 * (uv[2][0] - uv[0][0]) as f64).abs();
+        if flat > 1e-7 && area.is_finite() && flat.is_finite() {
+            sum += area * (area / flat).sqrt();
+            all += area;
+        }
+    }
+    if all > 0.0 { (sum / all) as f32 } else { 0.0 }
 }
 
 /// Area-weighted vertex normals for meshes stored without them (LOD terrain), facing up.

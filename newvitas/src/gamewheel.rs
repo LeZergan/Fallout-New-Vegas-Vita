@@ -70,6 +70,8 @@ impl GameLayer {
             Ok(Outcome::BackUp) => WheelResult::Stays(format!("{who}: steps back")),
             Ok(Outcome::NoLine { topic }) => WheelResult::Refused(format!("{who} has nothing to say to {topic}")),
             Ok(Outcome::Refused) => WheelResult::Refused(g.wheel_unavailable_reason(cmd).unwrap_or_else(|| "not now".into())),
+            // A co-op guest's command, which its host runs: there is no co-op here.
+            Ok(Outcome::Asked) => WheelResult::Refused("not now".into()),
             Err(e) => WheelResult::Refused(e),
         }
     }

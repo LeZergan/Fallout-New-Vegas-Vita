@@ -10,7 +10,7 @@ use crate::{Cooker, Xform};
 use fnv_collide::shape::{Iso, Motion, Shape};
 use nvv_cooked::collision::CollisionFile;
 use nvv_esm::typed::Placement;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Havok layers the player does not stand on or bump into [observed counts and names:
 /// NVForever collision.md §4]: CLUTTER 4, WEAPON 5, BIPED 8, DEBRIS_SMALL 19,
@@ -125,12 +125,23 @@ pub struct CollisionStats {
     pub bytes: usize,
 }
 
+impl CollisionStats {
+    pub fn add(&mut self, o: &CollisionStats) {
+        self.files += o.files;
+        self.triangles += o.triangles;
+        self.models_with_collision += o.models_with_collision;
+        self.bytes += o.bytes;
+    }
+}
+
 impl<'a> Cooker<'a> {
     /// A model's static collision as triangles in model space (cached).
-    fn model_collision(&mut self, path: &str) -> Option<Rc<ModelTris>> {
-        if let Some(c) = self.collision_models.get(path) {
-            return c.clone();
-        }
+    fn model_collision(&mut self, path: &str) -> Option<Arc<ModelTris>> {
+        let common = self.common.clone();
+        common.collision_models.get(path.to_string(), || self.read_collision(path))
+    }
+
+    fn read_collision(&mut self, path: &str) -> Option<Arc<ModelTris>> {
         let tris = self.vfs.read(path).and_then(|bytes| {
             let file = fnv_nif::file::NifFile::parse(&bytes, Some(&self.schema)).ok()?;
             let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &self.schema);
@@ -140,23 +151,23 @@ impl<'a> Cooker<'a> {
                 let to = if o.layer == SEE_THROUGH_LAYER { &mut out.see_through } else { &mut out.solid };
                 shape_tris(&o.shape, &o.node_transform.compose(&o.body_transform), to);
             }
-            (!out.solid.is_empty() || !out.see_through.is_empty()).then(|| Rc::new(out))
+            (!out.solid.is_empty() || !out.see_through.is_empty()).then(|| Arc::new(out))
         });
         if tris.is_some() {
             self.collision_stats.models_with_collision += 1;
         }
-        self.collision_models.insert(path.to_string(), tris.clone());
         tris
     }
 
     /// How model `path`'s collision counts for loose objects: its dynamic bodies off the
     /// non-collidable layer, and the rest (cached).
     pub fn loose_bodies(&mut self, path: &str) -> nvv_cooked::loose::Bodies {
-        if let Some(b) = self.body_counts.get(path) {
-            return *b;
-        }
-        let b = self
-            .vfs
+        let common = self.common.clone();
+        common.body_counts.get(path.to_string(), || self.read_bodies(path))
+    }
+
+    fn read_bodies(&mut self, path: &str) -> nvv_cooked::loose::Bodies {
+        self.vfs
             .read(path)
             .and_then(|bytes| {
                 let file = fnv_nif::file::NifFile::parse(&bytes, Some(&self.schema)).ok()?;
@@ -165,9 +176,7 @@ impl<'a> Cooker<'a> {
                 let dynamic = objects.iter().filter(|o| o.motion == Motion::Dynamic && o.layer as i64 != nvv_cooked::loose::LAYER_NONCOLLIDABLE).count();
                 Some(nvv_cooked::loose::Bodies { dynamic, other: objects.len() - dynamic })
             })
-            .unwrap_or_default();
-        self.body_counts.insert(path.to_string(), b);
-        b
+            .unwrap_or_default()
     }
 
     /// Whether placed reference `p` is drawn on its own because the game shows and hides it
@@ -213,7 +222,7 @@ impl<'a> Cooker<'a> {
         let grid = scene.grid.unwrap_or((0, 0));
         let origin = [grid.0 as f32 * 4096.0 + 2048.0, grid.1 as f32 * 4096.0 + 2048.0, 0.0];
         let mut placements = scene.placements.clone();
-        placements.extend(self.persistent_at(world, grid)?.iter().copied());
+        placements.extend(self.persistent_at(world, grid)?);
         let file = self.collision_of(&placements, origin);
         if file.triangles.is_empty() {
             return Ok(());

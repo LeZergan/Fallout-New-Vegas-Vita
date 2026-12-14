@@ -79,7 +79,7 @@ impl LipAnim {
             w.push(id);
             w.extend_from_slice(&b);
         }
-        crate::pack(&w)
+        crate::pack_small(&w)
     }
 
     pub fn decode(bytes: &[u8]) -> io::Result<LipAnim> {
