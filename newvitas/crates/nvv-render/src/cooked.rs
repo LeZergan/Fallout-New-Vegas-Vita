@@ -214,6 +214,7 @@ fn place_batches(cell: &mut Cell, cooked: &CookedCell, tex_ids: &[Option<usize>]
             alpha: to_alpha(b),
             two_sided: b.two_sided,
             layer: b.tier == Tier::TerrainLayer,
+            unlit: b.unlit,
             uv_scale: b.uv_scale(),
         };
         cell.batches.push(Batch { look, page: b.page, lods: b.lods, tier: b.tier, cell: b.cell, center: origin + Vec3::from(b.center), radius: b.radius });
@@ -896,7 +897,7 @@ pub fn draw_world(
         far_view.draw(r, sq, Pass::Cutout, |b| !replaced(sq, b));
     }
     if let Some((sky, frame)) = env.sky {
-        sky.draw(r, frame, camera, light.fog_far);
+        sky.draw(r, frame, camera, light.fog_far, env.seconds);
     }
     for cell in &cells {
         view.draw(r, cell, Pass::TerrainLayers, all);
@@ -1087,7 +1088,7 @@ mod streaming_tests {
     /// Batches of 30 indices a level, the first levels side by side, then the second.
     fn row(textures: &[usize]) -> Vec<Batch> {
         let n = textures.len() as u32;
-        let look = |t: usize| Look { texture: Some(t), alpha: Alpha::Opaque, two_sided: false, layer: false, uv_scale: 1.0 };
+        let look = |t: usize| Look { texture: Some(t), alpha: Alpha::Opaque, two_sided: false, layer: false, unlit: false, uv_scale: 1.0 };
         let span = |i: u32, l: u32| Span { first: (l * n + i) * 30, count: 30 };
         (0..n)
             .map(|i| Batch { look: look(textures[i as usize]), page: 0, lods: [span(i, 0), span(i, 1), span(i, 1), span(i, 1)], tier: Tier::Large, cell: i as u8, center: Vec3::ZERO, radius: 1.0 })

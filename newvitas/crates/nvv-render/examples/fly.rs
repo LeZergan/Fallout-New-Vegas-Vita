@@ -1007,7 +1007,7 @@ fn main() {
     let hour: Option<f32> = std::env::var("NVV_HOUR").ok().and_then(|s| s.parse().ok());
     let hours: Vec<f32> = std::env::var("NVV_HOURS").ok().map(|s| s.split(',').filter_map(|h| h.trim().parse().ok()).collect()).unwrap_or_default();
     let fog_far = if use_lod { 30000.0 } else { 14000.0 };
-    let light = Lighting { fog_near: fog_far * 0.3, fog_far, ..Lighting::default() };
+    let light = Lighting { fog_near: fog_far * 0.667, fog_far, ..Lighting::default() };
     let proj = Mat4::perspective_rh_gl(65f32.to_radians(), W as f32 / H as f32, 10.0, fog_far + 2000.0);
     let mut lod = (use_lod && view_world == WASTELAND_NV).then(|| CookedWorld::new_lod(&dir, WASTELAND_NV, StreamConfig { radius: 2, unload_radius: 3, upload_budget_ms: 2.0, max_in_flight: 3 }));
     let mut world = CookedWorld::new(&dir, view_world, StreamConfig { radius, unload_radius: radius + 1, upload_budget_ms: 4.0, max_in_flight: 3 });

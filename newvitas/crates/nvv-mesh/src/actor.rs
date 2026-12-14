@@ -50,6 +50,8 @@ pub struct ActorShape {
     pub hair: bool,
     /// No light on it (`BSShaderNoLightingProperty`): a Securitron's face, a glow.
     pub unlit: bool,
+    /// The light it gives off by itself.
+    pub glow: Option<crate::Glow>,
     /// Its shader is the skin shader (type 14): the race's skin and tone go on it, not on
     /// the underwear or clothes beside it.
     pub skin_shader: bool,
@@ -300,7 +302,7 @@ pub fn part_shapes_morphed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: boo
         if n == 0 || mesh.triangles.is_empty() {
             continue;
         }
-        if texture.is_none() && crate::helper_shape(&dec, shape) {
+        if texture.is_none() && (crate::helper_shape(&dec, shape) || crate::transparent_unlit(&dec, shape)) {
             continue;
         }
         let (tex, alpha, unlit) = crate::material_lit(&dec, shape);
@@ -319,7 +321,7 @@ pub fn part_shapes_morphed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: boo
             vec![[255; 4]; n]
         };
         let normals_in = if mesh.normals.len() == n { mesh.normals.clone() } else { vec![[0.0, 0.0, 1.0]; n] };
-        let mut s = ActorShape { name, uvs, colors, indices, texture: tex, alpha, hair, unlit, skin_shader, ..Default::default() };
+        let mut s = ActorShape { name, uvs, colors, indices, texture: tex, alpha, hair, unlit, glow: crate::glow(&dec, shape), skin_shader, ..Default::default() };
 
         let skin = shape.block_ref("skin_instance").filter(|&r| r >= 0).and_then(|r| dec.get(r));
         // Dismemberment caps: a shape all of whose partitions clear part-flag bit 0 is a cap,
@@ -579,7 +581,7 @@ pub fn object_parts(data: &[u8], schema: &Schema) -> Result<(Skeleton, Vec<Actor
         let Some(sdata) = shape.block_ref("data").and_then(|d| dec.get(d)) else { continue };
         let mesh = mesh_data(sdata);
         let n = mesh.positions.len();
-        if n == 0 || mesh.triangles.is_empty() || crate::helper_shape(&dec, shape) {
+        if n == 0 || mesh.triangles.is_empty() || (crate::helper_shape(&dec, shape) || crate::transparent_unlit(&dec, shape)) {
             continue;
         }
         let (tex, alpha, unlit) = crate::material_lit(&dec, shape);
@@ -591,7 +593,7 @@ pub fn object_parts(data: &[u8], schema: &Schema) -> Result<(Skeleton, Vec<Actor
             vec![[255; 4]; n]
         };
         let normals_in = if mesh.normals.len() == n { mesh.normals.clone() } else { vec![[0.0, 0.0, 1.0]; n] };
-        let mut s = ActorShape { name, uvs, colors, indices, texture: tex, alpha, unlit, ..Default::default() };
+        let mut s = ActorShape { name, uvs, colors, indices, texture: tex, alpha, unlit, glow: crate::glow(&dec, shape), ..Default::default() };
         let skin = shape.block_ref("skin_instance").filter(|&r| r >= 0).and_then(|r| dec.get(r));
         if let Some(si) = skin {
             let Some(sd) = si.block_ref("data").and_then(|r| dec.get(r)) else { continue };

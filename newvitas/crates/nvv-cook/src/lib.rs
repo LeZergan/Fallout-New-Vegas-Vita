@@ -3,6 +3,8 @@
 
 pub mod bake;
 pub mod cutout;
+pub mod dxt;
+pub mod relief;
 pub mod shared;
 pub mod collision;
 
@@ -157,6 +159,8 @@ pub struct CookStats {
     /// Alpha-tested triangles drawn without the test (solid in their texture), and left out
     /// (clear in it).
     pub solid_triangles: usize,
+    /// Shapes with a light of their own, drawn once more for it.
+    pub glowing: usize,
     pub clear_triangles: usize,
     pub buried_triangles: usize,
     pub cell_bytes: usize,
@@ -234,11 +238,15 @@ pub fn hash_name(path: &str) -> String {
 }
 
 /// A texture as the steps write it, and its longer side: whole, as
-/// `nvv_cooked::wanted` has it cut when it is packed.
-pub fn whole_texture(bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
-    let h = fnv_dds::DdsHeader::parse(bytes).ok()?;
+/// `nvv_cooked::wanted` has it cut when it is packed, and with the relief of its normal map
+/// (`relief`). `bytes` is the file at `path`.
+pub fn whole_texture(vfs: &mut Vfs, path: &str, bytes: Vec<u8>) -> Option<(Vec<u8>, u32)> {
+    let h = fnv_dds::DdsHeader::parse(&bytes).ok()?;
     let (w, hh) = h.level_dims(0);
-    Some((bytes.to_vec(), w.max(hh) as u32))
+    let strength = relief::strength(path);
+    let normal = if strength > 0.0 { relief::normal_path(path).and_then(|n| vfs.read(&n)) } else { None };
+    let raised = normal.and_then(|n| relief::with_relief(&bytes, &n, strength));
+    Some((raised.unwrap_or(bytes), w.max(hh) as u32))
 }
 
 /// A DDS without its `skip` largest levels (header sizes and mip count patched).
@@ -359,18 +367,26 @@ impl<'a> Cooker<'a> {
         nvv_cooked::wanted::add(&self.out, &self.common.wanted.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    fn star_texture(&mut self, path: &str) -> Option<String> {
+        let out = relief::stars(&self.vfs.read(path)?)?;
+        let name = hash_name(&format!("{path}|stars"));
+        write_file(&nvv_cooked::texture_path(&self.out, &name), &out).ok()?;
+        self.want(&name, 512);
+        Some(name)
+    }
+
     /// Cooked file name of a texture and its longer side, cooking it the first time: whole,
     /// as steps beside this one may want more of it.
     fn texture_whole(&mut self, path: &str) -> Option<(String, u32)> {
         let common = self.common.clone();
         common.textures.get(path.to_string(), || {
             let name = self.vfs.read(path).and_then(|bytes| {
-                let (out, side) = whole_texture(&bytes)?;
+                self.stats.texture_bytes_in += bytes.len();
+                let (out, side) = whole_texture(&mut self.vfs, path, bytes)?;
                 let name = hash_name(path);
                 let path = nvv_cooked::texture_path(&self.out, &name);
                 std::fs::create_dir_all(path.parent()?).ok()?;
                 std::fs::write(path, &out).ok()?;
-                self.stats.texture_bytes_in += bytes.len();
                 self.stats.texture_bytes_out += out.len();
                 Some((name, side))
             });
@@ -381,6 +397,33 @@ impl<'a> Cooker<'a> {
             }
             name
         })
+    }
+
+    /// The texture of the light `part` gives off by itself (`relief::glow`), to be added to
+    /// the surface; None when it gives off none.
+    fn glow_texture(&mut self, part: &Part, alpha_ref: Option<u8>, length: f32) -> Option<String> {
+        let (diffuse, glow) = (part.texture.as_ref()?, part.glow.as_ref()?);
+        if part.alpha.is_some_and(|a| a.blended()) {
+            return None;
+        }
+        let key = format!("{diffuse}|glow|{:?}|{:.3?}|{alpha_ref:?}", glow.map, glow.color);
+        let common = self.common.clone();
+        let (name, side) = common.textures.get(key.clone(), || {
+            let surface = self.vfs.read(diffuse)?;
+            // A glow map that is named but missing: none of it glows.
+            let map = match &glow.map {
+                Some(m) => Some(self.vfs.read(m)?),
+                None => None,
+            };
+            let out = relief::glow(&surface, map.as_deref(), glow.color, alpha_ref)?;
+            let h = fnv_dds::DdsHeader::parse(&out).ok()?;
+            let name = hash_name(&key);
+            write_file(&nvv_cooked::texture_path(&self.out, &name), &out).ok()?;
+            self.stats.texture_bytes_out += out.len();
+            Some((name, h.width.max(h.height)))
+        })?;
+        self.want(&name, nvv_cooked::wanted::side_for(length).max((side >> 2).min(128)) >> self.skip_mips);
+        Some(name)
     }
 
     /// Reference `p`'s model in the pose the reference stores (`XRGD` "Ragdoll Bones"), as
@@ -546,10 +589,9 @@ impl<'a> Cooker<'a> {
         let mut batches = Batches::default();
         let local = |p: [f32; 3]| [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
 
-        // Resolves a source texture path to an index in this cell's table.
-        let mut tex_slot = |cooker: &mut Self, path: &Option<String>, length: f32| -> u16 {
-            let Some(path) = path else { return nvv_cooked::NO_TEXTURE };
-            let Some(name) = cooker.texture(path, length) else { return nvv_cooked::NO_TEXTURE };
+        // A cooked texture's index in this cell's table.
+        let mut tex_slot = |name: Option<String>| -> u16 {
+            let Some(name) = name else { return nvv_cooked::NO_TEXTURE };
             *texture_index.entry(name.clone()).or_insert_with(|| {
                 texture_names.push(name);
                 (texture_names.len() - 1) as u16
@@ -560,7 +602,7 @@ impl<'a> Cooker<'a> {
         if let Some(land) = land {
             let store = self.store;
             for (layer, part) in nvv_mesh::terrain::cell_parts(land, grid, &|l| ltex_diffuse(store, l)) {
-                let tex = tex_slot(self, &part.texture, LAND_REPEAT);
+                let tex = tex_slot(part.texture.as_ref().and_then(|t| self.texture(t, LAND_REPEAT)));
                 let (alpha, aref) = alpha_key(part.alpha);
                 let tier = if alpha == AlphaKind::Blend { Tier::TerrainLayer } else { Tier::TerrainBase };
                 // A terrain part is one quadrant: its centre picks the chunk.
@@ -630,17 +672,22 @@ impl<'a> Cooker<'a> {
             }
             self.stats.instances += 1;
             for part in &model.parts {
-                let tex = tex_slot(self, &part.texture, repeat_length(part) * p.scale.abs());
+                let tex = tex_slot(part.texture.as_ref().and_then(|t| self.texture(t, repeat_length(part) * p.scale.abs())));
                 let (alpha, aref) = alpha_key(part.alpha);
                 let xf = Xform::of(p);
                 let vertex = |i: usize| {
                     let v = vertex_of(part, i, &xf, origin);
                     match light {
-                        Some(l) => (v.0, v.1, v.2, l.lit([v.0[0] + origin[0], v.0[1] + origin[1], v.0[2] + origin[2]], v.1, v.3)),
-                        None => v,
+                        Some(l) if !part.unlit => (v.0, v.1, v.2, l.lit([v.0[0] + origin[0], v.0[1] + origin[1], v.0[2] + origin[2]], v.1, v.3)),
+                        _ => v,
                     }
                 };
-                let key = Key::new(chunk, tex, alpha, aref, tier).two_sided(part.two_sided);
+                let key = Key::new(chunk, tex, alpha, aref, tier).two_sided(part.two_sided).unlit(part.unlit);
+                if let Some(name) = self.glow_texture(part, (alpha == AlphaKind::Test).then_some(aref), repeat_length(part) * p.scale.abs()) {
+                    let tex = tex_slot(Some(name));
+                    batches.add(Key::new(chunk, tex, AlphaKind::Add, 0, tier).two_sided(part.two_sided).unlit(true), part.positions.len(), |i| vertex_of(part, i, &xf, origin), &part.indices, ground.as_ref());
+                    self.stats.glowing += 1;
+                }
                 if alpha == AlphaKind::Test {
                     let split = self.split_cutout(part, aref);
                     self.stats.solid_triangles += split.0.len() / 3;
@@ -906,6 +953,11 @@ impl<'a> Cooker<'a> {
             .unwrap_or_default();
         let mut sky = SkyData { sunrise: climate.sunrise, sunset: climate.sunset, ..Default::default() };
         sky.sun_texture = climate.sun_texture.as_deref().and_then(|p| self.texture_skip(p, 0));
+        sky.glare_texture = climate.glare_texture.as_deref().and_then(|p| self.texture_skip(p, 1));
+        sky.moons = climate.moons;
+        if sky.has_moon() {
+            sky.moon_textures = nvv_cooked::sky::MOON_PHASES.map(|p| self.texture_skip(&format!(r"textures\sky\{p}.dds"), 0));
+        }
         // Every weather of the load order (the winning records): the climate's, the
         // regions' and those scripts ask for (ForceWeather, SetWeather) alike.
         let mut ids: Vec<u32> = self.store.of_type(b"WTHR").map(|l| l.form_id).collect();
@@ -947,6 +999,9 @@ impl<'a> Cooker<'a> {
                 cloud_colors: w.cloud_colors,
                 grades,
                 fog: [w.fog[0], w.fog[1], w.fog[2], w.fog[3]],
+                fog_power: [w.fog[4], w.fog[5]],
+                cloud_speeds: w.cloud_speeds,
+                glare: w.glare,
             });
             stats.weathers += 1;
         }
@@ -965,7 +1020,27 @@ impl<'a> Cooker<'a> {
                 batches.add(key, part.positions.len(), |k| vertex_of(part, k, &identity, [0.0; 3]), &part.indices, None);
             }
         }
-        let mut cooked = CookedCell { world, ..Default::default() };
+        // The night's stars, their parts with their own textures; thin towards the horizon as
+        // the original's shader has them (it reads the height over the eye by 1/17)
+        // [fnv_decomp SKYSHORIZFADE, vertex constant 0x3d70f0f1].
+        let mut textures = Vec::new();
+        if let Some(model) = self.model(r"meshes\sky\stars.nif") {
+            for part in &model.parts {
+                let Some(name) = part.texture.as_ref().and_then(|t| self.star_texture(t)) else { continue };
+                let tex = textures.iter().position(|t| *t == name).unwrap_or_else(|| {
+                    textures.push(name);
+                    textures.len() - 1
+                }) as u16;
+                let key = Key::new(nvv_cooked::sky::STARS_CELL, tex, AlphaKind::Blend, 0, Tier::Large).two_sided(true);
+                let faded = |k: usize| {
+                    let mut v = vertex_of(part, k, &identity, [0.0; 3]);
+                    v.3[3] = (v.3[3] as f32 * (v.0[2] / 17.0).clamp(0.0, 1.0)) as u8;
+                    v
+                };
+                batches.add(key, part.positions.len(), faded, &part.indices, None);
+            }
+        }
+        let mut cooked = CookedCell { world, textures, ..Default::default() };
         batches.finish(&mut cooked);
         stats.mesh_batches = cooked.batches.len();
         stats.mesh_triangles = cooked.batches.iter().map(|b| b.triangles()).sum();
@@ -1455,6 +1530,7 @@ impl<'a> Cooker<'a> {
             fog: l.map_or([0, 0, 0], |l| l.fog),
             fog_near: l.map_or(0.0, |l| l.fog_near),
             fog_far: l.map_or(0.0, |l| l.fog_far),
+            fog_power: l.map_or(1.0, |l| l.fog_power),
             rotation_xy: l.map_or(0, |l| l.directional_rotation_xy),
             rotation_z: l.map_or(0, |l| l.directional_rotation_z),
             baked: true,

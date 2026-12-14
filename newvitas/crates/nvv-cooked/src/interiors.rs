@@ -42,6 +42,8 @@ pub struct Interior {
     pub fog: [u8; 3],
     pub fog_near: f32,
     pub fog_far: f32,
+    /// The fog curve's power (XCLL).
+    pub fog_power: f32,
     pub rotation_xy: i32,
     pub rotation_z: i32,
     /// Light baked into the vertex colours at half strength (`LIGHT_BAKE_SCALE`): draw with
@@ -96,6 +98,7 @@ impl InteriorData {
                 },
                 i.full
             );
+            o += &format!("fog_power {}\n", i.fog_power);
         }
         for d in &self.doors {
             o += &format!(
@@ -125,6 +128,7 @@ impl InteriorData {
             let hex = |i: usize| f.get(i).and_then(|v| u32::from_str_radix(v, 16).ok()).ok_or_else(|| bad(line));
             let place = |i: usize| f.get(i).and_then(|v| Place::read(v)).ok_or_else(|| bad(line));
             match f.first().copied() {
+                Some("fog_power") => d.interiors.last_mut().ok_or_else(|| bad(line))?.fog_power = num(1)?,
                 Some("interior") => d.interiors.push(Interior {
                     cell: hex(1)?,
                     name: f.get(2).filter(|s| **s != "-").map_or(String::new(), |s| s.to_string()),
@@ -133,6 +137,7 @@ impl InteriorData {
                     fog: [byte(9)?, byte(10)?, byte(11)?],
                     fog_near: num(12)?,
                     fog_far: num(13)?,
+                    fog_power: 1.0,
                     rotation_xy: num(14)? as i32,
                     rotation_z: num(15)? as i32,
                     baked: byte(16)? != 0,
@@ -195,6 +200,7 @@ mod tests {
                 fog: [10, 10, 12],
                 fog_near: 500.0,
                 fog_far: 6000.0,
+                fog_power: 0.75,
                 rotation_xy: 45,
                 rotation_z: 30,
                 baked: true,

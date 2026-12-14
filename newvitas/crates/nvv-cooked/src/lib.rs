@@ -93,6 +93,8 @@ pub struct Batch {
     pub cell: u8,
     /// Seen from both sides (NiStencilProperty DRAW_BOTH); else only from its front.
     pub two_sided: bool,
+    /// Its texture shows as it is, with no light on it.
+    pub unlit: bool,
     /// The stored texture coordinates count steps of `UV_STEP * 2^uv_exp`.
     pub uv_exp: u8,
     pub center: [f32; 3],
@@ -341,7 +343,7 @@ impl CookedCell {
         runs.push((w.len() - at, 0));
         for b in &self.batches {
             w.extend_from_slice(&b.texture.to_le_bytes());
-            w.extend_from_slice(&[b.alpha as u8, b.alpha_ref, b.tier as u8, b.cell, b.two_sided as u8, b.uv_exp]);
+            w.extend_from_slice(&[b.alpha as u8, b.alpha_ref, b.tier as u8, b.cell, b.two_sided as u8 | (b.unlit as u8) << 1, b.uv_exp]);
             w.extend_from_slice(&(b.page as u32).to_le_bytes());
             b.center.iter().chain([&b.radius]).for_each(|v| w.extend_from_slice(&v.to_le_bytes()));
             for l in b.lods {
@@ -386,7 +388,7 @@ impl CookedCell {
                 _ => AlphaKind::Opaque,
             };
             let (alpha_ref, tier, cell_index) = (r.u8()?, Tier::from_u8(r.u8()?), r.u8()?);
-            let (two_sided, uv_exp, page) = (r.u8()? & 1 != 0, r.u8()?, r.u32()? as u16);
+            let (seen, uv_exp, page) = (r.u8()?, r.u8()?, r.u32()? as u16);
             let center = [r.f32()?, r.f32()?, r.f32()?];
             let radius = r.f32()?;
             let mut lods = [Span::default(); 4];
@@ -397,7 +399,7 @@ impl CookedCell {
                     return Err(bad("cooked cell: batch out of its page"));
                 }
             }
-            cell.batches.push(Batch { texture, alpha, alpha_ref, tier, cell: cell_index, two_sided, uv_exp, center, radius, page, lods });
+            cell.batches.push(Batch { texture, alpha, alpha_ref, tier, cell: cell_index, two_sided: seen & 1 != 0, unlit: seen & 2 != 0, uv_exp, center, radius, page, lods });
         }
         for c in &counts {
             cell.pages.push(Page { vertices: r.bytes(c.0 * VERTEX_BYTES)?.to_vec(), indices: Vec::new() });
@@ -504,6 +506,7 @@ mod tests {
             tier,
             cell: 7,
             two_sided: true,
+            unlit: true,
             uv_exp: 2,
             center: [1.0, 2.0, 3.0],
             radius: 9.0,

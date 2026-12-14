@@ -30,13 +30,26 @@ pub use glow;
 pub(crate) const PRELUDE_DESKTOP: &str = "#version 120\n#define highp\n#define mediump\n#define lowp\n";
 pub(crate) const PRELUDE_VITA: &str = "";
 
+/// The vertex shaders' fog, put in place of their `//FOG` line: the share of fog colour at a
+/// distance is the weather's own, ((distance - near) / (far - near)) ^ power [NVForever
+/// `fog.rs` GAME_FOG, fitted to the original's frames], and never less than what hides the
+/// end of the drawn world (`u_fog_near` to `u_fog_far`).
+const FOG: &str = r#"
+uniform highp float u_fog_near;
+uniform highp float u_fog_far;
+uniform highp vec3 u_haze;
+mediump float fog_share(highp float d) {
+    highp float haze = pow(clamp((d - u_haze.x) * u_haze.y, 0.00001, 1.0), u_haze.z);
+    return max(haze, clamp((d - u_fog_near) / (u_fog_far - u_fog_near), 0.0, 1.0));
+}
+"#;
+
 const VS: &str = r#"
 uniform highp mat4 u_viewproj;
 uniform highp mat4 u_model;
 uniform highp vec3 u_camera;
 uniform mediump vec3 u_sun_dir;
-uniform highp float u_fog_near;
-uniform highp float u_fog_far;
+//FOG
 uniform highp vec4 u_sink_rect;
 uniform highp float u_sink;
 uniform highp vec4 u_point;
@@ -81,7 +94,7 @@ void main() {
     v_uv = a_uv;
 #endif
     v_col = a_col;
-    v_fog = clamp((length(wp.xyz - u_camera) - u_fog_near) / (u_fog_far - u_fog_near), 0.0, 1.0);
+    v_fog = fog_share(length(wp.xyz - u_camera));
 }
 "#;
 
@@ -123,13 +136,14 @@ uniform highp mat4 u_model;
 attribute highp vec3 a_pos;
 attribute mediump vec2 a_uv;
 attribute lowp vec4 a_col;
+uniform mediump float u_scroll;
 varying mediump vec2 v_uv;
 varying lowp vec4 v_col;
 void main() {
     gl_Position = u_viewproj * (u_model * vec4(a_pos, 1.0));
     // On the far plane: drawn after the opaque world, it shows only where nothing is.
     gl_Position.z = gl_Position.w * 0.99999;
-    v_uv = a_uv;
+    v_uv = vec2(a_uv.x, a_uv.y + u_scroll);
     v_col = a_col;
 }
 "#;
@@ -201,14 +215,35 @@ pub struct Lighting {
     pub sun_col: Vec3,
     pub ambient: Vec3,
     pub fog_col: Vec3,
+    /// From where to where the fog hides the end of what is drawn; nothing is drawn past it.
     pub fog_near: f32,
     pub fog_far: f32,
+    /// The place's own fog: near, far and power (`nvv_cooked::sky::SkyData::haze_at`).
+    pub haze: [f32; 3],
     /// Colour grade as an affine map, row-major 3×3 then the offset
     /// (`nvv_cooked::sky::Grade::affine`); identity by default.
     pub grade: [f32; 12],
     /// A point light: position and radius (radius 0: none), its colour (the Pip-Boy's).
     pub point: [f32; 4],
     pub point_col: Vec3,
+}
+
+impl Lighting {
+    /// The share of fog colour at distance `d`, as the shaders have it ([`FOG`]).
+    pub fn fog_share(&self, d: f32) -> f32 {
+        let [near, far, power] = self.haze;
+        let haze = ((d - near) / (far - near).max(1.0)).clamp(1e-5, 1.0).powf(power);
+        haze.max(((d - self.fog_near) / (self.fog_far - self.fog_near)).clamp(0.0, 1.0))
+    }
+}
+
+/// A fog that is nowhere ([`Lighting::haze`]).
+pub const NO_HAZE: [f32; 3] = [1.0e7, 2.0e7, 1.0];
+
+/// Sets a program's own fog from `light`.
+pub(crate) unsafe fn set_haze(gl: &glow::Context, haze: &Option<glow::UniformLocation>, light: &Lighting) {
+    let [near, far, power] = light.haze;
+    gl.uniform_3_f32(haze.as_ref(), near, 1.0 / (far - near).max(1.0), power);
 }
 
 /// Sets a program's point light from `light`.
@@ -230,6 +265,7 @@ impl Default for Lighting {
             fog_col: Vec3::new(0.78, 0.71, 0.60),
             fog_near: 6000.0,
             fog_far: 30000.0,
+            haze: NO_HAZE,
             grade: NO_GRADE,
             point: [0.0; 4],
             point_col: Vec3::ZERO,
@@ -238,6 +274,7 @@ impl Default for Lighting {
 }
 
 struct Uniforms {
+    haze: Option<glow::UniformLocation>,
     viewproj: Option<glow::UniformLocation>,
     model: Option<glow::UniformLocation>,
     camera: Option<glow::UniformLocation>,
@@ -260,6 +297,7 @@ struct Uniforms {
 }
 
 struct SkyUniforms {
+    scroll: Option<glow::UniformLocation>,
     viewproj: Option<glow::UniformLocation>,
     model: Option<glow::UniformLocation>,
     tex: Option<glow::UniformLocation>,
@@ -276,8 +314,9 @@ struct SkyUniforms {
 pub enum SkyPaint {
     /// The dome: horizon, lower and upper colours weighted by the vertex colour, times `color`.
     Dome { horizon: [f32; 3], lower: [f32; 3], upper: [f32; 3], color: [f32; 4] },
-    /// A texture times a colour (alpha included).
-    Textured { texture: usize, color: [f32; 4] },
+    /// A texture, moved by `scroll` along its height, times a colour (alpha included); `add`
+    /// to what is behind it (stars, glare) or over it.
+    Textured { texture: usize, color: [f32; 4], scroll: f32, add: bool },
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -300,6 +339,8 @@ pub struct Renderer {
     /// false sends every part through the cutout program (the old single shader), to compare.
     pub split_alpha: bool,
     sky: (glow::Program, SkyUniforms),
+    /// The frame's.
+    sky_grade: [f32; 12],
     /// Shared compiled skinning shader programs (plain, cutout) reused by actor rigs/models.
     pub(crate) actor_programs: Option<[(glow::Program, actors::Uniforms); 2]>,
     /// Built for vitaGL (shader prelude, texture path).
@@ -330,7 +371,7 @@ impl Renderer {
                 textures.gxm_direct = true; // full DXT mip chains through gxm_tex
                 textures.budget_bytes = 38 * 1024 * 1024;
             }
-            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, split_alpha: true, sky, actor_programs: None, vita, textures, stats: FrameStats::default() })
+            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, split_alpha: true, sky, sky_grade: NO_GRADE, actor_programs: None, vita, textures, stats: FrameStats::default() })
         }
     }
 
@@ -410,6 +451,7 @@ impl Renderer {
                 gl.uniform_matrix_4_f32_slice(u.viewproj.as_ref(), false, &viewproj.to_cols_array());
                 gl.uniform_1_i32(u.tex.as_ref(), 0);
                 set_grade(gl, &u.grade, &light.grade);
+                self.sky_grade = light.grade;
             }
             gl.use_program(Some(self.programs[0].0));
             self.current = 0;
@@ -490,7 +532,12 @@ impl Renderer {
                     gl.uniform_4_f32(u.color.as_ref(), color[0], color[1], color[2], color[3]);
                     self.textures.white()
                 }
-                SkyPaint::Textured { texture, color } => {
+                SkyPaint::Textured { texture, color, scroll, add } => {
+                    gl.uniform_1_f32(u.scroll.as_ref(), scroll);
+                    if add {
+                        gl.blend_func(glow::SRC_ALPHA, glow::ONE);
+                        crate::set_grade(gl, &u.grade, &grade_of_added(&self.sky_grade));
+                    }
                     gl.uniform_1_f32(u.textured.as_ref(), 1.0);
                     gl.uniform_4_f32(u.color.as_ref(), color[0], color[1], color[2], color[3]);
                     self.textures.get(texture)
@@ -501,6 +548,9 @@ impl Renderer {
             gl.draw_elements(glow::TRIANGLES, part.index_count, part.index_type, 0);
             gl.depth_mask(true);
             gl.disable(glow::BLEND);
+            if matches!(paint, SkyPaint::Textured { add: true, .. }) {
+                crate::set_grade(gl, &u.grade, &self.sky_grade);
+            }
         }
         self.stats.draws += 1;
         self.stats.triangles += (part.index_count / 3) as u64;
@@ -676,11 +726,17 @@ pub(crate) unsafe fn set_frame(gl: &glow::Context, program: glow::Program, u: &U
     gl.uniform_3_f32(u.fog_col.as_ref(), light.fog_col.x, light.fog_col.y, light.fog_col.z);
     gl.uniform_1_f32(u.fog_near.as_ref(), light.fog_near);
     gl.uniform_1_f32(u.fog_far.as_ref(), light.fog_far);
+    set_haze(gl, &u.haze, light);
     gl.uniform_4_f32(u.sink_rect.as_ref(), 0.0, 0.0, 0.0, 0.0);
     gl.uniform_1_f32(u.sink.as_ref(), 0.0);
     gl.uniform_1_i32(u.tex.as_ref(), 0);
     set_grade(gl, &u.grade, &light.grade);
     set_point(gl, &u.point, &u.point_col, light);
+}
+
+/// `grade` for what is added to a picture that has the grade's offset already.
+pub(crate) fn grade_of_added(grade: &[f32; 12]) -> [f32; 12] {
+    std::array::from_fn(|i| if i < 9 { grade[i] } else { 0.0 })
 }
 
 /// Sets the four grade uniforms (rows of the 3×3, then the offset).
@@ -704,7 +760,7 @@ pub(crate) unsafe fn compile(gl: &glow::Context, program: glow::Program, prelude
         }
         Ok(s)
     };
-    let vs_s = compile_stage(glow::VERTEX_SHADER, vs)?;
+    let vs_s = compile_stage(glow::VERTEX_SHADER, &vs.replace("//FOG\n", FOG))?;
     let fs_s = match compile_stage(glow::FRAGMENT_SHADER, fs) {
         Ok(s) => s,
         Err(e) => {
@@ -746,6 +802,7 @@ unsafe fn build_program(gl: &glow::Context, prelude: &str, vita: bool, defines: 
     }
     let loc = |n: &str| gl.get_uniform_location(program, n);
     let u = Uniforms {
+        haze: loc("u_haze"),
         viewproj: loc("u_viewproj"),
         model: loc("u_model"),
         camera: loc("u_camera"),
@@ -777,6 +834,7 @@ unsafe fn build_sky_program(gl: &glow::Context, prelude: &str, vita: bool) -> Re
     }
     let loc = |n: &str| gl.get_uniform_location(program, n);
     let u = SkyUniforms {
+        scroll: loc("u_scroll"),
         viewproj: loc("u_viewproj"),
         model: loc("u_model"),
         tex: loc("u_tex"),

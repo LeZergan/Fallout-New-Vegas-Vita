@@ -27,7 +27,6 @@ mod arms;
 mod blastfx;
 mod creator;
 mod destruct;
-mod dxt;
 mod firstperson;
 mod ragdoll;
 mod scriptsounds;
@@ -374,8 +373,9 @@ impl Out {
         let screen = lower.contains("securitron") && width > 0 && width <= 256;
         // The ending's slides (`textures\interface\...`) fill the screen: whole too.
         let slide = lower.contains("\\interface\\");
-        let skip = if lower.contains("pipboy3000") || screen || slide { 0 } else { SKIP_MIPS };
-        let name = bytes.and_then(|b| nvv_cook::whole_texture(&b)).and_then(|(out, side)| {
+        // The hands in view all the time: 512 px.
+        let skip = if lower.contains("pipboy3000") || screen || slide { 0 } else if lower.ends_with("_1st.dds") { 1 } else { SKIP_MIPS };
+        let name = bytes.and_then(|b| nvv_cook::whole_texture(&mut self.vfs, path, b)).and_then(|(out, side)| {
             let name = nvv_cook::hash_name(path);
             self.wanted.insert(name.clone(), side >> skip);
             let p = nvv_cooked::texture_path(&self.dir, &name);
@@ -638,7 +638,15 @@ impl Out {
                                 }
                                 Some(fnv_actor::resolve::WornSkin::Hand) if sk_info.hand_texture.is_some() => {
                                     sh.skin = 2;
-                                    sh.texture = sk_info.hand_texture.clone();
+                                    // The first-person hands name a picture made for the view
+                                    // (`handmale_1st.dds`, 16 times the texels of
+                                    // `handmale.dds`): the race's own such, where it has one.
+                                    let near = t.to_ascii_lowercase().ends_with("_1st.dds").then(|| {
+                                        let hand = sk_info.hand_texture.as_ref()?;
+                                        let own = format!("{}_1st.dds", hand.get(..hand.len().checked_sub(4)?)?);
+                                        self.vfs.read(&own).is_some().then_some(own)
+                                    }).flatten();
+                                    sh.texture = near.or_else(|| sk_info.hand_texture.clone());
                                     mul = sk_info.hand_mul;
                                 }
                                 _ => {}
@@ -700,8 +708,49 @@ impl Out {
         Some(name)
     }
 
+    /// The shapes that give off light once more as that light, to be added to them (a lit
+    /// window, a lamp, a plasma weapon's coils), as the cells have it (`nvv_cook`).
+    fn with_glow(&mut self, shapes: &[ActorShape]) -> Vec<ActorShape> {
+        let mut out = shapes.to_vec();
+        if self.texture_swap.is_some() {
+            return out;
+        }
+        for s in shapes {
+            let (Some(path), Some(glow), false) = (&s.texture, &s.glow, s.unlit || s.cap || s.skin != 0 || s.alpha.is_some_and(|a| a.blended())) else { continue };
+            let cut = if let Some(Alpha::Test(t)) = s.alpha { Some(t) } else { None };
+            let key = format!("{path}|glow|{:?}|{:.3?}|{cut:?}", glow.map, glow.color);
+            if !self.textures.contains_key(&key) {
+                let name = self.glow_texture(&key, path, glow, cut);
+                self.textures.insert(key.clone(), name);
+            }
+            if self.textures[&key].is_some() {
+                self.bump("shapes that glow");
+                out.push(ActorShape { texture: Some(key), alpha: Some(Alpha::Add), unlit: true, glow: None, ..s.clone() });
+            }
+        }
+        out
+    }
+
+    fn glow_texture(&mut self, key: &str, path: &str, glow: &nvv_mesh::Glow, cut: Option<u8>) -> Option<String> {
+        let surface = self.vfs.read(path)?;
+        // A glow map that is named but missing: none of it glows.
+        let map = match &glow.map {
+            Some(m) => Some(self.vfs.read(m)?),
+            None => None,
+        };
+        let bytes = nvv_cook::relief::glow(&surface, map.as_deref(), glow.color, cut)?;
+        let h = fnv_dds::DdsHeader::parse(&bytes).ok()?;
+        let name = nvv_cook::hash_name(key);
+        let p = nvv_cooked::texture_path(&self.dir, &name);
+        std::fs::create_dir_all(p.parent()?).ok()?;
+        std::fs::write(p, bytes).ok()?;
+        self.wanted.insert(name.clone(), h.width.max(h.height).min(128));
+        Some(name)
+    }
+
     /// The model of `shapes`, in memory.
     fn model_file(&mut self, sk: &Skeleton, shapes: &[ActorShape]) -> Model {
+        let shapes = &self.with_glow(shapes)[..];
         // Palette: the skeleton bones the shapes use.
         let mut palette: Vec<u16> = Vec::new();
         let mut slot: HashMap<u16, u8> = HashMap::new();
@@ -899,7 +948,7 @@ pub(crate) fn face_texture(out: &mut Out, head_model: &str, base: &str, fgts: &[
         };
         let off = egt.offset(fgts, &[]);
         fnv_actor::facegen::add_offset(&mut rgba, w as usize, hh as usize, &off, egt.rows, egt.columns);
-        let dds = dxt::dds_dxt1(&rgba, w as usize, hh as usize);
+        let dds = nvv_cook::dxt::dds_dxt1(&rgba, w as usize, hh as usize);
         let name = nvv_cook::hash_name(&key);
         let p = nvv_cooked::texture_path(&out.dir, &name);
         std::fs::create_dir_all(p.parent()?).ok()?;
@@ -1262,6 +1311,7 @@ fn main() {
     let arms_only = args.iter().position(|a| a == "--arms").map(|i| args.remove(i)).is_some();
     let pipboy_only = args.iter().position(|a| a == "--pipboy").map(|i| args.remove(i)).is_some();
     let explosion_fx = args.iter().position(|a| a == "--explosion-fx").map(|i| args.remove(i)).is_some();
+    let placed_fx = args.iter().position(|a| a == "--placed-fx").map(|i| args.remove(i)).is_some();
     let weapons_all = args.iter().position(|a| a == "--weapons").map(|i| args.remove(i)).is_some();
     let scopes_only = args.iter().position(|a| a == "--scopes").map(|i| args.remove(i)).is_some();
     let thirdperson_only = args.iter().position(|a| a == "--thirdperson-animations").map(|i| args.remove(i)).is_some();
@@ -1712,6 +1762,10 @@ fn main() {
         let table = fnv_script::FunctionTable::load(&functions).expect("functions.json");
         let names: Vec<&str> = names.split(',').collect();
         print!("{}", spawns::calls_report(&lo, &schema, &table, &names));
+        return;
+    }
+    if placed_fx {
+        println!("{}", blastfx::cook_placed(&lo, &schema, &ix, &forms, &interiors, &worlds, &out.schema, &mut out.vfs, &out_dir).expect("cook placed particles"));
         return;
     }
     if destruct_only {

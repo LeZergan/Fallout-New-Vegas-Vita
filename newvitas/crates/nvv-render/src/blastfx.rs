@@ -23,7 +23,9 @@ void main() {
     gl_FragColor = texture2D(u_tex, v_uv) * v_col;
 }
 "#;
-const MAX_PIXELS: f32 = 1_500_000.0;
+/// The most an explosion's particles, and the placed effects', may cover.
+pub const BLAST_PIXELS: f32 = 1_500_000.0;
+pub const PLACED_PIXELS: f32 = 500_000.0;
 
 pub struct Sprite {
     pub at: Vec3,
@@ -71,7 +73,7 @@ impl Billboards {
         }
     }
 
-    pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, focal: f32, sprites: impl Iterator<Item = Sprite>) {
+    pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, focal: f32, most_pixels: f32, sprites: impl Iterator<Item = Sprite>) {
         self.projected.clear();
         for sprite in sprites {
             let p = *viewproj * sprite.at.extend(1.0);
@@ -87,7 +89,7 @@ impl Billboards {
         let mut cost = 0.0;
         self.projected.retain(|p| {
             let pixels = p.size * p.size;
-            if cost + pixels > MAX_PIXELS { return false; }
+            if cost + pixels > most_pixels { return false; }
             cost += pixels;
             true
         });

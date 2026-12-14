@@ -12,6 +12,14 @@ use std::path::Path;
 /// The sun's path leans this far south of the east-west line [hypothesis, NVForever
 /// world.md §6, fitted at Goodsprings].
 const SUN_SOUTH_DEG: f32 = 9.0;
+/// The moon's half-size and the glare's, as fractions of their distance [hypothesis, NVForever
+/// `sky.rs`: 33.6 at 400; a half-angle of 65 degrees].
+const MOON_HALF_SIZE: f32 = 0.084;
+const GLARE_HALF_SIZE: f32 = 2.14;
+/// How bright stars and glare are, in display values [NVForever has a quarter and an eighth in
+/// linear light].
+const STAR_LIGHT: f32 = 0.53;
+const GLARE_LIGHT: f32 = 0.38;
 /// The sun quad's half-size as a fraction of its distance (the texture has a soft rim).
 const SUN_HALF_SIZE: f32 = 0.06;
 
@@ -19,12 +27,22 @@ pub struct Sky {
     pub data: SkyData,
     /// Dome (cell 0) and cloud layers 0-3 (cells 1-4).
     parts: Vec<(u8, GpuPart)>,
+    /// The night's, with their texture.
+    stars: Vec<(usize, GpuPart)>,
+    glare_texture: Option<usize>,
+    moon_textures: [Option<usize>; 8],
     /// Per weather, the texture of each cloud layer.
     cloud_textures: Vec<[Option<usize>; 4]>,
     sun_texture: Option<usize>,
     sun_quad: Option<GpuPart>,
     /// Dome radius in model units (scaled to the far distance when drawn).
     radius: f32,
+}
+
+/// Turns a quad's +z towards the eye, its top up, seen in direction `dir`.
+fn facing(dir: Vec3) -> Quat {
+    let right = dir.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+    Quat::from_mat3(&glam::Mat3::from_cols(right, right.cross(dir), -dir))
 }
 
 /// What the sky gives a frame.
@@ -35,6 +53,8 @@ pub struct SkyFrame {
     /// fading out under the new ones'.
     pub previous: Option<(usize, f32)>,
     pub hour: f32,
+    /// Game days passed, for the moon's phase.
+    pub days: f32,
     pub light: Lighting,
     pub clear: [f32; 4],
     horizon: [f32; 3],
@@ -42,6 +62,10 @@ pub struct SkyFrame {
     upper: [f32; 3],
     sun_color: [f32; 3],
     sun_dir: Vec3,
+    /// The sun's height, degrees over the horizon.
+    sun_height: f32,
+    stars: [f32; 3],
+    glare: f32,
     clouds: [[f32; 3]; 4],
 }
 
@@ -78,13 +102,6 @@ impl Sky {
         let cooked = CookedCell::from_bytes(&bytes).map_err(|e| format!("sky.nvc: {e}"))?;
         let mut parts = Vec::new();
         let mut radius: f32 = 1.0;
-        for b in &cooked.batches {
-            let part = r.upload_part(&dome_part(&cooked, b), None)?;
-            if b.cell == 0 {
-                radius = radius.max(b.radius);
-            }
-            parts.push((b.cell, part));
-        }
         let load_tex = |r: &mut Renderer, name: &Option<String>| -> Option<usize> {
             let name = name.as_ref()?;
             if let Some(known) = r.textures.lookup(name) {
@@ -94,9 +111,25 @@ impl Sky {
             let gl = &r.gl;
             r.textures.load_dds(gl, name, &bytes, 0)
         };
+        let mut stars = Vec::new();
+        for b in &cooked.batches {
+            if b.cell == model::STARS_CELL {
+                if let Some(tex) = load_tex(r, &cooked.textures.get(b.texture as usize).cloned()) {
+                    stars.push((tex, r.upload_part(&dome_part(&cooked, b), None)?));
+                }
+                continue;
+            }
+            let part = r.upload_part(&dome_part(&cooked, b), None)?;
+            if b.cell == 0 {
+                radius = radius.max(b.radius);
+            }
+            parts.push((b.cell, part));
+        }
         let cloud_textures = data.weathers.iter().map(|w| std::array::from_fn(|l| load_tex(r, &w.cloud_textures[l]))).collect();
         let sun_texture = load_tex(r, &data.sun_texture);
-        let sun_quad = sun_texture.map(|_| {
+        let glare_texture = load_tex(r, &data.glare_texture);
+        let moon_textures = std::array::from_fn(|i| load_tex(r, &data.moon_textures[i]));
+        let sun_quad = sun_texture.or(glare_texture).or(moon_textures[0]).map(|_| {
             let part = Part {
                 positions: vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]],
                 normals: vec![[0.0, 0.0, 1.0]; 4],
@@ -108,12 +141,12 @@ impl Sky {
             r.upload_part(&part, None)
         });
         let sun_quad = sun_quad.transpose()?;
-        Ok(Sky { data, parts, cloud_textures, sun_texture, sun_quad, radius })
+        Ok(Sky { data, parts, stars, glare_texture, moon_textures, cloud_textures, sun_texture, sun_quad, radius })
     }
 
     /// Triangles drawn per frame (dome, clouds, sun).
     pub fn triangle_count(&self) -> usize {
-        self.parts.iter().map(|(_, p)| p.triangles()).sum::<usize>() + self.sun_quad.as_ref().map_or(0, |p| p.triangles())
+        self.parts.iter().map(|(_, p)| p.triangles()).sum::<usize>() + self.stars.iter().map(|(_, p)| p.triangles()).sum::<usize>() + self.sun_quad.as_ref().map_or(0, |p| p.triangles())
     }
 
     /// Light, fog, sky colours and grade at `hour` (0..24). `base` gives the fog distances.
@@ -144,7 +177,16 @@ impl Sky {
         let fog = col(model::FOG);
         // The weather's fog distances, crossfaded from the last weather's as its colours.
         let base_fog = (base.fog_near, base.fog_far);
-        let dist = |x: &model::SkyWeather| d.fog_at(x, hour, base_fog).unwrap_or(base_fog);
+        let dist = |x: &model::SkyWeather| SkyData::edge_of(d.haze_at(x, hour), base_fog);
+        // A weather without fog: its curve begins where the other's does and never rises.
+        let haze = |x: &model::SkyWeather| d.haze_at(x, hour).unwrap_or(crate::NO_HAZE);
+        let haze = match from {
+            Some((f, k)) => {
+                let (a, b) = (haze(f), haze(w));
+                std::array::from_fn(|i| a[i] + (b[i] - a[i]) * k)
+            }
+            None => haze(w),
+        };
         let (fog_near, fog_far) = match from {
             Some((f, k)) => {
                 let (a, b) = (dist(f), dist(w));
@@ -159,6 +201,7 @@ impl Sky {
             fog_col: Vec3::from(fog),
             fog_near,
             fog_far,
+            haze,
             grade: {
                 let now = w.grade(d, hour).affine();
                 match from {
@@ -175,6 +218,7 @@ impl Sky {
             weather: index,
             previous: previous.filter(|_| from.is_some()),
             hour,
+            days: 0.0,
             light,
             clear: [fog[0], fog[1], fog[2], 1.0],
             horizon: col(model::HORIZON),
@@ -182,6 +226,9 @@ impl Sky {
             upper: col(model::SKY_UPPER),
             sun_color: col(model::SUN),
             sun_dir: sun,
+            sun_height: d.sun_height(hour, SUN_SOUTH_DEG.to_radians()),
+            stars: col(model::STARS),
+            glare: from.map_or(w.glare as f32, |(f, k)| f.glare as f32 + (w.glare as f32 - f.glare as f32) * k) / 54.0,
             clouds: std::array::from_fn(|l| w.cloud_color(d, l, hour)),
         }
     }
@@ -196,8 +243,9 @@ impl Sky {
     }
 
     /// Draws the dome, the sun and the cloud layers around `camera`, inside `far`, on the far
-    /// plane. Call after the opaque world (`cooked::draw_world` does).
-    pub fn draw(&self, r: &mut Renderer, f: &SkyFrame, camera: Vec3, far: f32) {
+    /// plane. Call after the opaque world (`cooked::draw_world` does). `seconds` real ones move
+    /// the clouds.
+    pub fn draw(&self, r: &mut Renderer, f: &SkyFrame, camera: Vec3, far: f32, seconds: f32) {
         let scale = far * 0.5 / self.radius;
         let model = Mat4::from_scale_rotation_translation(Vec3::splat(scale), Quat::IDENTITY, camera);
         for (cell, part) in &self.parts {
@@ -205,14 +253,27 @@ impl Sky {
                 r.draw_sky(part, &model, SkyPaint::Dome { horizon: f.horizon, lower: f.lower, upper: f.upper, color: [1.0; 4] });
             }
         }
+        let billboard = |dir: Vec3, half: f32| {
+            let dist = far * 0.45;
+            Mat4::from_scale_rotation_translation(Vec3::splat(dist * half), facing(dir), camera + dir * dist)
+        };
+        // Stars and moon as NVForever's sky has them (engine/nvforever/src/sky.rs): the stars
+        // come out as the sun goes 12 degrees under, the moon stands across from it.
+        let night = model::smoothstep(0.0, -12.0, f.sun_height);
+        if night > 0.0 {
+            let c = f.stars.map(|v| v * night * STAR_LIGHT);
+            for (tex, part) in &self.stars {
+                r.draw_sky(part, &model, SkyPaint::Textured { texture: *tex, color: [c[0], c[1], c[2], 1.0], scroll: 0.0, add: true });
+            }
+        }
+        let moonlight = model::smoothstep(5.0, -6.0, f.sun_height);
+        if let (Some(q), Some(tex), true) = (&self.sun_quad, self.moon_textures[self.data.moon_phase(f.days)], moonlight > 0.0 && f.sun_dir.z < 0.1) {
+            r.draw_sky(q, &billboard(-f.sun_dir, MOON_HALF_SIZE), SkyPaint::Textured { texture: tex, color: [1.0, 1.0, 1.0, moonlight], scroll: 0.0, add: false });
+        }
         if let Some(tex) = self.sun_texture.filter(|_| f.sun_dir.z > -0.1) {
             if let Some(q) = &self.sun_quad {
-                let dist = far * 0.45;
-                let at = camera + f.sun_dir * dist;
-                let rot = Quat::from_rotation_arc(Vec3::Z, -f.sun_dir);
-                let m = Mat4::from_scale_rotation_translation(Vec3::splat(dist * SUN_HALF_SIZE), rot, at);
                 let c = f.sun_color;
-                r.draw_sky(q, &m, SkyPaint::Textured { texture: tex, color: [c[0], c[1], c[2], 1.0] });
+                r.draw_sky(q, &billboard(f.sun_dir, SUN_HALF_SIZE), SkyPaint::Textured { texture: tex, color: [c[0], c[1], c[2], 1.0], scroll: 0.0, add: false });
             }
         }
         // The clouds: during a change the old weather's fading out under the new one's
@@ -226,40 +287,49 @@ impl Sky {
             if layer < 4 {
                 if let Some((p, a)) = was {
                     if let Some(tex) = self.cloud_textures.get(p).and_then(|t| t[layer]) {
-                        let c = self.data.weathers[p].cloud_color(&self.data, layer, f.hour);
-                        r.draw_sky(part, &model, SkyPaint::Textured { texture: tex, color: [c[0], c[1], c[2], a] });
+                        let w = &self.data.weathers[p];
+                        let c = w.cloud_color(&self.data, layer, f.hour);
+                        r.draw_sky(part, &model, SkyPaint::Textured { texture: tex, color: [c[0], c[1], c[2], a], scroll: w.cloud_offset(layer, seconds), add: false });
                     }
                 }
                 if let Some(tex) = self.cloud_textures[f.weather][layer] {
                     let c = f.clouds[layer];
-                    r.draw_sky(part, &model, SkyPaint::Textured { texture: tex, color: [c[0], c[1], c[2], now] });
+                    let scroll = self.data.weathers[f.weather].cloud_offset(layer, seconds);
+                    r.draw_sky(part, &model, SkyPaint::Textured { texture: tex, color: [c[0], c[1], c[2], now], scroll, add: false });
                 }
             }
+        }
+        // The glare over them all.
+        if let (Some(q), Some(tex), true) = (&self.sun_quad, self.glare_texture, f.sun_dir.z > -0.1 && f.glare > 0.0) {
+            let c = f.sun_color.map(|v| v * GLARE_LIGHT * f.glare);
+            r.draw_sky(q, &billboard(f.sun_dir, GLARE_HALF_SIZE), SkyPaint::Textured { texture: tex, color: [c[0], c[1], c[2], 1.0], scroll: 0.0, add: true });
         }
     }
 }
 
 /// The light of an interior cell (XCLL): ambient and directional colours, the directional
 /// light's rotation (xy about the vertical, z up from the horizontal, degrees [hypothesis:
-/// xEdit names only]), and its fog (none when far is not beyond near). No grade.
+/// xEdit names only]), and its fog's colour behind all. No grade.
 pub fn interior_light(i: &nvv_cooked::interiors::Interior) -> (Lighting, [f32; 4]) {
     let c = |v: [u8; 3]| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32) / 255.0;
     let (yaw, pitch) = ((i.rotation_xy as f32).to_radians(), (i.rotation_z as f32).to_radians());
     let dir = Vec3::new(pitch.cos() * yaw.sin(), pitch.cos() * yaw.cos(), pitch.sin().abs().max(0.2)).normalize();
     let fog = c(i.fog);
-    let (near, far) = if i.fog_far > i.fog_near + 1.0 { (i.fog_near.max(0.0), i.fog_far) } else { (1.0e6, 2.0e6) };
+    // No fog indoors (user, 2026-12-14), though the original has it (XCLL, kept in `i`).
+    let haze = crate::NO_HAZE;
+    let (near, far) = (1.0e6, 2.0e6);
     let grade = i.grade.map_or(crate::NO_GRADE, |g| g.affine());
     let light = if i.baked {
         let s = nvv_cooked::interiors::LIGHT_BAKE_SCALE;
-        Lighting { sun_dir: dir, sun_col: Vec3::ZERO, ambient: Vec3::splat(s), fog_col: fog, fog_near: near, fog_far: far, grade, ..Lighting::default() }
+        Lighting { sun_dir: dir, sun_col: Vec3::ZERO, ambient: Vec3::splat(s), fog_col: fog, fog_near: near, fog_far: far, haze, grade, ..Lighting::default() }
     } else {
-        Lighting { sun_dir: dir, sun_col: c(i.directional), ambient: c(i.ambient), fog_col: fog, fog_near: near, fog_far: far, grade, ..Lighting::default() }
+        Lighting { sun_dir: dir, sun_col: c(i.directional), ambient: c(i.ambient), fog_col: fog, fog_near: near, fog_far: far, haze, grade, ..Lighting::default() }
     };
     (light, [fog.x, fog.y, fog.z, 1.0])
 }
 
 /// The light actors take in an interior: the cell's own XCLL ambient and directional light
-/// (the baked vertex light is the static geometry's only), its fog and grade.
+/// (the baked vertex light is the static geometry's only), and its grade.
 pub fn interior_actor_light(i: &nvv_cooked::interiors::Interior) -> Lighting {
     let mut plain = i.clone();
     plain.baked = false;

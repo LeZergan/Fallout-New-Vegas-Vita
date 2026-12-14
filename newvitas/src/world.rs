@@ -221,6 +221,7 @@ pub struct World {
     flights: Vec<nvv_game::projectiles::Flight>,
     fireballs: Vec<nvv_game::projectiles::Fireball>,
     blast_fx: crate::blastfx::BlastFx,
+    placed_fx: crate::blastfx::PlacedFx,
     rag_blast: HashMap<usize, Vec3>,
     /// Impacts to place: an actor struck (where), or a line that missed (from, along).
     impact_queue: Vec<(Vec3, Option<Vec3>)>,
@@ -1128,6 +1129,7 @@ pub fn load() -> Option<World> {
     let mut r = renderer()?;
     r.textures.budget_bytes = config::TEXTURE_BUDGET_BYTES;
     let blast_fx = crate::blastfx::BlastFx::load(&mut r, Path::new(config::cooked_dir()));
+    let placed_fx = crate::blastfx::PlacedFx::load(&mut r, Path::new(config::cooked_dir()));
     // The cook's code page (a translation's: Russian 1251, Chinese 936), before any of its
     // text is read or drawn.
     let page = nvv_cooked::text::from_cooked(Path::new(config::cooked_dir()));
@@ -1432,6 +1434,7 @@ pub fn load() -> Option<World> {
         flights: Vec::new(),
         fireballs: Vec::new(),
         blast_fx,
+        placed_fx,
         rag_blast: HashMap::new(),
         impact_queue: Vec::new(),
         last_viewproj: Mat4::IDENTITY,
@@ -3435,13 +3438,16 @@ impl World {
                 }
             }
         }
-        let sky_frame = self.sky.as_ref().and_then(|s| {
+        let mut sky_frame = self.sky.as_ref().and_then(|s| {
             let chosen = self.weather_sys.as_ref().and_then(|ws| Some((s.data.index_of(ws.current)?, ws.previous.and_then(|p| Some((s.data.index_of(p)?, ws.fade))))));
             match chosen {
                 Some((i, prev)) => Some(s.frame_of(self.hour, &self.light, i, prev)),
                 None => s.frame(self.hour, &self.light),
             }
         });
+        if let Some(f) = sky_frame.as_mut() {
+            f.days = self.game.calendar().map_or(0.0, |c| c[4]);
+        }
         // The weather's rain and lightning (only a Rainy weather of the game's rains).
         if let Some(ws) = self.weather_sys.as_ref() {
             let (cur, prev, fade) = (ws.current, ws.previous, ws.fade);
@@ -3519,6 +3525,7 @@ impl World {
                     None => al,
                 };
                 self.draw_body(&viewproj, cam, &al, dt);
+                self.placed_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, cam, &al);
                 self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
                 self.draw_gun(dir, &al);
                 self.draw_vats(&viewproj);
@@ -3548,6 +3555,7 @@ impl World {
             light.fog_col = colour * 0.58 + Vec3::new(0.02, 0.04, 0.05);
             light.fog_near = 90.0;
             light.fog_far = 1350.0;
+            light.haze = nvv_render::NO_HAZE;
             light.sun_col *= 0.45;
             clear = light.fog_col.extend(1.0).to_array();
         }
@@ -3608,6 +3616,7 @@ impl World {
         self.note("draw", t_draw);
         let t_body = crate::now_us();
         self.draw_body(&viewproj, cam, &light, dt);
+        self.placed_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, cam, &light);
         self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
         self.draw_gun(dir, &light);
         self.draw_vats(&viewproj);
@@ -9698,6 +9707,9 @@ impl World {
         if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
             g.player.controls_disabled = [false; 7];
         }
+        // A sheet of the opening left behind stands before everything.
+        self.chargen = None;
+        self.game.close_menu_now();
     }
 
     #[cfg(feature = "devscript")]
@@ -11913,6 +11925,8 @@ impl World {
         self.blast_light = self.blast_light.filter(|l| l.2 > 0.0);
         self.fireballs.retain(|fb| fb.age < fb.life);
         self.blast_fx.step(dt);
+        let (here, game) = (self.here(), &self.game);
+        self.placed_fx.step(dt, here, self.eye, |r| game.ref_state(r));
         // The gore pieces, where they are.
         if !self.gore_bits.is_empty() {
             if let Some(actors) = self.actors.as_ref() {
@@ -15970,6 +15984,7 @@ impl World {
         self.body_motion = nvv_render::thirdperson::Locomotion::default();
         self.body_legs = nvv_render::thirdperson::Legs::Idle;
         self.blast_fx.clear();
+        self.placed_fx.clear();
         self.fireballs.clear();
         self.still_room = false;
         let t = std::time::Instant::now();

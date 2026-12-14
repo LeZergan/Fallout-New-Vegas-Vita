@@ -1,7 +1,8 @@
-use glam::{Mat4, Vec3};
-use nvv_cooked::blastfx::{Catalog, FILE, TEXTURES};
+use glam::{Mat3, Mat4, Vec3};
+use nvv_cooked::blastfx::{Catalog, PlacedCatalog, PlacedSystems, FILE, PLACED_FILE, TEXTURES};
+use nvv_cooked::interiors::Place;
 use nvv_game::blastfx::Player;
-use nvv_render::{blastfx::{Billboards, Sprite}, Renderer};
+use nvv_render::{blastfx::{Billboards, Sprite, BLAST_PIXELS, PLACED_PIXELS}, Lighting, Renderer};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
@@ -63,13 +64,117 @@ impl BlastFx {
     pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, focal: f32) {
         if let Some(draw) = &mut self.draw {
             let textures = &self.textures;
-            draw.draw(r, viewproj, focal, self.sim.sprites().filter_map(|s|
+            draw.draw(r, viewproj, focal, BLAST_PIXELS, self.sim.sprites().filter_map(|s|
                 Some(Sprite { at: s.at, size: s.size, angle: s.angle, color: s.color, uv: s.uv, texture: *textures.get(s.texture)?, blend: s.blend })));
         }
     }
 
     pub fn totals(&self) -> (usize, usize) {
         (self.sim.peak, self.sim.dropped)
+    }
+}
+
+/// The particles of placed objects (fires, smoke, steam, dust) around the player.
+pub struct PlacedFx {
+    sim: Player,
+    places: Vec<PlacedSystems>,
+    by_place: HashMap<Place, Vec<usize>>,
+    draw: Option<Billboards>,
+    textures: HashMap<String, usize>,
+    /// Seconds to the next look at what stands near.
+    next: f32,
+    /// Objects near at the last look, and sprites drawn since (for the log).
+    near: usize,
+    drawn: usize,
+}
+
+impl PlacedFx {
+    /// Effects begin within `NEAR` units of the player and end past `FAR`; at most `MOST`.
+    const NEAR: f32 = 5000.0;
+    const FAR: f32 = 6000.0;
+    const MOST: usize = 10;
+
+    pub fn load(r: &mut Renderer, dir: &Path) -> Self {
+        let set = match std::fs::File::open(dir.join(PLACED_FILE)).map(PlacedCatalog::read) {
+            Ok(Ok(set)) => set,
+            Ok(Err(e)) => { crate::warn!("Placed particles data: {e}"); PlacedCatalog::default() }
+            Err(_) => PlacedCatalog::default(),
+        };
+        // The textures most used first, within the budget.
+        let mut uses: HashMap<&str, usize> = HashMap::new();
+        for p in &set.places {
+            set.models.get(p.model).into_iter().flatten().for_each(|e| *uses.entry(&e.texture).or_default() += 1);
+        }
+        let mut names: Vec<_> = uses.into_iter().collect();
+        names.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        const TEXTURE_BUDGET: usize = 2 * 1024 * 1024;
+        let (mut bytes_on_gpu, mut textures) = (0usize, HashMap::new());
+        for (name, _) in names {
+            if name.len() != 20 || !name.ends_with(".dds") || !name[..16].bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+            let Ok(data) = std::fs::read(dir.join(TEXTURES).join(name)) else { continue };
+            if bytes_on_gpu + data.len() > TEXTURE_BUDGET { continue; }
+            if let Some(id) = r.textures.load_dds(&r.gl, name, &data, 0) {
+                bytes_on_gpu += data.len();
+                textures.insert(name.to_string(), id);
+            }
+        }
+        let mut by_place: HashMap<Place, Vec<usize>> = HashMap::new();
+        for (i, p) in set.places.iter().enumerate() {
+            by_place.entry(if p.interior { Place::Interior(p.place) } else { Place::Exterior(p.place) }).or_default().push(i);
+        }
+        let draw = if set.places.is_empty() { None } else {
+            Billboards::new(r).map_err(|e| crate::warn!("Placed particles: {e}")).ok()
+        };
+        crate::info!("Placed particles: {} objects, {} models, {} textures ({} KiB)", set.places.len(), set.models.len(), textures.len(), bytes_on_gpu / 1024);
+        let defs = Catalog { explosions: Default::default(), models: set.models };
+        Self { sim: Player::new(defs), places: set.places, by_place, draw, textures, next: 0.0, near: 0, drawn: 0 }
+    }
+
+    /// `enabled`: as [`PlacedSystems::shown`] has it.
+    pub fn step(&mut self, dt: f32, here: Place, eye: Vec3, enabled: impl Fn(u32) -> Option<bool>) {
+        if self.draw.is_none() { return; }
+        self.next -= dt;
+        if self.next <= 0.0 {
+            self.next = 0.5;
+            let away = |i: usize| Vec3::from(self.places[i].at).distance(eye);
+            let mut near: Vec<usize> = self.by_place.get(&here).into_iter().flatten().copied().filter(|&i| away(i) < Self::FAR && self.places[i].shown(&enabled)).collect();
+            near.sort_by(|&a, &b| away(a).total_cmp(&away(b)));
+            near.truncate(Self::MOST);
+            self.sim.keep(&near);
+            if near.len() != self.near {
+                self.near = near.len();
+                crate::info!("Placed particles: {} objects near, {} sprites, {} drawn", near.len(), self.sim.sprites().count(), self.drawn);
+            }
+            for i in near {
+                let p = &self.places[i];
+                if away(i) < Self::NEAR {
+                    self.sim.start(i, p.model, Vec3::from(p.at), Mat3::from_cols_array_2d(&p.axis), p.scale);
+                }
+            }
+        }
+        self.sim.step(dt);
+    }
+
+    pub fn clear(&mut self) {
+        self.sim.clear();
+        self.next = 0.0;
+    }
+
+    /// In the light, fog and grade of the place [design: one colour a particle, the fog taking
+    /// its opacity].
+    pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, focal: f32, eye: Vec3, light: &Lighting) {
+        let Some(draw) = &mut self.draw else { return };
+        let g = &light.grade;
+        let graded: [f32; 3] = std::array::from_fn(|k| (g[k * 3] + g[k * 3 + 1] + g[k * 3 + 2] + g[9 + k]).max(0.0));
+        let lit = (light.ambient + light.sun_col * 0.5).min(Vec3::ONE).to_array();
+        let textures = &self.textures;
+        let before = r.stats.triangles;
+        draw.draw(r, viewproj, focal, PLACED_PIXELS, self.sim.sprites().filter_map(|s| {
+            let seen = 1.0 - light.fog_share(s.at.distance(eye));
+            let c: [f32; 3] = std::array::from_fn(|k| s.color[k] * graded[k] * if s.lit { lit[k] } else { 1.0 });
+            Some(Sprite { at: s.at, size: s.size, angle: s.angle, color: [c[0], c[1], c[2], s.color[3] * seen], uv: s.uv, texture: *textures.get(s.texture)?, blend: s.blend })
+        }));
+        self.drawn = ((r.stats.triangles - before) / 2) as usize;
     }
 }
 

@@ -263,6 +263,8 @@ pub struct CellLighting {
     pub fog: [u8; 3],
     pub fog_near: f32,
     pub fog_far: f32,
+    /// The fog curve's power; 1 (linear) where the record has none.
+    pub fog_power: f32,
     pub directional_rotation_xy: i32,
     pub directional_rotation_z: i32,
 }
@@ -291,6 +293,7 @@ pub fn cell_info(r: &RecordData) -> CellInfo {
                 fog: [d[8], d[9], d[10]],
                 fog_near: f32_at(d, 12),
                 fog_far: f32_at(d, 16),
+                fog_power: if d.len() >= 40 { f32_at(d, 36) } else { 1.0 },
                 directional_rotation_xy: i32_at(d, 20),
                 directional_rotation_z: i32_at(d, 24),
             })

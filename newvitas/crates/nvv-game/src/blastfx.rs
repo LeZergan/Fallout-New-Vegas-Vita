@@ -1,5 +1,5 @@
 //! Bounded playback of cooked NIF emitters at a fixed sample rate.
-use glam::Vec3;
+use glam::{Mat3, Vec3};
 use nvv_cooked::blastfx::{Catalog, Emitter, Frame, SAMPLE_HZ};
 
 pub const MAX_PARTICLES: usize = 384;
@@ -8,6 +8,11 @@ const STEP: f32 = 1.0 / SAMPLE_HZ;
 
 struct Active {
     origin: Vec3,
+    /// How the model stands there (turn and scale).
+    frame: Mat3,
+    scale: f32,
+    /// Goes round for the placed object of this number, until it is stopped.
+    place: Option<usize>,
     model: usize,
     emitter: usize,
     serial: u32,
@@ -21,6 +26,7 @@ struct Particle {
     serial: u32,
     at: Vec3,
     velocity: Vec3,
+    gravity: Vec3,
     life: f32,
     age: f32,
     radius: f32,
@@ -36,6 +42,7 @@ pub struct Sprite<'a> {
     pub uv: [f32; 4],
     pub texture: &'a str,
     pub blend: [u8; 2],
+    pub lit: bool,
 }
 
 pub struct Player {
@@ -59,13 +66,30 @@ impl Player {
         let Some(model) = *model else { return true };
         let Some(systems) = self.defs.models.get(model).filter(|s| !s.is_empty()) else { return false };
         // Budget pressure drops new emitters and births rather than drawing an unbounded fallback.
-        let fit = systems.len().min(MAX_EMITTERS - self.active.len());
-        self.dropped += systems.len() - fit;
+        let count = systems.len();
+        self.emit(model, count, origin, Mat3::IDENTITY, 1.0, None);
+        true
+    }
+
+    fn emit(&mut self, model: usize, count: usize, origin: Vec3, frame: Mat3, scale: f32, place: Option<usize>) {
+        let fit = count.min(MAX_EMITTERS - self.active.len());
+        self.dropped += count - fit;
         for emitter in 0..fit {
             self.serial = self.serial.wrapping_add(1);
-            self.active.push(Active { origin, model, emitter, serial: self.serial, sample: 0, remainder: 0.0 });
+            self.active.push(Active { origin, frame, scale, place, model, emitter, serial: self.serial, sample: 0, remainder: 0.0 });
         }
-        true
+    }
+
+    /// Plays `model` round and round for placed object `place`, unless it already does.
+    pub fn start(&mut self, place: usize, model: usize, origin: Vec3, turn: Mat3, scale: f32) {
+        if self.active.iter().any(|a| a.place == Some(place)) { return; }
+        let count = self.defs.models.get(model).map_or(0, Vec::len);
+        self.emit(model, count, origin, turn * scale, scale, Some(place));
+    }
+
+    /// Ends the placed objects not `wanted`; their last particles live out.
+    pub fn keep(&mut self, wanted: &[usize]) {
+        self.active.retain(|a| a.place.is_none_or(|p| wanted.contains(&p)));
     }
 
     pub fn clear(&mut self) {
@@ -84,7 +108,7 @@ impl Player {
                 p.age += STEP;
                 if p.age >= p.life { return false; }
                 let d = &defs.models[p.model][p.emitter];
-                p.velocity = (p.velocity + Vec3::from(d.gravity) * STEP) * (1.0 - d.drag * STEP);
+                p.velocity = (p.velocity + p.gravity * STEP) * (1.0 - d.drag * STEP);
                 p.at += p.velocity * STEP;
                 p.angle += p.spin * STEP;
                 true
@@ -93,6 +117,7 @@ impl Player {
                 let d = &defs.models[a.model][a.emitter];
                 let Some(frame) = d.frames.get(a.sample) else { continue };
                 a.sample += 1;
+                if a.place.is_some() && a.sample >= d.frames.len() { a.sample = 0; }
                 a.remainder += frame.rate * STEP;
                 let births = (a.remainder + 1e-5).floor() as usize;
                 a.remainder = (a.remainder - births as f32).max(0.0);
@@ -128,7 +153,7 @@ impl Player {
             let size = p.radius * 2.0 * (scale + (1.0 - scale) * growth.min(shrink));
             if size <= 0.0 || color[3] <= 0.0 { return None; }
             let uv = d.uv.get((life * d.uv.len() as f32) as usize).copied().unwrap_or([0.0, 0.0, 1.0, 1.0]);
-            Some(Sprite { at: p.at, size, angle: p.angle, color, uv, texture: &d.texture, blend: d.blend })
+            Some(Sprite { at: p.at, size, angle: p.angle, color, uv, texture: &d.texture, blend: d.blend, lit: d.lit })
         })
     }
 }
@@ -161,14 +186,14 @@ fn birth(a: &Active, d: &Emitter, f: &Frame, seed: &mut u32) -> Particle {
     };
     let mut vary = |value: f32, spread: f32| value + spread * (rand() * 2.0 - 1.0);
     let speed = vary(f.speed, d.variation[0]);
-    let radius = vary(f.radius, d.variation[1]).clamp(0.01, 10000.0);
+    let radius = (vary(f.radius, d.variation[1]) * a.scale).clamp(0.01, 10000.0);
     let life = vary(f.life, d.variation[2]).clamp(STEP, 12.0);
     let (ds, dc) = vary(f.declination, d.variation[3]).sin_cos();
     let (ps, pc) = vary(f.planar_angle, d.variation[4]).sin_cos();
     let angle = vary(d.spin[0], d.spin[1]);
     let spin = vary(d.spin[2], d.spin[3]) * if d.spin_random_sign && rand() < 0.5 { -1.0 } else { 1.0 };
-    Particle { model: a.model, emitter: a.emitter, serial: a.serial, at: a.origin + Vec3::from(f.offset) + point,
-        velocity: (x * (ds * pc) + y * (ds * ps) + z * dc) * speed, life, age: 0.0, radius, angle, spin }
+    Particle { model: a.model, emitter: a.emitter, serial: a.serial, at: a.origin + a.frame * (Vec3::from(f.offset) + point), gravity: a.frame * Vec3::from(d.gravity),
+        velocity: a.frame * (x * (ds * pc) + y * (ds * ps) + z * dc) * speed, life, age: 0.0, radius, angle, spin }
 }
 
 #[cfg(test)]
@@ -183,7 +208,7 @@ mod tests {
         ];
         let d = Emitter { texture: "smoke.dds".into(), blend: [6,7], max: 96, shape: 0, volume: [0.0; 3], points: Vec::new(),
             variation: [0.0;5], spin: [0.0;4], spin_random_sign: false, gravity: [0.0;3], drag: 0.0, grow_fade: [0.0,0.0,1.0],
-            color: vec![[1.0;4], [1.0,1.0,1.0,0.0]], uv: vec![[0.0,0.0,0.5,1.0],[0.5,0.0,1.0,1.0]], frames };
+            color: vec![[1.0;4], [1.0,1.0,1.0,0.0]], uv: vec![[0.0,0.0,0.5,1.0],[0.5,0.0,1.0,1.0]], frames, lit: false };
         let mut fx = Player::new(Catalog { explosions: [(1, Some(0)), (2, None)].into(), models: vec![vec![d; 20]] });
         assert!(fx.play(2, Vec3::ZERO));
         assert!(!fx.play(3, Vec3::ZERO));
@@ -198,6 +223,25 @@ mod tests {
         for _ in 0..10 { fx.step(STEP); }
         assert_eq!(fx.sprites().count(), 0);
         assert!(fx.dropped > 0);
+    }
+
+    #[test]
+    fn a_placed_effect_goes_round_where_it_stands_until_stopped() {
+        let frames = vec![Frame { rate: 30.0, offset: [10.0, 0.0, 0.0], axis: [Vec3::X.to_array(), Vec3::Y.to_array(), Vec3::Z.to_array()], speed: 0.0, radius: 4.0, life: 0.5, declination: 0.0, planar_angle: 0.0 }];
+        let d = Emitter { texture: "fire.dds".into(), blend: [6,0], max: 96, shape: 0, volume: [0.0; 3], points: Vec::new(),
+            variation: [0.0;5], spin: [0.0;4], spin_random_sign: false, gravity: [0.0;3], drag: 0.0, grow_fade: [0.0,0.0,1.0],
+            color: vec![[1.0;4]], uv: Vec::new(), frames, lit: false };
+        let mut fx = Player::new(Catalog { explosions: Default::default(), models: vec![vec![d]] });
+        let turn = Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        for _ in 0..2 { fx.start(7, 0, Vec3::new(100.0, 0.0, 0.0), turn, 2.0); }
+        for _ in 0..300 { fx.step(STEP); }
+        let n = fx.sprites().count();
+        assert!((13..=16).contains(&n), "{n}");
+        let s = fx.sprites().next().unwrap();
+        assert!(s.at.distance(Vec3::new(100.0, 20.0, 0.0)) < 0.01 && s.size == 16.0, "{:?} {}", s.at, s.size);
+        fx.keep(&[]);
+        for _ in 0..40 { fx.step(STEP); }
+        assert_eq!(fx.sprites().count(), 0);
     }
 
     #[test]

@@ -31,21 +31,8 @@ pub fn cook(forms: &fnv_combat::CombatForms, schema: &fnv_nif::schema::Schema, v
             let bytes = vfs.read(&path)?;
             let trace = std::env::var("NVV_BLAST_TRACE").is_ok_and(|query| path.contains(&query));
             if trace { eprintln!("{path}: {} bytes", bytes.len()); }
-            let emitters: Vec<_> = parse(&bytes, schema, &mut unsupported, trace).into_iter().filter_map(|mut emitter| {
-                let key = emitter.texture.clone();
-                emitter.texture = saved.entry(key.clone()).or_insert_with(|| {
-                    let bytes = vfs.read(&key);
-                    if trace { eprintln!("  texture {key}: {:?}", bytes.as_ref().map(Vec::len)); }
-                    let bytes = bytes?;
-                    let header = fnv_dds::DdsHeader::parse(&bytes).ok()?;
-                    // Cap large textures but leave small flipbooks intact.
-                    let size = header.level_dims(0);
-                    let mip = (0..5).find(|&i| header.level_dims(i).0.max(header.level_dims(i).1) <= 256).unwrap_or(4);
-                    let bytes = if size.0.max(size.1) <= 256 { bytes } else { nvv_cook::strip_mips(&bytes, mip)? };
-                    let name = nvv_cook::hash_name(&key);
-                    std::fs::write(out.join(TEXTURES).join(&name), bytes).ok()?;
-                    Some(name)
-                }).clone()?;
+            let emitters: Vec<_> = parse(&bytes, schema, &mut unsupported, trace, false).into_iter().filter_map(|mut emitter| {
+                emitter.texture = save_texture(&mut saved, vfs, out, &emitter.texture)?;
                 Some(emitter)
             }).collect();
             if emitters.is_empty() { return None; }
@@ -70,6 +57,71 @@ pub fn cook(forms: &fnv_combat::CombatForms, schema: &fnv_nif::schema::Schema, v
     Ok(())
 }
 
+/// `--placed-fx`: the particle systems of every placed object's model (fires, smoke, steam,
+/// dust devils), for the Vita to play around the player.
+#[allow(clippy::too_many_arguments)]
+pub fn cook_placed(lo: &fnv_esm::LoadOrder, esm: &fnv_esm::Schema, ix: &fnv_world::WorldIndex, forms: &fnv_sim::FormStore, interiors: &std::collections::HashSet<u32>, worlds: &[u32], schema: &fnv_nif::schema::Schema, vfs: &mut nvv_cook::Vfs, out: &Path) -> Result<String, String> {
+    use nvv_cooked::blastfx::{PlacedCatalog, PlacedSystems, PLACED_FILE};
+    let mut set = PlacedCatalog::default();
+    let mut models = HashMap::<String, Option<usize>>::new();
+    let mut saved = HashMap::<String, Option<String>>::new();
+    let mut unsupported = BTreeSet::new();
+    std::fs::create_dir_all(out.join(TEXTURES)).map_err(|e| e.to_string())?;
+    let mut refs: Vec<(u32, u32)> = ix.refs.iter().filter(|(_, e)| &e.sig == b"REFR").map(|(&r, e)| (r, e.cell)).collect();
+    refs.sort();
+    for (r, cell) in refs {
+        let Some(c) = ix.cells.get(&cell) else { continue };
+        let (place, interior) = match c.world {
+            Some(w) if worlds.contains(&w) => (w, false),
+            None if interiors.contains(&cell) => (cell, true),
+            _ => continue,
+        };
+        let Some(p) = fnv_world::placed::placement(lo, esm, r) else { continue };
+        let Some(base) = p.base else { continue };
+        if p.deleted() || p.primitive { continue; }
+        let Some(sig) = forms.sig(fnv_sim::FormId(base)) else { continue };
+        let Some(path) = crate::loose::model_path(lo, base, sig) else { continue };
+        let path = format!("meshes\\{}", path.to_ascii_lowercase().replace('/', "\\").trim_start_matches("meshes\\"));
+        let model = *models.entry(path.clone()).or_insert_with(|| {
+            // Most models have none: their bytes tell without a parse.
+            let bytes = vfs.read(&path).filter(|b| b.windows(14).any(|w| w == b"ParticleSystem"))?;
+            let emitters: Vec<_> = parse(&bytes, schema, &mut unsupported, false, true).into_iter().filter_map(|mut e| {
+                e.texture = save_texture(&mut saved, vfs, out, &e.texture)?;
+                Some(e)
+            }).collect();
+            if emitters.is_empty() { return None; }
+            set.models.push(emitters);
+            Some(set.models.len() - 1)
+        });
+        let Some(model) = model else { continue };
+        // Rx(-x) Ry(-y) Rz(-z), as everything placed (`nvv_render::placement_matrix`).
+        let [x, y, z] = p.rotation;
+        let turn = Mat3::from_rotation_x(-x) * Mat3::from_rotation_y(-y) * Mat3::from_rotation_z(-z);
+        set.places.push(PlacedSystems { form: r, place, interior, at: p.position, scale: p.scale, model, off: p.flags & 0x800 != 0, follows: p.enable_parent,
+            axis: turn.to_cols_array_2d() });
+    }
+    let path = out.join(PLACED_FILE);
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    set.write(std::fs::File::create(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(format!("placed particles: {} references, {} of {} models, {} emitters, {} textures; modifiers left out: {unsupported:?}",
+        set.places.len(), set.models.len(), models.len(), set.models.iter().map(Vec::len).sum::<usize>(), saved.values().flatten().count()))
+}
+
+/// An effect texture for the Vita, at most 256 texels wide; its cooked name.
+fn save_texture(saved: &mut HashMap<String, Option<String>>, vfs: &mut nvv_cook::Vfs, out: &Path, key: &str) -> Option<String> {
+    saved.entry(key.to_string()).or_insert_with(|| {
+        let bytes = vfs.read(key)?;
+        let header = fnv_dds::DdsHeader::parse(&bytes).ok()?;
+        // Cap large textures but leave small flipbooks intact.
+        let size = header.level_dims(0);
+        let mip = (0..5).find(|&i| header.level_dims(i).0.max(header.level_dims(i).1) <= 256).unwrap_or(4);
+        let bytes = if size.0.max(size.1) <= 256 { bytes } else { nvv_cook::strip_mips(&bytes, mip)? };
+        let name = nvv_cook::hash_name(key);
+        std::fs::write(out.join(TEXTURES).join(&name), bytes).ok()?;
+        Some(name)
+    }).clone()
+}
+
 fn finite(v: f32, fallback: f32) -> f32 {
     if v.is_finite() && v > -1e30 { v } else { fallback }
 }
@@ -82,7 +134,10 @@ fn affine(t: &Transform) -> Affine3A {
     Affine3A::from_mat3_translation(Mat3::from_cols_array(&t.rotation).transpose() * t.scale, t.translation.into())
 }
 
-fn parse(bytes: &[u8], schema: &fnv_nif::schema::Schema, unsupported: &mut BTreeSet<String>, trace: bool) -> Vec<Emitter> {
+/// The emitters of a model. `placed`: it stands in the world and its effect goes round (its
+/// Idle sequence's, else SpecialIdle's, else the first's that drives it, as NVForever
+/// particles.rs `sequence_emitter`), else it is played once.
+fn parse(bytes: &[u8], schema: &fnv_nif::schema::Schema, unsupported: &mut BTreeSet<String>, trace: bool, placed: bool) -> Vec<Emitter> {
     let Ok(file) = NifFile::parse(bytes, Some(schema)) else { return Vec::new() };
     let dec = Decoded::new(&file, bytes, schema);
     let objects = scene_objects(&file, &dec);
@@ -134,6 +189,11 @@ fn parse(bytes: &[u8], schema: &fnv_nif::schema::Schema, unsupported: &mut BTree
         let uv: Vec<[f32; 4]> = data.floats("subtexture_offsets").unwrap_or_default().chunks_exact(4)
             .filter(|r| r.iter().all(|v| v.is_finite()) && r[1] > 0.0 && r[3] > 0.0)
             .map(|r| [r[0], r[2], r[0] + r[1], r[2] + r[3]]).collect();
+        let lit = props.iter().any(|&r| type_of(r) == "BSShaderPPLightingProperty");
+        // The material's alpha scales the texel's; at 0 the original shows nothing
+        // (@fnv 0x00bc6fe0, see `nvv_mesh::transparent_unlit`).
+        let material = props.iter().find(|&&r| type_of(r) == "NiMaterialProperty").and_then(|&r| dec.get(r)).map_or(1.0, |m| float(m, "alpha", 1.0)).clamp(0.0, 1.0);
+        if placed && material <= 0.0 { continue; }
         let modifiers = ps.refs("modifiers").unwrap_or_default();
         for &em in modifiers {
             let shape = match type_of(em) {
@@ -165,6 +225,7 @@ fn parse(bytes: &[u8], schema: &fnv_nif::schema::Schema, unsupported: &mut BTree
             let mut active: Option<BoolTrack> = None;
             let mut tracks = BTreeMap::new();
             let mut start = 0.0;
+            let mut cycle = 0;
             let mut stop = 0.0f32;
             let track = |idx: i32| match anim::value_track(&dec, idx, type_of(idx)) {
                 Some(ValueTrack::Float(track)) => Some(track),
@@ -180,6 +241,7 @@ fn parse(bytes: &[u8], schema: &fnv_nif::schema::Schema, unsupported: &mut BTree
                     active = ctl.block_ref("visibility_interpolator").and_then(|r| anim::bool_track(&dec, r)).or(active);
                     start = float(ctl, "start_time", 0.0);
                     stop = float(ctl, "stop_time", stop);
+                    cycle = (ctl.int("flags").unwrap_or(0) >> 1) & 3;
                 } else if name_matches && kind.starts_with("NiPSysEmitter") {
                     if let Some(t) = ctl.block_ref("interpolator").and_then(track) { tracks.insert(kind, t); }
                 }
@@ -187,7 +249,15 @@ fn parse(bytes: &[u8], schema: &fnv_nif::schema::Schema, unsupported: &mut BTree
             }
             // Explosions play the model's first effect sequence. Use its linked
             // interpolators when the system's controller is a blend placeholder.
-            for (j, _) in file.blocks.iter().enumerate().filter(|(_, b)| b.type_name == "NiControllerSequence") {
+            let mut sequences: Vec<usize> = file.blocks.iter().enumerate().filter(|(_, b)| b.type_name == "NiControllerSequence").map(|(j, _)| j).collect();
+            if placed {
+                sequences.sort_by_key(|&j| match dec.get(j as i32).and_then(|s| s.text("name")).unwrap_or_default().to_ascii_lowercase().as_str() {
+                    "idle" => 0,
+                    "specialidle" => 1,
+                    _ => 2,
+                });
+            }
+            for j in sequences {
                 let Some(s) = dec.get(j as i32) else { continue };
                 let mut drives = false;
                 for cb in s.list("controlled_blocks").unwrap_or_default() {
@@ -208,6 +278,7 @@ fn parse(bytes: &[u8], schema: &fnv_nif::schema::Schema, unsupported: &mut BTree
                 if drives {
                     start = float(s, "start_time", 0.0);
                     stop = float(s, "stop_time", stop);
+                    cycle = s.int("cycle_type").unwrap_or(0);
                     break;
                 }
             }
@@ -233,7 +304,15 @@ fn parse(bytes: &[u8], schema: &fnv_nif::schema::Schema, unsupported: &mut BTree
                     declination: at("NiPSysEmitterDeclinationCtlr", "declination", 0.0),
                     planar_angle: at("NiPSysEmitterPlanarAngleCtlr", "planar_angle", 0.0) });
             }
-            frames.truncate(frames.iter().rposition(|f| f.rate > 0.0).map_or(0, |n| n+1));
+            if placed {
+                let same = |a: &Frame, b: &Frame| [a.rate - b.rate, a.speed - b.speed, a.radius - b.radius, a.life - b.life, a.declination - b.declination, a.planar_angle - b.planar_angle].iter().all(|d| d.abs() < 1e-3);
+                // What ends (cycle 2) goes on as its end is; what never changes needs one frame.
+                let end = frames.len() - 1;
+                if cycle == 2 || frames.iter().all(|f| same(f, &frames[end])) { frames.drain(..end); }
+                if frames.iter().all(|f| f.rate <= 0.0) { frames.clear(); }
+            } else {
+                frames.truncate(frames.iter().rposition(|f| f.rate > 0.0).map_or(0, |n| n+1));
+            }
             if trace { eprintln!("    {emitter_name}: {start}..{stop}, stored={stored_on}, active={active:?}, emitted frames {}", frames.len()); }
             if frames.is_empty() { continue; }
             let initial = rgba(emitter, "initial_color", [1.0; 4]);
@@ -241,7 +320,7 @@ fn parse(bytes: &[u8], schema: &fnv_nif::schema::Schema, unsupported: &mut BTree
                 texture: texture.clone(), blend, max, shape, volume: volume.map(|x| x * k), points,
                 variation: [f("speed_variation", 0.0) * k, f("radius_variation", 0.0) * k, f("life_span_variation", 0.0), f("declination_variation", 0.0), f("planar_angle_variation", 0.0)],
                 spin: [0.0; 4], spin_random_sign: false, gravity: [0.0; 3], drag: 0.0, grow_fade: [0.0, 0.0, 1.0],
-                color: vec![[1.0; 4]], uv: uv.clone(), frames,
+                color: vec![[1.0; 4]], uv: uv.clone(), frames, lit,
             };
             for &r in modifiers {
                 let Some(s) = dec.get(r) else { continue };
@@ -278,7 +357,7 @@ fn parse(bytes: &[u8], schema: &fnv_nif::schema::Schema, unsupported: &mut BTree
                 }
             }
             for color in &mut out_emitter.color {
-                for i in 0..4 { color[i] = finite(color[i] * initial[i], 0.0); }
+                for i in 0..4 { color[i] = finite(color[i] * initial[i] * if placed && i == 3 { material } else { 1.0 }, 0.0); }
             }
             out.push(out_emitter);
         }

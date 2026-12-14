@@ -16,6 +16,8 @@ pub struct Key {
     /// Terrain layers: which one, as each is blended over those before it.
     pub layer: i16,
     pub two_sided: bool,
+    /// `nvv_cooked::Batch::unlit`.
+    pub unlit: bool,
     pub texture: u16,
     pub alpha_ref: u8,
     /// The 1024-unit chunk of a cell, or the cell of a LOD square (`nvv_cooked::Batch::cell`).
@@ -26,7 +28,11 @@ pub struct Key {
 
 impl Key {
     pub fn new(cell: u8, texture: u16, alpha: AlphaKind, alpha_ref: u8, tier: Tier) -> Key {
-        Key { tier, alpha, layer: 0, two_sided: false, texture, alpha_ref, cell, uv_exp: 0 }
+        Key { tier, alpha, layer: 0, two_sided: false, unlit: false, texture, alpha_ref, cell, uv_exp: 0 }
+    }
+
+    pub fn unlit(self, unlit: bool) -> Key {
+        Key { unlit, ..self }
     }
 
     pub fn two_sided(self, two_sided: bool) -> Key {
@@ -57,7 +63,7 @@ impl Key {
         // The 4 x 4 chunks along a Hilbert curve.
         const CURVE: [u8; 16] = [0, 1, 14, 15, 3, 2, 13, 12, 4, 7, 8, 11, 5, 6, 9, 10];
         let place = CURVE.get(self.cell as usize).copied().unwrap_or(self.cell);
-        ((pass, self.layer, self.two_sided, self.alpha, self.alpha_ref, self.uv_exp), (self.texture, self.tier, place))
+        ((pass, self.layer, self.two_sided, self.unlit, self.alpha, self.alpha_ref, self.uv_exp), (self.texture, self.tier, place))
     }
 }
 
@@ -180,6 +186,7 @@ impl Builder {
             tier: k.tier,
             cell: k.cell,
             two_sided: k.two_sided,
+            unlit: k.unlit,
             uv_exp: k.uv_exp,
             center,
             radius,

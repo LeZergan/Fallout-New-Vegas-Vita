@@ -35,6 +35,11 @@ pub fn init() -> Option<Gfx> {
     // leaves; no common-dialog pool.
     let free = mem::query_free();
     let ram_threshold = free.user.saturating_sub(config::GL_RAM_POOL).max(config::KERNEL_USER_RESERVE);
+    let (samples, multisample) = match std::fs::read_to_string(config::ANTIALIAS_FILE).ok().and_then(|t| t.trim().parse().ok()) {
+        Some(0) => (0, sys::SCE_GXM_MULTISAMPLE_NONE),
+        Some(4) => (4, sys::SCE_GXM_MULTISAMPLE_4X),
+        _ => (2, sys::SCE_GXM_MULTISAMPLE_2X),
+    };
     // The return value is NOT success: vitaGL returns true only when the requested resolution
     // was above the display's maximum and it fell back to that maximum (vgl.c, res_fallback).
     let fell_back = unsafe {
@@ -46,7 +51,7 @@ pub fn init() -> Option<Gfx> {
             config::CDRAM_MARGIN as i32,
             config::PHYCONT_MARGIN as i32,
             i32::MAX, // larger than the common-dialog budget: no pool there
-            sys::SCE_GXM_MULTISAMPLE_NONE,
+            multisample,
         )
     };
     if fell_back != 0 {
@@ -62,7 +67,7 @@ pub fn init() -> Option<Gfx> {
         )
     };
     let line = format!(
-        "vitaGL up: 960x544, swap interval {} ({} FPS lock), pools: VRAM {:.1} MiB, RAM {:.1} MiB (circular {:.1} MiB), phycont {:.1} MiB",
+        "vitaGL up: 960x544, {samples}x antialiasing, swap interval {} ({} FPS lock), pools: VRAM {:.1} MiB, RAM {:.1} MiB (circular {:.1} MiB), phycont {:.1} MiB",
         config::SWAP_INTERVAL,
         config::TARGET_FPS,
         vram_pool as f32 / MIB as f32,

@@ -78,13 +78,18 @@ pub const NIF_SCHEMA_DIR: &str = "app0:schemas/nif";
 pub const SCENE_RADIUS: i32 = 1;
 /// Largest mip levels dropped from every texture (each level saves 3/4 of the VRAM).
 pub const SKIP_MIPS: u32 = 2;
-/// Fog reaches the distant LOD's edge; near objects stop at OBJECT_FAR.
-pub const FOG_NEAR: f32 = 9000.0;
+/// The fog that hides the distant LOD's edge (over the weather's own, `Lighting::haze`); near
+/// objects stop at OBJECT_FAR.
+pub const FOG_NEAR: f32 = 20000.0;
 pub const FOG_FAR: f32 = 30000.0;
 pub const OBJECT_FAR: f32 = 14000.0;
 /// Distant LOD squares (4x4 cells each) kept around the camera: 2 = 5x5 squares, 20x20 cells.
 pub const LOD_RADIUS: i32 = 2;
 pub const LOD_UPLOAD_BUDGET_MS: f32 = 2.0;
+/// How many samples a pixel's edges get: 0, 2 (without the file) or 4. The GPU resolves them
+/// inside its tiles, so they cost a wider depth buffer and more tiles, not bandwidth; what
+/// that makes in frame time on a real Vita is not measured yet, so the file can turn it off.
+pub const ANTIALIAS_FILE: &str = "ux0:data/newvitas/antialias.txt";
 /// Cooked cells and textures from `nvv-cook` (copy the PC's `cooked` folder here): the plain
 /// game's. A mod profile has a whole cook of its own (see [`cooked_dir`]).
 pub const BASE_COOKED_DIR: &str = "ux0:data/newvitas/cooked";

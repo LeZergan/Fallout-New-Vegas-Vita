@@ -454,6 +454,12 @@ impl GameLayer {
         g.world.is_enabled(id).ok()
     }
 
+    /// [`Self::ref_enabled`], None for a reference the game does not hold.
+    pub fn ref_state(&self, r: u32) -> Option<bool> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        g.world.is_enabled(FormId(r)).ok().map(|_| g.present(FormId(r)))
+    }
+
     /// Whether NVForever has placed reference `r` in the world (not disabled).
     pub fn ref_enabled(&self, r: u32) -> bool {
         let GameLayer::Running(g, ..) = self else { return true };

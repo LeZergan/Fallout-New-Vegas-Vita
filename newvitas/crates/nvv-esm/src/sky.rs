@@ -43,6 +43,10 @@ pub struct Climate {
     pub weathers: Vec<WeatherChoice>,
     /// FNAM: the sun's texture.
     pub sun_texture: Option<String>,
+    /// GNAM: the glare around the sun.
+    pub glare_texture: Option<String>,
+    /// TNAM's moons and phase length byte [documented: xEdit].
+    pub moons: u8,
     /// TNAM sunrise begin/end and sunset begin/end, hours (stored in 10-minute units).
     pub sunrise: (f32, f32),
     pub sunset: (f32, f32),
@@ -65,10 +69,12 @@ pub fn climate(r: &RecordData, remap: &dyn Fn(u32) -> u32) -> Option<Climate> {
         }
     }
     c.sun_texture = r.find(b"FNAM").and_then(|d| texture_path(&d));
+    c.glare_texture = r.find(b"GNAM").and_then(|d| texture_path(&d));
     let t = r.find(b"TNAM").filter(|t| t.len() >= 4)?;
     let h = |b: u8| b as f32 / 6.0;
     c.sunrise = (h(t[0]), h(t[1]));
     c.sunset = (h(t[2]), h(t[3]));
+    c.moons = t.get(5).copied().unwrap_or(0);
     Some(c)
 }
 
@@ -96,6 +102,10 @@ pub struct Weather {
     pub six_times: bool,
     /// FNAM: day near, day far, night near, night far, day power, night power.
     pub fog: [f32; 6],
+    /// ONAM: each cloud layer's speed [documented: xEdit wbWeatherCloudSpeed].
+    pub cloud_speeds: [u8; 4],
+    /// DATA Sun Glare [documented: xEdit]; 54, most weathers', without one.
+    pub glare: u8,
     /// DNAM, CNAM, ANAM, BNAM: cloud layers 0-3.
     pub cloud_textures: [Option<String>; 4],
     /// PNAM `cloud_colors[layer][time]`.
@@ -133,6 +143,12 @@ pub fn weather(r: &RecordData, remap: &dyn Fn(u32) -> u32) -> Option<Weather> {
     let (colors, six) = color_groups::<COLOR_TYPES>(&r.find(b"NAM0")?)?;
     w.colors = colors;
     w.six_times = six;
+    if let Some(o) = r.find(b"ONAM") {
+        for (s, v) in w.cloud_speeds.iter_mut().zip(o.iter()) {
+            *s = *v;
+        }
+    }
+    w.glare = r.find(b"DATA").and_then(|d| d.get(4).copied()).unwrap_or(54);
     if let Some(f) = r.find(b"FNAM") {
         for (i, v) in w.fog.iter_mut().enumerate() {
             *v = f32_at(&f, i * 4).unwrap_or(0.0);

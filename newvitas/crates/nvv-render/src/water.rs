@@ -18,8 +18,7 @@ const VS: &str = r#"
 uniform highp mat4 u_viewproj;
 uniform highp vec3 u_origin;
 uniform highp vec3 u_camera;
-uniform highp float u_fog_near;
-uniform highp float u_fog_far;
+//FOG
 uniform highp float u_uv_scale;
 uniform highp vec4 u_scroll;
 uniform highp vec2 u_uv_origin;
@@ -36,7 +35,7 @@ void main() {
     // of a repeat (u_uv_origin), so they stay small for mediump-friendly sampling.
     v_uv1 = a_pos.xy * u_uv_scale + u_uv_origin + u_scroll.xy;
     v_uv2 = (a_pos.xy * u_uv_scale + u_uv_origin) * 1.73 + u_scroll.zw;
-    v_fog = clamp((length(v_view) - u_fog_near) / (u_fog_far - u_fog_near), 0.0, 1.0);
+    v_fog = fog_share(length(v_view));
 }
 "#;
 
@@ -86,6 +85,7 @@ struct Uniforms {
     camera: Option<glow::UniformLocation>,
     fog_near: Option<glow::UniformLocation>,
     fog_far: Option<glow::UniformLocation>,
+    haze: Option<glow::UniformLocation>,
     uv_scale: Option<glow::UniformLocation>,
     uv_origin: Option<glow::UniformLocation>,
     scroll: Option<glow::UniformLocation>,
@@ -224,6 +224,7 @@ impl Water {
             gl.uniform_3_f32(u.camera.as_ref(), camera.x, camera.y, camera.z);
             gl.uniform_1_f32(u.fog_near.as_ref(), light.fog_near);
             gl.uniform_1_f32(u.fog_far.as_ref(), light.fog_far);
+            crate::set_haze(gl, &u.haze, light);
             gl.uniform_3_f32(u.sun_dir.as_ref(), light.sun_dir.x, light.sun_dir.y, light.sun_dir.z);
             gl.uniform_3_f32(u.sun_col.as_ref(), light.sun_col.x, light.sun_col.y, light.sun_col.z);
             gl.uniform_3_f32(u.fog_col.as_ref(), light.fog_col.x, light.fog_col.y, light.fog_col.z);
@@ -306,6 +307,7 @@ unsafe fn build(r: &Renderer) -> Result<(glow::Program, Uniforms), String> {
             camera: loc("u_camera"),
             fog_near: loc("u_fog_near"),
             fog_far: loc("u_fog_far"),
+            haze: loc("u_haze"),
             uv_scale: loc("u_uv_scale"),
             uv_origin: loc("u_uv_origin"),
             scroll: loc("u_scroll"),

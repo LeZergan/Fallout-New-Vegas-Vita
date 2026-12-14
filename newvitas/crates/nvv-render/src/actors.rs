@@ -28,8 +28,7 @@ uniform highp mat4 u_viewproj;
 uniform highp mat4 u_model;
 uniform highp vec3 u_camera;
 uniform mediump vec3 u_sun_dir;
-uniform highp float u_fog_near;
-uniform highp float u_fog_far;
+//FOG
 uniform highp vec4 u_pal[192];
 uniform highp vec4 u_hl;
 uniform lowp vec4 u_skin_tint;
@@ -100,7 +99,7 @@ void main() {
     mediump float edge = step(0.001, u_hlcol.a) * (1.0 - step(0.5, h)) * 0.4 * rim;
     lowp vec3 lit = u_hlcol.rgb * (1.5 + 0.9 * rim);
     v_col = vec4(mix(skin, lit, clamp(sel * (0.65 + 0.35 * rim) + edge, 0.0, 1.0)), a_col.a * u_opacity);
-    v_fog = clamp((length(wp.xyz - u_camera) - u_fog_near) / (u_fog_far - u_fog_near), 0.0, 1.0);
+    v_fog = fog_share(length(wp.xyz - u_camera));
 }
 "#;
 
@@ -115,6 +114,7 @@ pub(crate) struct Uniforms {
     sun_dir: Option<glow::UniformLocation>,
     fog_near: Option<glow::UniformLocation>,
     fog_far: Option<glow::UniformLocation>,
+    haze: Option<glow::UniformLocation>,
     pal: Option<glow::UniformLocation>,
     hl: Option<glow::UniformLocation>,
     hlcol: Option<glow::UniformLocation>,
@@ -1928,11 +1928,16 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             gl.uniform_3_f32(u.sun_col.as_ref(), light.sun_col.x, light.sun_col.y, light.sun_col.z);
             gl.uniform_3_f32(u.ambient.as_ref(), light.ambient.x, light.ambient.y, light.ambient.z);
         }
-        gl.uniform_3_f32(u.fog_col.as_ref(), light.fog_col.x, light.fog_col.y, light.fog_col.z);
+        // What is added to the picture fades to nothing in the fog, and takes no part of the
+        // grade's offset, which the picture already has.
+        let adds = m.additive || part.alpha == Alpha::Add;
+        let (fog, grade) = if adds { (Vec3::ZERO, crate::grade_of_added(&light.grade)) } else { (light.fog_col, light.grade) };
+        gl.uniform_3_f32(u.fog_col.as_ref(), fog.x, fog.y, fog.z);
         gl.uniform_1_f32(u.fog_near.as_ref(), light.fog_near);
         gl.uniform_1_f32(u.fog_far.as_ref(), light.fog_far);
+        crate::set_haze(gl, &u.haze, light);
         gl.uniform_1_i32(u.tex.as_ref(), 0);
-        crate::set_grade(gl, &u.grade, &light.grade);
+        crate::set_grade(gl, &u.grade, &grade);
         crate::set_point(gl, &u.point, &u.point_col, light);
         gl.uniform_4_f32_slice(u.pal.as_ref(), pal);
         match &look.glow {
@@ -2196,6 +2201,7 @@ unsafe fn build(r: &Renderer, defines: &str) -> Result<(glow::Program, Uniforms)
             sun_dir: loc("u_sun_dir"),
             fog_near: loc("u_fog_near"),
             fog_far: loc("u_fog_far"),
+            haze: loc("u_haze"),
             pal: loc("u_pal[0]").or_else(|| loc("u_pal")),
             hl: loc("u_hl"),
             hlcol: loc("u_hlcol"),

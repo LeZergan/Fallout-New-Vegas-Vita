@@ -57,6 +57,7 @@ impl CookStats {
         self.far_triangles.iter_mut().zip(o.far_triangles).for_each(|(a, b)| *a += b);
         self.empty_triangles += o.empty_triangles;
         self.solid_triangles += o.solid_triangles;
+        self.glowing += o.glowing;
         self.clear_triangles += o.clear_triangles;
         self.buried_triangles += o.buried_triangles;
         self.cell_bytes += o.cell_bytes;

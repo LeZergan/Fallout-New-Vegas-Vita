@@ -24,6 +24,8 @@ pub struct Look {
     pub two_sided: bool,
     /// Terrain layers: only the vertex alpha counts.
     pub layer: bool,
+    /// Its texture as it is, no light on it.
+    pub unlit: bool,
     pub uv_scale: f32,
 }
 
@@ -34,6 +36,8 @@ struct Given {
     alpha_ref: f32,
     tex_alpha: f32,
     uv_scale: f32,
+    /// Unlit, and added to the picture.
+    mood: (bool, bool),
 }
 
 /// What is set while packed batches are drawn one after the other.
@@ -51,6 +55,8 @@ struct Set {
 pub(crate) struct State {
     given: [Option<Given>; 2],
     set: Option<Set>,
+    /// The frame's.
+    light: Lighting,
 }
 
 impl State {
@@ -118,6 +124,7 @@ impl Renderer {
             },
             tex_alpha: if look.layer { 0.0 } else { 1.0 },
             uv_scale: look.uv_scale,
+            mood: (look.unlit, look.alpha == Alpha::Add),
         };
         let gl = &self.gl;
         let was = self.packed.set;
@@ -140,6 +147,19 @@ impl Renderer {
             }
             if differs(&|g| g.uv_scale != give.uv_scale) {
                 gl.uniform_1_f32(u.uv_scale.as_ref(), give.uv_scale);
+            }
+            // The last given, so the frame's own light where none was yet (`begin_packed`).
+            if had.map_or((false, false), |g| g.mood) != give.mood {
+                let (light, (unlit, adds)) = (&self.packed.light, give.mood);
+                let three = |at: &Option<glow::UniformLocation>, v: glam::Vec3| gl.uniform_3_f32(at.as_ref(), v.x, v.y, v.z);
+                let lit = |v: glam::Vec3, without: f32| if unlit { glam::Vec3::splat(without) } else { v };
+                three(&u.ambient, lit(light.ambient, 1.0));
+                three(&u.sun_col, lit(light.sun_col, 0.0));
+                three(&u.point_col, lit(light.point_col, 0.0));
+                // What is added fades to nothing in the fog, and the picture under it has the
+                // grade's offset already.
+                three(&u.fog_col, if adds { glam::Vec3::ZERO } else { light.fog_col });
+                crate::set_grade(gl, &u.grade, &if adds { crate::grade_of_added(&light.grade) } else { light.grade });
             }
             // The reference is only set where it is read.
             let alpha_ref = if tested { give.alpha_ref } else { had.map_or(f32::NAN, |g| g.alpha_ref) };
@@ -207,6 +227,10 @@ impl Renderer {
     /// Gives both programs the frame's camera and light.
     pub(crate) fn begin_packed(&mut self, viewproj: &Mat4, camera: glam::Vec3, light: &Lighting) {
         self.packed.forget();
+        self.packed.light = *light;
+        for given in self.packed.given.iter_mut().flatten() {
+            given.mood = (false, false);
+        }
         for (program, u) in &self.packed_programs {
             unsafe { crate::set_frame(&self.gl, *program, u, viewproj, camera, light) };
         }

@@ -79,6 +79,8 @@ pub const VGL_MEM_RAM: c_uint = 1;
 /// Physically contiguous main RAM (VGL_MEM_PHYCONT in current vitaGL).
 pub const VGL_MEM_SLOW: c_uint = 2;
 pub const SCE_GXM_MULTISAMPLE_NONE: c_uint = 0;
+pub const SCE_GXM_MULTISAMPLE_2X: c_uint = 1;
+pub const SCE_GXM_MULTISAMPLE_4X: c_uint = 2;
 
 #[repr(C)]
 #[derive(Default)]

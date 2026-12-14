@@ -45,8 +45,20 @@ pub struct Part {
     pub alpha: Option<Alpha>,
     /// Drawn from both sides ([`two_sided`]).
     pub two_sided: bool,
+    /// Shows its texture (times its vertex colours) as it is, no light on it: a
+    /// `BSShaderNoLightingProperty` (neon, signs, glows).
+    pub unlit: bool,
+    /// The light it gives off by itself ([`glow`]).
+    pub glow: Option<Glow>,
     /// BSSegmentedTriShape segments as triangle ranges (object LOD blocks: one cell each).
     pub segments: Option<Vec<std::ops::Range<usize>>>,
+}
+
+/// A lit shape's emissive light: its colour times its multiplier, by the glow map if any.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Glow {
+    pub color: [f32; 3],
+    pub map: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -193,6 +205,54 @@ pub(crate) fn material_lit(dec: &Decoded, shape: &Struct) -> (Option<String>, Op
     (texture, alpha, unlit)
 }
 
+/// A shape's NiMaterialProperty: its emissive colour, multiplier and alpha.
+fn emissive(dec: &Decoded, shape: &Struct) -> Option<([f32; 3], f32, f32)> {
+    let m = shape.refs("properties")?.iter().find(|&&p| dec.is_a(p as usize, "NiMaterialProperty")).and_then(|&p| dec.get(p))?;
+    let c = m.floats("emissive_color").filter(|c| c.len() >= 3).map_or([0.0; 3], |c| [c[0], c[1], c[2]]);
+    Some((c, m.float("emissive_mult").unwrap_or(1.0), m.float("alpha").unwrap_or(1.0)))
+}
+
+/// The emissive light of a shape lit by a BSShaderPPLightingProperty: emissive colour x
+/// multiplier x glow map (texture-set slot 2, which on hair and face-gen shapes holds another
+/// map: none for those) [NVForever nif.md "Emissive light", nif_spawn.rs `glow_map`].
+pub fn glow(dec: &Decoded, shape: &Struct) -> Option<Glow> {
+    let (c, mult, _) = emissive(dec, shape)?;
+    let color = c.map(|v| v * mult);
+    if color.iter().all(|&v| v <= 0.02) {
+        return None;
+    }
+    let lit = shape.refs("properties")?.iter().find(|&&p| dec.is_a(p as usize, "BSShaderPPLightingProperty")).and_then(|&p| dec.get(p))?;
+    if lit.int("shader_flags").unwrap_or(0) & (1 << 10 | 1 << 18) != 0 {
+        return None;
+    }
+    let map = lit.block_ref("texture_set").and_then(|s| dec.get(s)).and_then(|s| s.list("textures")).and_then(|l| l.get(2)).and_then(text_of).and_then(normalize_texture);
+    Some(Glow { color, map })
+}
+
+/// An unlit blended shape the original draws nothing of: its stored material alpha is 0 and
+/// its blend scales the colour by its alpha (source factor SRC_ALPHA). The unlit shader's
+/// material colour constant takes min(material alpha, 1) as its alpha
+/// (`BSShaderNoLighting::SetupGeometryConstants_MaterialColor` @fnv 0x00bc6fe0,
+/// fnv_decomp bsshader/bsshadernolighting.cpp), which multiplies the texel's: the dust sheets
+/// of `effects\nv\sanddust\sanddust02.nif`, which drew as hard-edged grey quads.
+pub fn transparent_unlit(dec: &Decoded, shape: &Struct) -> bool {
+    let props = shape.refs("properties").unwrap_or(&[]);
+    let blend = props.iter().find(|&&p| dec.is_a(p as usize, "NiAlphaProperty")).and_then(|&p| dec.get(p)?.int("flags")).unwrap_or(0);
+    props.iter().any(|&p| dec.is_a(p as usize, "BSShaderNoLightingProperty"))
+        && blend & 1 != 0
+        && (blend >> 1) & 15 == 6
+        && emissive(dec, shape).is_some_and(|e| e.2 <= 0.0)
+}
+
+/// What an unlit shape's emissive colour makes of its texture: its hue (the colour over its
+/// brightest channel), nothing for a black one [NVForever nif.md "Emissive colour of unlit
+/// shapes", a hypothesis there, held to the surface colour as it is without a light glow].
+fn unlit_tint(dec: &Decoded, shape: &Struct) -> [f32; 3] {
+    let c = emissive(dec, shape).map_or([0.0; 3], |e| e.0);
+    let most = c.iter().copied().fold(0.0, f32::max);
+    if most > 0.0 { c.map(|v| (v / most).clamp(0.0, 1.0)) } else { [1.0; 3] }
+}
+
 /// Whether the original draws both sides of a shape: its NiStencilProperty's draw mode is 3,
 /// DRAW_BOTH (bits 10-11 of its flags); without one, back faces are culled [documented:
 /// nif.xml StencilDrawMode; NVForever fnv-pbr `stencil_double_sided`].
@@ -291,11 +351,11 @@ pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
         if mesh.positions.is_empty() || mesh.triangles.is_empty() {
             continue;
         }
-        if helper_shape(&dec, shape) {
+        if helper_shape(&dec, shape) || transparent_unlit(&dec, shape) {
             continue;
         }
         let Some(t) = world_of(o.block, &by_block, &mut world, &dec, pose) else { continue };
-        let (texture, alpha) = material(&dec, shape);
+        let (texture, alpha, unlit) = material_lit(&dec, shape);
         let positions: Vec<[f32; 3]> = mesh.positions.iter().map(|&v| apply(&t, v)).collect();
         for p in &positions {
             for k in 0..3 {
@@ -305,11 +365,20 @@ pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
         }
         let normals = mesh.normals.iter().map(|&n| rotate(&t, n)).collect();
         let uvs = mesh.uv_sets.first().cloned().unwrap_or_default();
-        let colors = mesh
+        let mut colors: Vec<[u8; 4]> = mesh
             .colors
             .iter()
             .map(|c| c.map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8))
             .collect();
+        let tint = if unlit { unlit_tint(&dec, shape) } else { [1.0; 3] };
+        if tint != [1.0; 3] {
+            colors.resize(positions.len(), [255; 4]);
+            for c in &mut colors {
+                for k in 0..3 {
+                    c[k] = (c[k] as f32 * tint[k] + 0.5) as u8;
+                }
+            }
+        }
         let n = positions.len() as u32;
         let indices: Vec<u32> = mesh.triangles.iter().filter(|t| t.iter().all(|&i| i < n)).flatten().copied().collect();
         if indices.is_empty() {
@@ -321,7 +390,7 @@ pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
         } else {
             None
         };
-        model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, two_sided: two_sided(&dec, shape), segments });
+        model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, two_sided: two_sided(&dec, shape), unlit, glow: if unlit { None } else { glow(&dec, shape) }, segments });
     }
     if model.parts.is_empty() {
         model.min = [0.0; 3];

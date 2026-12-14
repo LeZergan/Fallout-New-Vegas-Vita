@@ -304,6 +304,7 @@ impl FirstPersonRig {
         l.sun_dir = Vec3::new(s.dot(right), s.dot(f), s.dot(up)).normalize_or(Vec3::Z);
         l.fog_near = 100000.0;
         l.fog_far = 200000.0;
+        l.haze = crate::NO_HAZE;
         // The hands and the weapon take the point light at the eye as a lift of their own
         // (the rig's space has the eye at its origin).
         if l.point[3] > 0.0 {

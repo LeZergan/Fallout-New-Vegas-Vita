@@ -24,6 +24,13 @@ pub const SUNSET: usize = 2;
 pub const NIGHT: usize = 3;
 pub const HIGH_NOON: usize = 4;
 
+/// The batch cell of the stars in `sky.nvc` (0 the dome, 1 to 4 the cloud layers).
+pub const STARS_CELL: u8 = 5;
+
+/// The moon's textures by phase, the full moon first [NVForever `fnv_world::sky`].
+pub const MOON_PHASES: [&str; 8] =
+    ["masser_full", "masser_three_wan", "masser_half_wan", "masser_one_wan", "masser_new", "masser_one_wax", "masser_half_wax", "masser_three_wax"];
+
 /// Cinematic grade values (IMGS, adapted per time of day).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Grade {
@@ -113,6 +120,12 @@ pub struct SkyWeather {
     /// Its fog (WTHR FNAM): day near, day far, night near, night far, in game units; all 0
     /// when unknown (an old file): the drawing's own distances then.
     pub fog: [f32; 4],
+    /// The fog curve's power by day and by night (FNAM); 0: linear.
+    pub fog_power: [f32; 2],
+    /// Each cloud layer's speed (ONAM).
+    pub cloud_speeds: [u8; 4],
+    /// How strong the sun's glare is (54 in most weathers).
+    pub glare: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -121,6 +134,13 @@ pub struct SkyData {
     pub sunset: (f32, f32),
     /// Cooked texture name of the sun disc.
     pub sun_texture: Option<String>,
+    /// That of the glare around the sun.
+    pub glare_texture: Option<String>,
+    /// The climate's moons byte: the days of a phase in the low six bits, above them which
+    /// moons there are [hypothesis, NVForever `fnv_world::sky`].
+    pub moons: u8,
+    /// By phase ([`MOON_PHASES`]).
+    pub moon_textures: [Option<String>; 8],
     pub weathers: Vec<SkyWeather>,
     /// The climate's weather list (CLMT WLST): each weather with its chance and the
     /// global that gates it (0: none).
@@ -144,6 +164,10 @@ impl SkyData {
         let mut o = String::from("NVS1\n");
         o += &format!("sun {} {} {} {}\n", self.sunrise.0, self.sunrise.1, self.sunset.0, self.sunset.1);
         o += &format!("sun_texture {}\n", opt(&self.sun_texture));
+        o += &format!("glare_texture {}\n", opt(&self.glare_texture));
+        o += &format!("moons {}", self.moons);
+        self.moon_textures.iter().for_each(|t| o += &format!(" {}", opt(t)));
+        o += "\n";
         for w in &self.weathers {
             o += &format!("weather {} {} {} {:08X} {}\n", w.name, w.night_only as u8, w.six_times as u8, w.id, w.transition);
             for (t, set) in w.colors.iter().enumerate() {
@@ -164,6 +188,8 @@ impl SkyData {
                 o += &format!("fog {} {} {} {}
 ", w.fog[0], w.fog[1], w.fog[2], w.fog[3]);
             }
+            let s = w.cloud_speeds;
+            o += &format!("air {} {} {} {} {} {} {}\n", w.fog_power[0], w.fog_power[1], s[0], s[1], s[2], s[3], w.glare);
             for (t, g) in w.grades.iter().enumerate() {
                 o += &format!(
                     "grade {t} {} {} {} {} {} {} {} {}\n",
@@ -195,6 +221,11 @@ impl SkyData {
                     sky.sunset = (num(3)?, num(4)?);
                 }
                 Some("sun_texture") => sky.sun_texture = f.get(1).and_then(|s| name(s)),
+                Some("glare_texture") => sky.glare_texture = f.get(1).and_then(|s| name(s)),
+                Some("moons") => {
+                    sky.moons = byte(1)?;
+                    sky.moon_textures = std::array::from_fn(|i| f.get(i + 2).and_then(|s| name(s)));
+                }
                 Some("climate") => {
                     let hex = |i: usize| f.get(i).and_then(|v| u32::from_str_radix(v, 16).ok()).ok_or_else(|| bad(line));
                     sky.climate.push(Choice { weather: hex(1)?, chance: f.get(2).and_then(|v| v.parse().ok()).ok_or_else(|| bad(line))?, global: hex(3)? });
@@ -210,7 +241,16 @@ impl SkyData {
                     cloud_colors: [[[0; 3]; TIMES]; 4],
                     grades: [Grade::default(); TIMES],
                     fog: [0.0; 4],
+                    fog_power: [0.0; 2],
+                    cloud_speeds: [0; 4],
+                    glare: 54,
                 }),
+                Some("air") => {
+                    let w = sky.weathers.last_mut().ok_or_else(|| bad(line))?;
+                    w.fog_power = [num(1)?, num(2)?];
+                    w.cloud_speeds = [byte(3)?, byte(4)?, byte(5)?, byte(6)?];
+                    w.glare = byte(7)?;
+                }
                 Some("fog") => {
                     let fog = [num(1)?, num(2)?, num(3)?, num(4)?];
                     sky.weathers.last_mut().ok_or_else(|| bad(line))?.fog = fog;
@@ -302,24 +342,45 @@ impl SkyData {
         [(NIGHT, 1.0), (NIGHT, 0.0)]
     }
 
-    /// The fog distances (near, far) of `w` at `hour` as the Vita draws them, `base` its own
-    /// (the near where its fog starts, the far where it hides the end of what is drawn). The
-    /// weather's (WTHR FNAM), day to night as the light [hypothesis: as its colours]: a fog
-    /// that closes within the drawn reach is drawn as the weather has it (Sierra Madre's
-    /// 4,096, the toxic cloud's 768, a hazy day's 30,000); a clearer one (the Mojave's
-    /// 0-200,000) as `base`, so the end of the drawn world stays hidden. Linear, the
-    /// weather's fog power left out [design]. None: the weather has no fog cooked.
-    pub fn fog_at(&self, w: &SkyWeather, hour: f32, base: (f32, f32)) -> Option<(f32, f32)> {
-        if w.fog.iter().all(|&v| v == 0.0) {
-            return None;
-        }
+    /// The fog of `w` at `hour`: near, far and the power its share grows by in between,
+    /// ((distance - near) / (far - near)) ^ power (WTHR FNAM), day to night as the light
+    /// [hypothesis, fitted: NVForever world.md §6 "Fog power", `fog.rs`]. The Mojave's, 0 to
+    /// 200,000 by the power 0.6, is the desert's haze: a tenth at 4,000 units, a quarter at
+    /// 20,000. None: the weather has no fog.
+    pub fn haze_at(&self, w: &SkyWeather, hour: f32) -> Option<[f32; 3]> {
         let day = self.day_factor(hour);
-        let near = w.fog[2] + (w.fog[0] - w.fog[2]) * day;
-        let far = w.fog[3] + (w.fog[1] - w.fog[3]) * day;
-        if !(far > near + 1.0) || far >= base.1 {
-            return Some(base);
+        let at = |by_day: f32, by_night: f32| by_night + (by_day - by_night) * day;
+        let power = |p: f32| if p > 0.0 { p } else { 1.0 };
+        let (near, far) = (at(w.fog[0], w.fog[2]), at(w.fog[1], w.fog[3]));
+        (far > near + 1.0).then(|| [near, far, at(power(w.fog_power[0]), power(w.fog_power[1]))])
+    }
+
+    /// Where the fog that hides the end of the drawn world begins and closes, `base` without
+    /// a weather: where the weather's own closes within that reach (Sierra Madre's 4,096) all
+    /// is hidden there and nothing farther need be drawn.
+    pub fn edge_of(haze: Option<[f32; 3]>, base: (f32, f32)) -> (f32, f32) {
+        match haze {
+            Some([_, far, _]) if far < base.1 => (far - 1.0, far),
+            _ => base,
         }
-        Some((near.min(far - 1.0), far))
+    }
+
+    /// Whether the climate shows a moon.
+    pub fn has_moon(&self) -> bool {
+        self.moons & 0xC0 != 0
+    }
+
+    /// The moon's phase after `days` game days [hypothesis, NVForever `sky::moon_phase`].
+    pub fn moon_phase(&self, days: f32) -> usize {
+        match self.moons & 0x3F {
+            0 => 0,
+            length => ((days / length as f32).floor() as i64).rem_euclid(MOON_PHASES.len() as i64) as usize,
+        }
+    }
+
+    /// How high the sun stands at `hour`, degrees over the horizon.
+    pub fn sun_height(&self, hour: f32, south: f32) -> f32 {
+        self.sun_direction(hour, south)[2].clamp(-1.0, 1.0).asin().to_degrees()
     }
 
     /// 1 in full day, 0 at night, linear across sunrise and sunset [hypothesis].
@@ -353,6 +414,13 @@ impl SkyWeather {
         blend(&self.colors[ty], sky.keys_at(hour, self.six_times))
     }
 
+    /// How far cloud layer `layer` has moved after `seconds` real seconds, in repeats of its
+    /// texture [hypothesis: 1/25,600 a second by each step of its speed, NVForever
+    /// `sky::CLOUD_SCROLL_PER_UNIT`].
+    pub fn cloud_offset(&self, layer: usize, seconds: f32) -> f32 {
+        (f64::from(seconds) * f64::from(self.cloud_speeds[layer]) / 25_600.0).rem_euclid(1.0) as f32
+    }
+
     pub fn cloud_color(&self, sky: &SkyData, layer: usize, hour: f32) -> [f32; 3] {
         blend(&self.cloud_colors[layer], sky.keys_at(hour, self.six_times))
     }
@@ -362,6 +430,12 @@ impl SkyWeather {
         let [(k0, w0), (k1, w1)] = sky.keys_at(hour, self.six_times);
         self.grades[k0].lerp(&self.grades[k1], if w0 + w1 > 0.0 { w1 / (w0 + w1) } else { 0.0 })
     }
+}
+
+/// 0 to 1 as `x` goes from `a` to `b` (either way), eased at both ends.
+pub fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn blend(set: &[[u8; 3]; TIMES], keys: [(usize, f32); 2]) -> [f32; 3] {
@@ -390,16 +464,19 @@ mod tests {
             cloud_colors: [[[7; 3]; TIMES]; 4],
             grades: [Grade::default(); TIMES],
             fog: [1200.0, 40000.0, 600.0, 20000.0],
+            fog_power: [0.6, 0.5],
+            cloud_speeds: [52, 0, 0, 65],
+            glare: 54,
         };
         w.colors[SKY_UPPER][DAY] = [50, 71, 135];
         w.colors[SKY_UPPER][HIGH_NOON] = [72, 91, 159];
         w.grades[DAY].tint = [1.0, 0.74, 0.05];
         w.grades[DAY].tint_amount = 0.39;
-        SkyData { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), sun_texture: Some("sun.dds".into()), weathers: vec![w], climate: Vec::new() }
+        SkyData { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), sun_texture: Some("sun.dds".into()), glare_texture: None, moons: 131, moon_textures: std::array::from_fn(|i| (i > 2).then(|| format!("m{i}.dds"))), weathers: vec![w], climate: Vec::new() }
     }
 
     #[test]
-    fn a_weathers_fog_shows_when_it_closes_within_the_drawn_reach() {
+    fn the_weathers_fog_and_the_end_of_the_drawn_world() {
         let mut sky = sample();
         sky.sunrise = (6.0, 8.0);
         sky.sunset = (18.0, 20.0);
@@ -407,14 +484,26 @@ mod tests {
         let mut w = sky.weathers[0].clone();
         // Sierra Madre's: as the weather has it, day and night.
         w.fog = [256.0, 4096.0, 512.0, 4096.0];
-        assert_eq!(sky.fog_at(&w, 12.0, base), Some((256.0, 4096.0)));
-        assert_eq!(sky.fog_at(&w, 0.0, base), Some((512.0, 4096.0)));
-        // The Mojave's clear sky reaches past what is drawn: the drawing's own fog.
+        assert_eq!(sky.haze_at(&w, 12.0), Some([256.0, 4096.0, 0.6]));
+        assert_eq!(sky.haze_at(&w, 0.0), Some([512.0, 4096.0, 0.5]));
+        assert_eq!(SkyData::edge_of(sky.haze_at(&w, 12.0), base), (4095.0, 4096.0));
+        // The Mojave's reaches past what is drawn: the drawing's own fog hides the end.
         w.fog = [-10.0, 200000.0, -10.0, 200000.0];
-        assert_eq!(sky.fog_at(&w, 12.0, base), Some(base));
+        assert_eq!(SkyData::edge_of(sky.haze_at(&w, 12.0), base), base);
         // None cooked: none.
         w.fog = [0.0; 4];
-        assert_eq!(sky.fog_at(&w, 12.0, base), None);
+        assert_eq!(sky.haze_at(&w, 12.0), None);
+        assert_eq!(SkyData::edge_of(None, base), base);
+    }
+
+    #[test]
+    fn the_moon_changes_and_the_clouds_move() {
+        let sky = sample();
+        assert!(sky.has_moon());
+        assert_eq!([0.0, 2.9, 3.0, 23.9, 24.0].map(|d| sky.moon_phase(d)), [0, 0, 1, 7, 0]);
+        let w = &sky.weathers[0];
+        assert_eq!(w.cloud_offset(1, 500.0), 0.0);
+        assert!((w.cloud_offset(0, 25_600.0 / 52.0 * 1.25) - 0.25).abs() < 1e-3);
     }
 
     #[test]

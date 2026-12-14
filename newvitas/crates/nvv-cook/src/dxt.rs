@@ -5,20 +5,20 @@
 //! (Direct3D 10)", BC1]. Written as a DDS with every mip level (box-filtered).
 
 /// RGB565 of a colour (0-255 a channel), rounded.
-fn to565(c: [f32; 3]) -> u16 {
+pub(crate) fn to565(c: [f32; 3]) -> u16 {
     let r = (c[0].clamp(0.0, 255.0) * 31.0 / 255.0).round() as u16;
     let g = (c[1].clamp(0.0, 255.0) * 63.0 / 255.0).round() as u16;
     let b = (c[2].clamp(0.0, 255.0) * 31.0 / 255.0).round() as u16;
     (r << 11) | (g << 5) | b
 }
 
-fn from565(v: u16) -> [f32; 3] {
+pub(crate) fn from565(v: u16) -> [f32; 3] {
     let (r, g, b) = ((v >> 11) & 31, (v >> 5) & 63, v & 31);
     [(r << 3 | r >> 2) as f32, (g << 2 | g >> 4) as f32, (b << 3 | b >> 2) as f32]
 }
 
 /// One block (16 texels, RGB) as its 8 bytes.
-fn block(px: &[[f32; 3]; 16]) -> [u8; 8] {
+pub(crate) fn block(px: &[[f32; 3]; 16]) -> [u8; 8] {
     let mut mean = [0f32; 3];
     for p in px {
         for k in 0..3 {
@@ -120,6 +120,28 @@ fn half(rgba: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
 
 /// A DDS file (DXT1, every mip level) of an RGBA8 picture `w` × `h`, top row first.
 pub fn dds_dxt1(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+    with_mips(rgba, w, h, half)
+}
+
+/// As [`dds_dxt1`], its mips the mean of the light rather than of the display values: what is
+/// small and bright stays visible from afar.
+pub fn dds_dxt1_light(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+    with_mips(rgba, w, h, |rgba, w, h| {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut out = vec![255u8; nw * nh * 4];
+        for (i, o) in out.iter_mut().enumerate().filter(|(i, _)| i % 4 < 3) {
+            let (x, y, k) = (i / 4 % nw, i / 4 / nw, i % 4);
+            let light: f32 = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|(dx, dy)| {
+                let at = (y * 2 + dy).min(h - 1) * w + (x * 2 + dx).min(w - 1);
+                (rgba[at * 4 + k] as f32 / 255.0).powf(2.2)
+            }).sum();
+            *o = ((light / 4.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+        }
+        (out, nw, nh)
+    })
+}
+
+fn with_mips(rgba: &[u8], w: usize, h: usize, half: impl Fn(&[u8], usize, usize) -> (Vec<u8>, usize, usize)) -> Vec<u8> {
     let mut levels = Vec::new();
     let (mut cur, mut cw, mut ch) = (rgba.to_vec(), w, h);
     loop {
