@@ -159,6 +159,8 @@ struct ModelRt {
     custom: bool,
     /// Per batch: the cooked model's batch it came from (they are drawn in another order).
     file_index: Vec<usize>,
+    /// Per batch: the first index and the count of each level of detail.
+    levels: Vec<[(u32, i32); 4]>,
     /// Per batch: drawn with no light on it (cooked alpha bit 0x10, a Securitron's face).
     unlit: Vec<bool>,
     /// Per batch: a worn model's skin (cooked bits 0x20 body, 0x40 hands): 0 none, 1 body,
@@ -711,6 +713,8 @@ impl ActorSet {
         let reach = ((hi - lo).length() * 0.5 + 14.0 * p.scale.abs()).max(if models.iter().all(|m| m.palette.len() < 4) { own } else { 0.0 });
         let centre = (lo + hi) * 0.5;
         let view = crate::shadows::View::new(centre, reach.clamp(10.0, 256.0), light_at(centre));
+        // Two of the map's points off at most.
+        let level = (1..4).rev().find(|&l| fmt::ACTOR_LOD_ERRORS[l] * p.scale.abs() <= 4.0 * view.radius / crate::shadows::SIZE as f32).unwrap_or(0);
         let mut sh = r.shadows.take()?;
         sh.begin(r, &view);
         unsafe {
@@ -720,11 +724,11 @@ impl ActorSet {
                 let pal: Vec<Mat4> = m.palette.iter().map(|&b| world_m * Mat4::from(world.get(b).copied().unwrap_or(Affine3A::IDENTITY) * sk.inv_bind_world.get(b).copied().unwrap_or(Affine3A::IDENTITY))).collect();
                 sh.bones(r, &rows(&pal));
                 let cuts = self.cut.get(&i).and_then(|c| c.get(names.first()?));
-                shadow_model(r, &sh, m, cuts);
+                shadow_model(r, &sh, m, cuts, level);
             }
             if let Some((m, bone)) = &held {
                 sh.bones(r, &rows(&[world_m * Mat4::from(*bone)]));
-                shadow_model(r, &sh, m, None);
+                shadow_model(r, &sh, m, None, level);
             }
             finish(r);
         }
@@ -1336,6 +1340,7 @@ impl ActorSet {
                 continue;
             }
             let _ = seconds;
+            let level = level(viewproj, camera, c, rad, p.scale.abs());
             let over = self.overlay.get(&i).cloned().and_then(|(c, t)| Some((self.anim_async(&c, spawn)?, c, t)));
             let whole = self.overlay_whole.contains(&i);
             let mut local = pose_locals(&sk, anim.as_deref(), st.anim_t, over.as_ref().map(|(a, _, t)| (a.as_ref(), *t, whole)));
@@ -1440,12 +1445,12 @@ impl ActorSet {
                         let f = if k == 0 { face } else { None };
                         let tint = tints.get(k).copied().flatten();
                         let cut_k = names.get(k).and_then(|n| cuts.and_then(|c| c.get(n)));
-                        self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, lm, &lpal, viewproj, &world_m, camera, light, over, &look(lm, tint), f, *skins, cut_k) };
+                        self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, lm, &lpal, viewproj, &world_m, camera, light, over, &look(lm, tint), f, *skins, cut_k, level) };
                     }
                 }
                 None => {
                     let cut_m = cuts.and_then(|c| c.get(&p.model));
-                    self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &m, &pal, viewproj, &world_m, camera, light, over, &look(&m, None), face, [None; 2], cut_m) }
+                    self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &m, &pal, viewproj, &world_m, camera, light, over, &look(&m, None), face, [None; 2], cut_m, level) }
                 }
             }
             // A weapon in hand, at the skeleton's weapon node (not on the dead).
@@ -1456,15 +1461,19 @@ impl ActorSet {
                         for (an, local) in self.attached.get(&i).cloned().unwrap_or_default() {
                             if let Some(am) = self.model(r, &an, spawn) {
                                 let at = hand * local;
-                                self.stats.triangles += unsafe { draw_model(r, &self.programs, &am, &ONE_BONE, viewproj, &at, camera, light, None, None) };
+                                self.stats.triangles += unsafe { draw_model(r, &self.programs, &am, &ONE_BONE, viewproj, &at, camera, light, None, level) };
                             }
                         }
                     }
-                    self.stats.triangles += unsafe { draw_model(r, &self.programs, &hm, &ONE_BONE, viewproj, &hand, camera, light, None, None) };
+                    self.stats.triangles += unsafe { draw_model(r, &self.programs, &hm, &ONE_BONE, viewproj, &hand, camera, light, None, level) };
                 }
             }
             self.stats.drawn += 1;
         }
+        let level_of = |m: &ModelRt, at: &Mat4| {
+            let scale = at.x_axis.truncate().length();
+            level(viewproj, camera, at.transform_point3(m.center), m.radius * scale, scale)
+        };
         for o in objects {
             let Some(m) = self.model(r, &o.model, spawn) else { continue };
             if !drew_any {
@@ -1472,7 +1481,7 @@ impl ActorSet {
                 drew_any = true;
             }
             let light = &crate::lamps::lit(room_light, &lamps, o.world.transform_point3(m.center));
-            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, None) };
+            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, level_of(&m, &o.world)) };
         }
         // The loose objects: within their distance (a small one nearer) and the view.
         let loose = std::mem::take(&mut self.loose);
@@ -1495,7 +1504,7 @@ impl ActorSet {
                 drew_any = true;
             }
             let light = &crate::lamps::lit(room_light, &lamps, o.world.transform_point3(m.center));
-            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, None) };
+            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, level_of(&m, &o.world)) };
         }
         self.loose = loose;
         // The objects that move in place: posed by their clip, within their distance.
@@ -1538,7 +1547,7 @@ impl ActorSet {
                 drew_any = true;
             }
             let light = &crate::lamps::lit(room_light, &lamps, o.world.transform_point3(m.center));
-            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &pal, viewproj, &o.world, camera, light, None, None) };
+            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &pal, viewproj, &o.world, camera, light, None, level_of(&m, &o.world)) };
         }
         if let (Place::Interior(cell), false) = (place, lamps.is_empty()) {
             self.lamps.insert(cell, lamps);
@@ -1883,6 +1892,7 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
     let mut unlit = Vec::new();
     let mut skin = Vec::new();
     let mut file_index = Vec::new();
+    let mut levels = Vec::new();
     let mut file_batches: Vec<(Option<usize>, Alpha)> = Vec::new();
     for b in &f.batches {
         let alpha = match b.alpha & 0x0F {
@@ -1905,8 +1915,19 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
             _ => Alpha::Opaque,
         };
         let tex = tex_ids.get(b.texture as usize).copied().flatten();
-        if let Ok(p) = r.upload_actor(&b.vertices, &b.indices, tex, alpha) {
+        // The levels' indices behind the whole batch's own; one that is empty repeats the last.
+        let mut spans = [(0, b.indices.len() as i32); 4];
+        let mut all = std::borrow::Cow::Borrowed(&b.indices);
+        for (l, less) in f.levels.get(fi).into_iter().flatten().enumerate() {
+            spans[l + 1] = if less.is_empty() { spans[l] } else { (all.len() as u32, less.len() as i32) };
+            if !less.is_empty() {
+                all.to_mut().extend_from_slice(less);
+            }
+        }
+        if let Ok(mut p) = r.upload_actor(&b.vertices, &all, tex, alpha) {
+            p.index_count = b.indices.len() as i32;
             batches.push(p);
+            levels.push(spans);
             unlit.push(b.alpha & 0x10 != 0);
             skin.push(if b.alpha & 0x20 != 0 { 1 } else if b.alpha & 0x40 != 0 { 2 } else { 0 });
             file_index.push(fi);
@@ -1916,7 +1937,26 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
     let size = hi - lo;
     // The narrower horizontal dimension avoids counting arms or tails as body width.
     let body_size = ((size.z * 0.17).max(size.x.min(size.y) * 0.375), size.z);
-    ModelRt { palette: f.palette.iter().map(|&p| p as usize).collect(), batches, tex_ids: retained_tex, custom, file_index, unlit, skin, center: (lo + hi) * 0.5, radius: size.length() * 0.5, body_size, additive: f.batches.iter().any(|b| b.alpha & 0x0F == 3), file_batches }
+    ModelRt { palette: f.palette.iter().map(|&p| p as usize).collect(), batches, tex_ids: retained_tex, custom, file_index, levels, unlit, skin, center: (lo + hi) * 0.5, radius: size.length() * 0.5, body_size, additive: f.batches.iter().any(|b| b.alpha & 0x0F == 3), file_batches }
+}
+
+/// How far off a person or a thing may look for its distance, in pixels.
+const LOD_PIXELS: f32 = 1.5;
+/// Half the Vita's screen height, pixels.
+const SCREEN_HALF: f32 = 272.0;
+/// From this level on a face that moves is drawn by the model's own: its lips are a pixel.
+const STILL_FACE: usize = 2;
+
+/// The level of detail of a model around `center`, `radius` large and drawn `scale` times its
+/// size.
+fn level(viewproj: &Mat4, camera: Vec3, center: Vec3, radius: f32, scale: f32) -> usize {
+    // Pixels a unit takes up at distance 1: the projection's vertical scale (a scope's is larger).
+    let up = Vec3::new(viewproj.x_axis.y, viewproj.y_axis.y, viewproj.z_axis.y).length() * SCREEN_HALF;
+    level_at(center.distance(camera) - radius, up * scale)
+}
+
+fn level_at(away: f32, up: f32) -> usize {
+    (1..4).rev().find(|&l| away * LOD_PIXELS >= fmt::ACTOR_LOD_ERRORS[l] * up).unwrap_or(0)
 }
 
 /// Turns on the skinning attributes before the first skinned model of a pass.
@@ -1939,12 +1979,12 @@ unsafe fn finish(r: &mut Renderer) {
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_model(r: &mut Renderer, programs: &[(glow::Program, Uniforms); 2], m: &ModelRt, pal: &[f32], viewproj: &Mat4, world_m: &Mat4, camera: Vec3, light: &Lighting, tex_override: Option<glow::Texture>, face: Option<&[(usize, GpuPart)]>) -> u64 {
-    draw_model_skin(r, programs, m, pal, viewproj, world_m, camera, light, tex_override, &SkinLook::default(), face, [None; 2], None)
+unsafe fn draw_model(r: &mut Renderer, programs: &[(glow::Program, Uniforms); 2], m: &ModelRt, pal: &[f32], viewproj: &Mat4, world_m: &Mat4, camera: Vec3, light: &Lighting, tex_override: Option<glow::Texture>, level: usize) -> u64 {
+    draw_model_skin(r, programs, m, pal, viewproj, world_m, camera, light, tex_override, &SkinLook::default(), None, [None; 2], None, level)
 }
 
 /// The solid parts of a model into a shadow map (glass, glows and the like cast none).
-unsafe fn shadow_model(r: &mut Renderer, sh: &crate::shadows::Shadows, m: &ModelRt, cuts: Option<&CutSet>) {
+unsafe fn shadow_model(r: &mut Renderer, sh: &crate::shadows::Shadows, m: &ModelRt, cuts: Option<&CutSet>, level: usize) {
     use glow::HasContext;
     if m.additive {
         return;
@@ -1957,9 +1997,10 @@ unsafe fn shadow_model(r: &mut Renderer, sh: &crate::shadows::Shadows, m: &Model
         let tex = part.texture.map_or(r.textures.white(), |i| r.textures.get(i));
         r.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
         crate::bind_part(&r.gl, part);
-        r.gl.draw_elements(glow::TRIANGLES, part.index_count, part.index_type, 0);
+        let (first, count) = m.levels[k][level];
+        r.gl.draw_elements(glow::TRIANGLES, count, part.index_type, first as i32 * 2);
         r.stats.draws += 1;
-        r.stats.triangles += part.triangles() as u64;
+        r.stats.triangles += count as u64 / 3;
     }
 }
 
@@ -1974,70 +2015,75 @@ struct SkinLook {
 /// [`draw_model`] with the wearer's skins (body, hands: texture ids) on a worn model's skin
 /// batches.
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms); 2], m: &ModelRt, pal: &[f32], viewproj: &Mat4, world_m: &Mat4, camera: Vec3, light: &Lighting, tex_override: Option<glow::Texture>, look: &SkinLook, face: Option<&[(usize, GpuPart)]>, skins: [Option<usize>; 2], cut_set: Option<&CutSet>) -> u64 {
+unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms); 2], m: &ModelRt, pal: &[f32], viewproj: &Mat4, world_m: &Mat4, camera: Vec3, light: &Lighting, tex_override: Option<glow::Texture>, look: &SkinLook, face: Option<&[(usize, GpuPart)]>, skins: [Option<usize>; 2], cut_set: Option<&CutSet>, level: usize) -> u64 {
     use glow::HasContext;
     let mut tris = 0;
     let gl = &r.gl;
     // The batches to draw: the model's (with an actor's own copies where it has them, and
     // some left out), then the caps of what is gone.
-    let mut items: Vec<(&GpuPart, bool, u8)> = Vec::with_capacity(m.batches.len() + 2);
+    let face = face.filter(|_| level < STILL_FACE);
+    let mut items: Vec<(&GpuPart, bool, u8, (u32, i32))> = Vec::with_capacity(m.batches.len() + 2);
     for (k, part) in m.batches.iter().enumerate() {
         let fbi = m.file_index.get(k).copied();
         if cut_set.is_some_and(|c| fbi.is_some_and(|f| c.hide.contains(&f))) {
             continue;
         }
         // A speaking face's own copy of this batch, when it has one.
+        let shared = part;
         let part = face.and_then(|f| f.iter().find(|(fb, _)| Some(fb) == m.file_index.get(k))).map_or(part, |(_, p)| p);
         let part = cut_set.and_then(|c| c.parts.iter().find(|(fb, _)| Some(*fb) == fbi)).map_or(part, |(_, p)| p);
-        items.push((part, m.unlit.get(k).copied().unwrap_or(false), m.skin.get(k).copied().unwrap_or(0)));
+        // A copy of its own has the whole batch only.
+        let span = if std::ptr::eq(part, shared) { m.levels[k][level] } else { (0, part.index_count) };
+        items.push((part, m.unlit.get(k).copied().unwrap_or(false), m.skin.get(k).copied().unwrap_or(0), span));
     }
     if let Some(c) = cut_set {
         for (fb, p) in &c.parts {
             if !m.file_index.contains(fb) {
-                items.push((p, false, 0));
+                items.push((p, false, 0, (0, p.index_count)));
             }
         }
     }
-    for (part, unlit, skin_kind) in items {
+    // What is the same for every batch is given to each program once (a vitaGL draw copies all
+    // the uniforms of a stage anew when one of them was set: the bones alone are 3 KiB).
+    let mut given = [None; 2];
+    let mut current = None;
+    for (part, unlit, skin_kind, (first, count)) in items {
         let cut = matches!(part.alpha, Alpha::Test(_));
         let (program, u) = &programs[cut as usize];
-        gl.use_program(Some(*program));
-        gl.uniform_matrix_4_f32_slice(u.viewproj.as_ref(), false, &viewproj.to_cols_array());
-        gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &world_m.to_cols_array());
-        gl.uniform_3_f32(u.camera.as_ref(), camera.x, camera.y, camera.z);
-        gl.uniform_3_f32(u.sun_dir.as_ref(), light.sun_dir.x, light.sun_dir.y, light.sun_dir.z);
-        // An unlit batch shows its texture as it is: no sun, full ambient.
-        if unlit {
-            gl.uniform_3_f32(u.sun_col.as_ref(), 0.0, 0.0, 0.0);
-            gl.uniform_3_f32(u.ambient.as_ref(), 1.0, 1.0, 1.0);
-        } else {
-            gl.uniform_3_f32(u.sun_col.as_ref(), light.sun_col.x, light.sun_col.y, light.sun_col.z);
-            gl.uniform_3_f32(u.ambient.as_ref(), light.ambient.x, light.ambient.y, light.ambient.z);
+        if current != Some(cut) {
+            gl.use_program(Some(*program));
+            current = Some(cut);
         }
         // What is added to the picture fades to nothing in the fog, and takes no part of the
         // grade's offset, which the picture already has.
         let adds = m.additive || part.alpha == Alpha::Add;
-        let (fog, grade) = if adds { (Vec3::ZERO, crate::grade_of_added(&light.grade)) } else { (light.fog_col, light.grade) };
-        gl.uniform_3_f32(u.fog_col.as_ref(), fog.x, fog.y, fog.z);
-        gl.uniform_1_f32(u.fog_near.as_ref(), light.fog_near);
-        gl.uniform_1_f32(u.fog_far.as_ref(), light.fog_far);
-        crate::set_haze(gl, &u.haze, light);
-        gl.uniform_1_i32(u.tex.as_ref(), 0);
-        crate::set_grade(gl, &u.grade, &grade);
-        crate::set_point(gl, &u.point, &u.point_col, light);
-        gl.uniform_4_f32_slice(u.pal.as_ref(), pal);
-        match &look.glow {
-            Some((mask, c)) => {
-                gl.uniform_4_f32(u.hl.as_ref(), mask[0], mask[1], mask[2], mask[3]);
-                gl.uniform_4_f32(u.hlcol.as_ref(), c[0], c[1], c[2], c[3]);
-            }
-            None => {
-                gl.uniform_4_f32(u.hl.as_ref(), 0.0, 0.0, 0.0, 0.0);
-                gl.uniform_4_f32(u.hlcol.as_ref(), 0.0, 0.0, 0.0, 0.0);
-            }
+        if given[cut as usize] != Some((unlit, adds)) {
+            // An unlit batch shows its texture as it is: no sun, full ambient.
+            let (sun, ambient) = if unlit { (Vec3::ZERO, Vec3::ONE) } else { (light.sun_col, light.ambient) };
+            gl.uniform_3_f32(u.sun_col.as_ref(), sun.x, sun.y, sun.z);
+            gl.uniform_3_f32(u.ambient.as_ref(), ambient.x, ambient.y, ambient.z);
+            let (fog, grade) = if adds { (Vec3::ZERO, crate::grade_of_added(&light.grade)) } else { (light.fog_col, light.grade) };
+            gl.uniform_3_f32(u.fog_col.as_ref(), fog.x, fog.y, fog.z);
+            crate::set_grade(gl, &u.grade, &grade);
         }
-        let tint = look.tint.map_or([0.0; 4], |c| [c[0], c[1], c[2], 1.0]);
-        gl.uniform_4_f32(u.skin_tint.as_ref(), tint[0], tint[1], tint[2], tint[3]);
+        if given[cut as usize].replace((unlit, adds)).is_none() {
+            gl.uniform_matrix_4_f32_slice(u.viewproj.as_ref(), false, &viewproj.to_cols_array());
+            gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &world_m.to_cols_array());
+            gl.uniform_3_f32(u.camera.as_ref(), camera.x, camera.y, camera.z);
+            gl.uniform_3_f32(u.sun_dir.as_ref(), light.sun_dir.x, light.sun_dir.y, light.sun_dir.z);
+            gl.uniform_1_f32(u.fog_near.as_ref(), light.fog_near);
+            gl.uniform_1_f32(u.fog_far.as_ref(), light.fog_far);
+            crate::set_haze(gl, &u.haze, light);
+            gl.uniform_1_i32(u.tex.as_ref(), 0);
+            crate::set_point(gl, &u.point, &u.point_col, light);
+            gl.uniform_4_f32_slice(u.pal.as_ref(), pal);
+            gl.uniform_1_f32(u.tex_alpha.as_ref(), 1.0);
+            let (mask, c) = look.glow.unwrap_or_default();
+            gl.uniform_4_f32(u.hl.as_ref(), mask[0], mask[1], mask[2], mask[3]);
+            gl.uniform_4_f32(u.hlcol.as_ref(), c[0], c[1], c[2], c[3]);
+            let tint = look.tint.map_or([0.0; 4], |c| [c[0], c[1], c[2], 1.0]);
+            gl.uniform_4_f32(u.skin_tint.as_ref(), tint[0], tint[1], tint[2], tint[3]);
+        }
         let alpha_ref = match part.alpha {
             Alpha::Test(t) => t as f32 / 255.0,
             _ => -1.0,
@@ -2046,7 +2092,6 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         gl.uniform_1_f32(u.opacity.as_ref(), opacity);
         // A cut-out's edge where it was, the alpha being lowered with the rest.
         gl.uniform_1_f32(u.alpha_ref.as_ref(), if alpha_ref > 0.0 { alpha_ref * opacity } else { alpha_ref });
-        gl.uniform_1_f32(u.tex_alpha.as_ref(), 1.0);
         if opacity < 1.0 && !part.alpha.blended() {
             // See-through by script: blended over what is behind, leaving the depth as it
             // was (its own far side shows through, as a hologram's does).
@@ -2072,10 +2117,10 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         let tex = tex_override.unwrap_or_else(|| own.or(part.texture).map_or(r.textures.white(), |i| r.textures.get(i)));
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
         crate::bind_part(gl, part);
-        gl.draw_elements(glow::TRIANGLES, part.index_count, part.index_type, 0);
+        gl.draw_elements(glow::TRIANGLES, count, part.index_type, first as i32 * 2);
         r.stats.draws += 1;
-        r.stats.triangles += part.triangles() as u64;
-        tris += part.triangles() as u64;
+        r.stats.triangles += count as u64 / 3;
+        tris += count as u64 / 3;
     }
     tris
 }
@@ -2125,7 +2170,7 @@ impl ViewModel {
             r.gl.depth_mask(true);
             r.gl.clear(glow::DEPTH_BUFFER_BIT);
             begin(r);
-            draw_model(r, &self.programs, &self.model, &ONE_BONE, viewproj, world_m, camera, light, None, None);
+            draw_model(r, &self.programs, &self.model, &ONE_BONE, viewproj, world_m, camera, light, None, 0);
             finish(r);
         }
     }
@@ -2218,7 +2263,7 @@ impl PosedView {
                 r.gl.clear(glow::DEPTH_BUFFER_BIT);
             }
             begin(r);
-            draw_model(r, &self.programs, &self.model, &pal, viewproj, world_m, camera, light, None, None);
+            draw_model(r, &self.programs, &self.model, &pal, viewproj, world_m, camera, light, None, 0);
             finish(r);
         }
     }
@@ -2332,6 +2377,17 @@ mod tests {
         }
         let q = m.floor();
         q - 2.0 * (q * 0.5_f32).floor()
+    }
+
+    #[test]
+    fn people_lose_detail_with_distance_and_not_in_a_scope() {
+        // As the game sees: 75 degrees across, about 0.5 pixel a unit at 1300 units.
+        let up = 272.0 / (75f32.to_radians() * 0.5).tan() * (960.0 / 544.0);
+        let at = |d: f32, zoom: f32| level_at(d, up * zoom);
+        assert_eq!([at(-20.0, 1.0), at(90.0, 1.0), at(200.0, 1.0), at(600.0, 1.0), at(2000.0, 1.0)], [0, 0, 1, 2, 3]);
+        assert_eq!(at(600.0, 8.0), 0);
+        // In step: a nearer one never has less.
+        assert!((0..3000).map(|d| at(d as f32, 1.0)).is_sorted());
     }
 
     #[test]

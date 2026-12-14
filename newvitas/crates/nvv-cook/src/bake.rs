@@ -253,7 +253,7 @@ impl Builder {
 /// The separate shapes of a batch (a beam, a post, a wall), told by the corners they share.
 /// Simplifying flattens or drops a thin one, however long, as soon as it is thinner than the
 /// error allowed: a rail vanished from between its posts. A shape is kept whole instead.
-struct Shapes {
+pub(crate) struct Shapes {
     /// Each vertex's shape.
     of: Vec<u32>,
 }
@@ -274,7 +274,7 @@ impl Shapes {
     const SHORTER: f32 = 1.5;
     const SURFACE_LEFT: f32 = 0.75;
 
-    fn new(indices: &[u32], positions: &[[f32; 3]]) -> Shapes {
+    pub(crate) fn new(indices: &[u32], positions: &[[f32; 3]]) -> Shapes {
         let mut of: Vec<u32> = (0..positions.len() as u32).collect();
         fn root(of: &mut [u32], mut i: u32) -> u32 {
             while of[i as usize] != i {
@@ -321,7 +321,7 @@ impl Shapes {
     }
 
     /// `less`, made from `from`, with the shapes it spoiled as they are in `from`.
-    fn keep_whole(&self, from: &[u32], less: Vec<u32>, positions: &[[f32; 3]], error: f32) -> Vec<u32> {
+    pub(crate) fn keep_whole(&self, from: &[u32], less: Vec<u32>, positions: &[[f32; 3]], error: f32) -> Vec<u32> {
         let (was, now) = (self.sizes(from, positions), self.sizes(&less, positions));
         let spoiled: HashSet<u32> = was
             .iter()

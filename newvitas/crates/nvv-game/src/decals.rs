@@ -65,6 +65,7 @@ pub fn quad_model(texture: &str, quad: u8) -> ModelFile {
         pack_vertex(&mut vertices, [x, y, 0.0], [0.0, 0.0, 1.0], [u0 + u * 0.5, v0 + v * 0.5], [255, 255, 255, 255], [0; 4], [1.0, 0.0, 0.0, 0.0]);
     }
     ModelFile {
+        levels: Vec::new(),
         palette: vec![0],
         textures: vec![texture.to_string()],
         batches: vec![ActorBatch { texture: 0, alpha: 2, alpha_ref: 0, vertices, indices: vec![0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2] }],

@@ -461,7 +461,7 @@ mod tests {
         let body = ActorBatch { texture: 0, alpha: 0, alpha_ref: 0, vertices: verts.clone(), indices: vec![0, 1, 2, 3, 4, 5, 6, 7, 8] };
         let torso_cap = ActorBatch { texture: 0, alpha: 1 | ALPHA_CAP, alpha_ref: 127, vertices: verts.clone(), indices: vec![0, 1, 2] };
         let section_cap = ActorBatch { texture: 0, alpha: 1 | ALPHA_CAP, alpha_ref: 127, vertices: verts, indices: vec![3, 4, 5] };
-        let m = ModelFile { palette: vec![0, 1], textures: vec!["t.dds".into()], batches: vec![body, torso_cap, section_cap], min: [0.0; 3], max: [8.0, 0.0, 0.0] };
+        let m = ModelFile { levels: Vec::new(), palette: vec![0, 1], textures: vec!["t.dds".into()], batches: vec![body, torso_cap, section_cap], min: [0.0; 3], max: [8.0, 0.0, 0.0] };
         // Left leg is location 7: its triangle 7, its stump 7000, the torso 0.
         let parts = PartsFile { batches: vec![vec![0, 7, 7000], vec![207], vec![107]] };
         (m, parts)

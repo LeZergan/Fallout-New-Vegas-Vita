@@ -455,6 +455,11 @@ pub fn write_folder(dir: &Path, out: &Path, stem: &str) -> io::Result<Made> {
 /// As [`write_folder`], merging with any existing `<stem>.idx` in `out` and removing packed
 /// loose hash-named files in `dir` when `clean_loose` is true (non-hash files are untouched).
 pub fn write_folder_clean(dir: &Path, out: &Path, stem: &str, clean_loose: bool) -> io::Result<Made> {
+    write_folder_as(dir, out, stem, clean_loose, None)
+}
+
+/// As [`write_folder_clean`], each file stored as `convert` makes it (None: as it is).
+pub fn write_folder_as(dir: &Path, out: &Path, stem: &str, clean_loose: bool, convert: Option<Convert>) -> io::Result<Made> {
     evict_cached_pack(dir);
     let mut files: Vec<(u64, PathBuf, u64)> = Vec::new();
     if dir.is_dir() {
@@ -469,7 +474,7 @@ pub fn write_folder_clean(dir: &Path, out: &Path, stem: &str, clean_loose: bool)
         }
     }
     std::fs::create_dir_all(out)?;
-    let made = write_files(out, stem, true, files, clean_loose, &HashMap::new(), None)?;
+    let made = write_files(out, stem, true, files, clean_loose, &HashMap::new(), convert)?;
     evict_cached_pack(dir);
     Ok(made)
 }
@@ -518,7 +523,7 @@ enum Source {
 }
 
 /// What the file of a key is stored as in a pack (None: as it is).
-pub(crate) type Convert<'a> = &'a (dyn Fn(u64, &[u8]) -> Option<Vec<u8>> + Sync);
+pub type Convert<'a> = &'a (dyn Fn(u64, &[u8]) -> Option<Vec<u8>> + Sync);
 
 /// Packs `loose_files` (key, path, length) and what the pack has already, in `order` (the rest
 /// after it, as it lay), each stored as `convert` makes it.

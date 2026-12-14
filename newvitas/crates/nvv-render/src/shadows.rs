@@ -23,7 +23,7 @@ pub fn most(indoors: bool) -> usize {
 /// The maps made: for the most there ever are.
 const MAPS: usize = 4;
 /// A map's side, texels (`iShadowMapResolution`).
-const SIZE: i32 = 256;
+pub(crate) const SIZE: i32 = 256;
 /// The surface is drawn this share nearer the eye than it is (same place on the screen): over
 /// the world's own surface, which the collision follows only roughly.
 const NEARER: f32 = 0.012;

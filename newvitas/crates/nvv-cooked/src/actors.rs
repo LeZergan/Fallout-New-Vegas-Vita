@@ -15,6 +15,8 @@ use std::io;
 
 pub const ACTOR_DIR: &str = "actors";
 pub const VERTEX_BYTES: usize = 36;
+/// How far a batch's shorter index lists may lie off it, in units ([`ModelFile::levels`]).
+pub const ACTOR_LOD_ERRORS: [f32; 4] = [0.0, 0.3, 0.9, 2.5];
 /// Palette slots per model at most (uniforms of the skinning shader).
 pub const MAX_PALETTE: usize = 64;
 
@@ -58,6 +60,10 @@ pub struct ModelFile {
     pub palette: Vec<u16>,
     pub textures: Vec<String>,
     pub batches: Vec<ActorBatch>,
+    /// Each batch's shorter index lists, by [`ACTOR_LOD_ERRORS`] past the first; an empty one
+    /// repeats the one before. No entries: a model without levels. They lie after the batches,
+    /// where a reader that does not know them stops.
+    pub levels: Vec<[Vec<u16>; 3]>,
     /// Bounds in the skeleton's bind space.
     pub min: [f32; 3],
     pub max: [f32; 3],
@@ -262,6 +268,12 @@ impl ModelFile {
                 w_u16(&mut w, i);
             }
         }
+        for l in self.levels.iter().flatten() {
+            w_u32(&mut w, l.len() as u32);
+            runs.extend([(w.len() - at, 0), (l.len() * 2, crate::codec::INDICES)]);
+            at = w.len() + l.len() * 2;
+            l.iter().for_each(|&i| w_u16(&mut w, i));
+        }
         crate::codec::pack_runs(&w, &runs)
     }
 
@@ -297,6 +309,19 @@ impl ModelFile {
                 indices.push(r.u16()?);
             }
             m.batches.push(ActorBatch { texture, alpha, alpha_ref, vertices, indices });
+        }
+        if !r.0.is_empty() {
+            for b in &m.batches {
+                let mut levels: [Vec<u16>; 3] = Default::default();
+                for l in &mut levels {
+                    let n = r.u32()? as usize;
+                    *l = r.bytes(n.saturating_mul(2))?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    if l.iter().any(|&i| i as usize >= b.vertices.len() / VERTEX_BYTES) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "actor model: a level past its vertices"));
+                    }
+                }
+                m.levels.push(levels);
+            }
         }
         Ok(m)
     }
@@ -458,8 +483,11 @@ mod tests {
             batches: vec![ActorBatch { texture: 0, alpha: 1, alpha_ref: 128, vertices: v, indices: vec![0, 0, 0] }],
             min: [0.0; 3],
             max: [1.0; 3],
+            ..Default::default()
         };
         assert_eq!(ModelFile::from_bytes(&m.to_packed()).unwrap(), m);
+        let with = ModelFile { levels: vec![[vec![0, 0, 0], Vec::new(), vec![0, 0, 0]]], ..m.clone() };
+        assert_eq!(ModelFile::from_bytes(&with.to_packed()).unwrap(), with);
         let a = AnimFile { fps: 15.0, bones: vec![1], frames: vec![vec![Pose::IDENTITY], vec![Pose::IDENTITY]] };
         assert_eq!(AnimFile::from_bytes(&a.to_packed()).unwrap(), a);
         let p = Placed {

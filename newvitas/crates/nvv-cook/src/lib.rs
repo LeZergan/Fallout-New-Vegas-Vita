@@ -4,6 +4,7 @@
 pub mod bake;
 pub mod cutout;
 pub mod dxt;
+pub mod people;
 pub mod relief;
 pub mod shared;
 pub mod collision;
