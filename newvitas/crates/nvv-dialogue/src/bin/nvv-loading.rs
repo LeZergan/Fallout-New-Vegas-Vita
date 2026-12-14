@@ -548,6 +548,18 @@ fn main() {
         }
     }
     println!("HUD, pause, wait, item menu, compass V.A.T.S. and radiation pictures: {pictures} of 33");
+    // The Pip-Boy menu's background and the Status page's Vault Boy, into <cooked>/ui/.
+    let mut pip_pictures = 0;
+    for (name, src) in nvv_game::pipboy::PICTURES {
+        match vfs.read(src) {
+            Some(Ok(bytes)) => {
+                std::fs::write(std::path::PathBuf::from(&args[1]).join("ui").join(format!("{name}.dds")), &bytes).expect("Pip-Boy picture");
+                pip_pictures += 1;
+            }
+            _ => println!("  missing: {src}"),
+        }
+    }
+    println!("Pip-Boy pictures: {pip_pictures} of {}", nvv_game::pipboy::PICTURES.len());
     // The Pip-Boy map's pictures (NVForever pipboy.md §5.3): a marker type's icon and its
     // inverted form (under the highlight box), the undiscovered one, the player's arrow and
     // the highlight box's dot, into <cooked>/ui/map/ as `icon_<type>.dds`,
