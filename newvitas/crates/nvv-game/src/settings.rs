@@ -4,13 +4,19 @@
 
 use nvv_audio::Volume;
 
-pub const ROWS: [Row; 25] = [
+pub const ROWS: [Row; 31] = [
     Row::Difficulty, Row::Hardcore, Row::TrueIronSights, Row::SaveOnTravel, Row::SaveOnWait, Row::SaveOnRest,
     Row::Brightness, Row::HudColor, Row::PipColor, Row::PipText, Row::HudOpacity, Row::Crosshair, Row::Subtitles, Row::DialogueSubtitles,
     Row::Volume(Volume::Master), Row::Volume(Volume::Effects), Row::Volume(Volume::Footsteps),
     Row::Volume(Volume::Voice), Row::Volume(Volume::Music), Row::Volume(Volume::Radio),
     Row::Look, Row::InvertY, Row::Gyro, Row::FreeBody, Row::Ds4,
+    Row::Bind(0), Row::Bind(1), Row::Bind(2), Row::Bind(3), Row::Bind(4), Row::Bind(5),
 ];
+
+/// The buttons the Controls page binds (the original's Controls menu binds its actions to
+/// keys and buttons; here each of these buttons does what another does): name and pad bit.
+/// START, SELECT and the D-pad keep theirs, so that the menus are always in reach.
+pub const BINDABLE: [(&str, u32); 6] = [("CROSS", 0x4000), ("CIRCLE", 0x2000), ("SQUARE", 0x8000), ("TRIANGLE", 0x1000), ("L", 0x100), ("R", 0x200)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -47,6 +53,8 @@ pub enum Row {
     /// A DualShock 4 (or 3) through a Bluetooth plugin (ds34vita, ds4vita): its L1/R1,
     /// L3/R3 read, and the pad's ports 0 and 1 both read.
     Ds4,
+    /// What button [`BINDABLE`]`[k]` does: another's.
+    Bind(u8),
     Brightness,
     HudColor,
     PipColor,
@@ -68,7 +76,7 @@ impl Row {
             Row::Difficulty | Row::Hardcore | Row::TrueIronSights | Row::SaveOnTravel | Row::SaveOnWait | Row::SaveOnRest => Group::Gameplay,
             Row::Brightness | Row::HudColor | Row::PipColor | Row::PipText | Row::HudOpacity | Row::Crosshair | Row::Subtitles | Row::DialogueSubtitles => Group::Display,
             Row::Volume(_) => Group::Audio,
-            Row::Look | Row::InvertY | Row::Gyro | Row::FreeBody | Row::Ds4 => Group::Controls,
+            Row::Look | Row::InvertY | Row::Gyro | Row::FreeBody | Row::Ds4 | Row::Bind(_) => Group::Controls,
         }
     }
 
@@ -82,6 +90,7 @@ impl Row {
             Row::Gyro => "Gyro Aiming",
             Row::FreeBody => "360 Movement",
             Row::Ds4 => "DualShock 4 Controller",
+            Row::Bind(k) => ["CROSS Button", "CIRCLE Button", "SQUARE Button", "TRIANGLE Button", "L Button", "R Button"][k as usize % BINDABLE.len()],
             Row::Brightness => "Brightness",
             Row::HudColor => "HUD Color",
             Row::PipColor => "Pip-Boy Color",
@@ -102,6 +111,8 @@ const VOLUMES: [(&str, &str); Volume::ALL.len()] = [
     ("volume_master", "Master"), ("volume_effects", "Effects"), ("volume_footsteps", "Footsteps"),
     ("volume_voice", "Voice"), ("volume_music", "Music"), ("volume_radio", "Radio"),
 ];
+
+const BIND_KEYS: [&str; 6] = ["bind_cross", "bind_circle", "bind_square", "bind_triangle", "bind_l", "bind_r"];
 
 /// The sizes of the Pip-Boy's lists: name and share of the full size.
 pub const PIP_TEXTS: [(&str, f32); 3] = [("Large", 1.0), ("Medium", 0.8), ("Small", 0.65)];
@@ -148,6 +159,8 @@ pub struct Settings {
     pub save_on_wait: bool,
     pub save_on_rest: bool,
     volumes: [u8; Volume::ALL.len()],
+    /// [`Row::Bind`]: button `k` of [`BINDABLE`] does what button `binds[k]` does.
+    pub binds: [u8; 6],
 }
 
 impl Default for Settings {
@@ -156,11 +169,19 @@ impl Default for Settings {
             difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, free_body: false, ds4: false, brightness: 5, hud_color: 0, pip_color: None, pip_text: 0,
             hud_opacity: 100, crosshair: true, subtitles: true, dialogue_subtitles: true,
             save_on_travel: true, save_on_wait: true, save_on_rest: true, volumes: [100; Volume::ALL.len()],
+            binds: [0, 1, 2, 3, 4, 5],
         }
     }
 }
 
 impl Settings {
+    /// The pad's buttons as the bindings make them: each bindable button pressed sets the
+    /// bit of the one it is bound to.
+    pub fn remap(&self, buttons: u32) -> u32 {
+        let all = BINDABLE.iter().fold(0, |a, b| a | b.1);
+        BINDABLE.iter().zip(self.binds).filter(|((_, bit), _)| buttons & bit != 0).fold(buttons & !all, |a, (_, to)| a | BINDABLE[to as usize % BINDABLE.len()].1)
+    }
+
     /// The right stick's turn rate against the old one (5 is 1).
     pub fn look_scale(&self) -> f32 {
         0.4 + 0.12 * self.look.clamp(1, 10) as f32
@@ -208,6 +229,7 @@ impl Settings {
             Row::FreeBody => on(self.free_body),
             Row::PipText => PIP_TEXTS[self.pip_text as usize % PIP_TEXTS.len()].0.to_string(),
             Row::Ds4 => on(self.ds4),
+            Row::Bind(k) => BINDABLE[self.binds[k as usize % 6] as usize % BINDABLE.len()].0.to_string(),
             Row::Brightness => self.brightness.to_string(),
             Row::HudColor => HUD_COLORS[self.hud_color as usize % HUD_COLORS.len()].0.to_string(),
             Row::PipColor => HUD_COLORS[self.pip_index()].0.to_string(),
@@ -234,6 +256,10 @@ impl Settings {
             Row::FreeBody => self.free_body = !self.free_body,
             Row::PipText => self.pip_text = (self.pip_text as i32 + by).rem_euclid(PIP_TEXTS.len() as i32) as u8,
             Row::Ds4 => self.ds4 = !self.ds4,
+            Row::Bind(k) => {
+                let b = &mut self.binds[k as usize % 6];
+                *b = (*b as i32 + by).rem_euclid(BINDABLE.len() as i32) as u8;
+            }
             Row::Brightness => self.brightness = (self.brightness as i32 + by).clamp(1, 10) as u8,
             Row::HudColor => self.hud_color = (self.hud_color as i32 + by).rem_euclid(HUD_COLORS.len() as i32) as u8,
             Row::PipColor => self.pip_color = Some((self.pip_index() as i32 + by).rem_euclid(HUD_COLORS.len() as i32) as u8),
@@ -272,6 +298,7 @@ impl Settings {
         ]
         .into_iter()
         .chain(VOLUMES.into_iter().zip(self.volumes).map(|((key, _), value)| (key, value)))
+        .chain(BIND_KEYS.into_iter().zip(self.binds))
         .map(|(k, v)| format!("{k} {v}"))
         .collect::<Vec<_>>()
         .join("\n")
@@ -306,6 +333,8 @@ impl Settings {
                 (key, Some(n)) => {
                     if let Some(index) = VOLUMES.iter().position(|(name, _)| *name == key) {
                         s.volumes[index] = n.min(100);
+                    } else if let Some(index) = BIND_KEYS.iter().position(|name| *name == key) {
+                        s.binds[index] = n % BINDABLE.len() as u8;
                     }
                 }
                 _ => {}
@@ -326,6 +355,22 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bindings_swap_buttons_and_are_kept() {
+        let mut s = Settings::default();
+        assert_eq!(s.remap(0x4000 | 0x10 | 0x8), 0x4000 | 0x10 | 0x8, "as they are by default");
+        // CROSS does TRIANGLE's, TRIANGLE does CROSS's.
+        s.step(Row::Bind(0), 3);
+        s.step(Row::Bind(3), -3);
+        assert_eq!(s.remap(0x4000), 0x1000);
+        assert_eq!(s.remap(0x1000 | 0x8), 0x4000 | 0x8, "START keeps its own");
+        assert_eq!(s.remap(0x4000 | 0x1000), 0x4000 | 0x1000);
+        assert_eq!(s.value(Row::Bind(0), false), "TRIANGLE");
+        let back = Settings::read(&s.write());
+        assert_eq!(back.binds, s.binds);
+        assert_eq!(Settings::read("").binds, [0, 1, 2, 3, 4, 5]);
+    }
 
     #[test]
     fn settings_round_trip_and_step() {

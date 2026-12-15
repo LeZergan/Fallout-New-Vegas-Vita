@@ -2149,7 +2149,8 @@ impl World {
         if (0..4).any(|k| (after[k] - before[k]).abs() > 1.0) {
             crate::info!("Sticks: rest at {:.0}, {:.0} (left) and {:.0}, {:.0} (right)", after[0], after[1], after[2], after[3]);
         }
-        let pad = &sys::SceCtrlData { time_stamp: pad.time_stamp, buttons: pad.buttons, lx, ly, rx, ry, pressure: pad.pressure, reserved: pad.reserved };
+        // Settings > Controls: the buttons as bound.
+        let pad = &sys::SceCtrlData { time_stamp: pad.time_stamp, buttons: self.settings.remap(pad.buttons), lx, ly, rx, ry, pressure: pad.pressure, reserved: pad.reserved };
         self.race_stick = (rx, ry);
         let pressed = pad.buttons & !self.held;
         self.held = pad.buttons;
