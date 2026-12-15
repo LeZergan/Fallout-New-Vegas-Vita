@@ -820,6 +820,10 @@ pub struct World {
     footsteps: nvv_game::footsteps::Footsteps,
     breath: fnv_game::breath::Breath,
     drowning_damage: f32,
+    /// The top of the player's fall while in the air (the feet's), and where the last
+    /// step ended (a step that starts far from it was a placement, not a fall).
+    fall_top: Option<f32>,
+    fall_last: Option<Vec3>,
     pipboy: nvv_game::pipboy::PipBoy,
     /// The navmesh around the player, for the creatures' ways.
     nav: nvv_game::nav::NavWorld,
@@ -1869,6 +1873,8 @@ pub fn load() -> Option<World> {
         footsteps: Default::default(),
         breath: fnv_game::breath::Breath { left: 0.0, under: false },
         drowning_damage: 0.0,
+        fall_top: None,
+        fall_last: None,
         pipboy: {
             let mut p = nvv_game::pipboy::PipBoy::new(&load_markers());
             let worlds = nvv_cooked::worlds::load(Path::new(config::cooked_dir()));
@@ -3016,6 +3022,7 @@ impl World {
             } else {
                 self.body.vel = Vec3::ZERO;
             }
+            self.step_fall(before, forward);
             self.loose_solids = solids;
             self.loose_walls = walls;
             // A guard: fallen far below where the player came in (through a gap in an
@@ -10815,6 +10822,35 @@ impl World {
     fn waiting_for_saved_game(&self) -> bool {
         self.game_choice == Some(true)
             && matches!(self.game, crate::gamelayer::GameLayer::Loading { .. } | crate::gamelayer::GameLayer::Ready(..))
+    }
+
+    /// Fall damage (Actor::Move @fnv 0x008a62b0, `GameLayer::player_fell`): the height from
+    /// the top of the fall (the feet's) to where they land; a fall into water forgets it,
+    /// and a placement (a teleport, a load, a door) starts it again from where the player
+    /// was put [NVForever falls.rs: 50 units off the last step's end].
+    fn step_fall(&mut self, before: Vec3, forward: Vec3) {
+        let placed = self.fall_last.is_none_or(|p| p.distance(before) > 50.0);
+        self.fall_last = Some(self.body.pos);
+        if placed {
+            self.fall_top = None;
+        }
+        if self.body.swimming {
+            self.fall_top = None;
+            return;
+        }
+        if !self.body.on_ground {
+            let top = self.fall_top.unwrap_or(before.z).max(before.z).max(self.body.pos.z);
+            self.fall_top = Some(top);
+            return;
+        }
+        let Some(top) = self.fall_top.take() else { return };
+        let height = top - self.body.pos.z;
+        let rolls = [self.roll(), self.roll()];
+        if let Some(hit) = self.game.player_fell(height, rolls) {
+            crate::info!("Fall: {height:.0} units, {:.1} health, legs hurt {:?}, {} landing", hit.damage, hit.legs, if hit.heavy { "heavy" } else { "light" });
+            let sound = crate::gamecombat::HARD_LANDING_SOUNDS[if hit.heavy { 0 } else { 1 }];
+            self.sound.scripted(sound, None, self.body.pos, forward);
+        }
     }
 
     fn step_breath(&mut self, under: bool, dt: f32) {

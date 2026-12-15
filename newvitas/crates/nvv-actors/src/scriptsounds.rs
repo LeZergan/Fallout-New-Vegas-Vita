@@ -16,9 +16,12 @@ pub const GEIGER: [&str; 3] = ["UIPipBoyRadiationA", "UIPipBoyRadiationB", "UIPi
 /// V.A.T.S. [NVForever vats-mode.md §18.2]; the player's getting on and off furniture
 /// (the sounds the clips' text keys name, `actors/player_furniture.txt`); the death's
 /// sting (MUSDeath, `fx\mus\mus_death.wav`, the SOUN the default objects' death music
-/// falls back to: NVForever default-objects.md, the DOBJ's file is not shipped).
-pub const OWN: [&str; 14] = [
+/// falls back to: NVForever default-objects.md, the DOBJ's file is not shipped); the hard
+/// landing of a damaging fall (Actor::Move @fnv 0x008a62b0).
+pub const OWN: [&str; 16] = [
     "MUSDeath",
+    "FSTLandHardHeavy",
+    "FSTLandHardLight",
     "MUSMysteriousStrangerA01",
     "MUSMysteriousStrangerA02",
     "NPCHumanBedEnter",

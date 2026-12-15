@@ -444,6 +444,20 @@ fn part_info_in(data: Option<&fnv_combat::data::BodyPartData>, part: &str) -> Pa
     }
 }
 
+/// What a fall did to the player ([`GameLayer::player_fell`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FallHit {
+    pub damage: f32,
+    /// The left and the right leg hurt.
+    pub legs: [bool; 2],
+    /// The hard landing's sound: `FSTLandHardHeavy` (else `FSTLandHardLight`).
+    pub heavy: bool,
+}
+
+/// SOUN `FSTLandHardHeavy` and `FSTLandHardLight` [NVForever falls.rs: FalloutNV.esm
+/// 0x0005A725 and 0x0005A724].
+pub const HARD_LANDING_SOUNDS: [u32; 2] = [0x0005_A725, 0x0005_A724];
+
 /// The player's current movement, encumbrance, and crippled-limb state.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerMobility {
@@ -1572,6 +1586,49 @@ impl GameLayer {
     /// The game's VATS hit settings, when the rules are in.
     pub fn vats_hit_tuning(&self) -> Option<fnv_combat::vats::HitTuning> {
         Some(data()?.rules.vats_hit)
+    }
+
+    /// The player landed on land after falling `height` units (the feet's highest point to
+    /// where they landed): Actor::Move @fnv 0x008a62b0. Above `fJumpFallHeightMin` it costs
+    /// `fJumpFallHeightMult` × (height − min)^`fJumpFallHeightExponent` health; each leg, at
+    /// `iFallLegDamageChance` percent (50, the exe's default), loses `fFallLegDamageMult` of
+    /// it in condition points; the landing sound is the heavy one above
+    /// `fHardLandingDamageThreshold`. The exe defaults no plugin sets: the factor 0.0252 and
+    /// the leg share 0.5 [NVForever falls.rs, fitted to captures of the original]; with no
+    /// threshold, the heavy sound in heavy armour [NVForever falls.rs]. God mode spares the
+    /// health (`Game::hit`) and the legs. `leg_rolls` are uniform in [0, 1).
+    pub fn player_fell(&mut self, height: f32, leg_rolls: [f32; 2]) -> Option<FallHit> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let p = FormId::PLAYER_REF;
+        let w = &g.world;
+        let min = w.setting_f32("fJumpFallHeightMin").unwrap_or(600.0);
+        let exponent = w.setting_f32("fJumpFallHeightExponent").unwrap_or(1.65);
+        let mult = w.setting_f32("fJumpFallHeightMult").unwrap_or(0.0252);
+        if height <= min {
+            return None;
+        }
+        let damage = mult * (height - min).powf(exponent);
+        if !(damage > 0.0) {
+            return None;
+        }
+        let heavy = match w.setting_f32("fHardLandingDamageThreshold") {
+            Some(t) => damage > t,
+            None => fnv_game::combat::worn_armor_class(w, p) == fnv_sim::forms::ArmorClass::Heavy,
+        };
+        let leg_share = w.setting_f32("fFallLegDamageMult").unwrap_or(0.5);
+        let chance = w.setting_f32("iFallLegDamageChance").unwrap_or(50.0);
+        let spared = g.toggles.god_mode || g.immortal_mode() > 0;
+        g.hit(p, damage as f64, fnv_game::combat::HitInfo::default());
+        let max = g.health_of(p).1;
+        let mut legs = [false; 2];
+        for (k, code) in [fnv_game::combat::LEFT_MOBILITY, fnv_game::combat::RIGHT_MOBILITY].into_iter().enumerate() {
+            if !spared && leg_rolls[k] * 100.0 < chance {
+                let hit = fnv_game::combat::LimbHit { condition: code, health_percent: 0.0, damage: (damage * leg_share) as f64, points: true };
+                g.damage_limb(p, hit, max);
+                legs[k] = true;
+            }
+        }
+        Some(FallHit { damage, legs, heavy })
     }
 
     /// Reads the player's current speed multiplier (SpeedMult, worn armor class, crippled legs),
