@@ -15900,6 +15900,17 @@ impl World {
                         if (*min..=*max).contains(&distance))
             });
             let gun = throw.or_else(|| held.filter(|&id| self.register_npc_weapon(id)));
+            // Its shots' spread cone with that gun (traced, `Combat::cones`).
+            match gun.and_then(|w| self.game.npc_cone(r, w)) {
+                Some(c) => {
+                    if self.combat.cones.insert(r, c).is_none_or(|o| (o - c).abs() > 0.01) {
+                        crate::info!("NPCs: {name} shoots within {c:.1} degrees");
+                    }
+                }
+                None => {
+                    self.combat.cones.remove(&r);
+                }
+            }
             if !self.combat.strikers.contains_key(&r) {
                 self.combat.strikers.insert(r, nvv_game::tactics::Striker::new(self.game.melee_style(r, gun)));
             }

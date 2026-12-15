@@ -1408,6 +1408,31 @@ impl GameLayer {
         Some(fnv_combat::spread::cone_deg(actor, 0.0, &w, &effects))
     }
 
+    /// The spread cone (half-angle, degrees) of `actor` firing `weapon` standing, not
+    /// aiming down its sights: the gun spread formula with its skill, Strength and limbs,
+    /// as the player's ([`Self::player_spread`]; NVForever fnv_combat::spread).
+    pub fn npc_cone(&mut self, actor: u32, weapon: u32) -> Option<f32> {
+        let cd = data()?;
+        let w = cd.forms.weapons.get(&FormId(weapon))?.clone();
+        let chain = cd.forms.chain(FormId(weapon), None)?;
+        let effects: Vec<&AmmoEffect> = chain.ammo_effects.iter().filter_map(|e| cd.forms.ammo_effects.get(e)).collect();
+        let GameLayer::Running(g, ..) = self else { return None };
+        use fnv_game::actor_values as avs;
+        let a = FormId(actor);
+        let skill = w.skill.as_deref().and_then(fnv_game::functions::av_by_name).map_or(0.0, |c| g.actor_value_now(a, c) as f32);
+        let s = fnv_combat::spread::Stance {
+            skill,
+            strength: g.actor_value_now(a, avs::STRENGTH) as f32,
+            right_arm_crippled: g.actor_value_now(a, fnv_game::combat::RIGHT_ARM) <= 0.0,
+            left_arm_crippled: g.actor_value_now(a, fnv_game::combat::LEFT_ARM) <= 0.0,
+            head_crippled: g.actor_value_now(a, 25) <= 0.0,
+            aiming_move_divisor: 1.0,
+            ..Default::default()
+        };
+        let spread = fnv_combat::spread::actor_spread(&cd.rules, &cd.tuning, &w, &s);
+        Some(fnv_combat::spread::cone_deg(spread, 0.0, &w, &effects))
+    }
+
     /// An actor value of `actor` now (a limb's condition, 25 to 31), when the game runs.
     pub fn actor_value(&mut self, actor: u32, code: u16) -> Option<f32> {
         let GameLayer::Running(g, ..) = self else { return None };

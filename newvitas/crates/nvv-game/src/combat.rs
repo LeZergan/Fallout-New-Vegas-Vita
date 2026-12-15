@@ -51,6 +51,28 @@ fn adjusted_footing(body: Body, step: Vec2, nav: Option<&NavWorld>, ground: &dyn
     ((to.z - from.z).abs() <= 36.0 && sight(from + chest, to + chest)).then_some(to)
 }
 
+/// The player's body for traced shots: a standing cylinder this high and wide (a person's
+/// BBX half depth, 17.6) [design: the body's shape kept simple].
+const BODY_HEIGHT: f32 = 125.0;
+const BODY_RADIUS: f32 = 17.6;
+
+/// Whether a shot from `muzzle` aimed at the chest of a body standing at `feet`, sent
+/// within a cone of `cone_deg` (half-angle) by the uniform numbers `u1`, `u2`, passes
+/// through that body.
+fn shot_hits(muzzle: Vec3, feet: Vec3, cone_deg: f32, u1: f32, u2: f32) -> bool {
+    let chest = feet + Vec3::Z * (BODY_HEIGHT * 0.6);
+    let aim = chest - muzzle;
+    if aim.length_squared() < 1.0 {
+        return true;
+    }
+    let d = Vec3::from(fnv_combat::spread::spread_dir(aim.normalize().to_array(), cone_deg.max(0.0), u1, u2));
+    // Where the line comes nearest the body's axis, horizontally.
+    let (o, dh) = ((muzzle - feet).truncate(), d.truncate());
+    let t = if dh.length_squared() < 1e-6 { aim.length() } else { (-o.dot(dh) / dh.length_squared()).max(0.0) };
+    let p = muzzle + d * t;
+    (p - feet).truncate().length() <= BODY_RADIUS && (feet.z..=feet.z + BODY_HEIGHT).contains(&p.z)
+}
+
 fn walk_around(state: &mut ActorState, way: Vec2, dt: f32, speed: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, sight: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
     let from = state.pos;
     let step = way.normalize_or_zero() * (speed * dt).min(way.length());
@@ -219,6 +241,9 @@ pub struct Combat {
     /// indicator is the highest band any actor has the player in, and a shot at one that
     /// has not detected the player is a sneak attack. Without it, the old distance rule.
     pub detect: HashMap<u32, u8>,
+    /// Each gunman's spread cone (half-angle, degrees) with the gun it fights with, by
+    /// reference (`GameLayer::npc_cone`): its shots are traced through it.
+    pub cones: HashMap<u32, f32>,
     pub detect_live: bool,
     chases: HashMap<usize, Chase>,
     /// Fighters that lost sight of the player: where they saw it last and the seconds since.
@@ -389,7 +414,7 @@ impl Combat {
     }
 
     pub fn new() -> Combat {
-        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), tactics: HashMap::new(), strikers: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
+        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), tactics: HashMap::new(), strikers: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
     }
 
     pub fn committed_weapon(&self, actor: u32) -> Option<u32> {
@@ -1060,7 +1085,20 @@ impl Combat {
                     self.rng ^= self.rng >> 17;
                     self.rng ^= self.rng << 5;
                     // Fire at where the player was last seen finds nobody there.
-                    let hit = lost_for.is_none() && (self.rng % 1000) as f32 / 1000.0 < crate::arms::hit_chance(g, dist);
+                    // The shot leaves the muzzle inside the gunman's spread cone (NVForever's gun
+                    // spread formula for its skill and weapon) toward the target's chest, and
+                    // hits when its line passes through the target's body (the original traces
+                    // its shot: CombatProcedureAttackRanged::Update @fnv 0x009d0a30, TraceShot).
+                    // Without a cone, the former roll.
+                    let muzzle = s.pos + Vec3::Z * GUNMAN_EYE;
+                    let hit = lost_for.is_none()
+                        && match self.cones.get(&form).copied() {
+                            Some(cone) => {
+                                let (u1, u2) = ((self.rng % 10_007) as f32 / 10_007.0, ((self.rng >> 20) % 10_009) as f32 / 10_009.0);
+                                shot_hits(muzzle, feet, cone, u1, u2)
+                            }
+                            None => (self.rng % 1000) as f32 / 1000.0 < crate::arms::hit_chance(g, dist),
+                        };
                     let dmg = g.damage * crate::arms::NPC_DAMAGE;
                     self.since_shot.insert(i, 0.0);
                     if let Some(f) = self.tactics.get_mut(&form) {
@@ -1189,6 +1227,17 @@ impl Combat {
 #[cfg(test)]
 mod attack_tests {
     use super::*;
+
+    #[test]
+    fn traced_shots_hit_by_their_cone() {
+        let (muzzle, feet) = (Vec3::new(0.0, 0.0, 110.0), Vec3::new(0.0, 1000.0, 0.0));
+        assert!(shot_hits(muzzle, feet, 0.0, 0.3, 0.7));
+        let n = |cone: f32, at: Vec3| (0..400).filter(|k| shot_hits(muzzle, at, cone, (*k as f32 * 0.618).fract(), (*k as f32 * 0.414).fract())).count();
+        assert_eq!(n(0.5, feet), 400);
+        // A wide cone misses more often far off than near.
+        let (near, far) = (n(6.0, Vec3::new(0.0, 300.0, 0.0)), n(6.0, Vec3::new(0.0, 2500.0, 0.0)));
+        assert!(near > far && far > 0 && far < 400, "{near} {far}");
+    }
 
     #[test]
     fn a_pursuer_goes_around_a_blocker_on_the_side_the_wall_leaves_open() {
