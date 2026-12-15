@@ -1652,7 +1652,7 @@ impl<'a> Cooker<'a> {
             let scene = self.store.load_scene_cell(cell)?;
             for p in scene.placements.iter().filter(|p| !p.initially_disabled()) {
                 let Some(li) = self.store.get(p.base)?.and_then(|r| nvv_esm::typed::light(&r)) else { continue };
-                let radius = if p.radius > 0.0 { p.radius } else { li.radius };
+                let radius = li.placed_radius(p.radius);
                 if !li.shines() || radius <= 0.0 {
                     continue;
                 }
@@ -1695,7 +1695,7 @@ impl<'a> Cooker<'a> {
         };
         for p in &shown {
             let Some(li) = self.store.get(p.base)?.and_then(|r| nvv_esm::typed::light(&r)) else { continue };
-            let radius = if p.radius > 0.0 { p.radius } else { li.radius };
+            let radius = li.placed_radius(p.radius);
             if !li.shines() || radius <= 0.0 {
                 continue;
             }

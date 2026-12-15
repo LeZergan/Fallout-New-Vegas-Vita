@@ -51,7 +51,8 @@ pub struct Placement {
     /// box. Never drawn as its base's model [observed/hypothesis: NVForever
     /// level-design.md §4.1].
     pub primitive: bool,
-    /// XRDS: a light reference's own radius (0 = the light's).
+    /// XRDS: on a light reference, an offset added to its light's radius (0 when absent;
+    /// `Light::placed_radius`).
     pub radius: f32,
     /// XEMI: the light or region its glow takes its colour from (0 = none).
     pub emittance: u32,
@@ -348,6 +349,18 @@ mod tests {
     }
 
     #[test]
+    fn placed_light_radius_adds_xrds() {
+        // RocketLabBasement's lights: base radius 16 with XRDS 134 reach 150; Johnson Nash's
+        // room (000D7845) had a lamp with XRDS 121 read as its whole radius.
+        let l = Light { radius: 16.0, color: [255; 3], flags: 0, fade: 1.0 };
+        assert_eq!(l.placed_radius(134.0), 150.0);
+        assert_eq!(l.placed_radius(0.0), 16.0);
+        assert_eq!(l.placed_radius(-20.0), 0.0);
+        assert!(Light { radius: 0.0, ..l }.shines());
+        assert!(!Light { flags: Light::NEGATIVE, ..l }.shines());
+    }
+
+    #[test]
     fn model_paths() {
         assert_eq!(archive_path(b"Landscape/Rocks/Rock01.NIF\0").unwrap(), "meshes\\landscape\\rocks\\rock01.nif");
         assert_eq!(archive_path(b"\\meshes\\x.nif\0").unwrap(), "meshes\\x.nif");
@@ -424,9 +437,20 @@ impl Light {
     pub const OFF_BY_DEFAULT: u32 = 0x20;
     pub const SPOT: u32 = 0x200;
 
-    /// Lights that add light where they stand when the cell loads.
+    /// Lights that add light where they stand when the cell loads (their reach is
+    /// `placed_radius`).
     pub fn shines(&self) -> bool {
-        self.flags & (Self::NEGATIVE | Self::OFF_BY_DEFAULT) == 0 && self.radius > 0.0
+        self.flags & (Self::NEGATIVE | Self::OFF_BY_DEFAULT) == 0
+    }
+
+    /// The reach of this light placed with XRDS `xrds` (0 when the reference has none): its own
+    /// radius plus the reference's, never below 0.
+    // TESObjectREFR::GetRadius (@fnv 0x00568cb0, decomp fallout_shared/tesobjectrefr.cpp): for a
+    // LIGH base, the base's DATA radius + the reference's ExtraRadius (XRDS); TESObjectLIGH::GenDynamic
+    // (@fnv 0x0050d810, fallout_shared/teslight.cpp) gives the light that radius. NVForever
+    // world.md §8 "Placed light radius" (`fnv_world::lighting::placed_light_radius`): max(0, base + XRDS).
+    pub fn placed_radius(&self, xrds: f32) -> f32 {
+        (self.radius + xrds).max(0.0)
     }
 }
 
