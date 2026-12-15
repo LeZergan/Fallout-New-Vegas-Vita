@@ -48,6 +48,9 @@ pub struct NpcGun {
     pub run_clip: Option<String>,
     /// Holding a block (fists and melee weapons; `{prefix}blockidle.kf`).
     pub block_clip: Option<String>,
+    /// Aiming up and down (laid over the aim by the pitch to the target).
+    pub aim_up_clip: Option<String>,
+    pub aim_down_clip: Option<String>,
     /// How an NPC paces its shots, from the weapon's record once the game's rules have
     /// it (`paced`): automatic weapons fire in bursts at `fire_rate`; after a
     /// semi-automatic shot the NPC waits the weapon's Semi-Automatic Fire Delay
@@ -82,7 +85,7 @@ impl Arms {
                     let n = |i: usize| f[i].parse::<f32>().unwrap_or(0.0);
                     if let Some(id) = hex(f[1]) {
                         let files = if f[9] == "-" { Vec::new() } else { f[9].split(',').map(|s| format!("sound/{s}")).collect() };
-                        a.guns.insert(id, NpcGun { model: f[2].to_string(), damage: n(3).max(1.0), delay: n(4).max(0.05), spread: n(5), range: n(6).max(300.0), min: n(7), max: n(8).max(1.0), files, aim_clip: None, attack_clip: None, run_clip: None, block_clip: None, paced: false, automatic: false, fire_rate: 0.0, semi_delay: [0.0; 2], reach: Default::default(), step_clips: Default::default() });
+                        a.guns.insert(id, NpcGun { model: f[2].to_string(), damage: n(3).max(1.0), delay: n(4).max(0.05), spread: n(5), range: n(6).max(300.0), min: n(7), max: n(8).max(1.0), files, aim_clip: None, attack_clip: None, run_clip: None, block_clip: None, aim_up_clip: None, aim_down_clip: None, paced: false, automatic: false, fire_rate: 0.0, semi_delay: [0.0; 2], reach: Default::default(), step_clips: Default::default() });
                         last = Some(id);
                     }
                 }
@@ -96,6 +99,10 @@ impl Arms {
                         // Since the block's: `clips <aim> <attack> <run> <block> <prefix>`.
                         if f.len() >= 6 {
                             g.block_clip = c(4);
+                        }
+                        if f.len() >= 8 {
+                            g.aim_up_clip = c(5);
+                            g.aim_down_clip = c(6);
                         }
                     }
                 }

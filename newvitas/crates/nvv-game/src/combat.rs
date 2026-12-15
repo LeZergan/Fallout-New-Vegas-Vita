@@ -51,6 +51,32 @@ fn adjusted_footing(body: Body, step: Vec2, nav: Option<&NavWorld>, ground: &dyn
     ((to.z - from.z).abs() <= 36.0 && sight(from + chest, to + chest)).then_some(to)
 }
 
+/// Where a gunman aims on its target, above the feet, and the pitch its up and down aim
+/// clips stand for [design: as the player's body, `nvv_render::thirdperson`].
+const CHEST_AT: f32 = 96.0;
+const AIM_PITCH_FULL: f32 = 1.0;
+
+/// Lays `tilt` (an aim clip, its time, its weight) over actor `i`'s pose, or takes the one
+/// laid before off; an idle the game plays on that layer (`gameidles`) is left alone.
+fn set_tilt(layer: &mut HashMap<usize, (String, f32, f32)>, tilted: &mut HashMap<usize, String>, i: usize, tilt: Option<(&str, f32, f32)>) {
+    let free = layer.get(&i).is_none_or(|(c, ..)| tilted.get(&i) == Some(c));
+    if !free {
+        tilted.remove(&i);
+        return;
+    }
+    match tilt {
+        Some((c, t, w)) => {
+            layer.insert(i, (c.to_string(), t, w));
+            tilted.insert(i, c.to_string());
+        }
+        None => {
+            if tilted.remove(&i).is_some() {
+                layer.remove(&i);
+            }
+        }
+    }
+}
+
 /// The player's body for traced shots: a standing cylinder this high and wide (a person's
 /// BBX half depth, 17.6) [design: the body's shape kept simple].
 const BODY_HEIGHT: f32 = 125.0;
@@ -279,6 +305,8 @@ pub struct Combat {
     /// Fighters holding a block now, by reference (the player's blows on them are
     /// mitigated from the front).
     pub npc_blocking: std::collections::HashSet<u32>,
+    /// Gunmen with an up or down aim laid over them, and its clip (`set_tilt`).
+    tilted: HashMap<usize, String>,
     /// The player is striking or shooting, and is holding up a block.
     pub player_attacking: bool,
     pub player_blocking: bool,
@@ -417,7 +445,7 @@ impl Combat {
     }
 
     pub fn new() -> Combat {
-        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
+        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), tilted: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
     }
 
     pub fn committed_weapon(&self, actor: u32) -> Option<u32> {
@@ -556,6 +584,7 @@ impl Combat {
             bodies.push(Some(Body { id: 0x14, feet, radius: nvv_phys::RADIUS, height: nvv_phys::HEIGHT, movable: false }));
         }
         let ground_at = |pos: Vec3| ground(pos.x, pos.y);
+        let mut tilted_now: Vec<usize> = Vec::new();
         for (slot, &i) in near.iter().enumerate() {
             let form = actors.placed[i].form_id;
             if actors.placed[i].place != place || actors.hidden.contains(&i) {
@@ -993,8 +1022,16 @@ impl Combat {
                         actors.overlay.remove(&i);
                     }
                 }
+                // Aimed up or down at a target above or below it: the up or down aim laid
+                // over as far as it pitches (as the player's body, `thirdperson`).
+                let flat_d = (feet - s.pos).truncate().length().max(1.0);
+                let pitch = ((feet.z + CHEST_AT) - (s.pos.z + GUNMAN_EYE)).atan2(flat_d);
+                let tilt = if pitch > 0.0 { &g.aim_up_clip } else { &g.aim_down_clip };
+                tilted_now.push(i);
+                set_tilt(&mut actors.idle_layer, &mut self.tilted, i, tilt.as_deref().filter(|_| pitch.abs() > 0.05).map(|c| (c, s.anim_t, (pitch.abs() / AIM_PITCH_FULL).min(1.0))));
             } else {
                 actors.overlay.remove(&i);
+                set_tilt(&mut actors.idle_layer, &mut self.tilted, i, None);
             }
             if let Some(t) = self.since_shot.get_mut(&i) {
                 *t += dt;
@@ -1198,6 +1235,11 @@ impl Combat {
                 }
             }
             actors.states[i].anim_t += anim_dt;
+        }
+        // A tilt left on one that no longer aims (it died, fled, swings) comes off.
+        let stale: Vec<usize> = self.tilted.keys().copied().filter(|i| !tilted_now.contains(i)).collect();
+        for i in stale {
+            set_tilt(&mut actors.idle_layer, &mut self.tilted, i, None);
         }
         // Resolve actors that were already overlapping, including stationary attackers
         // and enemies restored from an old save. Never move a bystander or the player.

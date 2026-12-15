@@ -14976,6 +14976,8 @@ impl World {
             attack_clip: clip("tp_attack"),
             run_clip: clip("tp_fastforward"),
             block_clip: clip("tp_block"),
+            aim_up_clip: clip("tp_aimup"),
+            aim_down_clip: clip("tp_aimdown"),
             paced: true,
             automatic: stats.automatic,
             fire_rate: stats.fire_rate,
