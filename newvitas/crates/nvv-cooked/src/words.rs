@@ -221,7 +221,7 @@ pub fn setting(english: &str) -> Option<&'static str> {
 
 /// New Vitas's own words that no setting of the game holds (its extra options, hints and
 /// notices), in Russian: the copy's language is known from its settings (`Ui::own`).
-pub const RUSSIAN: [(&str, &str); 84] = [
+pub const RUSSIAN: [(&str, &str); 86] = [
     ("CREDITS", "Авторы"),
     ("Do you want to travel to", "Вы хотите отправиться в"),
     ("MODS", "Моды"),
@@ -306,6 +306,10 @@ pub const RUSSIAN: [(&str, &str); 84] = [
     ("2nd Column", "2-я колонна"),
     ("3rd Column", "3-я колонна"),
     ("Opponent's move", "Ход соперника"),
+    // The player's critical hit notice (NVForever's words; the original's are not in the
+    // data).
+    ("Critical hit on", "Критическое попадание:"),
+    ("Sneak attack critical on", "Критическая скрытая атака:"),
 ];
 
 /// A word of [`RUSSIAN`].

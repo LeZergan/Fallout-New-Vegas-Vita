@@ -261,6 +261,16 @@ pub fn leg_speed_mult(crippled_legs: usize, ignore_crippled: bool) -> f32 {
     }
 }
 
+/// Whether an actor's legs keep it from running: both crippled, unless it has
+/// `IgnoreCrippledLimbs`. Ported from Actor::CalculateCachedConditionPreventsRun
+/// @fnv 0x008847c0 (src/fallout/ai/actor.cpp: both legs' GetBodyPartCondition
+/// @fnv 0x00646800 at 0). The decomp reads AV 0x48 there as also preventing the run;
+/// Actor::MobilityConditionModifiedCallback @fnv 0x008b9830 and GetActorWalkSpeed
+/// @fnv 0x00647d10 both read 0x48 as "the legs do not count", so it is read so here.
+pub fn legs_prevent_run(crippled_legs: usize, ignore_crippled: bool) -> bool {
+    !ignore_crippled && crippled_legs >= 2
+}
+
 /// Seconds a clip change takes to blend from the pose shown into the new clip [design: the
 /// game crosses between clips; the length is a guess].
 const BLEND: f32 = 0.25;
@@ -363,6 +373,9 @@ pub struct ActorSet {
     /// limping clips where it has them, else on their usual ones (NVForever
     /// docs/spec-notes/actors.md §8.11).
     pub limping: HashMap<usize, f32>,
+    /// Actors whose legs keep them from running ([`legs_prevent_run`]): they walk where
+    /// they would run ([`ActorSet::run_speed`] is their walk's).
+    pub no_run: HashSet<usize>,
     /// Actors not in the world now (disabled by the game's scripts): not drawn, shot or
     /// talked to.
     pub hidden: std::collections::HashSet<usize>,
@@ -551,6 +564,7 @@ impl ActorSet {
             walk,
             hurt,
             limping: HashMap::new(),
+            no_run: HashSet::new(),
             hidden,
             opacity: HashMap::new(),
             highlight: None,
@@ -610,6 +624,7 @@ impl ActorSet {
             walk: Vec::new(),
             hurt: HashMap::new(),
             limping: HashMap::new(),
+            no_run: HashSet::new(),
             hidden: Default::default(),
             opacity: HashMap::new(),
             highlight: None,
@@ -1188,9 +1203,21 @@ impl ActorSet {
     /// at its scale (`speeds`), as the engine moves an actor by its movement clip, times
     /// the share its crippled legs leave it ([`leg_speed_mult`]; the usual run's speed,
     /// not the limping clip's, as GetActorWalkSpeed @fnv 0x00647d10 scales the speed).
+    /// The clip actor `i` runs on: its walk when its legs keep it from running
+    /// ([`legs_prevent_run`]), else its run.
+    pub fn gait(&self, i: usize) -> Clip {
+        if self.no_run.contains(&i) {
+            Clip::Walk
+        } else {
+            Clip::Run
+        }
+    }
+
+    /// One whose legs keep it from running ([`legs_prevent_run`]) goes at its walk's speed.
     pub fn run_speed(&self, i: usize) -> Option<f32> {
         let p = self.placed.get(i)?;
-        let name = clip_file(p, self.walk.get(i).and_then(|w| w.as_ref()), None, Clip::Run)?;
+        let gait = if self.no_run.contains(&i) { Clip::Walk } else { Clip::Run };
+        let name = clip_file(p, self.walk.get(i).and_then(|w| w.as_ref()), None, gait)?;
         Some(self.speeds.get(name)? * p.scale.abs().max(0.1) * self.limping.get(&i).copied().unwrap_or(1.0))
     }
 
@@ -2559,6 +2586,10 @@ mod tests {
         assert_eq!(leg_speed_mult(1, false), 0.85);
         assert_eq!(leg_speed_mult(2, false), 0.75);
         assert_eq!(leg_speed_mult(2, true), 1.0);
+        assert!(!legs_prevent_run(0, false));
+        assert!(!legs_prevent_run(1, false));
+        assert!(legs_prevent_run(2, false));
+        assert!(!legs_prevent_run(2, true));
     }
 
     #[test]

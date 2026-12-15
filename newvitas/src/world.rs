@@ -310,6 +310,9 @@ pub struct World {
     act_menu: Option<ActMenu>,
     act_default: Option<u32>,
     respawned: std::collections::HashSet<u32>,
+    /// The AI's own speeds of the actors two crippled legs keep from running, as they
+    /// were before (`None`: the configured ones), put back when a leg heals.
+    leg_speeds: HashMap<u32, Option<fnv_ai::ActorSpeeds>>,
     respawn_pending: Vec<(usize, u32)>,
     /// Dismemberment and gore (`nvv_game::gore`, `crate::gamegore`): the body part data, what
     /// hits and kills may take a part, what is cut from each actor so far, and the pieces
@@ -1513,6 +1516,7 @@ pub fn load() -> Option<World> {
         act_menu: None,
         act_default: None,
         respawned: std::collections::HashSet::new(),
+        leg_speeds: HashMap::new(),
         respawn_pending: Vec::new(),
         gore: {
             let g = nvv_game::gore::GoreData::load(Path::new(config::cooked_dir()));
@@ -4830,6 +4834,7 @@ impl World {
                     a.states[i] = st;
                     a.walk[i] = walk;
                     a.limping.remove(&i);
+                    a.no_run.remove(&i);
                     a.hidden.remove(&i);
                     self.actors_here = None;
                     i
@@ -5232,6 +5237,7 @@ impl World {
         let Some(g) = self.game.game_mut() else { return };
         // Actors whose legs changed (their pace for the AI's walks, below).
         let mut paces: Vec<(u32, f32)> = Vec::new();
+        let mut no_runs: Vec<(u32, bool)> = Vec::new();
         // Who is in the world and who is dead: all of them once, then STATUS_BATCH actors a
         // frame (all of them every second or two; checking all at once took 30 ms on the
         // Vita, 2026-11-28).
@@ -5372,6 +5378,18 @@ impl World {
                     let legs = [fnv_game::combat::LEFT_MOBILITY, fnv_game::combat::RIGHT_MOBILITY].into_iter().filter(|&c| g.is_crippled(id, c)).count();
                     let ignore = legs > 0 && g.actor_value_now(id, nvv_render::actors::IGNORE_CRIPPLED_LIMBS) > 0.0;
                     let now = (legs > 0 && !ignore).then(|| nvv_render::actors::leg_speed_mult(legs, false));
+                    // Both legs: no running either (Actor::CalculateCachedConditionPreventsRun
+                    // @fnv 0x008847c0, `legs_prevent_run`).
+                    let walks_only = nvv_render::actors::legs_prevent_run(legs, ignore);
+                    if walks_only != a.no_run.contains(&i) {
+                        if walks_only {
+                            a.no_run.insert(i);
+                            crate::info!("NPCs: {} cannot run on two crippled legs", a.placed[i].name);
+                        } else {
+                            a.no_run.remove(&i);
+                        }
+                        no_runs.push((id.0, walks_only));
+                    }
                     if a.limping.get(&i).copied() == now {
                         continue;
                     }
@@ -5454,6 +5472,28 @@ impl World {
         // (NVForever `fnv_ai::Ai::set_pace`, as its limping.rs).
         for (r, pace) in paces {
             gai.ai.set_pace(fnv_sim::FormId(r), pace);
+        }
+        // Two crippled legs: its packages' and its fights' runs at its walk's speed
+        // (`legs_prevent_run`), its own speeds back once a leg heals.
+        for (r, walks_only) in no_runs {
+            let id = fnv_sim::FormId(r);
+            if walks_only {
+                let own = gai.ai.speeds.get(&id).copied();
+                let (calm, alert) = (gai.ai.calm_speeds(id), gai.ai.alert_speeds(id));
+                self.leg_speeds.entry(r).or_insert(own);
+                let base = own.unwrap_or(fnv_ai::ActorSpeeds { calm, alert, turn_rate: None, spot_turn_start: None });
+                let walk = |s: fnv_ai::Speeds| fnv_ai::Speeds { walk: s.walk, run: s.walk };
+                gai.ai.set_speeds(id, fnv_ai::ActorSpeeds { calm: walk(calm), alert: walk(alert), ..base });
+            } else if let Some(own) = self.leg_speeds.remove(&r) {
+                match own {
+                    Some(sp) => gai.ai.set_speeds(id, sp),
+                    None => {
+                        let (calm, alert) = (fnv_ai::Speeds { walk: gai.ai.cfg.walk_speed, run: gai.ai.cfg.run_speed }, fnv_ai::Speeds { walk: gai.ai.cfg.walk_speed, run: gai.ai.cfg.run_speed });
+                        gai.ai.set_speeds(id, fnv_ai::ActorSpeeds { calm, alert, turn_rate: None, spot_turn_start: None });
+                        gai.ai.speeds.remove(&id);
+                    }
+                }
+            }
         }
         let Some(g) = self.game.game_mut() else { return };
         // The loaded area: the interior, or the 5 x 5 cells around the player's.
@@ -13206,7 +13246,8 @@ impl World {
                         // as its `critical_hit_note`; the original's are not in the data).
                         if h.critical && pellet == 0 {
                             let name = &a.placed[ph.actor].name;
-                            let line = if h.sneak { format!("Sneak attack critical on {name}") } else { format!("Critical hit on {name}") };
+                            let words = self.phrase(if h.sneak { "Sneak attack critical on" } else { "Critical hit on" });
+                            let line = format!("{words} {name}");
                             if !self.notices.iter().any(|n| n.0 == line) && self.notices.len() < 4 {
                                 self.notices.push_back((line, NOTICE_TIME));
                             }
@@ -13669,6 +13710,10 @@ impl World {
         let door = self.door.and_then(|i| self.interiors.as_ref().map(|d| d.doors[i].to));
         let door_name = door.map(|to| match to {
             Place::Interior(c) => self.interiors.as_ref().and_then(|d| d.interior(c)).map_or(String::new(), |i| if i.full.is_empty() { i.name.clone() } else { i.full.clone() }),
+            // Outside: the worldspace's name (Freeside, The Strip), as NVForever's
+            // `destination_name` falls back to it (nvf-play activate.rs); the Mojave's own
+            // is the "world" string below.
+            Place::Exterior(w) if w != WASTELAND_NV => self.world_name(w),
             Place::Exterior(_) => String::new(),
         });
         let npc_name = self.npc.and_then(|i| Some(self.actors.as_ref()?.borrow().placed[i].name.clone()));
@@ -13691,6 +13736,11 @@ impl World {
         let (item_owned, _) = item_id.map_or((false, None), |id| self.hover_owner_lock(id));
         let (chest_owned, chest_lock) = chest_id.map_or((false, None), |id| self.hover_owner_lock(id));
         let (door_owned, door_lock) = door_id.map_or((false, None), |id| self.hover_owner_lock(id));
+        // A door's or activator's own Activation Prompt (XATO: "Enter Lieutenant Hayes'
+        // Tent") in place of its action word; not over a lock (NVForever nvf-play
+        // reticle.rs `Prompt::of`, docs/spec-notes/cells-refs.md §3).
+        let door_xato = door_id.filter(|_| door_lock.is_none()).and_then(|id| self.game.activation_prompt(id));
+        let activator_xato = self.activator.and_then(|k| self.activators.get(k)).and_then(|t| self.game.activation_prompt(t.0));
         let bed_owned = bed_id.is_some_and(|id| self.hover_bed_owned(id));
         // The loose object the crosshair is on (an item: CROSS takes it), and where the
         // held one's grip is on the screen.
@@ -14232,13 +14282,17 @@ impl World {
         } else if let Some(name) = self.terminal.and_then(|k| self.terminals.get(k)).map(|t| t.3.clone()) {
             Some(Prompt { verb: ui.string("sTargetTypeActivate").into(), name, figures: None, crime: false })
         } else if let Some((name, mine)) = self.activator.and_then(|k| self.activators.get(k)).map(|t| (t.3.clone(), self.mine_ids.contains(&t.0))) {
-            Some(Prompt { verb: ui.string(if mine { "sDisarmMine" } else { "sTargetTypeActivate" }).into(), name, figures: None, crime: false })
+            let verb = match activator_xato.filter(|_| !mine) {
+                Some(p) => p,
+                None => ui.string(if mine { "sDisarmMine" } else { "sTargetTypeActivate" }).into(),
+            };
+            Some(Prompt { verb, name, figures: None, crime: false })
         } else if let Some((name, bed)) = self.seat.and_then(|k| self.seats.get(k)).map(|t| (t.5.clone(), self.seat_beds.contains(&t.0))) {
             Some(Prompt { verb: ui.string(if bed { "sTargetTypeSleep" } else { "sTargetTypeSit" }).into(), name, figures: None, crime: bed && bed_owned })
         } else if let Some(name) = door_name {
             let verb = match door_lock {
                 Some(level) => locked(ui, level as u8),
-                None => ui.string("sTargetTypeOpenDoor").to_string(),
+                None => door_xato.unwrap_or_else(|| ui.string("sTargetTypeOpenDoor").to_string()),
             };
             let name = if name.is_empty() { ui.string("world").to_string() } else { name };
             Some(Prompt { verb, name, figures: None, crime: door_owned && door_lock.is_some() })

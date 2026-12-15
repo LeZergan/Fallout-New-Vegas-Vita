@@ -278,6 +278,17 @@ impl GameLayer {
         g.extra.get(&FormId(r)).is_some_and(|e| e.destroyed)
     }
 
+    /// The Activation Prompt (XATO) the crosshair shows for `r` in place of its action
+    /// word: a script's SetRefActivationPromptOverride, else the reference's own, else its
+    /// base's (an activator's). NVForever nvf-play reticle.rs `activation_prompt` and
+    /// fnv-game `nvse_jg6::activation_prompt` (docs/spec-notes/cells-refs.md §3).
+    pub fn activation_prompt(&self, r: u32) -> Option<String> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        fnv_game::nvse_jg6::activation_prompt(g, FormId(r))
+            .or_else(|| g.world.peek(FormId(r)).and_then(|s| g.world.forms.get(s.base)).and_then(|f| f.prompt.clone()))
+            .filter(|p| !p.trim().is_empty())
+    }
+
     /// Where the game has the player: cell and feet.
     pub fn player_place(&self) -> Option<(Option<u32>, [f32; 3])> {
         let GameLayer::Running(g, ..) = self else { return None };

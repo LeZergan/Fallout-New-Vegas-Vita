@@ -829,6 +829,7 @@ impl Combat {
                 self.burst.remove(&i);
                 let dist = (st.pos - feet).truncate().length();
                 let speed = actors.run_speed(i).unwrap_or(CREATURE_SPEED);
+                let gait = actors.gait(i);
                 let s = &mut actors.states[i];
                 if dist >= FLEE_DISTANCE || (cowering && dist >= FLEE_DISTANCE * 0.5) {
                     if !cowering {
@@ -847,8 +848,8 @@ impl Combat {
                 if let Some(b) = &mut bodies[slot] {
                     b.movable = true;
                 }
-                if s.clip != Clip::Run {
-                    s.clip = Clip::Run;
+                if s.clip != gait {
+                    s.clip = gait;
                     s.anim_t = 0.0;
                 }
                 // A point a few metres on, away from the player; along the navmesh when
@@ -884,6 +885,7 @@ impl Combat {
                 self.aim.remove(&i);
                 self.burst.remove(&i);
                 let speed = actors.run_speed(i).unwrap_or(CREATURE_SPEED);
+                let gait = actors.gait(i);
                 let s = &mut actors.states[i];
                 let to = (goal - s.pos).truncate();
                 if to.length() > 1.0 {
@@ -901,8 +903,8 @@ impl Combat {
                 if let Some(b) = &mut bodies[slot] {
                     b.movable = true;
                 }
-                if s.clip != Clip::Run {
-                    s.clip = Clip::Run;
+                if s.clip != gait {
+                    s.clip = gait;
                     s.anim_t = 0.0;
                 }
                 let mut target = goal;
@@ -1306,6 +1308,7 @@ impl Combat {
                 self.stepping.remove(&i);
             }
             let speed = actors.run_speed(i).unwrap_or(CREATURE_SPEED);
+            let gait = actors.gait(i);
             let s = &mut actors.states[i];
             if !in_sight {
                 // The trigger let go: the next pull starts a fresh burst.
@@ -1387,8 +1390,8 @@ impl Combat {
                     }
                 }
             } else if special.is_some() || strikes.is_some() || (dist > reach && !(s.clip == Clip::Attack && dist <= reach * MOVING_LEEWAY * 1.5)) {
-                if s.clip != Clip::Run {
-                    s.clip = Clip::Run;
+                if s.clip != gait {
+                    s.clip = gait;
                     s.anim_t = 0.0;
                 }
                 // The next waypoint of the way to the player (straight at the player without one).
