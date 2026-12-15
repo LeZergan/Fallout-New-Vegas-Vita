@@ -8420,8 +8420,12 @@ impl World {
         let Some(actors) = self.actors.as_ref() else { return };
         let Some((_, _, list)) = self.actors_here.as_ref() else { return };
         let feet = self.body.pos - Vec3::Z * 40.0;
-        let a = actors.borrow();
+        let mut a = actors.borrow_mut();
         let mut pos = self.body.pos;
+        // One standing about is pushed aside by half the overlap, as walking into a person
+        // in the original moves it (NVForever `Ai::stands` / `Ai::push`); the rest the player.
+        let mut gai = self.gai.as_mut();
+        let mut game = self.game.game_mut();
         for &i in list {
             let s = a.states[i];
             if s.dead || a.hidden.contains(&i) || a.ragdoll.contains_key(&i) {
@@ -8436,8 +8440,18 @@ impl World {
             if d < r {
                 // Straight on top of it: out the way the player faces.
                 let away = if d > 0.5 { flat / d } else { glam::Vec2::new(self.yaw.cos(), self.yaw.sin()) };
-                let out = away * (r - d);
-                pos += out.extend(0.0);
+                let mut over = r - d;
+                if let (Some(gai), Some(g)) = (gai.as_deref_mut(), game.as_deref_mut()) {
+                    let want = away * (-0.5 * over);
+                    let moved = gai.push_actor(g, a.placed[i].form_id, want.to_array());
+                    if moved > 0.0 {
+                        if let Some((f, _)) = gai.feet(a.placed[i].form_id) {
+                            a.states[i].pos = Vec3::from(f);
+                        }
+                        over -= moved;
+                    }
+                }
+                pos += (away * over.max(0.0)).extend(0.0);
             }
         }
         self.body.pos = pos;

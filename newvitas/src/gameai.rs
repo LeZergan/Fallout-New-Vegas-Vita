@@ -621,6 +621,15 @@ impl GameAi {
     }
 
     /// The actor died or was disabled: the AI lets it go.
+    /// Pushes a standing actor `by` (x, y) over the navmesh (NVForever `Ai::push`: one in
+    /// the world, alive, not on its way, on furniture, talking or fighting); how far it moved.
+    pub fn push_actor(&mut self, g: &mut fnv_game::Game<'static>, r: u32, by: [f32; 2]) -> f32 {
+        if self.held.contains_key(&r) || self.cannot_walk.contains(&r) {
+            return 0.0;
+        }
+        self.ai.push(g, &self.nav, fnv_sim::FormId(r), by)
+    }
+
     pub fn drop_actor(&mut self, r: u32) {
         self.ai.agents.remove(&FormId(r));
     }
