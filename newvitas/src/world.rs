@@ -2664,6 +2664,9 @@ impl World {
                     (Some((j, f, stood)), Some(p)) if j == i && stood.distance(p) < 40.0 => Some(f),
                     (_, Some(p)) => {
                         let f = self.speaker_face(i);
+                        if let Some(f) = f {
+                            crate::info!("Dialogue camera: face at {:?}, speaker stands at {:?}, eye {:?}", f.round(), p.round(), self.eye.round());
+                        }
                         self.talk_face = f.map(|f| (i, f, p));
                         f
                     }
@@ -2677,9 +2680,12 @@ impl World {
         };
         self.talk_cam = if face.is_some() { (self.talk_cam + real_dt / 0.6).min(1.0) } else { (self.talk_cam - real_dt / 0.3).max(0.0) };
         if let Some(face) = face {
-            // Crown to chin of a person, units [hypothesis: about 26 for the human head].
-            const HEAD: f32 = 26.0;
-            let tall = HEAD / 0.30;
+            // Crown to chin of a person as this view takes it, units at scale 1: 11, measured
+            // on Sunny Smiles's frames (2026-12-15: 26 framed her whole upper body, 17 her
+            // head at 0.19 of the view's height, not the original's 0.30).
+            const HEAD: f32 = 11.0;
+            let scale = self.live.as_ref().and_then(|l| self.actors.as_ref().map(|a| a.borrow().placed.get(l.actor).map_or(1.0, |p| p.scale.abs().max(0.1)))).unwrap_or(1.0);
+            let tall = HEAD * scale / 0.30;
             let dist = (face - self.eye).length().max(20.0);
             self.talk_fov = (2.0 * (tall * 0.5 / dist).atan()).to_degrees().clamp(10.0, 65.0);
             let aim = face - Vec3::Z * (0.5 - 0.32) * tall - self.eye;
@@ -7330,7 +7336,9 @@ impl World {
     fn speaker_face(&mut self, i: usize) -> Option<Vec3> {
         let actors = self.actors.as_ref()?;
         let mut a = actors.borrow_mut();
-        let (skel, bones) = a.bones_world(i)?;
+        // As drawn: the base clip alone put the head of one standing in an idle 13 to 16
+        // units low, and the camera framed her chest with the crown cut off (2026-12-15).
+        let (skel, bones) = a.bones_drawn(i)?;
         let head = self.combat.parts.get(&skel).and_then(|ps| ps.iter().find(|p| p.head)).and_then(|p| bones.get(p.bone)).map(|m| m.w_axis.truncate());
         let at = match head {
             Some(p) => p,
@@ -7339,7 +7347,11 @@ impl World {
                 c + Vec3::Z * r * 0.75
             }
         };
-        Some(at + Vec3::Z * 6.0)
+        // The head's bone sits where the neck meets the skull: the face's centre (the eyes,
+        // halfway from crown to chin) is 22 units above it on a person of scale 1, measured
+        // on Sunny Smiles in the dialogue camera (2026-12-15; 6 put the view on her chin).
+        let scale = a.placed[i].scale.abs().max(0.1);
+        Some(at + Vec3::Z * if head.is_some() { 22.0 * scale } else { 6.0 })
     }
 
     fn posture(&mut self, dt: f32) -> Option<(Vec3, Option<Vec3>)> {
@@ -9980,6 +9992,17 @@ impl World {
         }
     }
 
+    /// Where the game holds reference `r`: its cell, position and running package.
+    #[cfg(feature = "devscript")]
+    pub fn dev_where(&mut self, r: u32) {
+        if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
+            let id = fnv_sim::FormId(r);
+            let at = g.world.peek(id).map(|s| (s.cell.map(|c| format!("{:08X}", c.0)), s.pos.map(|x| x.round())));
+            let package = g.current_package(id).map(|p| format!("{} ({:08X})", g.data.name(p), p.0));
+            crate::info!("Script: where {r:08X}: {at:?}, package {package:?}");
+        }
+    }
+
     /// A line of the game's script language, run as a quest's result script runs.
     #[cfg(feature = "devscript")]
     pub fn dev_run(&mut self, source: &str) {
@@ -10021,6 +10044,10 @@ impl World {
 
     #[cfg(feature = "devscript")]
     pub fn dev_aim(&mut self, at: [f32; 3]) {
+        // The dialogue camera holds the view while talking.
+        if self.live.is_some() {
+            return;
+        }
         let d = Vec3::from(at) - self.eye;
         self.yaw = d.y.atan2(d.x);
         self.pitch = d.z.atan2(d.truncate().length()).clamp(-PITCH_LIMIT, PITCH_LIMIT);

@@ -130,6 +130,12 @@ impl Script {
                 }
                 true
             }
+            "where" => {
+                if let Some(w) = world {
+                    w.dev_where(words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok()).unwrap_or(0));
+                }
+                true
+            }
             "run" => {
                 if let Some(w) = world {
                     w.dev_run(&words[1..].join(" "));

@@ -799,6 +799,21 @@ impl ActorSet {
         Some((p.skeleton.clone(), w.iter().map(|b| world_m * Mat4::from(*b)).collect()))
     }
 
+    /// As [`Self::bones_world`], from the pose last drawn (its overlays, idles and blends
+    /// in); the base clip's when it has not been drawn yet. The head turned to look is not in.
+    pub fn bones_drawn(&mut self, i: usize) -> Option<(String, Vec<Mat4>)> {
+        let Some(local) = self.shown.get(&i).map(|(_, l)| l.clone()) else { return self.bones_world(i) };
+        let p = self.placed.get(i)?.clone();
+        let st = self.states[i];
+        let sk = self.skeleton(&p.skeleton)?;
+        if local.len() != sk.names.len() {
+            return self.bones_world(i);
+        }
+        let world_m = state_matrix(&p, &ActorState { fall: 0.0, ..st });
+        let w = compose(&sk, &local);
+        Some((p.skeleton.clone(), w.iter().map(|b| world_m * Mat4::from(*b)).collect()))
+    }
+
     /// Reads clip `name` now (a clip laid over later); its length in seconds.
     /// Reads model `name` now (a weapon's attached model).
     /// Gives actor `i` its own copies of batches of its model (cooked batch, vertices,
