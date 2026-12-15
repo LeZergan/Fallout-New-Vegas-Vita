@@ -905,6 +905,8 @@ pub struct World {
     /// Player movement/encumbrance/crippled-limb state refreshed from NVForever.
     mobility: crate::gamecombat::PlayerMobility,
     mobility_in: f32,
+    /// The crippled-limb picture at the HUD's top right.
+    limb_flash: nvv_game::pipboy::LimbFlash,
     was_overencumbered: bool,
     concussion_in: f32,
     concussion_pulse: f32,
@@ -2030,6 +2032,7 @@ pub fn load() -> Option<World> {
         block: 0.0,
         mobility: crate::gamecombat::PlayerMobility::default(),
         mobility_in: 0.0,
+        limb_flash: Default::default(),
         was_overencumbered: false,
         concussion_in: 16.0,
         concussion_pulse: 0.0,
@@ -2716,8 +2719,10 @@ impl World {
                 self.notices.push_back(("You are over-encumbered and cannot run!".to_string(), NOTICE_TIME));
             }
             self.was_overencumbered = mob.overencumbered;
+            self.limb_flash.read(mob.limbs);
             self.mobility = mob;
         }
+        self.limb_flash.tick(real_dt);
         // Not while the weapon is still coming out or going away. L zooms ranged weapons and
         // raises a guard block when holding melee/unarmed weapons.
         let is_melee = self.gun.def.melee.is_some() || self.gun.def.id == nvv_game::weapon::FISTS_ID;
@@ -14283,6 +14288,7 @@ impl World {
                 time: self.seconds,
             };
             nvv_game::hud::draw_hud(ui, &self.hud_art, &view);
+            self.limb_flash.draw(ui, &self.pipboy.art, view.alpha);
         }
         let _ = target;
         // No text on the player's death: the original shows none (the user, 2026-12-02).

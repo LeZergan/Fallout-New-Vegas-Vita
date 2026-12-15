@@ -468,6 +468,8 @@ pub struct PlayerMobility {
     pub head_crippled: bool,
     /// A leg crippled (and IgnoreCrippledLimbs not set): the body limps in third person.
     pub leg_crippled: bool,
+    /// Head, torso, left arm, right arm, left leg, right leg crippled (the HUD's picture).
+    pub limbs: [bool; 6],
 }
 
 impl Default for PlayerMobility {
@@ -479,6 +481,7 @@ impl Default for PlayerMobility {
             right_arm_crippled: false,
             head_crippled: false,
             leg_crippled: false,
+            limbs: [false; 6],
         }
     }
 }
@@ -1645,7 +1648,9 @@ impl GameLayer {
         // legs do not count (IgnoreCrippledLimbs, as GetActorWalkSpeed @fnv 0x00647d10).
         let leg_crippled = (g.is_crippled(p, fnv_game::combat::LEFT_MOBILITY) || g.is_crippled(p, fnv_game::combat::RIGHT_MOBILITY))
             && g.actor_value_now(p, nvv_render::actors::IGNORE_CRIPPLED_LIMBS) <= 0.0;
-        PlayerMobility { move_mult, overencumbered, left_arm_crippled, right_arm_crippled, head_crippled, leg_crippled }
+        use fnv_game::combat::{HEAD, LEFT_ARM, LEFT_MOBILITY, RIGHT_ARM, RIGHT_MOBILITY, TORSO};
+        let limbs = [HEAD, TORSO, LEFT_ARM, RIGHT_ARM, LEFT_MOBILITY, RIGHT_MOBILITY].map(|c| g.is_crippled(p, c));
+        PlayerMobility { move_mult, overencumbered, left_arm_crippled, right_arm_crippled, head_crippled, leg_crippled, limbs }
     }
 
     /// Returns a 1:1 FNV refusal message when fast travel is blocked by script override,

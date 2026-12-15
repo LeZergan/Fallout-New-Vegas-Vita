@@ -1752,33 +1752,8 @@ impl PipBoy {
         let (px, py, pw) = (50.0, 110.0, 855.0);
         let (hw, hh) = (85.0 * z, 92.0 * z);
         let (hx, hy) = (px + (pw - hw) * 0.5, py + 40.0);
-        let (tx, ty) = (hx - 14.0 * z, hy + 86.0 * z);
-        // (part, x, y, w, h, texture w, texture h) relative to the head (0, 1) or the torso
-        // (2..5). The textures are padded to powers of two with the drawing in the top-left
-        // corner: the game draws a texture at its size × zoom, cut to w × h, so only that
-        // corner is shown (stretching the whole texture bent each piece by its own padding).
-        // The parts are in the limbs' order; the Vault Boy's left is the screen's right.
-        let parts = [
-            (1, tx, ty, 102.0, 128.0, 128.0, 128.0),
-            (2, tx + 90.0 * z, ty, 100.0, 52.0, 128.0, 64.0),
-            (3, tx - 88.0 * z, ty - 5.0 * z, 96.0, 54.0, 128.0, 64.0),
-            (4, tx + 47.0 * z, ty + 86.0 * z, 72.0, 112.0, 128.0, 128.0),
-            (5, tx - 37.0 * z, ty + 83.0 * z, 84.0, 112.0, 128.0, 128.0),
-            (0, hx, hy, 85.0, 92.0, 128.0, 128.0),
-        ];
         let crippled = |k: usize| sp.limbs[k] <= 0.0;
-        for (k, x, y, w, h, tw, th) in parts {
-            let uv = [0.0, 0.0, w / tw, h / th];
-            match (self.art.body_broken[k], self.art.body[k]) {
-                (Some(t), _) if crippled(k) => ui.image(t, x, y, w * z, h * z, uv, AMBER),
-                (_, Some(t)) => ui.image(t, x, y, w * z, h * z, uv, if crippled(k) { DIM } else { AMBER }),
-                _ => {}
-            }
-        }
-        if let Some(t) = self.art.face {
-            let (fw, fh) = (48.0 * z, 64.0 * z);
-            ui.image(t, hx + 21.0, hy + (hh - fh) * 0.5 + 16.0 * z, fw, fh, [0.0, 0.0, 48.0 / 64.0, 1.0], AMBER);
-        }
+        vault_boy(ui, &self.art, hx, hy, z, &|k| (crippled(k), AMBER), AMBER);
         // Each part's bar under its bracket, from the head's corner: head, torso, left arm
         // (screen right), right arm, left leg, right leg [documented: stats_menu.xml,
         // `stats_player_<part>_pct` and its meter]. "Crippled" in the bar's place at 0.
@@ -2117,6 +2092,112 @@ fn effects_view(ui: &mut Ui, sp: &StatusPage) {
     }
 }
 
+/// The Vault Boy of the CND page, the head's top left at (`hx`, `hy`), at zoom `z`; `look(k)`
+/// for limb `k` (head, torso, left arm, right arm, left leg, right leg): whether it is drawn
+/// crippled (its broken picture, else the whole one dim) and its colour.
+pub fn vault_boy(ui: &mut Ui, art: &Art, hx: f32, hy: f32, z: f32, look: &dyn Fn(usize) -> (bool, [f32; 4]), face: [f32; 4]) {
+    let hh = 92.0 * z;
+    let (tx, ty) = (hx - 14.0 * z, hy + 86.0 * z);
+    // (part, x, y, w, h, texture w, texture h) relative to the head (0, 1) or the torso
+    // (2..5). The textures are padded to powers of two with the drawing in the top-left
+    // corner: the game draws a texture at its size × zoom, cut to w × h, so only that
+    // corner is shown (stretching the whole texture bent each piece by its own padding).
+    // The parts are in the limbs' order; the Vault Boy's left is the screen's right.
+    let parts = [
+        (1, tx, ty, 102.0, 128.0, 128.0, 128.0),
+        (2, tx + 90.0 * z, ty, 100.0, 52.0, 128.0, 64.0),
+        (3, tx - 88.0 * z, ty - 5.0 * z, 96.0, 54.0, 128.0, 64.0),
+        (4, tx + 47.0 * z, ty + 86.0 * z, 72.0, 112.0, 128.0, 128.0),
+        (5, tx - 37.0 * z, ty + 83.0 * z, 84.0, 112.0, 128.0, 128.0),
+        (0, hx, hy, 85.0, 92.0, 128.0, 128.0),
+    ];
+    for (k, x, y, w, h, tw, th) in parts {
+        let uv = [0.0, 0.0, w / tw, h / th];
+        let (crippled, colour) = look(k);
+        match (art.body_broken[k], art.body[k]) {
+            (Some(t), _) if crippled => ui.image(t, x, y, w * z, h * z, uv, colour),
+            (_, Some(t)) => ui.image(t, x, y, w * z, h * z, uv, if crippled { [colour[0], colour[1], colour[2], colour[3] * DIM[3]] } else { colour }),
+            _ => {}
+        }
+    }
+    if let Some(t) = art.face {
+        let (fw, fh) = (48.0 * z, 64.0 * z);
+        ui.image(t, hx + 21.0 * z / 1.45, hy + (hh - fh) * 0.5 + 16.0 * z, fw, fh, [0.0, 0.0, 48.0 / 64.0, 1.0], face);
+    }
+}
+
+/// How long the crippled-limb picture shows at the HUD's top right, its fades and its
+/// flash [NVForever hud_limbs.rs: 5 s (the owner's), fades 0.85 s and a rising sawtooth of
+/// 0.54 s that stops at 4.3 s, observed in captures of the original].
+const LIMB_SHOW: f32 = 5.0;
+const LIMB_FADE: f32 = 0.85;
+const LIMB_FLASH: f32 = 0.54;
+const LIMB_FLASH_STOP: f32 = 4.3;
+
+/// The crippled-limb picture at the top right of the HUD: the Vault Boy for a few seconds
+/// after one of the player's limbs is crippled, the limb just crippled flashing red, those
+/// crippled before in the broken picture [NVForever hud.md §12, hud_limbs.rs;
+/// `crippled_limb_indicator` of hud_main_menu.xml].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LimbFlash {
+    /// The limbs crippled as last read (None before the first reading: a game loaded with
+    /// a crippled limb shows nothing).
+    crippled: Option<[bool; 6]>,
+    fresh: [bool; 6],
+    /// Seconds since the picture came up, while it shows.
+    shown: Option<f32>,
+}
+
+impl LimbFlash {
+    /// The player's limbs as read now (head, torso, left arm, right arm, left leg, right
+    /// leg): a limb crippled since the last reading brings the picture up.
+    pub fn read(&mut self, crippled: [bool; 6]) {
+        let before = self.crippled.replace(crippled);
+        let newly: [bool; 6] = std::array::from_fn(|k| crippled[k] && before.is_some_and(|b| !b[k]));
+        if newly.iter().any(|&n| n) {
+            self.fresh = newly;
+            self.shown = Some(0.0);
+        }
+    }
+
+    /// Time passes for the picture.
+    pub fn tick(&mut self, dt: f32) {
+        self.shown = self.shown.map(|t| t + dt).filter(|t| *t < LIMB_SHOW);
+    }
+
+    /// A new game or a loaded one: nothing shows, the next reading is the first.
+    pub fn reset(&mut self) {
+        *self = LimbFlash::default();
+    }
+
+    pub fn showing(&self) -> bool {
+        self.shown.is_some()
+    }
+
+    /// Draws it in the HUD's place (the interface's units, the view 960 high: the head's top
+    /// 170.7 down, the left arm's ink 100.5 from the right edge, the pieces at 0.74 of the
+    /// Pip-Boy's [NVForever hud_limbs.rs, measured on a screenshot of the original]).
+    pub fn draw(&self, ui: &mut Ui, art: &Art, alpha: f32) {
+        let (Some(t), Some(crippled)) = (self.shown, self.crippled) else { return };
+        let unit = crate::mainmenu::UNIT;
+        let z = 0.74 * unit;
+        let view_w = 960.0;
+        let (hx, hy) = (view_w - 100.5 * unit - 176.0 * z, 170.7 * unit);
+        let a = alpha * (t / LIMB_FADE).clamp(0.0, 1.0) * ((LIMB_SHOW - t) / LIMB_FADE).clamp(0.0, 1.0);
+        let amber = [AMBER[0], AMBER[1], AMBER[2], a];
+        let red = crate::hud::HUD_ALT;
+        let flash = (t % LIMB_FLASH) / LIMB_FLASH;
+        let look = |k: usize| {
+            if self.fresh[k] && t < LIMB_FLASH_STOP {
+                (true, [red[0], red[1], red[2], a * flash])
+            } else {
+                (crippled[k], amber)
+            }
+        };
+        vault_boy(ui, art, hx, hy, z, &look, amber);
+    }
+}
+
 /// An item's name within `room`: smaller down to three fifths of the lists' full size, then
 /// cut, but with its count kept ("Sunset Sarsap... (12)"): how many there are was cut off
 /// with the long names (New Vitas issue 14).
@@ -2203,6 +2284,33 @@ fn highlight(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
     ui.rect(x, y + h - 3.0, w, 3.0, lc);
     ui.rect(x, y, 3.0, h, lc);
     ui.rect(x + w - 3.0, y, 3.0, h, lc);
+}
+
+#[cfg(test)]
+mod limb_flash_tests {
+    use super::LimbFlash;
+
+    #[test]
+    fn a_new_cripple_shows_for_five_seconds() {
+        let mut f = LimbFlash::default();
+        let mut legs = [false; 6];
+        legs[4] = true;
+        // Crippled already at the first reading (a loaded game): nothing shows.
+        f.read(legs);
+        assert!(!f.showing());
+        legs[5] = true;
+        f.read(legs);
+        assert!(f.showing());
+        assert_eq!(f.fresh, [false, false, false, false, false, true]);
+        f.tick(4.9);
+        f.read(legs);
+        assert!(f.showing(), "the same limbs read again keep it up");
+        f.tick(0.2);
+        assert!(!f.showing());
+        legs[5] = false;
+        f.read(legs);
+        assert!(!f.showing(), "a healed limb shows nothing");
+    }
 }
 
 #[cfg(test)]
