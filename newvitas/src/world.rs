@@ -16282,7 +16282,13 @@ impl World {
                 hours
             }
         };
-        self.body = nvv_phys::Character::new(m.pos + Vec3::new(0.0, 0.0, 40.0));
+        // At the marker's arrival point, facing its way, where it has one.
+        let arrival = self.game.travel_arrival(m.world, m.pos.to_array());
+        let at = arrival.map_or(m.pos, |(p, _)| Vec3::from(p));
+        if let Some((_, rot_z)) = arrival {
+            self.yaw = std::f32::consts::FRAC_PI_2 - rot_z;
+        }
+        self.body = nvv_phys::Character::new(at + Vec3::new(0.0, 0.0, 40.0));
         self.eye = self.body.eye();
         self.land_on_ground = true;
         self.door = None;
@@ -16290,7 +16296,7 @@ impl World {
         if self.settings.save_on_travel {
             self.save_timer = self.save_timer.min(1.0);
         }
-        crate::info!("Fast travel to {} ({:.0}, {:.0}), {:.1} h on the road", m.name, m.pos.x, m.pos.y, hours);
+        crate::info!("Fast travel to {} ({:.0}, {:.0}{}), {:.1} h on the road", m.name, at.x, at.y, if arrival.is_some() { ", its arrival marker" } else { "" }, hours);
         self.travel_loading = Some(std::time::Instant::now());
         self.toast = Some((m.name, 2.5));
     }

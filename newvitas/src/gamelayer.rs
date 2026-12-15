@@ -411,6 +411,20 @@ impl GameLayer {
         !g.turned.is_empty()
     }
 
+    /// Where fast travel to the map marker at `pos` in worldspace `world` puts the player:
+    /// the marker's linked reference (`XLKR`, an XMarkerHeading such as
+    /// GoodspringsArrivalMarker), its place and heading (radians) [NVForever
+    /// fast-travel.md §4: 182 of the 189 named markers have one; without one, the marker].
+    pub fn travel_arrival(&self, world: u32, pos: [f32; 3]) -> Option<([f32; 3], f32)> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let placed = &g.world.placed;
+        let cell = placed.world_cell_at(fnv_sim::FormId(world), pos)?;
+        let near = |p: [f32; 3]| (p[0] - pos[0]).hypot(p[1] - pos[1]);
+        let marker = placed.by_cell.get(&cell)?.iter().filter_map(|r| placed.get(*r)).filter(|r| r.map_marker.is_some() && near(r.pos) < 64.0).min_by(|a, b| near(a.pos).total_cmp(&near(b.pos)))?;
+        let to = placed.get(marker.linked?)?;
+        Some((to.pos, to.rot[2]))
+    }
+
     pub fn game_mut(&mut self) -> Option<&mut fnv_game::Game<'static>> {
         match self {
             GameLayer::Running(g, ..) => Some(g),
