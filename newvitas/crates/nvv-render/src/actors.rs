@@ -1394,6 +1394,11 @@ impl ActorSet {
             let mut local = pose_locals(&sk, anim.as_deref(), st.anim_t, over.as_ref().map(|(a, _, t)| (a.as_ref(), *t, whole)));
             let drawn_clip = if whole || p.form_id == crate::thirdperson::PLAYER_BODY_REF {
                 over.as_ref().map(|(_, n, _)| format!("{}|{n}", drawn_clip.as_deref().unwrap_or(""))).or(drawn_clip)
+            } else if over.is_some() {
+                // The arms' clip coming or going (a weapon raised or lowered) blends; its
+                // change between aim and shot does not, so the shot's kick is not dulled.
+                // Before, the arms snapped into and out of the aim.
+                Some(format!("{}|arms", drawn_clip.as_deref().unwrap_or("")))
             } else {
                 drawn_clip
             };
