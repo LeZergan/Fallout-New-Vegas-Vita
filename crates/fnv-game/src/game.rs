@@ -9443,7 +9443,9 @@ impl<'a> Game<'a> {
                 Operand::Global(Some(g)) => self.world.global(FormId(g)).map(|v| v as f64).unwrap_or(0.0),
                 Operand::Global(None) => 0.0,
             };
-            results.push(cond::CondResult { value, rhs, passed: c.cmp.test(value, rhs), or: c.or, on: on.map(|f| f.0) });
+            let passed = !value.is_nan() && c.cmp.test(value, rhs);
+            let value = if value.is_nan() { 0.0 } else { value };
+            results.push(cond::CondResult { value, rhs, passed, or: c.or, on: on.map(|f| f.0) });
         }
         self.condition_target = outer;
         results
@@ -9534,6 +9536,22 @@ impl<'a> Game<'a> {
         if functions::lookup(ctx.opcode).is_none() {
             if let Some(v) = self.extender_condition(&ctx, on, &c.params) {
                 return v;
+            }
+        }
+        // A function that needs a reference, run on none (a Run On Target with no
+        // target): the original does not call it and the item is false
+        // (TESConditionItem::IsTrue @fnv 0x00681600: `eval && (!needsRef || pTarget)`,
+        // else pData stays false). NaN marks it for `eval_conditions`. Before, it read 0
+        // and a warning, so `IsInCombat == 0` on a missing target passed.
+        if on.is_none() {
+            if let Some(functions::Kind::Impl(f)) = functions::lookup(ctx.opcode) {
+                let outer = functions::begin_unread();
+                let r = f(self, &ctx, &functions::Args(&c.params));
+                if matches!(&r, Err(e) if e == functions::NO_CALLING_REFERENCE) {
+                    functions::end_unread(outer);
+                    return f64::NAN;
+                }
+                return self.call_result(&ctx, r, functions::end_unread(outer)).unwrap_or(Value::ZERO).num();
             }
         }
         self.call_function(&ctx, &c.params).num()

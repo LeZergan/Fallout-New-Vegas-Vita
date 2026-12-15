@@ -80,12 +80,15 @@ pub struct Ctx {
     pub in_condition: bool,
 }
 
+/// The error of a function that needs a calling reference and has none.
+pub const NO_CALLING_REFERENCE: &str = "no calling reference";
+
 impl Ctx {
     /// The calling reference: explicit, else the script's own reference
     /// [hypothesis: a bare call in an object script runs on its reference,
     /// script-functions.md §6].
     pub fn subject(&self) -> Result<FormId, String> {
-        self.on.or(self.self_ref).ok_or_else(|| "no calling reference".to_string())
+        self.on.or(self.self_ref).ok_or_else(|| NO_CALLING_REFERENCE.to_string())
     }
 
     /// The calling reference, or the player when there is none (functions documented to

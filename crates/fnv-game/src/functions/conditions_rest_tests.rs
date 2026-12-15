@@ -279,3 +279,19 @@ fn the_second_batch_is_registered_and_reads_zero_with_nothing_there() {
         assert_eq!(ask(&mut g, &types, op, 0, NPC_EVIL), 0.0, "0x{op:04X}");
     }
 }
+
+/// A condition whose function needs a calling reference, run on none (a Run On Target
+/// with no target), is false without a call, as TESConditionItem::IsTrue (@fnv
+/// 0x00681600) leaves it; read as 0, `SameFactionAsPC == 0` passed.
+#[test]
+fn a_condition_with_no_reference_to_run_on_is_false() {
+    let f = fixture();
+    let types = ParamTypes::from_catalogue(&f.catalogue);
+    let mut g = game(&f);
+    let v = json!({"type": 0, "function": 0x1085 - 0x1000, "comparison_value_raw": 0.0f32.to_bits(), "parameter1_raw": 0, "parameter2_raw": 0});
+    let c = cond::parse(&v, &types, &|local| Some(local)).unwrap();
+    let before = g.events.len();
+    assert!(!g.conditions_pass(std::slice::from_ref(&c), None, None, "test"));
+    assert!(!g.events[before..].iter().any(|e| matches!(e.kind, EventKind::CallFailed { .. })), "{:?}", &g.events[before..]);
+    assert!(g.conditions_pass(std::slice::from_ref(&c), Some(NPC_EVIL), None, "test"), "with a subject it reads 0");
+}
