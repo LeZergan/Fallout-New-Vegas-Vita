@@ -73,6 +73,95 @@ pub struct Seen {
     pub clear: bool,
 }
 
+/// Fighters' flee checks (NVForever engine `npc_combat`, `flee_check_in` and
+/// `confidence_mod`): when each checks next (game seconds) and its fight's confidence
+/// modifier.
+pub type FleeChecks = std::collections::HashMap<u32, (f64, f64)>;
+
+/// Seconds between two blows at attack speed 1 (NVForever engine `npc_combat::STRIKE_SECONDS`).
+const STRIKE_SECONDS: f64 = 1.2;
+
+/// A number in 0..1 from `id` and `n` (the checks' spread; a hash, so a replay is the same).
+fn unit_of(id: u32, n: u64) -> f64 {
+    let mut x = (u64::from(id) << 32) ^ n ^ 0x9E37_79B9_7F4A_7C15;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Damage per second of what `id` fights with, for the threat ratios (NVForever engine
+/// `npc_combat::dps`): a gun's damage times its shots a second, a blow's damage times its
+/// attack multiplier over a strike's seconds, a creature's own attack over them.
+fn dps_of(g: &Game, cd: &CombatData, id: FormId) -> f64 {
+    let held = g.held_weapon(id).map(|(w, _)| w);
+    match held.and_then(|w| cd.forms.weapons.get(&w)) {
+        Some(ws) if damage::AttackKind::of(ws) == damage::AttackKind::Gun => {
+            let per_second = if ws.automatic && ws.fire_rate > 0.0 { ws.fire_rate } else if ws.attack_shots_per_sec > 0.0 { ws.attack_shots_per_sec } else { 1.0 };
+            f64::from(ws.base_damage.max(0)) * f64::from(per_second)
+        }
+        Some(ws) => f64::from(ws.base_damage.max(0)) * f64::from(ws.attack_mult.max(0.25)) / STRIKE_SECONDS,
+        None => match g.creature_attack(id) {
+            Some((d, _)) => d / STRIKE_SECONDS,
+            None => cd.forms.weapons.get(&FormId(nvv_game::weapon::FISTS_ID)).map_or(1.0, |ws| f64::from(ws.base_damage.max(1)) / STRIKE_SECONDS),
+        },
+    }
+}
+
+/// Whether `id`, fighting the player, flees now. A cowardly one or a child flees at once;
+/// another, once hurt, checks now and then (the threat ratio update time, spread) whether
+/// its group's strength against the player's, or its own survival, falls below its
+/// confidence with this fight's modifier (NVForever engine `npc_combat`, "Confidence: once
+/// hurt, now and then"; `Game::flee_check`; the original's `CombatState::CheckShouldFlee`
+/// @fnv 0x009a1380 compares the threat ratio with the confidence level). Only cowards and
+/// children fled before: raiders fought to the death however outgunned.
+fn flees_now(g: &mut Game, id: FormId, checks: &mut FleeChecks) -> bool {
+    if g.always_flees(id) || g.never_fights(id) {
+        return true;
+    }
+    let Some(cd) = data() else { return false };
+    let now = g.time;
+    let update = g.threat_ratio_update_time().max(0.1);
+    let entry = match checks.get(&id.0) {
+        Some(&e) => e,
+        None => {
+            // This fight's confidence modifier, not for the foolhardy; the first check
+            // within the update time [documented: GECK wiki Confidence].
+            let threshold = g.confidence_threshold(id);
+            let (lo, hi) = g.confidence_modifier_range();
+            let modifier = if threshold > 0.0 { lo + (hi - lo) * unit_of(id.0, 1) } else { 0.0 };
+            let e = (now + update * unit_of(id.0, 2), modifier);
+            checks.insert(id.0, e);
+            e
+        }
+    };
+    if now < entry.0 {
+        return false;
+    }
+    checks.insert(id.0, (now + update * unit_of(id.0, now.to_bits()), entry.1));
+    let (health, full) = g.health_now_and_full(id);
+    if health >= full {
+        return false;
+    }
+    let mine = fnv_game::combat_group::Strength { health, dps: dps_of(g, cd, id) };
+    g.awareness.tactics.strengths.insert(id, mine);
+    let (player_health, _) = g.health_now_and_full(FormId::PLAYER_REF);
+    let theirs = fnv_game::combat_group::Strength { health: player_health, dps: dps_of(g, cd, FormId::PLAYER_REF) };
+    g.awareness.tactics.strengths.insert(FormId::PLAYER_REF, theirs);
+    let check = g.flee_check(id, entry.1);
+    if check.flees {
+        crate::info!(
+            "NPCs: {} flees: {} threat ratio {:.3} below its confidence {:.3} (rating {}, health {health:.0} of {full:.0})",
+            g.data.name(id),
+            if check.personal { "personal survival" } else { "group" },
+            if check.personal { check.personal_ratio } else { check.group_ratio }.unwrap_or(0.0),
+            check.threshold,
+            check.rating
+        );
+    }
+    check.flees
+}
+
 /// Reads `combat/` under the cooked folder on a thread of its own.
 pub fn start_loading(cooked: &Path) {
     let dir = cooked.join("combat");
@@ -763,7 +852,7 @@ impl GameLayer {
     /// fight (Assistance) and the comrades near (`near`) are alarmed. Back: who fights the
     /// player now among `near`, and whether each flees instead (a cowardly one, a child:
     /// `Game::always_flees`, `Game::never_fights`); and lines for the log.
-    pub fn react_to_hits(&mut self, hits: &[(u32, u32, [f32; 3])], near: &[(u32, [f32; 3])], fleeing: &std::collections::HashMap<u32, bool>) -> (Vec<(u32, bool)>, Vec<String>) {
+    pub fn react_to_hits(&mut self, hits: &[(u32, u32, [f32; 3])], near: &[(u32, [f32; 3])], fleeing: &std::collections::HashMap<u32, bool>, checks: &mut FleeChecks) -> (Vec<(u32, bool)>, Vec<String>) {
         let GameLayer::Running(g, ..) = self else { return (Vec::new(), Vec::new()) };
         let mut log = Vec::new();
         g.begin_detection_round();
@@ -807,7 +896,7 @@ impl GameLayer {
             if !fights {
                 continue;
             }
-            let flees = g.always_flees(id) || g.never_fights(id);
+            let flees = fleeing.contains_key(&r) || flees_now(g, id, checks);
             if flees && !fleeing.contains_key(&r) {
                 if let Some(at) = player_at {
                     g.start_flight(id, FormId::PLAYER_REF, at);
@@ -927,6 +1016,7 @@ impl GameLayer {
         people: &[Seen],
         hits: &[(u32, u32, [f32; 3])],
         fleeing: &std::collections::HashMap<u32, bool>,
+        checks: &mut FleeChecks,
         log: &mut Vec<String>,
     ) -> Vec<(u32, bool)> {
         let GameLayer::Running(g, ..) = self else { return Vec::new() };
@@ -988,7 +1078,7 @@ impl GameLayer {
             if !fights {
                 continue;
             }
-            let flees = g.always_flees(id) || g.never_fights(id);
+            let flees = fleeing.contains_key(&p.id) || flees_now(g, id, checks);
             if flees && !fleeing.contains_key(&p.id) {
                 if let Some(at) = player_at {
                     g.start_flight(id, player, at);

@@ -367,6 +367,8 @@ pub struct ActorSet {
     pub ragdoll: HashMap<usize, Vec<(usize, Mat4)>>,
     /// The seated loop by skeleton (`actors/sit.txt`): what an actor on a seat plays.
     pub sit: HashMap<String, String>,
+    /// Each movement clip's speed over the ground, units a second (`actors/clip_speeds.txt`).
+    pub speeds: HashMap<String, f32>,
     /// An actor's own clip on furniture (getting on, the marker's loop, getting off),
     /// played for `Clip::Sit` instead of its skeleton's seated loop.
     pub seat_clip: HashMap<usize, String>,
@@ -472,6 +474,15 @@ impl ActorSet {
                 Some((f.next()?.to_string(), f.next()?.to_string()))
             })
             .collect();
+        // Movement clips' speeds ("<clip> <units a second>"; a later line wins).
+        let speeds: HashMap<String, f32> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("clip_speeds.txt"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (n, v) = l.split_once(' ')?;
+                Some((n.to_string(), v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)?))
+            })
+            .collect();
         Some(Ok(ActorSet {
             dir: dir.to_path_buf(),
             lamps: crate::lamps::read(dir),
@@ -499,6 +510,7 @@ impl ActorSet {
             ragdoll: HashMap::new(),
             cut: HashMap::new(),
             sit,
+            speeds,
             look_at: HashMap::new(),
             layers: HashMap::new(),
             nod: HashMap::new(),
@@ -552,6 +564,7 @@ impl ActorSet {
             face: HashMap::new(),
             ragdoll: HashMap::new(),
             sit: HashMap::new(),
+            speeds: HashMap::new(),
             look_at: HashMap::new(),
             layers: HashMap::new(),
             cut: HashMap::new(),
@@ -1051,6 +1064,14 @@ impl ActorSet {
         let (radius, height) = self.models.get(&p.model).and_then(Option::as_ref).map_or((22.0, 128.0), |m| m.body_size);
         let scale = p.scale.abs();
         ((radius * scale).clamp(10.0, 64.0), (height * scale).clamp(24.0, 240.0))
+    }
+
+    /// How fast actor `i` runs over the ground (units a second): its run clip's own speed
+    /// at its scale (`speeds`), as the engine moves an actor by its movement clip.
+    pub fn run_speed(&self, i: usize) -> Option<f32> {
+        let p = self.placed.get(i)?;
+        let name = clip_file(p, self.walk.get(i).and_then(|w| w.as_ref()), Clip::Run)?;
+        Some(self.speeds.get(name)? * p.scale.abs().max(0.1))
     }
 
     /// The length (seconds) of an actor's clip, once it is in.

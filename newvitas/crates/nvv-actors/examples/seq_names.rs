@@ -13,7 +13,18 @@ fn main() {
             continue;
         };
         let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &schema);
-        let names: Vec<_> = fnv_nif::anim::sequences(&file, &dec).into_iter().map(|q| q.name).collect();
-        println!("{path}: {names:?}");
+        for q in fnv_nif::anim::sequences(&file, &dec) {
+            let len = q.stop_time - q.start_time;
+            let root = q.accum_root_name.clone();
+            let moved = q.tracks.iter().find(|t| t.node_name == root).and_then(|t| match &t.data {
+                fnv_nif::anim::TrackData::Transform(tt) => {
+                    let a = tt.translation.sample(q.start_time)?;
+                    let b = tt.translation.sample(q.stop_time)?;
+                    Some(((b[0] - a[0]).hypot(b[1] - a[1]), b[2] - a[2]))
+                }
+                _ => None,
+            });
+            println!("{path}: {:?} {len:.3} s, root {root:?} moved {moved:?} = {:?} u/s", q.name, moved.map(|m| m.0 / len.max(0.001)));
+        }
     }
 }

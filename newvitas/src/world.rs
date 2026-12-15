@@ -342,6 +342,8 @@ pub struct World {
     detect_bands: Vec<(u32, u8)>,
     detect_shot: f64,
     detect_log: Vec<String>,
+    /// Fighters' flee checks (`gamecombat::FleeChecks`).
+    flee_checks: crate::gamecombat::FleeChecks,
     detect_measured_at: f32,
     /// The round has settled (`GameLayer::detection_settle`); a new one may begin.
     detect_settled: bool,
@@ -1542,6 +1544,7 @@ pub fn load() -> Option<World> {
         detect_bands: Vec::with_capacity(DETECT_MAX),
         detect_shot: 0.0,
         detect_log: Vec::new(),
+        flee_checks: Default::default(),
         detect_measured_at: -100.0,
         detect_settled: true,
         spawn_templates: HashMap::new(),
@@ -9913,6 +9916,23 @@ impl World {
     }
 
     #[cfg(feature = "devscript")]
+    pub fn dev_aim_at(&mut self, r: u32) {
+        let at = self.actors.as_ref().and_then(|a| {
+            let a = a.borrow();
+            let i = a.placed.iter().position(|p| p.form_id == r)?;
+            let mid = a.bounds(i).map_or(a.states[i].pos + Vec3::new(0.0, 0.0, 40.0), |(c, _)| c);
+            Some((mid, a.states[i].dead))
+        });
+        match at {
+            Some((mid, dead)) => {
+                crate::info!("Script: aim at {r:08X} ({:.0} away{})", (mid - self.eye).length(), if dead { ", dead" } else { "" });
+                self.dev_aim(mid.to_array());
+            }
+            None => crate::warn!("Script: no actor {r:08X}"),
+        }
+    }
+
+    #[cfg(feature = "devscript")]
     pub fn dev_aim(&mut self, at: [f32; 3]) {
         let d = Vec3::from(at) - self.eye;
         self.yaw = d.y.atan2(d.x);
@@ -15723,7 +15743,7 @@ impl World {
             return;
         }
         let mut hits = std::mem::take(&mut self.hits_to_react);
-        let fighting = self.game.detection_settle(&self.detect_people, &hits, &self.combat.fleeing, &mut self.detect_log);
+        let fighting = self.game.detection_settle(&self.detect_people, &hits, &self.combat.fleeing, &mut self.flee_checks, &mut self.detect_log);
         hits.clear();
         self.hits_to_react = hits;
         for l in self.detect_log.drain(..) {
@@ -15742,7 +15762,7 @@ impl World {
                     if let Some(ai) = self.gai.as_mut() {
                         ai.drop_actor(r);
                     }
-                    crate::info!("NPCs: {name} flees from the player (NVForever: cowardly)");
+                    crate::info!("NPCs: {name} flees from the player");
                 }
                 continue;
             }

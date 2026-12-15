@@ -51,9 +51,9 @@ fn adjusted_footing(body: Body, step: Vec2, nav: Option<&NavWorld>, ground: &dyn
     ((to.z - from.z).abs() <= 36.0 && sight(from + chest, to + chest)).then_some(to)
 }
 
-fn walk_around(state: &mut ActorState, way: Vec2, dt: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, sight: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
+fn walk_around(state: &mut ActorState, way: Vec2, dt: f32, speed: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, sight: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
     let from = state.pos;
-    let step = way.normalize_or_zero() * (CREATURE_SPEED * dt).min(way.length());
+    let step = way.normalize_or_zero() * (speed * dt).min(way.length());
     let body = bodies[slot];
     let clipped = body.map_or(step, |body| body_spacing::clip(body, step, bodies));
     let to = if let Some(body) = body.filter(|_| (clipped - step).length_squared() > 1e-5) {
@@ -546,6 +546,7 @@ impl Combat {
                 self.aim.remove(&i);
                 self.burst.remove(&i);
                 let dist = (st.pos - feet).truncate().length();
+                let speed = actors.run_speed(i).unwrap_or(CREATURE_SPEED);
                 let s = &mut actors.states[i];
                 if dist >= FLEE_DISTANCE || (cowering && dist >= FLEE_DISTANCE * 0.5) {
                     if !cowering {
@@ -588,8 +589,8 @@ impl Combat {
                     }
                 }
                 let way = (target - s.pos).truncate();
-                let moved = walk_around(s, way, dt, slot, &mut bodies, nav, &ground_at, sight);
-                s.anim_t += (moved / CREATURE_SPEED).min(dt);
+                let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, sight);
+                s.anim_t += (moved / speed).min(dt);
                 continue;
             }
             // Going for a weapon on the ground: along the navmesh to it, then standing by it.
@@ -600,6 +601,7 @@ impl Combat {
                 actors.overlay.remove(&i);
                 self.aim.remove(&i);
                 self.burst.remove(&i);
+                let speed = actors.run_speed(i).unwrap_or(CREATURE_SPEED);
                 let s = &mut actors.states[i];
                 let to = (goal - s.pos).truncate();
                 if to.length() > 1.0 {
@@ -637,8 +639,8 @@ impl Combat {
                     }
                 }
                 let way = (target - s.pos).truncate();
-                let moved = walk_around(s, way, dt, slot, &mut bodies, nav, &ground_at, sight);
-                s.anim_t += (moved / CREATURE_SPEED).min(dt);
+                let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, sight);
+                s.anim_t += (moved / speed).min(dt);
                 continue;
             }
             // One fighting another actor (NVForever's combat target): that actor's feet
@@ -733,6 +735,7 @@ impl Combat {
                 let until = (height * 0.65).clamp(36.0, 76.0);
                 let in_range = dist <= reach && (feet.z - st.pos.z).abs() <= until;
                 let swing = self.creature_swings.entry(form).or_default();
+                let speed = actors.run_speed(i).unwrap_or(CREATURE_SPEED);
                 let s = &mut actors.states[i];
                 let held_back = swing.active.is_none()
                     && in_range
@@ -770,7 +773,7 @@ impl Combat {
                     // reach for the moment of contact meant no creature ever hit a moving
                     // player (2026-12-02).
                     if dist > reach * 0.6 {
-                        walk_around(s, (feet - s.pos).truncate(), dt, slot, &mut bodies, nav, &ground_at, sight);
+                        walk_around(s, (feet - s.pos).truncate(), dt, speed, slot, &mut bodies, nav, &ground_at, sight);
                     }
                     let dist = (s.pos - feet).truncate().length();
                     let in_range = dist <= reach * MOVING_LEEWAY && (feet.z - s.pos.z).abs() <= until;
@@ -934,7 +937,7 @@ impl Combat {
                 }
                 if let Some(w) = c.way.first() {
                     let (facing, way) = (s.rot_z, (*w - s.pos).truncate());
-                    let moved = walk_around(s, way, dt * STEP_SPEED / CREATURE_SPEED, slot, &mut bodies, Some(nav), &ground_at, sight);
+                    let moved = walk_around(s, way, dt, STEP_SPEED, slot, &mut bodies, Some(nav), &ground_at, sight);
                     s.rot_z = facing;
                     let forward = Vec2::new(facing.sin(), facing.cos());
                     let (ahead, right) = (way.dot(forward), way.dot(Vec2::new(forward.y, -forward.x)));
@@ -952,6 +955,7 @@ impl Combat {
             } else {
                 self.stepping.remove(&i);
             }
+            let speed = actors.run_speed(i).unwrap_or(CREATURE_SPEED);
             let s = &mut actors.states[i];
             if !in_sight {
                 // The trigger let go: the next pull starts a fresh burst.
@@ -1052,8 +1056,8 @@ impl Combat {
                     }
                 }
                 let way = (target - s.pos).truncate();
-                let moved = walk_around(s, way, dt, slot, &mut bodies, nav, &ground_at, sight);
-                anim_dt = (moved / CREATURE_SPEED).min(dt);
+                let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, sight);
+                anim_dt = (moved / speed).min(dt);
             } else {
                 if s.clip != Clip::Attack {
                     s.clip = Clip::Attack;
@@ -1061,7 +1065,7 @@ impl Combat {
                 }
                 // Still after the player while it attacks (see the swing's above).
                 if dist > reach * 0.6 {
-                    walk_around(s, (feet - s.pos).truncate(), dt, slot, &mut bodies, nav, &ground_at, sight);
+                    walk_around(s, (feet - s.pos).truncate(), dt, speed, slot, &mut bodies, nav, &ground_at, sight);
                 }
                 let dist = (s.pos - feet).truncate().length();
                 // One bite per attack cycle, halfway through it, if the player is in reach then.
@@ -1131,7 +1135,7 @@ mod attack_tests {
         let mover = Body { id: 2, feet: state.pos, radius: 20.0, height: 128.0, movable: true };
         let blocker = Body { id: 4, feet: Vec3::X * 40.0, movable: false, ..mover };
         let mut bodies = [Some(mover), Some(blocker)];
-        let moved = walk_around(&mut state, Vec2::X * 100.0, 1.0 / 30.0, 0, &mut bodies, None, &|_| Some(0.0), &mut |_, to| to.y <= 0.0);
+        let moved = walk_around(&mut state, Vec2::X * 100.0, 1.0 / 30.0, CREATURE_SPEED, 0, &mut bodies, None, &|_| Some(0.0), &mut |_, to| to.y <= 0.0);
         assert!(moved > 5.0 && state.pos.y < 0.0);
         assert!(state.pos.distance(blocker.feet) >= 40.0);
         assert_eq!(bodies[0].unwrap().feet, state.pos);

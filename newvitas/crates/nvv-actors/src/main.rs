@@ -136,6 +136,11 @@ struct Out {
     anims: HashMap<String, Option<String>>,
     /// A cooked clip's length and text keys (seconds from its start), by cooked name.
     clip_keys: HashMap<String, (f32, Vec<(f32, String)>)>,
+    /// A cooked clip's own speed over the ground (units a second): how far its accumulation
+    /// root (`Bip01`) goes from its start to its end, over its length. The engine moves an
+    /// actor at the speed of the movement clip it plays (a gecko runs 579 units a second, a
+    /// deathclaw 600, a dog 333). Added to `actors/clip_speeds.txt` when this goes.
+    speeds: HashMap<String, f32>,
     textures: HashMap<String, Option<String>>,
     /// The size each is to be kept at (`nvv_cooked::wanted`), written when this goes.
     wanted: HashMap<String, u32>,
@@ -165,6 +170,14 @@ struct Out {
 impl Drop for Out {
     fn drop(&mut self) {
         nvv_cooked::wanted::add(&self.dir, &self.wanted).expect("the textures' sizes");
+        if !self.speeds.is_empty() {
+            use std::io::Write;
+            let mut lines: Vec<String> = self.speeds.iter().map(|(n, v)| format!("{n} {v:.1}\n")).collect();
+            lines.sort();
+            // In one write: steps run beside each other.
+            let path = self.dir.join(fmt::ACTOR_DIR).join("clip_speeds.txt");
+            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.concat().as_bytes())).expect("actors/clip_speeds.txt");
+        }
     }
 }
 
@@ -178,6 +191,7 @@ impl Out {
             models: HashMap::new(),
             anims: HashMap::new(),
             clip_keys: HashMap::new(),
+            speeds: HashMap::new(),
             textures: HashMap::new(),
             wanted: HashMap::new(),
             stats: BTreeMap::new(),
@@ -565,6 +579,16 @@ impl Out {
             }
             let name = format!("{}.nvk", short_hash(c));
             self.write("anims", &name, &AnimFile { fps: FPS, bones, frames }.to_packed());
+            let root = seq.tracks.iter().find(|t| t.node_name.is_some() && t.node_name == seq.accum_root_name).and_then(|t| match &t.data {
+                fnv_nif::anim::TrackData::Transform(tt) => {
+                    let (a, b) = (tt.translation.sample(seq.start_time)?, tt.translation.sample(seq.stop_time)?);
+                    Some((b[0] - a[0]).hypot(b[1] - a[1]))
+                }
+                _ => None,
+            });
+            if let Some(d) = root.filter(|d| *d > 1.0 && len > 0.01) {
+                self.speeds.insert(name.clone(), d / len);
+            }
             self.clip_keys.insert(name.clone(), (len, seq.text_keys.iter().map(|(t, k)| ((t - seq.start_time).clamp(0.0, len), k.clone())).collect()));
             result = Some(name);
             break;
