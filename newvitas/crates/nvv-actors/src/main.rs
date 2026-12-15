@@ -528,6 +528,49 @@ impl Out {
         self.clip(&folder, "walk", &c, sk)
     }
 
+    /// The limping clips of a skeleton's folder, `<folder>\locomotion\hurt\`: its walk
+    /// (`Forward`) and run (`FastForward`), sampled. A file's move is read from its stem,
+    /// else its sequence's name, by NVForever's rule (`fnv_actor::locomotion::hurt_move`;
+    /// docs/spec-notes/actors.md §8.11: `mtforward_hurt.kf`, the brahmin's
+    /// `mt forwardforward_hurt.kf` by its sequence `Forward_Hurt`); the first file in name
+    /// order wins. None for a move the folder has no clip for (the actor keeps its usual
+    /// clip).
+    fn hurt(&mut self, skeleton_path: &str, sk: &Skeleton) -> fmt::HurtClips {
+        use fnv_actor::locomotion::{hurt_move, Move, HURT_FOLDER};
+        let folder = skeleton_path.rsplit_once('\\').map_or("", |(f, _)| f).to_string();
+        let memo = |kind: &str| format!("{folder}|{kind}");
+        if let (Some(walk), Some(run)) = (self.anims.get(&memo("hurt walk")), self.anims.get(&memo("hurt run"))) {
+            return fmt::HurtClips { walk: walk.clone(), run: run.clone() };
+        }
+        let dir = format!("{folder}\\{HURT_FOLDER}\\");
+        let mut files: Vec<String> = self.vfs.list(&dir).into_iter().filter(|p| p.len() > dir.len() && !p[dir.len()..].contains('\\') && p.ends_with(".kf")).collect();
+        files.sort();
+        let mut moves: Vec<(Move, String)> = Vec::new();
+        for p in files {
+            let stem = &p[dir.len()..p.len() - 3];
+            let mv = match hurt_move(stem, None) {
+                Some(m) => Some(m),
+                None => {
+                    let seq = self.vfs.read(&p).and_then(|bytes| {
+                        let file = fnv_nif::file::NifFile::parse(&bytes, Some(&self.schema)).ok()?;
+                        let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &self.schema);
+                        let name = fnv_nif::anim::sequences(&file, &dec).into_iter().next().and_then(|q| q.name);
+                        name
+                    });
+                    hurt_move(stem, seq.as_deref())
+                }
+            };
+            if let Some(m) = mv {
+                moves.push((m, p.clone()));
+            }
+        }
+        let of = |m: Move| moves.iter().filter(|(k, _)| *k == m).map(|(_, p)| p.clone()).collect::<Vec<String>>();
+        let (walks, runs) = (of(Move::Forward), of(Move::FastForward));
+        let walk = self.clip(&folder, "hurt walk", &walks, sk);
+        let run = self.clip(&folder, "hurt run", &runs, sk);
+        fmt::HurtClips { walk, run }
+    }
+
     /// The movement clips of a skeleton's folder (and its `locomotion` folder) known by the
     /// name of the sequence inside, `names` in order, when none has the usual file name: the
     /// engine finds an animation group by its sequence's name, not the file's, and the
@@ -654,6 +697,7 @@ impl Out {
                 "run" => "run clips missing",
                 "walk" => "walk clips missing",
                 k if k.starts_with("idle:") => "idle tree clips missing",
+                k if k.starts_with("hurt") => "limping clips missing (the usual ones kept)",
                 _ => "attack clips missing",
             });
         }
@@ -1988,6 +2032,8 @@ fn main() {
     let mut sound_cache: HashMap<u32, Option<String>> = HashMap::new();
     let mut sounds_txt = String::new();
     let mut walk_txt = String::new();
+    // Each cooked skeleton's limping clips, by its cooked name.
+    let mut hurt: BTreeMap<String, fmt::HurtClips> = BTreeMap::new();
     // The poses the designers left corpses in (`actors/poses.txt`), and each skeleton's
     // ragdoll bodies (their nodes, in the file's order).
     let mut poses_txt = String::new();
@@ -2189,6 +2235,11 @@ fn main() {
         if let Some(w) = out.walk(&skel_path, &sk).filter(|w| Some(w) != run.as_ref()) {
             walk_txt += &format!("{r:08X} {w}\n");
         }
+        // Its skeleton's limping clips (`actors/hurt.txt`), once a skeleton.
+        if !hurt.contains_key(&skel_name) {
+            let h = out.hurt(&skel_path, &sk);
+            hurt.insert(skel_name.clone(), h);
+        }
         let attack = if &sig == b"ACRE" { out.attack(&skel_path, &sk) } else { None };
         let st = combat_stats(&lo, resolved_base, &sig);
         if &sig == b"ACRE" {
@@ -2265,6 +2316,9 @@ fn main() {
     std::fs::create_dir_all(out_dir.join(fmt::ACTOR_DIR)).unwrap();
     std::fs::write(out_dir.join(fmt::ACTOR_DIR).join("actors.txt"), text).unwrap();
     std::fs::write(out_dir.join(fmt::ACTOR_DIR).join("walk.txt"), &walk_txt).unwrap();
+    let hurt_txt: String = hurt.iter().filter(|(_, h)| h.walk.is_some() || h.run.is_some()).map(|(s, h)| fmt::hurt_line(s, h)).collect();
+    println!("limping clips: {} skeletons", hurt_txt.lines().count());
+    std::fs::write(out_dir.join(fmt::ACTOR_DIR).join("hurt.txt"), &hurt_txt).unwrap();
     std::fs::write(out_dir.join(fmt::ACTOR_DIR).join("gore_map.txt"), gore_map.iter().map(|(b, p)| format!("{b:08X} {p:08X}\n")).collect::<String>()).unwrap();
     std::fs::write(out_dir.join(fmt::ACTOR_DIR).join("outfits.txt"), &outfits_txt).unwrap();
     println!("outfits: {} people in layers, {} armour layers", outfits_txt.lines().filter(|l| l.starts_with("npc ")).count(), outfits_txt.lines().filter(|l| l.starts_with("wear ")).count());

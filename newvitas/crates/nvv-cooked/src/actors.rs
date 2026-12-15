@@ -8,6 +8,7 @@
 //! - `anims/<name>.nvk`: frames per second, frame count, the skeleton bones the clip moves,
 //!   then per frame and bone a rotation (w, x, y, z) and a translation, relative to the parent.
 //! - `actors.txt`: one placed actor per line.
+//! - `hurt.txt`: each skeleton's limping walk and run clips ([`HurtClips`]).
 //!
 //! All binary files are packed (`crate::pack`).
 
@@ -460,9 +461,53 @@ pub fn read_placed(text: &str) -> Vec<Placed> {
     text.lines().filter_map(Placed::parse).collect()
 }
 
+/// A skeleton's limping clips (`actors/hurt.txt`), from its `locomotion\hurt\` folder:
+/// the walk (`Forward`) and the run (`FastForward`) an actor on a crippled leg moves on
+/// (NVForever docs/spec-notes/actors.md §8.11, §8.12). Their speeds are in
+/// `clip_speeds.txt` with the other clips'.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HurtClips {
+    pub walk: Option<String>,
+    pub run: Option<String>,
+}
+
+/// A line of `actors/hurt.txt`: "<skeleton> <walk clip|-> <run clip|->".
+pub fn hurt_line(skeleton: &str, clips: &HurtClips) -> String {
+    format!("{skeleton} {} {}\n", clips.walk.as_deref().unwrap_or("-"), clips.run.as_deref().unwrap_or("-"))
+}
+
+/// Reads `actors/hurt.txt`: the limping clips by cooked skeleton (lines with neither
+/// clip, or too few fields, are left out).
+pub fn read_hurt(text: &str) -> std::collections::HashMap<String, HurtClips> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 3 {
+                return None;
+            }
+            let clip = |s: &str| (s != "-").then(|| s.to_string());
+            let c = HurtClips { walk: clip(f[1]), run: clip(f[2]) };
+            (c.walk.is_some() || c.run.is_some()).then(|| (f[0].to_string(), c))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hurt_clips_round_trip() {
+        let both = HurtClips { walk: Some("a1.nvk".into()), run: Some("b2.nvk".into()) };
+        let walk_only = HurtClips { walk: Some("c3.nvk".into()), run: None };
+        let text = hurt_line("s1.nvb", &both) + &hurt_line("s2.nvb", &walk_only) + &hurt_line("s3.nvb", &HurtClips::default()) + "s4.nvb x\n\n";
+        let read = read_hurt(&text);
+        assert_eq!(read.len(), 2);
+        assert_eq!(read.get("s1.nvb"), Some(&both));
+        assert_eq!(read.get("s2.nvb"), Some(&walk_only));
+        // Neither clip, or a short line: not read.
+        assert!(read.get("s3.nvb").is_none() && read.get("s4.nvb").is_none());
+    }
 
     #[test]
     fn files_round_trip() {

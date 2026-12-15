@@ -4829,6 +4829,7 @@ impl World {
                     a.placed[i] = p;
                     a.states[i] = st;
                     a.walk[i] = walk;
+                    a.limping.remove(&i);
                     a.hidden.remove(&i);
                     self.actors_here = None;
                     i
@@ -5229,6 +5230,8 @@ impl World {
             }
         }
         let Some(g) = self.game.game_mut() else { return };
+        // Actors whose legs changed (their pace for the AI's walks, below).
+        let mut paces: Vec<(u32, f32)> = Vec::new();
         // Who is in the world and who is dead: all of them once, then STATUS_BATCH actors a
         // frame (all of them every second or two; checking all at once took 30 ms on the
         // Vita, 2026-11-28).
@@ -5354,6 +5357,37 @@ impl World {
                     self.combat.rivals.insert(id.0, (j, weapon));
                 }
             }
+            // Crippled legs, read for the actors near every few frames (NVForever limping.rs
+            // reads them every 0.25 s): one or both of Left and Right Mobility Condition
+            // (29, 30) at 0 or below slows the actor (GamePlayFormulas::GetActorWalkSpeed
+            // @fnv 0x00647d10, `leg_speed_mult`) and has it move on its skeleton's limping
+            // clips (NVForever docs/spec-notes/actors.md §8.11: one crippled leg is enough).
+            // `IgnoreCrippledLimbs` (72) keeps its legs from counting, as in that function.
+            if self.npc_tick % LEG_CHECK_FRAMES == 0 {
+                for &i in &self.nearby.actors {
+                    if i >= a.placed.len() || a.states[i].dead || a.placed[i].place != here {
+                        continue;
+                    }
+                    let id = fnv_sim::FormId(a.placed[i].form_id);
+                    let legs = [fnv_game::combat::LEFT_MOBILITY, fnv_game::combat::RIGHT_MOBILITY].into_iter().filter(|&c| g.is_crippled(id, c)).count();
+                    let ignore = legs > 0 && g.actor_value_now(id, nvv_render::actors::IGNORE_CRIPPLED_LIMBS) > 0.0;
+                    let now = (legs > 0 && !ignore).then(|| nvv_render::actors::leg_speed_mult(legs, false));
+                    if a.limping.get(&i).copied() == now {
+                        continue;
+                    }
+                    match now {
+                        Some(pace) => {
+                            a.limping.insert(i, pace);
+                            crate::info!("NPCs: {} limps on {legs} crippled leg(s), at {:.0}% of its speed", a.placed[i].name, pace * 100.0);
+                        }
+                        None => {
+                            a.limping.remove(&i);
+                            crate::info!("NPCs: {} walks normally again", a.placed[i].name);
+                        }
+                    }
+                    paces.push((id.0, now.unwrap_or(1.0)));
+                }
+            }
             for &(i, r) in &turned {
                 let gun = g
                     .world
@@ -5416,6 +5450,11 @@ impl World {
         }
         let (me, me_place) = (self.body.pos - Vec3::Z * 40.0, self.here());
         let Some(gai) = self.gai.as_mut() else { return };
+        // The AI's walks keep that share of whatever speed their package asks for
+        // (NVForever `fnv_ai::Ai::set_pace`, as its limping.rs).
+        for (r, pace) in paces {
+            gai.ai.set_pace(fnv_sim::FormId(r), pace);
+        }
         let Some(g) = self.game.game_mut() else { return };
         // The loaded area: the interior, or the 5 x 5 cells around the player's.
         // The loaded area: the interior, or the 5 x 5 cells around the player's; it moves
@@ -5684,6 +5723,9 @@ impl World {
                 }
                 continue;
             }
+            // On a crippled leg: its clips' own paces (the limping walk is slower than the
+            // usual one: 60.8 against 85.3 units a second for people, actors.md §8.11).
+            let limp_paces = a.limping.contains_key(&i).then(|| (a.clip_speed(i, nvv_render::actors::Clip::Walk), a.clip_speed(i, nvv_render::actors::Clip::Run)));
             let s = &mut a.states[i];
             if s.clip != nvv_render::actors::Clip::Attack {
                 use nvv_render::actors::Clip;
@@ -5709,9 +5751,11 @@ impl World {
                 // The clip played at the pace of the walk (the fight's update adds one dt; this
                 // adds the rest): a walk at NVForever's NPC_WALK and a run at NPC_RUN are the
                 // clips' own paces [hypothesis: the clips were made for those speeds].
-                let natural = match clip {
-                    Clip::Walk => Some(fnv_ai::NPC_WALK),
-                    Clip::Run => Some(fnv_ai::NPC_RUN),
+                let natural = match (clip, limp_paces) {
+                    (Clip::Walk, Some((Some(w), _))) => Some(w),
+                    (Clip::Run, Some((_, Some(r)))) => Some(r),
+                    (Clip::Walk, _) => Some(fnv_ai::NPC_WALK),
+                    (Clip::Run, _) => Some(fnv_ai::NPC_RUN),
                     _ => None,
                 };
                 if let Some(n) = natural {
@@ -10071,6 +10115,14 @@ impl World {
             let at = g.world.peek(id).map(|s| (s.cell.map(|c| format!("{:08X}", c.0)), s.pos.map(|x| x.round())));
             let package = g.current_package(id).map(|p| format!("{} ({:08X})", g.data.name(p), p.0));
             crate::info!("Script: where {r:08X}: {at:?}, package {package:?}");
+        }
+        // Where it is drawn, and how it moves (the fork's own walks and chases).
+        if let Some(a) = self.actors.as_ref() {
+            let a = a.borrow();
+            if let Some(i) = a.placed.iter().position(|p| p.form_id == r) {
+                let s = &a.states[i];
+                crate::info!("Script: drawn {r:08X}: at [{:.0}, {:.0}, {:.0}], {:?}, limping {:?}", s.pos.x, s.pos.y, s.pos.z, s.clip, a.limping.get(&i));
+            }
         }
     }
 
@@ -17759,6 +17811,9 @@ const NEAR_MOVE: f32 = 400.0;
 /// seconds), and would-attack checks a frame among those near (within ATTACK_RANGE).
 const STATUS_BATCH: usize = 120;
 const ATTACK_CHECKS: usize = 6;
+/// Frames between reads of the near actors' legs (about a quarter second at 30 frames a
+/// second, NVForever limping.rs's interval) [design].
+const LEG_CHECK_FRAMES: u32 = 8;
 const ATTACK_RANGE: f32 = 5000.0;
 
 /// The id a placed mine has as a body a flying shot can strike (the actors' are their

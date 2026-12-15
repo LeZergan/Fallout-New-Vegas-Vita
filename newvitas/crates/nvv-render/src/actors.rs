@@ -226,14 +226,38 @@ pub enum Clip {
     Sit,
 }
 
-/// The clip file an actor plays for `clip`: its walk (`walk.txt`), else its run; its run,
-/// else its idle; its attack, else its idle.
-fn clip_file<'a>(p: &'a Placed, walk: Option<&'a String>, clip: Clip) -> Option<&'a str> {
+/// The clip file an actor plays for `clip`: its walk (`walk.txt`, or its limping walk),
+/// else its run; its run (`run`: its limping run, else its own), else its idle; its
+/// attack, else its idle.
+fn clip_file<'a>(p: &'a Placed, walk: Option<&'a String>, run: Option<&'a String>, clip: Clip) -> Option<&'a str> {
     match clip {
-        Clip::Walk => walk.map(String::as_str).or(p.run.as_deref()).or(p.anim.as_deref()),
-        Clip::Run => p.run.as_deref().or(p.anim.as_deref()),
+        Clip::Walk => walk.map(String::as_str).or(run.map(String::as_str)).or(p.run.as_deref()).or(p.anim.as_deref()),
+        Clip::Run => run.map(String::as_str).or(p.run.as_deref()).or(p.anim.as_deref()),
         Clip::Attack => p.attack.as_deref().or(p.anim.as_deref()),
         Clip::Idle | Clip::Sit => p.anim.as_deref(),
+    }
+}
+
+/// `IgnoreCrippledLimbs`, the actor value that keeps crippled limbs from slowing an actor
+/// (ActorValue::Index 72, fnv_decomp include/ActorValue.h).
+pub const IGNORE_CRIPPLED_LIMBS: u16 = 72;
+
+/// The share of its speed an actor keeps on `crippled_legs` crippled legs (Left and Right
+/// Mobility Condition, actor values 29 and 30, at 0 or below): 1, then
+/// `fMoveOneCrippledLegSpeedMult` (0.85) with one, `fMoveTwoCrippledLegsSpeedMult` (0.75)
+/// with both; 1 whatever the legs with `IgnoreCrippledLimbs`. Ported from
+/// GamePlayFormulas::GetActorWalkSpeed @fnv 0x00647d10 (src/fallout_shared/
+/// gameplayformulas.cpp: the two legs' GetBodyPartCondition @fnv 0x00646800, 0 when
+/// crippled, summed; AV 0x48 sets the share back to 1 unless over-encumbered); values
+/// from FalloutNV.esm (NVForever docs/spec-notes/crippled-limbs.md §1, §4).
+pub fn leg_speed_mult(crippled_legs: usize, ignore_crippled: bool) -> f32 {
+    if ignore_crippled {
+        return 1.0;
+    }
+    match crippled_legs {
+        0 => 1.0,
+        1 => 0.85,
+        _ => 0.75,
     }
 }
 
@@ -332,6 +356,13 @@ pub struct ActorSet {
     pub lamps: HashMap<u32, Vec<crate::lamps::Lamp>>,
     /// Each actor's walk clip (`actors/walk.txt`), when cooked.
     pub walk: Vec<Option<String>>,
+    /// The limping walk and run by skeleton (`actors/hurt.txt`), when cooked.
+    pub hurt: HashMap<String, fmt::HurtClips>,
+    /// Actors on a crippled leg (set by the game, `World::npc_ai`): the share of
+    /// their speed the legs leave them ([`leg_speed_mult`]). They move on their skeleton's
+    /// limping clips where it has them, else on their usual ones (NVForever
+    /// docs/spec-notes/actors.md §8.11).
+    pub limping: HashMap<usize, f32>,
     /// Actors not in the world now (disabled by the game's scripts): not drawn, shot or
     /// talked to.
     pub hidden: std::collections::HashSet<usize>,
@@ -458,6 +489,8 @@ impl ActorSet {
             })
             .collect();
         let walk: Vec<Option<String>> = placed.iter().map(|p| walks.get(&p.form_id).cloned()).collect();
+        // Limping clips by skeleton (`nvv-actors`: `actors/hurt.txt`; none in older cooks).
+        let hurt = fmt::read_hurt(&std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("hurt.txt")).unwrap_or_default());
         // Initially disabled (`actors/disabled.txt`): hidden until the game enables them.
         let disabled: std::collections::HashSet<u32> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("disabled.txt"))
             .unwrap_or_default()
@@ -516,6 +549,8 @@ impl ActorSet {
             lamps: crate::lamps::read(dir),
             placed,
             walk,
+            hurt,
+            limping: HashMap::new(),
             hidden,
             opacity: HashMap::new(),
             highlight: None,
@@ -573,6 +608,8 @@ impl ActorSet {
             lamps: HashMap::new(),
             placed: Vec::new(),
             walk: Vec::new(),
+            hurt: HashMap::new(),
+            limping: HashMap::new(),
             hidden: Default::default(),
             opacity: HashMap::new(),
             highlight: None,
@@ -788,11 +825,11 @@ impl ActorSet {
         let p = self.placed.get(i)?.clone();
         let st = self.states[i];
         let sk = self.skeleton(&p.skeleton)?;
-        let walk = self.walk.get(i).cloned().flatten();
+        let (walk, run) = self.moves(i);
         // Seated: the seated loop, as drawn (the idle put a sitting actor's head where a
         // standing one's is).
         let sit = if st.clip == Clip::Sit { self.seat_clip.get(&i).or_else(|| self.sit.get(&p.skeleton)).cloned() } else { None };
-        let clip = sit.as_deref().or(clip_file(&p, walk.as_ref(), st.clip));
+        let clip = sit.as_deref().or(clip_file(&p, walk.as_ref(), run.as_ref(), st.clip));
         let anim = clip.and_then(|a| self.anims.get(a).cloned().flatten());
         let world_m = state_matrix(&p, &ActorState { fall: 0.0, ..st });
         let w = pose(&sk, anim.as_deref(), st.anim_t);
@@ -861,9 +898,9 @@ impl ActorSet {
         let p = self.placed.get(i)?.clone();
         let st = self.states[i];
         let sk = self.skeleton(&p.skeleton)?;
-        let walk = self.walk.get(i).cloned().flatten();
+        let (walk, run) = self.moves(i);
         let sit = if st.clip == Clip::Sit { self.seat_clip.get(&i).or_else(|| self.sit.get(&p.skeleton)).cloned() } else { None };
-        let clip = sit.as_deref().or(clip_file(&p, walk.as_ref(), st.clip));
+        let clip = sit.as_deref().or(clip_file(&p, walk.as_ref(), run.as_ref(), st.clip));
         let anim = clip.and_then(|a| self.anims.get(a).cloned().flatten());
         let ragdolled = self.ragdoll.contains_key(&i);
         let world_m = if ragdolled { state_matrix(&p, &ActorState { fall: 0.0, ..st }) } else { state_matrix(&p, &st) };
@@ -999,6 +1036,10 @@ impl ActorSet {
             if let Some(Some(w)) = self.walk.get(i) {
                 keep_anims.insert(w.clone());
             }
+            if self.limping.contains_key(&i) {
+                let (walk, run) = self.moves(i);
+                keep_anims.extend(walk.into_iter().chain(run));
+            }
             if let Some(s) = self.sit.get(&p.skeleton) {
                 keep_anims.insert(s.clone());
             }
@@ -1131,18 +1172,42 @@ impl ActorSet {
         ((radius * scale).clamp(10.0, 64.0), (height * scale).clamp(24.0, 240.0))
     }
 
+    /// Actor `i`'s walk clip and the run clip it plays instead of its own: on a crippled
+    /// leg its skeleton's limping ones where cooked (the walk falls back to its usual
+    /// walk), else its walk and none.
+    fn moves(&self, i: usize) -> (Option<String>, Option<String>) {
+        let walk = self.walk.get(i).cloned().flatten();
+        let hurt = if self.limping.contains_key(&i) { self.placed.get(i).and_then(|p| self.hurt.get(&p.skeleton)) } else { None };
+        match hurt {
+            Some(h) => (h.walk.clone().or(walk), h.run.clone()),
+            None => (walk, None),
+        }
+    }
+
     /// How fast actor `i` runs over the ground (units a second): its run clip's own speed
-    /// at its scale (`speeds`), as the engine moves an actor by its movement clip.
+    /// at its scale (`speeds`), as the engine moves an actor by its movement clip, times
+    /// the share its crippled legs leave it ([`leg_speed_mult`]; the usual run's speed,
+    /// not the limping clip's, as GetActorWalkSpeed @fnv 0x00647d10 scales the speed).
     pub fn run_speed(&self, i: usize) -> Option<f32> {
         let p = self.placed.get(i)?;
-        let name = clip_file(p, self.walk.get(i).and_then(|w| w.as_ref()), Clip::Run)?;
+        let name = clip_file(p, self.walk.get(i).and_then(|w| w.as_ref()), None, Clip::Run)?;
+        Some(self.speeds.get(name)? * p.scale.abs().max(0.1) * self.limping.get(&i).copied().unwrap_or(1.0))
+    }
+
+    /// The own speed over the ground (units a second, at its scale) of the clip actor `i`
+    /// plays for `clip` (its limping clip on a crippled leg), when known.
+    pub fn clip_speed(&self, i: usize, clip: Clip) -> Option<f32> {
+        let p = self.placed.get(i)?;
+        let (walk, run) = self.moves(i);
+        let name = clip_file(p, walk.as_ref(), run.as_ref(), clip)?;
         Some(self.speeds.get(name)? * p.scale.abs().max(0.1))
     }
 
     /// The length (seconds) of an actor's clip, once it is in.
     pub fn clip_length(&self, i: usize, clip: Clip) -> Option<f32> {
         let p = &self.placed[i];
-        let name = clip_file(p, self.walk.get(i).and_then(|w| w.as_ref()), clip)?;
+        let (walk, run) = self.moves(i);
+        let name = clip_file(p, walk.as_ref(), run.as_ref(), clip)?;
         let a = self.anims.get(name)?.as_ref()?;
         Some((a.frames.len().max(2) - 1) as f32 / a.fps)
     }
@@ -1401,17 +1466,17 @@ impl ActorSet {
                 let skins = [skin_of(self, &l.body, 1), skin_of(self, &l.hands, 2)];
                 ms.into_iter().collect::<Option<Vec<_>>>().map(|v| (v, skins, l.tints.clone()))
             });
-            let walk = self.walk.get(i).cloned().flatten();
+            let (walk, run) = self.moves(i);
             let sit = if st.clip == Clip::Sit { self.seat_clip.get(&i).or_else(|| self.sit.get(&p.skeleton)).cloned() } else { None };
             let turn = self.turning.get(&i).filter(|_| st.clip == Clip::Idle).cloned();
             let clip_name = match &turn {
                 Some((c, _)) => Some(c.as_str()),
-                None => sit.as_deref().or(clip_file(&p, walk.as_ref(), st.clip)),
+                None => sit.as_deref().or(clip_file(&p, walk.as_ref(), run.as_ref(), st.clip)),
             };
             let base_t = turn.as_ref().map_or(st.anim_t, |t| t.1);
             // A clip still being read: the idle one meanwhile. The walk and fight clips are
             // asked for as soon as the actor is drawn, before it needs them.
-            for c in [walk.as_deref(), p.run.as_deref(), p.attack.as_deref()].into_iter().flatten() {
+            for c in [walk.as_deref(), run.as_deref(), p.run.as_deref(), p.attack.as_deref()].into_iter().flatten() {
                 let _ = self.anim_async(c, spawn);
             }
             let anim = clip_name.and_then(|a| self.anim_async(a, spawn)).or_else(|| p.anim.as_deref().and_then(|a| self.anim_async(a, spawn)));
@@ -2486,6 +2551,30 @@ fn shine_of(dir: Option<&Path>, name: Option<&str>) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crippled_legs_slow_an_actor() {
+        // GamePlayFormulas::GetActorWalkSpeed @fnv 0x00647d10.
+        assert_eq!(leg_speed_mult(0, false), 1.0);
+        assert_eq!(leg_speed_mult(1, false), 0.85);
+        assert_eq!(leg_speed_mult(2, false), 0.75);
+        assert_eq!(leg_speed_mult(2, true), 1.0);
+    }
+
+    #[test]
+    fn limping_clips_fall_back_to_the_usual_ones() {
+        let p = Placed::parse("00000001 W0000003C 0 0 0 0 0 0 1 s.nvb m.nvm idle.nvk run.nvk - 100 5 0 500 Feral ghoul").unwrap();
+        let (walk, hurt_walk, hurt_run) = (Some("walk.nvk".to_string()), Some("hwalk.nvk".to_string()), Some("hrun.nvk".to_string()));
+        // Whole legs: the usual clips.
+        assert_eq!(clip_file(&p, walk.as_ref(), None, Clip::Walk), Some("walk.nvk"));
+        assert_eq!(clip_file(&p, walk.as_ref(), None, Clip::Run), Some("run.nvk"));
+        // Limping: the limping walk and run.
+        assert_eq!(clip_file(&p, hurt_walk.as_ref(), hurt_run.as_ref(), Clip::Walk), Some("hwalk.nvk"));
+        assert_eq!(clip_file(&p, hurt_walk.as_ref(), hurt_run.as_ref(), Clip::Run), Some("hrun.nvk"));
+        // A skeleton with no limping run keeps its run; the idle stays the idle.
+        assert_eq!(clip_file(&p, hurt_walk.as_ref(), None, Clip::Run), Some("run.nvk"));
+        assert_eq!(clip_file(&p, hurt_walk.as_ref(), hurt_run.as_ref(), Clip::Idle), Some("idle.nvk"));
+    }
 
     /// Exact CPU replica of the GLSL `hl_at` helper in `VS` using IEEE-754 `f32`.
     fn hl_at_cpu(u_hl: [f32; 4], b: f32) -> f32 {
