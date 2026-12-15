@@ -470,8 +470,9 @@ pub fn draw(r: &mut Renderer, ui: &mut Ui, machine: Option<&Reflectron>, c: &Cre
         ui.rect(x, y, w, h, [0.0, 0.0, 0.0, 1.0]);
     }
     let (title, rows) = entries(c, m, &|k: &str| ui.string(k).to_string());
-    let back = back_of(m.list, m.limit).map(|_| ui.string("sBack").to_string());
-    let next = ui.string(if next_of(m.list, m.limit).is_some() { "sNext" } else { "sDone" }).to_string();
+    // With the pad's buttons that work them, as the other screens' hints.
+    let back = back_of(m.list, m.limit).map(|_| format!("(O) {}", ui.string("sBack")));
+    let next = format!("{} (TRIANGLE)", ui.string(if next_of(m.list, m.limit).is_some() { "sNext" } else { "sDone" }));
     screen.draw(ui, machine.and_then(|r| r.background), &title, &rows, m.row, back.as_deref(), &next);
     ui.draw(r);
     if let Some(x) = machine {

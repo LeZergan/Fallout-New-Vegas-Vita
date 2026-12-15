@@ -271,6 +271,14 @@ pub fn cook_activators(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &fnv_world:
         if p.flags & fnv_world::placed::ref_flags::DELETED != 0 {
             continue;
         }
+        // A placed primitive (XPRM) is a volume drawn as a box, not its base's model: a
+        // trigger or an activation zone the crosshair never picks ("Primitives stay unoffered
+        // whatever they carry", NVForever docs/spec-notes/cells-refs.md §3; the exit trigger of
+        // Doc Mitchell's house is a "Gas valve" activator as a box: 886 such, none with XTRI).
+        let primitive = fnv_world::fields::winner(lo, r).and_then(|(_, rec)| rec.subrecords().ok()).is_some_and(|subs| subs.iter().any(|s| &s.sig == b"XPRM"));
+        if primitive {
+            continue;
+        }
         let Some(name) = forms.get(FormId(base)).and_then(|b| b.name.clone()).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) else { continue };
         text += &format!("{r:08X} {place} {:.0} {:.0} {:.0} {}
 ", p.position[0], p.position[1], p.position[2], name.replace(' ', "_"));

@@ -207,6 +207,9 @@ pub struct World {
     /// The control groups the game's scripts turned off this frame (movement, Pip-Boy,
     /// fighting, point of view, looking, using things, sneaking).
     controls_off: [bool; 7],
+    /// A menu, the keyboard or a held game over the world this frame: its frame times say
+    /// nothing of the world's detail.
+    in_menu: bool,
     /// A new game waiting for the opening to put the player in Doc Mitchell's house: the
     /// loading screen stays up meanwhile (since when).
     opening_wait: Option<std::time::Instant>,
@@ -1444,6 +1447,7 @@ pub fn load() -> Option<World> {
         chargen: None,
         race_frames: 0,
         controls_off: [false; 7],
+        in_menu: false,
         opening_wait: None,
         intro: None,
         credits: None,
@@ -2275,6 +2279,7 @@ impl World {
         }
         let paused = self.hotkey_wheel.is_some() || self.wheel.is_some() || self.casino.is_some() || self.caravan.is_some() || self.repair_svc.is_some() || self.act_menu.is_some() || self.wait.is_some() || self.pause.is_some() || self.barter.is_some() || self.looting.is_some() || self.craft.is_some() || self.term.is_some() || self.pipboy.open || self.rig.as_ref().is_some_and(|r| r.visible()) || self.vats.mode == nvv_game::vats::Mode::Aiming || self.picking.is_some() || self.level_up.is_some() || self.nv_menu.is_some() || self.game.script_answer_pending() || self.chargen.is_some() || self.race_menu.is_some();
         let paused = paused || restoring_sim;
+        self.in_menu = paused || crate::ime::dialog_up();
         // R held in a menu (the Pip-Boy's next tab, a page turn) does not fire: the trigger
         // counts again once it has been let go with no menu up.
         if paused || pressed_in & SCE_CTRL_RTRIGGER != 0 && pressed & SCE_CTRL_RTRIGGER == 0 {
@@ -2353,6 +2358,7 @@ impl World {
                 crate::info!("{l}");
                 self.settings_applied = false;
                 self.hotkeys_adopt();
+                self.held_adopt(!cont);
                 for (marker, found) in self.pipboy.markers.iter().zip(&self.pipboy.found) {
                     if *found {
                         self.game.discover_marker(marker.world, marker.pos);
@@ -6270,6 +6276,26 @@ impl World {
         crate::info!("Hotkeys: {} of 8 keys hold an item", self.hotkeys.iter().flatten().count());
     }
 
+    /// NVForever's game begun: the hand holds the weapon its player has equipped, when New
+    /// Vitas cooked it. A new game's player has none (Doc Mitchell's VCG01 script only adds
+    /// the 9mm pistol, `player.additem CondNV9mmPistolLoot 1`, and equips nothing), so the
+    /// hand starts empty and put away, not with the first cooked weapon drawn.
+    fn held_adopt(&mut self, new_game: bool) {
+        let dir = Path::new(config::cooked_dir());
+        let equipped = self.game.inventory().into_iter().filter(|r| r.tab == 0).map(|r| r.id).find(|&id| self.game.is_equipped(id) && nvv_game::weapon::WeaponDef::load_id(dir, id).is_some());
+        match equipped {
+            Some(id) => self.equip_now(id),
+            None if new_game => {
+                self.equip_now(nvv_game::weapon::FISTS_ID);
+                self.carried.retain(|c| c.0 == nvv_game::weapon::FISTS_ID);
+                self.holstered = true;
+                self.game.set_player_weapon_out(false);
+            }
+            None => return,
+        }
+        crate::info!("Weapon: in hand {} ({:08X}, the game's{})", self.gun.def.name, self.gun.def.id, if self.holstered { ", put away" } else { "" });
+    }
+
     /// Fills the empty keys (not key 2) with the weapons carried and the common aid items.
     fn auto_fill_hotkeys(&mut self) -> usize {
         use nvv_game::hotkeys::{AMMO_SWAP, SLOTS};
@@ -7743,7 +7769,8 @@ impl World {
                     }
                     Some(None) => self.ime = None,
                 }
-            } else if !self.ime_offered || b(SCE_CTRL_RTRIGGER) {
+            } else if (!self.ime_offered && !cfg!(feature = "devscript")) || b(SCE_CTRL_RTRIGGER) {
+                // A scripted test types with New Vitas's keys: the Vita's would wait for a person.
                 self.ime_offered = true;
                 // An empty box to type in while the name is still the game's default.
                 let start = if text.as_str() == fnv_game::chargen::DEFAULT_NAME { "" } else { text.as_str() };
@@ -9763,7 +9790,7 @@ impl World {
     /// The time the last frame took: what is drawn of the far world goes by it while the game
     /// is played (`nvv_game::quality`), not while a place loads or a menu stands over it.
     pub fn pace_quality(&mut self, late: bool) {
-        if self.playing() && self.quality.frame(late) {
+        if self.playing() && !self.in_menu && self.quality.frame(late) {
             let at = self.quality.reach();
             self.renderer.lod_pixels = at.pixels;
             crate::info!("Quality: {:.0}% (small objects to {:.0} units, {:.1} pixels of detail)", self.quality.at() * 100.0, at.small, at.pixels);
@@ -14869,7 +14896,8 @@ impl World {
 
     /// The dead actor in reach to search (logged when it changes).
     fn find_corpse(&mut self) {
-        if self.controls_off[5] {
+        // Nothing is used while the opening's camera plays either, as for people and loose objects.
+        if self.controls_off[5] || self.opening_cam.is_some() {
             self.corpse = None;
             self.chest = None;
             self.terminal = None;

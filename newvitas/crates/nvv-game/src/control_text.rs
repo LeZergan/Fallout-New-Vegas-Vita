@@ -112,7 +112,9 @@ pub fn vita_controls(text: &str, word: &dyn Fn(&str) -> Option<String>) -> Strin
         out.push_str(&shown);
     }
     out.push_str(rest);
-    out.replace("The mouse turns you", "The right stick turns you")
+    // The tutorial's turning, which names the mouse in words: the right stick (the Russian
+    // copy's CGTutorialMovement and CGTutorialTest2, FalloutNV_lang.esp).
+    out.replace("The mouse turns you", "The right stick turns you").replace("с помощью мыши", "с помощью RSTICK)")
 }
 
 /// The control code at the start of `s`: whether it has the `-`, its control, its length.
@@ -161,6 +163,10 @@ mod tests {
     #[test]
     fn the_movement_keys_in_a_row_are_the_stick() {
         assert_eq!(english("Use &-sUActnForward;&-sUActnSldleft;&-sUActnBack;&-sUActnSldright; to move. The mouse turns you."), "Use PAD) to move. The right stick turns you.");
+        assert_eq!(
+            english("Для движения используйте &-sUActnForward;&-sUActnSldleft;&-sUActnBack;&-sUActnSldright;. Поворачивайтесь с помощью мыши."),
+            "Для движения используйте PAD). Поворачивайтесь с помощью RSTICK)."
+        );
         assert_eq!(english("&-sUActnForward;: Move forward"), "PAD) UP: Move forward");
         assert_eq!(russian("(&-sUActnCrouch;), вы"), "D-PAD) Вниз, вы");
     }

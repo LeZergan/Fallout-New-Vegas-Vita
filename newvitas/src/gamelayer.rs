@@ -561,7 +561,26 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
     let quest_name = |g: &fnv_game::Game<'static>, q: FormId| g.data.quests.get(&q).and_then(|d| d.name.clone()).filter(|n| !n.trim().is_empty());
     let item_name = |g: &fnv_game::Game<'static>, i: FormId| g.world.forms.get(i).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty());
     let events = std::mem::take(&mut g.events);
+    // The player's last item notice: added or not, the item, the count so far, its line.
+    let mut run: Option<(bool, FormId, i32, usize)> = None;
     for e in &events {
+        // One script line that adds a leveled list N times (Doc Mitchell's `player.additem
+        // Ammo9mm75 24`) gives N events of one each: one line with the sum, not N lines.
+        let item_event = match &e.kind {
+            E::ItemAdded { to, item, count, silent: false } if *to == FormId::PLAYER_REF => Some((true, *item, *count)),
+            E::ItemRemoved { from, item, count, silent: false } if *from == FormId::PLAYER_REF => Some((false, *item, *count)),
+            _ => None,
+        };
+        if let (Some((added, item, count)), Some((was_added, was_item, total, at))) = (item_event, run.as_mut()) {
+            if *was_added == added && *was_item == item && *at + 1 == sync.notices.len() {
+                *total += count;
+                let what = if added { said(g, "sAddItemtoInventory", "added") } else { said(g, "sRemoveItemfromInventory", "removed") };
+                if let Some(n) = item_name(g, item) {
+                    sync.notices[*at] = counted_item(&n, *total, &what);
+                }
+                continue;
+            }
+        }
         let line = match &e.kind {
             // A quest is announced when its first objective shows (as the game's HUD: the
             // new game starts dozens of background quests at once, 67 announced, 2026-11-28).
@@ -605,9 +624,11 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
             E::MessageShown { message, text: Some(t), buttons, .. } if buttons.is_empty() && !g.data.messages.get(message).is_some_and(|d| d.message_box) && !t.trim().is_empty() => Some(message_text(g, *message, t)),
             _ => None,
         };
+        let pushed = line.is_some();
         if let Some(l) = line {
             sync.notices.push(l);
         }
+        run = item_event.filter(|_| pushed).map(|(added, item, count)| (added, item, count, sync.notices.len() - 1));
     }
     let xp = g.player.xp;
     if let Some(before) = sync.xp_seen {
