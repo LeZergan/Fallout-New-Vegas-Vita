@@ -151,6 +151,13 @@ pub const SNEAK_ATTACK: f32 = 2.0;
 /// They stop chasing past this.
 const GIVE_UP: f32 = 4000.0;
 const CREATURE_SPEED: f32 = 300.0;
+/// Seconds a gunman fires at where it lost sight of the player (the original's
+/// suppressive fire: CombatProcedureAttackRanged::Update @fnv 0x009d0a30, 2.0 s).
+const SUPPRESS: f32 = 2.0;
+/// Seconds a fighter looks for the player it lost before it gives up [design].
+const SEARCH: f32 = 30.0;
+/// Within this of the place it lost the player, and not finding it there, it gives up [design].
+const SEARCHED: f32 = 150.0;
 /// A gunman's walk while it faces its target (a dodge, a step out of cover), units a second
 /// [design: about the pace of the weapon types' walk clips].
 const STEP_SPEED: f32 = 130.0;
@@ -205,6 +212,8 @@ pub struct Combat {
     pub detect: HashMap<u32, u8>,
     pub detect_live: bool,
     chases: HashMap<usize, Chase>,
+    /// Fighters that lost sight of the player: where they saw it last and the seconds since.
+    lost: HashMap<usize, (Vec3, f32)>,
     /// Paths found and not found (for the log).
     pub paths: (u32, u32),
     /// Hostile actors and their guns.
@@ -371,7 +380,7 @@ impl Combat {
     }
 
     pub fn new() -> Combat {
-        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, chases: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), tactics: HashMap::new(), strikers: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
+        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), tactics: HashMap::new(), strikers: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
     }
 
     pub fn committed_weapon(&self, actor: u32) -> Option<u32> {
@@ -667,11 +676,34 @@ impl Combat {
                 (true, Some(b)) => b >= 2,
                 _ => dist < notice,
             };
-            let fighting = st.clip != Clip::Idle && (self.chases.contains_key(&i) || self.aim.contains_key(&i) || st.clip == Clip::Attack);
+            // A gunman standing to aim plays its idle under the aim: it fights too.
+            let fighting = (st.clip != Clip::Idle || self.aim.contains_key(&i)) && (self.chases.contains_key(&i) || self.aim.contains_key(&i) || st.clip == Clip::Attack);
+            // Out of its sight (NVForever's detection no longer has the player detected), a
+            // fighter keeps to where it saw the player last: a gunman fires there for
+            // SUPPRESS seconds (the original's suppressive fire, CombatProcedureAttackRanged::
+            // Update @fnv 0x009d0a30, its state 3, 2.0 s), then it goes there as a creature
+            // does at once (the search procedure goes to the last known place,
+            // combatproceduresearch.cpp), and gives up there or after SEARCH seconds. Before,
+            // a gunman relaxed the moment the player stepped behind a wall, and a creature
+            // tracked the player through walls up to GIVE_UP.
+            let (feet, dist, lost_for) = if rival.is_none() && self.detect_live && hostile && alive && !notices && fighting {
+                let l = self.lost.entry(i).or_insert((feet, 0.0));
+                l.1 += dt;
+                (l.0, (st.pos - l.0).truncate().length(), Some(l.1))
+            } else {
+                if rival.is_none() && notices {
+                    self.lost.remove(&i);
+                }
+                (feet, dist, None)
+            };
+            let searched = lost_for.is_some_and(|t| t >= SEARCH || (t >= SUPPRESS && dist < SEARCHED));
             let engaged = match rival {
                 Some(_) => dist < GIVE_UP,
-                None => hostile && alive && (notices || (fighting && dist < GIVE_UP) || (!self.detect_live && st.clip != Clip::Idle && dist < GIVE_UP)),
+                None => hostile && alive && !searched && (notices || (fighting && dist < GIVE_UP) || (!self.detect_live && st.clip != Clip::Idle && dist < GIVE_UP)),
             };
+            if !engaged {
+                self.lost.remove(&i);
+            }
             if !engaged {
                 actors.full_attack(i, None);
                 self.weapon_attacks.remove(&form);
@@ -733,7 +765,8 @@ impl Combat {
                 let height = bodies[slot].map_or(72.0, |body| body.height);
                 let from = st.pos + Vec3::Z * (height * 0.55).clamp(20.0, 96.0);
                 let until = (height * 0.65).clamp(36.0, 76.0);
-                let in_range = dist <= reach && (feet.z - st.pos.z).abs() <= until;
+                // (Not where it lost the player: nobody is there.)
+                let in_range = lost_for.is_none() && dist <= reach && (feet.z - st.pos.z).abs() <= until;
                 let swing = self.creature_swings.entry(form).or_default();
                 let speed = actors.run_speed(i).unwrap_or(CREATURE_SPEED);
                 let s = &mut actors.states[i];
@@ -776,7 +809,7 @@ impl Combat {
                         walk_around(s, (feet - s.pos).truncate(), dt, speed, slot, &mut bodies, nav, &ground_at, sight);
                     }
                     let dist = (s.pos - feet).truncate().length();
-                    let in_range = dist <= reach * MOVING_LEEWAY && (feet.z - s.pos.z).abs() <= until;
+                    let in_range = lost_for.is_none() && dist <= reach * MOVING_LEEWAY && (feet.z - s.pos.z).abs() <= until;
                     if contact && in_range {
                         let forward = Vec2::new(s.rot_z.sin(), s.rot_z.cos());
                         let toward = (feet - st.pos).truncate().normalize_or(forward);
@@ -805,7 +838,8 @@ impl Combat {
                     Attack::Throw { min, max } => (min, max),
                 };
                 retreat = dist < min;
-                let in_range = (min..=max).contains(&dist)
+                let in_range = lost_for.is_none()
+                    && (min..=max).contains(&dist)
                     && sight(st.pos + Vec3::Z * GUNMAN_EYE, feet + Vec3::Z * 80.0);
                 let committed = self.committed_weapon(form) == Some(weapon);
                 let waiting = matches!(attack.kind, Attack::Melee { .. })
@@ -875,6 +909,8 @@ impl Combat {
                 None => (g.range * STAND_OFF).min(1500.0),
             });
             let in_sight = match fire_from {
+                // Searching: it goes to the place, its weapon down.
+                _ if lost_for.is_some_and(|t| t >= SUPPRESS) => false,
                 Some(_) if dist <= reach * 2.0 => true,
                 Some(d) if dist <= d => sight(s.pos + Vec3::new(0.0, 0.0, GUNMAN_EYE), feet + Vec3::new(0.0, 0.0, 100.0)),
                 _ => false,
@@ -1000,7 +1036,8 @@ impl Combat {
                     self.rng ^= self.rng << 13;
                     self.rng ^= self.rng >> 17;
                     self.rng ^= self.rng << 5;
-                    let hit = (self.rng % 1000) as f32 / 1000.0 < crate::arms::hit_chance(g, dist);
+                    // Fire at where the player was last seen finds nobody there.
+                    let hit = lost_for.is_none() && (self.rng % 1000) as f32 / 1000.0 < crate::arms::hit_chance(g, dist);
                     let dmg = g.damage * crate::arms::NPC_DAMAGE;
                     self.since_shot.insert(i, 0.0);
                     if let Some(f) = self.tactics.get_mut(&form) {
@@ -1072,7 +1109,7 @@ impl Combat {
                 let cycle = (s.anim_t / attack_len) as u32;
                 let into = s.anim_t - cycle as f32 * attack_len;
                 let done = self.bitten.iter().any(|&(a, c)| a == i && c == cycle);
-                if into >= attack_len * 0.5 && !done && dist <= reach * MOVING_LEEWAY {
+                if into >= attack_len * 0.5 && !done && lost_for.is_none() && dist <= reach * MOVING_LEEWAY {
                     self.bitten.retain(|&(a, _)| a != i);
                     self.bitten.push((i, cycle));
                     match rival {
@@ -1117,6 +1154,7 @@ impl Combat {
         self.dead_for = None;
         self.bitten.clear();
         self.chases.clear();
+        self.lost.clear();
         self.tactics.clear();
         self.strikers.clear();
         self.stepping.clear();
