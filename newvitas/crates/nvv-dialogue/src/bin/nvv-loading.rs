@@ -419,6 +419,8 @@ fn main() {
         // The XP meter (NVForever xp_meter.rs, experience.md §4): its bracket and pointer.
         ("textures\\interface\\hud\\glow_xp_bar_over.dds", "xp_bracket.dds"),
         ("textures\\interface\\hud\\glow_xp_bar_pointer.dds", "xp_pointer.dds"),
+        // The grenade indicator (NVForever grenade_indicator.rs, hud.md §15).
+        ("textures\\interface\\hud\\explosive_indicator.dds", "grenade.dds"),
     ] {
         match vfs.read(src) {
             Some(Ok(bytes)) => {
@@ -428,7 +430,7 @@ fn main() {
             _ => println!("  missing: {src}"),
         }
     }
-    println!("HUD, pause, wait, item menu, compass V.A.T.S. and radiation and XP pictures: {pictures} of 35");
+    println!("HUD, pause, wait, item menu, compass V.A.T.S. and radiation, XP and grenade pictures: {pictures} of 36");
     // The Pip-Boy menu's background and the Status page's Vault Boy, into <cooked>/ui/.
     let mut pip_pictures = 0;
     for (name, src) in nvv_game::pipboy::PICTURES {

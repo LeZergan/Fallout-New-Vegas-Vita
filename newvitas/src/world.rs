@@ -226,6 +226,8 @@ pub struct World {
     impact_tex: HashMap<String, Option<usize>>,
     /// When the last impact sound played (`seconds`): a shotgun's pellets sound once.
     impact_heard: f32,
+    /// Grenade marks shown last frame (logged when it changes).
+    grenade_marks: usize,
     /// The player's shots in flight and the explosions' fireballs (`nvv_game::projectiles`),
     /// and the shove of a blast on those it kills (their ragdolls start moving with it).
     flights: Vec<nvv_game::projectiles::Flight>,
@@ -1480,6 +1482,7 @@ pub fn load() -> Option<World> {
         impacts: Vec::new(),
         impact_tex: HashMap::new(),
         impact_heard: f32::NEG_INFINITY,
+        grenade_marks: 0,
         flights: Vec::new(),
         fireballs: Vec::new(),
         blast_fx,
@@ -14406,6 +14409,32 @@ impl World {
             nvv_game::hud::draw_hud(ui, &self.hud_art, &view);
             self.limb_flash.draw(ui, &self.pipboy.art, view.alpha);
             self.xp_meter.draw(ui, &self.hud_art, view.alpha);
+            // The grenade indicator: live grenades whose blast would reach the player.
+            if let Some(tex) = self.hud_art.grenade {
+                use nvv_game::grenademark as gm;
+                let feet = self.body.pos.to_array();
+                let mut live: Vec<(f32, Vec3)> = self
+                    .flights
+                    .iter()
+                    .filter(|f| f.p.alive && f.p.motion == fnv_combat::projectile::Motion::Lobber && !(f.shooter.is_none() && f.p.age < gm::OWN_GRACE))
+                    .filter_map(|f| f.blast.as_ref().map(|b| (Vec3::from(f.p.pos), b.radius)))
+                    .filter(|(at, r)| gm::reaches(at.to_array(), *r, feet))
+                    .map(|(at, _)| (at.distance(self.body.pos), at))
+                    .collect();
+                live.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let shown = live.len().min(gm::MOST_SHOWN);
+                if shown != self.grenade_marks {
+                    crate::info!("HUD: grenade indicator: {shown} shown");
+                    self.grenade_marks = shown;
+                }
+                let red = nvv_game::hud::HUD_ALT;
+                for (_, at) in live.into_iter().take(gm::MOST_SHOWN) {
+                    let c = self.last_viewproj * at.extend(1.0);
+                    let on = (c.w > 1.0).then(|| [(c.x / c.w * 0.5 + 0.5) * 960.0, (1.0 - (c.y / c.w * 0.5 + 0.5)) * 544.0]);
+                    let (p, angle) = gm::mark_place(on, [c.x, -c.y], [960.0, 544.0], gm::EDGE_INSET * nvv_game::mainmenu::UNIT);
+                    gm::draw(ui, tex, p, angle, [red[0], red[1], red[2], view.alpha]);
+                }
+            }
             if let Some((t, m)) = &self.hud_art.air {
                 if nvv_game::breathmeter::shown(self.breath.under, self.breath_share) {
                     m.draw(ui, *t, self.breath_share, view.alpha);
