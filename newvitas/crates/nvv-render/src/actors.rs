@@ -369,6 +369,8 @@ pub struct ActorSet {
     pub sit: HashMap<String, String>,
     /// Each movement clip's speed over the ground, units a second (`actors/clip_speeds.txt`).
     pub speeds: HashMap<String, f32>,
+    /// Each skeleton's forward length (`actors/forward.txt`, its BBX half depth).
+    pub forward: HashMap<String, f32>,
     /// An actor's own clip on furniture (getting on, the marker's loop, getting off),
     /// played for `Clip::Sit` instead of its skeleton's seated loop.
     pub seat_clip: HashMap<usize, String>,
@@ -483,6 +485,14 @@ impl ActorSet {
                 Some((n.to_string(), v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)?))
             })
             .collect();
+        let forward: HashMap<String, f32> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("forward.txt"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (n, v) = l.split_once(' ')?;
+                Some((n.to_string(), v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)?))
+            })
+            .collect();
         Some(Ok(ActorSet {
             dir: dir.to_path_buf(),
             lamps: crate::lamps::read(dir),
@@ -511,6 +521,7 @@ impl ActorSet {
             cut: HashMap::new(),
             sit,
             speeds,
+            forward,
             look_at: HashMap::new(),
             layers: HashMap::new(),
             nod: HashMap::new(),
@@ -565,6 +576,7 @@ impl ActorSet {
             ragdoll: HashMap::new(),
             sit: HashMap::new(),
             speeds: HashMap::new(),
+            forward: HashMap::new(),
             look_at: HashMap::new(),
             layers: HashMap::new(),
             cut: HashMap::new(),

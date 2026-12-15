@@ -151,6 +151,15 @@ pub const SNEAK_ATTACK: f32 = 2.0;
 /// They stop chasing past this.
 const GIVE_UP: f32 = 4000.0;
 const CREATURE_SPEED: f32 = 300.0;
+/// Combat turn rates, radians a second (NVForever fnv_ai::alert COMBAT_TURN_NEAR and
+/// COMBAT_TURN_WIDE, observed on the original; COMBAT_TURN_CREATURE × the 240 degree
+/// standing rate for a creature).
+const COMBAT_TURN_NEAR: f32 = 225.0 * std::f32::consts::PI / 180.0;
+const COMBAT_TURN_WIDE: f32 = 275.0 * std::f32::consts::PI / 180.0;
+const COMBAT_TURN_CREATURE: f32 = 480.0 * std::f32::consts::PI / 180.0;
+/// How far off its target a gunman may face and fire (3 degrees, the former port's
+/// FIRE_FACING for weapons without an aim arc).
+const FIRE_FACING: f32 = 3.0 * std::f32::consts::PI / 180.0;
 /// Seconds a gunman fires at where it lost sight of the player (the original's
 /// suppressive fire: CombatProcedureAttackRanged::Update @fnv 0x009d0a30, 2.0 s).
 const SUPPRESS: f32 = 2.0;
@@ -951,11 +960,22 @@ impl Combat {
             if let Some(t) = self.since_shot.get_mut(&i) {
                 *t += dt;
             }
+            let creature = actors.placed[i].attack.is_some();
             let s = &mut actors.states[i];
-            // Face the player: z rotation clockwise from north.
+            // Face the player: z rotation clockwise from north, turning at the combat turn
+            // rate (NVForever fnv_ai::alert, measured on the original: a person 225 degrees
+            // a second, 275 with the target more than a quarter turn off; a creature twice
+            // the 240 standing rate). It fires only facing its target (the original's
+            // RangedCanShoot @fnv 0x009d1de0 asks IsWithinAimLimits). Before, it turned at
+            // once and could fire the frame it noticed a player behind it.
             let to = (feet - s.pos).truncate();
+            let mut facing = true;
             if to.length() > 1.0 {
-                s.rot_z = to.x.atan2(to.y);
+                let off = (to.x.atan2(to.y) - s.rot_z + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                let rate = if creature { COMBAT_TURN_CREATURE } else if off.abs() <= std::f32::consts::FRAC_PI_2 { COMBAT_TURN_NEAR } else { COMBAT_TURN_WIDE };
+                let turn = off.clamp(-rate * dt, rate * dt);
+                s.rot_z += turn;
+                facing = (off - turn).abs() <= FIRE_FACING;
             }
             // A side step: it walks there facing its target, in its weapon's walk that way,
             // and shoots on.
@@ -1009,7 +1029,10 @@ impl Combat {
                 }
                 let t = self.aim.entry(i).or_insert(DRAW_TIME + (i % 5) as f32 * 0.25);
                 *t -= dt;
-                if *t <= 0.0 {
+                if *t <= 0.0 && !facing {
+                    // Ready, still turning: it fires once it faces its target.
+                    *t = 0.0;
+                } else if *t <= 0.0 {
                     self.rng ^= self.rng << 13;
                     self.rng ^= self.rng >> 17;
                     self.rng ^= self.rng << 5;

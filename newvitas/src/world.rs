@@ -15914,7 +15914,10 @@ impl World {
                 } else {
                     a.held.remove(&i);
                     let p = &a.placed[i];
-                    if let Some(attack) = self.game.natural_attack(r, self.idles.folder_of(&p.skeleton), p.scale) {
+                    // Its forward length and the player's (a person's skeleton, the player body's).
+                    let player_skeleton = self.player_body.as_ref().map(|b| b.skeleton().to_string());
+                    let forward = a.forward.get(&p.skeleton).copied().zip(player_skeleton.and_then(|s| a.forward.get(&s).copied()));
+                    if let Some(attack) = self.game.natural_attack(r, self.idles.folder_of(&p.skeleton), p.scale, forward) {
                         self.combat.natural_attacks.insert(r, attack);
                     }
                 }

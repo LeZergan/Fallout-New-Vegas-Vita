@@ -1165,9 +1165,20 @@ impl GameLayer {
         !g.is_dead(actor) && matches!(g.world.remove_item(actor, FormId(weapon), 1), Ok(1))
     }
 
-    pub fn natural_attack(&self, r: u32, folder: Option<&str>, scale: f32) -> Option<nvv_game::creature_attacks::NaturalAttack> {
+    /// `forward`: its skeleton's forward length and its target's (the player's), at scale 1.
+    pub fn natural_attack(&self, r: u32, folder: Option<&str>, scale: f32, forward: Option<(f32, f32)>) -> Option<nvv_game::creature_attacks::NaturalAttack> {
         let GameLayer::Running(g, ..) = self else { return None };
         let (damage, reach) = g.creature_attack(FormId(r))?;
+        let power_chance = g.combat_style(FormId(r)).map(|s| s.power_attack_chance).filter(|c| *c > 0.0).unwrap_or(25.0) / 100.0;
+        // The original measures melee reach between the two bodies' fronts: it strikes when
+        // the distance less both forward lengths (GetDistanceBetweenFacingActors @fnv
+        // 0x009a64d0, GetAttackerTargetExtentSum @fnv 0x009a6770) is within its reach, an
+        // unarmed creature's own (RNAM) times its scale (CombatUtilities::GetWeaponReach
+        // @fnv 0x009a69c0). Distances here are between centres, so both lengths join the reach.
+        if let (Some(rnam), Some((own, theirs))) = (reach.filter(|r| *r > 0.0), forward) {
+            let reach = (rnam as f32 + own) * scale.abs() + theirs;
+            return Some(nvv_game::creature_attacks::NaturalAttack { damage: damage as f32, reach, power_chance: power_chance.clamp(0.0, 1.0) });
+        }
         // NVForever's measured offsets from RNAM, which is the reach beyond the body.
         let body = match folder.and_then(|p| p.rsplit('\\').next()) {
             Some("nvgecko") => 66.0,
@@ -1180,7 +1191,6 @@ impl GameLayer {
             _ => 59.0,
         };
         let reach = reach.filter(|r| *r > 0.0).map_or(96.0, |r| r as f32 + body);
-        let power_chance = g.combat_style(FormId(r)).map(|s| s.power_attack_chance).filter(|c| *c > 0.0).unwrap_or(25.0) / 100.0;
         Some(nvv_game::creature_attacks::NaturalAttack { damage: damage as f32, reach: reach * scale.abs(), power_chance: power_chance.clamp(0.0, 1.0) })
     }
 

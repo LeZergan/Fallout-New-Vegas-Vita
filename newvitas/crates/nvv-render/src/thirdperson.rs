@@ -198,6 +198,11 @@ impl PlayerBody {
         self.set.set_bone_rest_from_clip(0, "Weapon", equip);
     }
 
+    /// The body's skeleton (cooked file name).
+    pub fn skeleton(&self) -> &str {
+        &self.set.placed[0].skeleton
+    }
+
     pub fn attack_duration(&self) -> f32 {
         self.actions.get("attack").map_or(1.0, |c| c.length.max(0.05))
     }

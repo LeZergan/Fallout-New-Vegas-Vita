@@ -141,6 +141,10 @@ struct Out {
     /// actor at the speed of the movement clip it plays (a gecko runs 579 units a second, a
     /// deathclaw 600, a dog 333). Added to `actors/clip_speeds.txt` when this goes.
     speeds: HashMap<String, f32>,
+    /// A cooked skeleton's forward length: the half depth (y) of its `BBX` bound
+    /// (BSBound), what the original's melee distances leave out between two bodies
+    /// (Actor::GetForwardLength @fnv 0x008be420). Added to `actors/forward.txt` when this goes.
+    forward: HashMap<String, f32>,
     textures: HashMap<String, Option<String>>,
     /// The size each is to be kept at (`nvv_cooked::wanted`), written when this goes.
     wanted: HashMap<String, u32>,
@@ -178,6 +182,13 @@ impl Drop for Out {
             let path = self.dir.join(fmt::ACTOR_DIR).join("clip_speeds.txt");
             std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.concat().as_bytes())).expect("actors/clip_speeds.txt");
         }
+        if !self.forward.is_empty() {
+            use std::io::Write;
+            let mut lines: Vec<String> = self.forward.iter().map(|(n, v)| format!("{n} {v:.2}\n")).collect();
+            lines.sort();
+            let path = self.dir.join(fmt::ACTOR_DIR).join("forward.txt");
+            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.concat().as_bytes())).expect("actors/forward.txt");
+        }
     }
 }
 
@@ -192,6 +203,7 @@ impl Out {
             anims: HashMap::new(),
             clip_keys: HashMap::new(),
             speeds: HashMap::new(),
+            forward: HashMap::new(),
             textures: HashMap::new(),
             wanted: HashMap::new(),
             stats: BTreeMap::new(),
@@ -421,6 +433,11 @@ impl Out {
             self.write("skeletons", &name, &file.to_packed());
             (name, sk)
         });
+        if let (Some(b), Some((name, _))) = (&bytes, &r) {
+            if let Some(y) = bbx_depth(b, &self.schema) {
+                self.forward.insert(name.clone(), y);
+            }
+        }
         // Its ragdoll beside it (the bodies and joints the dead fall with).
         if let (Some(b), Some((name, sk))) = (&bytes, &r) {
             match ragdoll::cook(b, &self.schema, sk) {
@@ -1135,6 +1152,19 @@ pub(crate) fn skin_of(out: &mut Out, a: &fnv_actor::Appearance) -> Skin {
         out.bump("skin tones");
     }
     s
+}
+
+/// The half depth (y) of a skeleton's `BBX` bound (BSBound), as NVForever reads its
+/// half width (nvf-assets `skeleton_bbx`).
+fn bbx_depth(bytes: &[u8], schema: &fnv_nif::schema::Schema) -> Option<f32> {
+    let file = fnv_nif::file::NifFile::parse(bytes, Some(schema)).ok()?;
+    let dec = fnv_nif::scene::Decoded::new(&file, bytes, schema);
+    (0..dec.blocks.len()).find_map(|i| {
+        let b = dec.blocks[i].as_ref().ok().filter(|_| dec.is_a(i, "BSBound"))?;
+        b.text("name").filter(|n| n.eq_ignore_ascii_case("BBX"))?;
+        let d = b.floats("dimensions").filter(|d| d.len() == 3)?;
+        (d[1].is_finite() && d[1] > 0.0).then_some(d[1])
+    })
 }
 
 /// A record's FULL name (in the cook's code page), following its template.
