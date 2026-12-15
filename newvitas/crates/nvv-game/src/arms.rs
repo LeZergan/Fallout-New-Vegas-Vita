@@ -71,6 +71,8 @@ pub struct Arms {
     pub attacks: HashMap<u32, TimedAttack>,
     /// Hostile actors by reference, with their gun (None: they fight up close).
     pub hostile: HashMap<u32, Option<u32>>,
+    /// A person turning on the spot, left and right (`turn` line).
+    pub turn: Option<(String, String)>,
 }
 
 impl Arms {
@@ -105,6 +107,9 @@ impl Arms {
                             g.aim_down_clip = c(6);
                         }
                     }
+                }
+                Some("turn") if f.len() >= 3 => {
+                    a.turn = Some((f[1].to_string(), f[2].to_string()));
                 }
                 Some("hostile") if f.len() >= 3 => {
                     if let Some(r) = hex(f[1]) {

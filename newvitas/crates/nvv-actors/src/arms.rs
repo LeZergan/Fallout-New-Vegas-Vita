@@ -162,9 +162,28 @@ pub fn cook(lo: &LoadOrder, schema: &Schema, forms: &FormStore, resolver: &Resol
         }
         text_h += &format!("hostile {r:08X} {}\n", gun.map_or("-".to_string(), |g| format!("{g:08X}")));
     }
-    let text = text_w + &text_h;
+    let text = turn_clips(out) + &text_w + &text_h;
     std::fs::write(out.dir.join(nvv_cooked::actors::ACTOR_DIR).join("arms.txt"), &text).map_err(|e| e.to_string())?;
     Ok(format!("arms: {n} hostile actors, {armed} with a gun, {} weapons cooked", weapons.values().filter(|w| w.is_some()).count()))
+}
+
+/// `turn <left> <right>`: a person turning on the spot, unarmed (`locomotion\\mtturnleft.kf`;
+/// fnv_actor `player_clips::turn_clips` with nothing drawn), played under a fighter's aim.
+fn turn_clips(out: &mut Out) -> String {
+    use fnv_actor::player_clips::{self, Stance};
+    const SKEL: &str = "meshes\\characters\\_male\\skeleton.nif";
+    let Some((_, sk)) = out.skeleton(SKEL) else { return String::new() };
+    let folder = "meshes\\characters\\_male";
+    let mut names = Vec::new();
+    for left in [true, false] {
+        let cands: Vec<String> = player_clips::turn_clips(Stance::Stand, None, left).into_iter().map(|n| format!("{folder}\\{n}")).collect();
+        let memo = format!("npc_turn_{}", if left { "left" } else { "right" });
+        match out.clip(folder, &memo, &cands, &sk) {
+            Some(c) => names.push(c),
+            None => return String::new(),
+        }
+    }
+    format!("turn {} {}\n", names[0], names[1])
 }
 
 /// `clips <aim> <attack> <run> <block> <aimup> <aimdown> <prefix>` (cooked clip files, `-` where one is missing) for

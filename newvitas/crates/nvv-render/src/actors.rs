@@ -369,6 +369,9 @@ pub struct ActorSet {
     /// talking gesture): its clip, its time and its weight (0 to 1, its fades), laid over
     /// the bones the clip moves (the game's `crate::gameidles` drives it).
     pub idle_layer: HashMap<usize, (String, f32, f32)>,
+    /// An actor standing (`Clip::Idle`) that turns on the spot: the turn clip played as its
+    /// base clip instead of its idle, and how far in.
+    pub turning: HashMap<usize, (String, f32)>,
     /// A speaking actor's own copies of its head parts' batches (by the cooked model's
     /// batch), their vertices moved by its lip sync (`face_begin`, `face_update`).
     face: HashMap<usize, Vec<(usize, GpuPart)>>,
@@ -531,6 +534,7 @@ impl ActorSet {
             overlay: HashMap::new(),
             overlay_whole: HashSet::new(),
             idle_layer: HashMap::new(),
+            turning: HashMap::new(),
             face: HashMap::new(),
             ragdoll: HashMap::new(),
             cut: HashMap::new(),
@@ -587,6 +591,7 @@ impl ActorSet {
             overlay: HashMap::new(),
             overlay_whole: HashSet::new(),
             idle_layer: HashMap::new(),
+            turning: HashMap::new(),
             face: HashMap::new(),
             ragdoll: HashMap::new(),
             sit: HashMap::new(),
@@ -1365,7 +1370,12 @@ impl ActorSet {
             });
             let walk = self.walk.get(i).cloned().flatten();
             let sit = if st.clip == Clip::Sit { self.seat_clip.get(&i).or_else(|| self.sit.get(&p.skeleton)).cloned() } else { None };
-            let clip_name = sit.as_deref().or(clip_file(&p, walk.as_ref(), st.clip));
+            let turn = self.turning.get(&i).filter(|_| st.clip == Clip::Idle).cloned();
+            let clip_name = match &turn {
+                Some((c, _)) => Some(c.as_str()),
+                None => sit.as_deref().or(clip_file(&p, walk.as_ref(), st.clip)),
+            };
+            let base_t = turn.as_ref().map_or(st.anim_t, |t| t.1);
             // A clip still being read: the idle one meanwhile. The walk and fight clips are
             // asked for as soon as the actor is drawn, before it needs them.
             for c in [walk.as_deref(), p.run.as_deref(), p.attack.as_deref()].into_iter().flatten() {
@@ -1391,7 +1401,7 @@ impl ActorSet {
             let level = level(viewproj, camera, c, rad, p.scale.abs());
             let over = self.overlay.get(&i).cloned().and_then(|(c, t)| Some((self.anim_async(&c, spawn)?, c, t)));
             let whole = self.overlay_whole.contains(&i);
-            let mut local = pose_locals(&sk, anim.as_deref(), st.anim_t, over.as_ref().map(|(a, _, t)| (a.as_ref(), *t, whole)));
+            let mut local = pose_locals(&sk, anim.as_deref(), base_t, over.as_ref().map(|(a, _, t)| (a.as_ref(), *t, whole)));
             let drawn_clip = if whole || p.form_id == crate::thirdperson::PLAYER_BODY_REF {
                 over.as_ref().map(|(_, n, _)| format!("{}|{n}", drawn_clip.as_deref().unwrap_or(""))).or(drawn_clip)
             } else if over.is_some() {

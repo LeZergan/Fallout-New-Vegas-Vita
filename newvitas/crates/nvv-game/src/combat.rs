@@ -51,6 +51,9 @@ fn adjusted_footing(body: Body, step: Vec2, nav: Option<&NavWorld>, ground: &dyn
     ((to.z - from.z).abs() <= 36.0 && sight(from + chest, to + chest)).then_some(to)
 }
 
+/// The turn rate (radians a second) from which a standing person plays its turn clip.
+const TURN_SHOWN: f32 = 0.6;
+
 /// Where a gunman aims on its target, above the feet, and the pitch its up and down aim
 /// clips stand for [design: as the player's body, `nvv_render::thirdperson`].
 const CHEST_AT: f32 = 96.0;
@@ -591,6 +594,8 @@ impl Combat {
         let mut tilted_now: Vec<usize> = Vec::new();
         for (slot, &i) in near.iter().enumerate() {
             let form = actors.placed[i].form_id;
+            // Its turn on the spot, set again below while it turns.
+            let prev_turn = actors.turning.remove(&i);
             if actors.placed[i].place != place || actors.hidden.contains(&i) {
                 actors.full_attack(i, None);
                 self.weapon_attacks.remove(&form);
@@ -1068,13 +1073,24 @@ impl Combat {
             // once and could fire the frame it noticed a player behind it.
             let to = (feet - s.pos).truncate();
             let mut facing = true;
+            let mut turned = 0.0;
             if to.length() > 1.0 {
                 let off = (to.x.atan2(to.y) - s.rot_z + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
                 let rate = if creature { COMBAT_TURN_CREATURE } else if off.abs() <= std::f32::consts::FRAC_PI_2 { COMBAT_TURN_NEAR } else { COMBAT_TURN_WIDE };
                 let turn = off.clamp(-rate * dt, rate * dt);
                 s.rot_z += turn;
+                turned = turn;
                 facing = (off - turn).abs() <= FIRE_FACING;
             }
+            // A person turning on the spot steps round in the turn clip (its legs; the aim
+            // stays on its arms) instead of spinning in its idle [fnv_actor
+            // player_clips::turn_clips; design: shown from TURN_SHOWN on].
+            if let (false, Some((left, right)), true) = (creature, &self.arms.turn, dt > 0.0 && (turned / dt).abs() > TURN_SHOWN) {
+                let clip = if turned > 0.0 { right } else { left };
+                let t = prev_turn.filter(|(c, _)| c == clip).map_or(0.0, |p| p.1) + dt;
+                actors.turning.insert(i, (clip.clone(), t));
+            }
+            let s = &mut actors.states[i];
             // A side step: it walks there facing its target, in its weapon's walk that way,
             // and shoots on.
             if let (Some(post), Some(nav), Some(g)) = (go.filter(|p| !p.run), nav, &gun) {
