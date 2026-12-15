@@ -89,6 +89,21 @@ impl Script {
                 (pad.lx, pad.ly, pad.rx, pad.ry) = (num(1, 128.0) as u8, num(2, 128.0) as u8, num(3, 128.0) as u8, num(4, 128.0) as u8);
                 t >= num(5, 1.0)
             }
+            // The view turned to `yaw` (degrees clockwise from north, as `go`) and tilted to
+            // `pitch` (degrees, up positive): aiming at a known place.
+            "look" => {
+                if let Some(w) = world {
+                    w.dev_look(num(1, 0.0), num(2, 0.0));
+                }
+                true
+            }
+            // The view turned onto world point `x y z` from where the eye is now.
+            "aim" => {
+                if let Some(w) = world {
+                    w.dev_aim([num(1, 0.0), num(2, 0.0), num(3, 0.0)]);
+                }
+                true
+            }
             "go" | "in" => {
                 let id = words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok());
                 if let (Some(w), Some(id)) = (world, id) {

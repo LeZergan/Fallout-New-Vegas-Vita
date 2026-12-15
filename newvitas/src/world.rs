@@ -2203,6 +2203,7 @@ impl World {
         if self.carried_check <= 0.0 || (self.pipboy.open && self.carried_check < 0.9) {
             self.carried_check = 1.0;
             self.refresh_carried();
+            self.follow_equipped();
         }
         // The Pip-Boy takes the buttons while open, and the game waits.
         if self.pipboy.open {
@@ -5721,6 +5722,31 @@ impl World {
         }
     }
 
+    /// The hand follows a script's EquipItem or UnequipItem on the player (Sunny Smiles's
+    /// `player.equipitem weapnvvarmintrifle`, VCG02, put the rifle in the hand before the
+    /// bottles): what the hand holds is told to the game (`sync_equipped_weapon`), so a
+    /// difference is the script's. Not while a weapon is being swapped in or in V.A.T.S.
+    fn follow_equipped(&mut self) {
+        if !self.game.running() || self.pending_equip.is_some() || self.vats.mode != nvv_game::vats::Mode::Off {
+            return;
+        }
+        let held = self.gun.def.id;
+        if held != nvv_game::weapon::FISTS_ID && self.game.is_equipped(held) {
+            return;
+        }
+        match self.carried.iter().map(|c| c.0).find(|&id| id != held && id != nvv_game::weapon::FISTS_ID && self.game.is_equipped(id)) {
+            Some(id) => {
+                crate::info!("Weapon: a script equipped {id:08X}: in hand");
+                self.equip(id);
+            }
+            None if held != nvv_game::weapon::FISTS_ID && self.game.item_count(held) > 0 => {
+                crate::info!("Weapon: a script unequipped {held:08X}: fists");
+                self.equip_now(nvv_game::weapon::FISTS_ID);
+            }
+            None => {}
+        }
+    }
+
     /// The held gun's rounds follow NVForever's inventory when the player has that gun
     /// there: the shots fired since the last sync are taken from it, then the magazine and
     /// the reserve are what it holds. A gun only New Vitas knows keeps its own count.
@@ -6279,20 +6305,25 @@ impl World {
     /// NVForever's game begun: the hand holds the weapon its player has equipped, when New
     /// Vitas cooked it. A new game's player has none (Doc Mitchell's VCG01 script only adds
     /// the 9mm pistol, `player.additem CondNV9mmPistolLoot 1`, and equips nothing), so the
-    /// hand starts empty and put away, not with the first cooked weapon drawn.
+    /// hand starts empty and put away, not with the first cooked weapon drawn. The other
+    /// carried weapons come back from the game's inventory (`refresh_carried`).
     fn held_adopt(&mut self, new_game: bool) {
         let dir = Path::new(config::cooked_dir());
         let equipped = self.game.inventory().into_iter().filter(|r| r.tab == 0).map(|r| r.id).find(|&id| self.game.is_equipped(id) && nvv_game::weapon::WeaponDef::load_id(dir, id).is_some());
-        match equipped {
-            Some(id) => self.equip_now(id),
-            None if new_game => {
-                self.equip_now(nvv_game::weapon::FISTS_ID);
-                self.carried.retain(|c| c.0 == nvv_game::weapon::FISTS_ID);
-                self.holstered = true;
-                self.game.set_player_weapon_out(false);
-            }
-            None => return,
+        // What the hand holds is always told to the game (`equip_now`: `sync_equipped_weapon`),
+        // so a save with no weapon equipped had fists in hand too.
+        self.equip_now(equipped.unwrap_or(nvv_game::weapon::FISTS_ID));
+        let held = self.gun.def.id;
+        self.carried.retain(|c| c.0 == held);
+        if new_game {
+            self.holstered = true;
         }
+        // The game is told only of changes after this (the R and SQUARE buttons): a loaded
+        // game with the weapon out read IsWeaponOut 0, so Sunny Smiles's bottles
+        // (VCG02TargetSCRIPT: `Player.IsWeaponOut == 1`) never counted.
+        self.game.set_player_weapon_out(!self.holstered);
+        // Not a corner notice over the menu or the opening.
+        self.toast = None;
         crate::info!("Weapon: in hand {} ({:08X}, the game's{})", self.gun.def.name, self.gun.def.id, if self.holstered { ", put away" } else { "" });
     }
 
@@ -9879,6 +9910,19 @@ impl World {
         // A sheet of the opening left behind stands before everything.
         self.chargen = None;
         self.game.close_menu_now();
+    }
+
+    #[cfg(feature = "devscript")]
+    pub fn dev_aim(&mut self, at: [f32; 3]) {
+        let d = Vec3::from(at) - self.eye;
+        self.yaw = d.y.atan2(d.x);
+        self.pitch = d.z.atan2(d.truncate().length()).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+    }
+
+    #[cfg(feature = "devscript")]
+    pub fn dev_look(&mut self, yaw_degrees: f32, pitch_degrees: f32) {
+        self.yaw = std::f32::consts::FRAC_PI_2 - yaw_degrees.to_radians();
+        self.pitch = pitch_degrees.to_radians().clamp(-PITCH_LIMIT, PITCH_LIMIT);
     }
 
     #[cfg(feature = "devscript")]
