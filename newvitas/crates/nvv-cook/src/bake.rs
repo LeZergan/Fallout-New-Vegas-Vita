@@ -2,7 +2,7 @@
 //! vertices become one, and every batch of objects gets ranges with fewer triangles for when
 //! it is far away. The near picture is the same; the Vita's GPU reads and transforms less.
 
-use nvv_cooked::{pack_vertex, AlphaKind, Batch, CookedCell, Tier, COLOR_AT, LAND_VERTS, LOD_ERRORS, NORMAL_AT, POS_SCALE, UV_AT, VERTEX_BYTES};
+use nvv_cooked::{pack_vertex, AlphaKind, Batch, CookedCell, Tier, COLOR_AT, DISTANT_LOD_ERRORS, LAND_VERTS, LOD_ERRORS, NORMAL_AT, POS_SCALE, UV_AT, VERTEX_BYTES};
 use std::collections::{HashMap, HashSet};
 
 /// Batches are split past this many vertices.
@@ -155,12 +155,22 @@ impl Builder {
     }
 
     /// The batch, its vertices in the order they are first used, and its levels' indices.
-    fn finish(self) -> (Batch, Vec<u8>, [Vec<u16>; 4]) {
+    fn finish(self, detail: Detail) -> (Batch, Vec<u8>, [Vec<u16>; 4]) {
         let n = self.count();
         let near = meshopt::optimize_vertex_cache(&self.indices, n);
         let mut levels = [near, Vec::new(), Vec::new(), Vec::new()];
+        let horizon = nvv_cooked::HORIZON_LOD_ERRORS.map(|e| e / nvv_cooked::HORIZON_SCALE);
         if matches!(self.key.tier, Tier::Large | Tier::Medium | Tier::Small) && matches!(self.key.alpha, AlphaKind::Opaque | AlphaKind::Test) {
-            self.simplify(&mut levels);
+            match detail {
+                Detail::Cell => self.simplify(&mut levels, LOD_ERRORS, Shapes::SEEN),
+                Detail::Distant => self.simplify(&mut levels, DISTANT_LOD_ERRORS, 3.0),
+                Detail::Horizon => self.simplify(&mut levels, [horizon[0], horizon[1], 0.0, 0.0], 3.0),
+            }
+        } else if detail == Detail::Distant && self.key.tier == Tier::TerrainBase {
+            self.simplify(&mut levels, [0.0, 0.0, DISTANT_LOD_ERRORS[2], DISTANT_LOD_ERRORS[3]], Shapes::SEEN);
+        } else if detail == Detail::Horizon && self.key.tier == Tier::TerrainBase {
+            // The first is made before the land is cut.
+            self.simplify(&mut levels, [0.0, horizon[1], 0.0, 0.0], Shapes::SEEN);
         }
         // The order of first use (meshopt-rs 0.4's fetch remap is shortened to the unique
         // count, so it cannot be indexed by old vertex: done here instead).
@@ -203,9 +213,12 @@ impl Builder {
         (batch, vertices, levels)
     }
 
-    /// Fills the levels past the first, each from the one before it that was kept. A level that
-    /// saves under a seventh of the triangles stays empty.
-    fn simplify(&self, levels: &mut [Vec<u32>; 4]) {
+    /// Fills the levels, each from the one before it that was kept: the first too when an error
+    /// is allowed there. A level that saves under a seventh of the triangles stays empty. A
+    /// shape longer than `seen` times the error stays. The ground keeps its edge, where the
+    /// next square begins.
+    fn simplify(&self, levels: &mut [Vec<u32>; 4], errors: [f32; 4], seen: f32) {
+        let options = if self.key.tier == Tier::TerrainBase { meshopt::SimplifyOptions::LockBorder } else { meshopt::SimplifyOptions::None };
         let n = self.count();
         let positions: Vec<[f32; 3]> = (0..n).map(|i| self.position(i)).collect();
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -227,7 +240,7 @@ impl Builder {
         }
         let shapes = Shapes::new(&levels[0], &positions);
         let mut from = levels[0].clone();
-        for (l, error) in LOD_ERRORS.iter().enumerate().skip(1) {
+        for (l, error) in errors.iter().enumerate().filter(|(_, e)| **e > 0.0) {
             let relative = error / extent;
             let less = meshopt::simplify_with_attributes_and_locks_decoder(
                 &from,
@@ -238,10 +251,10 @@ impl Builder {
                 &vec![false; n],
                 0,
                 relative,
-                meshopt::SimplifyOptions::None,
+                options,
                 None,
             );
-            let less = shapes.keep_whole(&from, less, &positions, *error);
+            let less = shapes.keep_whole(&from, less, &positions, *error, seen);
             if less.len() * 7 <= from.len() * 6 && !less.is_empty() {
                 from = meshopt::optimize_vertex_cache(&less, n);
                 levels[l].clone_from(&from);
@@ -269,7 +282,7 @@ struct Size {
 impl Shapes {
     /// A shape longer than this many times the error (so many pixels where the level is first
     /// drawn) must stay.
-    const SEEN: f32 = 6.0;
+    pub(crate) const SEEN: f32 = 6.0;
     /// It may lose this many times the error off a side, and this share of its surface.
     const SHORTER: f32 = 1.5;
     const SURFACE_LEFT: f32 = 0.75;
@@ -303,6 +316,18 @@ impl Shapes {
         Shapes { of }
     }
 
+    /// The triangles of the shapes that stand at least `tall` high, or `tower` and higher than
+    /// they are wide.
+    pub(crate) fn landmarks(&self, indices: &[u32], positions: &[[f32; 3]], tall: f32, tower: f32) -> Vec<u32> {
+        let sizes = self.sizes(indices, positions);
+        let keep = |t: &[u32]| {
+            let s = &sizes[&self.of[t[0] as usize]];
+            let [wide, deep, high] = std::array::from_fn(|k| s.hi[k] - s.lo[k]);
+            high >= tall || (high >= tower && high > wide.max(deep))
+        };
+        indices.chunks_exact(3).filter(|t| keep(t)).flatten().copied().collect()
+    }
+
     fn sizes(&self, indices: &[u32], positions: &[[f32; 3]]) -> HashMap<u32, Size> {
         let mut out: HashMap<u32, Size> = HashMap::new();
         for t in indices.chunks_exact(3) {
@@ -321,13 +346,13 @@ impl Shapes {
     }
 
     /// `less`, made from `from`, with the shapes it spoiled as they are in `from`.
-    pub(crate) fn keep_whole(&self, from: &[u32], less: Vec<u32>, positions: &[[f32; 3]], error: f32) -> Vec<u32> {
+    pub(crate) fn keep_whole(&self, from: &[u32], less: Vec<u32>, positions: &[[f32; 3]], error: f32, seen: f32) -> Vec<u32> {
         let (was, now) = (self.sizes(from, positions), self.sizes(&less, positions));
         let spoiled: HashSet<u32> = was
             .iter()
             .filter(|(shape, w)| {
                 let long = (0..3).map(|k| w.hi[k] - w.lo[k]).fold(0.0, f32::max);
-                long > Self::SEEN * error
+                long > seen * error
                     && now.get(shape).is_none_or(|n| {
                         n.area < w.area * Self::SURFACE_LEFT || (0..3).any(|k| n.lo[k] - w.lo[k] > error * Self::SHORTER || w.hi[k] - n.hi[k] > error * Self::SHORTER)
                     })
@@ -353,12 +378,109 @@ fn unfold(o: [i8; 2]) -> [f32; 3] {
     n.map(|v| v / l)
 }
 
+/// How far the edge of a piece of distant land hangs down, to close the crack to its neighbour.
+pub const SKIRT: f32 = 800.0;
+
+/// The game's distant land hangs its edges down to one depth far under the world (-14,098 in
+/// the Mojave), more than a vertex' height can span: a whole square came out flat. Each such
+/// corner comes up to [`SKIRT`] below the land's over it.
+pub fn shorten_skirts(positions: &mut [[f32; 3]]) {
+    let at = |p: &[f32; 3]| (p[0].round() as i32, p[1].round() as i32);
+    let mut top: HashMap<(i32, i32), f32> = HashMap::new();
+    for p in positions.iter() {
+        top.entry(at(p)).and_modify(|z| *z = z.max(p[2])).or_insert(p[2]);
+    }
+    for p in positions.iter_mut() {
+        p[2] = p[2].max(top[&at(p)] - SKIRT);
+    }
+}
+
+/// The triangles that are more than a skirt: those that cover ground.
+pub fn without_skirts(indices: &[u32], positions: &[[f32; 3]]) -> Vec<u32> {
+    let covers = |t: &[u32]| {
+        let [a, b, c] = [0, 1, 2].map(|k| positions[t[k] as usize]);
+        ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() > 1.0
+    };
+    indices.chunks_exact(3).filter(|t| covers(t)).flatten().copied().collect()
+}
+
+/// Skirts of its own for a piece of land cut to a rectangle: every edge on the rectangle's
+/// border hangs down, seen from outside.
+pub fn skirts(land: &[Vertex], lo: [f32; 2], hi: [f32; 2]) -> Vec<Vertex> {
+    let mut out = Vec::new();
+    for t in land.chunks_exact(3) {
+        for i in 0..3 {
+            let (a, b) = (t[i], t[(i + 1) % 3]);
+            if (0..2).any(|k| a.0[k] == b.0[k] && (a.0[k] == lo[k] || a.0[k] == hi[k])) {
+                let down = |v: Vertex| ([v.0[0], v.0[1], v.0[2] - SKIRT], v.1, v.2, v.3);
+                out.extend([a, down(a), down(b), a, down(b), b]);
+            }
+        }
+    }
+    out
+}
+
+/// The triangles of a piece of land with the surface at most `error` off, its edge kept.
+pub fn coarser(indices: &[u32], positions: &[[f32; 3]], error: f32) -> Vec<u32> {
+    let extent = (0..3)
+        .map(|k| positions.iter().fold((f32::MAX, f32::MIN), |r, p| (r.0.min(p[k]), r.1.max(p[k]))))
+        .fold(1.0, |m: f32, r| m.max(r.1 - r.0));
+    meshopt::simplify_decoder(indices, positions, 0, error / extent, meshopt::SimplifyOptions::LockBorder, None)
+}
+
+/// The part of a triangle within a rectangle of the ground, as triangles.
+pub fn within(t: &[Vertex; 3], lo: [f32; 2], hi: [f32; 2]) -> Vec<Vertex> {
+    let mut shape: Vec<Vertex> = t.to_vec();
+    for k in 0..2 {
+        for (side, at) in [(1.0, lo[k]), (-1.0, hi[k])] {
+            let depth = |v: &Vertex| (v.0[k] - at) * side;
+            let mut kept = Vec::with_capacity(shape.len() + 1);
+            for i in 0..shape.len() {
+                let (a, b) = (shape[i], shape[(i + 1) % shape.len()]);
+                let (da, db) = (depth(&a), depth(&b));
+                if da >= 0.0 {
+                    kept.push(a);
+                }
+                if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
+                    // From the same end for both sides of the border: the same point.
+                    let (a, b, da, db) = if da > 0.0 { (a, b, da, db) } else { (b, a, db, da) };
+                    let f = da / (da - db);
+                    let mix = |x: f32, y: f32| x + (y - x) * f;
+                    let mut p: [f32; 3] = std::array::from_fn(|j| mix(a.0[j], b.0[j]));
+                    p[k] = at;
+                    kept.push((
+                        p,
+                        std::array::from_fn(|j| mix(a.1[j], b.1[j])),
+                        std::array::from_fn(|j| mix(a.2[j], b.2[j])),
+                        std::array::from_fn(|j| mix(a.3[j] as f32, b.3[j] as f32).round() as u8),
+                    ));
+                }
+            }
+            shape = kept;
+        }
+    }
+    (1..shape.len().saturating_sub(1)).flat_map(|i| [shape[0], shape[i], shape[i + 1]]).collect()
+}
+
+/// What the batches' levels are for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Detail {
+    /// A cell's, seen from anywhere: [`LOD_ERRORS`].
+    #[default]
+    Cell,
+    /// A distant square's: [`DISTANT_LOD_ERRORS`].
+    Distant,
+    /// The horizon's: [`nvv_cooked::HORIZON_LOD_ERRORS`].
+    Horizon,
+}
+
 /// Gathers shapes by [`Key`] into batches.
 #[derive(Default)]
 pub struct Batches {
     open: HashMap<Key, Builder>,
     done: Vec<Builder>,
     pub saved: Saved,
+    pub detail: Detail,
 }
 
 /// Cell-local position, normal, texture coordinates, colour.
@@ -433,7 +555,7 @@ impl Batches {
         self.done.extend(self.open.into_values());
         self.done.retain(|b| !b.indices.is_empty());
         self.done.sort_by_key(|b| b.key.order());
-        cell.add_batches(self.done.into_iter().map(Builder::finish));
+        cell.add_batches(self.done.into_iter().map(|b| b.finish(self.detail)));
     }
 }
 
@@ -510,6 +632,64 @@ mod tests {
         for (l, e) in c.batches[0].lods.iter().zip(LOD_ERRORS) {
             let top = *used(&c, *l, 2).iter().max().unwrap() as f32 * POS_SCALE;
             assert!(top >= 100.0 - e, "{top} at {e}");
+        }
+    }
+
+    #[test]
+    fn distant_ground_meets_its_neighbour_at_every_level() {
+        // A rough sheet: its edge must not move, or sky shows between two squares.
+        let (mut v, i) = sheet(32, 4096.0, 0.0);
+        v.iter_mut().for_each(|p| p.0[2] = 40.0 * ((p.0[0] * 0.01).sin() + (p.0[1] * 0.013).cos()));
+        let mut b = Batches { detail: Detail::Distant, ..Default::default() };
+        b.add(Key::new(0, 0, AlphaKind::Opaque, 0, Tier::TerrainBase), v.len(), |k| v[k], &i, None);
+        let c = bake(b);
+        let l = c.batches[0].lods;
+        // Whole where the drawing sinks it; far fewer from afar.
+        assert_eq!((l[0].count, l[1].count), (2048 * 3, 2048 * 3));
+        assert!(l[3].count < l[0].count / 3, "{l:?}");
+        let edge = |l| {
+            let (x, y, z) = (used(&c, l, 0), used(&c, l, 1), used(&c, l, 2));
+            let far = *x.iter().max().unwrap();
+            let mut e: Vec<_> = (0..x.len()).filter(|&k| x[k] == 0 || y[k] == 0 || x[k] == far || y[k] == far).map(|k| (x[k], y[k], z[k])).collect();
+            e.sort_unstable();
+            e.dedup();
+            e
+        };
+        assert_eq!(edge(l[0]).len(), 128);
+        assert_eq!(edge(l[3]), edge(l[0]));
+    }
+
+    #[test]
+    fn land_cut_along_squares_is_all_there_once() {
+        let t = [flat(-30.0, 10.0, 0.0), flat(90.0, 20.0, 50.0), flat(20.0, 95.0, 10.0)];
+        let area = |v: &[Vertex]| v.chunks_exact(3).map(|t| ((t[1].0[0] - t[0].0[0]) * (t[2].0[1] - t[0].0[1]) - (t[2].0[0] - t[0].0[0]) * (t[1].0[1] - t[0].0[1])) * 0.5).sum::<f32>();
+        let mut sum = 0.0;
+        for x in -1..3 {
+            for y in 0..3 {
+                let lo = [x as f32 * 40.0, y as f32 * 40.0];
+                let part = within(&t, lo, [lo[0] + 40.0, lo[1] + 40.0]);
+                assert!(part.iter().all(|v| (0..2).all(|k| v.0[k] >= lo[k] && v.0[k] <= lo[k] + 40.0)));
+                assert!(part.chunks_exact(3).all(|t| area(t) >= -1e-3));
+                sum += area(&part);
+            }
+        }
+        assert!((sum - area(&t)).abs() < 0.1, "{sum} of {}", area(&t));
+        assert!(within(&t, [200.0, 200.0], [240.0, 240.0]).is_empty());
+    }
+
+    #[test]
+    fn skirts_hang_just_below_the_land_and_face_outward() {
+        let mut p = vec![[0.0, 0.0, 9000.0], [100.0, 0.0, 9500.0], [0.0, 100.0, 9100.0], [0.0, 0.0, -14098.0], [100.0, 0.0, -14098.0]];
+        let i = [0, 1, 2, 0, 3, 4, 0, 4, 1];
+        shorten_skirts(&mut p);
+        assert_eq!([p[0][2], p[3][2], p[4][2]], [9000.0, 9000.0 - SKIRT, 9500.0 - SKIRT]);
+        assert_eq!(without_skirts(&i, &p), [0, 1, 2]);
+        let s = skirts(&[flat(0.0, 0.0, 9000.0), flat(100.0, 0.0, 9500.0), flat(50.0, 50.0, 9100.0)], [0.0, 0.0], [100.0, 100.0]);
+        assert_eq!(s.len(), 6);
+        for t in s.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| t[k].0);
+            let y = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]);
+            assert!(y < 0.0);
         }
     }
 

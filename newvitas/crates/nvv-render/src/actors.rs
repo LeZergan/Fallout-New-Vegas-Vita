@@ -104,7 +104,7 @@ void main() {
 "#;
 
 /// Actors are drawn within this distance of the camera.
-pub const ACTOR_DISTANCE: f32 = 6000.0;
+pub const ACTOR_DISTANCE: f32 = 9000.0;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Uniforms {
@@ -895,7 +895,7 @@ impl ActorSet {
         }
         let mut keep_models: HashSet<String> = HashSet::new();
         let mut keep_anims: HashSet<String> = HashSet::new();
-        let keep_dist = ACTOR_DISTANCE * 2.0;
+        let keep_dist = 12_000.0;
         for (i, p) in self.placed.iter().enumerate() {
             let active_override = self.face.contains_key(&i) || self.cut.contains_key(&i);
             let near = p.place == here && !self.hidden.contains(&i) && self.states[i].pos.distance(camera) < keep_dist;

@@ -80,10 +80,11 @@ pub const SCENE_RADIUS: i32 = 1;
 pub const SKIP_MIPS: u32 = 2;
 /// The fog that hides the distant LOD's edge (over the weather's own, `Lighting::haze`); near
 /// objects stop at OBJECT_FAR.
-pub const FOG_NEAR: f32 = 20000.0;
-pub const FOG_FAR: f32 = 30000.0;
+pub const FOG_NEAR: f32 = 260000.0;
+pub const FOG_FAR: f32 = 300000.0;
 pub const OBJECT_FAR: f32 = 14000.0;
-/// Distant LOD squares (4x4 cells each) kept around the camera: 2 = 5x5 squares, 20x20 cells.
+/// Distant LOD squares (4x4 cells each) kept around the camera: 2 = 5x5 squares, 20x20 cells;
+/// past them lies the horizon (`nvv_cooked::HORIZON`).
 pub const LOD_RADIUS: i32 = 2;
 pub const LOD_UPLOAD_BUDGET_MS: f32 = 2.0;
 /// The most of the heap that keeps what was read from the card (`nvv_cooked::keep`), and what of
@@ -183,10 +184,6 @@ pub fn choose_profile(profile: Option<&str>) -> std::io::Result<()> {
         },
     }
 }
-/// Small objects (bounding radius under 150 units) are drawn only this close; medium ones
-/// (150-500) to 1.8x this. 3,500 cut the worst view at Goodsprings from 461k to 307k triangles
-/// with 0.11% of the pixels changed (what goes is hidden behind houses and hills).
-pub const SMALL_DISTANCE: f32 = 3500.0;
 /// The shadows of people and creatures (`nvv_render::shadows`).
 pub const ACTOR_SHADOWS: bool = true;
 /// Main-thread time per frame for streamed cells' GPU uploads.

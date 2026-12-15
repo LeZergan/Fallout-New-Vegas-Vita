@@ -114,7 +114,19 @@ fn main() {
         let all: Vec<(i32, i32)> = (-64..64).step_by(4).flat_map(|y| (-64..64).step_by(4).map(move |x| (x, y))).collect();
         let made = cooker.fan_out(&all, |c, &(x, y)| c.cook_lod_square(world, "wastelandnv", x, y)).expect("cook LOD squares");
         let squares = made.iter().filter(|m| **m).count();
+        let before = cooker.stats.clone();
+        let step = nvv_cooked::HORIZON_CELLS as usize;
+        let all: Vec<(i32, i32)> = (-64..64).step_by(step).flat_map(|y| (-64..64).step_by(step).map(move |x| (x, y))).collect();
+        let made = cooker.fan_out(&all, |c, &(x, y)| c.cook_horizon_block(world, "wastelandnv", x, y)).expect("cook the horizon");
         let s = &cooker.stats;
+        println!(
+            "horizon: {} blocks -> {} batches, {} triangles, {} vertices, {:.1} MiB",
+            made.iter().filter(|m| **m).count(),
+            s.batches - before.batches,
+            s.triangles - before.triangles,
+            s.vertices - before.vertices,
+            (s.cell_bytes - before.cell_bytes) as f32 / 1048576.0
+        );
         println!(
             "LOD: {squares} squares in {:.1} s -> {} batches, {} triangles, {:.1} MiB",
             t.elapsed().as_secs_f32(),

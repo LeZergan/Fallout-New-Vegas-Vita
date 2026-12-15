@@ -299,6 +299,7 @@ fn main() {
                 w.gyro_rate = motion.angular_velocity();
                 let f = w.frame(&pad, tap, back_tap, dt);
                 w.note_frame(now_us() - start);
+                w.pace_quality(interval as f32 > config::FRAME_BUDGET_MS * 1200.0);
                 stats.draws = f.draws;
                 stats.tris = f.triangles;
                 if frame % config::STATS_EVERY_FRAMES == 0 {

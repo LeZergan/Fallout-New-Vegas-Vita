@@ -76,7 +76,7 @@ impl Script {
             "wait" => t >= num(1, 1.0),
             "wait-menu" => world.is_some_and(|w| w.dev_menu_ready()) || t > 300.0,
             "wait-credits" => world.is_some_and(|w| w.dev_credits()) || t > 900.0,
-            "wait-play" => world.is_some_and(|w| w.dev_playing()) || t > 300.0,
+            "wait-play" => world.is_some_and(|w| w.playing()) || t > 300.0,
             "press" => {
                 // Let go for a moment after, so that two presses in a row are two.
                 let held = num(2, 0.1);
@@ -126,6 +126,13 @@ impl Script {
                 return false;
             }
             // `keep off`: nothing read from the card is kept, for a comparison.
+            // `quality 1`: what is drawn held there; `quality auto`: by the frames' time again.
+            "quality" => {
+                if let Some(w) = world {
+                    w.dev_quality(words.get(1).and_then(|q| q.parse().ok()));
+                }
+                true
+            }
             "keep" => {
                 crate::mem::KEEP_OFF.store(words.get(1).is_some_and(|w| w == "off"), std::sync::atomic::Ordering::Relaxed);
                 crate::mem::balance();

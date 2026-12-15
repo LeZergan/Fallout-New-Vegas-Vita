@@ -19,6 +19,7 @@ pub mod pipboy;
 pub mod reflectron;
 pub mod firstperson;
 pub mod thirdperson;
+pub mod pad;
 pub mod ui;
 pub mod blastfx;
 pub mod texture;

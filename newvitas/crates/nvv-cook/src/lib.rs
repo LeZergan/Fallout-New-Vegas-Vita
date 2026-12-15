@@ -811,6 +811,109 @@ impl<'a> Cooker<'a> {
         std::fs::create_dir_all(self.out.join(nvv_cooked::TEXTURE_DIR))
     }
 
+    /// Bakes one block of the horizon (`nvv_cooked::HORIZON`), 16 x 16 cells from cell (x, y):
+    /// the game's level-16 land, simplified and cut along the borders of the distant squares,
+    /// so that each gives way to its square whole; and the squares' tall or long shapes
+    /// (towers, masts, dams, cliffs). False when there is neither.
+    pub fn cook_horizon_block(&mut self, world: u32, world_name: &str, x: i32, y: i32) -> std::io::Result<bool> {
+        const SIDE: f32 = nvv_cooked::HORIZON_CELLS as f32 * 4096.0;
+        const SQUARE: f32 = nvv_cooked::LOD_CELLS as f32 * 4096.0;
+        const GROUND_ERROR: f32 = nvv_cooked::HORIZON_LOD_ERRORS[0];
+        const TALL: f32 = 5000.0;
+        const TOWER: f32 = 2000.0;
+        let corner = [x as f32 * 4096.0, y as f32 * 4096.0];
+        let mut textures: Vec<String> = Vec::new();
+        let mut batches = Batches::default();
+        batches.detail = bake::Detail::Horizon;
+        let of_square = |dx: i32, dy: i32| ((dx as u8) << 2) | dy as u8;
+        let mut texture = |cooker: &mut Self, path: &Option<String>| {
+            let Some(name) = path.as_ref().and_then(|p| cooker.texture_skip(p, 1)) else { return nvv_cooked::NO_TEXTURE };
+            textures.iter().position(|t| *t == name).unwrap_or_else(|| {
+                textures.push(name);
+                textures.len() - 1
+            }) as u16
+        };
+        let small = |(p, n, uv, c): bake::Vertex, origin: [f32; 3]| (std::array::from_fn(|k| (p[k] - origin[k]) / nvv_cooked::HORIZON_SCALE), n, uv, c);
+        let read = |cooker: &mut Self, path: &str| cooker.vfs.read(path).and_then(|b| nvv_mesh::extract(&b, &cooker.schema).ok());
+
+        let mut land: Vec<Part> = read(self, &format!("meshes\\landscape\\lod\\{world_name}\\{world_name}.level16.x{x}.y{y}.nif"))
+            .into_iter()
+            .flat_map(|m| m.parts)
+            .filter(|p| p.texture.is_some())
+            .collect();
+        let mut marks: Vec<(u8, Part, Vec<u32>)> = Vec::new();
+        for (dx, dy) in (0..4).flat_map(|dx| (0..4).map(move |dy| (dx, dy))) {
+            let (sx, sy) = (x + dx * nvv_cooked::LOD_CELLS, y + dy * nvv_cooked::LOD_CELLS);
+            let Some(m) = read(self, &format!("meshes\\landscape\\lod\\{world_name}\\blocks\\{world_name}.level4.x{sx}.y{sy}.nif")) else { continue };
+            for p in m.parts {
+                let seen = bake::Shapes::new(&p.indices, &p.positions).landmarks(&p.indices, &p.positions, TALL, TOWER);
+                if !seen.is_empty() {
+                    marks.push((of_square(dx, dy), p, seen));
+                }
+            }
+        }
+        let heights = land.iter().flat_map(|p| &p.positions).chain(marks.iter().flat_map(|(_, p, seen)| seen.iter().map(|&i| &p.positions[i as usize]))).map(|v| v[2]);
+        let low = heights.fold(f32::MAX, f32::min).max(-8000.0);
+        if low == f32::MAX {
+            return Ok(false);
+        }
+        let origin = [corner[0] + SIDE * 0.5, corner[1] + SIDE * 0.5, low];
+        for p in &mut land {
+            for v in &mut p.positions {
+                v[0] += corner[0];
+                v[1] += corner[1];
+            }
+            let less = bake::coarser(&bake::without_skirts(&p.indices, &p.positions), &p.positions, GROUND_ERROR);
+            if p.normals.len() != p.positions.len() {
+                p.normals = face_normals(&p.positions, &p.indices);
+            }
+            let tex = texture(self, &p.texture);
+            let vertex = |i: u32| {
+                let i = i as usize;
+                (p.positions[i], p.normals[i], p.uvs.get(i).copied().unwrap_or_default(), p.colors.get(i).copied().unwrap_or([255; 4]))
+            };
+            let triangles: Vec<[bake::Vertex; 3]> = less.chunks_exact(3).map(|t| [vertex(t[0]), vertex(t[1]), vertex(t[2])]).collect();
+            // By the squares, and once more as a whole: one draw where no square is loaded.
+            let squares = (0..4).flat_map(|dx| (0..4).map(move |dy| (dx, dy))).map(|(dx, dy)| (of_square(dx, dy), [corner[0] + dx as f32 * SQUARE, corner[1] + dy as f32 * SQUARE], SQUARE));
+            for (cell, lo, size) in squares.chain([(nvv_cooked::NO_CELL, corner, SIDE)]) {
+                let hi = [lo[0] + size, lo[1] + size];
+                let mut cut: Vec<bake::Vertex> = triangles.iter().flat_map(|t| bake::within(t, lo, hi)).collect();
+                cut.extend(bake::skirts(&cut, lo, hi));
+                let key = Key::new(cell, tex, AlphaKind::Opaque, 0, Tier::TerrainBase);
+                for part in cut.chunks(bake::MAX_BATCH_VERTICES / 3 * 3) {
+                    let indices: Vec<u32> = (0..part.len() as u32).collect();
+                    batches.add(key, part.len(), |i| small(part[i], origin), &indices, None);
+                }
+            }
+        }
+        for (cell, p, seen) in &marks {
+            let tex = texture(self, &p.texture);
+            let mut place: HashMap<u32, u32> = HashMap::new();
+            let mut used: Vec<usize> = Vec::new();
+            let indices: Vec<u32> = seen
+                .iter()
+                .map(|&i| {
+                    *place.entry(i).or_insert_with(|| {
+                        used.push(i as usize);
+                        used.len() as u32 - 1
+                    })
+                })
+                .collect();
+            let vertex = |k: usize| {
+                let i = used[k];
+                let part = (p.positions[i], p.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]), p.uvs.get(i).copied().unwrap_or_default(), p.colors.get(i).copied().unwrap_or([255; 4]));
+                small(part, origin)
+            };
+            batches.add(Key::new(*cell, tex, AlphaKind::Test, 128, Tier::Large).two_sided(p.two_sided), used.len(), vertex, &indices, None);
+        }
+        let mut cooked = CookedCell { world: world | nvv_cooked::HORIZON, grid: (x, y), origin, textures, ..Default::default() };
+        self.finish_batches(batches, &mut cooked);
+        let bytes = cooked.to_packed()?;
+        self.stats.cell_bytes += bytes.len();
+        write_file(&nvv_cooked::cell_path(&self.out, nvv_cooked::DISTANT_DIR, world | nvv_cooked::HORIZON, (x, y)), &bytes)?;
+        Ok(true)
+    }
+
     /// Bakes the game's distant LOD for one square of 4 × 4 cells starting at cell (x, y) (x and
     /// y multiples of 4) into `lod/<world>_<x>_<y>.nvc`: the level-4 terrain chunk (one batch,
     /// normals computed, its own texture with one mip dropped) and the object block split by its
@@ -822,6 +925,7 @@ impl<'a> Cooker<'a> {
         let mut texture_names: Vec<String> = Vec::new();
         let mut texture_index: HashMap<String, u16> = HashMap::new();
         let mut batches = Batches::default();
+        batches.detail = bake::Detail::Distant;
         let mut any = false;
 
         let terrain_path = format!("meshes\\landscape\\lod\\{world_name}\\{world_name}.level4.x{x}.y{y}.nif");
@@ -844,6 +948,7 @@ impl<'a> Cooker<'a> {
                 if p.normals.len() != p.positions.len() {
                     p.normals = face_normals(&p.positions, &p.indices);
                 }
+                bake::shorten_skirts(&mut p.positions);
                 parts.push((p, true));
             }
         }
@@ -855,8 +960,9 @@ impl<'a> Cooker<'a> {
         if parts.is_empty() {
             return Ok(false);
         }
-        let min_z = parts.iter().flat_map(|(p, _)| p.positions.iter().map(|v| v[2])).fold(f32::MAX, f32::min);
-        let origin = [corner[0] + side * 0.5, corner[1] + side * 0.5, min_z];
+        // From the middle of its heights: they may span twice as much as from the lowest.
+        let heights = parts.iter().flat_map(|(p, _)| p.positions.iter().map(|v| v[2])).fold((f32::MAX, f32::MIN), |r, z| (r.0.min(z), r.1.max(z)));
+        let origin = [corner[0] + side * 0.5, corner[1] + side * 0.5, (heights.0 + heights.1) * 0.5];
         for (p, is_terrain) in &parts {
             let skip = if *is_terrain { 1 } else { self.skip_mips };
             let tex = match &p.texture {

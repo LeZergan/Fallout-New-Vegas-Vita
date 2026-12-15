@@ -50,3 +50,4 @@ pub mod jpeg;
 pub mod decals;
 pub mod mines;
 pub mod scope;
+pub mod quality;

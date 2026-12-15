@@ -150,10 +150,15 @@ fn free_cell(r: &mut Renderer, cell: Cell) {
     }
 }
 
+/// How long a unit of a cooked cell is: the horizon's are longer.
+fn unit_of(cooked: &CookedCell) -> f32 {
+    if cooked.world & nvv_cooked::HORIZON != 0 { nvv_cooked::HORIZON_SCALE } else { 1.0 }
+}
+
 fn new_cell(cooked: &CookedCell) -> Cell {
     Cell {
         grid: cooked.grid,
-        matrix: Mat4::from_translation(Vec3::from(cooked.origin)) * Mat4::from_scale(Vec3::splat(nvv_cooked::POS_SCALE)),
+        matrix: Mat4::from_translation(Vec3::from(cooked.origin)) * Mat4::from_scale(Vec3::splat(nvv_cooked::POS_SCALE * unit_of(cooked))),
         pages: Vec::with_capacity(cooked.pages.len()),
         batches: Vec::new(),
         passes: Default::default(),
@@ -205,7 +210,7 @@ fn upload_slice(r: &mut Renderer, cell: &mut Cell, cooked: &mut CookedCell, at: 
 
 /// The cell's batches, once its textures and pages are there.
 fn place_batches(cell: &mut Cell, cooked: &CookedCell, tex_ids: &[Option<usize>], st: &mut CookedStats) {
-    let origin = Vec3::from(cooked.origin);
+    let (origin, unit) = (Vec3::from(cooked.origin), unit_of(cooked));
     let mut order: Vec<&nvv_cooked::Batch> = cooked.batches.iter().collect();
     order.sort_by_key(|b| Pass::of(b) as u8); // as they are in the file already
     for (pass, range) in cell.passes.iter_mut().enumerate() {
@@ -224,7 +229,7 @@ fn place_batches(cell: &mut Cell, cooked: &CookedCell, tex_ids: &[Option<usize>]
             emit: b.emit,
             uv_scale: b.uv_scale(),
         };
-        cell.batches.push(Batch { look, page: b.page, lods: b.lods, tier: b.tier, cell: b.cell, center: origin + Vec3::from(b.center), radius: b.radius });
+        cell.batches.push(Batch { look, page: b.page, lods: b.lods, tier: b.tier, cell: b.cell, center: origin + Vec3::from(b.center) * unit, radius: b.radius * unit });
     }
 }
 
@@ -574,6 +579,8 @@ pub struct StreamConfig {
 pub enum Kind {
     Cells,
     Lod,
+    /// The blocks of the horizon, all of them (`nvv_cooked::HORIZON`).
+    Horizon,
     /// One interior cell (its file under `interiors/`), streamed like a cell at grid (0, 0).
     Interior(u32),
 }
@@ -584,12 +591,13 @@ impl Kind {
         match self {
             Kind::Cells | Kind::Interior(_) => 1,
             Kind::Lod => nvv_cooked::LOD_CELLS,
+            Kind::Horizon => nvv_cooked::HORIZON_CELLS,
         }
     }
     fn folder(self) -> &'static str {
         match self {
             Kind::Cells => nvv_cooked::EXTERIOR_DIR,
-            Kind::Lod => nvv_cooked::DISTANT_DIR,
+            Kind::Lod | Kind::Horizon => nvv_cooked::DISTANT_DIR,
             Kind::Interior(_) => "interiors",
         }
     }
@@ -613,6 +621,9 @@ pub struct CookedWorld {
     /// What freed cells still hold on the GPU, given back within the frame's budget.
     dying: Vec<Cell>,
     pub stats: StreamStats,
+    /// Past the distant squares, the rest of the land; whether all of it is in.
+    horizon: Option<Box<CookedWorld>>,
+    whole: bool,
 }
 
 impl CookedWorld {
@@ -628,7 +639,10 @@ impl CookedWorld {
 
     /// Streams the distant LOD squares (`lod/`); `cfg.radius` counts squares.
     pub fn new_lod(dir: &Path, world: u32, cfg: StreamConfig) -> CookedWorld {
-        CookedWorld::with_kind(dir, world, cfg, Kind::Lod)
+        // Every block from wherever the camera is: a worldspace is 8 of them across.
+        let all = StreamConfig { radius: 8, unload_radius: 8, upload_budget_ms: cfg.upload_budget_ms, max_in_flight: 2 };
+        let horizon = CookedWorld::with_kind(dir, world | nvv_cooked::HORIZON, all, Kind::Horizon);
+        CookedWorld { horizon: Some(Box::new(horizon)), ..CookedWorld::with_kind(dir, world, cfg, Kind::Lod) }
     }
 
     fn with_kind(dir: &Path, world: u32, cfg: StreamConfig, kind: Kind) -> CookedWorld {
@@ -650,6 +664,8 @@ impl CookedWorld {
             reads_ahead: Ahead::default(),
             dying: Vec::new(),
             stats: StreamStats::default(),
+            horizon: None,
+            whole: false,
         }
     }
 
@@ -679,6 +695,10 @@ impl CookedWorld {
     /// Frees every loaded cell and drops queued reads (reads still running are dropped when
     /// they come back far from the camera). Streaming starts again on the next `update`.
     pub fn clear(&mut self, r: &mut Renderer) {
+        if let Some(h) = &mut self.horizon {
+            h.clear(r);
+        }
+        self.whole = false;
         for (_, cell) in self.cells.drain() {
             free_cell(r, cell);
             self.stats.unloaded += 1;
@@ -889,10 +909,19 @@ impl CookedWorld {
         self.stats.resident = self.cells.len();
         self.stats.resident_gpu_bytes = self.cells.values().map(|c| c.gpu_bytes).sum();
         self.stats.queued = self.queue.len() + self.pending.len() + usize::from(self.uploading.is_some());
+
+        // The horizon after the squares, until all of it is there.
+        if let Some(h) = self.horizon.as_mut().filter(|h| self.stats.queued == 0 && !h.whole) {
+            h.update(r, camera, spawn);
+            h.whole = h.settled(camera);
+        }
     }
 
-    /// True when every wanted cell around `camera` is loaded (or has no file).
+    /// True when every wanted cell around `camera` is loaded (or has no file), and the horizon.
     pub fn settled(&self, camera: Vec3) -> bool {
+        if self.horizon.as_ref().is_some_and(|h| !h.whole) {
+            return false;
+        }
         let c = self.key_of(camera);
         let st = self.kind.step();
         (-self.cfg.radius..=self.cfg.radius).all(|dy| {
@@ -951,8 +980,9 @@ pub fn draw_world(
     env: &Environment,
 ) {
     let planes = frustum_planes(viewproj);
-    let view = View::new(viewproj, &planes, camera, [object_far, (small_distance * 1.8).min(object_far), small_distance], r.lod_pixels);
-    let far_view = View { reach: [light.fog_far; 3], ..view };
+    let view = View::new(viewproj, &planes, camera, [object_far, MEDIUM_DISTANCE.min(object_far), small_distance], nvv_cooked::LOD_ERRORS, r.lod_pixels);
+    // Not by `Renderer::lod_pixels`: the ground under the loaded cells must be at a whole level.
+    let far_view = View::new(viewproj, &planes, camera, [light.fog_far; 3], nvv_cooked::DISTANT_LOD_ERRORS, LOD_PIXELS);
     // Nearest first: an alpha-tested surface hides nothing behind it, but is hidden itself.
     let mut cells: Vec<&Cell> = near.cells.values().collect();
     let away = |c: &Cell| (Vec3::from(c.matrix.w_axis.truncate()) - camera).truncate().length_squared();
@@ -966,6 +996,7 @@ pub fn draw_world(
             near.is_loaded((sq.grid.0 + (b.cell >> 2) as i32, sq.grid.1 + (b.cell & 3) as i32))
         }
     };
+    let horizon_view = View::new(viewproj, &planes, camera, [light.fog_far; 3], nvv_cooked::HORIZON_LOD_ERRORS, LOD_PIXELS);
     r.begin(viewproj, camera, light, clear);
 
     // Opaque first (the plain shader keeps the GPU's hidden-surface removal), then what is
@@ -995,11 +1026,26 @@ pub fn draw_world(
         }
         r.set_sink([0.0; 4], 0.0);
     }
+    // The horizon where no square is, nor any near cell while the squares are read.
+    let blocks: Vec<&Cell> = lod.and_then(|l| l.horizon.as_ref()).map_or(Vec::new(), |h| h.cells.values().collect());
+    let nearer = |block: &Cell, b: &Batch| {
+        let side = nvv_cooked::LOD_CELLS;
+        let g = (block.grid.0 + (b.cell >> 2) as i32 * side, block.grid.1 + (b.cell & 3) as i32 * side);
+        lod.is_some_and(|l| l.is_loaded(g)) || (0..side).any(|dx| (0..side).any(|dy| near.is_loaded((g.0 + dx, g.1 + dy))))
+    };
+    for block in &blocks {
+        // In one piece where none of it gives way.
+        let whole = !block.batches.iter().any(|b| b.cell != nvv_cooked::NO_CELL && nearer(block, b));
+        horizon_view.draw(r, block, Pass::Terrain, |b| if b.cell == nvv_cooked::NO_CELL { whole } else { !whole && !nearer(block, b) });
+    }
     for cell in &cells {
         view.draw(r, cell, Pass::Cutout, all);
     }
     for sq in &squares {
         far_view.draw(r, sq, Pass::Cutout, |b| !replaced(sq, b));
+    }
+    for block in &blocks {
+        horizon_view.draw(r, block, Pass::Cutout, |b| !nearer(block, b));
     }
     if let Some((sky, frame)) = env.sky {
         sky.draw(r, frame, camera, light.fog_far, env.seconds);
@@ -1050,7 +1096,7 @@ fn draw_cells<'a>(
 ) {
     let planes = frustum_planes(viewproj);
     let far = light.fog_far;
-    let view = View::new(viewproj, &planes, camera, [far, (small_distance * 1.8).min(far), small_distance], r.lod_pixels);
+    let view = View::new(viewproj, &planes, camera, [far, MEDIUM_DISTANCE.min(far), small_distance], nvv_cooked::LOD_ERRORS, r.lod_pixels);
     r.begin(viewproj, camera, light, clear);
     for pass in [Pass::Objects, Pass::Terrain, Pass::Cutout, Pass::TerrainLayers, Pass::Blended] {
         for cell in cells.clone() {
@@ -1074,7 +1120,10 @@ struct View<'a> {
 /// How far off a level may look, in pixels of the Vita's screen (`Renderer::lod_pixels`):
 /// 3% to 5% fewer triangles than at 1, and 3 saves no more. The cook keeps thin shapes whole
 /// in every level (`nvv-cook`'s `bake::Shapes`); before it did, rails vanished from here on.
-pub const LOD_PIXELS: f32 = 2.0;
+pub const LOD_PIXELS: f32 = 2.5;
+/// How far objects of a middle size (150 to 500 units: lamp posts, cars, sheds, trees) are
+/// drawn: over all the loaded cells, as they are what a street or a camp looks like from afar.
+pub const MEDIUM_DISTANCE: f32 = 9000.0;
 /// Half the Vita's screen height, pixels.
 const SCREEN_HALF: f32 = 272.0;
 /// Indices drawn out of view to join two ranges: 170 vertices or so cost the GPU less than
@@ -1105,10 +1154,10 @@ struct Run {
 }
 
 impl<'a> View<'a> {
-    fn new(viewproj: &Mat4, planes: &'a [Vec4; 6], camera: Vec3, reach: [f32; 3], pixels: f32) -> View<'a> {
+    fn new(viewproj: &Mat4, planes: &'a [Vec4; 6], camera: Vec3, reach: [f32; 3], errors: [f32; 4], pixels: f32) -> View<'a> {
         // Pixels a unit takes up at distance 1: the projection's vertical scale.
         let up = Vec3::new(viewproj.x_axis.y, viewproj.y_axis.y, viewproj.z_axis.y).length() * SCREEN_HALF;
-        View { planes, camera, reach, levels: nvv_cooked::LOD_ERRORS.map(|e| e * up / pixels) }
+        View { planes, camera, reach, levels: errors.map(|e| e * up / pixels) }
     }
 
     fn sees(&self, b: &Batch) -> Seen {
@@ -1225,7 +1274,7 @@ mod streaming_tests {
     fn a_level_is_taken_where_its_error_is_under_the_pixels_allowed() {
         let vp = Mat4::perspective_rh_gl(60f32.to_radians(), 960.0 / 544.0, 10.0, 30000.0);
         let planes = frustum_planes(&vp);
-        let view = View::new(&vp, &planes, Vec3::ZERO, [14000.0, 6000.0, 3500.0], 1.0);
+        let view = View::new(&vp, &planes, Vec3::ZERO, [14000.0, 6000.0, 3500.0], nvv_cooked::LOD_ERRORS, 1.0);
         let mut b = row(&[1]).remove(0);
         let up = SCREEN_HALF / 30f32.to_radians().tan();
         for (z, level) in [(500.0, 0), (2.0 * up - 10.0, 0), (2.0 * up + 10.0, 1), (4.0 * up + 10.0, 2), (8.0 * up + 10.0, 3)] {
@@ -1240,11 +1289,18 @@ mod streaming_tests {
         assert_eq!(view.sees(&b), Seen::Never);
         // Three pixels allowed: the same levels at a third of the distance.
         b.tier = Tier::Large;
-        let view = View::new(&vp, &planes, Vec3::ZERO, [14000.0, 6000.0, 3500.0], 3.0);
+        let view = View::new(&vp, &planes, Vec3::ZERO, [14000.0, 6000.0, 3500.0], nvv_cooked::LOD_ERRORS, 3.0);
         for (z, level) in [(2.0 * up / 3.0 - 10.0, 0), (2.0 * up / 3.0 + 10.0, 1), (8.0 * up / 3.0 + 10.0, 3)] {
             b.center = Vec3::new(0.0, 0.0, -z);
             assert_eq!(view.sees(&b), Seen::At(level), "{z}");
         }
+    }
+
+    #[test]
+    fn the_distant_ground_is_whole_where_it_is_sunk() {
+        // A square that reaches under the loaded cells is never farther than their far corner.
+        let up = SCREEN_HALF / (65f32.to_radians() * 0.5).tan();
+        assert!(nvv_cooked::DISTANT_LOD_ERRORS[2] * up / LOD_PIXELS > 2.0 * 4096.0);
     }
 
     fn walk(v: glam::Vec2, start: Vec3) -> (Motion, Vec3) {

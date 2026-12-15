@@ -98,10 +98,11 @@ pub struct Ui {
     /// The world's picture copied for them (960 × 544), made at the first use.
     screen_copy: Option<glow::Texture>,
     /// The pad's buttons drawn for their hints in a line of text ([`BUTTON_HINTS`]): by the
-    /// hint, its texture (`ui/buttons/<name>.rgba`, nvv-loading). Empty: the hints are words.
+    /// hint, its texture ([`crate::pad`]). Empty: the hints are words.
     buttons: Vec<(&'static str, usize)>,
-    /// Each button picture's width against its height, by its texture.
-    button_wide: HashMap<usize, f32>,
+    /// Each button picture's width against its height, and its height in a line in font
+    /// sizes, by its texture.
+    button_shape: HashMap<usize, (f32, f32)>,
     /// The buttons' size against the line's ([`Ui::set_button_size`]; 1 normally).
     button_size: f32,
     /// The Chinese characters of a translated cook (`ui/fonts/cjk.bin`, nvv-cjkfont): the
@@ -119,7 +120,7 @@ struct Cjk {
 /// longest first, as they are matched. A hint stands alone (at the line's start or after a
 /// space, a slash or a comma; before its end, a space, a comma, a stop or a colon), or
 /// in brackets: `(X)` is `X)`. TOUCH) is the Vita's rear touch pad; the d-pad's, the
-/// stick's, SELECT's, the rear pad's and L/R's pictures are New Vitas's own (nvv-loading).
+/// pictures are [`crate::pad`]'s.
 pub const BUTTON_HINTS: [(&str, &str); 16] = [
     ("LEFT/RIGHT)", "dpad_lr"),
     ("TRIANGLE)", "triangle"),
@@ -234,6 +235,7 @@ impl Ui {
             return None;
         }
         let mut fonts = HashMap::new();
+        let mut pictures = HashMap::new();
         for n in [1u32, 2, 3, 6, 7] {
             let Ok(fnt) = std::fs::read(ui_dir.join("fonts").join(format!("font{n}.fnt"))) else { continue };
             let Ok(font) = fnv_font::Font::parse(&fnt) else { continue };
@@ -242,6 +244,10 @@ impl Ui {
                 .and_then(|b| fnv_font::Tex::parse(&b).ok())
                 .and_then(|t| {
                     let gl = &r.gl;
+                    // The buttons' labels in the menus' font, else in the first there is.
+                    if n == BUTTON_FONT || pictures.is_empty() {
+                        pictures = button_pictures(&font, &t);
+                    }
                     r.textures.load_rgba(gl, &format!("ui font {n}"), t.width, t.height, &t.rgba)
                 });
             fonts.insert(n, (font, tex));
@@ -272,13 +278,13 @@ impl Ui {
                 }
             }
         };
-        let (buttons, button_wide) = load_buttons(r, &ui_dir.join("buttons"));
+        let (buttons, button_shape) = load_buttons(r, &pictures);
         let cjk = std::fs::File::open(dir.join(nvv_cooked::cjk::FILE)).ok().and_then(|f| nvv_cooked::cjk::Atlas::read(&mut std::io::BufReader::new(f)).ok()).map(|mut atlas| {
             let alpha = std::mem::take(&mut atlas.alpha);
             let tex = r.textures.load_mask(&r.gl, "ui cjk glyphs", atlas.width, atlas.height, &alpha);
             Cjk { atlas, tex }
         });
-        Some(Ok(Ui { fonts, strings, program: built.0, tex_loc: built.1, half_loc: built.3, vbo: built.2, batches: Vec::new(), tint: None, opacity: 1.0, screen_fx: None, screen_copy: None, buttons, button_wide, button_size: 1.0, cjk }))
+        Some(Ok(Ui { fonts, strings, program: built.0, tex_loc: built.1, half_loc: built.3, vbo: built.2, batches: Vec::new(), tint: None, opacity: 1.0, screen_fx: None, screen_copy: None, buttons, button_shape, button_size: 1.0, cjk }))
     }
 
     /// Font `n`, else the nearest there is: text in another font is better than none.
@@ -504,10 +510,9 @@ impl Ui {
         if self.buttons.is_empty() {
             return words(text);
         }
-        let side = button_side(f.size, scale) * self.button_size;
         self.runs(text).iter().map(|r| match r {
             Run::Words(t) => words(t),
-            Run::Button(b) => side * self.wide(*b) + BUTTON_GAP * scale,
+            Run::Button(b) => self.button_box(*b, f.size * scale).0 + BUTTON_GAP * scale,
         }).sum()
     }
 
@@ -526,9 +531,11 @@ impl Ui {
         runs(&self.buttons, text)
     }
 
-    /// A button picture's width against its height.
-    fn wide(&self, tex: usize) -> f32 {
-        self.button_wide.get(&tex).copied().unwrap_or(1.0)
+    /// How wide and tall a button is in a line of `size`.
+    fn button_box(&self, tex: usize, size: f32) -> (f32, f32) {
+        let (wide, share) = self.button_shape.get(&tex).copied().unwrap_or((1.0, 1.0));
+        let h = size * share * self.button_size;
+        (h * wide, h)
     }
 }
 
@@ -600,13 +607,11 @@ impl Ui {
         }
     }
 
-    /// A line whose key hints are drawn as the pad's buttons: each picture as tall as a
-    /// little more than a capital (its own width for that height), centred on the capitals,
+    /// A line whose key hints are drawn as the pad's buttons, centred on the capitals,
     /// in the text's colour.
     fn text_with_buttons(&mut self, font: u32, x: f32, y: f32, scale: f32, color: [f32; 4], align: Align, text: &str) {
         let Some((f, _)) = self.font(font) else { return };
         let (size, base) = (f.size, f.size * 0.8 * scale);
-        let side = button_side(size, scale) * self.button_size;
         let width = self.measure(font, scale, text);
         let mut pen = match align {
             Align::Left => x,
@@ -630,8 +635,8 @@ impl Ui {
                 self.buttons = saved;
                 pen += w;
             } else if let Some(b) = button {
-                let w = side * self.wide(b);
-                self.quad(Some(b), pen, middle - side * 0.5, pen + w, middle + side * 0.5, [0.0, 0.0, 1.0, 1.0], color);
+                let (w, h) = self.button_box(b, size * scale);
+                self.quad(Some(b), pen, middle - h * 0.5, pen + w, middle + h * 0.5, [0.0, 0.0, 1.0, 1.0], color);
                 pen += w + BUTTON_GAP * scale;
             }
         }
@@ -696,37 +701,26 @@ impl Ui {
     }
 }
 
-/// A pad button's height in a line of `size` at `scale` (the picture cut to the button and
-/// its `)`, nvv-loading): a little taller than a capital.
-fn button_side(size: f32, scale: f32) -> f32 {
-    size * scale * BUTTON_HEIGHT
+/// The room after a button (at scale 1).
+const BUTTON_GAP: f32 = 2.0;
+/// The font the buttons' labels are in: the menus'.
+const BUTTON_FONT: u32 = 2;
+
+fn button_pictures(font: &fnv_font::Font, tex: &fnv_font::Tex) -> HashMap<&'static str, crate::pad::Picture> {
+    BUTTON_HINTS.iter().filter_map(|(_, name)| Some((*name, crate::pad::picture(name, font, tex)?))).collect()
 }
 
-/// A button's height against the font's size, and the room after it (at scale 1).
-const BUTTON_HEIGHT: f32 = 0.95;
-const BUTTON_GAP: f32 = 2.0;
-
-/// The pad's buttons for the hints, from `dir` (`<name>.rgba`: width and height as
-/// little-endian u32s, then the RGBA texels), and each one's width against its height; none
-/// when a picture is missing.
-fn load_buttons(r: &mut Renderer, dir: &Path) -> (Vec<(&'static str, usize)>, HashMap<usize, f32>) {
-    let none = || (Vec::new(), HashMap::new());
+/// The pad's buttons for the hints, and each one's shape in a line; none when one is missing.
+fn load_buttons(r: &mut Renderer, pictures: &HashMap<&'static str, crate::pad::Picture>) -> (Vec<(&'static str, usize)>, HashMap<usize, (f32, f32)>) {
     let mut by_name: HashMap<&str, usize> = HashMap::new();
-    let mut wide = HashMap::new();
-    for (_, name) in BUTTON_HINTS {
-        if by_name.contains_key(name) {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(dir.join(format!("{name}.rgba"))) else { return none() };
-        let size = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        let (Some(w), Some(h)) = (size(0), size(4)) else { return none() };
-        let Some(texels) = bytes.get(8..8 + (w * h * 4) as usize) else { return none() };
-        let gl = &r.gl;
-        let Some(t) = r.textures.load_rgba(gl, &format!("button_{name}"), w, h, texels) else { return none() };
+    let mut shapes = HashMap::new();
+    for (name, p) in pictures {
+        let Some(t) = r.textures.load_mask(&r.gl, &format!("button_{name}"), p.w, p.h, &p.alpha) else { return Default::default() };
         by_name.insert(name, t);
-        wide.insert(t, w as f32 / h.max(1) as f32);
+        shapes.insert(t, (p.w as f32 / p.h as f32, p.share));
     }
-    (BUTTON_HINTS.iter().map(|(hint, name)| (*hint, by_name[name])).collect(), wide)
+    let buttons: Option<Vec<_>> = BUTTON_HINTS.iter().map(|(hint, name)| Some((*hint, *by_name.get(name)?))).collect();
+    (buttons.unwrap_or_default(), shapes)
 }
 
 #[cfg(test)]

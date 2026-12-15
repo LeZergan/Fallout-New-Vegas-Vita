@@ -102,6 +102,8 @@ struct MapTouch {
 
 pub struct World {
     renderer: Renderer,
+    /// How much of the far world is drawn.
+    pub quality: nvv_game::quality::Quality,
     scene: Loaded,
     eye: Vec3,
     yaw: f32,
@@ -1765,6 +1767,7 @@ pub fn load() -> Option<World> {
         sneak_word: nvv_game::hud::SneakWord::Hidden,
         sneak_check: 0.0,
         talk_fov: 65.0,
+        quality: Default::default(),
         select_held: None,
         stick_move: (0.0, 0.0),
         ragdolls: std::sync::Arc::new(std::sync::Mutex::new(nvv_ragdoll::RagdollWorld::new())),
@@ -3555,7 +3558,7 @@ impl World {
                 }
                 let (light, clear) = nvv_render::sky::interior_light(i);
                 let light = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(light));
-                w.draw(&mut self.renderer, &viewproj, cam, &light, clear, config::SMALL_DISTANCE);
+                w.draw(&mut self.renderer, &viewproj, cam, &light, clear, self.quality.reach().small);
                 if let Some(a) = &self.actors {
                     let planes = nvv_render::cooked::frustum_planes(&viewproj);
                     let al = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i)));
@@ -3649,7 +3652,7 @@ impl World {
                 cam,
                 &light,
                 clear,
-                config::SMALL_DISTANCE,
+                self.quality.reach().small,
                 config::OBJECT_FAR,
                 &Environment {
                     sky: self.sky.as_ref().zip(sky_frame.as_ref()).filter(|_| underwater.is_none()),
@@ -9708,7 +9711,7 @@ impl World {
                 ("Target", "L) R)", true, usize::MAX - 10),
             ];
             // The pad's pictures bigger here than in the other lines (the owner's choice).
-            ui.set_button_size(1.5);
+            ui.set_button_size(1.25);
             for (j, (label, key, lit, hit)) in rows.into_iter().enumerate() {
                 let y = (130.0 + 47.0 * j as f32 + 5.0) * k;
                 let col = if lit { amber } else { faint(0.5) };
@@ -9757,8 +9760,26 @@ impl World {
         self.credits.is_some()
     }
 
+    /// The time the last frame took: what is drawn of the far world goes by it while the game
+    /// is played (`nvv_game::quality`), not while a place loads or a menu stands over it.
+    pub fn pace_quality(&mut self, late: bool) {
+        if self.playing() && self.quality.frame(late) {
+            let at = self.quality.reach();
+            self.renderer.lod_pixels = at.pixels;
+            crate::info!("Quality: {:.0}% (small objects to {:.0} units, {:.1} pixels of detail)", self.quality.at() * 100.0, at.small, at.pixels);
+        }
+    }
+
     #[cfg(feature = "devscript")]
-    pub fn dev_playing(&self) -> bool {
+    pub fn dev_quality(&mut self, at: Option<f32>) {
+        match at {
+            Some(at) => self.quality.hold(at),
+            None => self.quality = Default::default(),
+        }
+        self.renderer.lod_pixels = self.quality.reach().pixels;
+    }
+
+    pub fn playing(&self) -> bool {
         self.intro.is_none() && self.menu.is_none() && self.game.running() && !self.waiting_for_saved_game() && self.opening_wait.is_none()
             && self.travel_loading.is_none() && !self.inside.as_ref().is_some_and(|i| !i.3)
     }
@@ -10284,7 +10305,7 @@ impl World {
             }
         }
         let here = self.here();
-        let most = shadows::most(cell.is_some());
+        let most = shadows::most(cell.is_some()) - self.quality.reach().fewer_shadows;
         let mut want: Vec<Option<usize>> = Vec::with_capacity(most);
         if self.walking && ((self.third_person && self.vats.mode == nvv_game::vats::Mode::Off) || self.cine) && self.player_body.is_some() && (self.combat.dead_for.is_none() || self.player_rag) {
             want.push(None);
@@ -16297,6 +16318,7 @@ impl World {
         // Taken elsewhere by a script while seated or lying down (the endings' slide room): up
         // first, or the seat would hold the player where it stands, in the place left behind.
         if to != self.here() {
+            self.quality.moved();
             if self.seated.is_some() || self.seat_move.is_some() {
                 self.game.set_player_furniture(None);
                 if let Some(v) = self.seat_view.take() {

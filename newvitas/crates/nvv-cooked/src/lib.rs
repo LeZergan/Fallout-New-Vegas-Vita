@@ -35,6 +35,20 @@ pub const COLOR_AT: usize = 12;
 pub const UV_STEP: f32 = 1.0 / 2048.0;
 /// A batch's index ranges: as baked, then at most this far from it in world units.
 pub const LOD_ERRORS: [f32; 4] = [0.0, 2.0, 4.0, 8.0];
+/// The same for the distant squares, which are never seen from nearer than a loaded cell (4,096
+/// units): their objects already are this far from the game's own at the first level. The
+/// ground keeps its first two whole: near the loaded cells the drawing sinks it under them,
+/// vertex by vertex.
+pub const DISTANT_LOD_ERRORS: [f32; 4] = [8.0, 20.0, 50.0, 110.0];
+/// The horizon: a worldspace's whole land and its tall landmarks in blocks of this many cells a
+/// side, always loaded and drawn where no distant square is. Their files lie with the squares'
+/// under the worldspace's ID with [`HORIZON`] in it; a batch's `cell` is the square it stands
+/// for, (dx << 2) | dy in squares, or [`NO_CELL`] for the land of the whole block in one; its units are [`HORIZON_SCALE`] long.
+pub const HORIZON_CELLS: i32 = 16;
+pub const HORIZON: u32 = 0x8000_0000;
+pub const HORIZON_SCALE: f32 = 4.0;
+/// Its levels, in world units: it is never nearer than two squares.
+pub const HORIZON_LOD_ERRORS: [f32; 4] = [500.0, 1000.0, 2000.0, 2000.0];
 /// `alpha_ref` of an opaque batch that is the solid part of alpha-tested shapes: drawn without
 /// the test, after the opaque world like the rest of them.
 pub const SOLID_CUTOUT: u8 = 1;

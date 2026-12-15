@@ -106,7 +106,7 @@ pub fn levels(m: &ModelFile, face: &[usize]) -> Vec<[Vec<u16>; 3]> {
                 let error = &(error * if face.contains(&index) { FACE } else { 1.0 });
                 let relative = error / extent;
                 let less = meshopt::simplify_with_attributes_and_locks_decoder(&from, &positions, &attributes(*error), &[relative; 12], 12 * 4, &vec![false; n], 0, relative, meshopt::SimplifyOptions::None, None);
-                let less = shapes.keep_whole(&from, less, &positions, *error);
+                let less = shapes.keep_whole(&from, less, &positions, *error, Shapes::SEEN);
                 if less.len() * 7 <= from.len() * 6 && !less.is_empty() {
                     from = meshopt::optimize_vertex_cache(&less, n);
                     out[l - 1] = from.iter().map(|&i| i as u16).collect();
