@@ -308,6 +308,8 @@ pub struct Combat {
     /// Fighters holding a block now, by reference (the player's blows on them are
     /// mitigated from the front).
     pub npc_blocking: std::collections::HashSet<u32>,
+    /// NVForever's rules run: who turns hostile when hit is theirs to say.
+    pub rules_decide: bool,
     /// Actors playing a hit reaction: its clip, how far in, its length (`World` starts them
     /// by NVForever's stagger rule). It breaks off what it did and does nothing else.
     pub flinches: HashMap<usize, (String, f32, f32)>,
@@ -451,7 +453,7 @@ impl Combat {
     }
 
     pub fn new() -> Combat {
-        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), tilted: HashMap::new(), flinches: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
+        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), rules_decide: false, tilted: HashMap::new(), flinches: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
     }
 
     pub fn committed_weapon(&self, actor: u32) -> Option<u32> {
@@ -562,9 +564,12 @@ impl Combat {
                     s.dead = true;
                     s.clip = Clip::Idle;
                     self.kills += 1;
-                } else {
-                    // A shot actor turns on the player (NVForever's provocation "Grudge":
-                    // "it was attacked"); without a gun it comes to fight up close.
+                } else if !self.rules_decide {
+                    // Without the game's rules, a shot actor turns on the player (NVForever's
+                    // provocation "Grudge": "it was attacked"); without a gun it comes to
+                    // fight up close. With them, the game decides (a friend forgives a few
+                    // hits; one that turns fights with its own weapon, `World::hit_reactions`):
+                    // before, a friend hit once came at the player bare-handed at once.
                     self.arms.hostile.entry(actors.placed[i].form_id).or_insert(None);
                     self.peaceful.remove(&actors.placed[i].form_id);
                 }

@@ -12676,8 +12676,10 @@ impl World {
                         } else if !dead && by == 0x14 {
                             // It knows who threw it (and NVForever's reaction follows).
                             self.hits_to_react.push((form, 0x14, self.body.pos.to_array()));
-                            self.combat.arms.hostile.entry(form).or_insert(None);
-                            self.combat.peaceful.remove(&form);
+                            if !self.game.running() {
+                                self.combat.arms.hostile.entry(form).or_insert(None);
+                                self.combat.peaceful.remove(&form);
+                            }
                             self.sound.creature(form, "hit", pos, self.eye, dir);
                         }
                     }
@@ -12886,6 +12888,7 @@ impl World {
             }
             coll.sight_clear(a, b)
         };
+        self.combat.rules_decide = self.game.running();
         let ev = if self.live.is_some() {
             // A conversation holds the fight, as NVForever's game is held behind it; the
             // actors near go on breathing (their clips would stand still otherwise).
