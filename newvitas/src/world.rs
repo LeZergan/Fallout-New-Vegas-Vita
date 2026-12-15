@@ -5454,7 +5454,9 @@ impl World {
                 gai.drop_actor(r);
                 continue;
             }
-            if self.combat.arms.hostile.contains_key(&r) || self.combat.fleeing.contains_key(&r) {
+            // A fight takes it over; a hit reaction holds it where it stands (the AI goes
+            // on from there after).
+            if self.combat.arms.hostile.contains_key(&r) || self.combat.fleeing.contains_key(&r) || self.combat.flinches.contains_key(&i) {
                 let s = a.states[i];
                 gai.hand_back(g, r, s.pos.to_array(), s.rot_z);
                 continue;
@@ -12925,6 +12927,9 @@ impl World {
             if let Some(r) = done {
                 crate::info!("NPC fight: {name} hits {victim} ({part}) for {:.1}, health {:.0}{}", r.dealt, r.health, if r.died { ", killed" } else if r.crippled { ", crippled" } else { "" });
                 let a = actors.borrow();
+                if !r.died {
+                    stagger_hit(&mut self.game, &self.idles, &mut self.combat, &mut self.flinch_end, self.seconds, &a, h.target, &part, r.crippled, false, if r.crippled { "crippled now" } else { "crippled" });
+                }
                 let hit_at = a.bounds(h.target).map_or(a.states[h.target].pos, |b| b.0);
                 drop(a);
                 self.sound.creature(target, if r.died { "death" } else { "hit" }, hit_at, self.eye, dir);
@@ -13009,15 +13014,9 @@ impl World {
                     // that cripples, later hits on a crippled part or with the torso
                     // crippled after the cooldown; a power attack that broke its block
                     // staggers it with the torso's.
-                    if last.as_ref().is_some_and(|h| !h.died) && !a.states[ph.actor].dead && a.states[ph.actor].fall <= 0.0 {
-                        let since = self.flinch_end.get(&r).map(|end| self.seconds - end);
-                        let part = if guard_broken { Some(0) } else { self.game.staggers(r, &ph.part, crippled_now, since) };
-                        if let Some((clip, len)) = part.and_then(|k| self.idles.flinch_clip(&a.placed[ph.actor].skeleton, k)) {
-                            crate::info!("Hit reaction: {} staggers for {len:.1} s ({})", a.placed[ph.actor].name, if guard_broken { "its block broken" } else if crippled_now { "crippled now" } else { "crippled" });
-                            self.flinch_end.insert(r, self.seconds + len);
-                            self.combat.flinches.insert(ph.actor, (clip, 0.0, len));
-                            self.combat.npc_blocking.remove(&r);
-                        }
+                    if last.as_ref().is_some_and(|h| !h.died) {
+                        let why = if guard_broken { "its block broken" } else if crippled_now { "crippled now" } else { "crippled" };
+                        stagger_hit(&mut self.game, &self.idles, &mut self.combat, &mut self.flinch_end, self.seconds, &a, ph.actor, &ph.part, crippled_now, guard_broken, why);
                     }
                     // A melee blow that landed: the special move's effect, then the
                     // Knockdown Chance perks (Super Slam) on one that did not kill.
@@ -18328,4 +18327,23 @@ fn target_parts(combat: &nvv_game::combat::Combat, a: &mut nvv_render::actors::A
 fn vats_part_point(part: &nvv_game::vats::Part, bones: &[Mat4]) -> Option<Vec3> {
     let index = if part.bone == nvv_game::vats::WHOLE_BODY { 0 } else { part.bone };
     bones.get(index).map(|m| m.w_axis.truncate())
+}
+
+/// Actor `i`'s hit reaction to a hit at `part` that did not kill it, by NVForever's stagger
+/// rule (`GameLayer::staggers`; `deaths.rs`), or the torso's when the hit broke its block:
+/// its clip plays whole, what it did broken off (`Combat::flinches`).
+#[allow(clippy::too_many_arguments)]
+fn stagger_hit(game: &mut crate::gamelayer::GameLayer, idles: &crate::gameidles::IdleDriver, combat: &mut nvv_game::combat::Combat, ends: &mut HashMap<u32, f32>, now: f32, a: &nvv_render::actors::ActorSet, i: usize, part: &str, crippled_now: bool, guard_broken: bool, why: &str) {
+    if a.states[i].dead || a.states[i].fall > 0.0 {
+        return;
+    }
+    let r = a.placed[i].form_id;
+    let since = ends.get(&r).map(|end| now - end);
+    let k = if guard_broken { Some(0) } else { game.staggers(r, part, crippled_now, since) };
+    if let Some((clip, len)) = k.and_then(|k| idles.flinch_clip(&a.placed[i].skeleton, k)) {
+        crate::info!("Hit reaction: {} staggers for {len:.1} s ({why})", a.placed[i].name);
+        ends.insert(r, now + len);
+        combat.flinches.insert(i, (clip, 0.0, len));
+        combat.npc_blocking.remove(&r);
+    }
 }

@@ -427,6 +427,11 @@ pub struct ActorSet {
 
 impl ActorSet {
     /// Set a committed attack that animates the whole skeleton.
+    /// Whether actor `actor` plays a whole-body clip over its own (`full_attack`).
+    pub fn whole(&self, actor: usize) -> bool {
+        self.overlay_whole.contains(&actor)
+    }
+
     pub fn full_attack(&mut self, actor: usize, clip: Option<(&str, f32)>) {
         if let Some((file, elapsed)) = clip {
             self.overlay.insert(actor, (file.to_string(), elapsed));
@@ -1395,6 +1400,9 @@ impl ActorSet {
             // The idle the game asks for, over the bones its clip moves; a clip that is not
             // in yet is asked for and left out this frame.
             let idle = self.idle_layer.get(&i).cloned().and_then(|(c, t, w)| Some((self.anim_async(&c, spawn)?, c, t, w)));
+            // Not over a whole-body clip (a swing, a block, a hit reaction): the idle bent
+            // those out of shape.
+            let idle = idle.filter(|_| !whole);
             if let (Some((a, _, t, w)), false) = (&idle, st.dead) {
                 layer_idle(&mut local, a, *t, *w, sk.accum);
             }

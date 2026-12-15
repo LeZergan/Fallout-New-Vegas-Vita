@@ -267,9 +267,12 @@ impl IdleDriver {
         }
         // Loops and fades; walking off leaves an idle.
         let mut finished = Vec::new();
-        for (&i, (r, _)) in self.runs.iter_mut() {
+        for (&i, (r, source)) in self.runs.iter_mut() {
             let walking = actors.states.get(i).is_some_and(|s| s.dead || matches!(s.clip, nvv_render::actors::Clip::Walk | nvv_render::actors::Clip::Run | nvv_render::actors::Clip::Attack));
-            if walking {
+            // A fight's clip over it (aiming, a swing, a block, a hit reaction) ends it too,
+            // but the stimpak, played over what it does (`npc_stimpaks`).
+            let fighting = *source != IdleSource::Stimpak && (actors.whole(i) || actors.overlay.contains_key(&i));
+            if walking || fighting {
                 r.stop();
             }
             r.advance(dt);
