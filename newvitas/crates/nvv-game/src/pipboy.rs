@@ -487,6 +487,8 @@ enum Hit {
     Hint(usize),
     /// One of CND's body parts (the Stimpak's limb).
     Limb(usize),
+    /// The travel question's answer (true: yes).
+    Answer(bool),
 }
 
 pub struct PipBoy {
@@ -555,6 +557,10 @@ pub struct PipBoy {
     world_view: Option<MapView>,
     drawn_view: [Option<MapView>; 2],
     pub art: Art,
+    /// The World Map's question "Do you want to travel to <place>?" while it is up: the
+    /// marker and whether Yes is chosen [NVForever fast-travel.md §3: a message box over
+    /// the map, Yes above No, opening on Yes; UP/DOWN choose, CROSS takes, CIRCLE is no].
+    pub travel_ask: Option<(usize, bool)>,
     /// Touch zones of the last drawn page (canvas rectangles).
     hits: Vec<([f32; 4], Hit)>,
 }
@@ -577,7 +583,7 @@ impl PipBoy {
         }
         markers.sort_by(|a, b| a.name.cmp(&b.name));
         let found = vec![false; markers.len()];
-        PipBoy { open: false, list_text: 1.0, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), perks: Vec::new(), special_names: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, card: None, active_quest: None, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, local_view: None, world_view: None, drawn_view: [None; 2], art: Art::default(), hits: Vec::new() }
+        PipBoy { open: false, list_text: 1.0, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), perks: Vec::new(), special_names: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, card: None, active_quest: None, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, local_view: None, world_view: None, drawn_view: [None; 2], art: Art::default(), travel_ask: None, hits: Vec::new() }
     }
 
     /// Marks the markers within [`DISCOVER`] of `pos` (horizontally) found; returns the
@@ -710,9 +716,21 @@ impl PipBoy {
 
     /// Goes to tab `t` (the device's buttons).
     pub fn set_tab(&mut self, t: Tab) {
+        self.travel_ask = None;
         if self.tab != t {
             self.tab = t;
             self.sel = 0;
+        }
+    }
+
+    /// The travel question answered: yes travels (the Pip-Boy goes away), no leaves the map.
+    fn answer_travel(&mut self, i: usize, yes: bool) -> Action {
+        self.travel_ask = None;
+        if yes {
+            self.open = false;
+            Action::Travel(i)
+        } else {
+            Action::None
         }
     }
 
@@ -852,13 +870,12 @@ impl PipBoy {
             return self.inv_rows().get(self.sel).map_or(Action::None, |r| Action::Item(r.id));
         }
         match self.page() {
-            (Tab::Data, 1) => match self.list().get(self.sel) {
-                Some(&i) => {
-                    self.open = false;
-                    Action::Travel(i)
+            (Tab::Data, 1) => {
+                if let Some(&i) = self.list().get(self.sel) {
+                    self.travel_ask = Some((i, true));
                 }
-                None => Action::None,
-            },
+                Action::None
+            }
             (Tab::Data, 4) => match self.radio.get(self.sel) {
                 Some((_, on)) => Action::Tune(if *on { None } else { Some(self.sel) }),
                 None => Action::None,
@@ -888,6 +905,19 @@ impl PipBoy {
 
     /// One frame of buttons while open.
     pub fn input(&mut self, b: Buttons) -> Action {
+        if let Some((i, yes)) = self.travel_ask {
+            return if b.close {
+                self.travel_ask = None;
+                Action::None
+            } else if b.accept {
+                self.answer_travel(i, yes)
+            } else {
+                if b.up || b.down {
+                    self.travel_ask = Some((i, !yes));
+                }
+                Action::None
+            };
+        }
         // The mod list takes the buttons while open: UP/DOWN the mod, CROSS attaches or
         // removes it, CIRCLE goes back to the ITEMS page.
         if let Some(m) = self.mods.as_mut() {
@@ -1008,6 +1038,13 @@ impl PipBoy {
     /// it is already the picked one.
     pub fn touch(&mut self, x: f32, y: f32) -> Action {
         let hit = self.hits.iter().find(|(r, _)| x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]).map(|h| h.1);
+        // The travel question takes the touch while up: an answer answers it.
+        if let Some((i, _)) = self.travel_ask {
+            return match hit {
+                Some(Hit::Answer(yes)) => self.answer_travel(i, yes),
+                _ => Action::None,
+            };
+        }
         // The repair list: a part is picked, and repairs with when it is already picked; a
         // sub-tab closes the list.
         if let Some(r) = self.repair.as_mut() {
@@ -1040,6 +1077,7 @@ impl PipBoy {
                 Action::None
             }
             Some(Hit::Hint(k)) => self.hint_item(k),
+            Some(Hit::Answer(_)) => Action::None,
             Some(Hit::Row(i)) => {
                 if self.sel == i {
                     self.accept()
@@ -1856,6 +1894,36 @@ impl PipBoy {
                 ui.text(3, bx.clamp(x + 100.0, x + w - 100.0), (bt + 4.0).min(y + h - 30.0), HEAD, AMBER, Align::Center, &name);
             }
         }
+        if let (Some((i, yes)), false) = (self.travel_ask, local) {
+            self.travel_box(ui, &self.markers[i].name.clone(), yes);
+        }
+    }
+
+    /// The travel question over the map [NVForever fast-travel.md §3, from a screenshot of
+    /// the original: a black box with a thin line all round in the middle of the map, the
+    /// question centred at its top, Yes above No centred under it, the chosen one framed].
+    fn travel_box(&mut self, ui: &mut Ui, place: &str, yes: bool) {
+        let (x, y, w, h) = MAP_RECT;
+        let q = format!("{} {place}?", ui.own("Do you want to travel to"));
+        let bw = 520.0f32.max(ui.measure(3, BODY, &q) + 60.0).min(w - 20.0);
+        let row = 44.0;
+        let bh = 70.0 + 2.0 * row + 20.0;
+        let (bx, by) = (x + (w - bw) * 0.5, y + (h - bh) * 0.5);
+        ui.rect(bx, by, bw, bh, [0.0, 0.0, 0.0, 0.92]);
+        frame(ui, bx, by, bw, bh, 2.0, AMBER);
+        ui.text(3, bx + bw * 0.5, by + 18.0, BODY, AMBER, Align::Center, &q);
+        for (k, (word, answer)) in [("YES", true), ("NO", false)].into_iter().enumerate() {
+            let label = ui.own(word);
+            let ry = by + 70.0 + k as f32 * row;
+            let lw = ui.measure(3, BODY, &label) + 40.0;
+            let lx = bx + (bw - lw) * 0.5;
+            if answer == yes {
+                ui.rect(lx, ry, lw, row - 6.0, [AMBER[0], AMBER[1], AMBER[2], 40.0 / 255.0]);
+                frame(ui, lx, ry, lw, row - 6.0, 2.0, AMBER);
+            }
+            ui.text(3, bx + bw * 0.5, ry + 4.0, BODY, AMBER, Align::Center, &label);
+            self.hits.push(([lx, ry, lw, row - 6.0], Hit::Answer(answer)));
+        }
     }
 }
 
@@ -1888,6 +1956,14 @@ pub fn stat_value(v: f64) -> u32 {
     } else {
         0
     }
+}
+
+/// A line `t` thick round the rectangle (`x`, `y`, `w`, `h`).
+fn frame(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, t: f32, col: [f32; 4]) {
+    ui.rect(x, y, w, t, col);
+    ui.rect(x, y + h - t, w, t, col);
+    ui.rect(x, y, t, h, col);
+    ui.rect(x + w - t, y, t, h, col);
 }
 
 /// A square `s` wide at (`x`, `y`): filled, or its outline.
@@ -2260,6 +2336,16 @@ mod tests {
         p.input(Buttons { down: true, ..Default::default() });
         let a = p.input(Buttons { accept: true, ..Default::default() });
         let cemetery = p.markers.iter().position(|m| m.name == "Goodsprings Cemetery").unwrap();
+        assert_eq!(a, Action::None, "asks first");
+        assert_eq!(p.travel_ask, Some((cemetery, true)), "opens on Yes");
+        p.input(Buttons { down: true, ..Default::default() });
+        assert_eq!(p.input(Buttons { accept: true, ..Default::default() }), Action::None, "No stays");
+        assert!(p.open && p.travel_ask.is_none());
+        p.input(Buttons { accept: true, ..Default::default() });
+        assert_eq!(p.input(Buttons { close: true, ..Default::default() }), Action::None, "CIRCLE is no");
+        assert!(p.open && p.travel_ask.is_none());
+        p.input(Buttons { accept: true, ..Default::default() });
+        let a = p.input(Buttons { accept: true, ..Default::default() });
         assert_eq!(a, Action::Travel(cemetery));
         assert!(!p.open);
         p.open = true;

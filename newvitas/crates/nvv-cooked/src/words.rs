@@ -221,8 +221,9 @@ pub fn setting(english: &str) -> Option<&'static str> {
 
 /// New Vitas's own words that no setting of the game holds (its extra options, hints and
 /// notices), in Russian: the copy's language is known from its settings (`Ui::own`).
-pub const RUSSIAN: [(&str, &str); 83] = [
+pub const RUSSIAN: [(&str, &str); 84] = [
     ("CREDITS", "Авторы"),
+    ("Do you want to travel to", "Вы хотите отправиться в"),
     ("MODS", "Моды"),
     ("IMPORT", "Импорт"),
     ("Pip-Boy List Text", "Текст списков Pip-Boy"),

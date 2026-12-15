@@ -6517,6 +6517,7 @@ impl World {
         let finish = |world: &mut Self, w: &nvv_game::hotkeys::HotkeyWheel| {
             if w.reopen_pipboy {
                 world.pipboy.open = true;
+                world.pipboy.travel_ask = None;
                 if let Some(r) = world.rig.as_mut() {
                     r.open();
                 }
