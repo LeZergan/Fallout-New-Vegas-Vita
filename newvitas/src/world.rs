@@ -3008,6 +3008,7 @@ impl World {
                 surface = water.and_then(|w| w.surface_at(self.body.pos.x, self.body.pos.y));
                 self.loose_push(&solids, want);
                 self.ragdoll_push(want);
+                self.actor_push();
             } else {
                 self.body.vel = Vec3::ZERO;
             }
@@ -8409,6 +8410,39 @@ impl World {
 
     /// The player walking into a corpse: the bodies near the contact are dragged along
     /// (slower than the player), the ragdoll woken if it lay still.
+    /// The living actors stand in the player's way, as the original's character controllers
+    /// do each other's: out of each one's upright cylinder (about its feet, a share of its
+    /// model's size: 21 for a person) the player is put back along the floor. Before, the
+    /// player walked through people, and a script's MoveTo onto one left the view in its head
+    /// (2026-12-15).
+    fn actor_push(&mut self) {
+        self.sync_actors_here();
+        let Some(actors) = self.actors.as_ref() else { return };
+        let Some((_, _, list)) = self.actors_here.as_ref() else { return };
+        let feet = self.body.pos - Vec3::Z * 40.0;
+        let a = actors.borrow();
+        let mut pos = self.body.pos;
+        for &i in list {
+            let s = a.states[i];
+            if s.dead || a.hidden.contains(&i) || a.ragdoll.contains_key(&i) {
+                continue;
+            }
+            let flat = (pos - s.pos).truncate();
+            if flat.length_squared() > 200.0 * 200.0 || (s.pos.z - feet.z).abs() > 100.0 {
+                continue;
+            }
+            let r = a.bounds(i).map_or(21.0, |(_, r)| (r * 0.3).clamp(14.0, 90.0)) + nvv_phys::RADIUS;
+            let d = flat.length();
+            if d < r {
+                // Straight on top of it: out the way the player faces.
+                let away = if d > 0.5 { flat / d } else { glam::Vec2::new(self.yaw.cos(), self.yaw.sin()) };
+                let out = away * (r - d);
+                pos += out.extend(0.0);
+            }
+        }
+        self.body.pos = pos;
+    }
+
     fn ragdoll_push(&mut self, want: glam::Vec2) {
         const REACH: f32 = 46.0;
         if want.length() < 10.0 || !self.game.running() {
