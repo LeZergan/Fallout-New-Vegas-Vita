@@ -614,7 +614,10 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
             E::QuestFailed { quest } => quest_name(g, *quest).map(|n| format!("{}: {n}", said(g, "sQuestFailed", "Quest failed"))),
             E::ObjectiveDisplayed { quest, index, on: true } => {
                 let text = g.data.quests.get(quest).and_then(|d| d.objectives.get(index)).and_then(|o| o.text.clone());
-                if let (true, Some(n)) = (sync.announced.insert(quest.0), quest_name(g, *quest)) {
+                // Announced already when another of its objectives was shown before (a loaded
+                // game's quests: the set starts empty, and VCG02 was "added" again on Continue).
+                let shown_before = g.quests.get(quest).is_some_and(|q| q.objectives.iter().any(|(k, o)| k != index && o.displayed));
+                if let (true, false, Some(n)) = (sync.announced.insert(quest.0), shown_before, quest_name(g, *quest)) {
                     sync.notices.push(format!("{}: {n}", said(g, "sQuestAddedText", "Quest added")));
                 }
                 text.map(|t| format!("> {t}"))

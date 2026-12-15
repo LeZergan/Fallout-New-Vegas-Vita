@@ -32,6 +32,9 @@ pub struct Script {
     shot: Option<(String, u32)>,
     /// The game's time against the clock's (`pace 8`), for what is long to wait for.
     pub pace: f32,
+    /// Sticks held across the lines after (`hold lx ly rx ry`; `hold` alone lets go): moving
+    /// while pictures are taken.
+    hold: Option<(u8, u8, u8, u8)>,
 }
 
 fn button(name: &str) -> u32 {
@@ -63,12 +66,15 @@ impl Script {
         let lines: std::collections::VecDeque<_> =
             text.lines().map(|l| l.split_whitespace().map(str::to_string).collect::<Vec<_>>()).filter(|w| w.first().is_some_and(|w| !w.starts_with('#'))).collect();
         info!("Script: {} lines", lines.len());
-        Some(Self { lines, t: 0.0, shot: None, pace: 1.0 })
+        Some(Self { lines, t: 0.0, shot: None, pace: 1.0, hold: None })
     }
 
     /// One frame: what the pad holds now. False: the script ends the run.
     pub fn step(&mut self, pad: &mut sys::SceCtrlData, world: Option<&mut World>, dt: f32) -> bool {
         self.t += dt;
+        if let Some(h) = self.hold {
+            (pad.lx, pad.ly, pad.rx, pad.ry) = h;
+        }
         let Some(words) = self.lines.front().cloned() else { return true };
         let num = |i: usize, or: f32| words.get(i).and_then(|w| w.parse::<f32>().ok()).unwrap_or(or);
         let t = self.t;
@@ -85,6 +91,10 @@ impl Script {
                 }
                 t > held + 0.1
             }
+            "hold" => {
+                self.hold = (words.len() >= 5).then(|| (num(1, 128.0) as u8, num(2, 128.0) as u8, num(3, 128.0) as u8, num(4, 128.0) as u8));
+                true
+            }
             "stick" => {
                 (pad.lx, pad.ly, pad.rx, pad.ry) = (num(1, 128.0) as u8, num(2, 128.0) as u8, num(3, 128.0) as u8, num(4, 128.0) as u8);
                 t >= num(5, 1.0)
@@ -94,6 +104,13 @@ impl Script {
             "look" => {
                 if let Some(w) = world {
                     w.dev_look(num(1, 0.0), num(2, 0.0));
+                }
+                true
+            }
+            // The view turned onto an actor's middle, where it is now.
+            "aimat" => {
+                if let (Some(w), Some(id)) = (world, words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok())) {
+                    w.dev_aim_at(id);
                 }
                 true
             }

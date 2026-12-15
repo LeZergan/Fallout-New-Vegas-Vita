@@ -445,6 +445,8 @@ impl Out {
             "mtforward.kf",
         ]
         .map(|f| format!("{folder}\\{f}"));
+        let mut c = c.to_vec();
+        c.extend(self.by_sequence(&folder, &["fastforward", "forward"]));
         self.clip(&folder, "run", &c, sk)
     }
 
@@ -452,7 +454,40 @@ impl Out {
     fn walk(&mut self, skeleton_path: &str, sk: &Skeleton) -> Option<String> {
         let folder = skeleton_path.rsplit_once('\\').map_or("", |(f, _)| f).to_string();
         let c = ["locomotion\\male\\mtforward.kf", "locomotion\\mtforward.kf", "mtforward.kf", "locomotion\\forward.kf", "forward.kf"].map(|f| format!("{folder}\\{f}"));
+        let mut c = c.to_vec();
+        c.extend(self.by_sequence(&folder, &["forward"]));
         self.clip(&folder, "walk", &c, sk)
+    }
+
+    /// The movement clips of a skeleton's folder (and its `locomotion` folder) known by the
+    /// name of the sequence inside, `names` in order, when none has the usual file name: the
+    /// engine finds an animation group by its sequence's name, not the file's, and the
+    /// nightstalker's files are `mtfoward.kf` and `mtfastfoward.kf` (so all 93 stood still),
+    /// the Wild Wasteland aliens' `forwardwalk.kf` and `fastforward.kf`.
+    fn by_sequence(&mut self, folder: &str, names: &[&str]) -> Vec<String> {
+        // (`Forward` in `mtforward.kf`: the file adds the "mt" of its movement type.)
+        let usual = names.iter().any(|n| ["", "locomotion\\", "locomotion\\male\\"].iter().any(|d| self.vfs.read(&format!("{folder}\\{d}mt{n}.kf")).is_some()));
+        if usual {
+            return Vec::new();
+        }
+        let mut found: Vec<(usize, String)> = Vec::new();
+        for dir in [format!("{folder}\\"), format!("{folder}\\locomotion\\")] {
+            for p in self.vfs.list(&dir) {
+                let rest = &p[dir.len()..];
+                if rest.contains('\\') || !rest.ends_with(".kf") {
+                    continue;
+                }
+                let Some(bytes) = self.vfs.read(&p) else { continue };
+                let Ok(file) = fnv_nif::file::NifFile::parse(&bytes, Some(&self.schema)) else { continue };
+                let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &self.schema);
+                let Some(seq) = fnv_nif::anim::sequences(&file, &dec).into_iter().next().and_then(|q| q.name) else { continue };
+                if let Some(k) = names.iter().position(|n| seq.eq_ignore_ascii_case(n)) {
+                    found.push((k, p));
+                }
+            }
+        }
+        found.sort();
+        found.into_iter().map(|(_, p)| p).collect()
     }
 
     /// Attacking: the first `attack*.kf` (or `h2hattack*.kf`) directly in the folder.
