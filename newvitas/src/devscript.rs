@@ -110,7 +110,9 @@ impl Script {
             // The view turned onto an actor's middle, where it is now.
             "aimat" => {
                 if let (Some(w), Some(id)) = (world, words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok())) {
-                    w.dev_aim_at(id);
+                    // `aimat <ref> [bone words]`: the bone's name with `_` for spaces.
+                    let bone = words.get(2).map(|b| b.replace('_', " "));
+                    w.dev_aim_at(id, bone.as_deref());
                 }
                 true
             }

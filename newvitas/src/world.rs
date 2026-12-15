@@ -9909,7 +9909,7 @@ impl World {
         }
         drop(a);
         // The view onto it, to see it.
-        self.dev_aim_at(form);
+        self.dev_aim_at(form, None);
     }
 
     #[cfg(feature = "devscript")]
@@ -10001,11 +10001,13 @@ impl World {
     }
 
     #[cfg(feature = "devscript")]
-    pub fn dev_aim_at(&mut self, r: u32) {
+    pub fn dev_aim_at(&mut self, r: u32, bone: Option<&str>) {
         let at = self.actors.as_ref().and_then(|a| {
-            let a = a.borrow();
+            let mut a = a.borrow_mut();
             let i = a.placed.iter().position(|p| p.form_id == r)?;
-            let mid = a.bounds(i).map_or(a.states[i].pos + Vec3::new(0.0, 0.0, 40.0), |(c, _)| c);
+            // At one of its bones (`Bip01 L Calf`), else its middle.
+            let on_bone = bone.and_then(|b| a.bone_world(i, b)).map(|m| m.w_axis.truncate());
+            let mid = on_bone.unwrap_or_else(|| a.bounds(i).map_or(a.states[i].pos + Vec3::new(0.0, 0.0, 40.0), |(c, _)| c));
             Some((mid, a.states[i].dead))
         });
         match at {
