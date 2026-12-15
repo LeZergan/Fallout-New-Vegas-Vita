@@ -17,9 +17,12 @@ pub const GEIGER: [&str; 3] = ["UIPipBoyRadiationA", "UIPipBoyRadiationB", "UIPi
 /// (the sounds the clips' text keys name, `actors/player_furniture.txt`); the death's
 /// sting (MUSDeath, `fx\mus\mus_death.wav`, the SOUN the default objects' death music
 /// falls back to: NVForever default-objects.md, the DOBJ's file is not shipped); the hard
-/// landing of a damaging fall (Actor::Move @fnv 0x008a62b0).
-pub const OWN: [&str; 16] = [
+/// landing of a damaging fall (Actor::Move @fnv 0x008a62b0); the heartbeats at low health
+/// (PlayerCharacter::DamageModActorValue @fnv 0x0093b7a0).
+pub const OWN: [&str; 18] = [
     "MUSDeath",
+    "UIHealthHeartbeatALP",
+    "UIHealthHeartbeatBLP",
     "FSTLandHardHeavy",
     "FSTLandHardLight",
     "MUSMysteriousStrangerA01",

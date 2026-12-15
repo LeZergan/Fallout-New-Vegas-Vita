@@ -907,6 +907,8 @@ pub struct World {
     mobility_in: f32,
     /// The crippled-limb picture at the HUD's top right.
     limb_flash: nvv_game::pipboy::LimbFlash,
+    /// The heartbeat at low health.
+    heartbeat: nvv_game::heartbeat::Heartbeat,
     was_overencumbered: bool,
     concussion_in: f32,
     concussion_pulse: f32,
@@ -2033,6 +2035,7 @@ pub fn load() -> Option<World> {
         mobility: crate::gamecombat::PlayerMobility::default(),
         mobility_in: 0.0,
         limb_flash: Default::default(),
+        heartbeat: Default::default(),
         was_overencumbered: false,
         concussion_in: 16.0,
         concussion_pulse: 0.0,
@@ -2721,8 +2724,23 @@ impl World {
             self.was_overencumbered = mob.overencumbered;
             self.limb_flash.read(mob.limbs);
             self.mobility = mob;
+            if let Some((h, m)) = self.game.player_health() {
+                let (slow, fast) = self.game.heartbeat_shares();
+                let share = if m > 0.0 { h / m } else { 0.0 };
+                match self.heartbeat.health(share, slow, fast) {
+                    Some(true) => {
+                        if let Some(p) = self.heartbeat.playing.take() {
+                            self.sound.stop_playing(p);
+                        }
+                        crate::info!("Heartbeat: {:?} at {:.0}% health", self.heartbeat.want, share * 100.0);
+                    }
+                    Some(false) => crate::info!("Heartbeat: fading out at {:.0}% health", share * 100.0),
+                    None => {}
+                }
+            }
         }
         self.limb_flash.tick(real_dt);
+        self.step_heartbeat(real_dt);
         // Not while the weapon is still coming out or going away. L zooms ranged weapons and
         // raises a guard block when holding melee/unarmed weapons.
         let is_melee = self.gun.def.melee.is_some() || self.gun.def.id == nvv_game::weapon::FISTS_ID;
@@ -10855,6 +10873,38 @@ impl World {
             crate::info!("Fall: {height:.0} units, {:.1} health, legs hurt {:?}, {} landing", hit.damage, hit.legs, if hit.heavy { "heavy" } else { "light" });
             let sound = crate::gamecombat::HARD_LANDING_SOUNDS[if hit.heavy { 0 } else { 1 }];
             self.sound.scripted(sound, None, self.body.pos, forward);
+        }
+    }
+
+    /// The heartbeat's loop (`nvv_game::heartbeat`): started once its file is decoded, faded
+    /// out over a second.
+    fn step_heartbeat(&mut self, dt: f32) {
+        use nvv_game::heartbeat::{Beat, FADE_SECONDS};
+        const GAIN: f32 = nvv_game::sound::CREATURE_GAIN;
+        // UIHealthHeartbeatALP, UIHealthHeartbeatBLP (FalloutNV.esm).
+        const SOUNDS: [u32; 2] = [0x0008_C21B, 0x0008_C532];
+        if let Some(left) = self.heartbeat.fading {
+            let left = left - dt;
+            match self.heartbeat.playing {
+                Some(p) if left > 0.0 => {
+                    self.sound.set_gain(p, GAIN * left / FADE_SECONDS);
+                    self.heartbeat.fading = Some(left);
+                }
+                Some(p) => {
+                    self.sound.stop_playing(p);
+                    self.heartbeat.playing = None;
+                    self.heartbeat.fading = None;
+                }
+                None => self.heartbeat.fading = None,
+            }
+            return;
+        }
+        if let (Some(b), None) = (self.heartbeat.want, self.heartbeat.playing) {
+            let id = SOUNDS[if b == Beat::Slow { 0 } else { 1 }];
+            self.heartbeat.playing = self.sound.scripted_loop(id, GAIN);
+            if self.heartbeat.playing.is_some() {
+                crate::info!("Heartbeat: loop {id:08X} playing");
+            }
         }
     }
 

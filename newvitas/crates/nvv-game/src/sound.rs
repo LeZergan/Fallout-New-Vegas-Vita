@@ -121,6 +121,31 @@ impl GameSound {
         true
     }
 
+    /// SOUN `id` (cooked as a script's) looping, not placed: the mixer's id for
+    /// [`GameSound::set_gain`] and [`GameSound::stop_playing`]; None while its file is
+    /// being decoded (asked again, it starts once it is) or when it was not cooked.
+    pub fn scripted_loop(&mut self, id: u32, gain: f32) -> Option<u32> {
+        let rel = self.scripted.get(&id)?.files.first()?.clone();
+        let known = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(&rel).cloned();
+        match known {
+            Some(Some(snd)) => Some(self.mixer().play_on(snd, gain, 0.0, true, Volume::Effects)),
+            Some(None) => None,
+            None => {
+                self.preload_async(&[rel]);
+                None
+            }
+        }
+    }
+
+    /// A playing sound's gain (ramped over the next mix).
+    pub fn set_gain(&mut self, playing: u32, gain: f32) {
+        self.mixer().set(playing, gain, 0.0);
+    }
+
+    pub fn stop_playing(&mut self, playing: u32) {
+        self.mixer().stop(playing);
+    }
+
     /// The world's time rate for its sounds (1 normal; music and the radio keep theirs).
     pub fn set_speed(&mut self, speed: f32) {
         self.mixer().set_speed(speed);

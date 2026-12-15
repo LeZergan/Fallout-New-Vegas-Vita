@@ -1634,6 +1634,14 @@ impl GameLayer {
         Some(FallHit { damage, legs, heavy })
     }
 
+    /// The health shares of the heartbeat at low health: `fPlayerHealthHeartbeatSlow` and
+    /// `fPlayerHealthHeartbeatFast` (`nvv_game::heartbeat`).
+    pub fn heartbeat_shares(&mut self) -> (f32, f32) {
+        let GameLayer::Running(g, ..) = self else { return (nvv_game::heartbeat::SLOW, nvv_game::heartbeat::FAST) };
+        let w = &g.world;
+        (w.setting_f32("fPlayerHealthHeartbeatSlow").unwrap_or(nvv_game::heartbeat::SLOW), w.setting_f32("fPlayerHealthHeartbeatFast").unwrap_or(nvv_game::heartbeat::FAST))
+    }
+
     /// Reads the player's current speed multiplier (SpeedMult, worn armor class, crippled legs),
     /// encumbrance flag, and crippled arm/head status.
     pub fn player_mobility(&mut self) -> PlayerMobility {

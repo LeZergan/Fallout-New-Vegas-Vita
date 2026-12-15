@@ -13,6 +13,7 @@ pub mod controls;
 pub mod creature_attacks;
 pub mod dialogue;
 pub mod footsteps;
+pub mod heartbeat;
 pub mod hud;
 pub mod lip_stream;
 pub mod gyro;
