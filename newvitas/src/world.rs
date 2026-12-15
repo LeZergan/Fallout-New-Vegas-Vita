@@ -819,6 +819,8 @@ pub struct World {
     save_timer: f32,
     footsteps: nvv_game::footsteps::Footsteps,
     breath: fnv_game::breath::Breath,
+    /// The breath left, 0 to 1, for the HUD's meter (`nvv_game::breathmeter`).
+    breath_share: f32,
     drowning_damage: f32,
     /// The top of the player's fall while in the air (the feet's), and where the last
     /// step ended (a step that starts far from it was a placement, not a fall).
@@ -1878,6 +1880,7 @@ pub fn load() -> Option<World> {
         save_timer: SAVE_EVERY,
         footsteps: Default::default(),
         breath: fnv_game::breath::Breath { left: 0.0, under: false },
+        breath_share: 1.0,
         drowning_damage: 0.0,
         fall_top: None,
         fall_last: None,
@@ -10957,6 +10960,7 @@ impl World {
         }
         let had_breath = self.breath.left > 0.0;
         let damage = self.breath.step(&rules, under, protected, dt);
+        self.breath_share = self.breath.share(&rules);
         if damage > 0.0 {
             if had_breath {
                 crate::info!("Swimming: out of breath");
@@ -14368,6 +14372,11 @@ impl World {
             nvv_game::hud::draw_hud(ui, &self.hud_art, &view);
             self.limb_flash.draw(ui, &self.pipboy.art, view.alpha);
             self.xp_meter.draw(ui, &self.hud_art, view.alpha);
+            if let Some((t, m)) = &self.hud_art.air {
+                if nvv_game::breathmeter::shown(self.breath.under, self.breath_share) {
+                    m.draw(ui, *t, self.breath_share, view.alpha);
+                }
+            }
         }
         let _ = target;
         // No text on the player's death: the original shows none (the user, 2026-12-02).

@@ -885,7 +885,8 @@ mod step_tests {
     #[test]
     fn the_built_in_list_is_sound() {
         let steps = parse_steps(STEPS).unwrap();
-        assert_eq!(steps.len(), 43);
+        // 43, then placedfx (1e09d182f) and air (the HUD's breath meter).
+        assert_eq!(steps.len(), 45);
         let k = |n: &str| steps.iter().position(|s| s.name == n).unwrap();
         // Every step waits only for steps above it, so every one gets its turn.
         assert!(steps.iter().enumerate().all(|(i, s)| s.after.iter().all(|&a| a < i)));

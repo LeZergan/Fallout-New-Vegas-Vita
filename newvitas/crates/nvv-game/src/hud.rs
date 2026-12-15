@@ -114,6 +114,8 @@ pub struct HudArt {
     /// The XP meter's bracket and pointer (`crate::xpmeter`).
     pub xp_bracket: Option<usize>,
     pub xp_pointer: Option<usize>,
+    /// The breath meter's texture and model (`crate::breathmeter`).
+    pub air: Option<(usize, crate::breathmeter::AirModel)>,
 }
 
 impl HudArt {
@@ -156,6 +158,7 @@ impl HudArt {
             rad_pointer: load("rad_pointer.dds"),
             xp_bracket: load("xp_bracket.dds"),
             xp_pointer: load("xp_pointer.dds"),
+            air: std::fs::read_to_string(dir.join("air_meter.txt")).ok().as_deref().and_then(crate::breathmeter::AirModel::parse).and_then(|m| Some((load("air_meter.dds")?, m))),
             crosshair_filled: load_piece(r, &dir, "crosshair_filled"),
             info_divider: load_piece(r, &dir, "info_divider"),
             message_bracket: load_piece(r, &dir, "message_bracket"),

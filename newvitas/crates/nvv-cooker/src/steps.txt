@@ -64,6 +64,7 @@ gore         nvv-actors   {data} {esm} {nif} {out} --gore {plugins}
 idles        nvv-actors   {data} {esm} {nif} {out} --idles {plugins}
 creatureattacks nvv-actors {data} {esm} {nif} {out} --creature-attacks {plugins}
 soun         nvv-actors   {data} {esm} {nif} {out} --soun {plugins}
+air          nvv-actors   {data} {esm} {nif} {out} --air {plugins}
 imads        nvv-actors   {data} {esm} {nif} {out} --imads {plugins}
 weatherfx    nvv-actors   {data} {esm} {nif} {out} --weatherfx {plugins}
 creator      nvv-actors   {data} {esm} {nif} {out} --creator {plugins}

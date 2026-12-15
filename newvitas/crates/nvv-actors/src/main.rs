@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod airmeter;
 mod arms;
 mod blastfx;
 mod creator;
@@ -1495,6 +1496,7 @@ fn main() {
     let imads_only = args.iter().position(|a| a == "--imads").map(|i| args.remove(i)).is_some();
     let idles_only = args.iter().position(|a| a == "--idles").map(|i| args.remove(i)).is_some();
     let soun_only = args.iter().position(|a| a == "--soun").map(|i| args.remove(i)).is_some();
+    let air_only = args.iter().position(|a| a == "--air").map(|i| args.remove(i)).is_some();
     let objects_only = args.iter().position(|a| a == "--objects").map(|i| args.remove(i)).is_some();
     let lockpick_only = args.iter().position(|a| a == "--lockpick").map(|i| args.remove(i)).is_some();
     let spawns_only = args.iter().position(|a| a == "--spawns").map(|i| args.remove(i)).is_some();
@@ -1559,6 +1561,12 @@ fn main() {
     if weatherfx_only {
         let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
         println!("{}", weatherfx::cook(&lo, &schema, &mut out));
+        return;
+    }
+    if air_only {
+        // The HUD's breath meter: `ui/hud/air_meter.txt` and its texture (`airmeter`).
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
+        println!("{}", airmeter::cook(&mut out));
         return;
     }
     if soun_only {
