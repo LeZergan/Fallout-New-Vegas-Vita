@@ -593,7 +593,7 @@ impl GameLayer {
 
     /// How actor `r`'s combat style times its blows with `weapon` (None: its body).
     pub fn melee_style(&mut self, r: u32, weapon: Option<u32>) -> nvv_game::tactics::MeleeStyle {
-        use fnv_game::combat_style::{melee_attack_chance, Opponent};
+        use fnv_game::combat_style::{melee_attack_chance, melee_block_chance, Opponent};
         let unarmed = weapon.is_none_or(|w| self.is_unarmed(w));
         let GameLayer::Running(g, ..) = self else { return Default::default() };
         let Some(style) = g.combat_style(FormId(r)) else { return Default::default() };
@@ -603,6 +603,7 @@ impl GameLayer {
         nvv_game::tactics::MeleeStyle {
             attack: [false, true].map(|a| [false, true].map(|b| chance(a, b))),
             hold: style.hold_timer,
+            block: [false, true].map(|a| melee_block_chance(&style, a)),
         }
     }
 
@@ -773,6 +774,13 @@ impl GameLayer {
     /// Close-quarters NPC weapon strike against the player, applying active block mitigation
     /// when `blocking && from_front`. Returns `(hit_view, blocked, staggered)`.
     #[allow(clippy::too_many_arguments)]
+    /// The player's melee blow on `target`, which holds a block: mitigated as the player's
+    /// own block mitigates a blow when it comes `from_front` (`incoming_block_outcome`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rules_hit_on_blocker(&mut self, weapon: u32, target: u32, part: &str, part_mult: f32, roll: f32, scale: f32, from_front: bool, is_power: bool) -> Option<(HitResultView, bool, bool)> {
+        self.rules_hit_inner(0x14, weapon, None, target, part, part_mult, 1, false, false, roll, false, scale, true, from_front, is_power)
+    }
+
     pub fn rules_melee_on_player(&mut self, attacker_ref: u32, weapon: u32, roll: f32, blocking: bool, from_front: bool, scale: f32) -> Option<(HitResultView, bool, bool)> {
         self.rules_hit_inner(attacker_ref, weapon, None, 0x14, "Torso", 1.0, 1, false, false, roll, false, scale, blocking, from_front, false)
     }

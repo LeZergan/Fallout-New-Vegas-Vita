@@ -276,6 +276,9 @@ pub struct Combat {
     pub tactics: HashMap<u32, Fighter>,
     /// How those who fight hand to hand time their blows (by reference).
     pub strikers: HashMap<u32, Striker>,
+    /// Fighters holding a block now, by reference (the player's blows on them are
+    /// mitigated from the front).
+    pub npc_blocking: std::collections::HashSet<u32>,
     /// The player is striking or shooting, and is holding up a block.
     pub player_attacking: bool,
     pub player_blocking: bool,
@@ -414,7 +417,7 @@ impl Combat {
     }
 
     pub fn new() -> Combat {
-        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), tactics: HashMap::new(), strikers: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
+        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
     }
 
     pub fn committed_weapon(&self, actor: u32) -> Option<u32> {
@@ -806,7 +809,7 @@ impl Combat {
                 let s = &mut actors.states[i];
                 let held_back = swing.active.is_none()
                     && in_range
-                    && self.strikers.get_mut(&form).is_some_and(|f| !f.strikes(attacked, blocked, &mut self.rng, dt));
+                    && self.strikers.get_mut(&form).is_some_and(|f| !f.strikes(attacked, blocked, false, &mut self.rng, dt));
                 if held_back {
                     // It stands before its target until then.
                     if s.clip != Clip::Idle {
@@ -879,9 +882,19 @@ impl Combat {
                 let waiting = matches!(attack.kind, Attack::Melee { .. })
                     && in_range
                     && !self.weapon_attacks.contains_key(&form)
-                    && self.strikers.get_mut(&form).is_some_and(|f| !f.strikes(attacked, blocked, &mut self.rng, dt));
+                    && self.strikers.get_mut(&form).is_some_and(|f| !f.strikes(attacked, blocked, gun.block_clip.is_some(), &mut self.rng, dt));
+                // Its block, held while it waits (MeleeDecision's block, `Striker::strikes`).
+                let guards = waiting && self.strikers.get(&form).is_some_and(|f| f.blocking());
+                if guards {
+                    self.npc_blocking.insert(form);
+                } else {
+                    self.npc_blocking.remove(&form);
+                    if let Some(f) = self.strikers.get_mut(&form) {
+                        f.end_block();
+                    }
+                }
                 if waiting {
-                    // It holds its weapon ready before its target until then.
+                    // It holds its weapon ready before its target until then, or its block.
                     let s = &mut actors.states[i];
                     if s.clip != Clip::Idle {
                         s.clip = Clip::Idle;
@@ -893,7 +906,8 @@ impl Combat {
                         s.rot_z = to.x.atan2(to.y);
                     }
                     let t = s.anim_t;
-                    actors.full_attack(i, gun.aim_clip.as_deref().map(|file| (file, t)));
+                    let hold = if guards { gun.block_clip.as_deref().or(gun.aim_clip.as_deref()) } else { gun.aim_clip.as_deref() };
+                    actors.full_attack(i, hold.map(|file| (file, t)));
                     continue;
                 }
                 if in_range || committed {
@@ -1218,6 +1232,7 @@ impl Combat {
         self.lost.clear();
         self.tactics.clear();
         self.strikers.clear();
+        self.npc_blocking.clear();
         self.stepping.clear();
         self.weapon_attacks.clear();
         self.creature_swings.clear();

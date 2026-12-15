@@ -167,7 +167,7 @@ pub fn cook(lo: &LoadOrder, schema: &Schema, forms: &FormStore, resolver: &Resol
     Ok(format!("arms: {n} hostile actors, {armed} with a gun, {} weapons cooked", weapons.values().filter(|w| w.is_some()).count()))
 }
 
-/// `clips <aim> <attack> <run> <prefix>` (cooked clip files, `-` where one is missing) for
+/// `clips <aim> <attack> <run> <block> <prefix>` (cooked clip files, `-` where one is missing) for
 /// weapon `w` on the human skeleton, after its `weapon` line; empty without the skeleton.
 fn human_clips(out: &mut Out, w: &fnv_combat::data::WeaponStats) -> String {
     use fnv_actor::player_clips::{self, Aim, Dir, Stance};
@@ -181,9 +181,14 @@ fn human_clips(out: &mut Out, w: &fnv_combat::data::WeaponStats) -> String {
         ("aim", full(player_clips::aim_clips(Stance::Stand, prefix, Aim::Level, false))),
         ("attack", full(player_clips::attack_clips(Stance::Stand, prefix, &attack, false))),
         ("run", full(player_clips::move_clips(Stance::Stand, false, true, Dir::Forward, Some(prefix)))),
+        ("block", if player_clips::blocks(prefix) { full(player_clips::block_clips(Stance::Stand, prefix)) } else { Vec::new() }),
     ];
     let mut names = Vec::new();
     for (kind, cands) in sets {
+        if cands.is_empty() {
+            names.push("-".into());
+            continue;
+        }
         let memo = format!("npc_{prefix}_{kind}_{}", crate::short_hash(&cands.join("|")));
         names.push(out.clip(folder, &memo, &cands, &sk).unwrap_or_else(|| "-".into()));
     }

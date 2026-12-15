@@ -454,7 +454,7 @@ pub fn cook_locomotion(out: &mut Out) -> Result<String, String> {
 
 pub const THIRD_PERSON_ACTIONS: &[&str] = &[
     "tp_equip", "tp_unequip", "tp_aimup", "tp_aimdown", "tp_reloadstart", "tp_attackleft",
-    "tp_attackpower", "tp_attack_hit",
+    "tp_attackpower", "tp_attack_hit", "tp_block",
 ];
 
 pub fn thirdperson_action_clips(out: &mut Out, w: &fnv_combat::data::WeaponStats) -> String {
@@ -472,6 +472,9 @@ pub fn thirdperson_action_clips(out: &mut Out, w: &fnv_combat::data::WeaponStats
         ("reloadstart", player_clips::reload_open_clips(Stance::Stand, prefix, &reload)),
         ("attack", player_clips::attack_clips(Stance::Stand, prefix, &attack, false)),
     ];
+    if player_clips::blocks(prefix) {
+        clips.push(("block", player_clips::block_clips(Stance::Stand, prefix)));
+    }
     if melee {
         clips.push(("attackleft", player_clips::attack_clips(Stance::Stand, prefix, "attackleft", false)));
         clips.push(("attackpower", player_clips::attack_clips(Stance::Stand, prefix, "attackpower", false)));

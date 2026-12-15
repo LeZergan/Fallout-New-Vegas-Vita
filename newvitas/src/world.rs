@@ -12936,7 +12936,22 @@ impl World {
                     let mut last = None;
                     for pellet in 0..ph.landed {
                         let roll = rolls[(k + pellet as usize) % rolls.len()];
-                        let Some(h) = self.game.rules_hit(0x14, weapon, loaded, r, &ph.part, ph.mult, ph.projectiles, ph.sneak, ph.vats, roll, ph.unaware, scale) else { break };
+                        // A blow on a fighter holding its block: mitigated from its front
+                        // as the player's own block is (`Striker` blocks).
+                        let blocker = melee_reach.is_some() && !ph.vats && self.combat.npc_blocking.contains(&r);
+                        let h = if blocker {
+                            let facing = a.states[ph.actor].rot_z;
+                            let front = fnv_combat::damage::from_front([facing.sin(), facing.cos()], (a.states[ph.actor].pos - self.body.pos).to_array());
+                            self.game.rules_hit_on_blocker(weapon, r, &ph.part, ph.mult, roll, scale, front, scale > 1.0).map(|(h, blocked, staggered)| {
+                                if blocked || staggered {
+                                    crate::info!("Melee: {} blocks the blow ({:.1} damage{})", a.placed[ph.actor].name, h.dealt, if staggered { ", the power attack breaks it" } else { "" });
+                                }
+                                h
+                            })
+                        } else {
+                            self.game.rules_hit(0x14, weapon, loaded, r, &ph.part, ph.mult, ph.projectiles, ph.sneak, ph.vats, roll, ph.unaware, scale)
+                        };
+                        let Some(h) = h else { break };
                         if h.dt > 0.5 {
                             self.last_enemy_dt = Some((ph.actor, h.grazed, 5.5));
                         }
@@ -14960,6 +14975,7 @@ impl World {
             aim_clip: clip("tp_aim"),
             attack_clip: clip("tp_attack"),
             run_clip: clip("tp_fastforward"),
+            block_clip: clip("tp_block"),
             paced: true,
             automatic: stats.automatic,
             fire_rate: stats.fire_rate,
