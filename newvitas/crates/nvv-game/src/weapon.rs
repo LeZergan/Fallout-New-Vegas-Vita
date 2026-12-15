@@ -97,6 +97,8 @@ pub struct WeaponDef {
     pub muzzle: Option<(String, f32, [f32; 16])>,
     /// Impact textures by material (organic, stone, dirt, metal, wood) and seconds.
     pub impacts: HashMap<String, (String, f32)>,
+    /// Impact sounds by material (the IPCT's sound): their distances and files.
+    pub impact_sounds: HashMap<String, (f32, f32, Vec<String>)>,
     /// A shot that flies (not hitscan): its projectile's model, when it has one.
     pub projectile: Option<Flying>,
     /// What its shots set off.
@@ -134,12 +136,12 @@ pub struct Blast {
 impl WeaponDef {
     /// Without a cooked weapon: about a 9mm pistol's numbers, no model or sounds of its own.
     pub fn fallback() -> WeaponDef {
-        WeaponDef { name: "Pistol".into(), model: None, damage: 16.0, clip: 13, delay: 0.32, reload: 1.67, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: 0, clips: HashMap::new(), prefix: "1hp".into(), vats_ap: 20.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), projectile: None, explosion: None, thrown: false, melee: None, mod_models: Default::default(), mod_sightings: [None; 7] }
+        WeaponDef { name: "Pistol".into(), model: None, damage: 16.0, clip: 13, delay: 0.32, reload: 1.67, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: 0, clips: HashMap::new(), prefix: "1hp".into(), vats_ap: 20.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), impact_sounds: HashMap::new(), projectile: None, explosion: None, thrown: false, melee: None, mod_models: Default::default(), mod_sightings: [None; 7] }
     }
 
     /// Unarmed (`Fists`, FormID `0x000001F4`): used when no weapon is equipped or a held weapon breaks.
     pub fn fists() -> WeaponDef {
-        WeaponDef { name: "Fists".into(), model: None, damage: 6.0, clip: 0, delay: 0.63, reload: 0.0, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: FISTS_ID, clips: HashMap::new(), prefix: "h2h".into(), vats_ap: 18.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), projectile: None, explosion: None, thrown: false, melee: Some(0.55), mod_models: Default::default(), mod_sightings: [None; 7] }
+        WeaponDef { name: "Fists".into(), model: None, damage: 6.0, clip: 0, delay: 0.63, reload: 0.0, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: FISTS_ID, clips: HashMap::new(), prefix: "h2h".into(), vats_ap: 18.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), impact_sounds: HashMap::new(), projectile: None, explosion: None, thrown: false, melee: Some(0.55), mod_models: Default::default(), mod_sightings: [None; 7] }
     }
 
     /// Its model and sights with the mods `flags` on (bits 1, 2, 4): the combination's
@@ -201,6 +203,14 @@ impl WeaponDef {
                         w.impacts.insert(f[0].to_string(), (f[1].to_string(), f[2].parse().unwrap_or(0.5)));
                     }
                 }
+                "impact_sound" => {
+                    // `impact_sound <material> <min> <max> <file,...>` (nvv-actors weapon.rs).
+                    let f: Vec<&str> = v.split_whitespace().collect();
+                    if let [mat, min, max, files] = f[..] {
+                        let files = files.split(',').map(|f| format!("sound/{f}")).collect();
+                        w.impact_sounds.insert(mat.to_string(), (min.parse().unwrap_or(100.0), max.parse().unwrap_or(2000.0), files));
+                    }
+                }
                 "model_mod" => {
                     if let Some((k, m)) = v.split_once(' ') {
                         if let Some(k) = k.parse::<usize>().ok().filter(|k| (1..=7).contains(k)) {
@@ -260,6 +270,7 @@ impl WeaponDef {
                         let donor = WeaponDef::parse(&text);
                         w.clips = donor.clips;
                         w.impacts = donor.impacts;
+                        w.impact_sounds = donor.impact_sounds;
                         if let Some(eq) = donor.sounds.get("equip") {
                             w.sounds.insert("equip".to_string(), eq.clone());
                         }
@@ -881,6 +892,15 @@ impl Gun {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn impacts_read_their_textures_and_sounds() {
+        let w = super::WeaponDef::parse("impact stone abc.dds 0.50\nimpact water - 0.50\nimpact_sound water 50 2000 a.wav,b.wav\n");
+        assert_eq!(w.impacts.get("water").map(|i| i.0.as_str()), Some("-"));
+        let (min, max, files) = w.impact_sounds.get("water").unwrap();
+        assert_eq!((*min, *max), (50.0, 2000.0));
+        assert_eq!(files, &["sound/a.wav", "sound/b.wav"]);
+    }
 
     #[test]
     fn a_mod_combination_draws_its_own_model() {

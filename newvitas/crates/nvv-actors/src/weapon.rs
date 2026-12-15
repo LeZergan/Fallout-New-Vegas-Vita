@@ -449,14 +449,25 @@ pub fn weapon_fx(lo: &LoadOrder, combat: &fnv_combat::CombatForms, fx: &fnv_comb
             }
         }
     }
+    // Each material's impact (IPDS -> IPCT): the texture of its effect model ("-" without
+    // one) and its sound (IPCT SNAM, else NAM1), `impact_sound <mat> <min> <max> <files>`
+    // [NVForever fx.rs Impact, audio.md §11.1].
     if let Some(set) = w.impact_dataset {
-        for mat in ["organic", "stone", "dirt", "metal", "wood"] {
+        let mut cache = HashMap::new();
+        for mat in fnv_combat::fx::IMPACT_MATERIALS {
             let Some(imp) = fx.impact(set, mat) else { continue };
-            let Some(model) = imp.model.as_deref() else { continue };
-            let path = format!("meshes\\{}", model.to_ascii_lowercase().replace('/', "\\"));
-            let Some(tex) = out.vfs.read(&path).and_then(|b| first_texture(&b)) else { continue };
-            if let Some(name) = out.texture(&tex) {
-                text += &format!("impact {mat} {name} {:.2}\n", if imp.effect_duration > 0.0 { imp.effect_duration } else { 0.5 });
+            let tex = imp.model.as_deref().and_then(|model| {
+                let path = format!("meshes\\{}", model.to_ascii_lowercase().replace('/', "\\"));
+                let tex = out.vfs.read(&path).and_then(|b| first_texture(&b))?;
+                out.texture(&tex)
+            });
+            text += &format!("impact {mat} {} {:.2}\n", tex.as_deref().unwrap_or("-"), if imp.effect_duration > 0.0 { imp.effect_duration } else { 0.5 });
+            if let Some(s) = imp.sound_1.or(imp.sound_2) {
+                if let Some(files) = sound_files(lo, out, s.0, &mut cache, listing) {
+                    if files.split(' ').nth(2).is_some_and(|f| !f.is_empty()) {
+                        text += &format!("impact_sound {mat} {files}\n");
+                    }
+                }
             }
         }
     }

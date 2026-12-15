@@ -224,6 +224,8 @@ pub struct World {
     flash_left: f32,
     impacts: Vec<(Vec3, usize, f32, f32, f32, [f32; 3])>,
     impact_tex: HashMap<String, Option<usize>>,
+    /// When the last impact sound played (`seconds`): a shotgun's pellets sound once.
+    impact_heard: f32,
     /// The player's shots in flight and the explosions' fireballs (`nvv_game::projectiles`),
     /// and the shove of a blast on those it kills (their ragdolls start moving with it).
     flights: Vec<nvv_game::projectiles::Flight>,
@@ -1477,6 +1479,7 @@ pub fn load() -> Option<World> {
         flash_left: 0.0,
         impacts: Vec::new(),
         impact_tex: HashMap::new(),
+        impact_heard: f32::NEG_INFINITY,
         flights: Vec::new(),
         fireballs: Vec::new(),
         blast_fx,
@@ -11948,37 +11951,64 @@ impl World {
     /// Where a line from `from` along unit `dir` first meets the world within `max` units
     /// (the collision near the player, and the land outside): the point and whether it is
     /// the land.
-    fn ray_hit(&mut self, from: Vec3, dir: Vec3, max: f32) -> Option<(Vec3, bool)> {
+    fn ray_hit(&mut self, from: Vec3, dir: Vec3, max: f32) -> Option<Vec3> {
         let outside = self.inside.is_none();
         let step = 96.0;
         let n = (max / step) as i32;
         let mut prev = from;
+        // Under the land or the water's surface (a shot into a lake splashes on it).
+        let under = |w: &World, p: Vec3| outside && (w.scene.height_at(p.x, p.y).is_some_and(|h| h > p.z) || w.water_surface(p).is_some_and(|h| h > p.z));
         for k in 1..=n {
             let p = from + dir * (k as f32 * step);
-            let land = outside && self.scene.height_at(p.x, p.y).is_some_and(|h| h > p.z);
-            let blocked = land || !self.collision.sight_clear(prev, p);
-            if blocked {
+            if under(self, p) || !self.collision.sight_clear(prev, p) {
                 // Halved down to a few units.
                 let (mut a, mut b) = (prev, p);
                 for _ in 0..6 {
                     let m = (a + b) * 0.5;
-                    let m_land = outside && self.scene.height_at(m.x, m.y).is_some_and(|h| h > m.z);
-                    if m_land || !self.collision.sight_clear(a, m) {
+                    if under(self, m) || !self.collision.sight_clear(a, m) {
                         b = m;
                     } else {
                         a = m;
                     }
                 }
-                return Some((a, land));
+                return Some(a);
             }
             prev = p;
         }
         None
     }
 
+    /// The water's surface over the point, in the Mojave (where the water is cooked).
+    fn water_surface(&self, p: Vec3) -> Option<f32> {
+        self.water.as_ref().filter(|_| self.inside.is_none() && self.world == WASTELAND_NV).and_then(|w| w.surface_at(p.x, p.y))
+    }
+
+    /// The impact material where a shot met the world: water at its surface, dirt on the
+    /// land outside, else stone. The cooked collision carries no Havok material, so wood,
+    /// metal and glass are not told apart yet [NVForever fx.rs IMPACT_MATERIALS].
+    fn surface_material(&self, at: Vec3) -> &'static str {
+        if self.water_surface(at).is_some_and(|h| at.z <= h + 8.0) {
+            "water"
+        } else if self.inside.is_none() && self.scene.height_at(at.x, at.y).is_some_and(|g| (at.z - g).abs() < 24.0) {
+            "dirt"
+        } else {
+            "stone"
+        }
+    }
+
     /// An impact of the weapon's on material `mat` at `at` (its texture read on first use).
     fn add_impact(&mut self, mat: &str, at: Vec3) {
-        let Some((tex, life)) = self.gun.def.impacts.get(mat).cloned() else { return };
+        // Its sound (the IPCT's), once for the pellets of one shot; not on flesh, which has
+        // the hit's own sound.
+        if mat != "organic" && self.seconds - self.impact_heard > 0.05 {
+            if let Some((min, max, files)) = self.gun.def.impact_sounds.get(mat).cloned() {
+                self.impact_heard = self.seconds;
+                crate::info!("Impact: {mat} at ({:.0}, {:.0}, {:.0}), its sound", at.x, at.y, at.z);
+                let forward = Vec3::new(self.yaw.cos() * self.pitch.cos(), self.yaw.sin() * self.pitch.cos(), self.pitch.sin());
+                self.sound.effect_at(&files, at, min, max.max(min + 1.0), self.eye, forward, nvv_game::sound::CREATURE_GAIN);
+            }
+        }
+        let Some((tex, life)) = self.gun.def.impacts.get(mat).cloned().filter(|(t, _)| t != "-") else { return };
         let id = match self.impact_tex.get(&tex) {
             Some(t) => *t,
             None => {
@@ -12144,7 +12174,9 @@ impl World {
         } else {
             crate::info!("FireWeapon: {from:08X} fires {name}");
             if wall < RANGE {
-                self.add_impact("dirt", origin + dir * (wall - 4.0));
+                let at = origin + dir * (wall - 4.0);
+                let mat = self.surface_material(at);
+                self.add_impact(mat, at);
             }
         }
     }
@@ -12864,7 +12896,7 @@ impl World {
         }
         drop(view);
         let running = self.game.running();
-        let mut world_impacts: Vec<(Vec3, bool)> = Vec::new();
+        let mut world_impacts: Vec<Vec3> = Vec::new();
         let mut struck_flesh: Vec<Vec3> = Vec::new();
         for (k, before, e) in &events {
             if let ProjEvent::Hit { actor, point, normal, .. } = e {
@@ -12898,7 +12930,7 @@ impl World {
                             struck_flesh.push(at);
                         }
                         Some(_) => struck_flesh.push(at),
-                        None => world_impacts.push((at + Vec3::from(*normal) * 2.0, outside)),
+                        None => world_impacts.push(at + Vec3::from(*normal) * 2.0),
                     }
                     continue;
                 }
@@ -12919,7 +12951,7 @@ impl World {
                         self.combat.queued_parts.push((damage, nvv_game::combat::PartHit { actor: i, part, mult, sneak, unaware, vats: false, projectiles: n, landed: 1, source: None }));
                         struck_flesh.push(at);
                     }
-                    None => world_impacts.push((at + Vec3::from(*normal) * 2.0, outside)),
+                    None => world_impacts.push(at + Vec3::from(*normal) * 2.0),
                 }
             }
         }
@@ -13078,8 +13110,9 @@ impl World {
         for at in struck_flesh {
             self.add_impact("organic", at);
         }
-        for (at, land) in world_impacts {
-            self.add_impact(if land { "dirt" } else { "stone" }, at);
+        for at in world_impacts {
+            let mat = self.surface_material(at);
+            self.add_impact(mat, at);
         }
     }
 
@@ -13117,8 +13150,9 @@ impl World {
             match miss {
                 None => self.add_impact("organic", at),
                 Some(d) => {
-                    if let Some((p, land)) = self.ray_hit(at, d, 3000.0) {
-                        self.add_impact(if land { "dirt" } else { "stone" }, p - d * 4.0);
+                    if let Some(p) = self.ray_hit(at, d, 3000.0) {
+                        let mat = self.surface_material(p);
+                        self.add_impact(mat, p - d * 4.0);
                     }
                 }
             }
