@@ -221,7 +221,7 @@ pub fn setting(english: &str) -> Option<&'static str> {
 
 /// New Vitas's own words that no setting of the game holds (its extra options, hints and
 /// notices), in Russian: the copy's language is known from its settings (`Ui::own`).
-pub const RUSSIAN: [(&str, &str); 77] = [
+pub const RUSSIAN: [(&str, &str); 83] = [
     ("CREDITS", "Авторы"),
     ("MODS", "Моды"),
     ("IMPORT", "Импорт"),
@@ -231,6 +231,12 @@ pub const RUSSIAN: [(&str, &str); 77] = [
     ("Gyro Aiming", "Прицел гироскопом"),
     ("360 Movement", "Движение на 360"),
     ("DualShock 4 Controller", "Геймпад DualShock 4"),
+    ("CROSS Button", "Кнопка CROSS"),
+    ("CIRCLE Button", "Кнопка CIRCLE"),
+    ("SQUARE Button", "Кнопка SQUARE"),
+    ("TRIANGLE Button", "Кнопка TRIANGLE"),
+    ("L Button", "Кнопка L"),
+    ("R Button", "Кнопка R"),
     ("Very Easy", "Очень легкий"),
     ("Easy", "Легкий"),
     ("Hard", "Тяжелый"),
