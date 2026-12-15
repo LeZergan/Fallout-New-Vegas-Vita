@@ -26,11 +26,15 @@ const SEE_THROUGH_LAYER: u8 = 26;
 
 type Tri = [[f32; 3]; 3];
 
+/// A triangle and its Havok material code (`CollisionFile::materials`; NVForever
+/// fnv-collide nif.rs: per packed sub-part, or the convex shape's own).
+type MatTri = (Tri, u8);
+
 /// A model's static collision in model space: the solid triangles and the see-through ones.
 #[derive(Debug, Default)]
 pub struct ModelTris {
-    pub solid: Vec<Tri>,
-    pub see_through: Vec<Tri>,
+    pub solid: Vec<MatTri>,
+    pub see_through: Vec<MatTri>,
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -38,7 +42,7 @@ fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 
 /// Triangles of a convex point set (its hull).
-fn hull(points: &[[f32; 3]], iso: &Iso, out: &mut Vec<Tri>) {
+fn hull(points: &[[f32; 3]], iso: &Iso, mat: u8, out: &mut Vec<MatTri>) {
     if points.len() < 4 {
         return;
     }
@@ -49,7 +53,7 @@ fn hull(points: &[[f32; 3]], iso: &Iso, out: &mut Vec<Tri>) {
             let q = v[i as usize];
             iso.apply([q.x, q.y, q.z])
         };
-        out.push([p(t[0]), p(t[1]), p(t[2])]);
+        out.push(([p(t[0]), p(t[1]), p(t[2])], mat));
     }
 }
 
@@ -64,42 +68,43 @@ fn ball(c: [f32; 3], r: f32, out: &mut Vec<[f32; 3]>) {
     }
 }
 
-fn shape_tris(shape: &Shape, iso: &Iso, out: &mut Vec<Tri>) {
+/// A shape's triangles; `mat` is the body's convex material, a mesh has its own.
+fn shape_tris(shape: &Shape, iso: &Iso, mat: u8, out: &mut Vec<MatTri>) {
     match shape {
         Shape::Box { half_extents: h } => {
             let mut pts = Vec::with_capacity(8);
             for k in 0..8 {
                 pts.push([if k & 1 == 0 { -h[0] } else { h[0] }, if k & 2 == 0 { -h[1] } else { h[1] }, if k & 4 == 0 { -h[2] } else { h[2] }]);
             }
-            hull(&pts, iso, out);
+            hull(&pts, iso, mat, out);
         }
         Shape::Sphere { radius } => {
             let mut pts = Vec::new();
             ball([0.0; 3], *radius, &mut pts);
-            hull(&pts, iso, out);
+            hull(&pts, iso, mat, out);
         }
         Shape::Capsule { a, b, radius } => {
             let mut pts = Vec::new();
             ball(*a, *radius, &mut pts);
             ball(*b, *radius, &mut pts);
-            hull(&pts, iso, out);
+            hull(&pts, iso, mat, out);
         }
-        Shape::ConvexHull { points } => hull(points, iso, out),
-        Shape::TriMesh { vertices, triangles, .. } => {
-            for t in triangles {
+        Shape::ConvexHull { points } => hull(points, iso, mat, out),
+        Shape::TriMesh { vertices, triangles, materials } => {
+            for (i, t) in triangles.iter().enumerate() {
                 let (Some(a), Some(b), Some(c)) = (vertices.get(t[0] as usize), vertices.get(t[1] as usize), vertices.get(t[2] as usize)) else { continue };
                 let tri = [iso.apply(*a), iso.apply(*b), iso.apply(*c)];
                 // Degenerate triangles carry no surface.
                 let (u, v) = (sub(tri[1], tri[0]), sub(tri[2], tri[0]));
                 let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
                 if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] > 1e-6 {
-                    out.push(tri);
+                    out.push((tri, material_code(materials.get(i).copied())));
                 }
             }
         }
         Shape::Compound { children } => {
             for (ciso, c) in children {
-                shape_tris(c, &iso.compose(ciso), out);
+                shape_tris(c, &iso.compose(ciso), mat, out);
             }
         }
     }
@@ -111,9 +116,14 @@ fn shape_tris(shape: &Shape, iso: &Iso, out: &mut Vec<Tri>) {
 pub fn body_triangles(o: &fnv_collide::shape::CollisionObject) -> Vec<Tri> {
     let mut out = Vec::new();
     if o.motion != Motion::Dynamic && !SKIP_LAYERS.contains(&o.layer) {
-        shape_tris(&o.shape, &o.body_transform, &mut out);
+        shape_tris(&o.shape, &o.body_transform, material_code(o.material), &mut out);
     }
-    out
+    out.into_iter().map(|t| t.0).collect()
+}
+
+/// A Havok material code as stored (0, stone, when there is none).
+fn material_code(m: Option<u32>) -> u8 {
+    m.unwrap_or(0).min(255) as u8
 }
 
 /// What [`Cooker::cook_collision_cell`] and friends wrote.
@@ -149,7 +159,7 @@ impl<'a> Cooker<'a> {
             let mut out = ModelTris::default();
             for o in objects.iter().filter(|o| o.motion != Motion::Dynamic && !SKIP_LAYERS.contains(&o.layer)) {
                 let to = if o.layer == SEE_THROUGH_LAYER { &mut out.see_through } else { &mut out.solid };
-                shape_tris(&o.shape, &o.node_transform.compose(&o.body_transform), to);
+                shape_tris(&o.shape, &o.node_transform.compose(&o.body_transform), material_code(o.material), to);
             }
             (!out.solid.is_empty() || !out.see_through.is_empty()).then(|| Arc::new(out))
         });
@@ -197,8 +207,8 @@ impl<'a> Cooker<'a> {
     /// Collision of placed references, relative to `origin`: the solid triangles first, then
     /// the see-through ones.
     fn collision_of(&mut self, placements: &[Placement], origin: [f32; 3]) -> CollisionFile {
-        let mut out = Vec::new();
-        let mut clear = Vec::new();
+        let mut out: Vec<MatTri> = Vec::new();
+        let mut clear: Vec<MatTri> = Vec::new();
         for p in placements {
             if p.initially_disabled() || p.primitive || self.is_toggled(p) || self.animated.contains(&p.form_id) {
                 continue;
@@ -209,12 +219,13 @@ impl<'a> Cooker<'a> {
             }
             let Some(tris) = self.model_collision(&path) else { continue };
             let xf = Xform::of(p);
-            out.extend(tris.solid.iter().map(|t| t.map(|v| sub(xf.point(v), origin))));
-            clear.extend(tris.see_through.iter().map(|t| t.map(|v| sub(xf.point(v), origin))));
+            out.extend(tris.solid.iter().map(|(t, m)| (t.map(|v| sub(xf.point(v), origin)), *m)));
+            clear.extend(tris.see_through.iter().map(|(t, m)| (t.map(|v| sub(xf.point(v), origin)), *m)));
         }
         let see_through = clear.len() as u32;
         out.extend(clear);
-        CollisionFile { origin, triangles: out, see_through }
+        let (triangles, materials) = out.into_iter().unzip();
+        CollisionFile { origin, triangles, see_through, materials }
     }
 
     /// Writes a cell's collision file (persistent references included).

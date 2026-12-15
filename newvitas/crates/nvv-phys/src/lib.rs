@@ -18,6 +18,8 @@ pub struct Mesh {
     tris: Vec<[Vec3; 3]>,
     /// Triangles from this index on are see-through (`CollisionFile::see_through`).
     solid: u32,
+    /// Each triangle's Havok material code (`CollisionFile::materials`), or none.
+    mats: Vec<u8>,
     buckets: HashMap<(i32, i32), Vec<u32>>,
 }
 
@@ -41,7 +43,25 @@ impl Mesh {
             }
         }
         let solid = tris.len().saturating_sub(f.see_through as usize) as u32;
-        Mesh { tris, solid, buckets }
+        let mats = if f.materials.len() == tris.len() { f.materials.clone() } else { Vec::new() };
+        Mesh { tris, solid, mats, buckets }
+    }
+
+    /// The material code and distance of the solid triangle nearest `p`, within `reach`.
+    fn nearest_material(&self, p: Vec3, reach: f32) -> Option<(f32, u8)> {
+        if self.mats.is_empty() {
+            return None;
+        }
+        let b = self.buckets.get(&((p.x / BUCKET).floor() as i32, (p.y / BUCKET).floor() as i32))?;
+        let mut best: Option<(f32, u8)> = None;
+        for &i in b.iter().filter(|&&i| i < self.solid) {
+            let t = self.tris[i as usize];
+            let d = closest_on_triangle(p, t[0], t[1], t[2]).distance(p);
+            if d <= reach && best.is_none_or(|x| d < x.0) {
+                best = Some((d, self.mats[i as usize]));
+            }
+        }
+        best
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -261,6 +281,13 @@ impl CollisionWorld {
         let out = t.clone();
         self.scratch = t;
         out
+    }
+
+    /// The Havok material code of the loaded solid surface nearest `p` within `reach` (what
+    /// a shot struck there), none in an older cook's collision or off the collision (the
+    /// landscape, the caller's).
+    pub fn material_at(&self, p: Vec3, reach: f32) -> Option<u8> {
+        self.cells.values().flatten().filter_map(|m| m.nearest_material(p, reach)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
     }
 
     fn gather(&mut self, lo: Vec3, hi: Vec3) -> Vec<[Vec3; 3]> {
@@ -773,6 +800,7 @@ mod tests {
                 [[100.0, -500.0, 0.0], [100.0, 500.0, 300.0], [100.0, -500.0, 300.0]],
             ],
             see_through: 0,
+            materials: vec![0, 0, 9, 9],
         };
         let mut w = CollisionWorld::new(Path::new("."), Space::Interior(1));
         w.cells.insert((0, 0), Some(Arc::new(Mesh::from_file(&f))));
@@ -793,6 +821,15 @@ mod tests {
     }
 
     #[test]
+    fn a_shot_strikes_the_material_of_the_surface_it_meets() {
+        let w = floor_world();
+        // On the floor (stone), on the wall (wood), and in the air above both.
+        assert_eq!(w.material_at(Vec3::new(-200.0, 0.0, 1.0), 8.0), Some(0));
+        assert_eq!(w.material_at(Vec3::new(98.0, 0.0, 150.0), 8.0), Some(9));
+        assert_eq!(w.material_at(Vec3::new(-200.0, 0.0, 100.0), 8.0), None);
+    }
+
+    #[test]
     fn a_chain_link_fence_stops_the_player_but_not_a_shot() {
         let f = CollisionFile {
             origin: [0.0; 3],
@@ -804,6 +841,7 @@ mod tests {
                 [[100.0, -500.0, 0.0], [100.0, 500.0, 300.0], [100.0, -500.0, 300.0]],
             ],
             see_through: 2,
+            materials: Vec::new(),
         };
         let mut w = CollisionWorld::new(Path::new("."), Space::Interior(1));
         w.cells.insert((0, 0), Some(Arc::new(Mesh::from_file(&f))));
@@ -870,7 +908,7 @@ mod tests {
             tris.push([[x0, -200.0, z - 15.0], [x0, 200.0, z], [x0, -200.0, z]]);
         }
         let mut w = CollisionWorld::new(Path::new("."), Space::Interior(1));
-        w.cells.insert((0, 0), Some(Arc::new(Mesh::from_file(&CollisionFile { origin: [0.0; 3], triangles: tris, see_through: 0 }))));
+        w.cells.insert((0, 0), Some(Arc::new(Mesh::from_file(&CollisionFile { origin: [0.0; 3], triangles: tris, see_through: 0, materials: Vec::new() }))));
         let mut c = Character::new(Vec3::new(0.0, 0.0, 1.0));
         let none = |_: f32, _: f32| None;
         for _ in 0..90 {

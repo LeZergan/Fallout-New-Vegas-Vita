@@ -14,6 +14,10 @@ pub struct CollisionFile {
     /// How many of the last triangles are see-through: solid to bodies, passed by shots
     /// and sight (Havok's TRANSPARENT_SMALL layer: chain-link fences, grating).
     pub see_through: u32,
+    /// Each triangle's Havok material code (nif.xml `Fallout3HavokMaterial`, 0 to 127:
+    /// stone, wood, metal, glass...), what a shot strikes; empty in files before NVX4
+    /// (2026-12-16).
+    pub materials: Vec<u8>,
 }
 
 /// A cell's collision file.
@@ -28,7 +32,8 @@ pub fn interior_path(dir: &std::path::Path, cell: u32) -> std::path::PathBuf {
 
 impl CollisionFile {
     pub fn to_packed(&self) -> Vec<u8> {
-        let mut w = b"NVX3".to_vec();
+        let with_materials = self.materials.len() == self.triangles.len() && !self.triangles.is_empty();
+        let mut w = if with_materials { b"NVX4".to_vec() } else { b"NVX3".to_vec() };
         for v in self.origin {
             w.extend_from_slice(&v.to_le_bytes());
         }
@@ -53,14 +58,17 @@ impl CollisionFile {
         for k in 0..4 {
             w.extend(back.iter().skip(k).step_by(4));
         }
+        if with_materials {
+            w.extend_from_slice(&self.materials);
+        }
         crate::codec::pack_runs(&w, &runs)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> io::Result<CollisionFile> {
         let raw = crate::unpack(bytes)?;
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "collision file");
-        if raw.len() >= 28 && &raw[..4] == b"NVX3" {
-            return CollisionFile::indexed(&raw).ok_or_else(bad);
+        if raw.len() >= 28 && (&raw[..4] == b"NVX3" || &raw[..4] == b"NVX4") {
+            return CollisionFile::indexed(&raw, &raw[..4] == b"NVX4").ok_or_else(bad);
         }
         // NVX1 (before 2026-12-02) has no see-through count; both hold each corner in full.
         let v2 = raw.len() >= 24 && &raw[..4] == b"NVX2";
@@ -81,16 +89,17 @@ impl CollisionFile {
                 [[f(o), f(o + 4), f(o + 8)], [f(o + 12), f(o + 16), f(o + 20)], [f(o + 24), f(o + 28), f(o + 32)]]
             })
             .collect();
-        Ok(CollisionFile { origin, triangles, see_through })
+        Ok(CollisionFile { origin, triangles, see_through, materials: Vec::new() })
     }
 
-    fn indexed(raw: &[u8]) -> Option<CollisionFile> {
+    fn indexed(raw: &[u8], with_materials: bool) -> Option<CollisionFile> {
         let u = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
         let f = |o: usize| f32::from_bits(u(o));
         let (n, see_through, corners) = (u(16) as usize, u(20), u(24) as usize);
         let (points, back) = raw[28..].split_at_checked(corners.checked_mul(12)?)?;
         let m = n.checked_mul(3)?;
-        if see_through as usize > n || back.len() != m.checked_mul(4)? {
+        let (back, materials) = back.split_at_checked(m.checked_mul(4)?)?;
+        if see_through as usize > n || materials.len() != if with_materials { n } else { 0 } {
             return None;
         }
         let point = |i: usize| -> [f32; 3] { std::array::from_fn(|k| f32::from_le_bytes(points[i * 12 + k * 4..i * 12 + k * 4 + 4].try_into().unwrap())) };
@@ -111,7 +120,7 @@ impl CollisionFile {
             }
             triangles.push(tri);
         }
-        Some(CollisionFile { origin: [f(4), f(8), f(12)], triangles, see_through })
+        Some(CollisionFile { origin: [f(4), f(8), f(12)], triangles, see_through, materials: materials.to_vec() })
     }
 }
 
@@ -122,7 +131,10 @@ mod tests {
     #[test]
     fn round_trip() {
         let t = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-        let c = CollisionFile { origin: [1.0, 2.0, 3.0], triangles: vec![t, t], see_through: 1 };
+        let c = CollisionFile { origin: [1.0, 2.0, 3.0], triangles: vec![t, t], see_through: 1, materials: Vec::new() };
+        assert_eq!(CollisionFile::from_bytes(&c.to_packed()).unwrap(), c);
+        // With a material each (NVX4): wood and metal.
+        let c = CollisionFile { materials: vec![9, 5], ..c };
         assert_eq!(CollisionFile::from_bytes(&c.to_packed()).unwrap(), c);
     }
 }

@@ -526,7 +526,9 @@ enum Source {
 pub type Convert<'a> = &'a (dyn Fn(u64, &[u8]) -> Option<Vec<u8>> + Sync);
 
 /// Packs `loose_files` (key, path, length) and what the pack has already, in `order` (the rest
-/// after it, as it lay), each stored as `convert` makes it.
+/// after it, as it lay), each stored as `convert` makes it. A loose file that replaces one of
+/// the pack's takes its place, when the pack keeps files it does not replace: a recook of one
+/// kind (the collision alone) keeps each beside its place's other files.
 pub(crate) fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files: Vec<(u64, PathBuf, u64)>, clean_loose: bool, order: &HashMap<u64, u32>, convert: Option<Convert>) -> io::Result<Made> {
     let out = out.to_path_buf();
     loose_files.sort_by_key(|f| f.0);
@@ -543,7 +545,9 @@ pub(crate) fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files
         }
     }
     let lay: HashMap<u64, usize> = old_pack.iter().flat_map(|p| p.in_order()).enumerate().map(|(i, e)| (e.key, i)).collect();
-    items.sort_by_key(|(k, _)| (order.get(k).copied().unwrap_or(u32::MAX), lay.get(k).copied().unwrap_or(usize::MAX), *k));
+    let partial = old_pack.as_ref().is_some_and(|p| p.entries.iter().any(|e| !loose_keys.contains_key(&e.key)));
+    let first = |k: &u64| if partial && lay.contains_key(k) { u32::MAX } else { order.get(k).copied().unwrap_or(u32::MAX) };
+    items.sort_by_key(|(k, _)| (first(k), lay.get(k).copied().unwrap_or(usize::MAX), *k));
 
     let mut made = Made { textures: items.len(), ..Made::default() };
     let mut entries: Vec<Entry> = Vec::with_capacity(items.len());

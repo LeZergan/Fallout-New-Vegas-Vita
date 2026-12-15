@@ -155,6 +155,18 @@ fn main() {
             .map(|d| d.interiors.iter().map(|i| i.cell).collect())
             .unwrap_or_default();
         cooker.fan_out(&ids, |c, &id| c.cook_collision_interior(id)).expect("cook interior collision");
+        if only_collision {
+            // The other worldspaces' cooked cells too (Freeside, the Strip...).
+            let others: Vec<u32> = nvv_cooked::worlds::load(&out).iter().map(|w| w.id).filter(|w| *w != world).collect();
+            let cells = cooked_cells(&cooker, &out, &others);
+            cooker
+                .fan_out(&cells, |c, &(w, (x, y))| {
+                    let Some(cell) = c.store.exterior_cell(w, x, y) else { return Ok(()) };
+                    let scene = c.store.load_scene_cell(cell)?;
+                    c.cook_collision_cell(w, &scene)
+                })
+                .expect("cook the other worlds' collision");
+        }
         let c = &cooker.collision_stats;
         println!(
             "collision: {} files, {} triangles, {:.1} MiB, {} models with collision, in {:.1} s",

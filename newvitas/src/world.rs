@@ -11986,12 +11986,16 @@ impl World {
         self.water.as_ref().filter(|_| self.inside.is_none() && self.world == WASTELAND_NV).and_then(|w| w.surface_at(p.x, p.y))
     }
 
-    /// The impact material where a shot met the world: water at its surface, dirt on the
-    /// land outside, else stone. The cooked collision carries no Havok material, so wood,
-    /// metal and glass are not told apart yet [NVForever fx.rs IMPACT_MATERIALS].
+    /// The impact material where a shot met the world: water at its surface, the struck
+    /// collision triangle's material (wood, metal, glass...), dirt on the land outside, else
+    /// stone (an older cook's collision has no materials) [NVForever fx.rs IMPACT_MATERIALS].
     fn surface_material(&self, at: Vec3) -> &'static str {
         if self.water_surface(at).is_some_and(|h| at.z <= h + 8.0) {
             "water"
+        } else if let Some(code) = self.collision.material_at(at, 8.0) {
+            // The struck triangle's Havok material (the cooked collision's), as NVForever's
+            // fnv-combat fx.rs `impact_material`.
+            fnv_combat::fx::impact_material(Some(u32::from(code)))
         } else if self.inside.is_none() && self.scene.height_at(at.x, at.y).is_some_and(|g| (at.z - g).abs() < 24.0) {
             "dirt"
         } else {

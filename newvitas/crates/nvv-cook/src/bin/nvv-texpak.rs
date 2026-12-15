@@ -9,21 +9,39 @@
 //! The actor models get their levels of detail here (`nvv_cook::people`), those packed before
 //! too: `--people` does only that, which brings an older cook up to date in about a minute.
 //!
-//! Usage: nvv-texpak [--keep-loose] [--people] <cooked dir>
+//! `--world-only` packs the world files alone (a recook of the collision, `nvv-cook
+//! --only-collision`, into a cook whose textures are packed already).
+//!
+//! Usage: nvv-texpak [--keep-loose] [--people] [--world-only] <cooked dir>
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let keep_loose = args.iter().any(|a| a == "--keep-loose");
     let Some(dir) = args.iter().find(|a| !a.starts_with('-')) else {
-        eprintln!("usage: nvv-texpak [--keep-loose] [--people] <cooked dir>");
+        eprintln!("usage: nvv-texpak [--keep-loose] [--people] [--world-only] <cooked dir>");
         std::process::exit(2);
     };
     let cooked = std::path::Path::new(dir);
     let clean_loose = !keep_loose;
+    if args.iter().any(|a| a == "--world-only") {
+        world_only(cooked, clean_loose);
+        return;
+    }
     if !args.iter().any(|a| a == "--people") {
         world_and_textures(cooked, clean_loose);
     }
     people(cooked, clean_loose);
+}
+
+fn world_only(cooked: &std::path::Path, clean_loose: bool) {
+    let t = std::time::Instant::now();
+    match nvv_cooked::worldpak::write(cooked, clean_loose) {
+        Ok(m) => println!("world: {} files, {:.1} MiB in {} parts ({} written), in {:.1} s", m.textures, m.bytes as f64 / 1048576.0, m.parts, m.written, t.elapsed().as_secs_f32()),
+        Err(e) => {
+            eprintln!("nvv-texpak: world: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn world_and_textures(cooked: &std::path::Path, clean_loose: bool) {
