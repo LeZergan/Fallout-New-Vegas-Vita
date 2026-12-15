@@ -80,26 +80,193 @@ fn set_tilt(layer: &mut HashMap<usize, (String, f32, f32)>, tilted: &mut HashMap
     }
 }
 
+/// The body part a shot along `d` from `eye` strikes on an actor posed at `at` (its bones'
+/// world positions; `parents`, `names` its skeleton), of size `size` (its largest side):
+/// the part whose capsule chain the line passes nearest within the chain's radius, by
+/// share of that radius. As NVForever's hit volumes (nvf-play hitvol.rs, `limb_radius`;
+/// nvforever limbs.rs `part_chains`): a part is its own bones, from its node to the
+/// farthest of them, the one leading to another part when there is one (the torso's spine
+/// toward the neck); a capsule's radius is a share of the actor's size by kind of limb.
+pub fn part_struck(parents: &[Option<usize>], names: &[String], at: &[Vec3], parts: &[crate::vats::Part], size: f32, eye: Vec3, d: Vec3) -> Option<usize> {
+    let chains = part_chains(parents, names, at, parts);
+    let mut best: Option<(f32, usize)> = None;
+    for (k, chain) in chains.iter().enumerate() {
+        let r = limb_share(parents, names, parts, k) * size;
+        let r = r.max(2.0);
+        let pts: Vec<Vec3> = chain.iter().map(|&b| at[b]).collect();
+        let segs: Vec<(Vec3, Vec3)> = if pts.len() == 1 { vec![(pts[0], pts[0])] } else { pts.windows(2).map(|w| (w[0], w[1])).collect() };
+        for (a, b) in segs {
+            let (off, along) = ray_segment(eye, d, a, b);
+            if along > 0.0 && off < r && best.is_none_or(|x| off / r < x.0) {
+                best = Some((off / r, k));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// The share of an actor's size its part `k`'s capsules have as radius (NVForever nvf-play
+/// hitvol.rs `limb_radius` [design there]): head 0.065, torso 0.10, arm 0.042, leg 0.058,
+/// else 0.05. The torso is the part other parts hang from; arms and legs by their bones.
+fn limb_share(parents: &[Option<usize>], names: &[String], parts: &[crate::vats::Part], k: usize) -> f32 {
+    let p = &parts[k];
+    if p.head {
+        return 0.065;
+    }
+    let holds_another = parts.iter().enumerate().any(|(j, o)| j != k && is_ancestor(parents, p.bone, o.bone));
+    if holds_another {
+        return 0.10;
+    }
+    let n = names.get(p.bone).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    if ["thigh", "calf", "leg", "foot"].iter().any(|w| n.contains(w)) {
+        0.058
+    } else if ["arm", "clavicle", "hand", "forearm"].iter().any(|w| n.contains(w)) {
+        0.042
+    } else {
+        0.05
+    }
+}
+
+fn is_ancestor(parents: &[Option<usize>], a: usize, mut b: usize) -> bool {
+    while let Some(p) = parents.get(b).copied().flatten() {
+        if p == a {
+            return true;
+        }
+        b = p;
+    }
+    false
+}
+
+/// Each part's chain of bones (NVForever nvforever limbs.rs `part_chains`): from the part's
+/// node along its own bones (its subtree without other parts' subtrees) to the farthest
+/// of them, among those that lead on to another part when there are such; not from the
+/// root or the accumulation node, which stand at the feet.
+fn part_chains(parents: &[Option<usize>], names: &[String], at: &[Vec3], parts: &[crate::vats::Part]) -> Vec<Vec<usize>> {
+    let nodes: Vec<usize> = parts.iter().map(|p| p.bone).collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); parents.len()];
+    for (i, p) in parents.iter().enumerate() {
+        if let Some(p) = p.filter(|&p| p < parents.len()) {
+            children[p].push(i);
+        }
+    }
+    let is_bone = |i: usize| names[i].to_ascii_lowercase().starts_with("bip01");
+    nodes
+        .iter()
+        .map(|&n| {
+            if n >= parents.len() {
+                return Vec::new();
+            }
+            let mut own = Vec::new();
+            let mut stack = vec![n];
+            while let Some(i) = stack.pop() {
+                own.push(i);
+                stack.extend(children[i].iter().copied().filter(|c| !nodes.contains(c)));
+            }
+            let others: Vec<usize> = nodes.iter().copied().filter(|&o| o != n && o < parents.len() && is_ancestor(parents, n, o)).collect();
+            let connecting: Vec<usize> = own.iter().copied().filter(|&i| i != n && others.iter().any(|&o| is_ancestor(parents, i, o))).collect();
+            let candidates: Vec<usize> = if connecting.is_empty() { own.iter().copied().filter(|&i| i != n && is_bone(i)).collect() } else { connecting };
+            let end = candidates.into_iter().max_by(|&a, &b| at[a].distance(at[n]).total_cmp(&at[b].distance(at[n])));
+            let mut path = Vec::new();
+            if let Some(mut i) = end {
+                while i != n {
+                    path.push(i);
+                    match parents[i] {
+                        Some(p) => i = p,
+                        None => break,
+                    }
+                }
+            }
+            path.push(n);
+            path.reverse();
+            let root_like = |i: usize| parents[i].is_none_or(|p| parents[p].is_none()) || names[i].to_ascii_lowercase().contains("nonaccum");
+            while path.len() > 1 && root_like(path[0]) {
+                path.remove(0);
+            }
+            path
+        })
+        .collect()
+}
+
+/// The least distance between the line from `eye` along unit `d` and the segment `a`-`b`,
+/// and how far along the line that is.
+fn ray_segment(eye: Vec3, d: Vec3, a: Vec3, b: Vec3) -> (f32, f32) {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    // Sample the segment's nearest point by the closed form of two lines, clamped.
+    let w = a - eye;
+    let (bd, wd) = (ab.dot(d), w.dot(d));
+    let s = if len2 < 1e-6 {
+        0.0
+    } else {
+        let denom = len2 - bd * bd;
+        if denom.abs() < 1e-6 { 0.0 } else { ((bd * wd - ab.dot(w)) / denom).clamp(0.0, 1.0) }
+    };
+    let p = a + ab * s;
+    let t = (p - eye).dot(d);
+    ((p - (eye + d * t)).length(), t)
+}
+
 /// The player's body for traced shots: a standing cylinder this high and wide (a person's
 /// BBX half depth, 17.6) [design: the body's shape kept simple].
 const BODY_HEIGHT: f32 = 125.0;
 const BODY_RADIUS: f32 = 17.6;
 
+/// Bands of the player's standing body by which a shot's point picks the part it strikes:
+/// above this share of the height the head, below this the legs, and further to a side
+/// than this share of the radius an arm (NVForever nvf-play combat.rs
+/// `player_hit_condition` [hypothesis there: the original's choice was not measured]).
+const PLAYER_HEAD_HEIGHT: f32 = 0.86;
+const PLAYER_LEG_HEIGHT: f32 = 0.50;
+const PLAYER_ARM_RADIUS: f32 = 0.60;
+
+/// The limb condition of the part a shot at `point` strikes on the player standing at
+/// `feet`, facing `yaw` (radians from +x, counter-clockwise, as the view), on the traced-shot
+/// body above.
+pub fn player_hit_condition(point: Vec3, feet: Vec3, yaw: f32) -> u16 {
+    // The limb conditions (actor values 25-30: Perception, Endurance, Left/Right Attack,
+    // Left/Right Mobility Condition) [documented: GECK wiki Actor Value list].
+    const HEAD: u16 = 25;
+    const TORSO: u16 = 26;
+    const LEFT_ARM: u16 = 27;
+    const RIGHT_ARM: u16 = 28;
+    const LEFT_MOBILITY: u16 = 29;
+    const RIGHT_MOBILITY: u16 = 30;
+    let z = (point[2] - feet[2]).clamp(0.0, BODY_HEIGHT) / BODY_HEIGHT;
+    // Along the body's right: (sin yaw, -cos yaw).
+    let side = (point[0] - feet[0]) * yaw.sin() - (point[1] - feet[1]) * yaw.cos();
+    if z > PLAYER_HEAD_HEIGHT {
+        HEAD
+    } else if z < PLAYER_LEG_HEIGHT {
+        if side < 0.0 { LEFT_MOBILITY } else { RIGHT_MOBILITY }
+    } else if side.abs() > BODY_RADIUS * PLAYER_ARM_RADIUS {
+        if side < 0.0 { LEFT_ARM } else { RIGHT_ARM }
+    } else {
+        TORSO
+    }
+}
+
 /// Whether a shot from `muzzle` aimed at the chest of a body standing at `feet`, sent
 /// within a cone of `cone_deg` (half-angle) by the uniform numbers `u1`, `u2`, passes
 /// through that body.
+#[cfg(test)]
 fn shot_hits(muzzle: Vec3, feet: Vec3, cone_deg: f32, u1: f32, u2: f32) -> bool {
+    shot_point(muzzle, feet, cone_deg, u1, u2).is_some()
+}
+
+/// Where such a shot passes through the body (on its axis, for the part it strikes), or
+/// None when it misses.
+fn shot_point(muzzle: Vec3, feet: Vec3, cone_deg: f32, u1: f32, u2: f32) -> Option<Vec3> {
     let chest = feet + Vec3::Z * (BODY_HEIGHT * 0.6);
     let aim = chest - muzzle;
     if aim.length_squared() < 1.0 {
-        return true;
+        return Some(chest);
     }
     let d = Vec3::from(fnv_combat::spread::spread_dir(aim.normalize().to_array(), cone_deg.max(0.0), u1, u2));
     // Where the line comes nearest the body's axis, horizontally.
     let (o, dh) = ((muzzle - feet).truncate(), d.truncate());
     let t = if dh.length_squared() < 1e-6 { aim.length() } else { (-o.dot(dh) / dh.length_squared()).max(0.0) };
     let p = muzzle + d * t;
-    (p - feet).truncate().length() <= BODY_RADIUS && (feet.z..=feet.z + BODY_HEIGHT).contains(&p.z)
+    ((p - feet).truncate().length() <= BODY_RADIUS && (feet.z..=feet.z + BODY_HEIGHT).contains(&p.z)).then_some(p)
 }
 
 fn walk_around(state: &mut ActorState, way: Vec2, dt: f32, speed: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, sight: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
@@ -391,7 +558,8 @@ pub struct Events {
     pub dealt: Vec<(usize, f32, bool)>,
     pub bite_actors: Vec<(usize, Option<&'static str>)>,
     /// Gunmen's shots (actor, hit), for their sounds and the log.
-    pub npc_shots: Vec<(usize, bool, f32)>,
+    /// (gunman, hit, damage, where on the player's body it struck when traced).
+    pub npc_shots: Vec<(usize, bool, f32, Option<Vec3>)>,
     /// A contact or release key was reached by an armed NPC (actor slot, weapon).
     pub npc_attacks: Vec<(usize, u32, Attack)>,
     /// The player's hits by part, for the game's damage formula (`newvitas`
@@ -435,6 +603,13 @@ impl Combat {
         let (skel, bones) = actors.bones_world(i)?;
         let parts = self.parts.get(&skel)?;
         let d = dir.normalize_or_zero();
+        // Each part a chain of capsules along its own bones (NVForever's hit volumes).
+        if let Some((parents, names)) = actors.bone_tree(i).filter(|t| t.0.len() == bones.len()) {
+            let size = actors.bounds(i).map_or(128.0, |b| b.1 * 2.0);
+            let at: Vec<Vec3> = bones.iter().map(|m| m.w_axis.truncate()).collect();
+            let found = part_struck(&parents, &names, &at, parts, size, eye, d);
+            return found.map(|k| &parts[k]);
+        }
         let mut best: Option<(f32, &crate::vats::Part)> = None;
         for p in parts {
             let Some(m) = bones.get(p.bone) else { continue };
@@ -1185,11 +1360,13 @@ impl Combat {
                     // its shot: CombatProcedureAttackRanged::Update @fnv 0x009d0a30, TraceShot).
                     // Without a cone, the former roll.
                     let muzzle = s.pos + Vec3::Z * GUNMAN_EYE;
+                    let mut struck = None;
                     let hit = lost_for.is_none()
                         && match self.cones.get(&form).copied() {
                             Some(cone) => {
                                 let (u1, u2) = ((self.rng % 10_007) as f32 / 10_007.0, ((self.rng >> 20) % 10_009) as f32 / 10_009.0);
-                                shot_hits(muzzle, feet, cone, u1, u2)
+                                struck = shot_point(muzzle, feet, cone, u1, u2);
+                                struck.is_some()
                             }
                             None => (self.rng % 1000) as f32 / 1000.0 < crate::arms::hit_chance(g, dist),
                         };
@@ -1205,7 +1382,7 @@ impl Combat {
                             if hit {
                                 self.health -= dmg;
                             }
-                            ev.npc_shots.push((i, hit, if hit { dmg } else { 0.0 }));
+                            ev.npc_shots.push((i, hit, if hit { dmg } else { 0.0 }, struck));
                         }
                     }
                 }
@@ -1333,6 +1510,26 @@ mod attack_tests {
     fn traced_shots_hit_by_their_cone() {
         let (muzzle, feet) = (Vec3::new(0.0, 0.0, 110.0), Vec3::new(0.0, 1000.0, 0.0));
         assert!(shot_hits(muzzle, feet, 0.0, 0.3, 0.7));
+        // A shot at the shin is the leg's: the leg runs thigh, calf, foot.
+        let names: Vec<String> = ["Bip01", "Bip01 NonAccum", "Bip01 Pelvis", "Bip01 Spine", "Bip01 Neck", "Bip01 Head", "Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot"].iter().map(|s| s.to_string()).collect();
+        let parents = vec![None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(2), Some(6), Some(7)];
+        let at = [Vec3::ZERO, Vec3::ZERO, Vec3::new(0.0, 0.0, 70.0), Vec3::new(0.0, 0.0, 85.0), Vec3::new(0.0, 0.0, 110.0), Vec3::new(0.0, 0.0, 118.0), Vec3::new(8.0, 0.0, 68.0), Vec3::new(8.0, 0.0, 38.0), Vec3::new(8.0, 0.0, 6.0)];
+        let part = |bone: usize, head: bool, name: &str| crate::vats::Part { bone, mult: 1.0, head, name: name.into(), to_hit: 50.0, size: 1.0 };
+        let parts = [part(5, true, "Head"), part(2, false, "Torso"), part(6, false, "Right Leg")];
+        let from = |z: f32| part_struck(&parents, &names, &at, &parts, 128.0, Vec3::new(8.0, -300.0, z), Vec3::Y);
+        assert_eq!(from(25.0), Some(2), "shin");
+        assert_eq!(from(90.0), Some(1), "chest");
+        assert_eq!(part_struck(&parents, &names, &at, &parts, 128.0, Vec3::new(0.0, -300.0, 118.0), Vec3::Y), Some(0), "head");
+        assert_eq!(part_struck(&parents, &names, &at, &parts, 128.0, Vec3::new(60.0, -300.0, 25.0), Vec3::Y), None, "beside");
+        // A shot's point picks the player's part: facing +y (yaw 90 degrees) the right is +x.
+        let yaw = std::f32::consts::FRAC_PI_2;
+        let at = |x: f32, z: f32| player_hit_condition(Vec3::new(x, 0.0, z), Vec3::ZERO, yaw);
+        assert_eq!(at(0.0, 120.0), 25);
+        assert_eq!(at(0.0, 80.0), 26);
+        assert_eq!(at(-15.0, 80.0), 27);
+        assert_eq!(at(15.0, 80.0), 28);
+        assert_eq!(at(-5.0, 30.0), 29);
+        assert_eq!(at(5.0, 30.0), 30);
         let n = |cone: f32, at: Vec3| (0..400).filter(|k| shot_hits(muzzle, at, cone, (*k as f32 * 0.618).fract(), (*k as f32 * 0.414).fract())).count();
         assert_eq!(n(0.5, feet), 400);
         // A wide cone misses more often far off than near.

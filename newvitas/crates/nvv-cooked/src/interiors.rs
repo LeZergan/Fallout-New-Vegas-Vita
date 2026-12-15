@@ -58,6 +58,18 @@ pub struct Interior {
 /// Baked vertex colours hold the light sum divided by this (sums up to 2 survive in a byte).
 pub const LIGHT_BAKE_SCALE: f32 = 2.0;
 
+/// Interiors cooked though no door or script leads there: the masters' own test rooms, for
+/// scripted test runs (`arena` in the dev scripts). HDCombatTest (0x0013830C, FalloutNV.esm):
+/// a walled room of 1,300 by 1,000 units with a navmesh, one lamp, a start marker and two
+/// fighters left disabled, an NCR trooper (VHDTestTrooper01REF) and a legionary
+/// (VHDTestLegionary01REF).
+pub const TEST_INTERIORS: [u32; 1] = [0x0013_830C];
+
+/// Where `arena` puts the player in the first test room: its middle, facing +x (heading 90),
+/// the trooper
+/// 580 units ahead (4879, -21434) and the legionary 485 behind (3815, -21412).
+pub const ARENA_START: [f32; 3] = [4300.0, -21430.0, 33730.0];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Door {
     /// The door reference.

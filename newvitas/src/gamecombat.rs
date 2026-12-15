@@ -25,6 +25,9 @@ pub struct CombatData {
     pub rules: Rules,
     pub tuning: CombatTuning,
     pub forms: CombatForms,
+    /// Each actor base's body part data (BPTD), from `actors/gore_map.txt`; the BPTDs
+    /// themselves are `forms.body_parts` (`combat/body_parts.jsonl`).
+    pub body_map: std::collections::HashMap<u32, u32>,
 }
 
 static DATA: OnceLock<Option<CombatData>> = OnceLock::new();
@@ -302,10 +305,23 @@ impl CombatData {
         if let Ok(l) = lines_plain(&dir.join("form_lists.jsonl")) {
             forms.form_lists = l.into_iter().collect();
         }
+        // The body part data: which part a hit is on, its limb and its share of health
+        // (`part_info`); without them hits keep the names' old reading.
+        if let Ok(b) = lines_plain(&dir.join("body_parts.jsonl")) {
+            forms.body_parts = b.into_iter().collect();
+        }
+        let body_map = std::fs::read_to_string(dir.join("..").join("actors").join("gore_map.txt"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (b, p) = l.split_once(' ')?;
+                Some((u32::from_str_radix(b, 16).ok()?, u32::from_str_radix(p.trim(), 16).ok()?))
+            })
+            .collect();
         for s in &stale {
             crate::warn!("Combat rules: cooked before this build: {s} (re-cook: nvv-cooker --only weapons)");
         }
-        Ok(CombatData { rules, tuning, forms })
+        Ok(CombatData { rules, tuning, forms, body_map })
     }
 }
 
@@ -369,6 +385,63 @@ pub fn limb_condition(part: &str) -> Option<u16> {
     } else {
         return None;
     })
+}
+
+/// What a hit on a named body part is to the rules: the limb condition it lowers, the
+/// part's share of the actor's health that condition stands for (percent), whether it is a
+/// head, and its location as GetHitLocation numbers it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartInfo {
+    pub condition: Option<u16>,
+    pub health_percent: f64,
+    pub head: bool,
+    pub location: i32,
+}
+
+/// The part called `part` (as the cooked body part files name it: the BPTD part's name,
+/// `_` for spaces, in the install's language) of `target`'s body part data. Read from the
+/// part's own actor value, health percent and part type, so a translated install (the
+/// Russian names the parts "Левая нога") cripples as the English one; a name its data does
+/// not have (the player's "Torso", a creature without data) keeps the English reading with
+/// the whole health as the pool.
+// CombatFormulas::CalcTargetedLimbDamage (@fnv 0x00647a30, decomp staging/blk_00640000_od.cpp):
+// a part's damage is the hit's / (part health percent x 0.01 x max Health) x 100, and
+// Actor::HitMe (@fnv 0x0089a760, fallout/ai/actor.cpp) takes it off the part's limb actor
+// value; NVForever nvf-play combat.rs `limb_hit` (health_percent from the BPTD part).
+pub fn part_info(cd: &CombatData, g: &Game, target: FormId, part: &str) -> PartInfo {
+    let data = if target == FormId::PLAYER_REF {
+        human_parts(cd)
+    } else {
+        g.world.peek(target).and_then(|s| cd.body_map.get(&s.base.0)).and_then(|d| cd.forms.body_parts.get(&FormId(*d)))
+    };
+    part_info_in(data, part)
+}
+
+/// The body part data the player's limbs follow, in either view: the human skeleton's
+/// (NVForever nvf-play combat.rs `player_body_part`, `body_parts_for(PLAYER_BASE,
+/// HUMAN_SKELETON)`: the first BPTD on `characters\_male\skeleton.nif` but
+/// PlayerBodyPartData 0x1C).
+fn human_parts(cd: &CombatData) -> Option<&fnv_combat::data::BodyPartData> {
+    let id = cd.forms.body_parts_for(FormId(0x7), r"characters\_male\skeleton.nif")?;
+    cd.forms.body_parts.get(&id)
+}
+
+
+/// `part_info` with the actor's body part data at hand.
+fn part_info_in(data: Option<&fnv_combat::data::BodyPartData>, part: &str) -> PartInfo {
+    let found = data.and_then(|d| Some(&d.parts[nvv_game::gore::part_named(d, part)?]));
+    match found {
+        Some(p) => PartInfo {
+            condition: p.actor_value.as_deref().and_then(fnv_game::combat::limb_condition),
+            health_percent: p.health_percent as f64,
+            head: p.limb() == fnv_combat::data::Limb::Head,
+            location: p.location(),
+        },
+        None => {
+            let head = part.to_ascii_lowercase().contains("head");
+            PartInfo { condition: limb_condition(part), health_percent: 100.0, head, location: if head { 1 } else { 0 } }
+        }
+    }
 }
 
 /// The player's current movement, encumbrance, and crippled-limb state.
@@ -821,16 +894,17 @@ impl GameLayer {
         let att = attacker(g, &cd.rules, a_id, w, sneak, in_vats);
         let (ap, tp) = hit_perks(g, a_id, w_id, t_id);
         let (dt, dr) = target_armor(g, &cd.forms, t_id);
-        let head = part.to_ascii_lowercase().contains("head");
+        let pi = part_info(cd, g, t_id, part);
+        let head = pi.head;
         let h = HitInput { weapon: w, projectiles: projectiles.max(1), condition: item_condition(g, a_id, w_id), ammo_effects: &effects, part: HitPart { damage_mult: part_mult.max(0.0), head }, power: 1.0 };
         let tg = Target { dt, dr, unaware, ..Target::default() };
         let d = damage::hit(&cd.rules, &cd.tuning, &h, &att, &tg, &ap, &tp, roll);
         let (dealt_scaled, blocked, staggered) = incoming_block_outcome(&cd.tuning, d.dealt * scale, blocking, from_front, is_power);
-        let limb = limb_condition(part).map(|code| fnv_game::combat::LimbHit { condition: code, health_percent: 100.0, damage: d.limb_damage(w.limb_dmg_mult) as f64, points: false });
+        let limb = pi.condition.map(|code| fnv_game::combat::LimbHit { condition: code, health_percent: pi.health_percent, damage: d.limb_damage(w.limb_dmg_mult) as f64, points: false });
         let info = fnv_game::combat::HitInfo {
             attacker: Some(a_id),
             weapon: Some(w_id),
-            location: if head { 1 } else { 0 },
+            location: pi.location.max(0),
             critical: d.critical,
             blocking: blocked,
             sneak_attack: sneak,
@@ -1237,7 +1311,7 @@ impl GameLayer {
         let cd = data()?;
         let GameLayer::Running(g, ..) = self else { return None };
         let t = FormId(target);
-        let code = limb_condition(part);
+        let code = part_info(cd, g, t, part).condition;
         let part_crippled = code.is_some_and(|c| g.actor_value_now(t, c) <= 0.0);
         let torso_crippled = g.actor_value_now(t, 26) <= 0.0;
         if !fnv_combat::damage::staggers(&cd.tuning, crippled_now, part_crippled, torso_crippled, since_last) {
@@ -1251,6 +1325,26 @@ impl GameLayer {
             Some(30) => 5,
             _ => 0,
         })
+    }
+
+    /// The name of the part of the player a shot struck at `point` (`player_hit_condition`
+    /// in the human body part data), "Torso" when not known.
+    pub fn player_part_at(&self, point: Option<glam::Vec3>, feet: glam::Vec3, yaw: f32) -> String {
+        let (Some(p), Some(cd)) = (point, data()) else { return "Torso".into() };
+        let c = nvv_game::combat::player_hit_condition(p, feet, yaw);
+        human_parts(cd)
+            .and_then(|d| d.parts.iter().find(|bp| bp.actor_value.as_deref().and_then(fnv_game::combat::limb_condition) == Some(c)))
+            .and_then(|bp| bp.name.clone())
+            .unwrap_or_else(|| "Torso".into())
+    }
+
+    /// The limb condition a hit on `target`'s part `part` lowers (`part_info`).
+    pub fn part_condition(&self, target: u32, part: &str) -> Option<u16> {
+        let GameLayer::Running(g, ..) = self else { return limb_condition(part) };
+        match data() {
+            Some(cd) => part_info(cd, g, FormId(target), part).condition,
+            None => limb_condition(part),
+        }
     }
 
     pub fn cower(&mut self, r: u32, folder: &str) -> Option<String> {
@@ -1267,11 +1361,11 @@ impl GameLayer {
     /// [NVForever combat-rules.md; dismemberment.md §2]. The attacker's unarmed effect
     /// rides with it as on the player.
     pub fn rules_blow_on(&mut self, attacker_ref: u32, target: u32, raw: f32, part: &str) -> Option<HitResultView> {
-        let location = if part.to_ascii_lowercase().contains("head") { 1 } else { 0 };
-        let limb_code = limb_condition(part);
         let cd = data()?;
         let GameLayer::Running(g, ..) = self else { return None };
         let (a_id, t_id) = (FormId(attacker_ref), FormId(target));
+        let pi = part_info(cd, g, t_id, part);
+        let location = pi.location.max(0);
         if g.is_dead(t_id) {
             return None;
         }
@@ -1281,7 +1375,7 @@ impl GameLayer {
         let (dt, dr) = target_armor(g, &cd.forms, t_id);
         let through = (raw - dt) * (1.0 - dr.clamp(0.0, cd.rules.max_armor_rating) / 100.0);
         let dealt = through.max(raw * cd.tuning.dt_floor).max(0.0);
-        let limb = limb_code.map(|code| fnv_game::combat::LimbHit { condition: code, health_percent: 100.0, damage: dealt as f64, points: false });
+        let limb = pi.condition.map(|code| fnv_game::combat::LimbHit { condition: code, health_percent: pi.health_percent, damage: dealt as f64, points: false });
         let info = fnv_game::combat::HitInfo { attacker: Some(a_id), location, base_weapon_damage: raw as f64, limb, ..Default::default() };
         let r = g.hit(t_id, dealt as f64, info);
         if let (true, false, Some((code, _))) = (r.crippled, r.died, r.limb) {

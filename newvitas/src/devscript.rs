@@ -10,6 +10,7 @@
 //! press cross [seconds]   a button (0.1 s unless told), several joined with +
 //! stick lx ly rx ry secs  the sticks, 0..255
 //! go <world hex> x y z degrees          / in <interior hex> x y z degrees
+//! arena                   into the masters' test room HDCombatTest (no real world around)
 //! near <REF hex> distance the player that far from a placed actor, facing it
 //! hour h                  the time of day
 //! give <item hex>         one of it for the player (the Pip-Boy: 00015038)
@@ -127,6 +128,15 @@ impl Script {
                 let id = words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok());
                 if let (Some(w), Some(id)) = (world, id) {
                     w.dev_go(words[0] == "in", id, [num(2, 0.0), num(3, 0.0), num(4, 0.0)], num(5, 0.0));
+                }
+                true
+            }
+            // `arena`: into the first test room (`nvv_cooked::interiors::TEST_INTERIORS`), by its
+            // start marker facing the fighters; `run VHDTestTrooper01REF.enable` brings one.
+            "arena" => {
+                if let Some(w) = world {
+                    let room = nvv_cooked::interiors::TEST_INTERIORS[0];
+                    w.dev_go(true, room, nvv_cooked::interiors::ARENA_START, 90.0);
                 }
                 true
             }

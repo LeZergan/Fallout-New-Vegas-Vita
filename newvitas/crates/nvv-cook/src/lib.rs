@@ -1757,6 +1757,8 @@ impl<'a> Cooker<'a> {
 
         // After those with doors: where only scripts lead.
         queue.extend(self.script_interiors()?.into_iter().filter(|c| seen.insert(*c)));
+        // The test rooms the dev scripts use (`nvv_cooked::interiors::TEST_INTERIORS`).
+        queue.extend(nvv_cooked::interiors::TEST_INTERIORS.into_iter().filter(|c| seen.insert(*c)));
 
         let mut walked: Vec<u32> = Vec::new();
         while let Some(id) = queue.pop_front() {

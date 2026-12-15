@@ -114,9 +114,12 @@ impl GoreData {
 
 /// The index of the part of `data` called `name` (as the cooked body part files and the
 /// shots name them: spaces or underscores), or the one whose bone is `bone` by name.
+/// Names are the install's own (a Russian one names the left leg "Левая нога \t"), so the hit
+/// rules read a part's limb from its data, never from words in its name.
 pub fn part_named(data: &BodyPartData, name: &str) -> Option<usize> {
-    let want = name.replace('_', " ").to_ascii_lowercase();
-    data.parts.iter().position(|p| p.name.as_deref().is_some_and(|n| n.replace('_', " ").to_ascii_lowercase() == want))
+    let key = |n: &str| n.replace('_', " ").trim().to_lowercase();
+    let want = key(name);
+    data.parts.iter().position(|p| p.name.as_deref().is_some_and(|n| key(n) == want))
 }
 
 /// The part of `data` that hangs from the bone called `bone` (its node).
@@ -465,6 +468,30 @@ mod tests {
         // Left leg is location 7: its triangle 7, its stump 7000, the torso 0.
         let parts = PartsFile { batches: vec![vec![0, 7, 7000], vec![207], vec![107]] };
         (m, parts)
+    }
+
+    #[test]
+    fn a_translated_part_is_found_by_its_cooked_name() {
+        // FalloutNV_lang.esp's Russian names keep the master's trailing tab; the cooked body
+        // part files write `_` for spaces.
+        let part = |n: &str, t: &str, av: &str, hp: u32| fnv_combat::data::BodyPart {
+            name: Some(n.into()),
+            part_type: Some(t.into()),
+            actor_value: Some(av.into()),
+            health_percent: hp,
+            ..Default::default()
+        };
+        let data = BodyPartData {
+            edid: None,
+            model: None,
+            parts: vec![part("Тело \t", "Torso", "Endurance Condition", 100), part("Левая нога \t", "Left Leg 1", "Left Mobility Condition", 150)],
+            ragdoll: None,
+        };
+        let i = part_named(&data, "Левая_нога_\t").unwrap();
+        assert_eq!(i, 1);
+        assert_eq!(data.parts[i].actor_value.as_deref(), Some("Left Mobility Condition"));
+        assert_eq!(data.parts[i].limb(), fnv_combat::data::Limb::Leg);
+        assert_eq!(part_named(&data, "Left_Leg"), None);
     }
 
     #[test]

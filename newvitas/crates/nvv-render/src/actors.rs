@@ -1092,6 +1092,13 @@ impl ActorSet {
     }
 
     /// The index of bone `name` in actor `i`'s skeleton (as [`Self::bones_world`] orders them).
+    /// Actor `i`'s skeleton: each bone's parent and name, in the order `bones_world` poses them.
+    pub fn bone_tree(&mut self, i: usize) -> Option<(Vec<Option<usize>>, Vec<String>)> {
+        let skeleton = self.placed.get(i)?.skeleton.clone();
+        let sk = self.skeleton(&skeleton)?;
+        Some((sk.parents.clone(), sk.names.clone()))
+    }
+
     pub fn bone_index(&mut self, i: usize, name: &str) -> Option<usize> {
         let skeleton = self.placed.get(i)?.skeleton.clone();
         let sk = self.skeleton(&skeleton)?;

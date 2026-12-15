@@ -9304,6 +9304,7 @@ impl World {
         });
         let distance = point.distance(self.eye);
         let melee = self.gun.def.melee.is_some();
+        let part_condition = self.game.part_condition(target, &part.name);
         let skill = if melee {
             self.game.weapon_stats(weapon).and_then(|w| w.skill.as_deref())
                 .and_then(fnv_game::functions::av_by_name)
@@ -9320,7 +9321,7 @@ impl World {
             g.set_vats(mode, None);
             let perks = g.vats_hit_perks(VatsShot {
                 weapon: fnv_sim::FormId(weapon), target: fnv_sim::FormId(target),
-                distance: distance as f64, condition: crate::gamecombat::limb_condition(&part.name),
+                distance: distance as f64, condition: part_condition,
                 success: false, height: (point.z - self.body.pos.z) as f64,
             });
             g.vats = saved;
@@ -9662,11 +9663,12 @@ impl World {
         self.vats_rng ^= self.vats_rng >> 17;
         self.vats_rng ^= self.vats_rng << 5;
         let hit = fnv_combat::vats::rolled_hit(chance, (self.vats_rng >> 8) as f32 / 16_777_216.0);
+        let part_condition = self.game.part_condition(target, &part.name);
         if let Some(g) = self.game.game_mut() {
             g.set_vats(fnv_game::vats::MODE_PLAYBACK, Some(fnv_game::vats::VatsShot {
                 weapon: fnv_sim::FormId(self.gun.def.id), target: fnv_sim::FormId(target),
                 distance: self.eye.distance(point) as f64,
-                condition: crate::gamecombat::limb_condition(&part.name), success: hit,
+                condition: part_condition, success: hit,
                 height: (point.z - self.body.pos.z) as f64,
             }));
         }
@@ -9724,7 +9726,7 @@ impl World {
         let target_ref = self.actors.as_ref().map_or(0, |a| a.borrow().placed[i].form_id);
         let conditions: Vec<Option<f32>> = parts
             .iter()
-            .map(|p| crate::gamecombat::limb_condition(&p.name).and_then(|c| self.game.actor_value(target_ref, c)))
+            .map(|p| self.game.part_condition(target_ref, &p.name).and_then(|c| self.game.actor_value(target_ref, c)))
             .collect();
         let rounds_left = if aiming {
             let reserved = nvv_game::vats::ammo_reserved(marks.len(), self.gun.ammo_use, self.vats_attack_style());
@@ -12671,7 +12673,8 @@ impl World {
                             self.vats_rng ^= self.vats_rng >> 17;
                             self.vats_rng ^= self.vats_rng << 5;
                             let roll = (self.vats_rng % 1_000_000) as f32 / 1_000_000.0;
-                            let done = self.game.rules_hit(shooter, weapon, None, 0x14, "Torso", 1.0, n, false, false, roll, false, 1.0);
+                            let part = self.game.player_part_at(Some(at), self.body.pos, self.yaw);
+                            let done = self.game.rules_hit(shooter, weapon, None, 0x14, &part, 1.0, n, false, false, roll, false, 1.0);
                             crate::info!("A flying shot strikes the player{}", done.map_or(String::new(), |d| format!(": -{:.0}", d.dealt)));
                             self.combat.hit_flash = self.combat.hit_flash.max(0.25);
                             struck_flesh.push(at);
@@ -13136,6 +13139,11 @@ impl World {
                             self.game.rules_hit(0x14, weapon, loaded, r, &ph.part, ph.mult, ph.projectiles, ph.sneak, ph.vats, roll, ph.unaware, scale)
                         };
                         let Some(h) = h else { break };
+                        if pellet == 0 {
+                            let limb = self.game.part_condition(r, &ph.part);
+                            let now = limb.and_then(|c| self.game.actor_value(r, c));
+                            crate::info!("Hit part: {} on {} (limb {limb:?} at {now:?})", if ph.part.is_empty() { "body" } else { ph.part.trim() }, a.placed[ph.actor].name);
+                        }
                         if h.dt > 0.5 {
                             self.last_enemy_dt = Some((ph.actor, h.grazed, 5.5));
                         }
@@ -13263,7 +13271,7 @@ impl World {
                 let mut any_staggered = false;
                 let a = actors.borrow();
                 let mut flying = Vec::new();
-                for (k, &(i, hit, dmg)) in ev.npc_shots.iter().enumerate() {
+                for (k, &(i, hit, dmg, struck)) in ev.npc_shots.iter().enumerate() {
                     let f = a.placed[i].form_id;
                     let w = self.combat.arms.hostile.get(&f).copied().flatten();
                     let roll = rolls[(k + 7) % rolls.len()];
@@ -13276,7 +13284,13 @@ impl World {
                     if !hit {
                         continue;
                     }
-                    let done = w.and_then(|w| self.game.rules_hit(f, w, None, 0x14, "Torso", 1.0, 1, false, false, roll, false, vats_mult));
+                    let part = self.game.player_part_at(struck, self.body.pos, self.yaw);
+                    let done = w.and_then(|w| self.game.rules_hit(f, w, None, 0x14, &part, 1.0, 1, false, false, roll, false, vats_mult));
+                    if done.is_some() {
+                        let limb = self.game.part_condition(0x14, &part);
+                        let now = limb.and_then(|c| self.game.actor_value(0x14, c));
+                        crate::info!("Player hit part: {} by {} (limb {limb:?} at {now:?})", part.trim(), a.placed[i].name);
+                    }
                     if done.is_none() {
                         let from_front = fnv_combat::damage::from_front(facing, (self.body.pos - a.states[i].pos).to_array());
                         let (_, blk, stg) = self.game.rules_blow_with_block(f, dmg / nvv_game::arms::NPC_DAMAGE, blocking, from_front, false, vats_mult).unwrap_or((0.0, false, false));
@@ -13358,7 +13372,7 @@ impl World {
             for &(i, _) in &ev.bite_actors {
                 self.sound.creature(a.placed[i].form_id, "attack", a.states[i].pos, self.eye, dir);
             }
-            for &(i, hit, dmg) in &ev.npc_shots {
+            for &(i, hit, dmg, _) in &ev.npc_shots {
                 if let Some(g) = self.combat.arms.gun_of(a.placed[i].form_id) {
                     let (files, min, max) = (g.files.clone(), g.min, g.max);
                     self.sound.effect_at(&files, a.states[i].pos + Vec3::new(0.0, 0.0, 110.0), min, max, self.eye, dir, 1.0);
