@@ -5513,12 +5513,30 @@ impl World {
                     let marker = self.seats[k].4;
                     let on = human.then(|| pick_move(&self.furniture_moves, marker, false, female)).flatten();
                     let phase = if on.is_some() && !fresh { SeatPhase::On } else { SeatPhase::Loop };
-                    self.npc_seats.insert(i, NpcSeat { r: fr, k, phase, t: 0.0, female, human, sounds: 0 });
+                    // Off the entry point: it walks there first (before, it jumped there).
+                    let phase = if phase == SeatPhase::On && (self.seats[k].2 - new).truncate().length() > SEAT_APPROACH_NEAR { SeatPhase::Approach } else { phase };
+                    {
+                        let (entry, heading) = (self.seats[k].2, self.seats[k].3);
+                        let (sn, cs) = heading.sin_cos();
+                        let own = human.then(|| self.player_furniture.get(&marker)).flatten();
+                        let at = match own {
+                            Some((_, x, y, ..)) => entry + Vec3::new(x * cs + y * sn, -x * sn + y * cs, 0.0),
+                            None => seat_frame(entry, heading, marker).0,
+                        };
+                        crate::info!("Seats: {} takes {} ({fr:08X}) marker {marker}: entry ({:.0}, {:.0}), heading {:.0} deg, seated at ({:.0}, {:.0}), from ({:.0}, {:.0}){}", a.placed[i].name, self.seats[k].5, entry.x, entry.y, heading.to_degrees(), at.x, at.y, new.x, new.y, if on.is_some() { ", getting on" } else { "" });
+                    }
+                    self.npc_seats.insert(i, NpcSeat { r: fr, k, phase, t: 0.0, female, human, sounds: 0, walk: new });
                     g.set_furniture_use(fnv_sim::FormId(r), Some(fnv_game::game::FurnitureUse { reference: fnv_sim::FormId(fr), marker_id: marker, state: if phase == SeatPhase::On { crate::gameterm::GETTING_ON } else { 3 } }));
                     let s = &mut a.states[i];
-                    s.clip = nvv_render::actors::Clip::Sit;
+                    s.clip = if phase == SeatPhase::Approach { nvv_render::actors::Clip::Walk } else { nvv_render::actors::Clip::Sit };
                     s.anim_t = 0.0;
                 }
+            }
+            // Asked off before it got there: it just goes.
+            if using.is_none() && self.npc_seats.get(&i).is_some_and(|n| n.phase == SeatPhase::Approach) {
+                self.npc_seats.remove(&i);
+                g.set_furniture_use(fnv_sim::FormId(r), None);
+                a.states[i].clip = nvv_render::actors::Clip::Idle;
             }
             if using.is_none() && self.npc_seats.get(&i).is_some_and(|n| n.phase != SeatPhase::Off) {
                 let n = self.npc_seats.get_mut(&i).unwrap();
@@ -5540,7 +5558,28 @@ impl World {
                 let (entry, seat_heading, marker) = (self.seats[n.k].2, self.seats[n.k].3, self.seats[n.k].4);
                 let (sn, cs) = seat_heading.sin_cos();
                 let turn = |v: [f32; 2]| Vec3::new(v[0] * cs + v[1] * sn, -v[0] * sn + v[1] * cs, 0.0);
+                if n.phase == SeatPhase::Approach {
+                    let s = &mut a.states[i];
+                    let to = (entry - n.walk).truncate();
+                    let d = to.length();
+                    let step = fnv_ai::NPC_WALK * dt;
+                    if d > step.max(2.0) {
+                        n.walk += (to / d * step).extend(0.0);
+                        s.pos = Vec3::new(n.walk.x, n.walk.y, s.pos.z);
+                        s.rot_z = to.x.atan2(to.y);
+                        if s.clip != nvv_render::actors::Clip::Walk {
+                            s.clip = nvv_render::actors::Clip::Walk;
+                            s.anim_t = 0.0;
+                        }
+                        s.anim_t += dt;
+                        continue;
+                    }
+                    n.phase = SeatPhase::On;
+                    n.t = 0.0;
+                    s.anim_t = 0.0;
+                }
                 let moving = match n.phase {
+                    SeatPhase::Approach => None,
                     SeatPhase::On => pick_move(&self.furniture_moves, marker, false, n.female),
                     SeatPhase::Off => pick_move(&self.furniture_moves, marker, true, n.female),
                     SeatPhase::Loop => None,
@@ -5555,7 +5594,15 @@ impl World {
                         let t = n.t.min(mv.len);
                         let bip = mv.at(t);
                         let first = mv.at(0.0);
-                        s.pos = entry + turn([bip[0] - first[0] - mv.start[0], bip[1] - first[1] - mv.start[1]]);
+                        // The body is drawn at the root plus the clip's first root key
+                        // (kept across, `sample_into`): the root goes where that puts the body
+                        // on the travel from the entry point. Before, the key was taken to be
+                        // the clip's own start, true for chairs' clips (made about the entry
+                        // point) but not as cooked for the stool's, made about the stool: the
+                        // body sat in the air beside it while getting on.
+                        let kept = a.root_start(i, &mv.clip).unwrap_or([first[0] + mv.start[0], first[1] + mv.start[1]]);
+                        let s = &mut a.states[i];
+                        s.pos = entry + turn([bip[0] - kept[0], bip[1] - kept[1]]);
                         s.rot_z = seat_heading;
                         s.anim_t = t.min((mv.len - 0.02).max(0.0));
                         while let Some((at, name)) = mv.sounds.get(n.sounds) {
@@ -18276,10 +18323,16 @@ fn pick_move(moves: &HashMap<(u8, bool, bool), FurnitureMove>, marker: u8, off: 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SeatPhase {
+    /// Walking the last steps to the entry point (NVForever furniture.md §5: "the actor
+    /// takes the last steps to the entry point"); the AI brought it near the furniture.
+    Approach,
     On,
     Loop,
     Off,
 }
+
+/// Farther than this from its seat's entry point, an NPC walks there before it gets on.
+const SEAT_APPROACH_NEAR: f32 = 16.0;
 
 /// An NPC on furniture.
 struct NpcSeat {
@@ -18294,6 +18347,8 @@ struct NpcSeat {
     human: bool,
     /// The clip's sounds played so far.
     sounds: usize,
+    /// Where it walks while it approaches the entry point.
+    walk: Vec3,
 }
 
 /// A disarmed actor going for a weapon on the ground.

@@ -1050,6 +1050,17 @@ impl ActorSet {
 
     /// Actor `i`'s clip on furniture (None: its skeleton's seated loop), changed with a
     /// cut. Whether it is this actor's skeleton's clip to play is the caller's to know.
+    /// Where clip `clip` (loaded) holds actor `i`'s root bone (`Bip01`) across, as drawn:
+    /// its first key's x and y (`sample_into` keeps them). None while it is not in.
+    pub fn root_start(&mut self, i: usize, clip: &str) -> Option<[f32; 2]> {
+        let skel = self.placed.get(i)?.skeleton.clone();
+        let accum = self.skeleton(&skel)?.accum?;
+        let a = self.anims.get(clip).cloned().flatten()?;
+        let k = a.bones.iter().position(|&b| b == accum)?;
+        let t = a.frames.first()?.get(k)?.t;
+        Some([t[0], t[1]])
+    }
+
     pub fn set_seat_clip(&mut self, i: usize, clip: Option<&str>) {
         if self.seat_clip.get(&i).map(String::as_str) == clip {
             return;
