@@ -5414,6 +5414,7 @@ impl World {
                 }
             }
         }
+        let (me, me_place) = (self.body.pos - Vec3::Z * 40.0, self.here());
         let Some(gai) = self.gai.as_mut() else { return };
         let Some(g) = self.game.game_mut() else { return };
         // The loaded area: the interior, or the 5 x 5 cells around the player's.
@@ -5459,6 +5460,8 @@ impl World {
         // Drawn where the AI has them; a fight (New Vitas's) takes an actor over.
         let mut a = actors.borrow_mut();
         let walkers: Vec<u32> = gai.ai.agents.keys().map(|k| k.0).collect();
+        // The player stands in a walker's way as the walker in the player's
+        // (`World::actor_push`): one walking into the player stays at its edge, sliding round.
         let mut npc_sounds: Vec<(String, Vec3)> = Vec::new();
         self.npc_tick = self.npc_tick.wrapping_add(1);
         for r in walkers {
@@ -5494,8 +5497,19 @@ impl World {
                 }
                 continue;
             }
+            let mut new = Vec3::from(feet);
+            if a.placed[i].place == me_place && (new.z - me.z).abs() < 100.0 {
+                let reach = a.bounds(i).map_or(21.0, |(_, r)| (r * 0.3).clamp(14.0, 90.0)) + nvv_phys::RADIUS;
+                let flat = (new - me).truncate();
+                let was = (a.states[i].pos - me).truncate().length();
+                if flat.length() < reach && flat.length() < was {
+                    let away = if flat.length() > 0.5 { flat.normalize() } else { (a.states[i].pos - me).truncate().normalize_or(glam::Vec2::X) };
+                    let out = me.truncate() + away * reach;
+                    new = Vec3::new(out.x, out.y, new.z);
+                    gai.set_feet(r, new.to_array());
+                }
+            }
             let s = &mut a.states[i];
-            let new = Vec3::from(feet);
             let moved = (new - s.pos).truncate().length();
             // A jump (a door, a script's MoveTo) is no walk.
             let speed = if moved > 400.0 { 0.0 } else { moved / dt.max(1e-3) };

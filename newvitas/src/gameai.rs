@@ -584,6 +584,13 @@ impl GameAi {
         }
     }
 
+    /// The actor's walk goes on from `feet` (kept out of the player).
+    pub fn set_feet(&mut self, r: u32, feet: [f32; 3]) {
+        if let Some(a) = self.ai.agents.get_mut(&FormId(r)) {
+            a.walker.feet = feet;
+        }
+    }
+
     /// New Vitas took the actor over (a fight): it goes on from where New Vitas leaves it.
     pub fn hand_back(&mut self, g: &mut fnv_game::Game<'static>, r: u32, feet: [f32; 3], heading: f32) {
         let id = FormId(r);
