@@ -102,6 +102,10 @@ impl Legs {
     }
 }
 
+/// The view's pitch (radians) the up and down aim clips stand for [design: the clips aim
+/// about this far up and down].
+const AIM_PITCH_FULL: f32 = 1.0;
+
 /// What the arms do over them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Arms {
@@ -299,8 +303,6 @@ impl PlayerBody {
         st.anim_t = self.t;
         let (key, time, relative) = match arms {
             Arms::Aim(_) if legs.sneaking() => ("sneakaim", self.t, false),
-            Arms::Aim(pitch) if pitch > 0.22 => ("aimup", self.t, false),
-            Arms::Aim(pitch) if pitch < -0.22 => ("aimdown", self.t, false),
             Arms::Aim(_) => ("aim", self.t, false),
             Arms::Attack(attack, t) | Arms::Melee(attack, t) => (match attack { Attack::Standard => "attack", Attack::Left => "attackleft", Attack::Power => "attackpower" }, t, false),
             Arms::Throw(t, _) => ("attack", t, false),
@@ -333,6 +335,30 @@ impl PlayerBody {
             self.set.overlay.insert(0, o);
         } else {
             self.set.overlay.remove(&0);
+        }
+        // Aiming up or down: the up or down aim laid over the level one as far as the view
+        // is pitched, so the gun follows the view smoothly. Picking one of the three clips
+        // at ±0.22 rad snapped the rifle between them frame after frame with the camera
+        // near that pitch (the player's "gun shaking in hands", 2026-12-15).
+        let tilt = match arms {
+            Arms::Aim(pitch) if !legs.sneaking() && pitch.abs() > 0.01 => {
+                let key = if pitch > 0.0 { "aimup" } else { "aimdown" };
+                self.actions.get(key).map(|c| (c.name.clone(), self.t.rem_euclid(c.length.max(0.001)), (pitch.abs() / AIM_PITCH_FULL).min(1.0)))
+            }
+            _ => None,
+        };
+        // The layer is the player's activation idle's too (`gameidles`): only an aim's own
+        // is replaced or taken off.
+        let aims: Vec<&str> = ["aimup", "aimdown"].iter().filter_map(|k| self.actions.get(*k).map(|c| c.name.as_str())).collect();
+        let free = self.set.idle_layer.get(&0).is_none_or(|(c, ..)| aims.contains(&c.as_str()));
+        match tilt {
+            Some(l) if free => {
+                self.set.idle_layer.insert(0, l);
+            }
+            None if free => {
+                self.set.idle_layer.remove(&0);
+            }
+            _ => {}
         }
         if matches!(arms, Arms::Throw(..) | Arms::Melee(..)) {
             self.set.overlay_whole.insert(0);

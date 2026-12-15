@@ -49,6 +49,8 @@ mod weatherfx;
 const WORLD: u32 = 0x000D_A726;
 const FPS: f32 = 15.0;
 const SKIP_MIPS: u32 = 2;
+/// Levels dropped of a face's texture and of heads, eyes and hair.
+const FACE_SKIP_MIPS: u32 = 1;
 
 /// A rotation matrix (row-major) as a unit quaternion (w, x, y, z).
 pub(crate) fn quat(m: &[f32; 9]) -> [f32; 4] {
@@ -145,6 +147,8 @@ struct Out {
     /// (BSBound), what the original's melee distances leave out between two bodies
     /// (Actor::GetForwardLength @fnv 0x008be420). Added to `actors/forward.txt` when this goes.
     forward: HashMap<String, f32>,
+    /// Each cooked texture's shine (specular, environment), `actors/shine.txt`.
+    shine: HashMap<String, (f32, f32)>,
     textures: HashMap<String, Option<String>>,
     /// The size each is to be kept at (`nvv_cooked::wanted`), written when this goes.
     wanted: HashMap<String, u32>,
@@ -189,6 +193,13 @@ impl Drop for Out {
             let path = self.dir.join(fmt::ACTOR_DIR).join("forward.txt");
             std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.concat().as_bytes())).expect("actors/forward.txt");
         }
+        if !self.shine.is_empty() {
+            use std::io::Write;
+            let mut lines: Vec<String> = self.shine.iter().map(|(n, (s, e))| format!("{} {s:.3} {e:.3}\n", n.trim_end_matches(".dds"))).collect();
+            lines.sort();
+            let path = self.dir.join(fmt::ACTOR_DIR).join("shine.txt");
+            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.concat().as_bytes())).expect("actors/shine.txt");
+        }
     }
 }
 
@@ -204,6 +215,7 @@ impl Out {
             clip_keys: HashMap::new(),
             speeds: HashMap::new(),
             forward: HashMap::new(),
+            shine: HashMap::new(),
             textures: HashMap::new(),
             wanted: HashMap::new(),
             stats: BTreeMap::new(),
@@ -403,7 +415,21 @@ impl Out {
         // The hands in view all the time: 512 px.
         // The Reflectron fills the screen: 1024 px.
         let machine = lower.contains("\\terminals\\nv_reflectron");
-        let skip = if lower.contains("pipboy3000") || screen || slide || machine && width <= 1024 { 0 } else if machine { 1 } else if lower.ends_with("_1st.dds") { 1 } else { SKIP_MIPS };
+        // Weapons whole (up to the 512 px kept at most): the gun in hand fills a quarter of the
+        // screen, and its 256 px texture dropped to 64 px read as a dark smudge (the
+        // player's report, 2026-12-15). Heads, eyes and hair one level more than the rest of
+        // a body: a face is looked at from a step away in talks.
+        let weapon = lower.contains("\\weapons\\");
+        let face = ["\\characters\\head", "\\characters\\eyes", "\\characters\\hair", "\\facemods\\"].iter().any(|d| lower.contains(d));
+        let skip = if lower.contains("pipboy3000") || screen || slide || weapon || machine && width <= 1024 {
+            0
+        } else if face {
+            FACE_SKIP_MIPS
+        } else if machine || lower.ends_with("_1st.dds") {
+            1
+        } else {
+            SKIP_MIPS
+        };
         let name = bytes.and_then(|b| nvv_cook::whole_texture(&mut self.vfs, path, b)).and_then(|(out, side)| {
             let name = nvv_cook::hash_name(path);
             self.wanted.insert(name.clone(), side >> skip);
@@ -414,6 +440,9 @@ impl Out {
         });
         if name.is_none() {
             self.bump("textures missing");
+        }
+        if let Some(n) = &name {
+            self.note_shine(n, path);
         }
         self.textures.insert(path.to_string(), name.clone());
         name
@@ -456,6 +485,15 @@ impl Out {
         }
         self.skeletons.insert(path.to_string(), r.clone());
         r
+    }
+
+    /// Notes how much cooked texture `name` shines, from the maps beside `diffuse`.
+    fn note_shine(&mut self, name: &str, diffuse: &str) {
+        let normal = nvv_cook::relief::normal_path(diffuse).and_then(|p| self.vfs.read(&p));
+        let mask = nvv_cook::relief::mask_path(diffuse).and_then(|p| self.vfs.read(&p));
+        if let Some(s) = nvv_cook::relief::shine(normal.as_deref(), mask.as_deref()) {
+            self.shine.insert(name.to_string(), s);
+        }
     }
 
     /// The idle clip of a skeleton folder, sampled (cooked file name).
@@ -1007,14 +1045,15 @@ pub(crate) fn face_texture(out: &mut Out, head_model: &str, base: &str, fgts: &[
         let bytes = out.vfs.read(base)?;
         let h = fnv_dds::DdsHeader::parse(&bytes).ok()?;
         let f = h.format().ok()?;
-        // The level the cooker keeps of an actor's textures (two dropped), within reason.
+        // One level dropped (the 1024 px head at 512): faces are looked at from a step
+        // away in talks, and two dropped left them blurred (the player's report, 2026-12-15).
         let levels = h.levels().max(1);
         let mut offset = h.data_offset();
         let mut pick = None;
         for l in 0..levels {
             let (w, hh) = h.level_dims(l);
             let size = f.level_size(w, hh);
-            if l == SKIP_MIPS.min(levels - 1) || (l + 1 == levels) {
+            if l == FACE_SKIP_MIPS.min(levels - 1) || (l + 1 == levels) {
                 pick = Some((w, hh, bytes.get(offset..offset + size)?.to_vec()));
                 break;
             }
@@ -1032,6 +1071,7 @@ pub(crate) fn face_texture(out: &mut Out, head_model: &str, base: &str, fgts: &[
         let p = nvv_cooked::texture_path(&out.dir, &name);
         std::fs::create_dir_all(p.parent()?).ok()?;
         std::fs::write(p, dds).ok()?;
+        out.note_shine(&name, base);
         Some(name)
     })();
     if made.is_some() {

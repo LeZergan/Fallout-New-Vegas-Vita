@@ -28,6 +28,39 @@ pub fn normal_path(path: &str) -> Option<String> {
     (!stem.ends_with("_n")).then(|| format!("{stem}_n.dds"))
 }
 
+/// The environment mask of a diffuse texture, by the game's naming (`x.dds`, `x_m.dds`).
+pub fn mask_path(path: &str) -> Option<String> {
+    let stem = path.to_ascii_lowercase().strip_suffix(".dds")?.to_string();
+    (!stem.ends_with("_n") && !stem.ends_with("_m")).then(|| format!("{stem}_m.dds"))
+}
+
+/// The mean of a texture's channel `c` (0..1) at a small level (64 texels wide at most).
+fn channel_mean(bytes: &[u8], c: usize) -> Option<f32> {
+    let dds = Dds::parse(bytes).ok()?;
+    let levels = dds.levels.first()?;
+    let at = (0..levels.len() as u32).find(|&l| dds.header.level_dims(l).0 <= 64).unwrap_or(levels.len() as u32 - 1);
+    let (w, h) = dds.header.level_dims(at);
+    let px = rgba(dds.format, w, h, levels.get(at as usize)?)?;
+    let n = px.len() / 4;
+    (n > 0).then(|| px.chunks_exact(4).map(|p| p[c] as f32).sum::<f32>() / n as f32 / 255.0)
+}
+
+/// How much a surface shines, as the original's lit shaders give it (0..1 each): the
+/// specular strength its normal map keeps in its alpha (the mean over the texture), and the
+/// share of the environment map its mask lets through. None for a texture with neither (a
+/// normal map without alpha keeps 1: full).
+pub fn shine(normal: Option<&[u8]>, mask: Option<&[u8]>) -> Option<(f32, f32)> {
+    let spec = normal.and_then(|n| {
+        let dds = Dds::parse(n).ok()?;
+        if matches!(dds.format, Format::Dxt1) {
+            return Some(1.0);
+        }
+        channel_mean(n, 3)
+    });
+    let env = mask.and_then(|m| channel_mean(m, 0));
+    (spec.is_some() || env.is_some()).then(|| (spec.unwrap_or(0.0), env.unwrap_or(0.0)))
+}
+
 /// How much of the relief a texture gets: none where it is no lit surface, less on skin (its
 /// texture is laid over the body in all directions) and on the ground (seen from above).
 pub fn strength(path: &str) -> f32 {

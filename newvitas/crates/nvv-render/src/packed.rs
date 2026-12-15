@@ -119,6 +119,11 @@ impl Renderer {
             return;
         }
         let tested = matches!(look.alpha, Alpha::Test(_));
+        // A cut-out without its texture (leaves, branches) has no shape to cut: it drew as
+        // solid white cards (a distant tree's before its cell came in, 2026-12-15).
+        if tested && look.texture.is_none() {
+            return;
+        }
         let blend = look.alpha.blended().then_some(look.alpha == Alpha::Add);
         let program = usize::from(tested || !self.split_alpha);
         let texture = look.texture.map_or(self.textures.white(), |i| self.textures.get(i));

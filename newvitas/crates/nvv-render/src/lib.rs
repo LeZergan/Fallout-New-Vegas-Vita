@@ -118,6 +118,14 @@ varying lowp vec4 v_col;
 varying mediump float v_light;
 varying mediump float v_point;
 varying mediump float v_fog;
+#ifdef SHINE
+// An actor's shine (the original's specular and environment light, `actors::shine`):
+// (specular strength, environment strength, glossiness).
+uniform mediump vec3 u_shine;
+varying mediump vec3 v_nrm;
+varying mediump vec3 v_half;
+varying mediump float v_rim;
+#endif
 void main() {
     lowp vec4 t = texture2D(u_tex, v_uv);
     mediump float a = mix(v_col.a, t.a * v_col.a, u_tex_alpha);
@@ -127,6 +135,13 @@ void main() {
     // The point light is added after the vertex colour (baked interiors keep their light
     // there, dark where the Pip-Boy's is wanted).
     mediump vec3 c = t.rgb * (v_col.rgb * (u_ambient + u_sun_col * v_light) + u_point_col * v_point);
+#ifdef SHINE
+    // Blinn's highlight from the sun on the lit side, and the sky and ground the metal
+    // mirrors, stronger at grazing angles.
+    mediump float nh = max(dot(normalize(v_nrm), normalize(v_half)), 0.0);
+    c += u_sun_col * (u_shine.x * pow(nh, u_shine.z) * step(0.001, v_light));
+    c += (u_ambient + u_sun_col * 0.35) * (u_shine.y * (0.25 + 0.75 * v_rim));
+#endif
     mediump vec3 f = mix(c, u_fog_col, v_fog);
     mediump vec3 graded = vec3(dot(u_grade_r, f), dot(u_grade_g, f), dot(u_grade_b, f)) + u_grade_off;
     gl_FragColor = vec4(graded, a);

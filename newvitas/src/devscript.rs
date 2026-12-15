@@ -153,6 +153,12 @@ impl Script {
                 }
                 self.shot.is_none()
             }
+            "trace-fp" => {
+                if let Some(w) = world {
+                    w.dev_trace_fp(num(1, 2.0));
+                }
+                true
+            }
             "quit" => {
                 info!("Script: finished");
                 return false;

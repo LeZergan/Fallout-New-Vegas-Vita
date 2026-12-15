@@ -501,6 +501,8 @@ pub struct World {
     night_scope_on: bool,
     /// The scope's sway: (seconds up, degrees up, degrees sideways applied to the view).
     scope_sway: Option<(f32, f32, f32)>,
+    /// Until when (`seconds`) the first-person trace runs (dev scripts: `trace-fp`).
+    trace_fp: f32,
     /// A blast's shake of the view: its amplitude (radians), its time, and the pitch and yaw
     /// it has added.
     blast_shake: (f32, f32, f32, f32),
@@ -1657,6 +1659,7 @@ pub fn load() -> Option<World> {
         scope_shown: None,
         night_scope_on: false,
         scope_sway: None,
+        trace_fp: 0.0,
         blast_shake: (0.0, 0.0, 0.0, 0.0),
         blast_light: None,
         shadowed: Vec::new(),
@@ -9832,6 +9835,10 @@ impl World {
     }
 
     #[cfg(feature = "devscript")]
+    pub fn dev_trace_fp(&mut self, secs: f32) {
+        self.trace_fp = self.seconds + secs;
+    }
+
     pub fn dev_quality(&mut self, at: Option<f32>) {
         match at {
             Some(at) => self.quality.hold(at),
@@ -11530,6 +11537,11 @@ impl World {
             }
             h.flash(self.flash_left > 0.0);
             h.draw(&mut self.renderer, 960.0, 544.0, dir, light, sway);
+            if self.seconds < self.trace_fp {
+                if let Some([c, w, hand]) = h.points() {
+                    crate::info!("FP {:.4} pose {pose:?} sway ({:.2} {:.2}) cam ({:.2} {:.2} {:.2}) weapon-cam ({:.2} {:.2} {:.2}) hand-cam ({:.2} {:.2} {:.2})", self.seconds, sway.x, sway.y, c.x, c.y, c.z, w.x - c.x, w.y - c.y, w.z - c.z, hand.x - c.x, hand.y - c.y, hand.z - c.z);
+                }
+            }
             return;
         }
         let Some(h) = &self.in_hand else { return };

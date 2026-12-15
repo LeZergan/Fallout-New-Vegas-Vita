@@ -46,6 +46,9 @@ varying lowp vec4 v_col;
 varying mediump float v_light;
 varying mediump float v_point;
 varying mediump float v_fog;
+varying mediump vec3 v_nrm;
+varying mediump vec3 v_half;
+varying mediump float v_rim;
 mediump float hl_at(highp float b) {
     highp float g = floor(b * 0.0625);
     highp float m = g < 1.5 ? (g < 0.5 ? u_hl.x : u_hl.y) : (g < 2.5 ? u_hl.z : u_hl.w);
@@ -94,7 +97,11 @@ void main() {
     // A Fresnel rim (the edges turned from the eye glow): the picked part filled and its
     // rim brighter, the rest of the target only a faint rim so its outline reads in the
     // dark (u_hlcol.a: the pulse; 0 for every other actor).
-    mediump float rim = pow(1.0 - max(dot(n, normalize(u_camera - wp.xyz)), 0.0), 2.2);
+    mediump vec3 to_eye = normalize(u_camera - wp.xyz);
+    mediump float rim = pow(1.0 - max(dot(n, to_eye), 0.0), 2.2);
+    v_nrm = n;
+    v_half = normalize(u_sun_dir + to_eye);
+    v_rim = rim;
     mediump float sel = step(0.5, h) * u_hlcol.a;
     mediump float edge = step(0.001, u_hlcol.a) * (1.0 - step(0.5, h)) * 0.4 * rim;
     lowp vec3 lit = u_hlcol.rgb * (1.5 + 0.9 * rim);
@@ -129,6 +136,7 @@ pub(crate) struct Uniforms {
     grade: [Option<glow::UniformLocation>; 4],
     point: Option<glow::UniformLocation>,
     point_col: Option<glow::UniformLocation>,
+    shine: Option<glow::UniformLocation>,
 }
 
 #[derive(Clone)]
@@ -166,6 +174,8 @@ struct ModelRt {
     /// Per batch: a worn model's skin (cooked bits 0x20 body, 0x40 hands): 0 none, 1 body,
     /// 2 hands.
     skin: Vec<u8>,
+    /// Per batch: its shine (`shine_of`).
+    shine: Vec<[f32; 3]>,
     center: Vec3,
     radius: f32,
     body_size: (f32, f32),
@@ -1924,6 +1934,7 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
     });
     let mut unlit = Vec::new();
     let mut skin = Vec::new();
+    let mut shine = Vec::new();
     let mut file_index = Vec::new();
     let mut levels = Vec::new();
     let mut file_batches: Vec<(Option<usize>, Alpha)> = Vec::new();
@@ -1963,6 +1974,7 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
             levels.push(spans);
             unlit.push(b.alpha & 0x10 != 0);
             skin.push(if b.alpha & 0x20 != 0 { 1 } else if b.alpha & 0x40 != 0 { 2 } else { 0 });
+            shine.push(shine_of(dir, f.textures.get(b.texture as usize).map(String::as_str)));
             file_index.push(fi);
         }
     }
@@ -1970,7 +1982,7 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
     let size = hi - lo;
     // The narrower horizontal dimension avoids counting arms or tails as body width.
     let body_size = ((size.z * 0.17).max(size.x.min(size.y) * 0.375), size.z);
-    ModelRt { palette: f.palette.iter().map(|&p| p as usize).collect(), batches, tex_ids: retained_tex, custom, file_index, levels, unlit, skin, center: (lo + hi) * 0.5, radius: size.length() * 0.5, body_size, additive: f.batches.iter().any(|b| b.alpha & 0x0F == 3), file_batches }
+    ModelRt { palette: f.palette.iter().map(|&p| p as usize).collect(), batches, tex_ids: retained_tex, custom, file_index, levels, unlit, skin, shine, center: (lo + hi) * 0.5, radius: size.length() * 0.5, body_size, additive: f.batches.iter().any(|b| b.alpha & 0x0F == 3), file_batches }
 }
 
 /// How far off a person or a thing may look for its distance, in pixels.
@@ -2055,7 +2067,7 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
     // The batches to draw: the model's (with an actor's own copies where it has them, and
     // some left out), then the caps of what is gone.
     let face = face.filter(|_| level < STILL_FACE);
-    let mut items: Vec<(&GpuPart, bool, u8, (u32, i32))> = Vec::with_capacity(m.batches.len() + 2);
+    let mut items: Vec<(&GpuPart, bool, u8, (u32, i32), [f32; 3])> = Vec::with_capacity(m.batches.len() + 2);
     for (k, part) in m.batches.iter().enumerate() {
         let fbi = m.file_index.get(k).copied();
         if cut_set.is_some_and(|c| fbi.is_some_and(|f| c.hide.contains(&f))) {
@@ -2067,12 +2079,12 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         let part = cut_set.and_then(|c| c.parts.iter().find(|(fb, _)| Some(*fb) == fbi)).map_or(part, |(_, p)| p);
         // A copy of its own has the whole batch only.
         let span = if std::ptr::eq(part, shared) { m.levels[k][level] } else { (0, part.index_count) };
-        items.push((part, m.unlit.get(k).copied().unwrap_or(false), m.skin.get(k).copied().unwrap_or(0), span));
+        items.push((part, m.unlit.get(k).copied().unwrap_or(false), m.skin.get(k).copied().unwrap_or(0), span, m.shine.get(k).copied().unwrap_or([0.0, 0.0, 18.0])));
     }
     if let Some(c) = cut_set {
         for (fb, p) in &c.parts {
             if !m.file_index.contains(fb) {
-                items.push((p, false, 0, (0, p.index_count)));
+                items.push((p, false, 0, (0, p.index_count), [0.0, 0.0, 18.0]));
             }
         }
     }
@@ -2080,7 +2092,7 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
     // the uniforms of a stage anew when one of them was set: the bones alone are 3 KiB).
     let mut given = [None; 2];
     let mut current = None;
-    for (part, unlit, skin_kind, (first, count)) in items {
+    for (part, unlit, skin_kind, (first, count), shine) in items {
         let cut = matches!(part.alpha, Alpha::Test(_));
         let (program, u) = &programs[cut as usize];
         if current != Some(cut) {
@@ -2123,6 +2135,10 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         };
         let opacity = (1.0 - look.fade).clamp(0.0, 1.0);
         gl.uniform_1_f32(u.opacity.as_ref(), opacity);
+        // No shine on what has no light on it or is added light.
+        // The wearer's skin on a worn model: the skin's own faint sheen.
+        let shine = if unlit || adds { [0.0, 0.0, 18.0] } else if skin_kind != 0 { [0.12, 0.0, 14.0] } else { shine };
+        gl.uniform_3_f32(u.shine.as_ref(), shine[0], shine[1], shine[2]);
         // A cut-out's edge where it was, the alpha being lowered with the rest.
         gl.uniform_1_f32(u.alpha_ref.as_ref(), if alpha_ref > 0.0 { alpha_ref * opacity } else { alpha_ref });
         if opacity < 1.0 && !part.alpha.blended() {
@@ -2341,7 +2357,7 @@ pub(crate) fn shared_programs(r: &mut Renderer) -> Result<[(glow::Program, Unifo
     if let Some(cached) = r.actor_programs {
         return Ok(cached);
     }
-    let programs = unsafe { [build(r, "")?, build(r, "#define CUTOUT\n")?] };
+    let programs = unsafe { [build(r, "#define SHINE\n")?, build(r, "#define SHINE\n#define CUTOUT\n")?] };
     r.actor_programs = Some(programs);
     Ok(programs)
 }
@@ -2380,8 +2396,35 @@ unsafe fn build(r: &Renderer, defines: &str) -> Result<(glow::Program, Uniforms)
             grade: ["u_grade_r", "u_grade_g", "u_grade_b", "u_grade_off"].map(|n| gl.get_uniform_location(program, n)),
             point: loc("u_point"),
             point_col: loc("u_point_col"),
+            shine: loc("u_shine"),
         },
     ))
+}
+
+/// Each cooked texture's shine (specular, environment) from `actors/shine.txt`, read once.
+static SHINE: std::sync::OnceLock<HashMap<String, (f32, f32)>> = std::sync::OnceLock::new();
+
+/// The shine uniform of a batch whose texture is `name`: (specular, environment, glossiness)
+/// [design: the original's specular strength is its normal map's alpha texel by texel, its
+/// mean over the texture here; the glossiness its material's, one value here; the
+/// environment map a mirror of the ambient and sun light].
+fn shine_of(dir: Option<&Path>, name: Option<&str>) -> [f32; 3] {
+    let table = SHINE.get_or_init(|| {
+        dir.and_then(|d| std::fs::read_to_string(d.join(fmt::ACTOR_DIR).join("shine.txt")).ok())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let mut w = l.split_whitespace();
+                let (n, s, e) = (w.next()?, w.next()?.parse::<f32>().ok()?, w.next()?.parse::<f32>().ok()?);
+                Some((n.to_string(), (s.clamp(0.0, 1.0), e.clamp(0.0, 1.0))))
+            })
+            .collect()
+    });
+    match name.and_then(|n| table.get(n.trim_end_matches(".dds"))) {
+        // The mean of a mask that is bright only where it shines: twice it, at most 0.6.
+        Some(&(s, e)) => [(s * 2.0).min(0.6), (e * 1.5).min(0.5), if e > 0.05 { 40.0 } else { 18.0 }],
+        None => [0.0, 0.0, 18.0],
+    }
 }
 
 #[cfg(test)]
