@@ -20,6 +20,54 @@ use nvv_game::idleplay::{normalize, IdleClips, Run};
 use std::collections::{HashMap, HashSet};
 
 /// What the actors play and the conversation parts the gestures follow.
+/// Hit reactions: torso, head, left and right arm, left and right leg, the first of each
+/// list that a skeleton's folder has [NVForever engine/nvforever/src/locomotion.rs
+/// `FLINCHES`, from the `_male` and creature `idleanims` names].
+const FLINCHES: [&[&str]; 6] = [
+    &["idleanims\\mt_hittorso.kf", "idleanims\\specialidle_hittorso.kf", "idleanims\\mtspecialidle_hittorso.kf", "idleanims\\hitreaction_torso.kf"],
+    &["idleanims\\mt_hithead.kf", "idleanims\\specialidle_hithead.kf", "idleanims\\mtspecialidle_hithead.kf", "idleanims\\hitreaction_head.kf"],
+    &[
+        "idleanims\\mt_hitarmleft.kf",
+        "idleanims\\specialidle_hitarmleft.kf",
+        "idleanims\\specialidle_hitleftarm.kf",
+        "idleanims\\mtspecialidle_hitarmleft.kf",
+        "idleanims\\mtspecialidle_hitleftarm.kf",
+        "idleanims\\hitreaction_leftarm.kf",
+        "idleanims\\specialidle_hitarms.kf",
+        "idleanims\\mtspecialidle_hitleft.kf",
+    ],
+    &[
+        "idleanims\\mt_hitarmright.kf",
+        "idleanims\\specialidle_hitarmright.kf",
+        "idleanims\\specialidle_hitrightarm.kf",
+        "idleanims\\mtspecialidle_hitarmright.kf",
+        "idleanims\\mtspecialidle_hitrightarm.kf",
+        "idleanims\\hitreaction_rightarm.kf",
+        "idleanims\\specialidle_hitarms.kf",
+        "idleanims\\mtspecialidle_hitright.kf",
+    ],
+    &[
+        "idleanims\\mt_hitlegleft.kf",
+        "idleanims\\specialidle_hitlegleft.kf",
+        "idleanims\\specialidle_hitleftleg.kf",
+        "idleanims\\mtspecialidle_hitlegleft.kf",
+        "idleanims\\mtspecialidle_hitleftleg.kf",
+        "idleanims\\hitreaction_leftleg.kf",
+        "idleanims\\specialidle_hitlegs.kf",
+        "idleanims\\mtspecialidle_hitleft.kf",
+    ],
+    &[
+        "idleanims\\mt_hitlegright.kf",
+        "idleanims\\specialidle_hitlegright.kf",
+        "idleanims\\specialidle_hitrightleg.kf",
+        "idleanims\\mtspecialidle_hitlegright.kf",
+        "idleanims\\mtspecialidle_hitrightleg.kf",
+        "idleanims\\hitreaction_rightleg.kf",
+        "idleanims\\specialidle_hitlegs.kf",
+        "idleanims\\mtspecialidle_hitright.kf",
+    ],
+];
+
 pub struct IdleDriver {
     clips: IdleClips,
     /// What each actor plays, and why.
@@ -104,6 +152,19 @@ impl IdleDriver {
             player_run: None,
             player_asked: Vec::new(),
         }
+    }
+
+    /// A hit reaction for skeleton `skeleton`: the first clip of `FLINCHES[part]` (else the
+    /// torso's) its folder has, and its length.
+    pub fn flinch_clip(&self, skeleton: &str, part: usize) -> Option<(String, f32)> {
+        let folder = self.clips.folder(skeleton)?;
+        let find = |k: usize| {
+            FLINCHES[k].iter().find_map(|name| {
+                let c = self.clips.by_path.get(&format!("meshes\\{folder}\\{name}"))?;
+                (c.len > 0.1).then(|| (c.clip.clone(), c.len))
+            })
+        };
+        find(part.min(5)).or_else(|| find(0))
     }
 
     /// The idle tree's folder of a cooked skeleton (`characters\\_male`).

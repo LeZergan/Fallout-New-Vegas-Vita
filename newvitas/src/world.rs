@@ -128,6 +128,9 @@ pub struct World {
     water: Option<nvv_render::water::Water>,
     /// Real seconds since the world loaded (water ripples).
     seconds: f32,
+    /// When each actor's last hit reaction ends or ended (`seconds`), for the stagger
+    /// cooldown.
+    flinch_end: HashMap<u32, f32>,
     /// Index into `places` of the last jump.
     place: usize,
     /// Where CIRCLE jumps: the map markers from `places.txt` (name, x, y), else PLACES.
@@ -1405,6 +1408,7 @@ pub fn load() -> Option<World> {
         weather: None,
         water,
         seconds: 0.0,
+        flinch_end: HashMap::new(),
         place: 0,
         places: load_places(),
         maps: std::collections::HashMap::new(),
@@ -9834,6 +9838,31 @@ impl World {
         }
     }
 
+    /// The nearest living actor in the player's place plays hit reaction `part` (dev
+    /// scripts: `stagger`), as a staggering hit starts it.
+    #[cfg(feature = "devscript")]
+    pub fn dev_stagger(&mut self, part: usize) {
+        let here = self.here();
+        let Some(actors) = self.actors.as_ref() else { return };
+        let a = actors.borrow();
+        let near = (0..a.placed.len())
+            .filter(|&i| a.placed[i].place == here && !a.states[i].dead && !a.hidden.contains(&i))
+            .min_by(|&x, &y| a.states[x].pos.distance(self.body.pos).total_cmp(&a.states[y].pos.distance(self.body.pos)));
+        let Some(i) = near else { return };
+        let form = a.placed[i].form_id;
+        match self.idles.flinch_clip(&a.placed[i].skeleton, part) {
+            Some((clip, len)) => {
+                crate::info!("Hit reaction: {} ({form:08X}) staggers for {len:.1} s (dev script)", a.placed[i].name);
+                self.flinch_end.insert(form, self.seconds + len);
+                self.combat.flinches.insert(i, (clip, 0.0, len));
+            }
+            None => crate::info!("Hit reaction: {} has none", a.placed[i].name),
+        }
+        drop(a);
+        // The view onto it, to see it.
+        self.dev_aim_at(form);
+    }
+
     #[cfg(feature = "devscript")]
     pub fn dev_trace_fp(&mut self, secs: f32) {
         self.trace_fp = self.seconds + secs;
@@ -12934,6 +12963,7 @@ impl World {
                     let scale = if melee_reach.is_some() && !ph.vats { self.strike_scale } else { 1.0 };
                     let (weapon, loaded) = ph.source.unwrap_or_else(|| (self.gun.def.id, self.ammo_pool().first().copied()));
                     let mut last = None;
+                    let (mut guard_broken, mut crippled_now) = (false, false);
                     for pellet in 0..ph.landed {
                         let roll = rolls[(k + pellet as usize) % rolls.len()];
                         // A blow on a fighter holding its block: mitigated from its front
@@ -12943,6 +12973,7 @@ impl World {
                             let facing = a.states[ph.actor].rot_z;
                             let front = fnv_combat::damage::from_front([facing.sin(), facing.cos()], (a.states[ph.actor].pos - self.body.pos).to_array());
                             self.game.rules_hit_on_blocker(weapon, r, &ph.part, ph.mult, roll, scale, front, scale > 1.0).map(|(h, blocked, staggered)| {
+                                guard_broken |= staggered;
                                 if blocked || staggered {
                                     crate::info!("Melee: {} blocks the blow ({:.1} damage{})", a.placed[ph.actor].name, h.dealt, if staggered { ", the power attack breaks it" } else { "" });
                                 }
@@ -12968,9 +12999,24 @@ impl World {
                             }
                         }
                         let died = h.died;
+                        crippled_now |= h.crippled;
                         last = Some(h);
                         if died {
                             break;
+                        }
+                    }
+                    // Its hit reaction, by NVForever's stagger rule (`deaths.rs`): the hit
+                    // that cripples, later hits on a crippled part or with the torso
+                    // crippled after the cooldown; a power attack that broke its block
+                    // staggers it with the torso's.
+                    if last.as_ref().is_some_and(|h| !h.died) && !a.states[ph.actor].dead && a.states[ph.actor].fall <= 0.0 {
+                        let since = self.flinch_end.get(&r).map(|end| self.seconds - end);
+                        let part = if guard_broken { Some(0) } else { self.game.staggers(r, &ph.part, crippled_now, since) };
+                        if let Some((clip, len)) = part.and_then(|k| self.idles.flinch_clip(&a.placed[ph.actor].skeleton, k)) {
+                            crate::info!("Hit reaction: {} staggers for {len:.1} s ({})", a.placed[ph.actor].name, if guard_broken { "its block broken" } else if crippled_now { "crippled now" } else { "crippled" });
+                            self.flinch_end.insert(r, self.seconds + len);
+                            self.combat.flinches.insert(ph.actor, (clip, 0.0, len));
+                            self.combat.npc_blocking.remove(&r);
                         }
                     }
                     // A melee blow that landed: the special move's effect, then the

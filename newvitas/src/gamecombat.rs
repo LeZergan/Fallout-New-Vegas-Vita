@@ -1228,6 +1228,31 @@ impl GameLayer {
 
     /// A fleeing actor that stopped: the cower the idle tree gives it (asked of the game,
     /// played by `crate::gameidles`) [NVForever idles.md §13].
+    /// Whether a hit on `target` at `part` (that `crippled_now` its limb or not) makes it
+    /// play its hit reaction (NVForever `fnv_combat::damage::staggers`, the rule its
+    /// `deaths.rs` staggers NPCs by; `since_last`: seconds since its last reaction ended,
+    /// negative while one plays): which one, 0 torso, 1 head, 2 and 3 the left and right
+    /// arm, 4 and 5 the left and right leg.
+    pub fn staggers(&mut self, target: u32, part: &str, crippled_now: bool, since_last: Option<f32>) -> Option<usize> {
+        let cd = data()?;
+        let GameLayer::Running(g, ..) = self else { return None };
+        let t = FormId(target);
+        let code = limb_condition(part);
+        let part_crippled = code.is_some_and(|c| g.actor_value_now(t, c) <= 0.0);
+        let torso_crippled = g.actor_value_now(t, 26) <= 0.0;
+        if !fnv_combat::damage::staggers(&cd.tuning, crippled_now, part_crippled, torso_crippled, since_last) {
+            return None;
+        }
+        Some(match code {
+            Some(25 | 31) => 1,
+            Some(27) => 2,
+            Some(28) => 3,
+            Some(29) => 4,
+            Some(30) => 5,
+            _ => 0,
+        })
+    }
+
     pub fn cower(&mut self, r: u32, folder: &str) -> Option<String> {
         let GameLayer::Running(g, ..) = self else { return None };
         let id = FormId(r);

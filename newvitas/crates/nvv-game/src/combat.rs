@@ -305,6 +305,9 @@ pub struct Combat {
     /// Fighters holding a block now, by reference (the player's blows on them are
     /// mitigated from the front).
     pub npc_blocking: std::collections::HashSet<u32>,
+    /// Actors playing a hit reaction: its clip, how far in, its length (`World` starts them
+    /// by NVForever's stagger rule). It breaks off what it did and does nothing else.
+    pub flinches: HashMap<usize, (String, f32, f32)>,
     /// Gunmen with an up or down aim laid over them, and its clip (`set_tilt`).
     tilted: HashMap<usize, String>,
     /// The player is striking or shooting, and is holding up a block.
@@ -445,7 +448,7 @@ impl Combat {
     }
 
     pub fn new() -> Combat {
-        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), tilted: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
+        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), tilted: HashMap::new(), flinches: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
     }
 
     pub fn committed_weapon(&self, actor: u32) -> Option<u32> {
@@ -480,6 +483,7 @@ impl Combat {
         if stale {
             if self.near_key.is_some_and(|(p, _)| p != place) {
                 self.weapon_attacks.clear();
+                self.flinches.clear();
                 self.creature_swings.clear();
             }
             self.near.clear();
@@ -602,7 +606,25 @@ impl Combat {
                 self.creature_swings.remove(&form);
                 continue;
             }
+            // Staggered by a hit: its reaction plays whole, its swing or aim broken off.
+            if !st.dead {
+                if let Some((clip, t, len)) = self.flinches.get_mut(&i) {
+                    *t += dt;
+                    if *t < *len {
+                        let (clip, t) = (clip.clone(), *t);
+                        actors.full_attack(i, Some((&clip, t)));
+                        actors.overlay.remove(&i);
+                        self.weapon_attacks.remove(&form);
+                        self.creature_swings.remove(&form);
+                        self.npc_blocking.remove(&form);
+                        continue;
+                    }
+                    self.flinches.remove(&i);
+                    actors.full_attack(i, None);
+                }
+            }
             if st.dead {
+                self.flinches.remove(&i);
                 actors.full_attack(i, None);
                 self.weapon_attacks.remove(&form);
                 self.creature_swings.remove(&form);
@@ -1275,6 +1297,7 @@ impl Combat {
         self.tactics.clear();
         self.strikers.clear();
         self.npc_blocking.clear();
+        self.flinches.clear();
         self.stepping.clear();
         self.weapon_attacks.clear();
         self.creature_swings.clear();

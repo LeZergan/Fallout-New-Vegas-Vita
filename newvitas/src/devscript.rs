@@ -153,6 +153,12 @@ impl Script {
                 }
                 self.shot.is_none()
             }
+            "stagger" => {
+                if let Some(w) = world {
+                    w.dev_stagger(num(1, 0.0) as usize);
+                }
+                true
+            }
             "trace-fp" => {
                 if let Some(w) = world {
                     w.dev_trace_fp(num(1, 2.0));
