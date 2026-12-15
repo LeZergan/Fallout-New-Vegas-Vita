@@ -133,6 +133,10 @@ pub struct PlayerBody {
     defaults: HashMap<&'static str, TimedClip>,
     actions: HashMap<&'static str, TimedClip>,
     weapon: Option<String>,
+    /// The skeleton's limping walk and run (`actors/hurt.txt`), when cooked.
+    hurt: nvv_cooked::actors::HurtClips,
+    /// On a crippled leg ([`PlayerBody::set_limping`]).
+    limping: bool,
     legs: Legs,
     t: f32,
     clock: f32,
@@ -175,7 +179,14 @@ impl PlayerBody {
             Some((key, TimedClip { name, length }))
         }).collect();
         let weapon = field("weapon");
-        Ok(Self { set, base, armed: vec![None; BASES.len()], furniture: None, held_t: None, actions: defaults.clone(), defaults, weapon, legs: Legs::Idle, t: 0.0, clock: 0.0 })
+        // The limping clips of the player's skeleton (NVForever docs/spec-notes/actors.md
+        // §8.11: one crippled leg is enough, for the player as for NPCs).
+        let hurt = nvv_cooked::actors::read_hurt(&std::fs::read_to_string(dir.join("actors/hurt.txt")).unwrap_or_default())
+            .remove(&set.placed[0].skeleton)
+            .map(|h| nvv_cooked::actors::HurtClips { walk: h.walk.filter(|c| set.preload_clip(c).is_some()), run: h.run.filter(|c| set.preload_clip(c).is_some()) })
+            .unwrap_or(nvv_cooked::actors::HurtClips { walk: None, run: None });
+        set.preload(r);
+        Ok(Self { set, base, armed: vec![None; BASES.len()], furniture: None, held_t: None, actions: defaults.clone(), defaults, weapon, hurt, limping: false, legs: Legs::Idle, t: 0.0, clock: 0.0 })
     }
 
     /// Holds another weapon: its model and its body clips (`tp_forward` … `tp_right` for
@@ -259,6 +270,11 @@ impl PlayerBody {
 
     /// Moves the body to `feet` facing `yaw` (radians from +x, counter-clockwise), the legs
     /// doing `legs` (their clip moved on by `dt`), the arms `arms`.
+    /// On a crippled leg: forward it walks and runs on the skeleton's limping clips.
+    pub fn set_limping(&mut self, on: bool) {
+        self.limping = on;
+    }
+
     pub fn update(&mut self, feet: Vec3, yaw: f32, legs: Legs, arms: Arms, dt: f32) {
         if legs != self.legs {
             // Off furniture: the body stands turned another way than the clip's frame, so
@@ -282,8 +298,16 @@ impl PlayerBody {
             Arms::Equip(_, hand) | Arms::Holster(_, hand) | Arms::Throw(_, hand) => hand,
             _ => true,
         };
+        let limp = match legs {
+            _ if !self.limping => None,
+            Legs::Forward => self.hurt.walk.as_ref(),
+            Legs::FastForward => self.hurt.run.as_ref().or(self.hurt.walk.as_ref()),
+            _ => None,
+        };
         let base = if legs == Legs::Furniture {
             self.furniture.as_ref()
+        } else if limp.is_some() {
+            limp
         } else {
             self.armed[i].as_ref().filter(|_| in_hand).or(self.base[i].as_ref()).or_else(|| self.base[match legs {
                 Legs::FastBackward => Legs::Backward,

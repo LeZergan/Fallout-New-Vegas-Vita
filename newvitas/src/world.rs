@@ -10805,6 +10805,7 @@ impl World {
         // A gun held by a body that faces elsewhere points ahead of it, not where the view does.
         let turned = self.settings.free_body && third;
         let arms = if turned && self.body_faces <= 0.0 && matches!(arms, Arms::Aim(_)) { Arms::Aim(0.0) } else { arms };
+        b.set_limping(self.mobility.leg_crippled);
         b.update(self.body.pos + self.body.draw_offset(), if turned { self.body_yaw } else { self.yaw }, self.body_legs, arms, dt);
         let planes = nvv_render::cooked::frustum_planes(viewproj);
         b.draw(&mut self.renderer, viewproj, &planes, cam, light);
