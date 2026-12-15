@@ -3907,6 +3907,11 @@ impl World {
         let first = !self.status_done;
         let Some(g) = self.game.game_mut() else { return };
         let moved = g.take_teleported();
+        for r in &moved {
+            if !self.ai_index.contains_key(&r.0) || self.game.ref_now(r.0).is_none() {
+                crate::info!("Script move of {:08X} not followed: drawn {}, where the game has it {:?}", r.0, self.ai_index.contains_key(&r.0), self.game.ref_now(r.0).map(|(p, at, _)| (p, at.round())));
+            }
+        }
         let mut to: Vec<(usize, u32, Place, Vec3, f32)> = moved.iter().filter_map(|r| self.ai_index.get(&r.0).map(|&i| (i, r.0))).filter_map(|(i, r)| self.game.ref_now(r).map(|(p, at, rot)| (i, r, p, at, rot))).collect();
         if first {
             let a = actors.borrow();
