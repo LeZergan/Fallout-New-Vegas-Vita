@@ -48,7 +48,6 @@ pub struct Sync {
     markers: std::collections::HashMap<u32, Vec<(glam::Vec2, FormId)>>,
     reputation: crate::gamecrime::Reputation,
     /// The player's XP when last looked at.
-    xp_seen: Option<f64>,
     /// Quests announced (their first objective shown).
     announced: std::collections::HashSet<u32>,
     script_issues: std::collections::HashMap<String, std::collections::HashSet<String>>,
@@ -647,13 +646,7 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
         }
         run = item_event.filter(|_| pushed).map(|(added, item, count)| (added, item, count, sync.notices.len() - 1));
     }
-    let xp = g.player.xp;
-    if let Some(before) = sync.xp_seen {
-        if xp > before + 0.5 {
-            sync.notices.push(format!("+{:.0} XP", xp - before));
-        }
-    }
-    sync.xp_seen = Some(xp);
+    // Experience gained shows on the XP meter (nvv_game::xpmeter), not in the corner.
     crime_notices(g, &mut sync.notices);
     // The challenges' steps and completions [NVForever challenges.md §4: the corner message,
     // "<challenge> <progress>/<threshold>", "Challenge completed: <challenge>"].

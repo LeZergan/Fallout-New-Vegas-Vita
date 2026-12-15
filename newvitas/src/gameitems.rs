@@ -40,6 +40,8 @@ pub struct HitView {
 /// The player's level as NVForever counts it.
 pub struct LevelView {
     pub level: i32,
+    /// The level cap.
+    pub max: i32,
     pub xp: f64,
     pub this: f64,
     pub next: f64,
@@ -362,16 +364,18 @@ impl GameLayer {
     pub fn level_view(&self) -> Option<LevelView> {
         let GameLayer::Running(g, ..) = self else { return None };
         let s = fnv_game::experience::standing(g);
-        Some(LevelView { level: s.level, xp: s.xp, this: s.this, next: s.next, due: fnv_game::experience::level_up_due(g) })
+        Some(LevelView { level: s.level, max: s.max, xp: s.xp, this: s.this, next: s.next, due: fnv_game::experience::level_up_due(g) })
     }
 
     /// The level-up menu, when a level is due (and nobody fights or looks for the player:
     /// `experience::hunters`) or a script opened it; not over another menu.
-    pub fn begin_level_up(&mut self) -> Option<crate::gamelevelup::LevelUp> {
+    /// `meter_ready`: the XP meter's level-up sound played long enough ago
+    /// (`nvv_game::xpmeter::Meter::menu_ready`); a script's menu does not wait for it.
+    pub fn begin_level_up(&mut self, meter_ready: bool) -> Option<crate::gamelevelup::LevelUp> {
         let GameLayer::Running(g, ..) = self else { return None };
         let asked = match g.menu {
             Some(code) => code == fnv_game::game::menus::LEVEL_UP,
-            None => fnv_game::experience::level_up_due(g) && fnv_game::experience::hunters(g) == 0,
+            None => meter_ready && fnv_game::experience::level_up_due(g) && fnv_game::experience::hunters(g) == 0,
         };
         asked.then(|| crate::gamelevelup::LevelUp::begin(g))
     }

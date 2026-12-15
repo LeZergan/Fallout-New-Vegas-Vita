@@ -907,6 +907,8 @@ pub struct World {
     mobility_in: f32,
     /// The crippled-limb picture at the HUD's top right.
     limb_flash: nvv_game::pipboy::LimbFlash,
+    /// The HUD's XP meter and the level-up menu's wait (`nvv_game::xpmeter`).
+    xp_meter: nvv_game::xpmeter::Meter,
     /// The heartbeat at low health.
     heartbeat: nvv_game::heartbeat::Heartbeat,
     was_overencumbered: bool,
@@ -2035,6 +2037,7 @@ pub fn load() -> Option<World> {
         mobility: crate::gamecombat::PlayerMobility::default(),
         mobility_in: 0.0,
         limb_flash: Default::default(),
+        xp_meter: Default::default(),
         heartbeat: Default::default(),
         was_overencumbered: false,
         concussion_in: 16.0,
@@ -2741,6 +2744,7 @@ impl World {
         }
         self.limb_flash.tick(real_dt);
         self.step_heartbeat(real_dt);
+        self.step_xp_meter(real_dt);
         // Not while the weapon is still coming out or going away. L zooms ranged weapons and
         // raises a guard block when holding melee/unarmed weapons.
         let is_melee = self.gun.def.melee.is_some() || self.gun.def.id == nvv_game::weapon::FISTS_ID;
@@ -6063,6 +6067,32 @@ impl World {
         }
     }
 
+    /// The XP meter (`nvv_game::xpmeter`): reads the player's experience (NVForever's, else
+    /// New Vitas's own count), plays its sounds; its time runs while the HUD is up.
+    fn step_xp_meter(&mut self, dt: f32) {
+        use nvv_game::xpmeter::{Standing, GAIN_SOUND, LEVEL_UP_SOUND};
+        let now = match self.game.level_view() {
+            Some(l) => Standing { xp: l.xp, level: l.level, max: l.max, this: l.this, next: l.next },
+            None => {
+                let (p, r) = (&self.progress, &self.xp_rules);
+                Standing { xp: p.xp as f64, level: p.level as i32, max: r.cap() as i32, this: r.total(p.level) as f64, next: r.total(p.level + 1) as f64 }
+            }
+        };
+        let hud_up = self.walking && !self.pipboy.open && self.live.is_none() && self.talk.is_none() && self.level_up.is_none() && self.nv_menu.is_none() && self.chargen.is_none() && self.combat.dead_for.is_none();
+        let heard = self.xp_meter.step(&now, dt, hud_up);
+        if heard.gain {
+            crate::info!("XP meter: {:.0} XP, level {}, {:.0}% to {}", now.xp, now.level, now.fraction() * 100.0, now.level + 1);
+            self.sound.scripted(GAIN_SOUND, None, self.eye, Vec3::X);
+        }
+        if heard.level_up {
+            crate::info!("XP meter: level-up sound (level {} earned); the menu follows in {:.1} s", now.level + 1, nvv_game::xpmeter::LEVEL_UP_DELAY);
+            self.sound.scripted(LEVEL_UP_SOUND, None, self.eye, Vec3::X);
+        }
+        if heard.level_up_word {
+            crate::info!("XP meter: LEVEL UP ({} -> {})", now.level, now.level + 1);
+        }
+    }
+
     /// The level-up menu (`crate::gamelevelup`), opened on foot with no other menu up:
     /// UP/DOWN pick; RIGHT/LEFT (held: again and again) spend or take back a skill point;
     /// CROSS takes or gives back a perk; TRIANGLE, START (or CROSS on the skills) go on
@@ -6072,7 +6102,7 @@ impl World {
         let Some(mut lu) = self.level_up.take() else {
             let free = self.walking && !self.pipboy.open && self.live.is_none() && self.picking.is_none() && self.chargen.is_none() && self.nv_menu.is_none() && self.combat.dead_for.is_none() && self.combat.engaged == 0;
             if free {
-                self.level_up = self.game.begin_level_up();
+                self.level_up = self.game.begin_level_up(self.xp_meter.menu_ready());
                 if let Some(lu) = &self.level_up {
                     crate::info!("Level up: level {} ({} skill points, perk {})", lu.level, lu.skills.points, if lu.brings_perk() { "this level" } else { "next level" });
                 }
@@ -13663,8 +13693,6 @@ impl World {
                 self.combat.health += self.combat.max_health - before;
                 crate::info!("Level up: level {}, health {:.0}", self.progress.level, self.combat.max_health);
                 self.toast = Some((format!("{{Level}} {}", self.progress.level), 3.0));
-            } else if xp > 0 {
-                self.toast = Some((format!("+{xp} {{XP}}"), 1.5));
             }
         }
         // New Vitas's own count (no rules: the rules' lines are above).
@@ -14339,6 +14367,7 @@ impl World {
             };
             nvv_game::hud::draw_hud(ui, &self.hud_art, &view);
             self.limb_flash.draw(ui, &self.pipboy.art, view.alpha);
+            self.xp_meter.draw(ui, &self.hud_art, view.alpha);
         }
         let _ = target;
         // No text on the player's death: the original shows none (the user, 2026-12-02).
@@ -15149,6 +15178,7 @@ impl World {
     /// Puts the game back as saved (after loading, the first cells already around it).
     fn restore(&mut self, sv: &nvv_game::save::SaveGame) {
         self.objects.reshow();
+        self.xp_meter.reset();
         self.hour = sv.hour;
         if let Some((x, l)) = sv.xp {
             self.progress = nvv_game::xp::Progress { xp: x, level: l.max(1), points: 0 };

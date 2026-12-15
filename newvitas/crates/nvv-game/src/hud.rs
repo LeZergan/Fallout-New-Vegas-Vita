@@ -111,6 +111,9 @@ pub struct HudArt {
     /// The radiation meter's bracket and pointer (NVForever radiation.md §6).
     pub rad_bracket: Option<usize>,
     pub rad_pointer: Option<usize>,
+    /// The XP meter's bracket and pointer (`crate::xpmeter`).
+    pub xp_bracket: Option<usize>,
+    pub xp_pointer: Option<usize>,
 }
 
 impl HudArt {
@@ -151,6 +154,8 @@ impl HudArt {
             caps_buy_on: load("caps_buy_on.dds"),
             rad_bracket: load("rad_bracket.dds"),
             rad_pointer: load("rad_pointer.dds"),
+            xp_bracket: load("xp_bracket.dds"),
+            xp_pointer: load("xp_pointer.dds"),
             crosshair_filled: load_piece(r, &dir, "crosshair_filled"),
             info_divider: load_piece(r, &dir, "info_divider"),
             message_bracket: load_piece(r, &dir, "message_bracket"),

@@ -19,8 +19,10 @@ pub const GEIGER: [&str; 3] = ["UIPipBoyRadiationA", "UIPipBoyRadiationB", "UIPi
 /// falls back to: NVForever default-objects.md, the DOBJ's file is not shipped); the hard
 /// landing of a damaging fall (Actor::Move @fnv 0x008a62b0); the heartbeats at low health
 /// (PlayerCharacter::DamageModActorValue @fnv 0x0093b7a0).
-pub const OWN: [&str; 18] = [
+pub const OWN: [&str; 20] = [
     "MUSDeath",
+    "UIPopUpExperienceUp",
+    "UILevelUpText",
     "UIHealthHeartbeatALP",
     "UIHealthHeartbeatBLP",
     "FSTLandHardHeavy",

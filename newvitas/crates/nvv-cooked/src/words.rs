@@ -3,7 +3,7 @@
 //! The names are those the game's menu files use (`menus\main\*.xml`, `menus\globals.xml`).
 
 /// (the English word, the setting).
-pub const WORDS: [(&str, &str); 195] = [
+pub const WORDS: [(&str, &str); 196] = [
     // The Pip-Boy's three headings and their sub-tabs.
     ("STATS", "sStats"),
     ("ITEMS", "sInventoryItems"),
@@ -27,6 +27,8 @@ pub const WORDS: [(&str, &str); 195] = [
     ("HP", "sStatsHP"),
     ("AP", "sStatsAP"),
     ("XP", "sStatsXP"),
+    // The XP meter's word for an earned level.
+    ("LEVEL UP", "sLevelUp"),
     ("Wg", "sInventoryWeight"),
     ("DT", "sInventoryDamageThreshold"),
     ("Caps", "sInventoryCaps"),
