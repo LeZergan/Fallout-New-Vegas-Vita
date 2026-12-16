@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 mod airmeter;
+mod ambient;
 mod arms;
 mod blastfx;
 mod creator;
@@ -1498,6 +1499,7 @@ fn main() {
     let soun_only = args.iter().position(|a| a == "--soun").map(|i| args.remove(i)).is_some();
     let air_only = args.iter().position(|a| a == "--air").map(|i| args.remove(i)).is_some();
     let objects_only = args.iter().position(|a| a == "--objects").map(|i| args.remove(i)).is_some();
+    let ambient_only = args.iter().position(|a| a == "--ambient").map(|i| args.remove(i)).is_some();
     let lockpick_only = args.iter().position(|a| a == "--lockpick").map(|i| args.remove(i)).is_some();
     let spawns_only = args.iter().position(|a| a == "--spawns").map(|i| args.remove(i)).is_some();
     let gore_only = args.iter().position(|a| a == "--gore").map(|i| args.remove(i)).is_some();
@@ -1984,6 +1986,12 @@ fn main() {
     // --lockpick: only the lockpicking screen's lock and bobby pin (actors/lockpick.txt).
     if lockpick_only {
         println!("{}", objects::cook_lockpick(&mut out));
+        return;
+    }
+    if ambient_only {
+        // The sound markers and the cells' background loops: `sound/ambient.txt`.
+        let t = Instant::now();
+        println!("{} in {:.1} s", ambient::cook(&lo, &schema, &ix, &interiors, &worlds, &mut out), t.elapsed().as_secs_f32());
         return;
     }
     if objects_only {

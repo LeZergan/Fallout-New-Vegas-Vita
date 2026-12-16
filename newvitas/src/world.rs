@@ -570,6 +570,9 @@ pub struct World {
     loose_rx: Option<std::sync::mpsc::Receiver<nvv_game::loose::LooseSet>>,
     loose_near: Vec<usize>,
     loose_check: f32,
+    /// The world's own sounds: markers and the cell's background loop.
+    ambient: nvv_game::ambient::Ambient,
+    ambient_logged: Option<(nvv_cooked::interiors::Place, Vec3)>,
     /// Disarmed actors going for a weapon on the ground (by reference; `crate::gamedisarm`).
     fetching: HashMap<u32, Fetching>,
     /// Seconds to the next look for weapons to take up.
@@ -1788,6 +1791,12 @@ pub fn load() -> Option<World> {
             crate::info!("Sound: {} creatures with sounds, {} footstep sounds, {} sounds scripts play", s.creature_count(), s.footstep_count(), s.scripted_count());
             s
         },
+        ambient: {
+            let a = std::fs::read_to_string(Path::new(config::cooked_dir()).join("sound").join("ambient.txt")).map(|t| nvv_game::ambient::Ambient::read(&t)).unwrap_or_default();
+            crate::info!("Ambient: {} sound markers", a.markers.len());
+            a
+        },
+        ambient_logged: None,
         voice_line: None,
         voice_wait: 0.0,
         gun,
@@ -2759,6 +2768,7 @@ impl World {
         }
         self.limb_flash.tick(real_dt);
         self.step_heartbeat(real_dt);
+        self.step_ambient(real_dt);
         self.step_xp_meter(real_dt);
         // Not while the weapon is still coming out or going away. L zooms ranged weapons and
         // raises a guard block when holding melee/unarmed weapons.
@@ -10945,6 +10955,30 @@ impl World {
 
     /// The heartbeat's loop (`nvv_game::heartbeat`): started once its file is decoded, faded
     /// out over a second.
+    /// The sound markers and the cell's background loop (`nvv_game::ambient`), each frame.
+    fn step_ambient(&mut self, dt: f32) {
+        let place = self.here();
+        let forward = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
+        let (eye, hour) = (self.eye, self.hour);
+        let running = self.game.running();
+        let game = &self.game;
+        let before = (self.ambient.bed_sound(), self.ambient.loops_playing());
+        self.ambient.update(&mut self.sound, place, eye, forward, hour, dt, |r| if running { game.ref_shown(r) } else { None });
+        let after = (self.ambient.bed_sound(), self.ambient.loops_playing());
+        if before != after {
+            crate::info!("Ambient: background loop {}, {} placed loops sounding", after.0.map_or("none".to_string(), |s| format!("{s:08X}")), after.1);
+        }
+        // The nearest marker, once per place and 3000 units moved (to check by the log).
+        if self.ambient_logged.is_none_or(|(p, at)| p != place || at.distance(eye) > 3000.0) {
+            self.ambient_logged = Some((place, eye));
+            let near = self.ambient.markers.iter().filter(|m| m.place == place).min_by(|a, b| a.pos.distance(eye).total_cmp(&b.pos.distance(eye)));
+            if let Some(m) = near {
+                let shown = if running { self.game.ref_shown(m.reference) } else { None };
+                crate::info!("Ambient: nearest marker {:08X} ({:08X}) {:.0} units away, enabled {shown:?}, range {:?}", m.reference, m.sound, m.pos.distance(eye), self.sound.sound_range(m.sound));
+            }
+        }
+    }
+
     fn step_heartbeat(&mut self, dt: f32) {
         use nvv_game::heartbeat::{Beat, FADE_SECONDS};
         const GAIN: f32 = nvv_game::sound::CREATURE_GAIN;

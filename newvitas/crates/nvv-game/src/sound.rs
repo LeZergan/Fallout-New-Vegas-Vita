@@ -81,7 +81,7 @@ impl GameSound {
         // The scripts' sounds, and the doors' and moving objects' (`nvv-actors --objects`).
         let (mut items, mut item_generic) = (HashMap::new(), (None, None));
         let soun = |w: Option<&&str>| w.and_then(|w| u32::from_str_radix(w, 16).ok());
-        for file in ["script_sounds.txt", "object_sounds.txt", "weather_sounds.txt", "item_sounds.txt"] {
+        for file in ["script_sounds.txt", "object_sounds.txt", "weather_sounds.txt", "item_sounds.txt", "ambient.txt"] {
             let Ok(t) = std::fs::read_to_string(dir.join("sound").join(file)) else { continue };
             for l in t.lines() {
                 let f: Vec<&str> = l.split(' ').collect();
@@ -125,6 +125,48 @@ impl GameSound {
         let own = self.items.get(&base).and_then(|&(u, d)| if up { u } else { d });
         let generic = if up { self.item_generic.0 } else { self.item_generic.1 };
         own.or(generic)
+    }
+
+    /// The attenuation distances of SOUN `id`, when cooked.
+    pub fn sound_range(&self, id: u32) -> Option<(f32, f32)> {
+        self.scripted.get(&id).map(|k| (k.min, k.max))
+    }
+
+    /// SOUN `id`'s first file looping at `gain`, `pan` (`crate::ambient`): its mixer id, or
+    /// None while it is still being decoded (asked for; the next call starts it).
+    pub fn loop_handle(&mut self, id: u32, gain: f32, pan: f32) -> Option<u32> {
+        let h = self.scripted_loop(id, gain)?;
+        self.mixer().set(h, gain, pan);
+        Some(h)
+    }
+
+    /// One of SOUN `id`'s files once at `gain`, `pan`: its mixer id, or None while it is
+    /// still being decoded (asked for).
+    pub fn once_handle(&mut self, id: u32, gain: f32, pan: f32) -> Option<u32> {
+        let n = self.scripted.get(&id)?.files.len();
+        let k = self.random(n);
+        let rel = self.scripted.get(&id)?.files.get(k)?.clone();
+        let known = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(&rel).cloned();
+        match known {
+            Some(Some(snd)) => Some(self.mixer().play_on(snd, gain, pan, false, Volume::Effects)),
+            Some(None) => None,
+            None => {
+                self.preload_async(&[rel]);
+                None
+            }
+        }
+    }
+
+    pub fn set_handle(&mut self, h: u32, gain: f32, pan: f32) {
+        self.mixer().set(h, gain, pan);
+    }
+
+    pub fn stop_handle(&mut self, h: u32) {
+        self.mixer().stop(h);
+    }
+
+    pub fn handle_playing(&self, h: u32) -> bool {
+        self.mixer().is_playing(h)
     }
 
     /// How many sounds scripts can play.
