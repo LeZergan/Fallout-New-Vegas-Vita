@@ -969,6 +969,13 @@ impl World {
         self.record("frame", total);
     }
 
+    /// One part of the AI stage: logged when slow, kept for the stats line by its name.
+    fn ai_part(&mut self, name: &'static str, what: &str, since: u64) -> u64 {
+        let now = slow_step(what, since);
+        self.record(name, now.saturating_sub(since) as f32 / 1000.0);
+        now
+    }
+
     fn record(&mut self, name: &'static str, ms: f32) {
         match self.prof.iter_mut().find(|p| p.0 == name) {
             Some(p) => {
@@ -2675,25 +2682,28 @@ impl World {
         let t_ai = crate::now_us();
         let t = crate::now_us();
         self.npc_ai(dt, paused);
-        let t = slow_step("npc AI", t);
+        let t = self.ai_part("ai.npcs", "npc AI", t);
+        for (k, name) in AI_NPC_PARTS.iter().enumerate() {
+            self.record(name, AI_NPC_US[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
+        }
         self.idles_frame(dt);
         self.script_alpha_frame();
-        let t = slow_step("idles", t);
+        let t = self.ai_part("ai.idles", "idles", t);
         self.spawns_frame(dt);
-        let t = slow_step("spawns", t);
+        let t = self.ai_part("ai.spawns", "spawns", t);
         self.knockouts_frame(dt);
-        let t = slow_step("knockouts, outfits, weapons", t);
+        let t = self.ai_part("ai.knockouts", "knockouts, outfits, weapons", t);
         self.disarm_frame(dt);
-        let t = slow_step("disarms and rearming", t);
+        let t = self.ai_part("ai.disarms", "disarms and rearming", t);
         self.tapes_frame(real_dt);
-        let t = slow_step("tapes and radio", t);
+        let t = self.ai_part("ai.tapes", "tapes and radio", t);
         self.objects_frame(dt);
-        let t = slow_step("objects that move", t);
+        let t = self.ai_part("ai.objects", "objects that move", t);
         self.lips_frame(real_dt);
-        let t = slow_step("faces", t);
+        let t = self.ai_part("ai.faces", "faces", t);
         self.look_targets();
         self.swap_objects_frame();
-        slow_step("looks", t);
+        self.ai_part("ai.looks", "looks", t);
         self.note("npc_ai", t_ai);
         let t_mid = crate::now_us();
         // Down the sights while L is held on foot (not in V.A.T.S. or a menu): the view
@@ -3005,7 +3015,18 @@ impl World {
             let want = self.vats_walk.unwrap_or(want);
             self.note("player", t_mid);
             let t_walk = crate::now_us();
+            // The walk by part, for the stats line (the Vita outdoors, 2026-12-16).
+            let mut walk_us = [0u64; WALK_PARTS.len()];
+            let mut walk_t = t_walk;
+            macro_rules! walk_mark {
+                ($k:expr) => {{
+                    let now = crate::now_us();
+                    walk_us[$k] += now.saturating_sub(walk_t);
+                    walk_t = now;
+                }};
+            }
             self.collision.update(self.body.pos, &spawn_job);
+            walk_mark!(0);
             if self.land_on_ground {
                 if let Some(g) = self.scene.height_at(self.body.pos.x, self.body.pos.y) {
                     self.body.pos.z = g + 40.0;
@@ -3030,6 +3051,7 @@ impl World {
             if let Some(a) = self.actors.as_ref() {
                 self.objects.walls(&mut a.borrow_mut(), self.body.pos, &mut walls);
             }
+            walk_mark!(1);
             let scene = &self.scene;
             let before = self.body.pos;
             let was_on_ground = self.body.on_ground;
@@ -3060,6 +3082,7 @@ impl World {
                 let move_dt = if self.vats_walk.is_some() && dt > 0.0 { real_dt } else { dt / self.turbo };
                 let step = self.body.step_with_water(&mut self.collision, &walls, &|x, y| if inside { None } else { scene.height_at(x, y) },
                     &|x, y| water.and_then(|w| w.surface_at(x, y)), want, jump, swim, move_dt);
+                walk_mark!(2);
                 // Pushed into a wall and put back (`nvv_phys::StepInfo::walled`): what was
                 // pushing, for the log (the loose boxes about it and the moving objects' walls).
                 if let Some((from, to)) = step.walled {
@@ -3079,6 +3102,7 @@ impl World {
                 self.loose_push(&solids, want);
                 self.ragdoll_push(want);
                 self.actor_push();
+                walk_mark!(3);
             } else {
                 self.body.vel = Vec3::ZERO;
             }
@@ -3142,6 +3166,7 @@ impl World {
                     self.body.on_ground, self.body.swimming, self.sneaking, nvv_phys::RUN_SPEED * 0.7, movement_dt,
                 );
             }
+            walk_mark!(4);
             // Crouched, the view 40 units lower [design], eased.
             let goal = if self.sneaking { 40.0 } else { 0.0 };
             self.crouch += (goal - self.crouch) * (dt * 8.0).min(1.0);
@@ -3156,6 +3181,9 @@ impl World {
                 }
             }
             self.note("walk", t_walk);
+            for (name, us) in WALK_PARTS.iter().zip(walk_us) {
+                self.record(name, us as f32 / 1000.0);
+            }
             if ready && posture.is_none() && !dead && !talking && dt > 0.0 {
                 self.step_breath(surface.is_some_and(|z| self.eye.z < z), dt);
             }
@@ -3422,6 +3450,9 @@ impl World {
         let armed = self.walking && !self.body.swimming && !talking && self.talk.is_none() && !self.holstered && !self.controls_off[2];
         self.fight(dir, armed, pull, reload && !vats_active && !restoring_sim, dt);
         self.note("fight", t);
+        for (k, name) in FIGHT_PARTS.iter().enumerate() {
+            self.record(name, FIGHT_US[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
+        }
         self.ragdoll_frame(dir, dt);
         let t_gore = crate::now_us();
         self.gore_frame(dt);
@@ -5290,6 +5321,12 @@ impl World {
         if !self.game.running() {
             return;
         }
+        let mut ai_t = crate::now_us();
+        let ai_mark = |k: usize, t: &mut u64| {
+            let now = crate::now_us();
+            AI_NPC_US[k].fetch_add(now.saturating_sub(*t), std::sync::atomic::Ordering::Relaxed);
+            *t = now;
+        };
         if self.ai_index.is_empty() {
             if let Some(a) = &self.actors {
                 self.ai_index = a.borrow().placed.iter().enumerate().map(|(i, p)| (p.form_id, i)).collect();
@@ -5305,6 +5342,7 @@ impl World {
         }
         self.follow_teammates();
         self.follow_script_moves();
+        ai_mark(0, &mut ai_t);
         let Some(actors) = self.actors.as_ref() else { return };
         let here = self.here();
         if self.ai_index.is_empty() {
@@ -5613,11 +5651,13 @@ impl World {
                 crate::info!("{l}");
             }
         }
+        ai_mark(1, &mut ai_t);
         if !paused && g.dialogue.is_none() && talking_to.is_none() {
             for l in gai.step(g, dt) {
                 crate::info!("{l}");
             }
         }
+        ai_mark(2, &mut ai_t);
         // Drawn where the AI has them; a fight (New Vitas's) takes an actor over.
         let mut a = actors.borrow_mut();
         let walkers: Vec<u32> = gai.ai.agents.keys().map(|k| k.0).collect();
@@ -8641,12 +8681,15 @@ impl World {
         let mut gai = self.gai.as_mut();
         let mut game = self.game.game_mut();
         for &i in list {
-            let s = a.states[i];
-            if s.dead || a.hidden.contains(&i) || a.ragdoll.contains_key(&i) {
+            // Every actor of the place is asked each frame (thousands outside): the position
+            // first, the two map lookups only for those within reach. In the other order this
+            // held 5 ms of the Vita's frame outdoors (2026-12-16). The same set.
+            let (dead, at) = (a.states[i].dead, a.states[i].pos);
+            let flat = (pos - at).truncate();
+            if dead || flat.length_squared() > 200.0 * 200.0 || (at.z - feet.z).abs() > 100.0 {
                 continue;
             }
-            let flat = (pos - s.pos).truncate();
-            if flat.length_squared() > 200.0 * 200.0 || (s.pos.z - feet.z).abs() > 100.0 {
+            if a.hidden.contains(&i) || a.ragdoll.contains_key(&i) {
                 continue;
             }
             let r = a.bounds(i).map_or(21.0, |(_, r)| (r * 0.3).clamp(14.0, 90.0)) + nvv_phys::RADIUS;
@@ -13272,6 +13315,12 @@ impl World {
     /// The fight: the weapon (`armed` while it is out; `pull` the trigger pressed this
     /// frame, `reload` the reload button), creatures, the player's death and return.
     fn fight(&mut self, dir: Vec3, armed: bool, pull: bool, reload: bool, dt: f32) {
+        let mut fight_t = crate::now_us();
+        let fight_mark = |k: usize, t: &mut u64| {
+            let now = crate::now_us();
+            FIGHT_US[k].fetch_add(now.saturating_sub(*t), std::sync::atomic::Ordering::Relaxed);
+            *t = now;
+        };
         self.flash_left = (self.flash_left - dt).max(0.0);
         for x in self.impacts.iter_mut() {
             x.2 += dt;
@@ -13403,7 +13452,9 @@ impl World {
                 shot = None;
             }
         }
+        fight_mark(0, &mut fight_t);
         self.fly(dir, dt);
+        fight_mark(1, &mut fight_t);
         let rolls: Vec<f32> = (0..24).map(|_| self.roll()).collect();
         let Some(actors) = &self.actors else { return };
         let place = self.here();
@@ -13440,6 +13491,7 @@ impl World {
             self.combat.update(&mut actors.borrow_mut(), place, self.eye, dir, self.body.pos, shot, dt, &ground, Some(&self.nav), &mut sight)
         };
         let mut ev = ev;
+        fight_mark(2, &mut fight_t);
         // Actors fighting each other (NVForever's combat targets): each blow or shot that
         // reached its mark is dealt by the game's rules at a body part of the target, so a
         // kill falls, and takes its limb, as the player's do (the died loop's gore reads the
@@ -13774,6 +13826,7 @@ impl World {
                 self.combat.hit_flash = self.combat.hit_flash.max(0.2);
             }
         }
+        fight_mark(3, &mut fight_t);
         // The shots' impacts: blood where an actor was struck, dust or sparks where the
         // world was.
         {
@@ -13875,6 +13928,7 @@ impl World {
                 crate::info!("Hit {name}: {left:.0} health left{}", if *killed { ", killed" } else { "" });
             }
         }
+        fight_mark(4, &mut fight_t);
         let t = crate::now_us();
         let had_hits = self.hits_to_react.len();
         self.hit_reactions(&ev.cower);
@@ -13893,6 +13947,7 @@ impl World {
             us.store(0, std::sync::atomic::Ordering::Relaxed);
         }
         slow_step("detection and hit reactions", t);
+        fight_mark(5, &mut fight_t);
         for (name, dmg) in &ev.bites {
             crate::info!("{name} attacks up close: -{dmg:.0}, player health {:.0}", self.combat.health);
         }
@@ -18308,6 +18363,21 @@ const SIGHT_RAYS: u32 = 6;
 
 /// Logs a step of the frame that took longer than 60 ms (what held a frame); the time now
 /// back, for the next step.
+/// The fight's parts on the stats line (the rest of `fight` is the trigger, the draw clips
+/// and the end of the fight): the gun, the shots in flight, the combat update (the actors'
+/// fighting), the hits by the rules, the impacts and the killed, the detection and reactions.
+const FIGHT_PARTS: [&str; 6] = ["fight.gun", "fight.fly", "fight.combat", "fight.rules", "fight.impacts", "fight.detect"];
+static FIGHT_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// The NPC AI's parts on the stats line (the rest of `ai.npcs` is the walkers drawn where
+/// the AI has them): teammates and scripts' moves, the status scan and the area, the AI's step.
+const AI_NPC_PARTS: [&str; 3] = ["npc.moves", "npc.status", "npc.step"];
+static AI_NPC_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The walk's parts on the stats line: the collision cells about the player, the walls and
+/// boxes near, the step itself, the pushes, the legs.
+const WALK_PARTS: [&str; 5] = ["walk.cells", "walk.near", "walk.step", "walk.push", "walk.legs"];
+
 fn slow_step(what: &str, since: u64) -> u64 {
     let now = crate::now_us();
     let ms = now.saturating_sub(since) as f32 / 1000.0;

@@ -1438,7 +1438,7 @@ impl ActorSet {
 
     /// The people's draw by part ([`ACTOR_PARTS`]): average milliseconds a frame since the
     /// last call (where 11.5 ms of the Vita's frame went outdoors, 2026-12-16).
-    pub fn take_parts() -> Option<[f32; 6]> {
+    pub fn take_parts() -> Option<[f32; ACTOR_PARTS.len()]> {
         use std::sync::atomic::Ordering::Relaxed;
         let n = ACTOR_FRAMES.swap(0, Relaxed);
         let us: Vec<u64> = ACTOR_US.iter().map(|a| a.swap(0, Relaxed)).collect();
@@ -1473,15 +1473,19 @@ impl ActorSet {
         }
         mark(0, &mut t);
         self.collect(r);
+        mark(1, &mut t);
         self.stats.drawn = 0;
         self.stats.triangles = 0;
         let dt = (seconds - self.last_seconds).clamp(0.0, 0.1);
         self.last_seconds = seconds;
         let near: Vec<usize> = (0..self.placed.len())
-            // The place and the distance first: the two map lookups for every placed actor of
-            // the game held 6 ms of the Vita's frame outdoors (2026-12-16). The same set.
-            .filter(|&i| self.placed[i].place == place && self.states[i].pos.distance(camera) < ACTOR_DISTANCE && !self.hidden.contains(&i) && self.opacity.get(&i).is_none_or(|&o| o > 0.0))
+            // The distance first (the states lie packed, about 40 bytes each), then the place
+            // (in the placed record, about 200), then the two map lookups: in the other order
+            // every placed actor of the game cost the Vita two slow memory reads and two
+            // lookups a frame, 6 then 4 ms outdoors (2026-12-16). The same set.
+            .filter(|&i| self.states[i].pos.distance(camera) < ACTOR_DISTANCE && self.placed[i].place == place && !self.hidden.contains(&i) && self.opacity.get(&i).is_none_or(|&o| o > 0.0))
             .collect();
+        mark(2, &mut t);
         let objects: Vec<SwapObject> = self.objects.iter().filter(|o| o.shown && o.place == place && o.world.w_axis.truncate().distance(camera) < ACTOR_DISTANCE).cloned().collect();
         if near.is_empty() && objects.is_empty() && self.loose.is_empty() && self.animated.is_empty() {
             return;
@@ -1492,7 +1496,7 @@ impl ActorSet {
             _ => Vec::new(),
         };
         let room_light = light;
-        mark(1, &mut t);
+        mark(3, &mut t);
         for i in near {
             let p = self.placed[i].clone();
             let st = self.states[i];
@@ -1681,7 +1685,7 @@ impl ActorSet {
             }
             self.stats.drawn += 1;
         }
-        mark(2, &mut t);
+        mark(4, &mut t);
         let level_of = |m: &ModelRt, at: &Mat4| {
             let scale = at.x_axis.truncate().length();
             level(viewproj, camera, at.transform_point3(m.center), m.radius * scale, scale)
@@ -1695,7 +1699,7 @@ impl ActorSet {
             let light = &crate::lamps::lit(room_light, &lamps, o.world.transform_point3(m.center));
             self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, level_of(&m, &o.world)) };
         }
-        mark(3, &mut t);
+        mark(5, &mut t);
         // The loose objects: within their distance (a small one nearer) and the view.
         let loose = std::mem::take(&mut self.loose);
         for o in loose.iter().filter(|o| o.shown && o.place == place) {
@@ -1720,7 +1724,7 @@ impl ActorSet {
             self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, level_of(&m, &o.world)) };
         }
         self.loose = loose;
-        mark(4, &mut t);
+        mark(6, &mut t);
         // The objects that move in place: posed by their clip, within their distance.
         let animated = std::mem::take(&mut self.animated);
         // Skeletons are read on this thread: a few a frame (twenty at once held the frame
@@ -1770,7 +1774,7 @@ impl ActorSet {
         if drew_any {
             unsafe { finish(r) };
         }
-        mark(5, &mut t);
+        mark(7, &mut t);
     }
 
     /// An animated object's bones in its model's space, posed by its clip (a clip not read
@@ -2736,6 +2740,6 @@ mod tests {
 
 /// The parts of [`ActorSet::draw`] timed: the shadows on the world, the setup, the people,
 /// the objects that swap in, the loose objects, the animated objects.
-pub const ACTOR_PARTS: [&str; 6] = ["shadows", "setup", "people", "swapped", "loose", "animated"];
-static ACTOR_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub const ACTOR_PARTS: [&str; 8] = ["shadows", "uploads", "near", "objects", "people", "swapped", "loose", "animated"];
+static ACTOR_US: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 static ACTOR_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
