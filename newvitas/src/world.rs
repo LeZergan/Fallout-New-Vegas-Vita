@@ -1043,6 +1043,10 @@ impl World {
             let parts: Vec<String> = nvv_render::cooked::DRAW_PARTS.iter().zip(p).filter(|(_, (ms, _))| *ms >= 0.1).map(|(n, (ms, d))| format!("{n} {ms:.1} ({d:.0})")).collect();
             line += &format!(" | world draw ms a frame (draws): {}", parts.join(", "));
         }
+        if let Some(p) = nvv_render::actors::ActorSet::take_parts() {
+            let parts: Vec<String> = nvv_render::actors::ACTOR_PARTS.iter().zip(p).filter(|(_, ms)| *ms >= 0.1).map(|(n, ms)| format!("{n} {ms:.1}")).collect();
+            line += &format!(" | actors draw ms: {}", parts.join(", "));
+        }
         if let (Some(sky), Some(w)) = (&self.sky, self.weather) {
             let h = self.hour;
             line += &format!(" | sky {:02}:{:02} {}", h as u32, ((h.fract()) * 60.0) as u32, sky.data.weathers[w].name);
