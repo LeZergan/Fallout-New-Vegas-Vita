@@ -967,6 +967,23 @@ pub struct Environment<'a> {
     pub seconds: f32,
 }
 
+/// Where the world's draw spends the main thread's time (the Vita at 15 fps outdoors,
+/// 2026-12-16): microseconds by part since [`take_draw_parts`], and the frames counted.
+pub const DRAW_PARTS: [&str; 12] = ["setup", "objects", "terrain", "lod objects", "lod terrain", "horizon", "cutout", "sky", "layers", "actors", "water", "blended"];
+static PARTS_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+static PARTS_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PARTS_DRAWS: [std::sync::atomic::AtomicU32; 12] = [const { std::sync::atomic::AtomicU32::new(0) }; 12];
+
+/// The world draw's average milliseconds and draws a frame by part ([`DRAW_PARTS`]) since
+/// the last call, None when nothing was drawn.
+pub fn take_draw_parts() -> Option<[(f32, f32); 12]> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = PARTS_FRAMES.swap(0, Relaxed);
+    let us: Vec<u64> = PARTS_US.iter().map(|a| a.swap(0, Relaxed)).collect();
+    let draws: Vec<u32> = PARTS_DRAWS.iter().map(|a| a.swap(0, Relaxed)).collect();
+    (n > 0).then(|| std::array::from_fn(|k| (us[k] as f32 / n as f32 / 1000.0, draws[k] as f32 / n as f32)))
+}
+
 pub fn draw_world(
     r: &mut Renderer,
     near: &CookedWorld,
@@ -989,15 +1006,30 @@ pub fn draw_world(
     cells.sort_by(|a, b| away(a).total_cmp(&away(b)));
     let squares: Vec<&Cell> = lod.map_or(Vec::new(), |l| l.cells.values().collect());
     let all = |_: &Batch| true;
+    // The loaded near cells (9 to 25), asked whether any lies in a square of cells: as many
+    // map lookups as the square has cells, per batch and frame, held the horizon's draw at
+    // 21 ms a frame on the Vita (2026-12-16). The same answer.
+    let loaded: Vec<(i32, i32)> = near.cells.keys().copied().collect();
+    let near_in = |g: (i32, i32), side: i32| loaded.iter().any(|k| k.0 >= g.0 && k.0 < g.0 + side && k.1 >= g.1 && k.1 < g.1 + side);
     let replaced = |sq: &Cell, b: &Batch| -> bool {
         if b.cell == nvv_cooked::NO_CELL {
-            (0..4).any(|dx| (0..4).any(|dy| near.is_loaded((sq.grid.0 + dx, sq.grid.1 + dy))))
+            near_in(sq.grid, 4)
         } else {
             near.is_loaded((sq.grid.0 + (b.cell >> 2) as i32, sq.grid.1 + (b.cell & 3) as i32))
         }
     };
     let horizon_view = View::new(viewproj, &planes, camera, [light.fog_far; 3], nvv_cooked::HORIZON_LOD_ERRORS, LOD_PIXELS);
+    let mut t = std::time::Instant::now();
+    let mut drawn = r.stats.draws;
+    let mut mark = |k: usize, draws: u32| {
+        let now = std::time::Instant::now();
+        PARTS_US[k].fetch_add((now - t).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        PARTS_DRAWS[k].fetch_add(draws.saturating_sub(drawn), std::sync::atomic::Ordering::Relaxed);
+        (t, drawn) = (now, draws);
+    };
+    PARTS_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     r.begin(viewproj, camera, light, clear);
+    mark(0, r.stats.draws);
 
     // Opaque first (the plain shader keeps the GPU's hidden-surface removal), then what is
     // alpha-tested over the depth already laid down, the sky where nothing is yet, then
@@ -1005,12 +1037,15 @@ pub fn draw_world(
     for cell in &cells {
         view.draw(r, cell, Pass::Objects, all);
     }
+    mark(1, r.stats.draws);
     for cell in &cells {
         view.draw(r, cell, Pass::Terrain, all);
     }
+    mark(2, r.stats.draws);
     for sq in &squares {
         far_view.draw(r, sq, Pass::Objects, |b| !replaced(sq, b));
     }
+    mark(3, r.stats.draws);
     if !squares.is_empty() {
         // Rectangle around the loaded cells.
         let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
@@ -1026,18 +1061,20 @@ pub fn draw_world(
         }
         r.set_sink([0.0; 4], 0.0);
     }
+    mark(4, r.stats.draws);
     // The horizon where no square is, nor any near cell while the squares are read.
     let blocks: Vec<&Cell> = lod.and_then(|l| l.horizon.as_ref()).map_or(Vec::new(), |h| h.cells.values().collect());
     let nearer = |block: &Cell, b: &Batch| {
         let side = nvv_cooked::LOD_CELLS;
         let g = (block.grid.0 + (b.cell >> 2) as i32 * side, block.grid.1 + (b.cell & 3) as i32 * side);
-        lod.is_some_and(|l| l.is_loaded(g)) || (0..side).any(|dx| (0..side).any(|dy| near.is_loaded((g.0 + dx, g.1 + dy))))
+        lod.is_some_and(|l| l.is_loaded(g)) || near_in(g, side)
     };
     for block in &blocks {
         // In one piece where none of it gives way.
         let whole = !block.batches.iter().any(|b| b.cell != nvv_cooked::NO_CELL && nearer(block, b));
         horizon_view.draw(r, block, Pass::Terrain, |b| if b.cell == nvv_cooked::NO_CELL { whole } else { !whole && !nearer(block, b) });
     }
+    mark(5, r.stats.draws);
     for cell in &cells {
         view.draw(r, cell, Pass::Cutout, all);
     }
@@ -1047,26 +1084,32 @@ pub fn draw_world(
     for block in &blocks {
         horizon_view.draw(r, block, Pass::Cutout, |b| !nearer(block, b));
     }
+    mark(6, r.stats.draws);
     if let Some((sky, frame)) = env.sky {
         sky.draw(r, frame, camera, light.fog_far, env.seconds);
     }
+    mark(7, r.stats.draws);
     for cell in &cells {
         view.draw(r, cell, Pass::TerrainLayers, all);
     }
     r.leave_packed();
+    mark(8, r.stats.draws);
     if let Some((actors, place)) = env.actors {
         let inline = |job: Box<dyn FnOnce() + Send>| job();
         actors.borrow_mut().draw(r, place, viewproj, &planes, camera, light, env.seconds, env.spawn.unwrap_or(&inline));
     }
+    mark(9, r.stats.draws);
     if let Some(water) = env.water {
         let sky = env.sky.map_or([light.fog_col.x, light.fog_col.y, light.fog_col.z], |(_, f)| crate::sky::Sky::horizon(f));
         water.draw(r, viewproj, &planes, camera, light, &crate::water::WaterLight { sky, seconds: env.seconds });
     }
+    mark(10, r.stats.draws);
     // Blends over each other want the farthest first.
     for cell in cells.iter().rev() {
         view.draw(r, cell, Pass::Blended, all);
     }
     r.end();
+    mark(11, r.stats.draws);
 }
 
 fn height_in<'a>(cells: impl Iterator<Item = &'a Cell>, x: f32, y: f32) -> Option<f32> {

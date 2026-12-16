@@ -1039,6 +1039,10 @@ impl World {
             let s = a.borrow().stats;
             line += &format!(" | actors {} drawn, {}k tris, {} models loaded, upload max {up:.1} ms", s.drawn, s.triangles / 1000, s.models_loaded);
         }
+        if let Some(p) = nvv_render::cooked::take_draw_parts() {
+            let parts: Vec<String> = nvv_render::cooked::DRAW_PARTS.iter().zip(p).filter(|(_, (ms, _))| *ms >= 0.1).map(|(n, (ms, d))| format!("{n} {ms:.1} ({d:.0})")).collect();
+            line += &format!(" | world draw ms a frame (draws): {}", parts.join(", "));
+        }
         if let (Some(sky), Some(w)) = (&self.sky, self.weather) {
             let h = self.hour;
             line += &format!(" | sky {:02}:{:02} {}", h as u32, ((h.fract()) * 60.0) as u32, sky.data.weathers[w].name);
