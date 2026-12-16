@@ -54,11 +54,14 @@ pub struct Player {
     clock: f32,
     pub dropped: usize,
     pub peak: usize,
+    /// Each active emitter's living particles, counted once a step (sized on the caller's
+    /// thread; the active list holds at most `MAX_EMITTERS`).
+    living: Vec<u16>,
 }
 
 impl Player {
     pub fn new(defs: Catalog) -> Self {
-        Self { defs, active: Vec::with_capacity(MAX_EMITTERS), particles: Vec::with_capacity(MAX_PARTICLES), seed: 0xb8af73f1, serial: 0, clock: 0.0, dropped: 0, peak: 0 }
+        Self { defs, active: Vec::with_capacity(MAX_EMITTERS), particles: Vec::with_capacity(MAX_PARTICLES), seed: 0xb8af73f1, serial: 0, clock: 0.0, dropped: 0, peak: 0, living: Vec::with_capacity(MAX_EMITTERS) }
     }
 
     pub fn play(&mut self, effect: u32, origin: Vec3) -> bool {
@@ -104,16 +107,39 @@ impl Player {
         while self.clock + 1.0e-6 >= STEP {
             self.clock = (self.clock - STEP).max(0.0);
             let defs = &self.defs;
-            self.particles.retain_mut(|p| {
-                p.age += STEP;
-                if p.age >= p.life { return false; }
-                let d = &defs.models[p.model][p.emitter];
-                p.velocity = (p.velocity + p.gravity * STEP) * (1.0 - d.drag * STEP);
-                p.at += p.velocity * STEP;
-                p.angle += p.spin * STEP;
-                true
+            // Each particle moves on its own: on the frame's helpers (`nvv_render::par`, which
+            // allocates nothing there), those whose life ended then dropped here in order. The
+            // same arithmetic for every particle kept (1.4 ms a frame for Goodsprings' smoke on
+            // the Vita's main thread, 2026-12-16).
+            let starts = nvv_render::par::even(self.particles.len(), 48);
+            nvv_render::par::parts(&mut self.particles, &starts, |_, part| {
+                for p in part.iter_mut() {
+                    p.age += STEP;
+                    if p.age >= p.life { continue; }
+                    let d = &defs.models[p.model][p.emitter];
+                    p.velocity = (p.velocity + p.gravity * STEP) * (1.0 - d.drag * STEP);
+                    p.at += p.velocity * STEP;
+                    p.angle += p.spin * STEP;
+                }
+                part.len()
             });
-            for a in &mut self.active {
+            self.particles.retain(|p| p.age < p.life);
+            // Each emitter's living particles, in one pass over them (it was a pass for every
+            // emitter: 1.2 ms a frame for Goodsprings' smoke on the Vita, 2026-12-16). The
+            // emitters' serials rise in the list (given in order, the list kept in order), so
+            // a particle finds its emitter by halving; another emitter's births leave an
+            // emitter's count as it was, so the counts are the ones the old pass gave.
+            let sorted = self.active.windows(2).all(|w| w[0].serial < w[1].serial);
+            self.living.clear();
+            self.living.resize(self.active.len(), 0);
+            if sorted {
+                for p in &self.particles {
+                    if let Ok(k) = self.active.binary_search_by_key(&p.serial, |a| a.serial) {
+                        self.living[k] = self.living[k].saturating_add(1);
+                    }
+                }
+            }
+            for (k, a) in self.active.iter_mut().enumerate() {
                 let d = &defs.models[a.model][a.emitter];
                 let Some(frame) = d.frames.get(a.sample) else { continue };
                 a.sample += 1;
@@ -122,7 +148,7 @@ impl Player {
                 let births = (a.remainder + 1e-5).floor() as usize;
                 a.remainder = (a.remainder - births as f32).max(0.0);
                 if births == 0 { continue; }
-                let living = self.particles.iter().filter(|p| p.serial == a.serial).count();
+                let living = if sorted { self.living[k] as usize } else { self.particles.iter().filter(|p| p.serial == a.serial).count() };
                 let accept = births.min(d.max as usize - living.min(d.max as usize)).min(MAX_PARTICLES - self.particles.len());
                 self.dropped += births - accept;
                 for _ in 0..accept {
@@ -135,7 +161,18 @@ impl Player {
     }
 
     pub fn sprites(&self) -> impl Iterator<Item = Sprite<'_>> {
-        self.particles.iter().filter_map(move |p| {
+        (0..self.particles.len()).filter_map(move |k| self.sprite(k))
+    }
+
+    /// How many particles live ([`Self::sprite`] takes `0..` this).
+    pub fn particle_count(&self) -> usize {
+        self.particles.len()
+    }
+
+    /// Particle `k` as drawn, None when it shows nothing now ([`Self::sprites`] in order).
+    pub fn sprite(&self, k: usize) -> Option<Sprite<'_>> {
+        let p = self.particles.get(k)?;
+        {
             let d = &self.defs.models[p.model][p.emitter];
             let life = (p.age / p.life).clamp(0.0, 1.0);
             let n = d.color.len().saturating_sub(1);
@@ -154,7 +191,7 @@ impl Player {
             if size <= 0.0 || color[3] <= 0.0 { return None; }
             let uv = d.uv.get((life * d.uv.len() as f32) as usize).copied().unwrap_or([0.0, 0.0, 1.0, 1.0]);
             Some(Sprite { at: p.at, size, angle: p.angle, color, uv, texture: &d.texture, blend: d.blend, lit: d.lit })
-        })
+        }
     }
 }
 

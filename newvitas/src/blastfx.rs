@@ -75,6 +75,9 @@ impl BlastFx {
 }
 
 /// The particles of placed objects (fires, smoke, steam, dust) around the player.
+/// The placed particles' sprites summed over frames (for the log, taken by the world).
+pub static PFX_SPRITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub struct PlacedFx {
     sim: Player,
     places: Vec<PlacedSystems>,
@@ -152,7 +155,9 @@ impl PlacedFx {
                 }
             }
         }
+        let mut t = crate::now_us();
         self.sim.step(dt);
+        crate::world::probe("pfx.step", &mut t);
     }
 
     pub fn clear(&mut self) {
@@ -169,11 +174,18 @@ impl PlacedFx {
         let lit = (light.ambient + light.sun_col * 0.5).min(Vec3::ONE).to_array();
         let textures = &self.textures;
         let before = r.stats.triangles;
-        draw.draw(r, viewproj, focal, PLACED_PIXELS, self.sim.sprites().filter_map(|s| {
+        let mut t = crate::now_us();
+        let count = self.sim.particle_count();
+        PFX_SPRITES.fetch_add(count as u32, std::sync::atomic::Ordering::Relaxed);
+        // On the frame's helpers (`nvv_render::par`): the same sprites, the same order.
+        let sim = &self.sim;
+        draw.draw_par(r, viewproj, focal, PLACED_PIXELS, count, |k| {
+            let s = sim.sprite(k)?;
             let seen = 1.0 - light.fog_share(s.at.distance(eye));
             let c: [f32; 3] = std::array::from_fn(|k| s.color[k] * graded[k] * if s.lit { lit[k] } else { 1.0 });
             Some(Sprite { at: s.at, size: s.size, angle: s.angle, color: [c[0], c[1], c[2], s.color[3] * seen], uv: s.uv, texture: *textures.get(s.texture)?, blend: s.blend })
-        }));
+        });
+        crate::world::probe("pfx.draw", &mut t);
         self.drawn = ((r.stats.triangles - before) / 2) as usize;
     }
 }

@@ -2,9 +2,15 @@
 
 pub const MIB: u32 = 1024 * 1024;
 
-/// Locked 30 FPS: one flip every 2 vblanks of the 60 Hz panel.
+/// 30 FPS at most: the main loop starts a frame no sooner than [`FRAME_PERIOD_US`] after the
+/// last (the user's Rust port, vita/nvv-game/src/frame_pacer.rs), and the display flips on
+/// the next vblank, so a late frame waits one refresh, not two (it was a flip every 2
+/// vblanks: a 34 ms frame showed for 50 ms, 20 fps).
 pub const TARGET_FPS: u32 = 30;
-pub const SWAP_INTERVAL: i32 = 2;
+pub const SWAP_INTERVAL: i32 = 1;
+/// The shortest time from one frame's start to the next: 1/30 s rounded up (the port's
+/// `FRAME_PERIOD`).
+pub const FRAME_PERIOD_US: u64 = 1_000_000u64.div_ceil(TARGET_FPS as u64);
 pub const FRAME_BUDGET_MS: f32 = 1000.0 / TARGET_FPS as f32;
 
 /// Project ceilings: DMR main budget and usable CDRAM.
@@ -98,10 +104,16 @@ pub const LOADING_UPLOAD_BUDGET_MS: f32 = 22.0;
 /// Doors this near have the place behind them read ahead (units; a running player does 400 a
 /// second).
 pub const DOOR_AHEAD: f32 = 1500.0;
-/// How many samples a pixel's edges get: 0, 2 (without the file) or 4. The GPU resolves them
-/// inside its tiles, so they cost a wider depth buffer and more tiles, not bandwidth; what
-/// that makes in frame time on a real Vita is not measured yet, so the file can turn it off.
+/// How many samples a pixel's edges get: 0 (without the file), 2 or 4. Measured on the real
+/// Vita at Goodsprings (2026-12-16): 2x held the GPU wait at 17 ms a frame, none at 9 ms
+/// (19 -> 22 fps). The user's earlier port drew without it too (vita/nvv-game/native/
+/// nvv_render.c, `multisampleMode` SCE_GXM_MULTISAMPLE_NONE).
 pub const ANTIALIAS_FILE: &str = "ux0:data/newvitas/antialias.txt";
+/// The size the world is drawn at, which the Vita's display scales to its 960x544 panel:
+/// the file holds 960, 720 (without the file) or 640. Backported from the user's earlier port
+/// (vita/nvv-game/native/nvv_render.c:47-52 and `nvv_render_set_resolution`): its GPU time at
+/// Goodsprings went from ~46 ms at 960x544 to ~35 ms at 720x408, so it defaulted to 720x408.
+pub const RESOLUTION_FILE: &str = "ux0:data/newvitas/resolution.txt";
 /// Cooked cells and textures from `nvv-cook` (copy the PC's `cooked` folder here): the plain
 /// game's. A mod profile has a whole cook of its own (see [`cooked_dir`]).
 pub const BASE_COOKED_DIR: &str = "ux0:data/newvitas/cooked";

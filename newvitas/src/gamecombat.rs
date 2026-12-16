@@ -40,6 +40,9 @@ const PLAYER_EYE: f32 = 118.0;
 pub static DETECT_US: [std::sync::atomic::AtomicU32; 12] = [const { std::sync::atomic::AtomicU32::new(0) }; 12];
 pub const DETECT_PARTS: [&str; 12] =
     ["setup", "detect", "threat", "forget/unmeasured", "crime", "hits", "allies", "settle", "alarms", "out", "rays", "gather"];
+/// [`DETECT_PARTS`] as the stats line names them.
+pub const DETECT_NAMES: [&str; 12] =
+    ["det.setup", "det.detect", "det.threat", "det.forget", "det.crime", "det.hits", "det.allies", "det.settle", "det.alarms", "det.out", "det.rays", "det.gather"];
 
 /// Adds the time since `since` to part `k` of [`DETECT_US`]; back: now.
 pub fn detect_us(k: usize, since: u64) -> u64 {

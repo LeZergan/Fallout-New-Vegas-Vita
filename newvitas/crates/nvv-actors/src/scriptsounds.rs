@@ -113,12 +113,15 @@ pub const ITEM_GENERIC: [&str; 2] = ["UIItemGenericUp", "UIItemGenericDown"];
 /// `script_sounds.txt` does (`<SOUN> <min> <max> <files>`), then `item <base> <up> <down>`
 /// (a SOUN or `-`) for every item that names one, and `generic <up> <down>`.
 pub fn cook_items(lo: &LoadOrder, out: &mut Out) -> String {
-    let soun = |pi: usize, s: &fnv_esm::Subrecord| -> Option<u32> {
-        let local = u32::from_le_bytes(s.data.get(..4)?.try_into().ok()?);
+    let soun = |pi: usize, data: &[u8]| -> Option<u32> {
+        let local = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
         lo.to_global(pi, local).filter(|&g| lo.winner(g).is_some_and(|(_, w)| &w.header.sig == b"SOUN"))
     };
     let mut items: std::collections::BTreeMap<u32, (Option<u32>, Option<u32>)> = Default::default();
     let mut generic = [None, None];
+    // The aid items' consume sounds: ALCH `ENIT` bytes 16-19 [documented: xEdit ALCH ENIT
+    // `sound_consume`; NVForever nvf-play ui_sounds.rs `consume_sounds`].
+    let mut consume: std::collections::BTreeMap<u32, u32> = Default::default();
     for (pi, recs) in lo.records.iter().enumerate() {
         for r in recs {
             let sig = &r.header.sig;
@@ -135,8 +138,14 @@ pub fn cook_items(lo: &LoadOrder, out: &mut Out) -> String {
             }
             let (Ok(subs), Some(g)) = (r.subrecords(), lo.to_global(pi, r.header.form_id)) else { continue };
             // The last plugin's record wins (plugins in load order; it replaces the whole record).
-            let up = subs.iter().find(|s| &s.sig == b"YNAM").and_then(|s| soun(pi, s));
-            let down = subs.iter().find(|s| &s.sig == b"ZNAM").and_then(|s| soun(pi, s));
+            if sig == b"ALCH" {
+                match subs.iter().find(|s| &s.sig == b"ENIT" && s.data.len() >= 20).and_then(|s| soun(pi, &s.data[16..20])) {
+                    Some(c) => consume.insert(g, c),
+                    None => consume.remove(&g),
+                };
+            }
+            let up = subs.iter().find(|s| &s.sig == b"YNAM").and_then(|s| soun(pi, &s.data));
+            let down = subs.iter().find(|s| &s.sig == b"ZNAM").and_then(|s| soun(pi, &s.data));
             if up.is_some() || down.is_some() {
                 items.insert(g, (up, down));
             } else {
@@ -144,7 +153,7 @@ pub fn cook_items(lo: &LoadOrder, out: &mut Out) -> String {
             }
         }
     }
-    let named: BTreeSet<u32> = items.values().flat_map(|&(u, d)| [u, d]).chain(generic).flatten().collect();
+    let named: BTreeSet<u32> = items.values().flat_map(|&(u, d)| [u, d]).chain(generic).flatten().chain(consume.values().copied()).collect();
     let listing = out.vfs.list("sound\\");
     let mut cache: HashMap<u32, Option<String>> = HashMap::new();
     let mut text = String::new();
@@ -160,8 +169,9 @@ pub fn cook_items(lo: &LoadOrder, out: &mut Out) -> String {
         text.push_str(&format!("item {item:08X} {} {}\n", id(u), id(d)));
     }
     text.push_str(&format!("generic {} {}\n", id(generic[0]), id(generic[1])));
+    let eaten = consume.values().filter(|s| cooked.contains(s)).count();
     let dir = out.dir.join("sound");
     std::fs::create_dir_all(&dir).expect("sound folder");
     std::fs::write(dir.join("item_sounds.txt"), &text).expect("item_sounds.txt");
-    format!("item sounds: {} items name a sound, {} sounds, {} cooked; generic {}", items.len(), named.len(), cooked.len(), if generic.iter().all(Option::is_some) { "found" } else { "missing" })
+    format!("item sounds: {} items name a sound, {} aid items a consume sound ({eaten} cooked), {} sounds, {} cooked; generic {}", items.len(), consume.len(), named.len(), cooked.len(), if generic.iter().all(Option::is_some) { "found" } else { "missing" })
 }

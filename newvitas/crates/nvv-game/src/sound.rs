@@ -315,6 +315,7 @@ impl GameSound {
         let job = Arc::new(Mutex::new(Some(job)));
         let theirs = job.clone();
         let started = std::thread::Builder::new().name("nv_sound_preload".into()).stack_size(256 * 1024).spawn(move || {
+            nvv_render::par::background_thread();
             let j = theirs.lock().unwrap_or_else(|p| p.into_inner()).take();
             if let Some(j) = j {
                 j();

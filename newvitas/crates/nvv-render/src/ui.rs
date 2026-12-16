@@ -96,7 +96,7 @@ pub struct Ui {
     /// This frame's blur and double vision of the world's picture ([`Ui::screen_effect`]).
     screen_fx: Option<ScreenFx>,
     /// The world's picture copied for them (960 × 544), made at the first use.
-    screen_copy: Option<glow::Texture>,
+    screen_copy: Option<(glow::Texture, (i32, i32))>,
     /// The pad's buttons drawn for their hints in a line of text ([`BUTTON_HINTS`]): by the
     /// hint, its texture ([`crate::pad`]). Empty: the hints are words.
     buttons: Vec<(&'static str, usize)>,
@@ -177,22 +177,30 @@ impl Ui {
 
     unsafe fn draw_screen_fx(&mut self, r: &mut Renderer, fx: ScreenFx) {
         let gl = &r.gl;
-        let tex = match self.screen_copy {
+        // The frame's own size: it may be drawn smaller than the 960x544 screen units
+        // (newvitas config::RESOLUTION_FILE).
+        let mut view = [0i32; 4];
+        gl.get_parameter_i32_slice(glow::VIEWPORT, &mut view);
+        let (w, h) = (view[2].max(1), view[3].max(1));
+        if self.screen_copy.is_some_and(|(_, size)| size != (w, h)) {
+            gl.delete_texture(self.screen_copy.take().unwrap().0);
+        }
+        let tex = match self.screen_copy.map(|(t, _)| t) {
             Some(t) => t,
             None => {
                 let Ok(t) = gl.create_texture() else { return };
                 gl.bind_texture(glow::TEXTURE_2D, Some(t));
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA as i32, 960, 544, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA as i32, w, h, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-                self.screen_copy = Some(t);
+                self.screen_copy = Some((t, (w, h)));
                 t
             }
         };
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, 960, 544);
+        gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
         // (dx, dy, alpha): each copy laid over what is there by its share, so the blur's
         // five are an even average and the double's one a half-and-half ghost.
         let mut layers: Vec<(f32, f32, f32)> = Vec::new();

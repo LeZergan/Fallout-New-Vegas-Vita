@@ -111,6 +111,7 @@ impl Progress {
     fn new(mut file: std::fs::File, size: u64) -> Progress {
         let (tx, pieces) = std::sync::mpsc::sync_channel(AHEAD_PIECES);
         let spawned = std::thread::Builder::new().name("nv_gamesnap_read".into()).stack_size(64 * 1024).spawn(move || {
+            crate::cpu::background();
             use std::io::Read;
             loop {
                 let mut v = vec![0u8; AHEAD_PIECE];
@@ -330,6 +331,7 @@ impl GameLayer {
         let snap = g.snapshot();
         let (path, tmp) = (path.to_path_buf(), path.with_extension("tmp"));
         let _ = std::thread::Builder::new().name("nv_gamesave".into()).stack_size(256 * 1024).spawn(move || {
+            crate::cpu::background();
             let t = crate::now_us();
             let ok = serde_json::to_vec(&snap).ok().and_then(|b| std::fs::write(&tmp, &b).ok().map(|_| b.len())).and_then(|n| std::fs::rename(&tmp, &path).ok().map(|_| n));
             match ok {

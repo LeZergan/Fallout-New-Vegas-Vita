@@ -2349,6 +2349,16 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
     // the uniforms of a stage anew when one of them was set: the bones alone are 3 KiB).
     let mut given = [None; 2];
     let mut current = None;
+    // Set only when it changes, per program (each keeps its own uniforms), and the blend
+    // and depth state likewise: as the user's Rust port's draw loop keeps the last mode, cut,
+    // texture and matrices (native/nvv_render.c `nvv_render_frame`, `bound_cut`,
+    // `nvv_texture_cache_bind`). The opacity is a vertex uniform: set per batch, it had vitaGL
+    // copy the 3 KiB of bones again for every batch. The same state at every draw.
+    let mut given_opacity = [false; 2];
+    let mut given_shine = [[f32::NAN; 3]; 2];
+    let mut given_ref = [f32::NAN; 2];
+    let mut given_blend: Option<(bool, u32, bool)> = None;
+    let mut given_tex: Option<glow::Texture> = None;
     for (part, unlit, skin_kind, (first, count), shine) in items {
         let cut = matches!(part.alpha, Alpha::Test(_));
         let (program, u) = &programs[cut as usize];
@@ -2391,29 +2401,46 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             _ => -1.0,
         };
         let opacity = (1.0 - look.fade).clamp(0.0, 1.0);
-        gl.uniform_1_f32(u.opacity.as_ref(), opacity);
+        let p = cut as usize;
+        if !given_opacity[p] {
+            gl.uniform_1_f32(u.opacity.as_ref(), opacity);
+            given_opacity[p] = true;
+        }
         // No shine on what has no light on it or is added light.
         // The wearer's skin on a worn model: the skin's own faint sheen.
         let shine = if unlit || adds { [0.0, 0.0, 18.0] } else if skin_kind != 0 { [0.12, 0.0, 14.0] } else { shine };
-        gl.uniform_3_f32(u.shine.as_ref(), shine[0], shine[1], shine[2]);
+        if given_shine[p] != shine {
+            gl.uniform_3_f32(u.shine.as_ref(), shine[0], shine[1], shine[2]);
+            given_shine[p] = shine;
+        }
         // A cut-out's edge where it was, the alpha being lowered with the rest.
-        gl.uniform_1_f32(u.alpha_ref.as_ref(), if alpha_ref > 0.0 { alpha_ref * opacity } else { alpha_ref });
-        if opacity < 1.0 && !part.alpha.blended() {
+        let edge = if alpha_ref > 0.0 { alpha_ref * opacity } else { alpha_ref };
+        if given_ref[p] != edge {
+            gl.uniform_1_f32(u.alpha_ref.as_ref(), edge);
+            given_ref[p] = edge;
+        }
+        // (blend on, its destination factor, depth written)
+        let blend = if opacity < 1.0 && !part.alpha.blended() {
             // See-through by script: blended over what is behind, leaving the depth as it
             // was (its own far side shows through, as a hologram's does).
-            gl.enable(glow::BLEND);
-            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-            gl.depth_mask(false);
+            (true, glow::ONE_MINUS_SRC_ALPHA, false)
         } else if part.alpha.blended() {
             // Additive: the whole model (a muzzle flash, code 3) or this batch (code 4: a
             // Securitron's screen noise and glass).
             let additive = m.additive || part.alpha == Alpha::Add;
-            gl.enable(glow::BLEND);
-            gl.blend_func(glow::SRC_ALPHA, if additive { glow::ONE } else { glow::ONE_MINUS_SRC_ALPHA });
-            gl.depth_mask(!additive);
+            (true, if additive { glow::ONE } else { glow::ONE_MINUS_SRC_ALPHA }, !additive)
         } else {
-            gl.disable(glow::BLEND);
-            gl.depth_mask(true);
+            (false, 0, true)
+        };
+        if given_blend != Some(blend) {
+            if blend.0 {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, blend.1);
+            } else {
+                gl.disable(glow::BLEND);
+            }
+            gl.depth_mask(blend.2);
+            given_blend = Some(blend);
         }
         let own = match skin_kind {
             1 => skins[0],
@@ -2421,7 +2448,10 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             _ => None,
         };
         let tex = tex_override.unwrap_or_else(|| own.or(part.texture).map_or(r.textures.white(), |i| r.textures.get(i)));
-        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        if given_tex != Some(tex) {
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            given_tex = Some(tex);
+        }
         crate::bind_part(gl, part);
         gl.draw_elements(glow::TRIANGLES, count, part.index_type, first as i32 * 2);
         r.stats.draws += 1;

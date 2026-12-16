@@ -117,11 +117,43 @@ fn parse(bytes: &[u8]) -> Result<Vec<(String, String, Part)>, String> {
     Ok(out)
 }
 
+/// The machine's files read into memory ([`Reflectron::read_files`], on any thread), to be
+/// given to the GPU by [`Reflectron::from_files`].
+pub struct ReflectronFiles {
+    parts: Vec<(String, String, Part)>,
+    textures: Vec<(String, Option<Vec<u8>>)>,
+}
+
+impl ReflectronFiles {
+    /// The bytes held (for the log).
+    pub fn bytes(&self) -> usize {
+        self.textures.iter().map(|t| t.1.as_ref().map_or(0, Vec::len)).sum::<usize>() + self.parts.iter().map(|p| p.2.positions.len() * 24 + p.2.indices.len() * 4).sum::<usize>()
+    }
+}
+
 impl Reflectron {
     /// Reads `actors/reflectron.bin` and its textures under the cooked folder `dir`.
     pub fn load(r: &mut Renderer, dir: &Path) -> Result<Reflectron, String> {
+        Self::from_files(r, Self::read_files(dir)?)
+    }
+
+    /// The card's part of [`Reflectron::load`]: reading took the Vita's main thread 470 ms
+    /// as the face menu opened (2026-12-16), so the game reads them ahead on a worker.
+    pub fn read_files(dir: &Path) -> Result<ReflectronFiles, String> {
         let bytes = std::fs::read(dir.join("actors").join("reflectron.bin")).map_err(|e| format!("actors/reflectron.bin (nvv-actors --creator): {e}"))?;
         let parts = parse(&bytes)?;
+        let mut textures: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        for (_, texture, _) in &parts {
+            if !texture.is_empty() && !textures.iter().any(|t| t.0 == *texture) {
+                textures.push((texture.clone(), nvv_cooked::read_texture(dir, texture)));
+            }
+        }
+        Ok(ReflectronFiles { parts, textures })
+    }
+
+    /// The GPU's part of [`Reflectron::load`].
+    pub fn from_files(r: &mut Renderer, files: ReflectronFiles) -> Result<Reflectron, String> {
+        let ReflectronFiles { parts, textures } = files;
         let find = |n: &str| parts.iter().find(|p| p.0.eq_ignore_ascii_case(n)).map(|p| &p.2);
         let screen = find("Screen:0").ok_or("reflectron: no screen")?;
         // The glare lies over the right screen only: its left edge parts the two.
@@ -138,9 +170,9 @@ impl Reflectron {
             let texture = if texture.is_empty() {
                 None
             } else {
-                nvv_cooked::read_texture(dir, texture).and_then(|b| {
+                textures.iter().find(|t| t.0 == *texture).and_then(|t| t.1.as_ref()).and_then(|b| {
                     let gl = &r.gl;
-                    r.textures.load_dds(gl, texture, &b, 0)
+                    r.textures.load_dds(gl, texture, b, 0)
                 })
             };
             if name == "background" {

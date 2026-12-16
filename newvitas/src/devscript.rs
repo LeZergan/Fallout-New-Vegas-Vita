@@ -227,7 +227,7 @@ impl Script {
     /// The frame is drawn and not shown yet: the picture asked for is read off it.
     pub fn drawn(&mut self) {
         let Some((name, left)) = self.shot.take() else { return };
-        let (w, h) = (960u16, 544u16);
+        let (w, h) = crate::gfx::screen_size();
         let mut px = vec![0u8; w as usize * h as usize * 4];
         extern "C" {
             fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, out: *mut u8);

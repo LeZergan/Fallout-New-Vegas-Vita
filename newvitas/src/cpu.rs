@@ -17,6 +17,31 @@ pub fn pin_current_thread(core: usize) -> bool {
     unsafe { sys::sceKernelChangeThreadCpuAffinityMask(sys::sceKernelGetThreadId(), core_mask(core)) >= 0 }
 }
 
+/// Whether core 3 is ours (CapUnlocker), from [`probe_core3`].
+static CORE3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Moves the calling thread off the main thread's core 0, onto cores 1 to 3 (1 and 2 without
+/// CapUnlocker). On the Vita a new thread may run only where the thread that made it may: the
+/// main thread is pinned to core 0, so every thread it started stayed there (a saving's JSON,
+/// a navigation area's build ran on the frame's core). The user's port placed its background
+/// threads the same way
+/// (vita/nvv-game/src/cpu_workers.rs, `nvv_thread_place` with mask 0x000E_0000).
+pub fn background() {
+    let mut mask = sys::SCE_KERNEL_CPU_MASK_USER_1 | sys::SCE_KERNEL_CPU_MASK_USER_2;
+    if CORE3.load(std::sync::atomic::Ordering::Relaxed) {
+        mask |= sys::SCE_KERNEL_CPU_MASK_USER_3;
+    }
+    unsafe {
+        sys::sceKernelChangeThreadCpuAffinityMask(sys::sceKernelGetThreadId(), mask);
+        // Below the main thread (160) and the frame's helpers and sound, as the port's loading
+        // helpers were (cpu_workers.rs `tune_loader_helper`, STREAM_PRIORITY 0xB0).
+        sys::sceKernelChangeThreadPriority(0, BACKGROUND_PRIORITY);
+    }
+}
+
+/// The background threads' priority (lower is more urgent): the port's STREAM_PRIORITY.
+const BACKGROUND_PRIORITY: i32 = 0xB0;
+
 pub fn current_core() -> usize {
     (unsafe { sys::sceKernelGetCpuId() } & 3) as usize
 }
@@ -62,6 +87,7 @@ pub fn probe_core3() -> bool {
     match result {
         Ok(Ok(())) => {
             crate::info!("Core 3: available (CapUnlocker active)");
+            CORE3.store(true, std::sync::atomic::Ordering::Relaxed);
             true
         }
         Ok(Err(why)) => {

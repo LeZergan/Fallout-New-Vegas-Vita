@@ -449,7 +449,10 @@ fn read_textures(dir: &Path, mut names: Vec<String>) -> Vec<(String, TextureFile
         // the run (crash dump 2026-11-29 19:08).
         std::thread::scope(|s| {
             for _ in 1..TEXTURE_READERS {
-                let _ = std::thread::Builder::new().name("nv_texread".into()).stack_size(READER_STACK).spawn_scoped(s, read);
+                let _ = std::thread::Builder::new().name("nv_texread".into()).stack_size(READER_STACK).spawn_scoped(s, || {
+                    crate::par::background_thread();
+                    read()
+                });
             }
             read();
         });
@@ -991,6 +994,9 @@ static PARTS_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 static PARTS_DRAWS: [std::sync::atomic::AtomicU32; 12] = [const { std::sync::atomic::AtomicU32::new(0) }; 12];
 static PARTS_GL: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 static GL_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Of the world draw's setup, the microseconds spent choosing the passes' runs (on all the
+/// cores), summed until taken (the rest of the setup is `Renderer::begin`).
+pub static PLAN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Of each part of the world draw, the average milliseconds a frame in the packed draws' GL
 /// calls ([`crate::packed::GL_US`]) since the last call; the rest is the CPU's own walk.
@@ -1112,6 +1118,7 @@ pub fn draw_world(
             Task::NotNearer(block) => horizon_view.plan(block, Pass::Cutout, |b| !nearer(block, b), out),
         })
     });
+    PLAN_US.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     let submit = |r: &mut Renderer, range: std::ops::Range<usize>| {
         PLAN_BUF.with(|buf| {
             let buf = buf.borrow();
@@ -1277,6 +1284,9 @@ pub const LOD_PIXELS: f32 = 2.5;
 /// How far objects of a middle size (150 to 500 units: lamp posts, cars, sheds, trees) are
 /// drawn: over all the loaded cells, as they are what a street or a camp looks like from afar.
 pub const MEDIUM_DISTANCE: f32 = 9000.0;
+/// A batch whose radius is under this share of its depth is not drawn: about a third of a
+/// pixel across at 720x408 (the user's port, nvv_render_jobs.h `nvv_sphere_outside`).
+const TINY: f32 = 0.003;
 /// Half the Vita's screen height, pixels.
 const SCREEN_HALF: f32 = 272.0;
 /// Indices drawn out of view to join two ranges: 170 vertices or so cost the GPU less than
@@ -1344,11 +1354,20 @@ impl<'a> View<'a> {
         let away = b.center.distance(self.camera) - b.radius;
         if away >= reach {
             Seen::Never
-        } else if !self.visible(b.center, b.radius) {
+        } else if !self.visible(b.center, b.radius) || self.tiny(b.center, b.radius) {
             Seen::Beside
         } else {
             Seen::At((1..4).rev().find(|&l| away >= self.levels[l]).unwrap_or(0))
         }
+    }
+
+    /// Too small to see: a radius under [`TINY`] of the depth in front of the camera. From the
+    /// user's port (vita/nvv-game/native/nvv_render_jobs.h, `nvv_sphere_outside`: the depth
+    /// from the near plane, normalised, against 0.003).
+    fn tiny(&self, c: Vec3, r: f32) -> bool {
+        let p = self.planes[4];
+        let depth = (p.truncate().dot(c) + p.w) / self.lens[4];
+        depth > 0.0 && r < depth * TINY
     }
 
     /// Draws one pass of a cell: its batches in view that are `wanted`, in as few draws as
@@ -1542,10 +1561,13 @@ mod streaming_tests {
         let vp = Mat4::perspective_rh_gl(60f32.to_radians(), 960.0 / 544.0, 10.0, 30000.0);
         let planes = frustum_planes(&vp);
         let view = View::new(&vp, &planes, Vec3::ZERO, [14000.0, 6000.0, 3500.0], nvv_cooked::LOD_ERRORS, 1.0);
+        // A batch big enough to be seen from all these depths (not [`View::tiny`]); its
+        // nearest point is where the distances below are counted from.
         let mut b = row(&[1]).remove(0);
+        b.radius = 100.0;
         let up = SCREEN_HALF / 30f32.to_radians().tan();
         for (z, level) in [(500.0, 0), (2.0 * up - 10.0, 0), (2.0 * up + 10.0, 1), (4.0 * up + 10.0, 2), (8.0 * up + 10.0, 3)] {
-            b.center = Vec3::new(0.0, 0.0, -z);
+            b.center = Vec3::new(0.0, 0.0, -z - 99.0);
             assert_eq!(view.sees(&b), Seen::At(level), "{z}");
         }
         b.center.z = -15000.0;
@@ -1558,9 +1580,27 @@ mod streaming_tests {
         b.tier = Tier::Large;
         let view = View::new(&vp, &planes, Vec3::ZERO, [14000.0, 6000.0, 3500.0], nvv_cooked::LOD_ERRORS, 3.0);
         for (z, level) in [(2.0 * up / 3.0 - 10.0, 0), (2.0 * up / 3.0 + 10.0, 1), (8.0 * up / 3.0 + 10.0, 3)] {
-            b.center = Vec3::new(0.0, 0.0, -z);
+            b.center = Vec3::new(0.0, 0.0, -z - 99.0);
             assert_eq!(view.sees(&b), Seen::At(level), "{z}");
         }
+    }
+
+    #[test]
+    fn what_is_under_a_third_of_a_pixel_is_not_drawn() {
+        // The user's port's rule (nvv_render_jobs.h `nvv_sphere_outside`): a radius under
+        // 0.003 of the depth in front of the near plane (10 here).
+        let vp = Mat4::perspective_rh_gl(60f32.to_radians(), 960.0 / 544.0, 10.0, 30000.0);
+        let planes = frustum_planes(&vp);
+        let view = View::new(&vp, &planes, Vec3::ZERO, [14000.0, 6000.0, 3500.0], nvv_cooked::LOD_ERRORS, 1.0);
+        let mut b = row(&[1]).remove(0);
+        b.radius = 3.0;
+        b.center = Vec3::new(0.0, 0.0, -900.0);
+        assert!(matches!(view.sees(&b), Seen::At(_)));
+        b.center = Vec3::new(0.0, 0.0, -1100.0);
+        assert_eq!(view.sees(&b), Seen::Beside);
+        // Behind the camera it is out of view as it was.
+        b.center = Vec3::new(0.0, 0.0, 1100.0);
+        assert_eq!(view.sees(&b), Seen::Beside);
     }
 
     #[test]

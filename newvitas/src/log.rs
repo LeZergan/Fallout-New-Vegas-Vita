@@ -60,6 +60,7 @@ pub fn init(dir: &str, path: &str) {
     *FILE.lock().unwrap() = Some(file);
     let (tx, rx) = channel::<String>();
     let handle = std::thread::Builder::new().name("nv_log".into()).stack_size(64 * 1024).spawn(move || {
+        crate::cpu::background();
         // Ends when every sender is dropped (shutdown), after writing what is queued.
         for line in rx {
             if let Some(f) = FILE.lock().unwrap().as_mut() {
@@ -76,6 +77,7 @@ pub fn init(dir: &str, path: &str) {
     }
     // The boot watch: the stage under way every 2 s while booting.
     let _ = std::thread::Builder::new().name("nv_watch".into()).stack_size(32 * 1024).spawn(|| {
+        crate::cpu::background();
         while SYNC.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_secs(2));
             if !SYNC.load(Ordering::Relaxed) {

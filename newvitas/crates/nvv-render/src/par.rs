@@ -18,7 +18,18 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+/// Set by the app: moves the calling thread off the main thread's core (on the Vita a new
+/// thread runs only where the thread that made it may; see newvitas `cpu::background`).
+pub static PLACE_BACKGROUND: OnceLock<fn()> = OnceLock::new();
+
+/// Called first by a thread that is neither the main thread nor a frame helper.
+pub fn background_thread() {
+    if let Some(place) = PLACE_BACKGROUND.get() {
+        place();
+    }
+}
 
 /// One job: `count` pieces, `run(i)` for each, claimed one at a time.
 struct Job {

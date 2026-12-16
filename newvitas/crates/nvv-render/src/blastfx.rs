@@ -27,6 +27,7 @@ void main() {
 pub const BLAST_PIXELS: f32 = 1_500_000.0;
 pub const PLACED_PIXELS: f32 = 500_000.0;
 
+#[derive(Clone, Copy)]
 pub struct Sprite {
     pub at: Vec3,
     pub size: f32,
@@ -37,6 +38,7 @@ pub struct Sprite {
     pub blend: [u8; 2],
 }
 
+#[derive(Clone, Copy)]
 struct Projected {
     sprite: Sprite,
     depth: f32,
@@ -52,6 +54,33 @@ pub struct Billboards {
     projected: Vec<Projected>,
     verts: Vec<f32>,
     batches: Vec<((usize, [u8; 2]), i32, i32)>,
+    /// [`Billboards::draw_par`]'s slots, one a sprite asked for (sized on the caller's thread).
+    slots: Vec<Option<Projected>>,
+}
+
+/// Where `sprite` falls on the screen, None when it does not show (behind, off the screen,
+/// under a pixel).
+fn project(viewproj: &Mat4, focal: f32, sprite: Sprite) -> Option<Projected> {
+    let p = *viewproj * sprite.at.extend(1.0);
+    if !p.is_finite() || p.w <= 1.0 || p.z < -p.w || p.z > p.w { return None; }
+    let x = (p.x / p.w * 0.5 + 0.5) * 960.0;
+    let y = (0.5 - p.y / p.w * 0.5) * 544.0;
+    let size = (sprite.size * focal / p.w).min(480.0);
+    if size < 1.0 || x + size < 0.0 || x - size > 960.0 || y + size < 0.0 || y - size > 544.0 { return None; }
+    Some(Projected { sprite, depth: p.z / p.w, x, y, size })
+}
+
+/// The six corners of `p` (two triangles), six floats each: screen x, y, depth, u, v, colour.
+fn corners(p: &Projected, out: &mut [f32]) {
+    let s = &p.sprite;
+    let (sin, cos) = s.angle.sin_cos();
+    let [u0, v0, u1, v1] = s.uv;
+    let color = f32::from_bits(u32::from_le_bytes(s.color.map(|x| (x.clamp(0.0,1.0)*255.0).round() as u8)));
+    for (k, (x,y,u,v)) in [(-1.0,-1.0,u0,v0),(1.0,-1.0,u1,v0),(1.0,1.0,u1,v1),(-1.0,-1.0,u0,v0),(1.0,1.0,u1,v1),(-1.0,1.0,u0,v1)].into_iter().enumerate() {
+        let px = p.x + (x*cos-y*sin)*p.size*0.5;
+        let py = p.y + (x*sin+y*cos)*p.size*0.5;
+        out[k * 6..k * 6 + 6].copy_from_slice(&[px/480.0-1.0,1.0-py/272.0,p.depth,u,v,color]);
+    }
 }
 
 impl Billboards {
@@ -69,21 +98,39 @@ impl Billboards {
                 Err(e) => { gl.delete_program(program); return Err(e); }
             };
             Ok(Self { program, tex: gl.get_uniform_location(program, "u_tex"), vbo,
-                projected: Vec::new(), verts: Vec::new(), batches: Vec::new() })
+                projected: Vec::new(), verts: Vec::new(), batches: Vec::new(), slots: Vec::new() })
         }
+    }
+
+    /// [`Billboards::draw`] of the sprites `make(0..count)` gives (None: not drawn), worked
+    /// out on the frame's helpers (`crate::par`; `make` must not allocate): the same sprites in
+    /// the same order, so the same picture. The placed effects' 380 sprites cost the Vita's
+    /// main thread 2.3 ms a frame worked out on it alone (2026-12-16).
+    pub fn draw_par(&mut self, r: &mut Renderer, viewproj: &Mat4, focal: f32, most_pixels: f32, count: usize, make: impl Fn(usize) -> Option<Sprite> + Sync) {
+        const PIECE: usize = 32;
+        self.slots.clear();
+        self.slots.resize(count, None);
+        let starts = crate::par::even(count, PIECE);
+        crate::par::parts(&mut self.slots, &starts, |k, part| {
+            for (j, slot) in part.iter_mut().enumerate() {
+                *slot = make(k * PIECE + j).and_then(|s| project(viewproj, focal, s));
+            }
+            part.len()
+        });
+        self.projected.clear();
+        self.projected.extend(self.slots.iter().flatten().copied());
+        self.finish(r, most_pixels, true);
     }
 
     pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, focal: f32, most_pixels: f32, sprites: impl Iterator<Item = Sprite>) {
         self.projected.clear();
-        for sprite in sprites {
-            let p = *viewproj * sprite.at.extend(1.0);
-            if !p.is_finite() || p.w <= 1.0 || p.z < -p.w || p.z > p.w { continue; }
-            let x = (p.x / p.w * 0.5 + 0.5) * 960.0;
-            let y = (0.5 - p.y / p.w * 0.5) * 544.0;
-            let size = (sprite.size * focal / p.w).min(480.0);
-            if size < 1.0 || x + size < 0.0 || x - size > 960.0 || y + size < 0.0 || y - size > 544.0 { continue; }
-            self.projected.push(Projected { sprite, depth: p.z / p.w, x, y, size });
-        }
+        self.projected.extend(sprites.filter_map(|s| project(viewproj, focal, s)));
+        self.finish(r, most_pixels, false);
+    }
+
+    /// Sorts what was projected far to near, keeps it within `most_pixels`, makes the corners
+    /// (on the helpers when `par`) and draws them.
+    fn finish(&mut self, r: &mut Renderer, most_pixels: f32, par: bool) {
         if self.projected.is_empty() { return; }
         self.projected.sort_by(|a, b| a.depth.total_cmp(&b.depth));
         let mut cost = 0.0;
@@ -93,23 +140,31 @@ impl Billboards {
             cost += pixels;
             true
         });
-        self.verts.clear();
+        self.projected.reverse();
         self.batches.clear();
-        for p in self.projected.iter().rev() {
-            let s = &p.sprite;
-            let (sin, cos) = s.angle.sin_cos();
-            let [u0, v0, u1, v1] = s.uv;
-            let color = f32::from_bits(u32::from_le_bytes(s.color.map(|x| (x.clamp(0.0,1.0)*255.0).round() as u8)));
-            let key = (s.texture, s.blend);
+        for (k, p) in self.projected.iter().enumerate() {
+            let key = (p.sprite.texture, p.sprite.blend);
             if let Some((_, _, length)) = self.batches.last_mut().filter(|b| b.0 == key) {
                 *length += 6;
             } else {
-                self.batches.push((key, (self.verts.len()/6) as i32, 6));
+                self.batches.push((key, (k * 6) as i32, 6));
             }
-            for (x,y,u,v) in [(-1.0,-1.0,u0,v0),(1.0,-1.0,u1,v0),(1.0,1.0,u1,v1),(-1.0,-1.0,u0,v0),(1.0,1.0,u1,v1),(-1.0,1.0,u0,v1)] {
-                let px = p.x + (x*cos-y*sin)*p.size*0.5;
-                let py = p.y + (x*sin+y*cos)*p.size*0.5;
-                self.verts.extend_from_slice(&[px/480.0-1.0,1.0-py/272.0,p.depth,u,v,color]);
+        }
+        const FLOATS: usize = 36;
+        self.verts.clear();
+        self.verts.resize(self.projected.len() * FLOATS, 0.0);
+        if par {
+            let projected = &self.projected;
+            let starts: Vec<usize> = crate::par::even(projected.len(), 32).into_iter().map(|s| s * FLOATS).collect();
+            crate::par::parts(&mut self.verts, &starts, |k, part| {
+                for (j, out) in part.chunks_exact_mut(FLOATS).enumerate() {
+                    corners(&projected[k * 32 + j], out);
+                }
+                part.len()
+            });
+        } else {
+            for (p, out) in self.projected.iter().zip(self.verts.chunks_exact_mut(FLOATS)) {
+                corners(p, out);
             }
         }
         if self.verts.is_empty() { return; }

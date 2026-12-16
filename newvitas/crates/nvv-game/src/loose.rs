@@ -319,14 +319,23 @@ impl LooseSet {
     /// units (its box, `which` deciding which count): the object, the distance and the
     /// point.
     pub fn pick(&self, among: &[usize], origin: Vec3, dir: Vec3, max: f32, which: impl Fn(&LooseObj) -> bool) -> Option<(usize, f32, Vec3)> {
+        self.pick_wide(among, origin, dir, max, 0.0, which)
+    }
+
+    /// [`Self::pick`] with a sphere of `radius` swept along the ray (each box grown by it):
+    /// the activation pick is a sphere cast of `fActivatePickSphereRadius`, 16 units
+    /// ([`ACTIVATE_PICK_RADIUS`]), so a thin knife on the ground is still taken when the
+    /// crosshair is a little off it.
+    pub fn pick_wide(&self, among: &[usize], origin: Vec3, dir: Vec3, max: f32, radius: f32, which: impl Fn(&LooseObj) -> bool) -> Option<(usize, f32, Vec3)> {
         let mut best: Option<(usize, f32)> = None;
         for &k in among {
             let o = &self.objs[k];
             // Out of reach whatever its turn: not tested.
-            if o.taken || o.pos.distance(origin) > max + o.radius() + Vec3::from(o.centre).length() * o.scale || !which(o) {
+            if o.taken || o.pos.distance(origin) > max + radius + o.radius() + Vec3::from(o.centre).length() * o.scale || !which(o) {
                 continue;
             }
-            if let Some(t) = ray_box(&o.pose(), Vec3::from(o.centre), Vec3::from(o.half), origin, dir).filter(|t| *t <= max) {
+            let half = Vec3::from(o.half) + Vec3::splat(radius / o.scale.max(1e-3));
+            if let Some(t) = ray_box(&o.pose(), Vec3::from(o.centre), half, origin, dir).filter(|t| *t <= max) {
                 if best.is_none_or(|b| t < b.1) {
                     best = Some((k, t));
                 }
@@ -335,6 +344,12 @@ impl LooseSet {
         best.map(|(k, t)| (k, t, origin + dir * t))
     }
 }
+
+/// The activation pick's sphere: `fActivatePickSphereRadius=16.0000` with
+/// `bActivatePickUseGamebryoPick=0` (a Havok sphere cast, not a Gamebryo ray) [documented:
+/// the game's Fallout_default.ini; the settings are InterfaceManager's, decomp
+/// src/generated/global_object_initializers.cpp @fnv 0x00f8cc40].
+pub const ACTIVATE_PICK_RADIUS: f32 = 16.0;
 
 /// `W<world>` or `I<cell>` as the cooked files write a place.
 pub fn parse_place(s: &str) -> Option<Place> {
@@ -459,6 +474,22 @@ mod tests {
 #[cfg(test)]
 mod set_tests {
     use super::*;
+
+    /// A thrown knife lying flat (a thin box) is missed by a ray passing 6 units above it,
+    /// and taken by the activation pick's sphere (fActivatePickSphereRadius 16).
+    #[test]
+    fn the_activation_sphere_takes_a_thin_knife_a_little_off() {
+        let mut set = LooseSet::default();
+        let k = set.add(0xFF00_0001, 0x0016_1246, Place::Exterior(0xDA726), Vec3::new(100.0, 0.0, 0.0), [0.0; 3], "knife.nif", "knife", None).unwrap();
+        set.objs[k].half = [12.0, 1.0, 0.5];
+        let near = [k];
+        let eye = Vec3::new(0.0, 0.0, 6.5);
+        assert!(set.pick(&near, eye, Vec3::X, REACH, |_| true).is_none());
+        let hit = set.pick_wide(&near, eye, Vec3::X, REACH, ACTIVATE_PICK_RADIUS, |_| true);
+        assert_eq!(hit.map(|h| h.0), Some(k));
+        // Beyond the sphere: still missed.
+        assert!(set.pick_wide(&near, Vec3::new(0.0, 0.0, 20.0), Vec3::X, REACH, ACTIVATE_PICK_RADIUS, |_| true).is_none());
+    }
 
     #[test]
     fn the_cooked_list_reads_and_picks() {

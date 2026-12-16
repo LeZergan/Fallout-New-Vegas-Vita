@@ -377,6 +377,10 @@ pub struct World {
     race_menu: Option<nvv_game::creator::RaceMenu>,
     /// The machine it is shown on, read when the menu first opens.
     reflectron: Option<nvv_render::reflectron::Reflectron>,
+    /// The face menu's machine read ahead on a worker once play began (`reflectron_ahead`).
+    reflectron_files: Option<std::sync::Arc<std::sync::Mutex<Option<Result<nvv_render::reflectron::ReflectronFiles, String>>>>>,
+    /// The read ahead was started (once a run).
+    reflectron_asked: bool,
     /// The Reflectron's view: tilt, the whole body (SELECT) or the face, a drag over the
     /// picture, the right stick, a held slider's repeat, the last row changed (a run of steps
     /// is one Undo), and the face to remake (at most every tenth of a second).
@@ -961,6 +965,13 @@ impl World {
     /// The frame's whole main-thread time (`frame` and the stats lines, µs): what no system
     /// noted is kept as "untracked" (a 160 ms frame every 2 s that no system showed while
     /// walking to Primm, 2026-12-01).
+    /// The last frame's handing to the display (`vglSwapBuffers`: waits there when the GPU is
+    /// behind) and the pacer's wait before this one, on the stats line.
+    pub fn note_present(&mut self, present_us: u64, waited_us: u64) {
+        self.record("present", present_us as f32 / 1000.0);
+        self.record("pace.wait", waited_us as f32 / 1000.0);
+    }
+
     pub fn note_frame(&mut self, total_us: u64) {
         let total = total_us as f32 / 1000.0;
         let rest = (total - self.noted_ms).max(0.0);
@@ -1616,6 +1627,8 @@ pub fn load() -> Option<World> {
         },
         race_menu: None,
         reflectron: None,
+        reflectron_files: None,
+        reflectron_asked: false,
         preview_tilt: 0.0,
         preview_far: false,
         preview_zoom: 0.0,
@@ -2718,6 +2731,7 @@ impl World {
         self.tapes_frame(real_dt);
         let t = self.ai_part("ai.tapes", "tapes and radio", t);
         self.objects_frame(dt);
+        self.reflectron_ahead();
         let t = self.ai_part("ai.objects", "objects that move", t);
         self.lips_frame(real_dt);
         let t = self.ai_part("ai.faces", "faces", t);
@@ -3473,6 +3487,15 @@ impl World {
         for (k, name) in FIGHT_PARTS.iter().enumerate() {
             self.record(name, FIGHT_US[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
         }
+        for (k, name) in crate::gamecombat::DETECT_NAMES.iter().enumerate() {
+            self.record(name, crate::gamecombat::DETECT_US[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
+        }
+        // A count, not a time: the placed particles' sprites a frame.
+        self.record("pfx.sprites", crate::blastfx::PFX_SPRITES.swap(0, std::sync::atomic::Ordering::Relaxed) as f32);
+        let probes: Vec<(&'static str, u64)> = PROBES.with(|p| p.borrow_mut().drain(..).collect());
+        for (name, us) in probes {
+            self.record(name, us as f32 / 1000.0);
+        }
         self.ragdoll_frame(dir, dt);
         let t_gore = crate::now_us();
         self.gore_frame(dt);
@@ -3827,11 +3850,16 @@ impl World {
             Loaded::Live(s) => s.draw(&mut self.renderer, &viewproj, cam, &self.light, clear),
         }
         self.note("draw", t_draw);
+        self.record("draw.plan", nvv_render::cooked::PLAN_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
         let t_body = crate::now_us();
+        let mut pt = t_body;
         self.draw_body(&viewproj, cam, &light, dt);
+        probe("body.body", &mut pt);
         self.placed_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, cam, &light);
         self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
+        probe("body.fx", &mut pt);
         self.draw_gun(dir, &light);
+        probe("body.gun", &mut pt);
         self.draw_vats(&viewproj);
         self.note("body", t_body);
         let t_hud = crate::now_us();
@@ -4174,8 +4202,24 @@ impl World {
             self.preview_far = false;
             self.race_repeat = 0.0;
             self.race_drag = None;
+            let t_open = crate::now_us();
             if self.reflectron.is_none() {
-                self.reflectron = match nvv_render::reflectron::Reflectron::load(&mut self.renderer, std::path::Path::new(config::cooked_dir())) {
+                // Read ahead (`reflectron_ahead`): waited for if a worker is still at it.
+                let since = crate::now_us();
+                let ahead = self.reflectron_files.take().and_then(|slot| loop {
+                    if let Some(f) = slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                        break Some(f);
+                    }
+                    if crate::now_us() - since > 5_000_000 {
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                });
+                let loaded = match ahead {
+                    Some(f) => f.and_then(|f| nvv_render::reflectron::Reflectron::from_files(&mut self.renderer, f)),
+                    None => nvv_render::reflectron::Reflectron::load(&mut self.renderer, std::path::Path::new(config::cooked_dir())),
+                };
+                self.reflectron = match loaded {
                     Ok(r) => Some(r),
                     Err(e) => {
                         crate::info!("Reflectron: no machine ({e})");
@@ -4183,7 +4227,9 @@ impl World {
                     }
                 };
             }
+            let t_layers = crate::now_us();
             self.refresh_player_layers(true);
+            crate::info!("Reflectron: opened in {:.0} ms (machine {:.0}, player's layers {:.0})", (crate::now_us() - t_open) as f32 / 1000.0, (t_layers - t_open) as f32 / 1000.0, (crate::now_us() - t_layers) as f32 / 1000.0);
         }
         let Some(mut m) = self.race_menu.clone() else { return 0 };
         let dt = 1.0 / 30.0;
@@ -5291,6 +5337,27 @@ impl World {
         }
     }
 
+    /// Once play is under way, the face menu's machine is read on a worker, so opening the
+    /// menu only gives it to the GPU (reading it there held the frame 470 ms, 2026-12-16).
+    fn reflectron_ahead(&mut self) {
+        if self.reflectron_asked || self.reflectron.is_some() || !self.game.running() {
+            return;
+        }
+        self.reflectron_asked = true;
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        self.reflectron_files = Some(slot.clone());
+        let dir = std::path::PathBuf::from(config::cooked_dir());
+        crate::jobs::spawn(move || {
+            let t = crate::now_us();
+            let files = nvv_render::reflectron::Reflectron::read_files(&dir);
+            match &files {
+                Ok(f) => crate::info!("Reflectron: machine read ahead on a worker in {} ms ({} KiB)", (crate::now_us() - t) / 1000, f.bytes() / 1024),
+                Err(e) => crate::info!("Reflectron: machine not read ahead ({e})"),
+            }
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(files);
+        });
+    }
+
     /// The objects that move in place (`crate::gameobjects`): the groups scripts ask for,
     /// the doors' swings, their sounds and what the renderer draws.
     fn objects_frame(&mut self, dt: f32) {
@@ -5448,6 +5515,13 @@ impl World {
                     }
                 }
             }
+            let mut pt = crate::now_us();
+            probe("st.batch", &mut pt);
+            // Each actor's factions and faction relations worked out once for the checks
+            // below and kept, as NVForever's engine does for its combat frame
+            // (engine/nvforever/src/npc_combat.rs `begin_faction_frame`; scripts and crimes
+            // that change them forget them, so every answer is the current one).
+            g.begin_faction_frame();
             if !first {
                 let near = &self.nearby.actors;
                 let m = near.len();
@@ -5472,6 +5546,7 @@ impl World {
             // Who fights whom among the actors near, as NVForever's combat AI has it (not the
             // player: that fight is above): New Vitas's fight moves them and lands their
             // blows (`Combat::rivals`).
+            probe("st.attack", &mut pt);
             {
                 let old = std::mem::take(&mut self.combat.rivals);
                 for &i in &self.nearby.actors {
@@ -5509,6 +5584,8 @@ impl World {
             // @fnv 0x00647d10, `leg_speed_mult`) and has it move on its skeleton's limping
             // clips (NVForever docs/spec-notes/actors.md §8.11: one crippled leg is enough).
             // `IgnoreCrippledLimbs` (72) keeps its legs from counting, as in that function.
+            g.end_faction_frame();
+            probe("st.rivals", &mut pt);
             if self.npc_tick % LEG_CHECK_FRAMES == 0 {
                 for &i in &self.nearby.actors {
                     if i >= a.placed.len() || a.states[i].dead || a.placed[i].place != here {
@@ -5546,6 +5623,7 @@ impl World {
                     paces.push((id.0, now.unwrap_or(1.0)));
                 }
             }
+            probe("st.legs", &mut pt);
             for &(i, r) in &turned {
                 let gun = g
                     .world
@@ -5606,6 +5684,7 @@ impl World {
                 }
             }
         }
+        let mut pt = crate::now_us();
         let (me, me_place) = (self.body.pos - Vec3::Z * 40.0, self.here());
         let Some(gai) = self.gai.as_mut() else { return };
         // The AI's walks keep that share of whatever speed their package asks for
@@ -5635,6 +5714,7 @@ impl World {
                 }
             }
         }
+        probe("st.paces", &mut pt);
         let Some(g) = self.game.game_mut() else { return };
         // The loaded area: the interior, or the 5 x 5 cells around the player's.
         // The loaded area: the interior, or the 5 x 5 cells around the player's; it moves
@@ -6734,7 +6814,7 @@ impl World {
             self.game.set_player_weapon_out(true);
             self.toast = Some((format!("{}) {name}", k + 1), 1.2));
         } else {
-            if let Some(msg) = self.game.use_item(id) {
+            if let Some(msg) = self.use_item_heard(id, None) {
                 self.toast = Some((msg, 1.5));
             }
             self.refresh_player_layers(false);
@@ -6743,6 +6823,23 @@ impl World {
         crate::info!("Hotkey {}: {name} ({id:08X})", k + 1);
         self.sound.player("menu_ok", 1, 0.6);
         Ok(())
+    }
+
+    /// `GameLayer::use_item_on`, and an aid item used up plays its record's consume sound
+    /// (ALCH ENIT, cooked into `sound/item_sounds.txt`): as the user's Rust port does
+    /// (vita/nvv-game/src/ui_container.rs and ui_hotkeys.rs `act`, `consume_sound`) and
+    /// NVForever's nvf-play ui_sounds.rs (`Choice::Consume`).
+    fn use_item_heard(&mut self, id: u32, limb: Option<u16>) -> Option<String> {
+        let before = self.game.item_count(id);
+        let line = self.game.use_item_on(id, limb);
+        if self.game.item_count(id) < before {
+            if let Some(s) = self.game.consume_sound(id) {
+                if !self.sound.scripted(s, None, self.eye, Vec3::X) {
+                    crate::info!("Sound: consume sound {s:08X} of {id:08X} not cooked");
+                }
+            }
+        }
+        line
     }
 
     /// The hotkeys menu while open: buttons, both sticks, the front screen's taps and drags
@@ -11499,7 +11596,7 @@ impl World {
     fn find_loose(&mut self) {
         let dir = Vec3::new(self.yaw.cos() * self.pitch.cos(), self.yaw.sin() * self.pitch.cos(), self.pitch.sin());
         let eye = self.eye;
-        let hit = if self.walking && self.holding.is_none() { self.loose.pick(&self.loose_near, eye, dir, nvv_game::loose::REACH, |o| o.item || o.holdable) } else { None };
+        let hit = if self.walking && self.holding.is_none() { self.loose.pick_wide(&self.loose_near, eye, dir, nvv_game::loose::REACH, nvv_game::loose::ACTIVATE_PICK_RADIUS, |o| o.item || o.holdable) } else { None };
         let item = hit.filter(|h| h.1 < 3.0 || self.collision.segment_clear(eye, eye + dir * (h.1 - 2.0))).map(|h| h.0);
         if item != self.item {
             if let (Some(k), None) = (self.item, item) {
@@ -12831,8 +12928,11 @@ impl World {
     fn fly(&mut self, dir: Vec3, dt: f32) {
         use nvv_game::projectiles::{actor_of, Body, Fireball, View, PLAYER};
         use fnv_combat::projectile::{Motion, ProjEvent};
+        let mut pt = crate::now_us();
         self.decals_frame();
+        probe("fly.decals", &mut pt);
         self.equip_frame();
+        probe("fly.equip", &mut pt);
         for (from, d) in std::mem::take(&mut self.explosive_shots) {
             self.shoot_explosives(from, d);
         }
@@ -12858,6 +12958,7 @@ impl World {
         self.blast_fx.step(dt);
         let (here, game) = (self.here(), &self.game);
         self.placed_fx.step(dt, here, self.eye, |r| game.ref_state(r));
+        probe("fly.fx", &mut pt);
         // The gore pieces, where they are.
         if !self.gore_bits.is_empty() {
             if let Some(actors) = self.actors.as_ref() {
@@ -12880,8 +12981,11 @@ impl World {
                 }
             }
         }
+        probe("fly.bits", &mut pt);
         self.dest_frame(dt);
+        probe("fly.dest", &mut pt);
         self.map_mines_frame(dt, dir);
+        probe("fly.mines", &mut pt);
         self.blast_points.clear();
         if (self.flights.is_empty() && self.script_blasts.is_empty() && self.mines.is_empty()) || dt <= 0.0 {
             return;
@@ -13964,9 +14068,6 @@ impl World {
             }
             crate::info!("Detection: {} of {} measured, {had_hits} hits, {} cower:{parts}", self.detect_done, self.detect_people.len(), ev.cower.len());
         }
-        for us in &crate::gamecombat::DETECT_US {
-            us.store(0, std::sync::atomic::Ordering::Relaxed);
-        }
         slow_step("detection and hit reactions", t);
         fight_mark(5, &mut fight_t);
         for (name, dmg) in &ev.bites {
@@ -14914,6 +15015,7 @@ impl World {
         let (tx, rx) = std::sync::mpsc::channel();
         let (cooked, out) = (PathBuf::from(config::cooked_dir()), saves_root());
         let spawned = std::thread::Builder::new().name("nv_import".into()).stack_size(2 * 1024 * 1024).spawn(move || {
+            crate::cpu::background();
             let t = crate::now_us();
             let r = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
                 let cosave = std::fs::read(path.with_extension("nvse")).ok();
@@ -16122,7 +16224,7 @@ impl World {
             // NVForever's Stimpak: from its inventory, its own healing.
             if self.game.item_count(STIMPAK) == 0 {
                 self.toast = Some(("{Stimpak}: 0".to_string(), 1.5));
-            } else if let Some(l) = self.game.use_item_on(STIMPAK, limb.map(|k| 25 + k as u16)) {
+            } else if let Some(l) = self.use_item_heard(STIMPAK, limb.map(|k| 25 + k as u16)) {
                 let l = match limb {
                     Some(k) => format!("{l} ({})", nvv_game::pipboy::LIMB_NAMES[k]),
                     None => l,
@@ -16369,7 +16471,7 @@ impl World {
             }
             Action::Item(id) => {
                 let was_active = id == self.gun.def.id;
-                if let Some(l) = self.game.use_item(id) {
+                if let Some(l) = self.use_item_heard(id, None) {
                     crate::info!("Pip-Boy: {l}");
                     self.pipboy.msg = l.clone();
                     self.toast = Some((l, 1.5));
@@ -18398,6 +18500,26 @@ static AI_NPC_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic
 /// The walk's parts on the stats line: the collision cells about the player, the walls and
 /// boxes near, the step itself, the pushes, the legs.
 const WALK_PARTS: [&str; 5] = ["walk.cells", "walk.near", "walk.step", "walk.push", "walk.legs"];
+
+thread_local! {
+    /// Extra timers for the stats line, a frame's sum by name (`probe`, flushed once a
+    /// frame after the fight's parts).
+    static PROBES: std::cell::RefCell<Vec<(&'static str, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Adds the time since `*t` to the stats line's timer `name` and moves `*t` to now.
+pub(crate) fn probe(name: &'static str, t: &mut u64) {
+    let now = crate::now_us();
+    let us = now.saturating_sub(*t);
+    *t = now;
+    PROBES.with(|p| {
+        let mut p = p.borrow_mut();
+        match p.iter_mut().find(|x| x.0 == name) {
+            Some(x) => x.1 += us,
+            None => p.push((name, us)),
+        }
+    });
+}
 
 fn slow_step(what: &str, since: u64) -> u64 {
     let now = crate::now_us();

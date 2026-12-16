@@ -8,6 +8,16 @@
 use crate::config::{self, MIB};
 use crate::{cpu, mem, sys};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// The size the frame is drawn at (width << 16 | height), set by [`init`].
+static SCREEN: AtomicU32 = AtomicU32::new(960 << 16 | 544);
+
+/// The size the frame is drawn at, in pixels.
+pub fn screen_size() -> (u16, u16) {
+    let s = SCREEN.load(Ordering::Relaxed);
+    ((s >> 16) as u16, s as u16)
+}
 
 pub struct Gfx {
     pub ram_pool: u32,
@@ -81,17 +91,24 @@ pub fn init() -> Option<Gfx> {
     let free = mem::query_free();
     let ram_threshold = free.user.saturating_sub(config::GL_RAM_POOL).max(config::KERNEL_USER_RESERVE);
     let (samples, multisample) = match std::fs::read_to_string(config::ANTIALIAS_FILE).ok().and_then(|t| t.trim().parse().ok()) {
-        Some(0) => (0, sys::SCE_GXM_MULTISAMPLE_NONE),
+        Some(2) => (2, sys::SCE_GXM_MULTISAMPLE_2X),
         Some(4) => (4, sys::SCE_GXM_MULTISAMPLE_4X),
-        _ => (2, sys::SCE_GXM_MULTISAMPLE_2X),
+        _ => (0, sys::SCE_GXM_MULTISAMPLE_NONE),
+    };
+    // The sizes the Vita's display scales up itself (the user's port, nvv_render.c
+    // `nvv_render_set_resolution`); vitaGL pads the rows to 64 pixels as that port did.
+    let (width, height) = match std::fs::read_to_string(config::RESOLUTION_FILE).ok().and_then(|t| t.trim().parse().ok()) {
+        Some(960) => (960, 544),
+        Some(640) => (640, 368),
+        _ => (720, 408),
     };
     // The return value is NOT success: vitaGL returns true only when the requested resolution
     // was above the display's maximum and it fell back to that maximum (vgl.c, res_fallback).
     let fell_back = unsafe {
         sys::vglInitWithCustomThreshold(
             0,
-            960,
-            544,
+            width,
+            height,
             ram_threshold as i32,
             config::CDRAM_MARGIN as i32,
             config::PHYCONT_MARGIN as i32,
@@ -100,8 +117,9 @@ pub fn init() -> Option<Gfx> {
         )
     };
     if fell_back != 0 {
-        crate::warn!("vitaGL: 960x544 is above this display's maximum; using the maximum instead");
+        crate::warn!("vitaGL: {width}x{height} is above this display's maximum; using the maximum instead");
     }
+    SCREEN.store((width as u32) << 16 | height as u32, Ordering::Relaxed);
     unsafe { sys::eglSwapInterval(core::ptr::null_mut(), config::SWAP_INTERVAL) };
 
     let (vram_pool, ram_pool, phycont_pool) = unsafe {
@@ -112,7 +130,7 @@ pub fn init() -> Option<Gfx> {
         )
     };
     let line = format!(
-        "vitaGL up: 960x544, {samples}x antialiasing, swap interval {} ({} FPS lock), pools: VRAM {:.1} MiB, RAM {:.1} MiB (circular {:.1} MiB), phycont {:.1} MiB",
+        "vitaGL up: {width}x{height}, {samples}x antialiasing, swap interval {} ({} FPS lock), pools: VRAM {:.1} MiB, RAM {:.1} MiB (circular {:.1} MiB), phycont {:.1} MiB",
         config::SWAP_INTERVAL,
         config::TARGET_FPS,
         vram_pool as f32 / MIB as f32,

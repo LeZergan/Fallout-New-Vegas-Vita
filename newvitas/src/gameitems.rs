@@ -110,6 +110,12 @@ impl GameLayer {
         }
     }
 
+    /// The SOUN aid item `id` plays as it is used (ALCH ENIT `sound_consume`), if any.
+    pub fn consume_sound(&self, id: u32) -> Option<u32> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        g.data.ingestibles.get(&FormId(id)).and_then(|i| i.consume_sound).map(|s| s.0)
+    }
+
     /// X on an item in the Pip-Boy: aid is used (its effects), a weapon or apparel put on or
     /// taken off. A line for the log; None when nothing happened.
     pub fn use_item(&mut self, id: u32) -> Option<String> {

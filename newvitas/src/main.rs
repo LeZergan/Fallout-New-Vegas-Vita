@@ -156,6 +156,7 @@ fn main() {
     // NVForever's game layer is linked in (brought to the Vita): its build hook is unset.
     info!("Game layer: NVForever fnv-game linked (build hook set: {})", fnv_game::data::BUILD_LAP_HOOK.get().is_some());
     cpu::pin_current_thread(0);
+    let _ = nvv_render::par::PLACE_BACKGROUND.set(cpu::background);
 
     // 1. Memory budget.
     let start = mem::query_free();
@@ -228,8 +229,20 @@ fn main() {
     let mut stats = FrameStats::default();
     let mut last_start = now_us();
     let mut frame: u32 = 1;
+    // The 30 fps ceiling kept by the CPU, the display flipping on the next vblank: a frame
+    // that misses 33.3 ms shows at the next refresh (50 ms), not two later. From the user's
+    // Rust port, vita/nvv-game/src/frame_pacer.rs `FramePacer` (device run r26n: up to 9 ms
+    // a frame no longer waited, a 41 ms frame alternating 33/50 ms on screen instead of 50).
+    let mut next_start = 0u64;
+    let mut present_us = 0u64;
     loop {
+        let early = next_start.saturating_sub(now_us());
+        let waited_us = early;
+        if early > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(early));
+        }
         let start = now_us();
+        next_start = start + config::FRAME_PERIOD_US;
         let interval = start - last_start;
         last_start = start;
 
@@ -299,6 +312,7 @@ fn main() {
                 w.touch_fingers = [touch_data.screen(0), touch_data.screen(1)];
                 w.back_held = back_down;
                 w.gyro_rate = motion.angular_velocity();
+                w.note_present(present_us, waited_us);
                 let f = w.frame(&pad, tap, back_tap, dt);
                 w.note_frame(now_us() - start);
                 w.pace_quality(interval as f32 > config::FRAME_BUDGET_MS * 1200.0);
@@ -319,7 +333,9 @@ fn main() {
         if let Some(s) = script.as_mut() {
             s.drawn();
         }
+        let t_present = now_us();
         gfx::present();
+        present_us = now_us() - t_present;
 
         if frame > 1 {
             stats.add(interval, cpu);
