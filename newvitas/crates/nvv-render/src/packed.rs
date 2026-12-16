@@ -10,6 +10,11 @@ use glow::HasContext;
 use nvv_cooked::{COLOR_AT, NORMAL_AT, UV_AT, VERTEX_BYTES};
 use nvv_mesh::Alpha;
 
+/// Microseconds spent in the GL calls of [`Renderer::draw_packed`] (the state, the uniforms
+/// and the draw itself), for the world draw's parts (`cooked::take_draw_gl`): where the
+/// horizon's 2.5 ms for 20 draws went on the Vita, 2026-12-16.
+pub static GL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A cooked page on the GPU ([`nvv_cooked::Page`]).
 pub struct Page {
     vbo: glow::Buffer,
@@ -138,6 +143,7 @@ impl Renderer {
             uv_scale: look.uv_scale,
             mood: (look.unlit, look.alpha == Alpha::Add, look.emit),
         };
+        let t_gl = std::time::Instant::now();
         let gl = &self.gl;
         let was = self.packed.set;
         let same = |f: &dyn Fn(&Set) -> bool| was.as_ref().is_some_and(f);
@@ -218,6 +224,7 @@ impl Renderer {
             }
             gl.draw_elements(glow::TRIANGLES, count as i32, glow::UNSIGNED_SHORT, first as i32 * 2);
         }
+        GL_US.fetch_add(t_gl.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         self.packed.set = Some(Set { program, page: page.vbo, texture, two_sided: look.two_sided, blend });
         self.stats.draws += 1;
         self.stats.triangles += (count / 3) as u64;

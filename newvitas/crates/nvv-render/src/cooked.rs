@@ -62,6 +62,11 @@ pub struct Cell {
     /// In drawing order, those of each pass together.
     pub batches: Vec<Batch>,
     passes: [std::ops::Range<usize>; 5],
+    /// Each pass's batches all lie in this sphere (centre, radius; a radius below 0 for a
+    /// pass with none): a pass wholly out of view or reach is passed over without asking
+    /// each of its batches (the whole map's horizon walked batch by batch held 2.5 ms of
+    /// the Vita's frame, 2026-12-16).
+    bounds: [(Vec3, f32); 5],
     /// Unique texture slots retained by this cell (released when the cell is freed).
     tex_ids: Vec<usize>,
     /// Vertex + index bytes uploaded for this cell.
@@ -162,6 +167,7 @@ fn new_cell(cooked: &CookedCell) -> Cell {
         pages: Vec::with_capacity(cooked.pages.len()),
         batches: Vec::new(),
         passes: Default::default(),
+        bounds: [(Vec3::ZERO, -1.0); 5],
         tex_ids: Vec::new(),
         gpu_bytes: 0,
         heights: cooked.heights.clone(),
@@ -231,6 +237,16 @@ fn place_batches(cell: &mut Cell, cooked: &CookedCell, tex_ids: &[Option<usize>]
         };
         cell.batches.push(Batch { look, page: b.page, lods: b.lods, tier: b.tier, cell: b.cell, center: origin + Vec3::from(b.center) * unit, radius: b.radius * unit });
     }
+    cell.bounds = std::array::from_fn(|p| enclosing(&cell.batches[cell.passes[p].clone()]));
+}
+
+/// A sphere round the batches' spheres (radius below 0 for none).
+fn enclosing(batches: &[Batch]) -> (Vec3, f32) {
+    if batches.is_empty() {
+        return (Vec3::ZERO, -1.0);
+    }
+    let c = batches.iter().map(|b| b.center).sum::<Vec3>() / batches.len() as f32;
+    (c, batches.iter().map(|b| b.center.distance(c) + b.radius).fold(0.0, f32::max))
 }
 
 /// A cell with its textures loaded already, uploaded whole.
@@ -973,6 +989,17 @@ pub const DRAW_PARTS: [&str; 12] = ["setup", "objects", "terrain", "lod objects"
 static PARTS_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 static PARTS_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static PARTS_DRAWS: [std::sync::atomic::AtomicU32; 12] = [const { std::sync::atomic::AtomicU32::new(0) }; 12];
+static PARTS_GL: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+static GL_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Of each part of the world draw, the average milliseconds a frame in the packed draws' GL
+/// calls ([`crate::packed::GL_US`]) since the last call; the rest is the CPU's own walk.
+pub fn take_draw_gl() -> Option<[f32; 12]> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = GL_FRAMES.swap(0, Relaxed);
+    let us: Vec<u64> = PARTS_GL.iter().map(|a| a.swap(0, Relaxed)).collect();
+    (n > 0).then(|| std::array::from_fn(|k| us[k] as f32 / n as f32 / 1000.0))
+}
 
 /// The world draw's average milliseconds and draws a frame by part ([`DRAW_PARTS`]) since
 /// the last call, None when nothing was drawn.
@@ -1021,13 +1048,17 @@ pub fn draw_world(
     let horizon_view = View::new(viewproj, &planes, camera, [light.fog_far; 3], nvv_cooked::HORIZON_LOD_ERRORS, LOD_PIXELS);
     let mut t = std::time::Instant::now();
     let mut drawn = r.stats.draws;
+    let mut gl_was = crate::packed::GL_US.load(std::sync::atomic::Ordering::Relaxed);
     let mut mark = |k: usize, draws: u32| {
         let now = std::time::Instant::now();
         PARTS_US[k].fetch_add((now - t).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         PARTS_DRAWS[k].fetch_add(draws.saturating_sub(drawn), std::sync::atomic::Ordering::Relaxed);
-        (t, drawn) = (now, draws);
+        let gl_now = crate::packed::GL_US.load(std::sync::atomic::Ordering::Relaxed);
+        PARTS_GL[k].fetch_add(gl_now.saturating_sub(gl_was), std::sync::atomic::Ordering::Relaxed);
+        (t, drawn, gl_was) = (now, draws, gl_now);
     };
     PARTS_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    GL_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     r.begin(viewproj, camera, light, clear);
     mark(0, r.stats.draws);
 
@@ -1069,10 +1100,21 @@ pub fn draw_world(
         let g = (block.grid.0 + (b.cell >> 2) as i32 * side, block.grid.1 + (b.cell & 3) as i32 * side);
         lod.is_some_and(|l| l.is_loaded(g)) || near_in(g, side)
     };
+    let mut gives_way: Vec<bool> = Vec::new();
     for block in &blocks {
+        // None of it in view: none of it drawn, nothing to ask.
+        if !horizon_view.may_see(block, Pass::Terrain) {
+            continue;
+        }
+        // Which of its squares give way to a nearer one, asked once a batch (it was asked
+        // twice, a map lookup and a loop each, for every batch of the map's horizon a frame).
+        gives_way.clear();
+        gives_way.extend(block.batches.iter().map(|b| b.cell != nvv_cooked::NO_CELL && nearer(block, b)));
         // In one piece where none of it gives way.
-        let whole = !block.batches.iter().any(|b| b.cell != nvv_cooked::NO_CELL && nearer(block, b));
-        horizon_view.draw(r, block, Pass::Terrain, |b| if b.cell == nvv_cooked::NO_CELL { whole } else { !whole && !nearer(block, b) });
+        let whole = !gives_way.contains(&true);
+        let first = block.batches.as_ptr() as usize;
+        let at = |b: &Batch| (b as *const Batch as usize - first) / std::mem::size_of::<Batch>();
+        horizon_view.draw(r, block, Pass::Terrain, |b| if b.cell == nvv_cooked::NO_CELL { whole } else { !whole && !gives_way[at(b)] });
     }
     mark(5, r.stats.draws);
     for cell in &cells {
@@ -1153,6 +1195,10 @@ fn draw_cells<'a>(
 #[derive(Clone, Copy)]
 struct View<'a> {
     planes: &'a [Vec4; 6],
+    /// The planes' normals' lengths, once a frame: the sphere test took them for every batch
+    /// of every pass (six square roots each; thousands of batches a frame on the Vita,
+    /// 2026-12-16). The same arithmetic as [`sphere_visible`].
+    lens: [f32; 6],
     camera: Vec3,
     /// How far large, medium and small objects are drawn.
     reach: [f32; 3],
@@ -1200,7 +1246,29 @@ impl<'a> View<'a> {
     fn new(viewproj: &Mat4, planes: &'a [Vec4; 6], camera: Vec3, reach: [f32; 3], errors: [f32; 4], pixels: f32) -> View<'a> {
         // Pixels a unit takes up at distance 1: the projection's vertical scale.
         let up = Vec3::new(viewproj.x_axis.y, viewproj.y_axis.y, viewproj.z_axis.y).length() * SCREEN_HALF;
-        View { planes, camera, reach, levels: errors.map(|e| e * up / pixels) }
+        let lens = planes.map(|p| p.truncate().length());
+        View { planes, lens, camera, reach, levels: errors.map(|e| e * up / pixels) }
+    }
+
+    /// Whether any batch of `cell`'s `pass` may be drawn: false only when the sphere round
+    /// them all (made a little larger, against rounding) is out of view or beyond the
+    /// farthest reach, so that each of them would be too.
+    fn may_see(&self, cell: &Cell, pass: Pass) -> bool {
+        self.may_see_round(cell.bounds[pass as usize])
+    }
+
+    fn may_see_round(&self, (c, r): (Vec3, f32)) -> bool {
+        if r < 0.0 {
+            return false;
+        }
+        let r = r * 1.001 + 1.0;
+        let reach = self.reach[0].max(self.reach[1]).max(self.reach[2]);
+        c.distance(self.camera) - r < reach && self.visible(c, r)
+    }
+
+    /// [`sphere_visible`] with the lengths taken once.
+    fn visible(&self, c: Vec3, r: f32) -> bool {
+        self.planes.iter().zip(self.lens).all(|(p, len)| p.truncate().dot(c) + p.w >= -r * len)
     }
 
     fn sees(&self, b: &Batch) -> Seen {
@@ -1212,7 +1280,7 @@ impl<'a> View<'a> {
         let away = b.center.distance(self.camera) - b.radius;
         if away >= reach {
             Seen::Never
-        } else if !sphere_visible(self.planes, b.center, b.radius) {
+        } else if !self.visible(b.center, b.radius) {
             Seen::Beside
         } else {
             Seen::At((1..4).rev().find(|&l| away >= self.levels[l]).unwrap_or(0))
@@ -1222,6 +1290,9 @@ impl<'a> View<'a> {
     /// Draws one pass of a cell: its batches in view that are `wanted`, in as few draws as
     /// their places in the pages allow.
     fn draw(&self, r: &mut Renderer, cell: &Cell, pass: Pass, wanted: impl Fn(&Batch) -> bool) {
+        if !self.may_see(cell, pass) {
+            return;
+        }
         let mut flush = |run: Option<Run>| {
             if let Some(run) = run {
                 let b = &cell.batches[run.batch];
@@ -1273,6 +1344,8 @@ pub fn frustum_planes(m: &Mat4) -> [Vec4; 6] {
     [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 + r2, r3 - r2]
 }
 
+/// The sphere test as it was, kept to prove [`View::visible`] the same.
+#[cfg(test)]
 fn sphere_visible(planes: &[Vec4; 6], c: Vec3, r: f32) -> bool {
     planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r * p.truncate().length())
 }
@@ -1290,6 +1363,64 @@ mod streaming_tests {
         (0..n)
             .map(|i| Batch { look: look(textures[i as usize]), page: 0, lods: [span(i, 0), span(i, 1), span(i, 1), span(i, 1)], tier: Tier::Large, cell: i as u8, center: Vec3::ZERO, radius: 1.0 })
             .collect()
+    }
+
+    /// A pass passed over whole (its round out of view or reach) has no batch that would
+    /// have been drawn: each of them is out of reach or out of view too.
+    #[test]
+    fn a_pass_passed_over_whole_draws_nothing_its_batches_would() {
+        let proj = Mat4::perspective_rh_gl(1.1, 960.0 / 544.0, 10.0, 200_000.0);
+        let look = Mat4::look_at_rh(Vec3::new(-71680.0, 300.0, 8400.0), Vec3::new(-70000.0, 1300.0, 8100.0), Vec3::Z);
+        let vp = proj * look;
+        let planes = frustum_planes(&vp);
+        let view = View::new(&vp, &planes, Vec3::new(-71680.0, 300.0, 8400.0), [60000.0, 9000.0, 3000.0], [1.0; 4], 2.5);
+        let look_of = Look { texture: None, alpha: Alpha::Opaque, two_sided: false, layer: false, unlit: false, emit: 0, uv_scale: 1.0 };
+        let span = Span { first: 0, count: 3 };
+        let (mut over, mut kept) = (0, 0);
+        for g in 0..400u32 {
+            // Clusters of batches all about the map, near and far, in and out of view.
+            let base = Vec3::new(-140000.0 + (g % 20) as f32 * 7300.0, -70000.0 + (g / 20) as f32 * 7100.0, 6000.0 + (g % 7) as f32 * 900.0);
+            let batches: Vec<Batch> = (0..12u32)
+                .map(|k| {
+                    let tier = [Tier::Large, Tier::Medium, Tier::Small][(k % 3) as usize];
+                    let off = Vec3::new(((k * 37 + g) % 29) as f32 * 160.0 - 2300.0, ((k * 53 + g) % 31) as f32 * 150.0 - 2300.0, ((k * 11) % 7) as f32 * 120.0);
+                    Batch { look: look_of, page: 0, lods: [span; 4], tier, cell: 0, center: base + off, radius: 20.0 + (k % 5) as f32 * 300.0 }
+                })
+                .collect();
+            if view.may_see_round(enclosing(&batches)) {
+                kept += 1;
+            } else {
+                over += 1;
+                for b in &batches {
+                    assert!(!matches!(view.sees(b), Seen::At(_)), "a batch at {} radius {} would have been drawn", b.center, b.radius);
+                }
+            }
+        }
+        assert!(over > 50 && kept > 20, "clusters on both sides: {over} passed over, {kept} kept");
+    }
+
+    /// The view's sphere test with its lengths taken once a frame answers as the old one,
+    /// to the bit, for spheres all about the view's edges.
+    #[test]
+    fn the_views_sphere_test_answers_as_the_old_one() {
+        let proj = Mat4::perspective_rh_gl(1.1, 960.0 / 544.0, 10.0, 200_000.0);
+        let look = Mat4::look_at_rh(Vec3::new(-71680.0, 300.0, 8400.0), Vec3::new(-70000.0, 1300.0, 8100.0), Vec3::Z);
+        let vp = proj * look;
+        let planes = frustum_planes(&vp);
+        let view = View::new(&vp, &planes, Vec3::ZERO, [1e9; 3], [1.0; 4], 2.5);
+        let (mut seen, mut all) = (0, 0);
+        for i in 0..40 {
+            for j in 0..40 {
+                for k in 0..6 {
+                    let c = Vec3::new(-75000.0 + i as f32 * 517.3, -4000.0 + j as f32 * 431.7, 7000.0 + k as f32 * 611.1);
+                    let r = 3.0 + ((i * 7 + j * 3 + k) % 23) as f32 * 97.0;
+                    assert_eq!(view.visible(c, r), sphere_visible(&planes, c, r), "at {c} radius {r}");
+                    seen += view.visible(c, r) as usize;
+                    all += 1;
+                }
+            }
+        }
+        assert!(seen > 100 && seen < all, "the spheres lie on both sides of the edges: {seen} of {all}");
     }
 
     fn drawn(batches: &[Batch], seen: &[Seen]) -> Vec<(u32, u32)> {

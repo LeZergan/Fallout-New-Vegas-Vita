@@ -1050,6 +1050,10 @@ impl World {
             let parts: Vec<String> = nvv_render::cooked::DRAW_PARTS.iter().zip(p).filter(|(_, (ms, _))| *ms >= 0.1).map(|(n, (ms, d))| format!("{n} {ms:.1} ({d:.0})")).collect();
             line += &format!(" | world draw ms a frame (draws): {}", parts.join(", "));
         }
+        if let Some(p) = nvv_render::cooked::take_draw_gl() {
+            let parts: Vec<String> = nvv_render::cooked::DRAW_PARTS.iter().zip(p).filter(|(_, ms)| *ms >= 0.1).map(|(n, ms)| format!("{n} {ms:.1}")).collect();
+            line += &format!(" | of it in packed GL calls: {}", parts.join(", "));
+        }
         if let Some(p) = nvv_render::actors::ActorSet::take_parts() {
             let parts: Vec<String> = nvv_render::actors::ACTOR_PARTS.iter().zip(p).filter(|(_, ms)| *ms >= 0.1).map(|(n, ms)| format!("{n} {ms:.1}")).collect();
             line += &format!(" | actors draw ms: {}", parts.join(", "));
@@ -2501,10 +2505,22 @@ impl World {
         {
             // A slow tick says where its time went (NVForever's own marks).
             let ms = (crate::now_us() - t_nvf) as f32 / 1000.0;
+            // Each section's share (NVForever's marks, `TICK_US`).
+            const SECTIONS: [(usize, &str); 10] = [(0, "before the quest scripts"), (1, "quest scripts"), (2, "references' scripts"), (5, "carried items"), (6, "side menu"), (7, "actors' effects"), (8, "effects and needs"), (9, "dialogue"), (10, "packages"), (11, "image modifiers")];
+            // And every tick, on the stats line, by section (where the Vita's 6 ms a frame
+            // goes outdoors, 2026-12-16).
+            const STAT_NAMES: [&str; 10] = ["nvf.before", "nvf.quests", "nvf.refs", "nvf.items", "nvf.side", "nvf.actorfx", "nvf.needs", "nvf.dialogue", "nvf.packages", "nvf.imods"];
+            if tick && ms > 0.0 {
+                let v: Vec<u32> = fnv_game::game::TICK_US.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+                let mut prev = 0u32;
+                for ((k, _), name) in SECTIONS.iter().zip(STAT_NAMES) {
+                    let at = v.get(*k).copied().filter(|&x| x != 0).unwrap_or(prev).max(prev);
+                    self.record(name, (at - prev) as f32 / 1000.0);
+                    prev = at;
+                }
+            }
             if ms > 20.0 {
                 let v: Vec<u32> = fnv_game::game::TICK_US.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
-                // Each section's share (NVForever's marks, `TICK_US`), those over a millisecond.
-                const SECTIONS: [(usize, &str); 10] = [(0, "before the quest scripts"), (1, "quest scripts"), (2, "references' scripts"), (5, "carried items"), (6, "side menu"), (7, "actors' effects"), (8, "effects and needs"), (9, "dialogue"), (10, "packages"), (11, "image modifiers")];
                 let mut prev = 0u32;
                 let mut parts = Vec::new();
                 for (k, name) in SECTIONS {
@@ -2517,6 +2533,10 @@ impl World {
                 }
                 let outside = ms - prev as f32 / 1000.0;
                 crate::info!("Slow: nvforever {ms:.0} ms ({} quests ran): {}; outside the tick {outside:.1}", v[4], parts.join(", "));
+            }
+            // Read: a frame with no tick reads none (the tick clears them only as it starts).
+            for a in &fnv_game::game::TICK_US {
+                a.store(0, std::sync::atomic::Ordering::Relaxed);
             }
         }
         self.note("nvforever", t_nvf);
