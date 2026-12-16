@@ -8700,10 +8700,11 @@ impl World {
         // in the original moves it (NVForever `Ai::stands` / `Ai::push`); the rest the player.
         let mut gai = self.gai.as_mut();
         let mut game = self.game.game_mut();
-        for &i in list {
+        for (k, &i) in list.iter().enumerate() {
             // Every actor of the place is asked each frame (thousands outside): the position
             // first, the two map lookups only for those within reach. In the other order this
             // held 5 ms of the Vita's frame outdoors (2026-12-16). The same set.
+            nvv_render::actors::prefetch(list.get(k + 8).and_then(|&j| a.states.get(j)));
             let (dead, at) = (a.states[i].dead, a.states[i].pos);
             let flat = (pos - at).truncate();
             if dead || flat.length_squared() > 200.0 * 200.0 || (at.z - feet.z).abs() > 100.0 {

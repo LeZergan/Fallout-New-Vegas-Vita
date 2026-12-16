@@ -1,0 +1,247 @@
+//! The frame's helpers: a few threads (one on each core besides the main thread's) that take
+//! part in the frame's own parallel work, apart from the loading workers (rayon), which may
+//! be busy with a long read when the frame needs help (the main thread waited on them for
+//! whole frames, `vita-thread-starvation`). The main thread works too: a job runs to its end
+//! even when no helper is free, at worst on the main thread alone.
+//!
+//! What is split must not depend on the order its pieces run in: each piece writes only its
+//! own part of the caller's buffer ([`parts`]), and the parts are read back in their order,
+//! so the frame comes out as it does on one thread (2026-12-16, the user: all four cores,
+//! CapUnlocker's included).
+//!
+//! **A piece must not allocate.** The Vita's heap has one lock: pieces that grew vectors
+//! queued on it and the main thread waited 88 ms a frame for them (device run, 2026-12-16;
+//! the same trap as the parallel decode of 2026-11-15). The caller sizes the buffer.
+//!
+//! The helpers are started by the game (`newvitas::par_helpers`, which pins them and sets
+//! their priority) and run [`helper_main`]; with none started every job runs on the caller.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// One job: `count` pieces, `run(i)` for each, claimed one at a time.
+struct Job {
+    /// The caller's closure, its lifetime erased: called only for a piece claimed below
+    /// `count`, and [`for_each`] returns only once every claimed piece is done.
+    run: *const (dyn Fn(usize) + Sync),
+    count: usize,
+    next: AtomicUsize,
+    done: AtomicUsize,
+    panicked: AtomicBool,
+}
+
+// SAFETY: `run` points at a `Sync` closure that outlives every call made through it (see
+// `Job::run`); the rest is atomics.
+unsafe impl Send for Job {}
+unsafe impl Sync for Job {}
+
+struct Shared {
+    /// The job on offer and its number (helpers wait for a new number).
+    slot: Mutex<(u64, Option<Arc<Job>>)>,
+    wake: Condvar,
+    helpers: AtomicUsize,
+    /// A job is under way (a second caller runs its own alone).
+    busy: AtomicBool,
+}
+
+static SHARED: Shared = Shared { slot: Mutex::new((0, None)), wake: Condvar::new(), helpers: AtomicUsize::new(0), busy: AtomicBool::new(false) };
+
+thread_local! {
+    /// This thread is a helper, or inside a piece: a job asked for here runs here alone.
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// How many helpers run.
+pub fn helpers() -> usize {
+    SHARED.helpers.load(Ordering::Relaxed)
+}
+
+/// A helper's life: waits for jobs and takes pieces of them. Never returns.
+pub fn helper_main() -> ! {
+    INSIDE.with(|c| c.set(true));
+    SHARED.helpers.fetch_add(1, Ordering::Relaxed);
+    let mut seen = 0u64;
+    loop {
+        let job = {
+            let mut g = SHARED.slot.lock().unwrap_or_else(|p| p.into_inner());
+            while g.0 == seen {
+                g = SHARED.wake.wait(g).unwrap_or_else(|p| p.into_inner());
+            }
+            seen = g.0;
+            g.1.clone()
+        };
+        if let Some(job) = job {
+            work(&job);
+        }
+    }
+}
+
+/// Takes pieces of `job` until none is left.
+fn work(job: &Job) {
+    loop {
+        let i = job.next.fetch_add(1, Ordering::Relaxed);
+        if i >= job.count {
+            return;
+        }
+        // SAFETY: piece `i` was claimed below `count`, so the caller is still waiting in
+        // `for_each` and the closure is alive.
+        let run = unsafe { &*job.run };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(i))).is_err() {
+            job.panicked.store(true, Ordering::Relaxed);
+        }
+        job.done.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Runs `f(i)` for every `i` in `0..count`, on the helpers and this thread, and returns once
+/// all are done. The order the pieces run in is not given.
+pub fn for_each(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    let alone = count < 2 || helpers() == 0 || INSIDE.with(Cell::get) || SHARED.busy.swap(true, Ordering::Acquire);
+    if alone {
+        for i in 0..count {
+            f(i);
+        }
+        return;
+    }
+    // SAFETY: only the lifetime is erased; this function does not return while a claimed
+    // piece runs (it waits for `done` to reach `count`), and pieces claimed later are none.
+    let run: *const (dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) };
+    let job = Arc::new(Job { run, count, next: AtomicUsize::new(0), done: AtomicUsize::new(0), panicked: AtomicBool::new(false) });
+    {
+        let mut g = SHARED.slot.lock().unwrap_or_else(|p| p.into_inner());
+        g.0 += 1;
+        g.1 = Some(job.clone());
+    }
+    SHARED.wake.notify_all();
+    INSIDE.with(|c| c.set(true));
+    work(&job);
+    INSIDE.with(|c| c.set(false));
+    // The pieces the helpers took: short, so waited out spinning, then yielding.
+    let mut spins = 0u32;
+    while job.done.load(Ordering::Acquire) < count {
+        spins += 1;
+        if spins < 2000 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    SHARED.slot.lock().unwrap_or_else(|p| p.into_inner()).1 = None;
+    SHARED.busy.store(false, Ordering::Release);
+    if job.panicked.load(Ordering::Relaxed) {
+        panic!("par: a piece of a frame job panicked");
+    }
+}
+
+/// Runs `f(k, part)` for every part `k` of `buf`, part `k` being `buf[starts[k]..starts[k + 1]]`
+/// (`starts` rising, its last at most `buf.len()`), run as [`for_each`]; `f` says how many
+/// of its part's first entries it filled, and those counts come back in order. Nothing is
+/// allocated off the calling thread.
+pub fn parts<T: Send>(buf: &mut [T], starts: &[usize], f: impl Fn(usize, &mut [T]) -> usize + Sync) -> Vec<usize> {
+    let count = starts.len().saturating_sub(1);
+    assert!(starts.windows(2).all(|w| w[0] <= w[1]) && starts.last().is_none_or(|&e| e <= buf.len()), "par: parts outside the buffer");
+    let filled: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+    let base = SendPtr(buf.as_mut_ptr());
+    for_each(count, &|k| {
+        let base = &base;
+        // SAFETY: the parts lie apart in `buf` (checked above), each is given to one call,
+        // and `buf` is borrowed mutably for as long as `for_each` runs.
+        let part = unsafe { std::slice::from_raw_parts_mut(base.0.add(starts[k]), starts[k + 1] - starts[k]) };
+        let n = f(k, part);
+        filled[k].store(n.min(starts[k + 1] - starts[k]), Ordering::Relaxed);
+    });
+    filled.into_iter().map(AtomicUsize::into_inner).collect()
+}
+
+struct SendPtr<T>(*mut T);
+// SAFETY: used only by `parts`, whose pieces touch disjoint parts of a `Send` buffer.
+unsafe impl<T: Send> Sync for SendPtr<T> {}
+
+/// The starts of `0..len` in parts of `piece` (the last shorter), for [`parts`].
+pub fn even(len: usize, piece: usize) -> Vec<usize> {
+    let mut s: Vec<usize> = (0..len.div_ceil(piece)).map(|k| k * piece).collect();
+    s.push(len);
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::Once;
+
+    fn start_helpers() {
+        static START: Once = Once::new();
+        START.call_once(|| {
+            for _ in 0..3 {
+                std::thread::spawn(|| helper_main());
+            }
+            while helpers() < 3 {
+                std::thread::yield_now();
+            }
+        });
+    }
+
+    /// `f(i)` for every `i`, each into its own entry, through `parts`.
+    fn each<T: Send + Default + Clone>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        let mut out = vec![T::default(); n];
+        let starts: Vec<usize> = (0..=n).collect();
+        parts(&mut out, &starts, |k, part| {
+            part[0] = f(k);
+            1
+        });
+        out
+    }
+
+    /// Every piece runs once, on whichever thread, and the results come back in order.
+    #[test]
+    fn every_piece_runs_once_and_the_results_keep_their_order() {
+        start_helpers();
+        for round in 0..200 {
+            let n = 1 + round * 7 % 300;
+            let hits: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+            let got = each(n, |i| {
+                hits[i].fetch_add(1, Ordering::Relaxed);
+                i * 3 + round
+            });
+            assert_eq!(got, (0..n).map(|i| i * 3 + round).collect::<Vec<_>>());
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1), "round {round}");
+        }
+    }
+
+    /// A job asked for inside a piece, or while another runs, runs on its caller alone, whole.
+    #[test]
+    fn nested_and_concurrent_jobs_run_whole() {
+        start_helpers();
+        let got = each(8, |i| each(5, |j| i * 10 + j).iter().sum::<usize>());
+        assert_eq!(got, (0..8).map(|i| (0..5).map(|j| i * 10 + j).sum::<usize>()).collect::<Vec<_>>());
+        let threads: Vec<_> = (0..4).map(|t| std::thread::spawn(move || each(100, |i| i + t).iter().sum::<usize>())).collect();
+        for (t, h) in threads.into_iter().enumerate() {
+            assert_eq!(h.join().unwrap(), (0..100).map(|i| i + t).sum::<usize>());
+        }
+    }
+
+    /// The scan in parts finds what one pass finds, in the same order, with parts of every
+    /// size (empty ones too) and a buffer longer than they are.
+    #[test]
+    fn a_filter_in_parts_finds_what_one_pass_finds() {
+        start_helpers();
+        let xs: Vec<u32> = (0..6213u32).map(|i| i.wrapping_mul(2654435761) % 1000).collect();
+        let one: Vec<usize> = (0..xs.len()).filter(|&i| xs[i] < 37).collect();
+        for starts in [even(xs.len(), 512), even(xs.len(), 1), vec![0, 0, 100, 100, 6000, 6213]] {
+            let mut buf = vec![0usize; xs.len() + 9];
+            let ranges: Vec<_> = starts.windows(2).map(|w| w[0]..w[1]).collect();
+            let filled = parts(&mut buf, &starts, |k, out| {
+                let mut n = 0;
+                for i in ranges[k].clone().filter(|&i| xs[i] < 37) {
+                    out[n] = i;
+                    n += 1;
+                }
+                n
+            });
+            let many: Vec<usize> = filled.iter().enumerate().flat_map(|(k, &n)| buf[starts[k]..starts[k] + n].iter().copied()).collect();
+            assert_eq!(one, many);
+        }
+    }
+}

@@ -57,6 +57,7 @@ mod jobs;
 #[macro_use]
 mod log;
 mod mem;
+mod small_cache;
 mod sys;
 mod world;
 
@@ -191,6 +192,7 @@ fn main() {
 
     // 5. Workers, then the first real work: NVForever's BSA reader on the game's archives.
     jobs::init(core3);
+    jobs::start_frame_helpers(core3);
     if config::BOOT_SELFTESTS {
         jobs::check_spread();
         formats::check_archives();

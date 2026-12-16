@@ -8,6 +8,7 @@
 
 pub mod cooked;
 pub mod packed;
+pub mod par;
 pub mod gxm_tex;
 pub mod scene;
 pub mod shadows;

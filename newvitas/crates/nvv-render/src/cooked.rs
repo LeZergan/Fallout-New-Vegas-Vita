@@ -1032,21 +1032,94 @@ pub fn draw_world(
     let away = |c: &Cell| (Vec3::from(c.matrix.w_axis.truncate()) - camera).truncate().length_squared();
     cells.sort_by(|a, b| away(a).total_cmp(&away(b)));
     let squares: Vec<&Cell> = lod.map_or(Vec::new(), |l| l.cells.values().collect());
-    let all = |_: &Batch| true;
     // The loaded near cells (9 to 25), asked whether any lies in a square of cells: as many
     // map lookups as the square has cells, per batch and frame, held the horizon's draw at
     // 21 ms a frame on the Vita (2026-12-16). The same answer.
     let loaded: Vec<(i32, i32)> = near.cells.keys().copied().collect();
     let near_in = |g: (i32, i32), side: i32| loaded.iter().any(|k| k.0 >= g.0 && k.0 < g.0 + side && k.1 >= g.1 && k.1 < g.1 + side);
+    // The cell maps alone go to the helpers (the worlds hold their readers' channels).
+    let (near_cells, lod_cells) = (&near.cells, lod.map(|l| &l.cells));
     let replaced = |sq: &Cell, b: &Batch| -> bool {
         if b.cell == nvv_cooked::NO_CELL {
             near_in(sq.grid, 4)
         } else {
-            near.is_loaded((sq.grid.0 + (b.cell >> 2) as i32, sq.grid.1 + (b.cell & 3) as i32))
+            near_cells.contains_key(&(sq.grid.0 + (b.cell >> 2) as i32, sq.grid.1 + (b.cell & 3) as i32))
         }
     };
     let horizon_view = View::new(viewproj, &planes, camera, [light.fog_far; 3], nvv_cooked::HORIZON_LOD_ERRORS, LOD_PIXELS);
+    let blocks: Vec<&Cell> = lod.and_then(|l| l.horizon.as_ref()).map_or(Vec::new(), |h| h.cells.values().collect());
+    let nearer = |block: &Cell, b: &Batch| {
+        let side = nvv_cooked::LOD_CELLS;
+        let g = (block.grid.0 + (b.cell >> 2) as i32 * side, block.grid.1 + (b.cell & 3) as i32 * side);
+        lod_cells.is_some_and(|c| c.contains_key(&g)) || near_in(g, side)
+    };
+    // What each pass of each cell draws, worked out on all the cores at once (the frame's
+    // helpers, `par`), then given to the GPU from this thread in the order it always was: the
+    // same draws (2026-12-16, about 7 ms of the Vita's frame was this choosing, on one core).
+    let mut tasks: Vec<Task> = Vec::new();
+    let mut ends = [0usize; 12];
+    tasks.extend(cells.iter().map(|&c| Task::All(&view, c, Pass::Objects)));
+    ends[1] = tasks.len();
+    tasks.extend(cells.iter().map(|&c| Task::All(&view, c, Pass::Terrain)));
+    ends[2] = tasks.len();
+    tasks.extend(squares.iter().map(|&c| Task::NotReplaced(c, Pass::Objects)));
+    ends[3] = tasks.len();
+    if !squares.is_empty() {
+        tasks.extend(squares.iter().map(|&c| Task::All(&far_view, c, Pass::Terrain)));
+    }
+    ends[4] = tasks.len();
+    tasks.extend(blocks.iter().map(|&c| Task::Horizon(c)));
+    ends[5] = tasks.len();
+    tasks.extend(cells.iter().map(|&c| Task::All(&view, c, Pass::Cutout)));
+    tasks.extend(squares.iter().map(|&c| Task::NotReplaced(c, Pass::Cutout)));
+    tasks.extend(blocks.iter().map(|&c| Task::NotNearer(c)));
+    ends[6] = tasks.len();
+    ends[7] = tasks.len();
+    tasks.extend(cells.iter().map(|&c| Task::All(&view, c, Pass::TerrainLayers)));
+    ends[8] = tasks.len();
+    ends[9] = tasks.len();
+    ends[10] = tasks.len();
+    tasks.extend(cells.iter().rev().map(|&c| Task::All(&view, c, Pass::Blended)));
+    ends[11] = tasks.len();
+    // Each task's runs go into its own part of one list sized here: a run begins at a batch,
+    // so a pass has at most as many runs as batches (nothing is allocated on the helpers,
+    // `par`).
+    let mut starts = Vec::with_capacity(tasks.len() + 1);
+    starts.push(0);
+    for task in &tasks {
+        starts.push(starts.last().copied().unwrap_or(0) + task.cell().passes[task.pass() as usize].len());
+    }
     let mut t = std::time::Instant::now();
+    let filled = PLAN_BUF.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        let total = starts.last().copied().unwrap_or(0);
+        if buf.len() < total {
+            buf.resize(total, Run { batch: 0, level: 0, first: 0, end: 0, reach: 0 });
+        }
+        crate::par::parts(&mut buf[..], &starts, |k, out| match tasks[k] {
+            Task::All(v, cell, pass) => v.plan(cell, pass, |_| true, out),
+            Task::NotReplaced(sq, pass) => far_view.plan(sq, pass, |b| !replaced(sq, b), out),
+            Task::Horizon(block) => {
+                // None of it in view: none of it drawn, nothing to ask.
+                if !horizon_view.may_see(block, Pass::Terrain) {
+                    return 0;
+                }
+                // In one piece where none of its squares gives way to a nearer one.
+                let gives_way = |b: &Batch| b.cell != nvv_cooked::NO_CELL && nearer(block, b);
+                let whole = !block.batches.iter().any(gives_way);
+                horizon_view.plan(block, Pass::Terrain, |b| if b.cell == nvv_cooked::NO_CELL { whole } else { !whole && !gives_way(b) }, out)
+            }
+            Task::NotNearer(block) => horizon_view.plan(block, Pass::Cutout, |b| !nearer(block, b), out),
+        })
+    });
+    let submit = |r: &mut Renderer, range: std::ops::Range<usize>| {
+        PLAN_BUF.with(|buf| {
+            let buf = buf.borrow();
+            for k in range {
+                tasks[k].cell().submit(r, &buf[starts[k]..starts[k] + filled[k]]);
+            }
+        })
+    };
     let mut drawn = r.stats.draws;
     let mut gl_was = crate::packed::GL_US.load(std::sync::atomic::Ordering::Relaxed);
     let mut mark = |k: usize, draws: u32| {
@@ -1065,17 +1138,11 @@ pub fn draw_world(
     // Opaque first (the plain shader keeps the GPU's hidden-surface removal), then what is
     // alpha-tested over the depth already laid down, the sky where nothing is yet, then
     // terrain layers and blends.
-    for cell in &cells {
-        view.draw(r, cell, Pass::Objects, all);
-    }
+    submit(r, 0..ends[1]);
     mark(1, r.stats.draws);
-    for cell in &cells {
-        view.draw(r, cell, Pass::Terrain, all);
-    }
+    submit(r, ends[1]..ends[2]);
     mark(2, r.stats.draws);
-    for sq in &squares {
-        far_view.draw(r, sq, Pass::Objects, |b| !replaced(sq, b));
-    }
+    submit(r, ends[2]..ends[3]);
     mark(3, r.stats.draws);
     if !squares.is_empty() {
         // Rectangle around the loaded cells.
@@ -1087,53 +1154,20 @@ pub fn draw_world(
             rect = [0.0; 4];
         }
         r.set_sink(rect, 2000.0);
-        for sq in &squares {
-            far_view.draw(r, sq, Pass::Terrain, all);
-        }
+        submit(r, ends[3]..ends[4]);
         r.set_sink([0.0; 4], 0.0);
     }
     mark(4, r.stats.draws);
     // The horizon where no square is, nor any near cell while the squares are read.
-    let blocks: Vec<&Cell> = lod.and_then(|l| l.horizon.as_ref()).map_or(Vec::new(), |h| h.cells.values().collect());
-    let nearer = |block: &Cell, b: &Batch| {
-        let side = nvv_cooked::LOD_CELLS;
-        let g = (block.grid.0 + (b.cell >> 2) as i32 * side, block.grid.1 + (b.cell & 3) as i32 * side);
-        lod.is_some_and(|l| l.is_loaded(g)) || near_in(g, side)
-    };
-    let mut gives_way: Vec<bool> = Vec::new();
-    for block in &blocks {
-        // None of it in view: none of it drawn, nothing to ask.
-        if !horizon_view.may_see(block, Pass::Terrain) {
-            continue;
-        }
-        // Which of its squares give way to a nearer one, asked once a batch (it was asked
-        // twice, a map lookup and a loop each, for every batch of the map's horizon a frame).
-        gives_way.clear();
-        gives_way.extend(block.batches.iter().map(|b| b.cell != nvv_cooked::NO_CELL && nearer(block, b)));
-        // In one piece where none of it gives way.
-        let whole = !gives_way.contains(&true);
-        let first = block.batches.as_ptr() as usize;
-        let at = |b: &Batch| (b as *const Batch as usize - first) / std::mem::size_of::<Batch>();
-        horizon_view.draw(r, block, Pass::Terrain, |b| if b.cell == nvv_cooked::NO_CELL { whole } else { !whole && !gives_way[at(b)] });
-    }
+    submit(r, ends[4]..ends[5]);
     mark(5, r.stats.draws);
-    for cell in &cells {
-        view.draw(r, cell, Pass::Cutout, all);
-    }
-    for sq in &squares {
-        far_view.draw(r, sq, Pass::Cutout, |b| !replaced(sq, b));
-    }
-    for block in &blocks {
-        horizon_view.draw(r, block, Pass::Cutout, |b| !nearer(block, b));
-    }
+    submit(r, ends[5]..ends[6]);
     mark(6, r.stats.draws);
     if let Some((sky, frame)) = env.sky {
         sky.draw(r, frame, camera, light.fog_far, env.seconds);
     }
     mark(7, r.stats.draws);
-    for cell in &cells {
-        view.draw(r, cell, Pass::TerrainLayers, all);
-    }
+    submit(r, ends[7]..ends[8]);
     r.leave_packed();
     mark(8, r.stats.draws);
     if let Some((actors, place)) = env.actors {
@@ -1147,11 +1181,41 @@ pub fn draw_world(
     }
     mark(10, r.stats.draws);
     // Blends over each other want the farthest first.
-    for cell in cells.iter().rev() {
-        view.draw(r, cell, Pass::Blended, all);
-    }
+    submit(r, ends[10]..ends[11]);
     r.end();
     mark(11, r.stats.draws);
+}
+
+/// One pass of one cell to work out for [`draw_world`], and how it is filtered.
+enum Task<'a> {
+    All(&'a View<'a>, &'a Cell, Pass),
+    /// A square's batches not replaced by a loaded near cell (the far view).
+    NotReplaced(&'a Cell, Pass),
+    /// A horizon block's terrain, its squares giving way to nearer ones.
+    Horizon(&'a Cell),
+    /// A horizon block's cutouts not under a nearer square or cell.
+    NotNearer(&'a Cell),
+}
+
+impl Task<'_> {
+    fn cell(&self) -> &Cell {
+        match *self {
+            Task::All(_, c, _) | Task::NotReplaced(c, _) | Task::Horizon(c) | Task::NotNearer(c) => c,
+        }
+    }
+
+    fn pass(&self) -> Pass {
+        match *self {
+            Task::All(_, _, p) | Task::NotReplaced(_, p) => p,
+            Task::Horizon(_) => Pass::Terrain,
+            Task::NotNearer(_) => Pass::Cutout,
+        }
+    }
+}
+
+thread_local! {
+    /// [`draw_world`]'s runs, kept between frames (it draws on one thread).
+    static PLAN_BUF: std::cell::RefCell<Vec<Run>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn height_in<'a>(cells: impl Iterator<Item = &'a Cell>, x: f32, y: f32) -> Option<f32> {
@@ -1289,6 +1353,23 @@ impl<'a> View<'a> {
 
     /// Draws one pass of a cell: its batches in view that are `wanted`, in as few draws as
     /// their places in the pages allow.
+    /// [`View::draw`]'s runs, worked out only (no GL) into `out` (as long as the pass has
+    /// batches at least), for [`Cell::submit`] later, maybe on another thread. How many.
+    fn plan(&self, cell: &Cell, pass: Pass, wanted: impl Fn(&Batch) -> bool, out: &mut [Run]) -> usize {
+        if !self.may_see(cell, pass) {
+            return 0;
+        }
+        let mut n = 0;
+        let seen = |b: &Batch| if wanted(b) { self.sees(b) } else { Seen::Never };
+        runs(&cell.batches, cell.passes[pass as usize].clone(), seen, &mut |run| {
+            if let Some(run) = run {
+                out[n] = run;
+                n += 1;
+            }
+        });
+        n
+    }
+
     fn draw(&self, r: &mut Renderer, cell: &Cell, pass: Pass, wanted: impl Fn(&Batch) -> bool) {
         if !self.may_see(cell, pass) {
             return;
@@ -1303,6 +1384,18 @@ impl<'a> View<'a> {
         };
         let seen = |b: &Batch| if wanted(b) { self.sees(b) } else { Seen::Never };
         runs(&cell.batches, cell.passes[pass as usize].clone(), seen, &mut flush);
+    }
+}
+
+impl Cell {
+    /// Draws the runs [`View::plan`] chose, as [`View::draw`] draws them.
+    fn submit(&self, r: &mut Renderer, runs: &[Run]) {
+        for run in runs {
+            let b = &self.batches[run.batch];
+            if let Some(page) = self.pages.get(b.page as usize) {
+                r.draw_packed(page, &b.look, &self.matrix, run.first, run.end - run.first);
+            }
+        }
     }
 }
 

@@ -274,6 +274,12 @@ pub fn legs_prevent_run(crippled_legs: usize, ignore_crippled: bool) -> bool {
 /// Seconds a clip change takes to blend from the pose shown into the new clip [design: the
 /// game crosses between clips; the length is a guess].
 const BLEND: f32 = 0.25;
+/// The Rust port's body LOD (`vita/nvv-game/src/actor_anim.rs`): farther, the last pose kept.
+const ANIMATE_WITHIN: f32 = 3000.0;
+/// Within this, posed every frame (the Rust port: Vita only; this renderer is the Vita's).
+const SKIN_EVERY_FRAME_WITHIN: f32 = 1200.0;
+/// Beyond this (and within `ANIMATE_WITHIN`) posed every third frame, else every second.
+const SKIN_EVERY_THIRD_BEYOND: f32 = 2200.0;
 /// The furthest a head turns to look at something, radians (neck and head together)
 /// [design].
 const LOOK_LIMIT: f32 = 1.05;
@@ -361,6 +367,14 @@ pub struct ActorStats {
 }
 
 pub struct ActorSet {
+    /// The world's set (`load`), whose draw is timed by part; the player's rigs (`empty`) are not.
+    timed: bool,
+    /// The near scan's list, kept between frames (sized on the main thread, `par`).
+    near_buf: Vec<usize>,
+    /// The last pose of bodies beyond `SKIN_EVERY_FRAME_WITHIN`, for the frames they keep it.
+    pose_kept: HashMap<usize, Vec<Affine3A>>,
+    /// Frames drawn (the LOD's stagger).
+    lod_frame: u32,
     dir: PathBuf,
     /// The interiors' lamps by cell: what moves in a room is lit by them ([`crate::lamps`]).
     pub lamps: HashMap<u32, Vec<crate::lamps::Lamp>>,
@@ -558,6 +572,10 @@ impl ActorSet {
             })
             .collect();
         Some(Ok(ActorSet {
+            timed: true,
+            near_buf: Vec::new(),
+            pose_kept: HashMap::new(),
+            lod_frame: 0,
             dir: dir.to_path_buf(),
             lamps: crate::lamps::read(dir),
             placed,
@@ -618,6 +636,10 @@ impl ActorSet {
         let (tx, rx) = channel();
         let (clip_tx, clip_rx) = channel();
         Ok(ActorSet {
+            timed: false,
+            near_buf: Vec::new(),
+            pose_kept: HashMap::new(),
+            lod_frame: 0,
             dir: dir.to_path_buf(),
             lamps: HashMap::new(),
             placed: Vec::new(),
@@ -1460,12 +1482,20 @@ impl ActorSet {
         spawn: &dyn Fn(Box<dyn FnOnce() + Send>),
     ) {
         let mut t = std::time::Instant::now();
+        // Timed for the world's set only (the player's rigs are drawn apart).
+        let timed = self.timed;
         let mark = |k: usize, t: &mut std::time::Instant| {
             let now = std::time::Instant::now();
-            ACTOR_US[k].fetch_add((now - *t).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            if timed {
+                ACTOR_US[k].fetch_add((now - *t).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             *t = now;
         };
-        ACTOR_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if timed {
+            ACTOR_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Of the people: the lookups and clips before the pose, and the pose itself.
+        let (mut prep_us, mut pose_us) = (0u64, 0u64);
         // The shadows on the world drawn so far, before the people.
         if let Some(mut sh) = r.shadows.take() {
             sh.draw(r, viewproj, camera, light);
@@ -1478,13 +1508,29 @@ impl ActorSet {
         self.stats.triangles = 0;
         let dt = (seconds - self.last_seconds).clamp(0.0, 0.1);
         self.last_seconds = seconds;
-        let near: Vec<usize> = (0..self.placed.len())
-            // The distance first (the states lie packed, about 40 bytes each), then the place
-            // (in the placed record, about 200), then the two map lookups: in the other order
-            // every placed actor of the game cost the Vita two slow memory reads and two
-            // lookups a frame, 6 then 4 ms outdoors (2026-12-16). The same set.
-            .filter(|&i| self.states[i].pos.distance(camera) < ACTOR_DISTANCE && self.placed[i].place == place && !self.hidden.contains(&i) && self.opacity.get(&i).is_none_or(|&o| o > 0.0))
-            .collect();
+        // The distance first (the states lie packed, about 40 bytes each), then the place
+        // (in the placed record, about 200), then the two map lookups: in the other order
+        // every placed actor of the game cost the Vita two slow memory reads and two lookups
+        // a frame, 6 then 4 ms outdoors (2026-12-16). In parts on the frame's helpers, each
+        // writing its finds into its own part of a list sized here (nothing allocated off this
+        // thread), read back in order: the same set.
+        let (states, placed, hidden, opacity) = (&self.states, &self.placed, &self.hidden, &self.opacity);
+        let starts = crate::par::even(placed.len(), NEAR_PIECE);
+        let mut found = std::mem::take(&mut self.near_buf);
+        found.resize(placed.len(), 0);
+        let filled = crate::par::parts(&mut found, &starts, |k, out| {
+            let mut n = 0;
+            for i in starts[k]..starts[k + 1] {
+                prefetch(states.get(i + PREFETCH_AHEAD));
+                if states[i].pos.distance(camera) < ACTOR_DISTANCE && placed[i].place == place && !hidden.contains(&i) && opacity.get(&i).is_none_or(|&o| o > 0.0) {
+                    out[n] = i;
+                    n += 1;
+                }
+            }
+            n
+        });
+        let near: Vec<usize> = filled.iter().enumerate().flat_map(|(k, &n)| found[starts[k]..starts[k] + n].iter().copied()).collect();
+        self.near_buf = found;
         mark(2, &mut t);
         let objects: Vec<SwapObject> = self.objects.iter().filter(|o| o.shown && o.place == place && o.world.w_axis.truncate().distance(camera) < ACTOR_DISTANCE).cloned().collect();
         if near.is_empty() && objects.is_empty() && self.loose.is_empty() && self.animated.is_empty() {
@@ -1497,7 +1543,11 @@ impl ActorSet {
         };
         let room_light = light;
         mark(3, &mut t);
+        self.lod_frame = self.lod_frame.wrapping_add(1);
+        // Poses kept only for those still near (in order: `near` rises).
+        self.pose_kept.retain(|k, _| near.binary_search(k).is_ok());
         for i in near {
+            let t_one = std::time::Instant::now();
             let p = self.placed[i].clone();
             let st = self.states[i];
             // Lit at the chest.
@@ -1547,19 +1597,21 @@ impl ActorSet {
                 continue;
             }
             let _ = seconds;
+            let t_pose = std::time::Instant::now();
+            prep_us += (t_pose - t_one).as_micros() as u64;
             let level = level(viewproj, camera, c, rad, p.scale.abs());
             let over = self.overlay.get(&i).cloned().and_then(|(c, t)| Some((self.anim_async(&c, spawn)?, c, t)));
             let whole = self.overlay_whole.contains(&i);
-            let mut local = pose_locals(&sk, anim.as_deref(), base_t, over.as_ref().map(|(a, _, t)| (a.as_ref(), *t, whole)));
+            let whole_clip = drawn_clip;
             let drawn_clip = if whole || p.form_id == crate::thirdperson::PLAYER_BODY_REF {
-                over.as_ref().map(|(_, n, _)| format!("{}|{n}", drawn_clip.as_deref().unwrap_or(""))).or(drawn_clip)
+                over.as_ref().map(|(_, n, _)| format!("{}|{n}", whole_clip.as_deref().unwrap_or(""))).or(whole_clip)
             } else if over.is_some() {
                 // The arms' clip coming or going (a weapon raised or lowered) blends; its
                 // change between aim and shot does not, so the shot's kick is not dulled.
                 // Before, the arms snapped into and out of the aim.
-                Some(format!("{}|arms", drawn_clip.as_deref().unwrap_or("")))
+                Some(format!("{}|arms", whole_clip.as_deref().unwrap_or("")))
             } else {
-                drawn_clip
+                whole_clip
             };
             // The idle the game asks for, over the bones its clip moves; a clip that is not
             // in yet is asked for and left out this frame.
@@ -1567,59 +1619,84 @@ impl ActorSet {
             // Not over a whole-body clip (a swing, a block, a hit reaction): the idle bent
             // those out of shape.
             let idle = idle.filter(|_| !whole);
-            if let (Some((a, _, t, w)), false) = (&idle, st.dead) {
-                layer_idle(&mut local, a, *t, *w, sk.accum);
-            }
             // The clip and the idle shown: a change of either blends in from the pose shown
             // before it (two idles in a row cross-fade).
             let drawn_clip = match (&drawn_clip, &idle) {
                 (Some(c), Some((_, n, ..))) => Some(format!("{c}|{n}")),
                 _ => drawn_clip,
             };
-            // A new clip blends in from the pose shown before it, when this set's clock runs:
-            // the player's rigs draw with no time (`seconds` 0), and a blend that never moved
-            // on held the old weapon's pose on the new one (the 9mm drawn in the Varmint
-            // Rifle's hands, 2026-11-30).
             let changed = self.shown.get(&i).is_some_and(|(c, _)| *c != drawn_clip);
-            if changed && self.no_fade.remove(&i) {
-                self.fading.remove(&i);
-            } else if changed && !ragdolled && seconds > 0.0 {
-                if let Some((_, before)) = self.shown.get(&i) {
-                    self.fading.insert(i, (before.clone(), 0.0));
-                }
-            }
-            if let Some((from, age)) = self.fading.get_mut(&i) {
-                *age += dt;
-                let k = (*age / BLEND).clamp(0.0, 1.0);
-                if k >= 1.0 || from.len() != local.len() {
-                    self.fading.remove(&i);
-                } else {
-                    let k = k * k * (3.0 - 2.0 * k);
-                    for (l, f) in local.iter_mut().zip(from.iter()) {
-                        *l = blend_affine(f, l, k);
+            // The Rust port's visual LOD for bodies (`vita/nvv-game/src/actor_anim.rs`:
+            // ANIMATE_WITHIN, SKIN_EVERY_FRAME_WITHIN, SKIN_EVERY_THIRD_BEYOND; the user
+            // allowed reduced visual fidelity, 2026-11-12): beyond 1200 units a body keeps
+            // its last pose every other frame, beyond 2200 two frames of three (staggered by
+            // actor), beyond 3000 always; never while its clip or idle changes, a blend
+            // runs, an arms' clip plays, or it falls, dies or lies in a ragdoll. Clocks run
+            // on; where it stands follows it every frame.
+            let away = st.pos.distance(camera);
+            let still = !changed && over.is_none() && !ragdolled && !self.fading.contains_key(&i) && !(st.dead && st.fall < 1.0);
+            let skip = away > ANIMATE_WITHIN || self.lod_frame.wrapping_add(i as u32) % if away > SKIN_EVERY_THIRD_BEYOND { 3 } else { 2 } != 0;
+            let keep_pose = seconds > 0.0 && still && away > SKIN_EVERY_FRAME_WITHIN && skip;
+            let kept = if keep_pose { self.pose_kept.get(&i).cloned() } else { None };
+            let world = match kept {
+                Some(world) => world,
+                None => {
+                    let mut local = pose_locals(&sk, anim.as_deref(), base_t, over.as_ref().map(|(a, _, t)| (a.as_ref(), *t, whole)));
+                    if let (Some((a, _, t, w)), false) = (&idle, st.dead) {
+                        layer_idle(&mut local, a, *t, *w, sk.accum);
                     }
+                    // A new clip blends in from the pose shown before it, when this set's clock runs:
+                    // the player's rigs draw with no time (`seconds` 0), and a blend that never moved
+                    // on held the old weapon's pose on the new one (the 9mm drawn in the Varmint
+                    // Rifle's hands, 2026-11-30).
+                    if changed && self.no_fade.remove(&i) {
+                        self.fading.remove(&i);
+                    } else if changed && !ragdolled && seconds > 0.0 {
+                        if let Some((_, before)) = self.shown.get(&i) {
+                            self.fading.insert(i, (before.clone(), 0.0));
+                        }
+                    }
+                    if let Some((from, age)) = self.fading.get_mut(&i) {
+                        *age += dt;
+                        let k = (*age / BLEND).clamp(0.0, 1.0);
+                        if k >= 1.0 || from.len() != local.len() {
+                            self.fading.remove(&i);
+                        } else {
+                            let k = k * k * (3.0 - 2.0 * k);
+                            for (l, f) in local.iter_mut().zip(from.iter()) {
+                                *l = blend_affine(f, l, k);
+                            }
+                        }
+                    }
+                    self.shown.insert(i, (drawn_clip, local.clone()));
+                    let mut world = compose(&sk, &local);
+                    if let Some(rag) = self.ragdoll.get(&i) {
+                        apply_ragdoll(&sk, &mut world, rag, &world_m);
+                    } else if !st.dead {
+                        // The head turned toward what it looks at, eased.
+                        let want = self.look_at.get(&i).map(|t| Affine3A::from_mat4(world_m.inverse()).transform_point3(*t));
+                        let now = self.look_now.get(&i).copied().unwrap_or(glam::Quat::IDENTITY);
+                        let goal = want.and_then(|t| look_rotation(&sk, &world, t)).unwrap_or(glam::Quat::IDENTITY);
+                        let eased = now.slerp(goal, 1.0 - (-dt * 5.0).exp());
+                        if eased.angle_between(glam::Quat::IDENTITY) > 0.002 {
+                            turn_head(&sk, &mut world, eased);
+                            self.look_now.insert(i, eased);
+                        } else {
+                            self.look_now.remove(&i);
+                        }
+                        if let Some(n) = self.nod.get(&i).copied() {
+                            nod_head(&sk, &mut world, n);
+                        }
+                    }
+                    if away > SKIN_EVERY_FRAME_WITHIN && seconds > 0.0 {
+                        self.pose_kept.insert(i, world.clone());
+                    } else {
+                        self.pose_kept.remove(&i);
+                    }
+                    world
                 }
-            }
-            self.shown.insert(i, (drawn_clip, local.clone()));
-            let mut world = compose(&sk, &local);
-            if let Some(rag) = self.ragdoll.get(&i) {
-                apply_ragdoll(&sk, &mut world, rag, &world_m);
-            } else if !st.dead {
-                // The head turned toward what it looks at, eased.
-                let want = self.look_at.get(&i).map(|t| Affine3A::from_mat4(world_m.inverse()).transform_point3(*t));
-                let now = self.look_now.get(&i).copied().unwrap_or(glam::Quat::IDENTITY);
-                let goal = want.and_then(|t| look_rotation(&sk, &world, t)).unwrap_or(glam::Quat::IDENTITY);
-                let eased = now.slerp(goal, 1.0 - (-dt * 5.0).exp());
-                if eased.angle_between(glam::Quat::IDENTITY) > 0.002 {
-                    turn_head(&sk, &mut world, eased);
-                    self.look_now.insert(i, eased);
-                } else {
-                    self.look_now.remove(&i);
-                }
-                if let Some(n) = self.nod.get(&i).copied() {
-                    nod_head(&sk, &mut world, n);
-                }
-            }
+            };
+            pose_us += t_pose.elapsed().as_micros() as u64;
             let mut pal = Vec::with_capacity(m.palette.len() * 12);
             for &b in &m.palette {
                 let k = world.get(b).copied().unwrap_or(Affine3A::IDENTITY) * sk.inv_bind_world.get(b).copied().unwrap_or(Affine3A::IDENTITY);
@@ -1684,6 +1761,10 @@ impl ActorSet {
                 }
             }
             self.stats.drawn += 1;
+        }
+        if timed {
+            ACTOR_US[8].fetch_add(prep_us, std::sync::atomic::Ordering::Relaxed);
+            ACTOR_US[9].fetch_add(pose_us, std::sync::atomic::Ordering::Relaxed);
         }
         mark(4, &mut t);
         let level_of = |m: &ModelRt, at: &Mat4| {
@@ -2740,6 +2821,26 @@ mod tests {
 
 /// The parts of [`ActorSet::draw`] timed: the shadows on the world, the setup, the people,
 /// the objects that swap in, the loose objects, the animated objects.
-pub const ACTOR_PARTS: [&str; 8] = ["shadows", "uploads", "near", "objects", "people", "swapped", "loose", "animated"];
-static ACTOR_US: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// How many states ahead the near scan asks the memory for (12 states, about 480 bytes: the
+/// Vita's Cortex-A9 waited out each line of the 6213 states otherwise, 3.2 ms a frame).
+const PREFETCH_AHEAD: usize = 12;
+
+/// Placed actors a piece of the near scan (about 12 pieces for the game's 6213).
+const NEAR_PIECE: usize = 512;
+
+/// Asks the memory for `at`'s line ahead of its use (ARM's `pld`, a hint: nothing is read
+/// into a register and nothing can fault); nothing elsewhere.
+#[inline(always)]
+pub fn prefetch<T>(at: Option<&T>) {
+    #[cfg(target_arch = "arm")]
+    if let Some(at) = at {
+        // SAFETY: `pld` only hints the cache about a valid reference's address.
+        unsafe { core::arch::asm!("pld [{0}]", in(reg) at as *const T, options(nostack, readonly, preserves_flags)) };
+    }
+    #[cfg(not(target_arch = "arm"))]
+    let _ = at;
+}
+
+pub const ACTOR_PARTS: [&str; 10] = ["shadows", "uploads", "near", "objects", "people", "swapped", "loose", "animated", "of the people: lookups and clips", "poses"];
+static ACTOR_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 static ACTOR_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

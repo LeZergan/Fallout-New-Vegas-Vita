@@ -33,6 +33,34 @@ pub fn init(use_core3: bool) -> usize {
     workers
 }
 
+/// The frame's helpers (`nvv_render::par`): one thread on each core besides the main
+/// thread's (1, 2, and 3 with CapUnlocker), apart from the loading workers above and ahead of
+/// them (a frame's piece waits for no read), behind the sound (64, 80). They sleep on a
+/// condition variable between jobs: no core is held when the frame has nothing to split.
+const HELPER_PRIORITY: i32 = 96;
+
+pub fn start_frame_helpers(use_core3: bool) -> usize {
+    let cores: &[usize] = if use_core3 { &[1, 2, 3] } else { &[1, 2] };
+    let mut started = 0;
+    for &core in cores {
+        let spawned = std::thread::Builder::new().name(format!("nv_frame{core}")).stack_size(256 * 1024).spawn(move || {
+            if !cpu::pin_current_thread(core) {
+                crate::warn!("Frame helper: not pinned to core {core}");
+            }
+            unsafe {
+                crate::sys::sceKernelChangeThreadPriority(0, HELPER_PRIORITY);
+            }
+            nvv_render::par::helper_main()
+        });
+        match spawned {
+            Ok(_) => started += 1,
+            Err(e) => crate::warn!("Frame helper for core {core} not started: {e}"),
+        }
+    }
+    crate::info!("Frame helpers: {started} on cores {cores:?}, the main thread on core 0 working with them");
+    started
+}
+
 /// Runs `f` on a worker and counts its time towards that worker's core.
 pub fn spawn<F: FnOnce() + Send + 'static>(f: F) {
     rayon::spawn(move || {

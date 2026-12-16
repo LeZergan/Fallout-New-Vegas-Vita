@@ -189,10 +189,13 @@ pub fn report_kept() {
 
 /// The system allocator: when it has no memory to give, the files kept in memory go and it is
 /// asked once more; then the log is told (`crate::log::out_of_memory`) before the process aborts.
+/// Small blocks go through the Rust port's small-block cache first (`small_cache`), as its
+/// `DecodeArena` does (`vita/nvv-game/src/decode_arena.rs`, `impl GlobalAlloc`).
 pub struct Guarded;
 
-unsafe impl std::alloc::GlobalAlloc for Guarded {
-    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+impl Guarded {
+    unsafe fn system(&self, l: std::alloc::Layout) -> *mut u8 {
+        use std::alloc::GlobalAlloc as _;
         let mut p = unsafe { std::alloc::System.alloc(l) };
         if p.is_null() && nvv_cooked::keep::release() > 0 {
             p = unsafe { std::alloc::System.alloc(l) };
@@ -202,7 +205,28 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         }
         p
     }
+}
+
+unsafe impl std::alloc::GlobalAlloc for Guarded {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        if let Some((class, size)) = crate::small_cache::class_of(l) {
+            let q = crate::small_cache::take(class);
+            if !q.is_null() {
+                return q;
+            }
+            // A fresh class block (power of two, alignment 8), as the cache frees it.
+            return unsafe { self.system(std::alloc::Layout::from_size_align_unchecked(size, 8)) };
+        }
+        unsafe { self.system(l) }
+    }
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        if crate::small_cache::class_of(l).is_some() {
+            let q = unsafe { self.alloc(l) };
+            if !q.is_null() {
+                unsafe { q.write_bytes(0, l.size()) };
+            }
+            return q;
+        }
         let mut p = unsafe { std::alloc::System.alloc_zeroed(l) };
         if p.is_null() && nvv_cooked::keep::release() > 0 {
             p = unsafe { std::alloc::System.alloc_zeroed(l) };
@@ -213,9 +237,30 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        if let Some((class, size)) = crate::small_cache::class_of(l) {
+            if !crate::small_cache::keep(p, class) {
+                unsafe { crate::small_cache::free(p, size) };
+            }
+            return;
+        }
         unsafe { std::alloc::System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        // SAFETY: the caller guarantees n and the old alignment form a valid layout.
+        let new_l = unsafe { std::alloc::Layout::from_size_align_unchecked(n, l.align()) };
+        let (old_class, new_class) = (crate::small_cache::class_of(l), crate::small_cache::class_of(new_l));
+        if old_class.is_some() && old_class == new_class {
+            return p;
+        }
+        if old_class.is_some() || new_class.is_some() {
+            // Into, out of, or between classes: a fresh block and a copy.
+            let q = unsafe { self.alloc(new_l) };
+            if !q.is_null() {
+                unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(n)) };
+                unsafe { self.dealloc(p, l) };
+            }
+            return q;
+        }
         let mut q = unsafe { std::alloc::System.realloc(p, l, n) };
         if q.is_null() && nvv_cooked::keep::release() > 0 {
             q = unsafe { std::alloc::System.realloc(p, l, n) };
