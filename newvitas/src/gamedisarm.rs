@@ -77,6 +77,34 @@ impl GameLayer {
         Some(Dropped { reference: r.0, base: item.0, pos: s.pos, rot: s.rot, name })
     }
 
+    /// A thrown weapon (`weapon`) came down, as NVForever engine/nvf-play/src/thrown.rs
+    /// `land` (combat-rules.md §11b): one that struck actor `struck` goes into its
+    /// inventory (None back); else a new reference of the weapon lies at `at`, turned by
+    /// `heading`, in the player's cell, to be picked up.
+    pub fn thrown_lands(&mut self, weapon: u32, struck: Option<u32>, at: [f32; 3], heading: f32) -> Option<Dropped> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let item = FormId(weapon);
+        let name = g.world.forms.get(item).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(item));
+        if let Some(r) = struck {
+            match g.world.add_item(FormId(r), item, 1) {
+                Ok(_) => {
+                    crate::info!("Thrown: {name} struck {r:08X}: it keeps it");
+                    return None;
+                }
+                Err(e) => crate::warn!("Thrown: {name} could not go to {r:08X} ({e}); it is put down instead"),
+            }
+        }
+        let cell = g.world.peek(FormId::PLAYER_REF).and_then(|a| a.cell);
+        let rot = [0.0, 0.0, heading];
+        match g.world.place(item, cell, at, rot, 1) {
+            Ok(id) => Some(Dropped { reference: id.0, base: weapon, pos: at, rot, name }),
+            Err(e) => {
+                crate::warn!("Thrown: {name} could not be put down: {e}");
+                None
+            }
+        }
+    }
+
     /// A shot at the weapon in `actor`'s hand: `points` off its condition (the actor is not
     /// hurt). Its condition before and after, and whether it broke.
     pub fn npc_weapon_hit(&mut self, actor: u32, item: u32, points: f32) -> Option<(f32, f32, bool)> {

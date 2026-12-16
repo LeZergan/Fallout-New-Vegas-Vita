@@ -7,8 +7,10 @@ use crate::{sound_files, Out};
 use fnv_esm::LoadOrder;
 use std::collections::HashMap;
 
-pub const MATERIALS: [&str; 8] = ["Dirt", "Sand", "Grass", "ConcSolid", "ConcBroken", "Wood", "MetalSolid", "MetalSheet"];
-pub const KINDS: [&str; 6] = ["WalkL", "WalkR", "RunL", "RunR", "Land", "Jump"];
+pub const MATERIALS: [&str; 10] = ["Dirt", "Sand", "Grass", "ConcSolid", "ConcBroken", "Wood", "MetalSolid", "MetalSheet", "MetalHollow", "Water"];
+/// The kinds; `StairsL`/`StairsR` for stair surfaces (NVForever anim_sounds.rs
+/// `footstep_candidates`).
+pub const KINDS: [&str; 8] = ["WalkL", "WalkR", "RunL", "RunR", "Land", "Jump", "StairsL", "StairsR"];
 
 pub fn cook(lo: &LoadOrder, out: &mut Out, listing: &[String]) -> Result<String, String> {
     let mut by_edid: HashMap<String, u32> = HashMap::new();

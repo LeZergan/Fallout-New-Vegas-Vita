@@ -228,6 +228,8 @@ pub struct World {
     impact_heard: f32,
     /// Grenade marks shown last frame (logged when it changes).
     grenade_marks: usize,
+    /// The footsteps' last material (logged when it changes).
+    footstep_heard: &'static str,
     /// The player's shots in flight and the explosions' fireballs (`nvv_game::projectiles`),
     /// and the shove of a blast on those it kills (their ragdolls start moving with it).
     flights: Vec<nvv_game::projectiles::Flight>,
@@ -622,6 +624,8 @@ pub struct World {
     /// burnt when thrown (the projectile starts that old).
     cook: Option<f32>,
     throw_cooked: Option<f32>,
+    /// R was down last frame (a thrown weapon's fresh press).
+    throw_r_was: bool,
     vats_damage: Option<f32>,
     /// The HUD's corner notices (NVForever's: quests, objectives, items, XP, reputation),
     /// each with its seconds left.
@@ -1483,6 +1487,7 @@ pub fn load() -> Option<World> {
         impact_tex: HashMap::new(),
         impact_heard: f32::NEG_INFINITY,
         grenade_marks: 0,
+        footstep_heard: "",
         flights: Vec::new(),
         fireballs: Vec::new(),
         blast_fx,
@@ -1770,6 +1775,7 @@ pub fn load() -> Option<World> {
         pending_equip: None,
         cook: None,
         throw_cooked: None,
+        throw_r_was: false,
         vats_damage: None,
         notices: Default::default(),
         achievement_notices: Default::default(),
@@ -3138,8 +3144,23 @@ impl World {
             let jumped = jump && was_on_ground && !self.body.on_ground;
             if let Some(kind) = self.footsteps.update(if want.length() > 1.0 && !self.body.swimming { moved } else { 0.0 }, self.body.on_ground && !self.body.swimming, jumped && !self.body.swimming, self.speed, dt) {
                 let interior = self.inside.is_some();
-                let landscape = !interior && self.scene.height_at(self.body.pos.x, self.body.pos.y).is_some_and(|g| self.body.pos.z - g < 6.0);
-                self.sound.footstep(nvv_game::footsteps::material(interior, landscape), kind);
+                let feet = self.body.pos;
+                let landscape = !interior && self.scene.height_at(feet.x, feet.y).is_some_and(|g| feet.z - g < 6.0);
+                // Wading, the land, else the collision's material underfoot.
+                let (material, stairs) = if self.water_surface(feet).is_some_and(|h| h > feet.z + 4.0) {
+                    ("Water", false)
+                } else if landscape {
+                    ("Dirt", false)
+                } else if let Some(code) = self.collision.material_at(feet, 24.0) {
+                    nvv_game::footsteps::family(code)
+                } else {
+                    (nvv_game::footsteps::material(interior, landscape), false)
+                };
+                self.sound.footstep(material, &nvv_game::footsteps::kinds(kind, stairs));
+                if self.footstep_heard != material {
+                    crate::info!("Footsteps: on {material}{}", if stairs { " stairs" } else { "" });
+                    self.footstep_heard = material;
+                }
             }
         } else {
             let speed = 900.0 * dt;
@@ -6309,14 +6330,18 @@ impl World {
         if pressed & SCE_CTRL_SQUARE != 0 || touch_square {
             // Take All: everything, and the menu closes [NVForever barter-menu.md §8].
             let mut got = 0;
+            let mut first = None;
             for r in &v.container {
                 let k = self.game.loot_move(s.container, me, r.id, r.count);
                 if k > 0 {
                     got += 1;
+                    first = first.or(Some(r.id));
                     s.moved.push((r.name.clone(), k));
                 }
             }
-            if got > 0 {
+            // The first item's pick-up sound [NVForever world_sounds.rs: an item taken
+            // from an open container plays its pick-up sound at the listener].
+            if got > 0 && !first.is_some_and(|id| self.sound.item(id, true, None, self.eye, Vec3::X)) {
                 self.sound.player("menu_ok", 1, 0.6);
             }
             close(self, s);
@@ -6330,7 +6355,10 @@ impl World {
                     s.msg = format!("{}{} {}", r.name, if k > 1 { format!(" ({k})") } else { String::new() }, if s.side == 0 { "{added}" } else { "{removed}" });
                     s.moved.push((r.name.clone(), if s.side == 0 { k } else { -k }));
                     self.mobility_in = 0.0;
-                    self.sound.player("menu_ok", 1, 0.5);
+                    // Taken: its pick-up sound; put in: its drop sound [NVForever world_sounds.rs].
+                    if !self.sound.item(r.id, s.side == 0, None, self.eye, Vec3::X) {
+                        self.sound.player("menu_ok", 1, 0.5);
+                    }
                 }
             }
         }
@@ -11368,6 +11396,10 @@ impl World {
         let hit = if self.walking && self.holding.is_none() { self.loose.pick(&self.loose_near, eye, dir, nvv_game::loose::REACH, |o| o.item || o.holdable) } else { None };
         let item = hit.filter(|h| h.1 < 3.0 || self.collision.segment_clear(eye, eye + dir * (h.1 - 2.0))).map(|h| h.0);
         if item != self.item {
+            if let (Some(k), None) = (self.item, item) {
+                let o = &self.loose.objs[k];
+                crate::info!("Out of reach: {:08X} at {:?} (near {}, taken {}, hit {:?})", o.form_id, o.pos.to_array().map(|v| v as i32), self.loose_near.contains(&k), o.taken, hit.map(|h| (h.0, h.1 as i32)));
+            }
             if let Some(k) = item {
                 let o = &self.loose.objs[k];
                 let name = self.loose.name(k);
@@ -11391,6 +11423,12 @@ impl World {
                 let gone = !self.game.ref_enabled(fid);
                 crate::info!("Take {name} ({fid:08X}): {v}{}", if gone { "; gone from the world" } else { "; still there" });
                 if gone {
+                    // Its pick-up sound at the reference [NVForever world_sounds.rs: a
+                    // reference taken out of the world].
+                    let (base, at) = (self.loose.objs[k].base, self.loose.objs[k].pos);
+                    let forward = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
+                    let heard = self.sound.item(base, true, Some(at), self.eye, forward);
+                    crate::info!("Take {name}: its pick-up sound {:08X} {}", self.sound.item_sound_of(base, true).unwrap_or(0), if heard { "played" } else { "not cooked" });
                     self.loose.objs[k].taken = true;
                     self.loose_phys.remove(fid);
                     self.item = None;
@@ -11437,7 +11475,11 @@ impl World {
         near.retain(|&k| {
             let o = &self.loose.objs[k];
             let known = if running { self.game.ref_shown(o.form_id) } else { None };
-            known.unwrap_or(!o.disabled) && !o.taken
+            let keep = known.unwrap_or(!o.disabled) && !o.taken;
+            if !keep && o.form_id >= 0xFF00_0000 {
+                crate::info!("Loose {:08X} left out: shown {known:?}, disabled {}, taken {}", o.form_id, o.disabled, o.taken);
+            }
+            keep
         });
         // Those in motion stay, wherever they are.
         for id in self.loose_phys.ids() {
@@ -12962,6 +13004,46 @@ impl World {
                 }
             }
         }
+        // Thrown weapons that came down: into the struck actor's inventory, or lying where
+        // they struck or ended, to be picked up (NVForever thrown.rs; a projectile that
+        // `lands_as_weapon`).
+        let mut landings: Vec<(usize, Option<u32>, Vec3)> = Vec::new();
+        for (k, _, e) in &events {
+            let fl = &self.flights[*k];
+            let lands = cd.forms.weapons.get(&fnv_sim::FormId(fl.weapon)).and_then(|w| w.projectile).and_then(|p| cd.forms.projectiles.get(&p)).is_some_and(|p| p.lands_as_weapon());
+            if !lands {
+                continue;
+            }
+            match e {
+                ProjEvent::Hit { actor, point, normal, .. } => {
+                    let struck = match *actor {
+                        Some(0) => Some(0x14),
+                        Some(a) if a < DEST_BODY => actor_of(a).and_then(|i| actors.borrow().placed.get(i).map(|p| p.form_id)),
+                        _ => None,
+                    };
+                    let at = Vec3::from(*point) + Vec3::from(*normal) * nvv_game::projectiles::THROWN_OFF_SURFACE;
+                    landings.push((*k, struck, at));
+                }
+                ProjEvent::Expired { point } => landings.push((*k, None, Vec3::from(*point))),
+                _ => {}
+            }
+        }
+        for (k, struck, at) in landings {
+            let (w, v, flight_model) = (self.flights[k].weapon, Vec3::from(self.flights[k].p.vel), self.flights[k].model.clone());
+            // The game's heading: clockwise from +Y.
+            let heading = if v.x.abs() + v.y.abs() < 1e-4 { 0.0 } else { v.x.atan2(v.y) };
+            let Some(d) = self.game.thrown_lands(w, struck, at.to_array(), heading) else { continue };
+            let like = self.loose.objs.iter().position(|o| o.base == d.base);
+            let model = like.map(|i| self.loose.model(i).to_string()).or_else(|| self.combat.arms.guns.get(&w).map(|g| g.model.clone())).or(flight_model);
+            match model {
+                Some(model) => {
+                    self.loose.add(d.reference, d.base, place, Vec3::from(d.pos), d.rot, &model, &d.name, like);
+                    self.loose_check = 0.0;
+                    crate::info!("Thrown: {} landed at ({:.0}, {:.0}, {:.0}) as reference {:08X}, to be picked up", d.name, at.x, at.y, at.z, d.reference);
+                }
+                None => crate::warn!("Thrown: {} landed as reference {:08X} but has no model to draw", d.name, d.reference),
+            }
+        }
         for m in blast_imods {
             if self.game.explosion_imod(m) {
                 crate::info!("Explosion: its image space modifier {} plays (the eye within its IS radius)", self.imads.name(m));
@@ -13177,9 +13259,14 @@ impl World {
         // is left of the fuse; held past the fuse, it goes off in the hand (2026-12-01: it
         // left at the press, its whole fuse to burn).
         let pull = if self.gun.def.thrown && melee_reach.is_none() {
-            let fuse = self.game.flying_shot(self.gun.def.id, loaded).map_or(0.0, |(p, _)| p.alt_trigger_timer);
+            // Only what explodes has a fuse: a throwing knife's or spear's timer is not one
+            // (it was lit and held like dynamite, 2026-12-16).
+            let fuse = self.game.flying_shot(self.gun.def.id, loaded).filter(|(_, c)| c.explosion.is_some()).map_or(0.0, |(p, _)| p.alt_trigger_timer);
             let held = self.trigger_held && armed && self.combat.dead_for.is_none();
-            let fresh_pull = pull && !self.gun.was_trigger_down();
+            // A fresh press of R itself: the gun sees only the throws let go, so its own
+            // edge flickered while R stayed down and a held R threw every knife in turn.
+            let fresh_pull = pull && !self.throw_r_was;
+            self.throw_r_was = pull;
             match self.cook {
                 None if fresh_pull && fuse > 0.0 && self.gun.mag > 0 && self.gun.ready() => {
                     self.cook = Some(0.0);
@@ -15359,7 +15446,7 @@ impl World {
         files.extend((1..=4).map(|k| format!("sound/gun_fire_{k}.wav")));
         files.extend((1..=3).map(|k| format!("sound/impact_flesh_{k}.wav")));
         files.extend(["menu_focus", "menu_ok", "menu_cancel"].map(|s| format!("sound/{s}_1.wav")));
-        files.extend(self.sound.footstep_files(&["Dirt", "ConcSolid"]));
+        files.extend(self.sound.footstep_files(&["Dirt", "ConcSolid", "Wood", "MetalSolid", "MetalSheet"]));
         files.extend(self.loot.stimpak.sound.clone());
         files.sort();
         files.dedup();
@@ -16184,7 +16271,10 @@ impl World {
                         crate::info!("Pip-Boy: {msg}");
                         self.pipboy.msg = msg.clone();
                         self.toast = Some((msg, 1.5));
-                        self.sound.player("menu_ok", 1, 0.6);
+                        // Its drop sound [NVForever world_sounds.rs: a reference a drop creates].
+                        if !self.sound.item(id, false, None, self.eye, Vec3::X) {
+                            self.sound.player("menu_ok", 1, 0.6);
+                        }
                         if was_active && self.game.item_count(id) <= 0 {
                             self.equip_now(nvv_game::weapon::FISTS_ID);
                         }

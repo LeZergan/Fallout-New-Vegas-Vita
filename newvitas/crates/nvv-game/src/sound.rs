@@ -42,6 +42,10 @@ pub struct GameSound {
     footsteps: HashMap<(String, String), Vec<String>>,
     /// The sounds scripts play, by SOUN (`sound/script_sounds.txt`, `nvv-actors --soun`).
     scripted: HashMap<u32, Kind>,
+    /// The items' pick-up and put-down SOUNs by base form, and the generic pair
+    /// (`sound/item_sounds.txt`, `nvv-actors --soun`).
+    items: HashMap<u32, (Option<u32>, Option<u32>)>,
+    item_generic: (Option<u32>, Option<u32>),
     voice: Arc<Mutex<VoiceState>>,
     generation: u32,
     rng: u32,
@@ -75,15 +79,30 @@ impl GameSound {
         }
         let mut scripted = HashMap::new();
         // The scripts' sounds, and the doors' and moving objects' (`nvv-actors --objects`).
-        for file in ["script_sounds.txt", "object_sounds.txt", "weather_sounds.txt"] {
+        let (mut items, mut item_generic) = (HashMap::new(), (None, None));
+        let soun = |w: Option<&&str>| w.and_then(|w| u32::from_str_radix(w, 16).ok());
+        for file in ["script_sounds.txt", "object_sounds.txt", "weather_sounds.txt", "item_sounds.txt"] {
             let Ok(t) = std::fs::read_to_string(dir.join("sound").join(file)) else { continue };
             for l in t.lines() {
                 let f: Vec<&str> = l.split(' ').collect();
+                match f.first() {
+                    Some(&"item") => {
+                        if let Some(base) = soun(f.get(1)) {
+                            items.insert(base, (soun(f.get(2)), soun(f.get(3))));
+                        }
+                        continue;
+                    }
+                    Some(&"generic") => {
+                        item_generic = (soun(f.get(1)), soun(f.get(2)));
+                        continue;
+                    }
+                    _ => {}
+                }
                 let (Some(id), Some(min), Some(max), Some(files)) = (f.first().and_then(|r| u32::from_str_radix(r, 16).ok()), f.get(1).and_then(|v| v.parse().ok()), f.get(2).and_then(|v| v.parse().ok()), f.get(3)) else { continue };
                 scripted.insert(id, Kind { min, max, files: files.split(',').map(|s| format!("sound/{s}")).collect() });
             }
         }
-        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, creatures, footsteps, scripted, voice: Arc::new(Mutex::new(VoiceState::None)), generation: 0, rng: 0x1234_5678 }
+        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, creatures, footsteps, scripted, items, item_generic, voice: Arc::new(Mutex::new(VoiceState::None)), generation: 0, rng: 0x1234_5678 }
     }
 
     /// Gives reference `new` the creature sounds cooked for `like` (a spawn template: the
@@ -92,6 +111,20 @@ impl GameSound {
         if let Some(k) = self.creatures.get(&like).cloned() {
             self.creatures.insert(new, k);
         }
+    }
+
+    /// The sound of item `base` picked up (`up`) or put down: its own, else the generic
+    /// one [NVForever world_sounds.rs `item_sound`], at `at` or at the listener. False
+    /// when none was cooked.
+    pub fn item(&mut self, base: u32, up: bool, at: Option<Vec3>, ear: Vec3, forward: Vec3) -> bool {
+        self.item_sound_of(base, up).is_some_and(|s| self.scripted(s, at, ear, forward))
+    }
+
+    /// The SOUN [`Self::item`] plays for `base`, and whether it is the item's own.
+    pub fn item_sound_of(&self, base: u32, up: bool) -> Option<u32> {
+        let own = self.items.get(&base).and_then(|&(u, d)| if up { u } else { d });
+        let generic = if up { self.item_generic.0 } else { self.item_generic.1 };
+        own.or(generic)
     }
 
     /// How many sounds scripts can play.
@@ -164,9 +197,10 @@ impl GameSound {
         self.footsteps.iter().filter(|((m, _), _)| materials.contains(&m.as_str())).flat_map(|(_, f)| f.iter().cloned()).collect()
     }
 
-    /// The player's footstep of `kind` on `material` (dirt's when the material has none).
-    pub fn footstep(&mut self, material: &str, kind: &str) {
-        let files = self.footsteps.get(&(material.to_string(), kind.to_string())).or_else(|| self.footsteps.get(&("Dirt".to_string(), kind.to_string()))).cloned();
+    /// The player's footstep of the first of `kinds` `material` has (dirt's when it has none).
+    pub fn footstep(&mut self, material: &str, kinds: &[&str]) {
+        let has = |m: &str| kinds.iter().find_map(|k| self.footsteps.get(&(m.to_string(), k.to_string())));
+        let files = has(material).or_else(|| has("Dirt")).cloned();
         if let Some(f) = files {
             self.effect_on(&f, FOOTSTEP_GAIN, Volume::Footsteps);
         }
@@ -310,7 +344,8 @@ impl GameSound {
                 let base = if kind == "fire" || kind == "fire_silenced" { GUN_GAIN } else { GUN_GAIN * 1.4 };
                 self.effect(&files, base * gain_mul);
             }
-            None if kind == "fire" => self.player("gun_fire", 4, GUN_GAIN * gain_mul),
+            // A gun's stand-in shot; a thrown weapon without its own throw is silent.
+            None if kind == "fire" && !def.thrown => self.player("gun_fire", 4, GUN_GAIN * gain_mul),
             None => {}
         }
     }
@@ -399,4 +434,24 @@ pub fn read_slice(path: &std::path::Path, off: u64, len: usize) -> Option<Vec<u8
     let mut b = vec![0u8; len];
     f.read_exact(&mut b).ok()?;
     Some(b)
+}
+
+#[cfg(test)]
+mod item_sound_tests {
+    use super::*;
+
+    #[test]
+    fn an_item_plays_its_own_pick_up_and_drop_sounds_else_the_generic_ones() {
+        let dir = std::env::temp_dir().join(format!("nvv-item-sounds-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sound")).unwrap();
+        std::fs::write(dir.join("sound").join("item_sounds.txt"), "00000A01 100 2000 up.wav\n00000A02 100 2000 down.wav\n000194E5 100 2000 g.wav\nitem 00161246 00000A01 -\ngeneric 000194E5 000194E6\n").unwrap();
+        let s = GameSound::load(&dir, nvv_audio::Mixer::shared());
+        assert_eq!(s.item_sound_of(0x0016_1246, true), Some(0xA01));
+        // No drop sound of its own: the generic one.
+        assert_eq!(s.item_sound_of(0x0016_1246, false), Some(0x0001_94E6));
+        assert_eq!(s.item_sound_of(0x0000_1234, true), Some(0x0001_94E5));
+        // The item lines are not sounds.
+        assert_eq!(s.scripted_count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

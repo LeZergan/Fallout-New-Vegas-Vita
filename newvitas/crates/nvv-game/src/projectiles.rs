@@ -22,6 +22,10 @@ pub fn actor_of(id: ActorId) -> Option<usize> {
     id.checked_sub(1).map(|i| i as usize)
 }
 
+/// How far out from the surface it struck a thrown weapon lies (NVForever thrown.rs
+/// `OFF_SURFACE`).
+pub const THROWN_OFF_SURFACE: f32 = 4.0;
+
 /// The world's gravity, units/s²: 9.81 m/s² at 70 units a metre (NVForever's physics).
 pub const GRAVITY: f32 = 686.7;
 

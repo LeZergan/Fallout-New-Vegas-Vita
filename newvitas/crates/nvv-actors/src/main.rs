@@ -1574,6 +1574,7 @@ fn main() {
         let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
         let t = Instant::now();
         println!("{} in {:.1} s", scriptsounds::cook(&lo, &mut out), t.elapsed().as_secs_f32());
+        println!("{}", scriptsounds::cook_items(&lo, &mut out));
         return;
     }
     if idles_only {
@@ -1850,6 +1851,12 @@ fn main() {
                     if reload_sounds.is_empty() {
                         let edid_str = w.edid.as_deref().unwrap_or("");
                         reload_sounds = weapon::cook_reload_sounds_fallback(&lo, &mut out, edid_str, &soun_edids, &listing);
+                    }
+                    // A thrown weapon with no shot sound of its own: its attack clip's.
+                    let thrown = w.anim_type.as_deref().is_some_and(|a| a.contains("Thrown") || a.contains("Grenade Throw"));
+                    if thrown && !t.lines().any(|l| l.starts_with("sound fire ")) {
+                        let attack: Vec<&str> = clips_text.lines().filter_map(|l| l.strip_prefix("fp_attack ").or_else(|| l.strip_prefix("tp_attack "))).collect();
+                        reload_sounds += &weapon::cook_throw_sound(&lo, &mut out, &attack, &soun_edids, &listing);
                     }
                     let worn = firstperson::weapon_addon_layer(&actor_forms, &resolver, &mut out, id.0).map_or(String::new(), |m| format!("fp_worn {m}\n"));
                     let text = t + &reload_sounds + &format!("vats {ap:.1} {cone:.3}\n") + &clips_text + &worn + &weapon::weapon_fx(&lo, &combat, &fx, &mut out, id, w, &modl, &listing);

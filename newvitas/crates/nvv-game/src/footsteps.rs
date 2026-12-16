@@ -3,8 +3,9 @@
 //! are the game's `FST<material><kind>` records (`sound/footsteps.txt`, `nvv-actors
 //! --footsteps`).
 //!
-//! The ground's material is not cooked yet [hypothesis until it is: dirt on the landscape
-//! outside, solid concrete on everything else].
+//! The ground's material: the Havok material of the collision underfoot (the cooked
+//! collision's, [`family`]), dirt on the landscape, water when wading; with no material
+//! (an older cook), solid concrete off the landscape.
 
 /// Faster than this (units a second) is running [hypothesis: the run speed is 330].
 const RUN_ABOVE: f32 = 230.0;
@@ -62,13 +63,57 @@ impl Footsteps {
     }
 }
 
-/// The ground's material for the footstep sounds (see the module notes).
+/// The ground's material for the footstep sounds when the collision gives none.
 pub fn material(interior: bool, on_landscape: bool) -> &'static str {
     if !interior && on_landscape {
         "Dirt"
     } else {
         "ConcSolid"
     }
+}
+
+/// The footstep family (`FST<family>...`) of a Havok material code and whether it is
+/// stairs (codes 64-127), as NVForever fnv-actor anim_sounds.rs `footstep_family`.
+pub fn family(code: u8) -> (&'static str, bool) {
+    let stairs = matches!(code / 32, 2 | 3);
+    let family = match code % 32 {
+        // Stone, glass, heavy stone, bottles.
+        0 | 3 | 10 | 24 => "ConcSolid",
+        19 => "ConcBroken",
+        2 | 1 | 6 | 7 | 31 => "Dirt",
+        4 => "Grass",
+        8 => "Water",
+        9 | 12 => "Wood",
+        // Snow has no cooked footfalls here: dirt's.
+        14 => "Dirt",
+        18 => "Sand",
+        // Hollow metal, vehicle bodies and hollow parts, barrels, shopping carts.
+        16 | 20 | 22 | 23 | 28 => "MetalHollow",
+        // Sheet metal, cans, lunchboxes.
+        17 | 25 | 29 => "MetalSheet",
+        // Metal, heavy metal, chain, elevators, solid vehicle parts, guns, the rest.
+        _ => "MetalSolid",
+    };
+    (family, stairs)
+}
+
+/// The kinds to try for a footfall, best first: on stairs a walk or run step takes the
+/// family's stairs sound of its side (NVForever `footstep_candidates`).
+pub fn kinds(kind: &'static str, stairs: bool) -> Vec<&'static str> {
+    let side = match kind {
+        "WalkL" | "RunL" => Some("StairsL"),
+        "WalkR" | "RunR" => Some("StairsR"),
+        _ => None,
+    };
+    let mut v = Vec::new();
+    if let Some(s) = side.filter(|_| stairs) {
+        v.push(s);
+    }
+    v.push(kind);
+    if kind.starts_with("Run") {
+        v.push(if kind.ends_with('L') { "WalkL" } else { "WalkR" });
+    }
+    v
 }
 
 #[cfg(test)]
@@ -100,6 +145,16 @@ mod tests {
             f.update(0.0, false, false, 0.0, 0.03);
         }
         assert_eq!(f.update(0.0, true, false, 0.0, 0.03), Some("Land"));
+    }
+
+    #[test]
+    fn havok_materials_pick_their_family_and_stairs() {
+        assert_eq!(family(9), ("Wood", false));
+        assert_eq!(family(9 + 64), ("Wood", true));
+        assert_eq!(family(16), ("MetalHollow", false));
+        assert_eq!(family(0), ("ConcSolid", false));
+        assert_eq!(kinds("RunL", true), vec!["StairsL", "RunL", "WalkL"]);
+        assert_eq!(kinds("Land", true), vec!["Land"]);
     }
 
     #[test]

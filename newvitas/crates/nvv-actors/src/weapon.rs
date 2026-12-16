@@ -162,6 +162,27 @@ pub fn cook_reload_sounds_from_clip(lo: &LoadOrder, out: &mut Out, reload_clip: 
     text
 }
 
+/// A thrown weapon's throw (`sound fire`): its WEAP names none, the attack clip's `Sound:`
+/// text key does (`WPNThrowKnifeAttack`; NVForever fnv-actor anim_sounds.rs: the sounds clips
+/// name in their text keys), the first-person clip's, else the third-person one's.
+pub fn cook_throw_sound(lo: &LoadOrder, out: &mut Out, clips: &[&str], soun_edids: &HashMap<String, u32>, listing: &[String]) -> String {
+    let mut cache = HashMap::new();
+    for clip in clips {
+        let mut keys = out.clip_sound_keys(clip);
+        keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, name) in keys {
+            let Some(&g) = soun_edids.get(&name.to_ascii_lowercase()) else { continue };
+            if let Some(files) = sound_files(lo, out, g, &mut cache, listing) {
+                let files = files.splitn(3, ' ').nth(2).unwrap_or("");
+                if !files.is_empty() {
+                    return format!("sound fire {files}\n");
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 /// Fallback reload sound lookup using `SOUN` Editor IDs when `.kf` `Sound:` keys were absent.
 pub fn cook_reload_sounds_fallback(lo: &LoadOrder, out: &mut Out, edid: &str, soun_edids: &HashMap<String, u32>, listing: &[String]) -> String {
     let stem = edid.to_ascii_lowercase().replace("weapnv", "").replace("weap", "").replace("pistol", "");
