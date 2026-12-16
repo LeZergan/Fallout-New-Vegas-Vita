@@ -6,9 +6,14 @@
 //! plays ([`Mixer::play_stream`]). Every playing sound has a gain and a pan that the game
 //! may change each frame (3D sounds: [`spatial`]); changes are ramped over one mix call so
 //! they do not click.
+//!
+//! Streams may be decoded ahead on a thread of the app's ([`Mixer::decode_ahead`], the
+//! Vita): the mix then only reads what is decoded. Three MP3 music layers decoded in the
+//! audio thread took 4.7 ms of each 10.7 ms buffer on the Vita at 333 MHz, peaks at the
+//! limit (device log 2026-12-16).
 
 use std::io::Cursor;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions};
 use symphonia::core::errors::Error;
@@ -46,6 +51,9 @@ struct Reader {
     track: u32,
     rate: u32,
     channels: u16,
+    /// The last packet's conversion buffer, kept (its capacity, channels): one allocation
+    /// per packet less.
+    sb: Option<(u64, usize, SampleBuffer<i16>)>,
 }
 
 fn open(bytes: Arc<[u8]>, ext: &str) -> Result<Reader, String> {
@@ -58,7 +66,7 @@ fn open(bytes: Arc<[u8]>, ext: &str) -> Result<Reader, String> {
     let decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| e.to_string())?;
     let rate = track.codec_params.sample_rate.ok_or("no sample rate")?;
     let channels = track.codec_params.channels.map_or(1, |c| c.count()) as u16;
-    Ok(Reader { track: track.id, format, decoder, rate, channels })
+    Ok(Reader { track: track.id, format, decoder, rate, channels, sb: None })
 }
 
 impl Reader {
@@ -74,7 +82,12 @@ impl Reader {
             }
             match self.decoder.decode(&packet) {
                 Ok(buf) => {
-                    let mut sb = SampleBuffer::<i16>::new(buf.capacity() as u64, *buf.spec());
+                    let (cap, spec) = (buf.capacity() as u64, *buf.spec());
+                    let ch = spec.channels.count();
+                    if !matches!(&self.sb, Some((c, n, _)) if *c == cap && *n == ch) {
+                        self.sb = Some((cap, ch, SampleBuffer::<i16>::new(cap, spec)));
+                    }
+                    let sb = &mut self.sb.as_mut().unwrap().2;
                     sb.copy_interleaved_ref(buf);
                     out.extend_from_slice(sb.samples());
                     return Some(());
@@ -126,6 +139,12 @@ struct Stream {
     buf: Vec<i16>,
     /// Frames of `buf` already played (the rest is ahead).
     start: usize,
+    /// Decoded by the app's thread ([`Ahead::work`]), not in the mix.
+    ahead: bool,
+    /// Whether the file starts again at its end (the playing sound's).
+    looping: bool,
+    /// Nothing more to decode (decoded ahead only).
+    ended: bool,
 }
 
 impl Stream {
@@ -141,6 +160,15 @@ impl Stream {
                 return;
             }
         }
+    }
+
+    fn new(bytes: Arc<[u8]>, ext: &str, reader: Reader) -> Stream {
+        Stream { bytes, ext: ext.to_string(), reader, buf: Vec::new(), start: 0, ahead: false, looping: false, ended: false }
+    }
+
+    /// Frames decoded and not yet played.
+    fn frames_ahead(&self) -> usize {
+        (self.buf.len() / self.reader.channels.max(1) as usize).saturating_sub(self.start)
     }
 
     /// Back to the start of the file when looping; false at the end otherwise.
@@ -206,7 +234,48 @@ impl Stream {
 
 enum Body {
     Clip(Arc<Sound>),
-    Stream(Box<Stream>),
+    Stream(Arc<Mutex<Stream>>),
+}
+
+/// The streams to decode ahead, shared with the app's decoding thread ([`Mixer::decode_ahead`]).
+#[derive(Clone, Default)]
+pub struct Ahead(Arc<Mutex<Vec<Weak<Mutex<Stream>>>>>);
+
+/// Packets decoded for one stream before its lock is let go (the mix may be waiting for it).
+const PACKETS_A_LOCK: usize = 2;
+
+impl Ahead {
+    /// Decodes each stream until `lead` frames are ahead of its play point (or its end);
+    /// returns the packets decoded (0: all are far enough ahead).
+    pub fn work(&self, lead: usize) -> usize {
+        let streams: Vec<Arc<Mutex<Stream>>> = {
+            let mut list = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            list.retain(|w| w.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        };
+        let mut packets = 0;
+        for s in streams {
+            let mut s = s.lock().unwrap_or_else(|p| p.into_inner());
+            for _ in 0..PACKETS_A_LOCK {
+                if s.ended || s.frames_ahead() >= lead {
+                    break;
+                }
+                if s.start > 0 {
+                    let ch = s.reader.channels.max(1) as usize;
+                    let n = (s.start * ch).min(s.buf.len());
+                    s.buf.drain(..n);
+                    s.start = 0;
+                }
+                let looping = s.looping;
+                let st = &mut *s;
+                if st.reader.next(&mut st.buf).is_none() && !st.restart(looping) {
+                    st.ended = true;
+                }
+                packets += 1;
+            }
+        }
+        packets
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,11 +316,13 @@ pub struct Mixer {
     /// lower, as the original's slow motion (the death camera's time ×0.5); music and the
     /// radio keep theirs.
     speed: f32,
+    /// Streams started from now on are decoded ahead by the app's thread.
+    ahead: Option<Ahead>,
 }
 
 impl Default for Mixer {
     fn default() -> Self {
-        Self { playing: Vec::new(), next_id: 1, volumes: [1.0; Volume::ALL.len()], acc: Vec::new(), speed: 1.0 }
+        Self { playing: Vec::new(), next_id: 1, volumes: [1.0; Volume::ALL.len()], acc: Vec::new(), speed: 1.0, ahead: None }
     }
 }
 
@@ -282,6 +353,28 @@ impl Mixer {
         self.volumes[volume as usize] = gain.clamp(0.0, 1.0);
     }
 
+    /// From now on streams are decoded ahead by the caller's thread, calling
+    /// [`Ahead::work`] on the handle returned; the mix only reads what is decoded (a stream
+    /// not decoded far enough is silent for the rest of that call).
+    pub fn decode_ahead(&mut self) -> Ahead {
+        self.ahead.get_or_insert_with(Ahead::default).clone()
+    }
+
+    /// Back to decoding streams in the mix (the decoding thread did not start).
+    pub fn decode_inline(&mut self) {
+        self.ahead = None;
+    }
+
+    fn add_stream(&mut self, mut st: Stream, gain: f32, looping: bool, volume: Volume) -> u32 {
+        st.looping = looping;
+        st.ahead = self.ahead.is_some();
+        let s = Arc::new(Mutex::new(st));
+        if let Some(a) = &self.ahead {
+            a.0.lock().unwrap_or_else(|p| p.into_inner()).push(Arc::downgrade(&s));
+        }
+        self.add(Body::Stream(s), gain, 0.0, looping, volume)
+    }
+
     fn add(&mut self, body: Body, gain: f32, pan: f32, looping: bool, volume: Volume) -> u32 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -307,7 +400,7 @@ impl Mixer {
     pub fn prepare_stream(bytes: Arc<[u8]>, ext: &str, seconds: f32) -> Result<Prepared, String> {
         let reader = open(bytes.clone(), ext)?;
         let frames = (seconds.max(0.0) * reader.rate as f32) as usize;
-        let mut st = Stream { bytes, ext: ext.to_string(), reader, buf: Vec::new(), start: 0 };
+        let mut st = Stream::new(bytes, ext, reader);
         if frames > 0 && !st.skip(frames, false) {
             return Err("past the end".into());
         }
@@ -316,13 +409,13 @@ impl Mixer {
 
     /// Starts a stream made by [`Mixer::prepare_stream`]; returns its id.
     pub fn add_prepared(&mut self, p: Prepared, gain: f32, looping: bool, volume: Volume) -> u32 {
-        self.add(Body::Stream(p.0), gain, 0.0, looping, volume)
+        self.add_stream(*p.0, gain, looping, volume)
     }
 
     /// Starts a sound decoded as it plays (music); `ext` as for [`decode`].
     pub fn play_stream(&mut self, bytes: Arc<[u8]>, ext: &str, gain: f32, looping: bool) -> Result<u32, String> {
         let reader = open(bytes.clone(), ext)?;
-        Ok(self.add(Body::Stream(Box::new(Stream { bytes, ext: ext.to_string(), reader, buf: Vec::new(), start: 0 })), gain, 0.0, looping, Volume::Effects))
+        Ok(self.add_stream(Stream::new(bytes, ext, reader), gain, looping, Volume::Effects))
     }
 
     /// Starts a stream `seconds` into the file (tuning in to a radio station mid-song): the
@@ -330,11 +423,11 @@ impl Mixer {
     pub fn play_stream_from(&mut self, bytes: Arc<[u8]>, ext: &str, gain: f32, seconds: f32) -> Result<u32, String> {
         let reader = open(bytes.clone(), ext)?;
         let frames = (seconds.max(0.0) * reader.rate as f32) as usize;
-        let mut st = Stream { bytes, ext: ext.to_string(), reader, buf: Vec::new(), start: 0 };
+        let mut st = Stream::new(bytes, ext, reader);
         if frames > 0 && !st.skip(frames, false) {
             return Err("past the end".into());
         }
-        Ok(self.add(Body::Stream(Box::new(st)), gain, 0.0, false, Volume::Effects))
+        Ok(self.add_stream(st, gain, false, Volume::Effects))
     }
 
     /// Changes a playing sound's gain and pan (ramped over the next mix).
@@ -364,10 +457,16 @@ impl Mixer {
         let acc = &mut self.acc;
         let volumes = self.volumes;
         let speed = self.speed as f64;
+        let inv_frames = 1.0 / frames as f32;
         self.playing.retain_mut(|p| {
-            let (rate, channels) = match &p.body {
-                Body::Clip(s) => (s.rate, s.channels as usize),
-                Body::Stream(s) => (s.reader.rate, s.reader.channels as usize),
+            let mut guard = match &p.body {
+                Body::Stream(s) => Some(s.lock().unwrap_or_else(|e| e.into_inner())),
+                Body::Clip(_) => None,
+            };
+            let (rate, channels) = match (&p.body, &guard) {
+                (_, Some(s)) => (s.reader.rate, s.reader.channels as usize),
+                (Body::Clip(s), None) => (s.rate, s.channels as usize),
+                (Body::Stream(_), None) => unreachable!(),
             };
             let slowed = !matches!(p.volume, Volume::Music | Volume::Radio);
             let step = rate as f64 / RATE as f64 * if slowed { speed } else { 1.0 };
@@ -377,7 +476,7 @@ impl Mixer {
             let volume = volumes[Volume::Master as usize] * volumes[p.volume as usize];
             let (g0, g1) = (p.current, p.target.map(|x| x * volume));
             // A silent stream keeps its place without being decoded.
-            if let (Body::Stream(s), true) = (&mut p.body, g0 == [0.0; 2] && g1 == [0.0; 2]) {
+            if let (Some(s), true) = (guard.as_deref_mut(), g0 == [0.0; 2] && g1 == [0.0; 2]) {
                 let to = p.pos + step * frames as f64;
                 let n = to.floor() as usize;
                 p.pos = to - n as f64;
@@ -389,36 +488,53 @@ impl Mixer {
                 return alive;
             }
             let alive_after;
-            let data: &[i16] = match &mut p.body {
-                Body::Clip(s) => &s.data,
-                Body::Stream(s) => {
-                    let skip = p.pos.floor() as usize;
-                    s.start = skip;
-                    p.pos -= skip as f64;
-                    s.fill(need - skip, p.looping);
+            // A stream decoded ahead that ran short: silent for the rest of this call, kept.
+            let mut short = false;
+            let data: &[i16] = match (&p.body, guard.as_deref_mut()) {
+                (Body::Clip(s), _) => &s.data,
+                (_, Some(s)) => {
+                    let mut skip = p.pos as usize; // pos >= 0: as floor
+                    if s.ahead {
+                        let ch = channels.max(1);
+                        let have = s.buf.len() / ch;
+                        if skip > have {
+                            skip = have;
+                            p.pos = skip as f64;
+                        }
+                        s.buf.drain(..skip * ch);
+                        s.start = 0;
+                        p.pos -= skip as f64;
+                        short = !s.ended;
+                    } else {
+                        s.start = skip;
+                        p.pos -= skip as f64;
+                        s.fill(need - skip, p.looping);
+                    }
                     &s.buf
                 }
+                (Body::Stream(_), None) => unreachable!(),
             };
             let total = data.len() / channels.max(1);
             if total == 0 {
-                return false;
+                return short;
             }
             let mut pos = p.pos;
             let mut ended = false;
             for f in 0..frames {
-                let mut i = pos.floor() as usize;
+                // pos >= 0, so `as` is its floor (no libm call per frame on the Vita).
+                let mut i = pos as usize;
                 if i >= total {
                     if clip && p.looping {
                         pos -= total as f64;
-                        i = pos.floor() as usize;
+                        i = pos as usize;
                     } else {
-                        ended = true;
+                        ended = !short;
                         break;
                     }
                 }
                 let frac = (pos - i as f64) as f32;
                 let j = if i + 1 < total { i + 1 } else if clip && p.looping { 0 } else { i };
-                let t = f as f32 / frames as f32;
+                let t = f as f32 * inv_frames;
                 let gl = g0[0] + (g1[0] - g0[0]) * t;
                 let gr = g0[1] + (g1[1] - g0[1]) * t;
                 let sample = |c: usize| {
@@ -577,6 +693,31 @@ mod tests {
         // Half a second left: about five 0.1 s buffers.
         assert!((4..=7).contains(&mixed), "{mixed}");
         assert!(m.play_stream_from(bytes, "wav", 1.0, 5.0).is_err());
+    }
+
+    #[test]
+    fn a_stream_decoded_ahead_mixes_as_one_decoded_in_the_mix() {
+        let mono: Vec<i16> = (0..48_000).map(|i| ((i * 37) % 16_000) as i16 - 8000).collect();
+        let stereo: Vec<i16> = mono.iter().flat_map(|&s| [s, s / 2]).collect();
+        let bytes: Arc<[u8]> = wav_bytes(&stereo).into();
+        let (mut inline, mut later) = (Mixer::new(), Mixer::new());
+        let ahead = later.decode_ahead();
+        let b = later.play_stream(bytes.clone(), "wav", 0.8, false).unwrap();
+        let (mut x, mut y) = (vec![0i16; 1024], vec![0i16; 1024]);
+        // Nothing decoded yet: silent, still playing, its place kept.
+        later.mix(&mut y);
+        assert!(y.iter().all(|&s| s == 0) && later.is_playing(b));
+        let a = inline.play_stream(bytes, "wav", 0.8, false).unwrap();
+        let mut calls = 0;
+        while inline.is_playing(a) && calls < 200 {
+            inline.mix(&mut x);
+            while ahead.work(4096) > 0 {}
+            later.mix(&mut y);
+            assert_eq!(x, y, "call {calls}");
+            calls += 1;
+        }
+        assert!((90..=96).contains(&calls), "{calls}");
+        assert!(!later.is_playing(b), "ends with the file");
     }
 
     #[test]

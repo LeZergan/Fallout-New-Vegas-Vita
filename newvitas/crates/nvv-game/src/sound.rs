@@ -37,6 +37,8 @@ pub struct GameSound {
     cache: Arc<Mutex<HashMap<String, Option<Arc<Sound>>>>>,
     /// Runs decoding jobs on a worker; None decodes here (the PC examples).
     pub spawn: Option<fn(Box<dyn FnOnce() + Send>)>,
+    /// Writes a line to the app's log (from any thread; its time stamps it).
+    pub note: Option<fn(String)>,
     creatures: HashMap<u32, HashMap<String, Kind>>,
     /// Footstep takes by (material, kind) (`sound/footsteps.txt`).
     footsteps: HashMap<(String, String), Vec<String>>,
@@ -102,7 +104,7 @@ impl GameSound {
                 scripted.insert(id, Kind { min, max, files: files.split(',').map(|s| format!("sound/{s}")).collect() });
             }
         }
-        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, creatures, footsteps, scripted, items, item_generic, voice: Arc::new(Mutex::new(VoiceState::None)), generation: 0, rng: 0x1234_5678 }
+        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, note: None, creatures, footsteps, scripted, items, item_generic, voice: Arc::new(Mutex::new(VoiceState::None)), generation: 0, rng: 0x1234_5678 }
     }
 
     /// Gives reference `new` the creature sounds cooked for `like` (a spawn template: the
@@ -278,18 +280,51 @@ impl GameSound {
             self.preload(files);
             return;
         };
-        for f in files {
+        // The files not known yet, marked as being decoded.
+        let wanted: Vec<String> = {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            if cache.contains_key(f) {
-                continue;
+            let mut v = Vec::new();
+            for f in files {
+                if !cache.contains_key(f) {
+                    cache.insert(f.clone(), None);
+                    v.push(f.clone());
+                }
             }
-            cache.insert(f.clone(), None);
-            drop(cache);
-            let (dir, rel, cache) = (self.dir.clone(), f.clone(), self.cache.clone());
-            spawn(Box::new(move || {
-                let snd = Self::decode(&dir, &rel);
-                cache.lock().unwrap_or_else(|p| p.into_inner()).insert(rel, snd);
-            }));
+            v
+        };
+        if wanted.is_empty() {
+            return;
+        }
+        let (dir, cache, note, many) = (self.dir.clone(), self.cache.clone(), self.note, wanted.len() > 4);
+        let job = move || {
+            for rel in &wanted {
+                let snd = Self::decode(&dir, rel);
+                cache.lock().unwrap_or_else(|p| p.into_inner()).insert(rel.clone(), snd);
+            }
+            if let Some(note) = note {
+                note(format!("Sound: the {} sounds asked for together are decoded", wanted.len()));
+            }
+        };
+        // Many files: one after another on a thread of their own. As a job each, the 119
+        // the player makes held all the workers for 35 s at the main menu, waiting on the
+        // card, and a new game's start waited behind them for 9 s (device log 2026-12-16).
+        if !many {
+            spawn(Box::new(job));
+            return;
+        }
+        let job = Arc::new(Mutex::new(Some(job)));
+        let theirs = job.clone();
+        let started = std::thread::Builder::new().name("nv_sound_preload".into()).stack_size(256 * 1024).spawn(move || {
+            let j = theirs.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(j) = j {
+                j();
+            }
+        });
+        if started.is_err() {
+            let j = job.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(j) = j {
+                spawn(Box::new(j));
+            }
         }
     }
 

@@ -12,6 +12,9 @@ static MIX_US: AtomicU32 = AtomicU32::new(0);
 static MIX_MAX_US: AtomicU32 = AtomicU32::new(0);
 static MIX_LATE: AtomicU32 = AtomicU32::new(0);
 static SOUNDS: AtomicU32 = AtomicU32::new(0);
+/// The decoding thread's packets and microseconds since the last report.
+static DECODED: AtomicU32 = AtomicU32::new(0);
+static DECODE_US: AtomicU32 = AtomicU32::new(0);
 
 /// The mixing cost since the last call, for the log (`None` before the first buffer).
 pub fn take_report() -> Option<String> {
@@ -19,13 +22,16 @@ pub fn take_report() -> Option<String> {
     let sum = MIX_US.swap(0, Ordering::Relaxed);
     let max = MIX_MAX_US.swap(0, Ordering::Relaxed);
     let late = MIX_LATE.swap(0, Ordering::Relaxed);
+    let packets = DECODED.swap(0, Ordering::Relaxed);
+    let decode_us = DECODE_US.swap(0, Ordering::Relaxed);
     (n > 0).then(|| {
         format!(
-            "audio mix avg {:.2} max {:.2} ms of {:.1} ms a buffer, {late} late, {} sounds",
+            "audio mix avg {:.2} max {:.2} ms of {:.1} ms a buffer, {late} late, {} sounds; decoded ahead {packets} packets in {:.1} ms",
             sum as f32 / n as f32 / 1000.0,
             max as f32 / 1000.0,
             GRAIN as f32 * 1000.0 / nvv_audio::RATE as f32,
-            SOUNDS.load(Ordering::Relaxed)
+            SOUNDS.load(Ordering::Relaxed),
+            decode_us as f32 / 1000.0
         )
     })
 }
@@ -39,8 +45,36 @@ const PORT_TYPE_MAIN: i32 = 0;
 const MODE_STEREO: i32 = 1;
 /// Higher than the workers' default [documented: VitaSDK, user priorities 64 (high)..191].
 const PRIORITY: i32 = 64;
+/// The streams' decoding thread: below the mix, above the workers.
+const DECODE_PRIORITY: i32 = 80;
+/// Frames each stream is decoded ahead of its play point (170 ms; 32 KiB a stereo stream).
+const LEAD: usize = 8192;
 
 pub fn start(mixer: nvv_audio::Shared) {
+    // Music, voices and radio decoded on a thread of their own, the mix only reading them:
+    // three MP3 music layers decoded in the mix took 4.7 ms of each 10.7 ms buffer, peaks at
+    // the limit (device log 2026-12-16). On core 1: the workers are idle in play.
+    let ahead = mixer.lock().unwrap_or_else(|p| p.into_inner()).decode_ahead();
+    let decoder = std::thread::Builder::new().name("nv_audio_decode".into()).stack_size(256 * 1024).spawn(move || {
+        crate::cpu::pin_current_thread(1);
+        unsafe {
+            sys::sceKernelChangeThreadPriority(0, DECODE_PRIORITY);
+        }
+        loop {
+            let t = crate::now_us();
+            let n = ahead.work(LEAD);
+            if n > 0 {
+                DECODED.fetch_add(n as u32, Ordering::Relaxed);
+                DECODE_US.fetch_add((crate::now_us() - t) as u32, Ordering::Relaxed);
+            } else {
+                unsafe { sys::sceKernelDelayThread(4000) };
+            }
+        }
+    });
+    if let Err(e) = decoder {
+        crate::warn!("Audio: decoding thread not started ({e}): streams decode in the mix");
+        mixer.lock().unwrap_or_else(|p| p.into_inner()).decode_inline();
+    }
     let spawned = std::thread::Builder::new().name("nv_audio".into()).stack_size(256 * 1024).spawn(move || {
         crate::cpu::pin_current_thread(2);
         unsafe {

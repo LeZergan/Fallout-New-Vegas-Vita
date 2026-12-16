@@ -15475,6 +15475,7 @@ impl World {
     /// Stimpak); the rest decode on workers when first wanted.
     fn preload_sounds(&mut self) {
         self.sound.spawn = Some(spawn_job);
+        self.sound.note = Some(|l| crate::info!("{l}"));
         let t = crate::now_us();
         let mut files: Vec<String> = self.gun.def.sounds.values().flatten().cloned().collect();
         files.extend((1..=4).map(|k| format!("sound/gun_fire_{k}.wav")));

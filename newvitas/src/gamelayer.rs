@@ -85,6 +85,99 @@ pub struct QuestView {
     pub completed: bool,
 }
 
+/// game.snap's reading logged every this many bytes (where its time goes on the device).
+const PROGRESS_STEP: u64 = 8 << 20;
+
+/// The card read ahead of the decoding in pieces this big, at most `AHEAD_PIECES` waiting.
+const AHEAD_PIECE: usize = 1 << 20;
+const AHEAD_PIECES: usize = 3;
+
+/// The file read ahead on a thread of its own in big pieces while the snapshot decodes,
+/// timed and logged as it goes. Read 64 KiB at a time beside the decoding, 24 of its 39 s
+/// were spent waiting on the card (device log 2026-12-16).
+struct Progress {
+    pieces: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    piece: Vec<u8>,
+    at: usize,
+    read: u64,
+    size: u64,
+    next: u64,
+    t0: u64,
+    /// Microseconds the decoding waited for the card (the rest is decoding).
+    io_us: u64,
+}
+
+impl Progress {
+    fn new(mut file: std::fs::File, size: u64) -> Progress {
+        let (tx, pieces) = std::sync::mpsc::sync_channel(AHEAD_PIECES);
+        let spawned = std::thread::Builder::new().name("nv_gamesnap_read".into()).stack_size(64 * 1024).spawn(move || {
+            use std::io::Read;
+            loop {
+                let mut v = vec![0u8; AHEAD_PIECE];
+                let mut n = 0;
+                let r = loop {
+                    match file.read(&mut v[n..]) {
+                        Ok(0) => break Ok(()),
+                        Ok(k) => {
+                            n += k;
+                            if n == v.len() {
+                                break Ok(());
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => break Err(e),
+                    }
+                };
+                v.truncate(n);
+                let end = n == 0 || r.is_err();
+                if tx.send(r.map(|_| v)).is_err() || end {
+                    return;
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            crate::warn!("Game layer: no thread to read game.snap ahead ({e})");
+        }
+        Progress { pieces, piece: Vec::new(), at: 0, read: 0, size, next: PROGRESS_STEP, t0: crate::now_us(), io_us: 0 }
+    }
+}
+
+impl std::io::Read for Progress {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.at == self.piece.len() {
+            let t = crate::now_us();
+            match self.pieces.recv() {
+                Ok(Ok(v)) => {
+                    self.piece = v;
+                    self.at = 0;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    self.piece.clear();
+                    self.at = 0;
+                }
+            }
+            self.io_us += crate::now_us() - t;
+        }
+        let n = buf.len().min(self.piece.len() - self.at);
+        buf[..n].copy_from_slice(&self.piece[self.at..self.at + n]);
+        self.at += n;
+        self.read += n as u64;
+        if self.read >= self.next || (n == 0 && self.read > 0) {
+            self.next += PROGRESS_STEP;
+            crate::info!(
+                "Game layer: game.snap {:.0} of {:.0} MiB after {:.1} s ({:.1} s of it waiting for the card), core {}",
+                self.read as f32 / 1048576.0,
+                self.size as f32 / 1048576.0,
+                (crate::now_us() - self.t0) as f32 / 1e6,
+                self.io_us as f32 / 1e6,
+                crate::cpu::current_core()
+            );
+        }
+        Ok(n)
+    }
+}
+
 impl GameLayer {
     /// Starts reading `cooked/game.snap` on a thread of its own (it would hold a worker for
     /// 14 s).
@@ -101,7 +194,9 @@ impl GameLayer {
                 crate::cpu::pin_current_thread(1);
             }
             crate::info!("Game layer: reading on core {}", crate::cpu::current_core());
-            let r = fnv_snap::from_reader::<State>(file).map_err(|e| e.to_string());
+            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let reader = Progress::new(file, size);
+            let r = fnv_snap::from_reader::<State>(reader).map_err(|e| e.to_string());
             let _ = tx.send(r);
         });
         match spawned {
