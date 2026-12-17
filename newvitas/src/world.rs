@@ -10546,7 +10546,6 @@ impl World {
         self.enter(place, at + Vec3::new(0.0, -far, 60.0), 0.0);
     }
 
-    #[cfg(feature = "devscript")]
     /// The test script's `radio off`: the Pip-Boy radio tuned to nothing, as the player's own
     /// switch leaves it (the game told too).
     #[cfg(feature = "devscript")]
@@ -10555,6 +10554,7 @@ impl World {
         self.game.pipboy_tuned(None);
     }
 
+    #[cfg(feature = "devscript")]
     pub fn dev_hour(&mut self, h: f32) {
         self.hour = h;
         self.game.set_game_hour(h);
