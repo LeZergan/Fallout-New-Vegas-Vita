@@ -145,7 +145,7 @@ impl Intro {
                 .name(format!("nv_film{k}"))
                 .stack_size(512 * 1024)
                 .spawn(move || {
-                    // Off the main thread's core (a thread left alone shares core 0 with it).
+                    // Keep the decoders off the frame thread's core and spread them across the worker lanes.
                     if !crate::cpu::pin_current_thread(if k == 0 { 1 } else { 3 }) {
                         crate::cpu::pin_current_thread(1 + k % 2);
                     }

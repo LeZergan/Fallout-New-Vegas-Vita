@@ -157,7 +157,7 @@ fn main() {
     info!("Build: {} (install this VPK to run it)", env!("NVV_BUILD"));
     // NVForever's game layer is linked in (brought to the Vita): its build hook is unset.
     info!("Game layer: NVForever fnv-game linked (build hook set: {})", fnv_game::data::BUILD_LAP_HOOK.get().is_some());
-    cpu::pin_current_thread(0);
+    cpu::pin_main();
     let _ = nvv_render::par::PLACE_BACKGROUND.set(cpu::background);
 
     // 1. Memory budget.

@@ -1,6 +1,6 @@
-//! Worker pool: rayon's global pool, one thread pinned per core 1..3 (core 3 only with
+//! Worker pool: rayon's global pool, one thread per worker lane (core 3 only with
 //! CapUnlocker). NVForever's crates use rayon too, so their parallel work lands on the same
-//! pinned threads. Core 0 stays with the main thread (simulation + render submission).
+//! pinned threads. Lane 0 stays with the main thread (simulation + render submission).
 
 use crate::cpu;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,8 +16,8 @@ pub fn init(use_core3: bool) -> usize {
         .stack_size(1024 * 1024)
         .thread_name(|i| format!("nv_worker{}", i + 1))
         .start_handler(|i| {
-            let core = i + 1;
-            if cpu::pin_current_thread(core) {
+            let core = cpu::physical(i + 1);
+            if cpu::pin_current_thread(i + 1) {
                 WORKER_CORES.fetch_or(1 << core, Ordering::Relaxed);
             } else {
                 crate::warn!("Jobs: worker {i} could not be pinned to core {core}");
@@ -29,22 +29,23 @@ pub fn init(use_core3: bool) -> usize {
         return 0;
     }
     LAST_SAMPLE.store(crate::now_us(), Ordering::Relaxed);
-    crate::info!("Jobs: {workers} rayon workers on cores 1..{workers}, main thread on core 0");
+    crate::info!("Jobs: {workers} rayon workers, main thread on core {}", cpu::current_core());
     workers
 }
 
 /// The frame's helpers (`nvv_render::par`): one thread on each core besides the main
-/// thread's (1, 2, and 3 with CapUnlocker), apart from the loading workers above and ahead of
+/// thread's (including 3 with CapUnlocker), apart from the loading workers above and ahead of
 /// them (a frame's piece waits for no read), behind the sound (64, 80). They sleep on a
 /// condition variable between jobs: no core is held when the frame has nothing to split.
 const HELPER_PRIORITY: i32 = 96;
 
 pub fn start_frame_helpers(use_core3: bool) -> usize {
-    let cores: &[usize] = if use_core3 { &[1, 2, 3] } else { &[1, 2] };
+    let cores = [cpu::physical(1), 2, 3];
+    let cores = &cores[..if use_core3 { 3 } else { 2 }];
     let mut started = 0;
-    for &core in cores {
+    for (i, &core) in cores.iter().enumerate() {
         let spawned = std::thread::Builder::new().name(format!("nv_frame{core}")).stack_size(256 * 1024).spawn(move || {
-            if !cpu::pin_current_thread(core) {
+            if !cpu::pin_current_thread(i + 1) {
                 crate::warn!("Frame helper: not pinned to core {core}");
             }
             unsafe {
@@ -60,7 +61,7 @@ pub fn start_frame_helpers(use_core3: bool) -> usize {
             Err(e) => crate::warn!("Frame helper for core {core} not started: {e}"),
         }
     }
-    crate::info!("Frame helpers: {started} on cores {cores:?}, the main thread on core 0 working with them");
+    crate::info!("Frame helpers: {started} on cores {cores:?}, the main thread on core {} working with them", cpu::current_core());
     started
 }
 
@@ -74,7 +75,7 @@ pub fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 }
 
 pub fn add_main_busy(us: u64) {
-    BUSY_US[0].fetch_add(us, Ordering::Relaxed);
+    BUSY_US[cpu::physical(0)].fetch_add(us, Ordering::Relaxed);
 }
 
 /// Per-core elapsed job time (including frame helpers) divided by window length.
@@ -83,7 +84,7 @@ pub fn add_main_busy(us: u64) {
 pub fn sample_load() -> [Option<f32>; 4] {
     let now = crate::now_us();
     let window = now.saturating_sub(LAST_SAMPLE.swap(now, Ordering::Relaxed)) as f32;
-    let used = WORKER_CORES.load(Ordering::Relaxed) | 1;
+    let used = WORKER_CORES.load(Ordering::Relaxed) | (1 << cpu::physical(0));
     let mut out = [None; 4];
     for (core, slot) in out.iter_mut().enumerate() {
         let busy = BUSY_US[core].swap(0, Ordering::Relaxed) as f32;

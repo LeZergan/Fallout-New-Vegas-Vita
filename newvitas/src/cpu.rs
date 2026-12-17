@@ -1,4 +1,4 @@
-//! Clocks and cores. The app only reads clocks; the overclock is the user's to set.
+//! Clocks and core placement. The app requests the standard performance profile.
 
 use crate::config;
 use crate::sys;
@@ -12,22 +12,46 @@ pub fn core_mask(core: usize) -> i32 {
     }
 }
 
-/// Pins the calling thread to one core. False when the kernel refuses (core 3 without CapUnlocker).
-pub fn pin_current_thread(core: usize) -> bool {
+// Keep the frame thread on core 1 and use core 0 for short helper work,
+// decoding and loading. Fall back to the original placement if refused.
+static FRAME_CORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Called before the worker pools start. In the Goodsprings test on the
+/// Vita (2026-12-17, cx191 vs cx192), moving the frame off core 0 reduced
+/// late frames with >30 ms of main-thread work from 21 to 2 in 2220 frames.
+pub fn pin_main() {
+    if pin_physical(1) {
+        FRAME_CORE.store(1, std::sync::atomic::Ordering::Release);
+    } else {
+        pin_physical(0);
+        FRAME_CORE.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Logical lane zero owns the renderer. The first helper trades places with
+/// it when we move the frame. All samples and reported IDs are physical.
+pub fn physical(lane: usize) -> usize {
+    if lane < 2 { lane ^ FRAME_CORE.load(std::sync::atomic::Ordering::Acquire) } else { lane }
+}
+
+/// Pins the calling thread to its lane. False when the kernel refuses (core 3 without CapUnlocker).
+pub fn pin_current_thread(lane: usize) -> bool {
+    pin_physical(physical(lane))
+}
+
+fn pin_physical(core: usize) -> bool {
     unsafe { sys::sceKernelChangeThreadCpuAffinityMask(sys::sceKernelGetThreadId(), core_mask(core)) >= 0 }
 }
 
 /// Whether core 3 is ours (CapUnlocker), from [`probe_core3`].
 static CORE3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Moves the calling thread off the main thread's core 0, onto cores 1 to 3 (1 and 2 without
-/// CapUnlocker). On the Vita a new thread may run only where the thread that made it may: the
-/// main thread is pinned to core 0, so every thread it started stayed there (a saving's JSON,
-/// a navigation area's build ran on the frame's core). The user's port placed its background
-/// threads the same way
-/// (vita/nvv-game/src/cpu_workers.rs, `nvv_thread_place` with mask 0x000E_0000).
+/// New Vita threads inherit their parent's affinity. As in the user's
+/// vita/nvv-game/src/cpu_workers.rs (`nvv_thread_place`), keep background
+/// work like save encoding and navigation builds off the renderer's core.
+/// The actual mask depends on the placement and the core 3 probe.
 pub fn background() {
-    let mut mask = sys::SCE_KERNEL_CPU_MASK_USER_1 | sys::SCE_KERNEL_CPU_MASK_USER_2;
+    let mut mask = core_mask(physical(1)) | sys::SCE_KERNEL_CPU_MASK_USER_2;
     if CORE3.load(std::sync::atomic::Ordering::Relaxed) {
         mask |= sys::SCE_KERNEL_CPU_MASK_USER_3;
     }
