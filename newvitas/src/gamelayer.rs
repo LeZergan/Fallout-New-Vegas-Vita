@@ -203,6 +203,11 @@ impl GameLayer {
         match spawned {
             Ok(_) => {
                 crate::info!("Game layer: reading game.snap on its own thread");
+                crate::jobs::spawn(|| {
+                    if crate::gametalk::prepared_times().is_some() {
+                        crate::info!("Voices: timing table ready on loader");
+                    }
+                });
                 GameLayer::Loading { rx, since: crate::now_us() }
             }
             Err(e) => {

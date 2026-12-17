@@ -86,7 +86,7 @@ pub struct Voices {
     found: Mutex<HashMap<(u32, usize, u32), Option<String>>>,
     /// `voice/voices.idx` (`nvv-voicepak`): its 257 bucket starts, when it is there.
     pak: Option<Vec<u32>>,
-    times: Option<nvv_cooked::voice_times::Prepared>,
+    times: Option<&'static nvv_cooked::voice_times::Prepared>,
     /// The index kept open, and which parts are on the card: opening and looking for files
     /// on the card at each new line held the frame 34-53 ms (device log 2026-11-30).
     idx: Mutex<Option<std::fs::File>>,
@@ -96,6 +96,17 @@ pub struct Voices {
 /// The pack index's header: magic, version, count, 257 bucket starts; then 20-byte entries
 /// (hash, part, padding, offset in the part, length).
 const PAK_HEAD: u64 = 12 + 257 * 4;
+
+/// One active cook per process (config::cooked_dir). On the Vita the first
+/// read and validation took ~840 ms during Continue. Share the result with
+/// the menu worker, including a failed lookup for older packs.
+pub fn prepared_times() -> Option<&'static nvv_cooked::voice_times::Prepared> {
+    static TIMES: std::sync::OnceLock<Option<nvv_cooked::voice_times::Prepared>> = std::sync::OnceLock::new();
+    TIMES.get_or_init(|| {
+        let dir = std::path::Path::new(crate::config::cooked_dir()).join("voice");
+        nvv_cooked::voice_times::Prepared::open(&dir)
+    }).as_ref()
+}
 
 impl Voices {
     pub fn new(data: &'static fnv_game::GameData, cooked: &std::path::Path) -> Voices {
@@ -112,7 +123,7 @@ impl Voices {
             Some(b) => format!("the voice pack indexes {} files", b[256]),
             None => "no voice pack, voices.idx (loose files only)".into(),
         });
-        let times = pak.as_ref().and_then(|_| nvv_cooked::voice_times::Prepared::open(&cooked.join("voice")));
+        let times = pak.as_ref().and_then(|_| prepared_times());
         let mut parts = HashMap::new();
         if times.is_some() {
             // One directory listing at load replaces a synchronous stat on each first use.
