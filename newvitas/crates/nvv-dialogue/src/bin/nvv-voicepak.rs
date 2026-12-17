@@ -14,6 +14,7 @@
 //! sorted by (low byte, hash), each hash (u64), part (u16), padding (u16), offset in the part
 //! (u32), length (u32).
 //!
+//! Optional voices.times holds the exact Vorbis durations in index order.
 //! Usage: nvv-voicepak [--keep-loose] <cooked dir>
 
 use std::collections::HashMap;
@@ -133,6 +134,7 @@ fn pack_voices(voice: &Path, clean_loose: bool) -> io::Result<Stats> {
         idx.extend_from_slice(&(*len as u32).to_le_bytes());
     }
 
+    let mut timings = Vec::with_capacity(n.min(nvv_cooked::voice_times::MAX_ROWS));
     let mut total = 0u64;
     let mut staged: Vec<(u16, PathBuf)> = Vec::new();
     {
@@ -167,6 +169,9 @@ fn pack_voices(voice: &Path, clean_loose: bool) -> io::Result<Stats> {
                     b
                 }
             };
+            if n <= nvv_cooked::voice_times::MAX_ROWS {
+                timings.push(nvv_cooked::voice_times::duration(&bytes).unwrap_or_default().to_bits());
+            }
             current.as_mut().unwrap().1.write_all(&bytes)?;
             total += *len;
         }
@@ -194,6 +199,10 @@ fn pack_voices(voice: &Path, clean_loose: bool) -> io::Result<Stats> {
     }
     std::fs::rename(&idx_tmp, &idx_dst)?;
 
+    // Derived only. Old versions still see an unchanged NVVP v2 index.
+    if n <= nvv_cooked::voice_times::MAX_ROWS {
+        std::fs::write(voice.join("voices.times"), nvv_cooked::voice_times::encode(&idx, &timings)?)?;
+    }
     let mut cleaned = 0usize;
     if clean_loose && !loose.is_empty() {
         let verified = parse_existing_index(voice).is_some_and(|(e, _)| e.len() == n);
@@ -276,6 +285,8 @@ mod tests {
         assert_eq!((s2.count, s2.cleaned, s2.parts), (3, 2, 1));
         assert_eq!(read_packed(&voice, 1).as_deref(), Some(&b"voice_one"[..]));
         assert_eq!(read_packed(&voice, 2).as_deref(), Some(&b"voice_two_v2"[..]));
+        let timings = nvv_cooked::voice_times::Prepared::open(&voice).unwrap();
+        assert_eq!(timings.find(3), Some((0, 21, 11, None)));
         assert_eq!(read_packed(&voice, 3).as_deref(), Some(&b"voice_three"[..]));
         let _ = std::fs::remove_dir_all(&voice);
     }

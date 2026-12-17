@@ -578,6 +578,7 @@ pub mod nav;
 pub mod sky;
 pub mod emittance;
 pub mod texpak;
+pub mod voice_times;
 pub mod lips;
 pub mod face;
 pub mod water;

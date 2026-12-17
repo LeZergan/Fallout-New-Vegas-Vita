@@ -86,6 +86,7 @@ pub struct Voices {
     found: Mutex<HashMap<(u32, usize, u32), Option<String>>>,
     /// `voice/voices.idx` (`nvv-voicepak`): its 257 bucket starts, when it is there.
     pak: Option<Vec<u32>>,
+    times: Option<nvv_cooked::voice_times::Prepared>,
     /// The index kept open, and which parts are on the card: opening and looking for files
     /// on the card at each new line held the frame 34-53 ms (device log 2026-11-30).
     idx: Mutex<Option<std::fs::File>>,
@@ -111,15 +112,42 @@ impl Voices {
             Some(b) => format!("the voice pack indexes {} files", b[256]),
             None => "no voice pack, voices.idx (loose files only)".into(),
         });
-        Voices { data, dir: cooked.to_path_buf(), lengths: Mutex::new(HashMap::new()), found: Mutex::new(HashMap::new()), pak, idx: Mutex::new(None), parts_here: Mutex::new(HashMap::new()) }
+        let times = pak.as_ref().and_then(|_| nvv_cooked::voice_times::Prepared::open(&cooked.join("voice")));
+        let mut parts = HashMap::new();
+        if times.is_some() {
+            // One directory listing at load replaces a synchronous stat on each first use.
+            if let Ok(files) = std::fs::read_dir(cooked.join("voice")) {
+                for entry in files.take(1024).flatten() {
+                    let name = entry.file_name();
+                    let Some(part) = name.to_str().and_then(|s| s.strip_prefix("voices.")).and_then(|s| s.parse::<u16>().ok()) else { continue };
+                    if name == std::ffi::OsStr::new(&format!("voices.{part:03}")) {
+                        parts.insert(part, true);
+                    }
+                }
+            }
+            crate::info!("Voices: prepared timings, {} parts present", parts.len());
+        }
+        Voices { data, times, dir: cooked.to_path_buf(), lengths: Mutex::new(HashMap::new()), found: Mutex::new(HashMap::new()), pak, idx: Mutex::new(None), parts_here: Mutex::new(parts) }
     }
 
     /// Where a voice (by its name's hash) is in the pack: part, offset and length.
-    fn in_pak(&self, h: u64) -> Option<(u16, u32, u32)> {
+    fn in_pak(&self, h: u64) -> Option<(u16, u32, u32, Option<f64>)> {
+        let row = if let Some(times) = &self.times {
+            times.find(h)?
+        } else {
+            let (part, off, len) = self.disk_row(h)?;
+            (part, off, len, None)
+        };
+        let mut here = self.parts_here.lock().ok()?;
+        let present = *here.entry(row.0).or_insert_with(|| self.dir.join("voice").join(format!("voices.{:03}", row.0)).exists());
+        present.then_some(row)
+    }
+
+    fn disk_row(&self, h: u64) -> Option<(u16, u32, u32)> {
         let starts = self.pak.as_ref()?;
         let b = (h & 0xFF) as usize;
         let (a, z) = (starts[b] as u64, starts[b + 1] as u64);
-        if z <= a {
+        if z <= a || z - a > 65536 {
             return None;
         }
         let mut buf = vec![0u8; ((z - a) * 20) as usize];
@@ -137,11 +165,6 @@ impl Voices {
         buf.chunks_exact(20)
             .find(|e| u64::from_le_bytes(e[0..8].try_into().unwrap()) == h)
             .map(|e| (u16::from_le_bytes(e[8..10].try_into().unwrap()), u32::from_le_bytes(e[12..16].try_into().unwrap()), u32::from_le_bytes(e[16..20].try_into().unwrap())))
-            // Only once its part is on the card (looked for once).
-            .filter(|e| {
-                let Ok(mut here) = self.parts_here.lock() else { return false };
-                *here.entry(e.0).or_insert_with(|| self.dir.join("voice").join(format!("voices.{:03}", e.0)).exists())
-            })
     }
 
     /// The cooked file (relative to the cooked folder) of response `response` (index in
@@ -171,8 +194,12 @@ impl Voices {
         let voice = d.edid_of.get(&voice_type)?;
         for ext in ["ogg", "wav"] {
             let h = hash(&voice_path(plugin, voice, quest, topic, info.0, number, ext));
-            if let Some((part, off, len)) = self.in_pak(h) {
-                return Some(format!("pak:{part}:{off}:{len}"));
+            if let Some((part, off, len, seconds)) = self.in_pak(h) {
+                let rel = format!("pak:{part}:{off}:{len}");
+                if let Some(seconds) = seconds {
+                    self.remember_seconds(hash(&rel), Some(seconds));
+                }
+                return Some(rel);
             }
             let rel = format!("voice/{:02x}/{h:016x}.ogg", h & 0xFF);
             if self.dir.join(&rel).exists() {
@@ -218,13 +245,17 @@ impl Voices {
                 ogg_seconds(&p, 0, len)
             }
         };
+        self.remember_seconds(key, s);
+        s
+    }
+
+    fn remember_seconds(&self, key: u64, s: Option<f64>) {
         if let Ok(mut m) = self.lengths.lock() {
             if m.len() > 4096 {
                 m.clear();
             }
             m.insert(key, s);
         }
-        s
     }
 }
 
