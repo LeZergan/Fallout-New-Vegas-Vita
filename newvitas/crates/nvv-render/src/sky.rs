@@ -9,8 +9,7 @@ use nvv_cooked::CookedCell;
 use nvv_mesh::{Alpha, Part};
 use std::path::Path;
 
-/// The sun's path leans this far south of the east-west line [hypothesis, NVForever
-/// world.md §6, fitted at Goodsprings].
+/// Keep NVForever's angular path for the moon and stars (world.md §6).
 const SUN_SOUTH_DEG: f32 = 9.0;
 /// The moon's half-size and the glare's, as fractions of their distance [hypothesis, NVForever
 /// `sky.rs`: 33.6 at 400; a half-angle of 65 degrees].
@@ -22,6 +21,53 @@ const STAR_LIGHT: f32 = 0.53;
 const GLARE_LIGHT: f32 = 0.38;
 /// The sun quad's half-size as a fraction of its distance (the texture has a soft rim).
 const SUN_HALF_SIZE: f32 = 0.06;
+
+#[derive(Clone, Copy, Debug)]
+struct Sun {
+    disc: Vec3,
+    to_light: Vec3,
+    alpha: f32,
+}
+
+// Sun::Update (@fnv 0x00641830, decomp fallout_shared/sky/sun.cpp). The disc rises
+// and falls while the directional light aims along a separate, continuous path.
+// FalloutNV.esm fSun{X,Y,Z}Extreme and the executable's fSunAlphaTransTime
+// (decomp generated/setting_float_initializers.cpp @fnv 0x00f590a0, default 2 h).
+fn sun_at(d: &SkyData, hour: f32) -> Sun {
+    const X: f32 = 800.0;
+    const Y: f32 = -100.0;
+    const Z: f32 = -100.0;
+    const TRANSITION: f32 = 2.0;
+    let begin = (d.sunrise.0 + d.sunrise.1 - TRANSITION) * 0.5;
+    let end = (d.sunset.0 + d.sunset.1 + TRANSITION) * 0.5;
+    let h = hour.rem_euclid(24.0);
+    let day = (end - begin).clamp(0.001, 23.999);
+    let x = if begin < h && h < end {
+        (1.0 - 2.0 * ((h - begin) / day)) * X
+    } else {
+        let elapsed = if h >= end { h - end } else { 24.0 - end + h };
+        (2.0 * (elapsed / (24.0 - day)) - 1.0) * X
+    };
+    // Both original ramps are open intervals. The exact endpoints keep the
+    // original initial alpha of 1, outside the interval the disc is culled.
+    let alpha = if h < begin || h > end {
+        0.0
+    } else if begin < h && h < begin + TRANSITION {
+        (h - begin) / TRANSITION
+    } else if end - TRANSITION < h && h < end {
+        1.0 - (h - (end - TRANSITION)) / TRANSITION
+    } else {
+        1.0
+    };
+    Sun {
+        disc: Vec3::new(x, Y, X - x.abs()).normalize(),
+        // NiDirectionalLight::UpdateWorldData (@fnv 0x00a75cb0, decomp
+        // gamebryo2.2/corelibs/nimain/nidirectionallight.cpp) reads column 0,
+        // (-x, Y, Z). The shader needs the vector back towards the light.
+        to_light: Vec3::new(x, -Y, -Z).normalize(),
+        alpha,
+    }
+}
 
 pub struct Sky {
     pub data: SkyData,
@@ -61,8 +107,9 @@ pub struct SkyFrame {
     lower: [f32; 3],
     upper: [f32; 3],
     sun_color: [f32; 3],
-    sun_dir: Vec3,
-    /// The sun's height, degrees over the horizon.
+    sun: Sun,
+    moon_dir: Vec3,
+    /// Height on the angular path used for stars and moon, degrees over the horizon.
     sun_height: f32,
     stars: [f32; 3],
     glare: f32,
@@ -172,10 +219,8 @@ impl Sky {
         };
         let k = from.map_or(1.0, |f| f.1);
         let col = |ty: usize| mix3(w.color(d, ty, hour), from.map(|f| f.0.color(d, ty, hour)), k);
-        let sun = Vec3::from(d.sun_direction(hour, SUN_SOUTH_DEG.to_radians()));
-        // By night the light comes from the moon, opposite the sun [hypothesis: NVForever
-        // draws the moon there]; the weather's night sunlight colour is its light.
-        let light_dir = if sun.z >= 0.0 { sun } else { -sun };
+        let sun = sun_at(d, hour);
+        let orbit = Vec3::from(d.sun_direction(hour, SUN_SOUTH_DEG.to_radians()));
         let fog = col(model::FOG);
         // The weather's fog distances, crossfaded from the last weather's as its colours.
         let base_fog = (base.fog_near, base.fog_far);
@@ -197,7 +242,7 @@ impl Sky {
             None => dist(w),
         };
         let light = Lighting {
-            sun_dir: light_dir,
+            sun_dir: sun.to_light,
             sun_col: Vec3::from(col(model::SUNLIGHT)),
             ambient: Vec3::from(col(model::AMBIENT)),
             fog_col: Vec3::from(fog),
@@ -227,8 +272,9 @@ impl Sky {
             lower: col(model::SKY_LOWER),
             upper: col(model::SKY_UPPER),
             sun_color: col(model::SUN),
-            sun_dir: sun,
-            sun_height: d.sun_height(hour, SUN_SOUTH_DEG.to_radians()),
+            sun,
+            moon_dir: -orbit,
+            sun_height: orbit.z.clamp(-1.0, 1.0).asin().to_degrees(),
             stars: col(model::STARS),
             glare: from.map_or(w.glare as f32, |(f, k)| f.glare as f32 + (w.glare as f32 - f.glare as f32) * k) / 54.0,
             clouds: std::array::from_fn(|l| w.cloud_color(d, l, hour)),
@@ -269,13 +315,13 @@ impl Sky {
             }
         }
         let moonlight = model::smoothstep(5.0, -6.0, f.sun_height);
-        if let (Some(q), Some(tex), true) = (&self.sun_quad, self.moon_textures[self.data.moon_phase(f.days)], moonlight > 0.0 && f.sun_dir.z < 0.1) {
-            r.draw_sky(q, &billboard(-f.sun_dir, MOON_HALF_SIZE), SkyPaint::Textured { texture: tex, color: [1.0, 1.0, 1.0, moonlight], scroll: 0.0, add: false });
+        if let (Some(q), Some(tex), true) = (&self.sun_quad, self.moon_textures[self.data.moon_phase(f.days)], moonlight > 0.0 && f.moon_dir.z > -0.1) {
+            r.draw_sky(q, &billboard(f.moon_dir, MOON_HALF_SIZE), SkyPaint::Textured { texture: tex, color: [1.0, 1.0, 1.0, moonlight], scroll: 0.0, add: false });
         }
-        if let Some(tex) = self.sun_texture.filter(|_| f.sun_dir.z > -0.1) {
+        if let Some(tex) = self.sun_texture.filter(|_| f.sun.alpha > 0.0) {
             if let Some(q) = &self.sun_quad {
                 let c = f.sun_color;
-                r.draw_sky(q, &billboard(f.sun_dir, SUN_HALF_SIZE), SkyPaint::Textured { texture: tex, color: [c[0], c[1], c[2], 1.0], scroll: 0.0, add: false });
+                r.draw_sky(q, &billboard(f.sun.disc, SUN_HALF_SIZE), SkyPaint::Textured { texture: tex, color: [c[0], c[1], c[2], f.sun.alpha], scroll: 0.0, add: false });
             }
         }
         // The clouds: during a change the old weather's fading out under the new one's
@@ -302,9 +348,9 @@ impl Sky {
             }
         }
         // The glare over them all.
-        if let (Some(q), Some(tex), true) = (&self.sun_quad, self.glare_texture, f.sun_dir.z > -0.1 && f.glare > 0.0) {
+        if let (Some(q), Some(tex), true) = (&self.sun_quad, self.glare_texture, f.sun.alpha > 0.0 && f.glare > 0.0) {
             let c = f.sun_color.map(|v| v * GLARE_LIGHT * f.glare);
-            r.draw_sky(q, &billboard(f.sun_dir, GLARE_HALF_SIZE), SkyPaint::Textured { texture: tex, color: [c[0], c[1], c[2], 1.0], scroll: 0.0, add: true });
+            r.draw_sky(q, &billboard(f.sun.disc, GLARE_HALF_SIZE), SkyPaint::Textured { texture: tex, color: [c[0], c[1], c[2], f.sun.alpha], scroll: 0.0, add: true });
         }
     }
 }
@@ -313,6 +359,10 @@ impl Sky {
 /// light's rotation (xy about the vertical, z up from the horizontal, degrees [hypothesis:
 /// xEdit names only]), and its fog's colour behind all. No grade.
 pub fn interior_light(i: &nvv_cooked::interiors::Interior) -> (Lighting, [f32; 4]) {
+    cell_light(i, i.baked)
+}
+
+fn cell_light(i: &nvv_cooked::interiors::Interior, baked: bool) -> (Lighting, [f32; 4]) {
     let c = |v: [u8; 3]| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32) / 255.0;
     let (yaw, pitch) = ((i.rotation_xy as f32).to_radians(), (i.rotation_z as f32).to_radians());
     let dir = Vec3::new(pitch.cos() * yaw.sin(), pitch.cos() * yaw.cos(), pitch.sin().abs().max(0.2)).normalize();
@@ -321,7 +371,7 @@ pub fn interior_light(i: &nvv_cooked::interiors::Interior) -> (Lighting, [f32; 4
     let haze = crate::NO_HAZE;
     let (near, far) = (1.0e6, 2.0e6);
     let grade = i.grade.map_or(crate::NO_GRADE, |g| g.affine());
-    let light = if i.baked {
+    let light = if baked {
         let s = nvv_cooked::interiors::LIGHT_BAKE_SCALE;
         Lighting { sun_dir: dir, sun_col: Vec3::ZERO, ambient: Vec3::splat(s), fog_col: fog, fog_near: near, fog_far: far, haze, grade, ..Lighting::default() }
     } else {
@@ -333,7 +383,51 @@ pub fn interior_light(i: &nvv_cooked::interiors::Interior) -> (Lighting, [f32; 4
 /// The light actors take in an interior: the cell's own XCLL ambient and directional light
 /// (the baked vertex light is the static geometry's only), and its grade.
 pub fn interior_actor_light(i: &nvv_cooked::interiors::Interior) -> Lighting {
-    let mut plain = i.clone();
-    plain.baked = false;
-    interior_light(&plain).0
+    cell_light(i, false).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn climate() -> SkyData {
+        SkyData { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), ..SkyData::default() }
+    }
+
+    #[test]
+    fn disc_and_light_have_separate_paths() {
+        let d = climate();
+        let noon = sun_at(&d, 13.0);
+        assert_eq!(noon.disc, Vec3::new(0.0, -100.0, 800.0).normalize());
+        assert_eq!(noon.to_light, Vec3::new(0.0, 100.0, 100.0).normalize());
+        assert_eq!(sun_at(&d, 9.5).disc, Vec3::new(400.0, -100.0, 400.0).normalize());
+        for h in [6.0, 20.0, 24.0] {
+            let before = sun_at(&d, h - 0.001).to_light;
+            let after = sun_at(&d, h + 0.001).to_light;
+            assert!(before.dot(after) > 0.99999, "light flipped at {h}");
+        }
+    }
+
+    #[test]
+    fn disc_and_glare_alpha_follow_the_climate_midpoints() {
+        let mut d = climate();
+        for (h, alpha) in [(5.9, 0.0), (6.5, 0.25), (7.0, 0.5), (8.0, 1.0), (18.0, 1.0), (19.5, 0.25), (20.1, 0.0)] {
+            assert_eq!(sun_at(&d, h).alpha, alpha);
+        }
+        d.sunrise = (4.0, 7.0);
+        d.sunset = (20.0, 21.0);
+        assert_eq!(sun_at(&d, 5.5).alpha, 0.5);
+        assert_eq!(sun_at(&d, 20.5).alpha, 0.5);
+    }
+
+    #[test]
+    fn actors_keep_cell_light_when_static_geometry_is_baked() {
+        let i = nvv_cooked::interiors::Interior {
+            baked: true, ambient: [0, 255, 0], directional: [255, 0, 0], ..Default::default()
+        };
+        let actor = interior_actor_light(&i);
+        assert_eq!((actor.ambient, actor.sun_col), (Vec3::Y, Vec3::X));
+        let world = interior_light(&i).0;
+        assert_eq!((world.ambient, world.sun_col), (Vec3::splat(2.0), Vec3::ZERO));
+    }
 }
