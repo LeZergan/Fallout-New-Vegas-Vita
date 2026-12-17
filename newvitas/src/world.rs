@@ -46,8 +46,6 @@ const PITCH_LIMIT: f32 = 89.0 * std::f32::consts::PI / 180.0;
 const DOOR_REACH: f32 = 260.0;
 /// Camera height over the arrival point of a door.
 const EYE_HEIGHT: f32 = 110.0;
-/// Seconds between autosaves.
-const SAVE_EVERY: f32 = 60.0;
 
 /// Interiors whose cooked file is larger than this (some 25 MiB on the GPU) make room by
 /// freeing the exterior first.
@@ -830,8 +828,7 @@ pub struct World {
     speed: f32,
     /// Where the player last was outside (an interior's save comes back out near it).
     outside: Vec3,
-    /// Seconds to the next autosave.
-    save_timer: f32,
+    autosaves: nvv_game::saves::AutoSaves,
     footsteps: nvv_game::footsteps::Footsteps,
     breath: fnv_game::breath::Breath,
     /// The breath left, 0 to 1, for the HUD's meter (`nvv_game::breathmeter`).
@@ -1940,7 +1937,7 @@ pub fn load() -> Option<World> {
         gun_proj: Mat4::perspective_rh_gl(55f32.to_radians(), 960.0 / 544.0, 1.0, 300.0),
         speed: 0.0,
         outside: Vec3::new(cx, cy, ground),
-        save_timer: SAVE_EVERY,
+        autosaves: Default::default(),
         footsteps: Default::default(),
         breath: fnv_game::breath::Breath { left: 0.0, under: false },
         breath_share: 1.0,
@@ -11513,7 +11510,7 @@ impl World {
         self.game.wait_menu(false);
         let save = if w.sleep { self.settings.save_on_rest } else { self.settings.save_on_wait };
         if w.passed > 0 && save {
-            self.save_timer = self.save_timer.min(1.0);
+            self.autosaves.queue();
         }
         let bed = w.bed.map_or(String::new(), |b| format!(" in bed {b:08X}"));
         crate::info!("{}{bed}: {} of {} hour(s) passed; closed ({why})", if w.sleep { "Sleep" } else { "Wait" }, w.passed, w.hours);
@@ -15035,15 +15032,12 @@ impl World {
         self.write_slot(nvv_game::saves::Kind::Auto, false);
     }
 
-    /// Every [`SAVE_EVERY`] seconds (and soon after a door), the autosave on a worker; not
-    /// while talking, dead or flying.
+    /// Save after travel, rest or waiting, and optionally every minute.
     fn autosave(&mut self, dt: f32) {
-        self.save_timer -= dt;
-        if self.save_timer > 0.0 || self.talk.is_some() || self.live.is_some() || !self.walking || self.combat.dead_for.is_some() {
-            return;
+        let allowed = self.talk.is_none() && self.live.is_none() && self.walking && self.combat.dead_for.is_none();
+        if self.autosaves.tick(dt, self.settings.save_every_minute, allowed) {
+            self.write_slot(nvv_game::saves::Kind::Auto, true);
         }
-        self.save_timer = SAVE_EVERY;
-        self.write_slot(nvv_game::saves::Kind::Auto, true);
     }
 
     /// Starts the app again (`sceAppMgrLoadExec`): into save `slot` at once (`resume.txt`),
@@ -16965,7 +16959,7 @@ impl World {
         self.door = None;
         self.outside = m.map;
         if self.settings.save_on_travel {
-            self.save_timer = self.save_timer.min(1.0);
+            self.autosaves.queue();
         }
         crate::info!("Fast travel to {} ({:.0}, {:.0}{}), {:.1} h on the road", m.name, at.x, at.y, if arrival.is_some() { ", its arrival marker" } else { "" }, hours);
         self.travel_loading = Some(std::time::Instant::now());
@@ -17281,7 +17275,7 @@ impl World {
                             self.trip = true;
                             crate::info!("Door {:08X}: through to {}", d.form_id, self.place_name(d.to));
                             if self.settings.save_on_travel {
-                                self.save_timer = self.save_timer.min(1.0);
+                                self.autosaves.queue();
                             }
                         } else {
                             crate::info!("Door {:08X} stays shut: {}", d.form_id, r.chars().take(120).collect::<String>());
@@ -17314,7 +17308,7 @@ impl World {
         self.enter(d.to, Vec3::from(d.dest_pos), d.dest_rot_z);
         // Saved a moment after arriving.
         if self.settings.save_on_travel {
-            self.save_timer = self.save_timer.min(1.0);
+            self.autosaves.queue();
         }
     }
 

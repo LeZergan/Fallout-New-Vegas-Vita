@@ -4,8 +4,8 @@
 
 use nvv_audio::Volume;
 
-pub const ROWS: [Row; 31] = [
-    Row::Difficulty, Row::Hardcore, Row::TrueIronSights, Row::SaveOnTravel, Row::SaveOnWait, Row::SaveOnRest,
+pub const ROWS: [Row; 32] = [
+    Row::Difficulty, Row::Hardcore, Row::TrueIronSights, Row::SaveOnTravel, Row::SaveOnWait, Row::SaveOnRest, Row::SaveEveryMinute,
     Row::Brightness, Row::HudColor, Row::PipColor, Row::PipText, Row::HudOpacity, Row::Crosshair, Row::Subtitles, Row::DialogueSubtitles,
     Row::Volume(Volume::Master), Row::Volume(Volume::Effects), Row::Volume(Volume::Footsteps),
     Row::Volume(Volume::Voice), Row::Volume(Volume::Music), Row::Volume(Volume::Radio),
@@ -67,13 +67,14 @@ pub enum Row {
     SaveOnTravel,
     SaveOnWait,
     SaveOnRest,
+    SaveEveryMinute,
     Volume(Volume),
 }
 
 impl Row {
     pub fn group(self) -> Group {
         match self {
-            Row::Difficulty | Row::Hardcore | Row::TrueIronSights | Row::SaveOnTravel | Row::SaveOnWait | Row::SaveOnRest => Group::Gameplay,
+            Row::Difficulty | Row::Hardcore | Row::TrueIronSights | Row::SaveOnTravel | Row::SaveOnWait | Row::SaveOnRest | Row::SaveEveryMinute => Group::Gameplay,
             Row::Brightness | Row::HudColor | Row::PipColor | Row::PipText | Row::HudOpacity | Row::Crosshair | Row::Subtitles | Row::DialogueSubtitles => Group::Display,
             Row::Volume(_) => Group::Audio,
             Row::Look | Row::InvertY | Row::Gyro | Row::FreeBody | Row::Ds4 | Row::Bind(_) => Group::Controls,
@@ -102,6 +103,7 @@ impl Row {
             Row::SaveOnTravel => "Save on Travel",
             Row::SaveOnWait => "Save on Wait",
             Row::SaveOnRest => "Save on Rest",
+            Row::SaveEveryMinute => "Save Every Minute",
             Row::Volume(volume) => VOLUMES[volume as usize].1,
         }
     }
@@ -158,6 +160,7 @@ pub struct Settings {
     pub save_on_travel: bool,
     pub save_on_wait: bool,
     pub save_on_rest: bool,
+    pub save_every_minute: bool,
     volumes: [u8; Volume::ALL.len()],
     /// [`Row::Bind`]: button `k` of [`BINDABLE`] does what button `binds[k]` does.
     pub binds: [u8; 6],
@@ -168,7 +171,7 @@ impl Default for Settings {
         Self {
             difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, free_body: false, ds4: false, brightness: 5, hud_color: 0, pip_color: None, pip_text: 0,
             hud_opacity: 100, crosshair: true, subtitles: true, dialogue_subtitles: true,
-            save_on_travel: true, save_on_wait: true, save_on_rest: true, volumes: [100; Volume::ALL.len()],
+            save_on_travel: true, save_on_wait: true, save_on_rest: true, save_every_minute: false, volumes: [100; Volume::ALL.len()],
             binds: [0, 1, 2, 3, 4, 5],
         }
     }
@@ -240,6 +243,7 @@ impl Settings {
             Row::SaveOnTravel => on(self.save_on_travel),
             Row::SaveOnWait => on(self.save_on_wait),
             Row::SaveOnRest => on(self.save_on_rest),
+            Row::SaveEveryMinute => on(self.save_every_minute),
             Row::Volume(volume) => format!("{}%", self.volumes[volume as usize]),
         }
     }
@@ -270,6 +274,7 @@ impl Settings {
             Row::SaveOnTravel => self.save_on_travel = !self.save_on_travel,
             Row::SaveOnWait => self.save_on_wait = !self.save_on_wait,
             Row::SaveOnRest => self.save_on_rest = !self.save_on_rest,
+            Row::SaveEveryMinute => self.save_every_minute = !self.save_every_minute,
             Row::Volume(volume) => self.volumes[volume as usize] = percentage(self.volumes[volume as usize]),
             Row::Hardcore => {}
         }
@@ -295,6 +300,7 @@ impl Settings {
             ("save_on_travel", self.save_on_travel as u8),
             ("save_on_wait", self.save_on_wait as u8),
             ("save_on_rest", self.save_on_rest as u8),
+            ("save_every_minute", self.save_every_minute as u8),
         ]
         .into_iter()
         .chain(VOLUMES.into_iter().zip(self.volumes).map(|((key, _), value)| (key, value)))
@@ -330,6 +336,7 @@ impl Settings {
                 ("save_on_travel", Some(n)) => s.save_on_travel = n != 0,
                 ("save_on_wait", Some(n)) => s.save_on_wait = n != 0,
                 ("save_on_rest", Some(n)) => s.save_on_rest = n != 0,
+                ("save_every_minute", Some(n)) => s.save_every_minute = n != 0,
                 (key, Some(n)) => {
                     if let Some(index) = VOLUMES.iter().position(|(name, _)| *name == key) {
                         s.volumes[index] = n.min(100);
@@ -370,6 +377,18 @@ mod tests {
         let back = Settings::read(&s.write());
         assert_eq!(back.binds, s.binds);
         assert_eq!(Settings::read("").binds, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn periodic_autosave_is_independent_of_travel_wait_and_rest() {
+        let mut s = Settings::read("save_on_travel 0\nsave_on_rest 1\nsave_on_wait 1\n");
+        assert_eq!(Row::SaveEveryMinute.group(), Group::Gameplay);
+        assert!(ROWS.contains(&Row::SaveEveryMinute));
+        let before = s.save_every_minute;
+        s.step(Row::SaveEveryMinute, 1);
+        assert_ne!(before, s.save_every_minute);
+        assert!(!s.save_on_travel && s.save_on_wait && s.save_on_rest);
+        assert_eq!(Settings::read(&s.write()), s);
     }
 
     #[test]

@@ -10,6 +10,34 @@
 
 use std::path::{Path, PathBuf};
 
+/// A single pending event, like vita/nvv-game/src/save.rs AutoSaves and
+/// fallout/misc/saveload/bgssaveloadmanager.cpp QueueAutosave @fnv 0x00851d30,
+/// ProcessQueuedSaveLoad @fnv 0x00851d90. Keep the port's one-second delay
+/// after a transition. The optional minute countdown is independent of events.
+#[derive(Default)]
+pub struct AutoSaves {
+    event: Option<f32>,
+    elapsed: f32,
+}
+
+impl AutoSaves {
+    pub fn queue(&mut self) {
+        self.event.get_or_insert(1.0);
+    }
+
+    pub fn tick(&mut self, dt: f32, periodic: bool, allowed: bool) -> bool {
+        if let Some(left) = &mut self.event {
+            *left = (*left - dt).max(0.0);
+        }
+        self.elapsed = if periodic { (self.elapsed + dt).min(60.0) } else { 0.0 };
+        if !allowed || (self.event != Some(0.0) && self.elapsed < 60.0) {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+}
+
 /// Which save a slot is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -245,6 +273,30 @@ pub fn migrate(root: &Path, data: &Path, meta: Meta) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_waits_for_permission_and_multiple_requests_coalesce() {
+        let mut saves = AutoSaves::default();
+        assert!(!saves.tick(120.0, false, true));
+        saves.queue();
+        assert!(!saves.tick(0.5, false, true));
+        saves.queue();
+        assert!(!saves.tick(0.5, false, false));
+        assert!(saves.tick(0.01, false, true));
+        assert!(!saves.tick(120.0, false, true));
+    }
+
+    #[test]
+    fn minute_timer_can_be_toggled_without_losing_travel() {
+        let mut saves = AutoSaves::default();
+        assert!(!saves.tick(59.0, true, true));
+        assert!(!saves.tick(1.0, true, false));
+        assert!(saves.tick(0.01, true, true));
+        assert!(!saves.tick(59.0, true, true));
+        saves.queue();
+        assert!(saves.tick(1.0, false, true));
+        assert!(!saves.tick(1.0, true, true));
+    }
 
     fn tmp_root(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nvv_saves_test_{name}_{}", std::process::id()));
