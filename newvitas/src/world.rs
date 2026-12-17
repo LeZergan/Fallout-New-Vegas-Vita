@@ -1046,7 +1046,7 @@ impl World {
     /// A frame that took more than 34 ms from start to start (a refresh missed at 30 fps):
     /// its main-thread time, its hand-over to the display, and its own largest parts, in one
     /// line. Called before the next frame clears them.
-    pub fn log_spike(&self, interval_us: u64, cpu_us: u64, present_us: u64) {
+    pub fn log_spike(&self, interval_us: u64, cpu_us: u64, present_us: u64, run: &str) {
         let mut parts: Vec<(&str, f32)> = self.frame_parts.iter().filter(|p| p.0 != "frame" && p.1 >= 0.5).copied().collect();
         parts.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut s = format!("SPIKE {:.1} ms: main {:.1}, present {:.1} |", interval_us as f32 / 1000.0, cpu_us as f32 / 1000.0, present_us as f32 / 1000.0);
@@ -1056,7 +1056,7 @@ impl World {
         if self.worst_gap.1 >= 2.0 {
             s += &format!(" | longest untimed stretch {:.1} ms, before {}", self.worst_gap.1, self.worst_gap.0);
         }
-        crate::info!("{s}");
+        crate::info!("{s}{run}");
     }
 
     fn record(&mut self, name: &'static str, ms: f32) {

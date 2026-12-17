@@ -71,6 +71,12 @@ pub fn helpers() -> usize {
 
 /// A helper's life: waits for jobs and takes pieces of them. Never returns.
 pub fn helper_main() -> ! {
+    helper_reporting(|_| {})
+}
+
+/// Report once per wake that actually claimed work. Run the callback after
+/// publishing completion, never inside the frame job's critical section.
+pub fn helper_reporting(report: impl Fn(u64)) -> ! {
     INSIDE.with(|c| c.set(true));
     SHARED.helpers.fetch_add(1, Ordering::Relaxed);
     let mut seen = 0u64;
@@ -84,13 +90,18 @@ pub fn helper_main() -> ! {
             g.1.clone()
         };
         if let Some(job) = job {
-            work(&job);
+            let start = std::time::Instant::now();
+            let worked = work(&job);
+            drop(job);
+            if worked {
+                report(start.elapsed().as_micros() as u64);
+            }
         }
     }
 }
 
 /// Takes pieces of `job` until none is left.
-fn work(job: &Job) {
+fn work(job: &Job) -> bool {
     let mut completed = 0;
     loop {
         let first = job.next.fetch_add(job.grain, Ordering::Relaxed);
@@ -113,19 +124,31 @@ fn work(job: &Job) {
     if completed != 0 {
         job.done.fetch_add(completed, Ordering::Release);
     }
+    completed != 0
 }
 
 /// Runs `f(i)` for every `i` in `0..count`, on the helpers and this thread, and returns once
 /// all are done. The order the pieces run in is not given.
 pub fn for_each(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    for_each_with(count, f, || {});
+}
+
+/// After publishing the pieces, run a separate operation on the calling thread.
+/// It may use thread-local state (GL), but must never depend on a piece finishing:
+/// with no helpers it runs first. Always drain the borrowed job before unwinding.
+fn for_each_with(count: usize, f: &(dyn Fn(usize) + Sync), caller: impl FnOnce()) {
     let workers = helpers();
     let alone = count < 2 || workers == 0 || count > usize::MAX / 2 || INSIDE.with(Cell::get) || SHARED.busy.swap(true, Ordering::Acquire);
     if alone {
         // As on the helpers: every piece runs even when one panics, then the job panics,
         // so a job does the same work whichever path takes it.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(caller));
         let mut failed = false;
         for i in 0..count {
             failed |= std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(i))).is_err();
+        }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
         }
         if failed {
             panic!("par: a piece of a frame job panicked");
@@ -151,6 +174,7 @@ pub fn for_each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     };
     SHARED.wake.notify_all();
     INSIDE.with(|c| c.set(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(caller));
     work(&job);
     INSIDE.with(|c| c.set(false));
     // The pieces the helpers took: short, so waited out spinning, then yielding.
@@ -169,6 +193,9 @@ pub fn for_each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     let failed = job.panicked.load(Ordering::Relaxed);
     drop(job);
     SHARED.busy.store(false, Ordering::Release);
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
     if failed {
         panic!("par: a piece of a frame job panicked");
     }
@@ -177,23 +204,31 @@ pub fn for_each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 /// Fixed-width work with no boundary or result vectors. Keep the final
 /// short chunk. A nested dispatch takes the ordinary safe serial path.
 pub fn chunks_mut<T: Send>(buf: &mut [T], width: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    chunks_mut_with(buf, width, f, || {});
+}
+
+/// As chunks_mut, with independent work on the caller before it joins.
+pub(crate) fn chunks_mut_with<T: Send>(
+    buf: &mut [T], width: usize, f: impl Fn(usize, &mut [T]) + Sync, caller: impl FnOnce(),
+) {
     assert!(width != 0);
     let len = buf.len();
     if len <= width || helpers() == 0 || INSIDE.with(Cell::get) {
+        caller();
         for (k, part) in buf.chunks_mut(width).enumerate() {
             f(k, part);
         }
         return;
     }
     let base = SendPtr(buf.as_mut_ptr());
-    for_each(len.div_ceil(width), &|k| {
+    for_each_with(len.div_ceil(width), &|k| {
         let base = &base;
         let start = k * width;
         // SAFETY: each k is exclusive and start < len. No borrow survives
         // the dispatch. As with parts(), the input is borrowed throughout.
         let part = unsafe { std::slice::from_raw_parts_mut(base.0.add(start), width.min(len - start)) };
         f(k, part);
-    });
+    }, caller);
 }
 
 /// Runs `f(k, part)` for every part `k` of `buf`, part `k` being `buf[starts[k]..starts[k + 1]]`
@@ -201,18 +236,28 @@ pub fn chunks_mut<T: Send>(buf: &mut [T], width: usize, f: impl Fn(usize, &mut [
 /// of its part's first entries it filled, and those counts come back in order. Nothing is
 /// allocated off the calling thread.
 pub fn parts<T: Send>(buf: &mut [T], starts: &[usize], f: impl Fn(usize, &mut [T]) -> usize + Sync) -> Vec<usize> {
+    parts_with(buf, starts, f, || {})
+}
+
+/// As parts, with independent main-thread work before the caller joins the helpers.
+pub(crate) fn parts_with<T: Send>(
+    buf: &mut [T],
+    starts: &[usize],
+    f: impl Fn(usize, &mut [T]) -> usize + Sync,
+    caller: impl FnOnce(),
+) -> Vec<usize> {
     let count = starts.len().saturating_sub(1);
     assert!(starts.windows(2).all(|w| w[0] <= w[1]) && starts.last().is_none_or(|&e| e <= buf.len()), "par: parts outside the buffer");
     let filled: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
     let base = SendPtr(buf.as_mut_ptr());
-    for_each(count, &|k| {
+    for_each_with(count, &|k| {
         let base = &base;
         // SAFETY: the parts lie apart in `buf` (checked above), each is given to one call,
         // and `buf` is borrowed mutably for as long as `for_each` runs.
         let part = unsafe { std::slice::from_raw_parts_mut(base.0.add(starts[k]), starts[k + 1] - starts[k]) };
         let n = f(k, part);
         filled[k].store(n.min(starts[k + 1] - starts[k]), Ordering::Relaxed);
-    });
+    }, caller);
     filled.into_iter().map(AtomicUsize::into_inner).collect()
 }
 
@@ -264,6 +309,22 @@ mod tests {
     }
 
     #[test]
+    fn caller_runs_once_for_empty_short_and_split_buffers() {
+        start_helpers();
+        let owner = std::thread::current().id();
+        for n in [0, 1, 512, 513, 8195] {
+            let mut data = vec![0; n];
+            let mut calls = 0;
+            chunks_mut_with(&mut data, 512, |k, part| part.fill(k + 1), || {
+                assert_eq!(std::thread::current().id(), owner);
+                calls += 1;
+            });
+            assert_eq!(calls, 1);
+            assert!(data.iter().enumerate().all(|(i, v)| *v == i / 512 + 1));
+        }
+    }
+
+    #[test]
     fn panic_finishes_claimed_ranges_and_next_job_can_run() {
         start_helpers();
         let hits: Vec<_> = (0..4099).map(|_| AtomicU32::new(0)).collect();
@@ -275,6 +336,44 @@ mod tests {
         assert!(hits.iter().all(|x| x.load(Ordering::Relaxed) == 1));
         for_each(hits.len(), &|i| { hits[i].fetch_add(1, Ordering::Relaxed); });
         assert!(hits.iter().all(|x| x.load(Ordering::Relaxed) == 2));
+    }
+
+    #[test]
+    fn caller_and_parts_keep_order_even_with_empty_ranges_and_nested_dispatch() {
+        start_helpers();
+        let owner = std::thread::current().id();
+        for n in [0, 1, 2, 73, 291] {
+            let starts: Vec<usize> = (0..=n).map(|k| k / 2 * 3).collect();
+            let mut out = vec![0; starts[n]];
+            let mut calls = 0;
+            let counts = parts_with(&mut out, &starts, |k, slice| {
+                slice.fill(k + 1);
+                slice.len()
+            }, || {
+                assert_eq!(std::thread::current().id(), owner);
+                calls += 1;
+                assert_eq!(each(4, |i| i * 2), [0, 2, 4, 6]);
+            });
+            assert_eq!(calls, 1);
+            for k in 0..n {
+                assert_eq!(counts[k], starts[k + 1] - starts[k]);
+                assert!(out[starts[k]..starts[k + 1]].iter().all(|&x| x == k + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn caller_panic_drains_borrowed_work_before_unwinding() {
+        start_helpers();
+        for n in [0, 1, 1025] {
+            let mut out = vec![0; n];
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                parts_with(&mut out, &even(n, 1), |i, p| { p[0] = i + 1; 1 }, || panic!("caller"));
+            }));
+            assert!(failed.is_err());
+            assert!(out.iter().enumerate().all(|(i, &v)| v == i + 1));
+            assert_eq!(each(3, |i| i), [0, 1, 2]);
+        }
     }
 
     /// `f(i)` for every `i`, each into its own entry, through `parts`.

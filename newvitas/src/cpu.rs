@@ -126,3 +126,37 @@ pub fn probe_core3() -> bool {
         }
     }
 }
+
+/// VitaSDK psp2common/kernel/threadmgr.h, SceKernelThreadInfo (0x80 bytes).
+/// Sample the running thread only in diagnostic builds. The first 24 words
+/// include size, priority and exitStatus. The four run counters follow.
+#[cfg(feature = "devscript")]
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct RunSample {
+    header: [u32; 24],
+    clocks: u64,
+    interrupt: u32,
+    preempt: u32,
+    release: u32,
+    tail: [u32; 3],
+}
+
+#[cfg(feature = "devscript")]
+impl RunSample {
+    pub fn read(tid: i32) -> Option<Self> {
+        const _: () = assert!(std::mem::size_of::<RunSample>() == 0x80);
+        let mut sample = Self::default();
+        sample.header[0] = 0x80;
+        let rc = unsafe { sys::sceKernelGetThreadInfo(tid, std::ptr::addr_of_mut!(sample).cast()) };
+        (rc >= 0).then_some(sample)
+    }
+
+    pub fn report(self, before: Self) -> String {
+        format!(" | run {} irq {} preempt {} release {} prio {}",
+            self.clocks.wrapping_sub(before.clocks),
+            self.interrupt.wrapping_sub(before.interrupt),
+            self.preempt.wrapping_sub(before.preempt),
+            self.release.wrapping_sub(before.release), self.header[16])
+    }
+}

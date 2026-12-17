@@ -240,6 +240,10 @@ fn main() {
     let mut present_us = 0u64;
     // The last frame's main-thread time, and how many late frames were named this window.
     let mut last_cpu = 0u64;
+    #[cfg(feature = "devscript")]
+    let main_tid = unsafe { sys::sceKernelGetThreadId() };
+    #[cfg(feature = "devscript")]
+    let mut samples: Option<(cpu::RunSample, cpu::RunSample)> = None;
     let mut spikes_named = 0u32;
     let mut memory_due = false;
     loop {
@@ -248,6 +252,8 @@ fn main() {
         if early > 0 {
             std::thread::sleep(std::time::Duration::from_micros(early));
         }
+        #[cfg(feature = "devscript")]
+        let run_start = cpu::RunSample::read(main_tid);
         let start = now_us();
         next_start = start + config::FRAME_PERIOD_US;
         let interval = start - last_start;
@@ -256,7 +262,11 @@ fn main() {
         // flood the log writer).
         if interval > 34_000 && frame > 2 && spikes_named < 30 {
             if let Some(w) = world.as_ref() {
-                w.log_spike(interval, last_cpu, present_us);
+                #[cfg(feature = "devscript")]
+                let run = samples.map(|(a, b)| b.report(a)).unwrap_or_default();
+                #[cfg(not(feature = "devscript"))]
+                let run = "";
+                w.log_spike(interval, last_cpu, present_us, run.as_ref());
                 spikes_named += 1;
             }
         }
@@ -352,6 +362,8 @@ fn main() {
             memory_due = false;
         }
         let cpu = now_us() - start;
+        #[cfg(feature = "devscript")]
+        { samples = run_start.zip(cpu::RunSample::read(main_tid)); }
         last_cpu = cpu;
         jobs::add_main_busy(cpu);
         #[cfg(feature = "devscript")]

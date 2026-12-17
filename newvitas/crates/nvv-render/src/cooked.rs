@@ -1003,8 +1003,8 @@ static PARTS_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 static PARTS_DRAWS: [std::sync::atomic::AtomicU32; 12] = [const { std::sync::atomic::AtomicU32::new(0) }; 12];
 static PARTS_GL: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 static GL_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// Of the world draw's setup, the microseconds spent choosing the passes' runs (on all the
-/// cores), summed until taken (the rest of the setup is `Renderer::begin`).
+/// Microseconds spent finishing the helpers' plans after the near passes, summed until taken.
+/// This tail is included in the elapsed time before the end of the far objects pass.
 pub static PLAN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Of each part of the world draw, the average milliseconds a frame in the packed draws' GL
@@ -1071,12 +1071,10 @@ pub fn draw_world(
     // What each pass of each cell draws, worked out on all the cores at once (the frame's
     // helpers, `par`), then given to the GPU from this thread in the order it always was: the
     // same draws (2026-12-16, about 7 ms of the Vita's frame was this choosing, on one core).
-    let mut tasks: Vec<Task> = Vec::new();
+    let mut tasks: Vec<Task> = Vec::with_capacity(3 * cells.len() + 3 * squares.len() + 2 * blocks.len());
     let mut ends = [0usize; 12];
-    tasks.extend(cells.iter().map(|&c| Task::All(&view, c, Pass::Objects)));
-    ends[1] = tasks.len();
-    tasks.extend(cells.iter().map(|&c| Task::All(&view, c, Pass::Terrain)));
-    ends[2] = tasks.len();
+    // The main thread draws the two near opaque passes directly while the
+    // helpers plan the remaining passes. Both use the same runs() traversal.
     tasks.extend(squares.iter().map(|&c| Task::NotReplaced(c, Pass::Objects)));
     ends[3] = tasks.len();
     if !squares.is_empty() {
@@ -1105,37 +1103,6 @@ pub fn draw_world(
         starts.push(starts.last().copied().unwrap_or(0) + task.cell().passes[task.pass() as usize].len());
     }
     let mut t = std::time::Instant::now();
-    let filled = PLAN_BUF.with(|buf| {
-        let mut buf = buf.borrow_mut();
-        let total = starts.last().copied().unwrap_or(0);
-        if buf.len() < total {
-            buf.resize(total, Run { batch: 0, level: 0, first: 0, end: 0, reach: 0 });
-        }
-        crate::par::parts(&mut buf[..], &starts, |k, out| match tasks[k] {
-            Task::All(v, cell, pass) => v.plan(cell, pass, |_| true, out),
-            Task::NotReplaced(sq, pass) => far_view.plan(sq, pass, |b| !replaced(sq, b), out),
-            Task::Horizon(block) => {
-                // None of it in view: none of it drawn, nothing to ask.
-                if !horizon_view.may_see(block, Pass::Terrain) {
-                    return 0;
-                }
-                // In one piece where none of its squares gives way to a nearer one.
-                let gives_way = |b: &Batch| b.cell != nvv_cooked::NO_CELL && nearer(block, b);
-                let whole = !block.batches.iter().any(gives_way);
-                horizon_view.plan(block, Pass::Terrain, |b| if b.cell == nvv_cooked::NO_CELL { whole } else { !whole && !gives_way(b) }, out)
-            }
-            Task::NotNearer(block) => horizon_view.plan(block, Pass::Cutout, |b| !nearer(block, b), out),
-        })
-    });
-    PLAN_US.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-    let submit = |r: &mut Renderer, range: std::ops::Range<usize>| {
-        PLAN_BUF.with(|buf| {
-            let buf = buf.borrow();
-            for k in range {
-                tasks[k].cell().submit(r, &buf[starts[k]..starts[k] + filled[k]]);
-            }
-        })
-    };
     let mut drawn = r.stats.draws;
     let mut gl_was = crate::packed::GL_US.load(std::sync::atomic::Ordering::Relaxed);
     let mut mark = |k: usize, draws: u32| {
@@ -1150,47 +1117,90 @@ pub fn draw_world(
     };
     PARTS_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     GL_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    r.begin(viewproj, camera, light, clear);
-    mark(0, r.stats.draws);
-
-    // Opaque first (the plain shader keeps the GPU's hidden-surface removal), then what is
-    // alpha-tested over the depth already laid down, the sky where nothing is yet, then
-    // terrain layers and blends.
-    submit(r, 0..ends[1]);
-    mark(1, r.stats.draws);
-    submit(r, ends[1]..ends[2]);
-    mark(2, r.stats.draws);
-    submit(r, ends[2]..ends[3]);
-    mark(3, r.stats.draws);
-    if !squares.is_empty() {
-        // Rectangle around the loaded cells.
-        let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-        for g in near.cells.keys() {
-            rect = [rect[0].min(g.0 as f32 * 4096.0), rect[1].min(g.1 as f32 * 4096.0), rect[2].max((g.0 + 1) as f32 * 4096.0), rect[3].max((g.1 + 1) as f32 * 4096.0)];
+    let mut joined = std::time::Instant::now();
+    let filled = PLAN_BUF.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        let total = starts.last().copied().unwrap_or(0);
+        if buf.len() < total {
+            buf.resize(total, Run { batch: 0, level: 0, first: 0, end: 0, reach: 0 });
         }
-        if near.cells.is_empty() {
-            rect = [0.0; 4];
+        crate::par::parts_with(&mut buf[..], &starts, |k, out| match tasks[k] {
+            Task::All(v, cell, pass) => v.plan(cell, pass, |_| true, out),
+            Task::NotReplaced(sq, pass) => far_view.plan(sq, pass, |b| !replaced(sq, b), out),
+            Task::Horizon(block) => {
+                // None of it in view: none of it drawn, nothing to ask.
+                if !horizon_view.may_see(block, Pass::Terrain) {
+                    return 0;
+                }
+                // In one piece where none of its squares gives way to a nearer one.
+                let gives_way = |b: &Batch| b.cell != nvv_cooked::NO_CELL && nearer(block, b);
+                let whole = !block.batches.iter().any(gives_way);
+                horizon_view.plan(block, Pass::Terrain, |b| if b.cell == nvv_cooked::NO_CELL { whole } else { !whole && !gives_way(b) }, out)
+            }
+            Task::NotNearer(block) => horizon_view.plan(block, Pass::Cutout, |b| !nearer(block, b), out),
+        }, || {
+            // GL stays on the context owner. No simulation or camera data
+            // crosses a frame boundary. No helper touches the renderer.
+            r.begin(viewproj, camera, light, clear);
+            mark(0, r.stats.draws);
+            for &cell in &cells {
+                view.draw(r, cell, Pass::Objects, |_| true);
+            }
+            mark(1, r.stats.draws);
+            for &cell in &cells {
+                view.draw(r, cell, Pass::Terrain, |_| true);
+            }
+            mark(2, r.stats.draws);
+            joined = std::time::Instant::now();
+        })
+    });
+    // Only the planning tail still on the critical path after the near draws.
+    PLAN_US.fetch_add(joined.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    let submit = |r: &mut Renderer, range: std::ops::Range<usize>| {
+        PLAN_BUF.with(|buf| {
+            let buf = buf.borrow();
+            for k in range {
+                tasks[k].cell().submit(r, &buf[starts[k]..starts[k] + filled[k]]);
+            }
+        })
+    };
+    // The scan reads only the current actor state. GPU passes remain ordered
+    // even on the serial path or when the actor list is empty.
+    let mut static_passes = |r: &mut Renderer| {
+        submit(r, ends[2]..ends[3]);
+        mark(3, r.stats.draws);
+        if !squares.is_empty() {
+            // Rectangle around the loaded cells.
+            let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            for g in near.cells.keys() {
+                rect = [rect[0].min(g.0 as f32 * 4096.0), rect[1].min(g.1 as f32 * 4096.0), rect[2].max((g.0 + 1) as f32 * 4096.0), rect[3].max((g.1 + 1) as f32 * 4096.0)];
+            }
+            if near.cells.is_empty() {
+                rect = [0.0; 4];
+            }
+            r.set_sink(rect, 2000.0);
+            submit(r, ends[3]..ends[4]);
+            r.set_sink([0.0; 4], 0.0);
         }
-        r.set_sink(rect, 2000.0);
-        submit(r, ends[3]..ends[4]);
-        r.set_sink([0.0; 4], 0.0);
-    }
-    mark(4, r.stats.draws);
-    // The horizon where no square is, nor any near cell while the squares are read.
-    submit(r, ends[4]..ends[5]);
-    mark(5, r.stats.draws);
-    submit(r, ends[5]..ends[6]);
-    mark(6, r.stats.draws);
-    if let Some((sky, frame)) = env.sky {
-        sky.draw(r, frame, camera, light.fog_far, env.seconds);
-    }
-    mark(7, r.stats.draws);
-    submit(r, ends[7]..ends[8]);
-    r.leave_packed();
-    mark(8, r.stats.draws);
+        mark(4, r.stats.draws);
+        // The horizon where no square is, nor any near cell while the squares are read.
+        submit(r, ends[4]..ends[5]);
+        mark(5, r.stats.draws);
+        submit(r, ends[5]..ends[6]);
+        mark(6, r.stats.draws);
+        if let Some((sky, frame)) = env.sky {
+            sky.draw(r, frame, camera, light.fog_far, env.seconds);
+        }
+        mark(7, r.stats.draws);
+        submit(r, ends[7]..ends[8]);
+        r.leave_packed();
+        mark(8, r.stats.draws);
+    };
     if let Some((actors, place)) = env.actors {
         let inline = |job: Box<dyn FnOnce() + Send>| job();
-        actors.borrow_mut().draw(r, place, viewproj, &planes, camera, light, env.seconds, env.spawn.unwrap_or(&inline));
+        actors.borrow_mut().draw_after(r, place, viewproj, &planes, camera, light, env.seconds, env.spawn.unwrap_or(&inline), static_passes);
+    } else {
+        static_passes(r);
     }
     mark(9, r.stats.draws);
     if let Some(water) = env.water {

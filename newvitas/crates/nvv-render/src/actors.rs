@@ -542,12 +542,12 @@ pub struct ActorSet {
 fn scan_near(
     placed: &[Placed], states: &[ActorState], hidden: &HashSet<usize>, place: Place,
     eye: Vec3, distance: f32, scratch: &mut Vec<usize>, result: &mut Vec<usize>,
-    accept: impl Fn(usize) -> bool + Sync,
+    accept: impl Fn(usize) -> bool + Sync, caller: impl FnOnce(),
 ) {
     // Store one count beside each worker's indices. No temporary partition
     // allocations or shared counters, and merge in original placement order.
     scratch.resize(placed.len() + placed.len().div_ceil(NEAR_PIECE), 0);
-    crate::par::chunks_mut(scratch, NEAR_PIECE + 1, |k, chunk| {
+    crate::par::chunks_mut_with(scratch, NEAR_PIECE + 1, |k, chunk| {
         let (count, out) = chunk.split_first_mut().unwrap();
         let mut n = 0;
         let start = k * NEAR_PIECE;
@@ -559,7 +559,7 @@ fn scan_near(
             }
         }
         *count = n;
-    });
+    }, caller);
     result.clear();
     for chunk in scratch.chunks(NEAR_PIECE + 1) {
         result.extend_from_slice(&chunk[1..1 + chunk[0]]);
@@ -571,7 +571,7 @@ impl ActorSet {
     pub fn idle_candidates(&mut self, place: Place, eye: Vec3, distance: f32, result: &mut Vec<usize>) {
         let states = &self.states;
         scan_near(&self.placed, states, &self.hidden, place, eye, distance,
-            &mut self.near_buf, result, |i| !states[i].dead);
+            &mut self.near_buf, result, |i| !states[i].dead, || {});
     }
 
     /// Set a committed attack that animates the whole skeleton.
@@ -1133,7 +1133,7 @@ impl ActorSet {
         // different world. Overrides are sparse and must survive at any distance.
         let mut near = Vec::new();
         scan_near(&self.placed, &self.states, &self.hidden, here, camera, 12_000.0,
-            &mut self.near_buf, &mut near, |_| true);
+            &mut self.near_buf, &mut near, |_| true, || {});
         let mut keep_models: HashSet<&str> = HashSet::new();
         let mut keep_anims: HashSet<&str> = HashSet::new();
         let trim_anims = self.anims.len() > 96;
@@ -1590,7 +1590,34 @@ impl ActorSet {
         seconds: f32,
         spawn: &dyn Fn(Box<dyn FnOnce() + Send>),
     ) {
-        let mut t = std::time::Instant::now();
+        self.draw_after(r, place, viewproj, planes, camera, light, seconds, spawn, |_| {});
+    }
+
+    /// The world can submit its static passes while helpers scan this frame's
+    /// actor positions. The prefix only accesses the renderer. Shadow drawing
+    /// and collecting uploaded models leave all the scan inputs unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_after(
+        &mut self,
+        r: &mut Renderer,
+        place: Place,
+        viewproj: &Mat4,
+        planes: &[Vec4; 6],
+        camera: Vec3,
+        light: &Lighting,
+        seconds: f32,
+        spawn: &dyn Fn(Box<dyn FnOnce() + Send>),
+        before: impl FnOnce(&mut Renderer),
+    ) {
+        let mut tail = Instant::now();
+        let mut near = Vec::new();
+        let opacity = &self.opacity;
+        scan_near(&self.placed, &self.states, &self.hidden, place, camera, ACTOR_DISTANCE,
+            &mut self.near_buf, &mut near, |i| opacity.get(&i).is_none_or(|&o| o > 0.0), || {
+                before(r);
+                tail = Instant::now();
+            });
+        let mut t = tail;
         // Timed for the world's set only (the player's rigs are drawn apart).
         let timed = self.timed;
         let mark = |k: usize, t: &mut std::time::Instant| {
@@ -1606,6 +1633,8 @@ impl ActorSet {
         }
         // Of the people: the lookups and clips before the pose, and the pose itself.
         let (mut prep_us, mut pose_us) = (0u64, 0u64);
+        // Count only the exposed end of the scan in the actor timings.
+        mark(2, &mut t);
         // The shadows on the world drawn so far, before the people.
         if let Some(mut sh) = r.shadows.take() {
             sh.draw(r, viewproj, camera, light);
@@ -1618,11 +1647,6 @@ impl ActorSet {
         self.stats.triangles = 0;
         let dt = (seconds - self.last_seconds).clamp(0.0, 0.1);
         self.last_seconds = seconds;
-        let mut near = Vec::new();
-        let opacity = &self.opacity;
-        scan_near(&self.placed, &self.states, &self.hidden, place, camera, ACTOR_DISTANCE,
-            &mut self.near_buf, &mut near, |i| opacity.get(&i).is_none_or(|&o| o > 0.0));
-        mark(2, &mut t);
         let objects: Vec<SwapObject> = self.objects.iter().filter(|o| o.shown && o.place == place && o.world.w_axis.truncate().distance(camera) < ACTOR_DISTANCE).cloned().collect();
         if near.is_empty() && objects.is_empty() && self.loose.is_empty() && self.animated.is_empty() {
             return;
@@ -2862,7 +2886,7 @@ mod tests {
         for place in [Place::Exterior(1), Place::Interior(7), Place::Interior(99)] {
             for idle in [true, false] {
                 scan_near(&placed, &states, &hidden, place, Vec3::ZERO, 10.0, &mut scratch, &mut out,
-                    |i| !idle || !states[i].dead);
+                    |i| !idle || !states[i].dead, || {});
                 let serial: Vec<_> = (0..placed.len()).filter(|&i| placed[i].place == place && !hidden.contains(&i)
                     && (!idle || !states[i].dead) && states[i].pos.distance(Vec3::ZERO) < 10.0).collect();
                 assert_eq!(out, serial);

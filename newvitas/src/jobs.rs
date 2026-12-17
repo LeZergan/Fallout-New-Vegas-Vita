@@ -50,7 +50,10 @@ pub fn start_frame_helpers(use_core3: bool) -> usize {
             unsafe {
                 crate::sys::sceKernelChangeThreadPriority(0, HELPER_PRIORITY);
             }
-            nvv_render::par::helper_main()
+            nvv_render::par::helper_reporting(|us| {
+                let core = cpu::current_core();
+                BUSY_US[core].fetch_add(us, Ordering::Relaxed);
+            })
         });
         match spawned {
             Ok(_) => started += 1,
@@ -74,7 +77,8 @@ pub fn add_main_busy(us: u64) {
     BUSY_US[0].fetch_add(us, Ordering::Relaxed);
 }
 
-/// Per-core busy percentage since the previous call; None for a core with no thread of ours.
+/// Per-core elapsed job time (including frame helpers) divided by window length.
+/// A preempted loader can overlap a helper, so this is not kernel CPU utilization.
 /// Work NVForever's crates hand to rayon directly (par_iter) is not counted yet.
 pub fn sample_load() -> [Option<f32>; 4] {
     let now = crate::now_us();
