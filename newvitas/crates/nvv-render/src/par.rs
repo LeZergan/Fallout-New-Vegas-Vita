@@ -17,8 +17,26 @@
 //! their priority) and run [`helper_main`]; with none started every job runs on the caller.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+/// The calling thread's time waiting for pieces the helpers still ran after its own share
+/// (µs, summed until [`take_wait`]): the frame's cost of a helper that came late.
+static WAIT_US: AtomicU64 = AtomicU64::new(0);
+/// Jobs split since the last [`take_wait`], and how many of them ran on the caller alone.
+static JOBS: AtomicU64 = AtomicU64::new(0);
+static ALONE: AtomicU64 = AtomicU64::new(0);
+
+/// The caller's waits for helpers since the last call (µs; once a frame).
+pub fn take_wait() -> u64 {
+    WAIT_US.swap(0, Ordering::Relaxed)
+}
+
+/// Jobs split, and of those run on the caller alone (helpers busy or none), since the last
+/// call (the stats line).
+pub fn take_counts() -> (u64, u64) {
+    (JOBS.swap(0, Ordering::Relaxed), ALONE.swap(0, Ordering::Relaxed))
+}
 
 /// Set by the app: moves the calling thread off the main thread's core (on the Vita a new
 /// thread runs only where the thread that made it may; see newvitas `cpu::background`).
@@ -139,7 +157,9 @@ pub fn for_each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 fn for_each_with(count: usize, f: &(dyn Fn(usize) + Sync), caller: impl FnOnce()) {
     let workers = helpers();
     let alone = count < 2 || workers == 0 || count > usize::MAX / 2 || INSIDE.with(Cell::get) || SHARED.busy.swap(true, Ordering::Acquire);
+    JOBS.fetch_add(1, Ordering::Relaxed);
     if alone {
+        ALONE.fetch_add(1, Ordering::Relaxed);
         // As on the helpers: every piece runs even when one panics, then the job panics,
         // so a job does the same work whichever path takes it.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(caller));
@@ -179,6 +199,7 @@ fn for_each_with(count: usize, f: &(dyn Fn(usize) + Sync), caller: impl FnOnce()
     INSIDE.with(|c| c.set(false));
     // The pieces the helpers took: short, so waited out spinning, then yielding.
     let mut spins = 0u32;
+    let waited = (job.done.load(Ordering::Acquire) < count).then(std::time::Instant::now);
     while job.done.load(Ordering::Acquire) < count {
         spins = spins.saturating_add(1);
         if spins < 2000 {
@@ -190,6 +211,9 @@ fn for_each_with(count: usize, f: &(dyn Fn(usize) + Sync), caller: impl FnOnce()
     // The slot may retain an exhausted record. A late helper observes next
     // >= count and cannot dereference run. Drop our Arc before another caller
     // checks for exclusive ownership.
+    if let Some(t) = waited {
+        WAIT_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
     let failed = job.panicked.load(Ordering::Relaxed);
     drop(job);
     SHARED.busy.store(false, Ordering::Release);

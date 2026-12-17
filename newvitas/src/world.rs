@@ -1033,6 +1033,8 @@ impl World {
             self.worst_gap = ("frame end", (now - self.last_note_us) as f32 / 1000.0);
         }
         self.record("untracked", rest);
+        // The main thread's waits for frame helpers this frame, inside the parts above.
+        self.record("par.wait", nvv_render::par::take_wait() as f32 / 1000.0);
         self.record("frame", total);
     }
 
@@ -1082,6 +1084,8 @@ impl World {
         if let Some(a) = crate::audio::take_report() {
             s += &format!(" | {a}");
         }
+        let (jobs, alone) = nvv_render::par::take_counts();
+        s += &format!(" | par jobs {jobs}, {alone} alone");
         let c = &self.combat;
         s += &format!(" | engaged {}, paths {}/{} found", c.engaged, c.paths.0, c.paths.0 + c.paths.1);
         if !self.ragdolled.is_empty() {
@@ -3877,11 +3881,19 @@ impl World {
                 self.take_draw_parts();
                 let t_body = crate::now_us();
                 self.draw_body(&viewproj, cam, &al, dt);
+                let t_fx = crate::now_us();
+                self.note_span("in.body.player", t_body, t_fx);
                 self.placed_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, cam, &al);
                 self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
+                let t_gun = crate::now_us();
+                self.note_span("in.body.fx", t_fx, t_gun);
                 self.draw_gun(dir, &al);
+                let t_vats = crate::now_us();
+                self.note_span("in.body.gun", t_gun, t_vats);
                 self.draw_vats(&viewproj);
-                self.note("in.body", t_body);
+                let t_end = crate::now_us();
+                self.note_span("in.body.vats", t_vats, t_end);
+                self.record("in.body", t_end.saturating_sub(t_body) as f32 / 1000.0);
                 let t_hud = crate::now_us();
                 self.hud(dt);
                 self.draw_lockpick_now();
@@ -3988,17 +4000,23 @@ impl World {
         self.note("draw", t_draw);
         self.take_draw_parts();
         self.record("draw.plan", nvv_render::cooked::PLAN_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
+        // The player's body, effects, gun and V.A.T.S. overlay, each its own part of the frame
+        // (late-frame lines and the stats line); "body" stays their sum, recorded only.
         let t_body = crate::now_us();
-        let mut pt = t_body;
         self.draw_body(&viewproj, cam, &light, dt);
-        probe("body.body", &mut pt);
+        let t_fx = crate::now_us();
+        self.note_span("body.player", t_body, t_fx);
         self.placed_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, cam, &light);
         self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
-        probe("body.fx", &mut pt);
+        let t_gun = crate::now_us();
+        self.note_span("body.fx", t_fx, t_gun);
         self.draw_gun(dir, &light);
-        probe("body.gun", &mut pt);
+        let t_vats = crate::now_us();
+        self.note_span("body.gun", t_gun, t_vats);
         self.draw_vats(&viewproj);
-        self.note("body", t_body);
+        let t_end = crate::now_us();
+        self.note_span("body.vats", t_vats, t_end);
+        self.record("body", t_end.saturating_sub(t_body) as f32 / 1000.0);
         let t_hud = crate::now_us();
         self.hud(dt);
         self.draw_lockpick_now();
@@ -9151,6 +9169,8 @@ impl World {
         let right = dir.cross(Vec3::Z).normalize_or_zero();
         let rules = crate::gamecombat::data().map(|d| &d.rules);
         let max_engage = rules.map_or(5000.0, |r| r.vats_classic.max_engage);
+        let view_proj = self.proj * Mat4::look_at_rh(eye, eye + dir, Vec3::Z);
+        let sneak_reach = self.game.detection_reach(self.inside.is_none());
         let melee_reach = self.gun.def.melee.map(|reach| {
             rules.map_or(reach * 214.0, |r| (reach * r.combat_distance * r.vats_melee_reach_mult).min(r.vats_melee_max_distance))
                 + MELEE_EYE_MARGIN
@@ -9172,16 +9192,38 @@ impl World {
                 if d <= 1.0 || d > max_engage || melee_reach.is_some_and(|reach| d - radius > reach) {
                     continue;
                 }
+                // VATSMenu::BuildTargetList (@fnv 0x007f52c0, decomp vatsmenu.cpp): a target
+                // in range is kept when it is on screen (its root or any limb projects inside),
+                // or when off screen within the sneak distance (fSneakMaxDistance, outdoors x
+                // fSneakExteriorDistanceMult). Its line of sight is the parts' exposure
+                // (`vats_select`). Before, only a 55 degree cone around the view (2026-12-17).
                 let cos = to.dot(dir) / d;
-                if cos < 55f32.to_radians().cos() {
+                let on_screen = [Vec3::ZERO, Vec3::Z * radius, -Vec3::Z * radius, right * radius, -right * radius].iter().any(|o| {
+                    let c = view_proj * (at + *o).extend(1.0);
+                    c.w > 0.0 && c.x.abs() <= c.w && c.y.abs() <= c.w
+                });
+                if !on_screen && d > sneak_reach {
                     continue;
                 }
-                let order = if cycle { to.dot(right) / to.dot(dir).max(1.0) } else { -cos };
+                let order = if cycle { to.x.atan2(to.y).to_degrees().rem_euclid(360.0) } else { -cos };
                 out.push((i, order));
             }
         }
         out.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
         out.into_iter().map(|(i, _)| i).collect()
+    }
+
+    /// The target list with each target's heading from the eye, degrees clockwise.
+    fn vats_candidate_headings(&mut self) -> Vec<(usize, f32)> {
+        let dir = self.vats_search_dir;
+        let ids = self.vats_candidates(dir, true);
+        let Some(a) = self.actors.as_ref() else { return Vec::new() };
+        let a = a.borrow();
+        ids.into_iter().map(|i| {
+            let at = a.bounds(i).map_or(a.states[i].pos, |b| b.0);
+            let to = at - self.eye;
+            (i, to.x.atan2(to.y).to_degrees().rem_euclid(360.0))
+        }).collect()
     }
 
     fn vats_visible(&mut self, point: Vec3) -> bool {
@@ -9291,15 +9333,19 @@ impl World {
                     return 0;
                 }
                 if pressed & (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER) != 0 {
-                    let candidates = self.vats_candidates(self.vats_search_dir, true);
-                    if let Some(current) = candidates.iter().position(|&i| Some(i) == self.vats.target) {
-                        let n = candidates.len();
-                        let step = if pressed & SCE_CTRL_RTRIGGER != 0 { 1 } else { n - 1 };
-                        for offset in 1..n {
-                            if self.vats_select(candidates[(current + offset * step) % n]) {
+                    // The nearest target by heading on the button's side, no wrap-around
+                    // (`nvv_game::vats::next_target`, SelectNearestTarget @fnv 0x007f4c50).
+                    // A target that cannot be selected (no part in sight) is passed over.
+                    let mut list = self.vats_candidate_headings();
+                    if let Some(mut heading) = self.vats.target.and_then(|t| list.iter().find(|c| c.0 == t).map(|c| c.1)) {
+                        let right = pressed & SCE_CTRL_RTRIGGER != 0;
+                        while let Some(next) = nvv_game::vats::next_target(heading, &list, right) {
+                            if self.vats_select(next) {
                                 self.sound.player("vats_target", 1, 0.8);
                                 break;
                             }
+                            heading = list.iter().find(|c| c.0 == next).map_or(heading, |c| c.1);
+                            list.retain(|c| c.0 != next);
                         }
                     }
                 }
@@ -9356,12 +9402,28 @@ impl World {
         nvv_game::vats::ammo_attacks(self.gun.mag, self.gun.ammo_use, self.vats_attack_style())
     }
 
+    /// Queues an attack on `part`, its hit rolled now from the chance on its label
+    /// (VATSMenu::DoIdle @fnv 0x007ec810, decomp vatsmenu.cpp: a limb at 0 % cannot be
+    /// queued; `bSuccess` is rolled as the command is queued, see `nvv_game::vats::Mark`).
     fn vats_mark(&mut self, part: usize) {
         let attacks = self.vats_attack_slots();
-        match self.vats.mark(part, attacks) {
-            Ok(()) => self.sound.player("vats_part", 1, 0.8),
+        let Some(odds) = self.vats_aim.get(part).copied().flatten().filter(|o| o.for_mark(0) > 0.0) else { return };
+        let u = self.vats_u();
+        match self.vats.mark_rolled(part, attacks, odds, u) {
+            Ok(m) => {
+                crate::info!("V.A.T.S.: queued part {part} at {:.0} %, {}", m.chance, if m.hit { "hit" } else { "miss" });
+                self.sound.player("vats_part", 1, 0.8)
+            }
             Err(reason) => self.toast = Some((reason.message().to_string(), 1.2)),
         }
+    }
+
+    /// The next uniform 0..1 of V.A.T.S.'s own generator (kept apart from ordinary combat).
+    fn vats_u(&mut self) -> f32 {
+        self.vats_rng ^= self.vats_rng << 13;
+        self.vats_rng ^= self.vats_rng >> 17;
+        self.vats_rng ^= self.vats_rng << 5;
+        (self.vats_rng >> 8) as f32 / 16_777_216.0
     }
 
     /// A melee mark approaches through the same controller as manual movement.
@@ -10115,8 +10177,7 @@ impl World {
         self.sync_ammo();
         let spent = self.gun.last_shot_spent();
         self.sound.gun_with_silence(&self.gun.def, &nvv_game::weapon::GunEvent::Shot, self.gun.silenced);
-        let earlier = self.vats.earlier_attacks_at(index);
-        let (hit, chance) = self.vats_roll_mark(target, part, point, earlier, exposure);
+        let (hit, chance) = self.vats_play_mark(target, i, part, point, mark, exposure);
         // A weapon whose shot flies (dynamite, a grenade, the grenade rifle, a missile):
         // its projectile leaves for the part (beside it on a miss) and goes off where it
         // lands, as in the original's playback [NVForever vats-classic.md §8.2]. Before,
@@ -10168,13 +10229,14 @@ impl World {
         false
     }
 
-    fn vats_roll_mark(&mut self, target: u32, part: &nvv_game::vats::Part, point: Vec3, earlier: usize, exposure: f32) -> (bool, f32) {
-        let chance = self.vats_odds(target, part, point, fnv_game::vats::MODE_PLAYBACK, exposure).for_mark(earlier);
-        // Keep V.A.T.S. rolls independent of ordinary combat.
-        self.vats_rng ^= self.vats_rng << 13;
-        self.vats_rng ^= self.vats_rng >> 17;
-        self.vats_rng ^= self.vats_rng << 5;
-        let hit = fnv_combat::vats::rolled_hit(chance, (self.vats_rng >> 8) as f32 / 16_777_216.0);
+    /// A queued attack plays: the hit rolled when it was queued stands unless the target
+    /// is out of sight now (VATS::EvaluateCommand @fnv 0x009c8e00, decomp
+    /// fallout/ai/combat/vats.cpp: `bSuccess` cleared when `Actor_LineOfSight` to the target
+    /// fails). Before, the chance was worked out again here from the new distance and
+    /// cover and rolled again, so the label and the roll could differ (2026-12-17).
+    fn vats_play_mark(&mut self, target: u32, actor: usize, part: &nvv_game::vats::Part, point: Vec3, mark: nvv_game::vats::Mark, exposure: f32) -> (bool, f32) {
+        let hit = mark.hit && (exposure > 0.0 || self.vats_melee_centre(actor).is_some_and(|c| self.vats_visible(c)));
+        let chance = mark.chance;
         let part_condition = self.game.part_condition(target, &part.name);
         if let Some(g) = self.game.game_mut() {
             g.set_vats(fnv_game::vats::MODE_PLAYBACK, Some(fnv_game::vats::VatsShot {
@@ -10187,7 +10249,7 @@ impl World {
         (hit, chance)
     }
 
-    fn vats_melee_hit(&mut self, k: usize, mark: nvv_game::vats::Mark) {
+    fn vats_melee_hit(&mut self, _k: usize, mark: nvv_game::vats::Mark) {
         if self.gun.def.id != self.vats_weapon || self.body.swimming
             || !self.vats_melee_centre(mark.target).is_some_and(|p| self.vats_melee_in_reach(p))
         {
@@ -10200,9 +10262,8 @@ impl World {
         };
         let Some(part) = parts.get(mark.part) else { self.vats.refund_shot(); return };
         let Some(point) = vats_part_point(part, &bones) else { self.vats.refund_shot(); return };
-        let earlier = self.vats.marks.iter().take(k).filter(|&&m| m == mark).count();
         let exposure = f32::from(u8::from(self.vats_visible(point)));
-        let (hit, chance) = self.vats_roll_mark(target, part, point, earlier, exposure);
+        let (hit, chance) = self.vats_play_mark(target, mark.target, part, point, mark, exposure);
         if hit {
             self.combat.queue_vats_hit(mark.target, self.gun.def.damage, part, (self.gun.def.id, None), 1);
         }
@@ -10310,16 +10371,18 @@ impl World {
             let sy = ly;
             let marked = marks.iter().filter(|m| m.target == i && m.part == n).count();
             let odds = self.vats_aim.get(n).copied().flatten();
-            let chance = odds.map_or(0.0, |o| o.for_mark(marked));
+            // The next attack's chance, as it would be rolled, the label held to 95
+            // (SetMeterChance @fnv 0x007f0ea0).
+            let chance = odds.map_or(0, |o| o.label(self.vats.consecutive(i, n)));
             let sel_part = n == sel && aiming;
             let text = if !aiming {
                 format!("x{marked}")
             } else if odds.is_none() {
                 "--".to_string()
             } else if marked > 0 {
-                format!("{chance:.0}% x{marked}")
+                format!("{chance}% x{marked}")
             } else {
-                format!("{chance:.0}%")
+                format!("{chance}%")
             };
             // The selected part's box is fainter (its part is lit on the body) [observed:
             // the original's screenshots, NVForever vats-menu.md §4: alpha 215 of 255].

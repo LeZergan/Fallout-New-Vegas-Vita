@@ -103,21 +103,42 @@ pub struct Odds {
 }
 
 impl Odds {
-    pub fn for_mark(self, earlier: usize) -> f32 {
-        let clear_chance = (self.chance + self.repeat_bonus * earlier as f32).clamp(0.0, self.cap.max(0.0));
-        clear_chance * self.exposure.clamp(0.0, 1.0)
+    /// The chance rolled for an attack that follows `consecutive` attacks on the same part
+    /// of the same target, percent. VATSMenu::DoIdle (@fnv 0x007ec810, decomp
+    /// fallout/interface/menus/vatsmenu.cpp): the limb's capped chance (its on-screen share
+    /// already inside it), then with Concentrated Fire `iConcentratedFireBonus` x
+    /// `GetConsecutiveMatchCount()` added on top, uncapped. A limb at 0 % gets no bonus (it
+    /// cannot be queued at all).
+    pub fn for_mark(self, consecutive: usize) -> f32 {
+        let base = self.chance.clamp(0.0, self.cap.max(0.0)) * self.exposure.clamp(0.0, 1.0);
+        if base <= 0.0 {
+            return 0.0;
+        }
+        base + self.repeat_bonus * consecutive as f32
+    }
+
+    /// The label's whole percent: VATSMenu::SetMeterChance (@fnv 0x007f0ea0, decomp
+    /// vatsmenu.cpp) prints `max(0, min(int(chance + bonus), 95))`; the 95 is the label's
+    /// own, the roll is not held to it.
+    pub fn label(self, consecutive: usize) -> u32 {
+        (self.for_mark(consecutive) as i32).clamp(0, 95) as u32
     }
 }
 
 #[cfg(test)]
 #[test]
-fn cover_limits_the_odds_even_with_concentrated_fire() {
+fn cover_limits_the_odds_and_concentrated_fire_adds_after_the_cap() {
+    // SetMeterChance/DoIdle (@fnv 0x007f0ea0, 0x007ec810): the bonus is added after the
+    // chance's cap, the label alone stops at 95.
     let clear = Odds { chance: 80.0, repeat_bonus: 5.0, cap: 95.0, exposure: 1.0 };
     let partial = Odds { exposure: 0.4, ..clear };
     let hidden = Odds { exposure: 0.0, ..clear };
-    assert_eq!(partial.for_mark(1), 34.0);
-    assert_eq!(partial.for_mark(9), 38.0);
+    assert_eq!(partial.for_mark(1), 37.0);
+    assert_eq!(partial.for_mark(9), 77.0);
     assert_eq!(hidden.for_mark(9), 0.0);
+    assert_eq!(clear.for_mark(4), 100.0);
+    assert_eq!(clear.label(4), 95);
+    assert_eq!(Odds { chance: 120.0, ..clear }.label(0), 95);
 }
 
 /// The most AP: `fAVDActionPointsBase` + `fAVDActionPointsMult` × Agility (65 + 3 × A)
@@ -151,10 +172,24 @@ pub const AFTER_KILL: f32 = 2.0;
 pub const MARK_TIMEOUT: f32 = 6.0;
 pub const FIRING_SLACK: f32 = 12.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One queued attack. Whether it hits is rolled when it is queued, from the chance the
+/// player saw: VATSMenu::DoIdle (@fnv 0x007ec810, decomp vatsmenu.cpp) sets the command's
+/// `bSuccess` from the limb's chance plus the Concentrated Fire bonus at that moment; playback
+/// (VATS::EvaluateCommand @fnv 0x009c8e00, decomp fallout/ai/combat/vats.cpp) only turns a
+/// planned hit into a miss when the target is out of the shooter's line of sight.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mark {
     pub target: usize,
     pub part: usize,
+    pub hit: bool,
+    /// The chance the hit was rolled at, percent (the log, the scripts' context).
+    pub chance: f32,
+}
+
+impl Mark {
+    pub fn same_aim(&self, other: &Mark) -> bool {
+        self.target == other.target && self.part == other.part
+    }
 }
 
 /// How many whole attacks the loaded ammunition covers, including automatic bursts.
@@ -263,8 +298,9 @@ impl Vats {
         false
     }
 
-    /// Marks part `p` if the AP and the loaded ammo allow another attack.
-    pub fn mark(&mut self, p: usize, attacks: u32) -> Result<(), Refusal> {
+    /// Marks part `p` if the AP and the loaded ammo allow another attack, and rolls it
+    /// there with `odds` and the uniform `u` in 0..1 (see [`Mark`]). Returns the mark.
+    pub fn mark_rolled(&mut self, p: usize, attacks: u32, odds: Odds, u: f32) -> Result<Mark, Refusal> {
         if self.mode != Mode::Aiming || self.ap_left() + 0.001 < self.cost {
             return Err(Refusal::ActionPoints);
         }
@@ -272,18 +308,31 @@ impl Vats {
             return Err(Refusal::Rounds);
         }
         let Some(target) = self.target else { return Err(Refusal::ActionPoints) };
-        self.marks.push(Mark { target, part: p });
-        Ok(())
+        // GetConsecutiveMatchCount (@fnv 0x007ef930) once the new command is queued: the
+        // attacks on this same target and part right before it.
+        let chance = odds.for_mark(self.consecutive(target, p));
+        let hit = fnv_combat::vats::rolled_hit(chance, u);
+        let mark = Mark { target, part: p, hit, chance };
+        self.marks.push(mark);
+        Ok(mark)
+    }
+
+    #[cfg(test)]
+    fn mark(&mut self, p: usize, attacks: u32) -> Result<(), Refusal> {
+        self.mark_rolled(p, attacks, Odds { chance: 0.0, repeat_bonus: 0.0, cap: 95.0, exposure: 1.0 }, 0.5).map(|_| ())
+    }
+
+    /// How many attacks at the end of the queue are on `target`'s part `p` in a row: the
+    /// Concentrated Fire count the next such attack gets, and its label shows
+    /// (SetMeterChance @fnv 0x007f0ea0: `GetConsecutiveMatchCount() + 1` when the last queued
+    /// attack is on this part, else 0).
+    pub fn consecutive(&self, target: usize, p: usize) -> usize {
+        self.marks.iter().rev().take_while(|m| m.target == target && m.part == p).count()
     }
 
     /// AP reserved for an attack that could not be fired.
     pub fn refund_shot(&mut self) {
         self.ap = (self.ap + self.cost).min(self.max_ap);
-    }
-
-    pub fn earlier_attacks_at(&self, index: usize) -> usize {
-        let mark = self.marks[index];
-        self.marks[..index].iter().filter(|&&m| m == mark).count()
     }
 
     pub fn unmark(&mut self) {
@@ -361,6 +410,24 @@ impl Vats {
     }
 }
 
+/// The target LEFT or RIGHT moves to: VATSMenu::SelectNearestTarget (@fnv 0x007f4c50,
+/// decomp vatsmenu.cpp) takes, of the target list, the one whose heading from the player is
+/// the nearest to the current heading on that side, and none past it (no wrap-around: at the
+/// last target on a side the selection stays). Headings in degrees, clockwise (the game's
+/// `GetAngleBetweenPoints`). The original folds only differences over 180; both sides are
+/// folded here. Which shoulder button is which side: INFERRED (right = clockwise).
+pub fn next_target(heading: f32, candidates: &[(usize, f32)], right: bool) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for &(i, h) in candidates {
+        let d = (h - heading + 540.0).rem_euclid(360.0) - 180.0;
+        let side = if right { d } else { -d };
+        if side > 0.0 && best.is_none_or(|b| side < b.1) {
+            best = Some((i, side));
+        }
+    }
+    best.map(|b| b.0)
+}
+
 /// The most labels [`spread_labels`] sorts; more keep their places.
 pub const MAX_LABELS: usize = 16;
 
@@ -404,6 +471,18 @@ pub fn spread_labels(ys: &mut [f32], column: &[u8], which: u8, gap: f32, top: f3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shoulder_buttons_take_the_nearest_target_on_their_side_without_wrapping() {
+        // SelectNearestTarget (@fnv 0x007f4c50).
+        let list = [(1, 350.0), (2, 20.0), (3, 60.0), (4, 300.0)];
+        assert_eq!(next_target(0.0, &list, true), Some(2));
+        assert_eq!(next_target(20.0, &list, true), Some(3));
+        assert_eq!(next_target(60.0, &list, true), None, "no wrap past the last on the right");
+        assert_eq!(next_target(0.0, &list, false), Some(1));
+        assert_eq!(next_target(350.0, &list, false), Some(4));
+        assert_eq!(next_target(300.0, &list, false), None);
+    }
 
     #[test]
     fn labels_of_a_column_are_pushed_apart_and_kept_on_screen() {
@@ -485,11 +564,37 @@ mod tests {
     }
 
     #[test]
-    fn repeated_marks_receive_the_bonus_up_to_the_cap() {
+    fn repeated_marks_receive_the_bonus_and_only_the_label_stops_at_95() {
+        // DoIdle/SetMeterChance (@fnv 0x007ec810, 0x007f0ea0).
         let odds = Odds { chance: 80.0, repeat_bonus: 5.0, cap: 95.0, exposure: 1.0 };
         assert_eq!(odds.for_mark(0), 80.0);
         assert_eq!(odds.for_mark(1), 85.0);
-        assert_eq!(odds.for_mark(7), 95.0);
+        assert_eq!(odds.for_mark(7), 115.0);
+        assert_eq!(odds.label(7), 95);
+    }
+
+    #[test]
+    fn the_hit_is_rolled_when_queued_with_the_shown_chance_and_consecutive_bonus() {
+        // DoIdle (@fnv 0x007ec810): bSuccess = roll(chance + bonus x consecutive matches).
+        let odds = Odds { chance: 40.0, repeat_bonus: 10.0, cap: 95.0, exposure: 1.0 };
+        let mut v = Vats::new(10, Settings::default());
+        v.enter(2, 10.0);
+        assert_eq!(v.consecutive(2, 1), 0);
+        let a = v.mark_rolled(1, 99, odds, 0.39).unwrap();
+        assert!(a.hit && a.chance == 40.0);
+        assert_eq!(v.consecutive(2, 1), 1);
+        assert_eq!(odds.label(v.consecutive(2, 1)), 50, "the label shows the next attack's chance");
+        let b = v.mark_rolled(1, 99, odds, 0.49).unwrap();
+        assert!(b.hit && b.chance == 50.0);
+        let c = v.mark_rolled(0, 99, odds, 0.41).unwrap();
+        assert!(!c.hit && c.chance == 40.0, "another part breaks the run");
+        let d = v.mark_rolled(1, 99, odds, 0.39).unwrap();
+        assert!(d.hit && d.chance == 40.0, "the run restarts after the other part");
+        v.select_target(3);
+        assert_eq!(v.consecutive(3, 1), 0, "same part on another target is no match");
+        v.unmark();
+        assert_eq!(v.marks.len(), 3);
+        assert_eq!(v.marks[2], c, "unmarking keeps the earlier rolls");
     }
 
     #[test]
@@ -509,10 +614,10 @@ mod tests {
         for _ in 0..200 {
             if let Some((index, 0, p)) = v.update(0.05, 1.0) {
                 assert_eq!(v.target, Some(p.target));
-                shots.push((p.target, p.part, v.earlier_attacks_at(index)));
+                shots.push((p.target, p.part, index));
             }
         }
-        assert_eq!(shots, vec![(3, 0, 0), (3, 1, 0), (5, 0, 0), (3, 0, 1)]);
+        assert_eq!(shots, vec![(3, 0, 0), (3, 1, 1), (5, 0, 2), (3, 0, 3)]);
         assert_eq!(v.mode, Mode::Off);
     }
 
