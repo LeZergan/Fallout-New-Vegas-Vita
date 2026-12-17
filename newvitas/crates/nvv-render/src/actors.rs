@@ -157,6 +157,48 @@ struct SkelRt {
     accum: Option<usize>,
 }
 
+/// Backport of worker-prepared rigs (vita/nvv-game/src/cell_loader.rs,
+/// take_rig, and actor_anim.rs). Only the CPU data crosses threads. A cache miss
+/// in a streamed draw used to open, inflate and compose a skeleton on the GL thread.
+/// Two jobs including completed but uncollected results, shared across the world.
+struct RigReads {
+    pending: HashSet<String>,
+    tx: Sender<(String, Option<SkelRt>)>,
+    rx: Receiver<(String, Option<SkelRt>)>,
+}
+
+impl RigReads {
+    fn new() -> Self {
+        let (tx, rx) = channel();
+        Self { pending: HashSet::new(), tx, rx }
+    }
+
+    fn request(&mut self, dir: &Path, name: &str, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
+        if self.pending.len() >= 2 || self.pending.contains(name) {
+            return;
+        }
+        self.pending.insert(name.to_owned());
+        let (dir, name, tx) = (dir.to_owned(), name.to_owned(), self.tx.clone());
+        spawn(Box::new(move || {
+            let rig = read_rig(&dir, &name);
+            let _ = tx.send((name, rig));
+        }));
+    }
+
+    fn collect(&mut self, cache: &mut HashMap<String, Option<Rc<SkelRt>>>) {
+        while let Ok((name, rig)) = self.rx.try_recv() {
+            self.pending.remove(&name);
+            // Gameplay may already have loaded and adjusted the bind pose.
+            cache.entry(name).or_insert_with(|| rig.map(Rc::new));
+        }
+    }
+}
+
+fn read_rig(dir: &Path, name: &str) -> Option<SkelRt> {
+    let bytes = nvv_cooked::texpak::read_actor_file(dir, "skeletons", name)?;
+    Some(skel_rt(&SkeletonFile::from_bytes(&bytes).ok()?))
+}
+
 struct ModelRt {
     palette: Vec<usize>,
     batches: Vec<GpuPart>,
@@ -403,6 +445,7 @@ pub struct ActorSet {
     pub placed: Vec<Placed>,
     pub states: Vec<ActorState>,
     skeletons: HashMap<String, Option<Rc<SkelRt>>>,
+    rigs: RigReads,
     models: HashMap<String, Option<Rc<ModelRt>>>,
     anims: HashMap<String, Option<Rc<AnimRt>>>,
     programs: [(glow::Program, Uniforms); 2],
@@ -486,7 +529,43 @@ pub struct ActorSet {
     upload_ms_max: f32,
 }
 
+/// Distance first on the compact state array, then the much larger placement and
+/// hidden set. Drawing, background idles and eviction each query the current frame
+/// with different rules. Share scratch space only, never stale indices or opacity.
+/// The helpers never allocate. Input order matters for idle rolls and blending.
+#[allow(clippy::too_many_arguments)]
+fn scan_near(
+    placed: &[Placed], states: &[ActorState], hidden: &HashSet<usize>, place: Place,
+    eye: Vec3, distance: f32, scratch: &mut Vec<usize>, result: &mut Vec<usize>,
+    accept: impl Fn(usize) -> bool + Sync,
+) {
+    let starts = crate::par::even(placed.len(), NEAR_PIECE);
+    scratch.resize(placed.len(), 0);
+    let filled = crate::par::parts(scratch, &starts, |k, out| {
+        let mut n = 0;
+        for i in starts[k]..starts[k + 1] {
+            prefetch(states.get(i + PREFETCH_AHEAD));
+            if states[i].pos.distance(eye) < distance && placed[i].place == place && !hidden.contains(&i) && accept(i) {
+                out[n] = i;
+                n += 1;
+            }
+        }
+        n
+    });
+    result.clear();
+    for (&start, n) in starts.iter().zip(filled) {
+        result.extend_from_slice(&scratch[start..start + n]);
+    }
+}
+
 impl ActorSet {
+    /// Package idles include transparent actors but exclude the dead.
+    pub fn idle_candidates(&mut self, place: Place, eye: Vec3, distance: f32, result: &mut Vec<usize>) {
+        let states = &self.states;
+        scan_near(&self.placed, states, &self.hidden, place, eye, distance,
+            &mut self.near_buf, result, |i| !states[i].dead);
+    }
+
     /// Set a committed attack that animates the whole skeleton.
     /// Whether actor `actor` plays a whole-body clip over its own (`full_attack`).
     pub fn whole(&self, actor: usize) -> bool {
@@ -626,6 +705,7 @@ impl ActorSet {
             clip_tx,
             clip_rx,
             clips_pending: Default::default(),
+            rigs: RigReads::new(),
             upload_ms_max: 0.0,
         }))
     }
@@ -690,6 +770,7 @@ impl ActorSet {
             clip_tx,
             clip_rx,
             clips_pending: Default::default(),
+            rigs: RigReads::new(),
             upload_ms_max: 0.0,
         })
     }
@@ -751,11 +832,22 @@ impl ActorSet {
         true
     }
 
+    fn draw_rig(&mut self, name: &str, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) -> Option<Rc<SkelRt>> {
+        if self.sync {
+            return self.skeleton(name);
+        }
+        if let Some(rig) = self.skeletons.get(name) {
+            return rig.clone();
+        }
+        self.rigs.request(&self.dir, name, spawn);
+        None
+    }
+
     fn skeleton(&mut self, name: &str) -> Option<Rc<SkelRt>> {
         if let Some(s) = self.skeletons.get(name) {
             return s.clone();
         }
-        let s = self.read("skeletons", name).and_then(|b| SkeletonFile::from_bytes(&b).ok()).map(|f| Rc::new(skel_rt(&f)));
+        let s = read_rig(&self.dir, name).map(Rc::new);
         self.skeletons.insert(name.to_string(), s.clone());
         s
     }
@@ -1027,76 +1119,82 @@ impl ActorSet {
         if self.sync {
             return;
         }
-        let mut keep_models: HashSet<String> = HashSet::new();
-        let mut keep_anims: HashSet<String> = HashSet::new();
-        let keep_dist = 12_000.0;
-        for (i, p) in self.placed.iter().enumerate() {
-            let active_override = self.face.contains_key(&i) || self.cut.contains_key(&i);
-            let near = p.place == here && !self.hidden.contains(&i) && self.states[i].pos.distance(camera) < keep_dist;
-            if !near && !active_override {
-                continue;
-            }
-            keep_models.insert(p.model.clone());
+        // The old trim looked up face and cut twice per placed actor, even in a
+        // different world. Overrides are sparse and must survive at any distance.
+        let mut near = Vec::new();
+        scan_near(&self.placed, &self.states, &self.hidden, here, camera, 12_000.0,
+            &mut self.near_buf, &mut near, |_| true);
+        let mut keep_models: HashSet<&str> = HashSet::new();
+        let mut keep_anims: HashSet<&str> = HashSet::new();
+        let trim_anims = self.anims.len() > 96;
+        for i in near.into_iter().chain(self.face.keys().chain(self.cut.keys()).copied()) {
+            let Some(p) = self.placed.get(i) else { continue };
+            keep_models.insert(p.model.as_str());
             if let Some(l) = self.layers.get(&i) {
                 for m in &l.models {
-                    keep_models.insert(m.clone());
+                    keep_models.insert(m.as_str());
                 }
                 if let Some(b) = &l.body {
-                    keep_models.insert(b.clone());
+                    keep_models.insert(b.as_str());
                 }
                 if let Some(h) = &l.hands {
-                    keep_models.insert(h.clone());
+                    keep_models.insert(h.as_str());
                 }
             }
             if let Some(h) = self.held.get(&i) {
-                keep_models.insert(h.clone());
+                keep_models.insert(h.as_str());
             }
             if let Some(att) = self.attached.get(&i) {
                 for (m, _) in att {
-                    keep_models.insert(m.clone());
+                    keep_models.insert(m.as_str());
                 }
             }
             if let Some(cuts) = self.cut.get(&i) {
                 for m in cuts.keys() {
-                    keep_models.insert(m.clone());
+                    keep_models.insert(m.as_str());
                 }
             }
+            if !trim_anims { continue; }
             if let Some(a) = &p.anim {
-                keep_anims.insert(a.clone());
+                keep_anims.insert(a.as_str());
             }
             if let Some(a) = &p.run {
-                keep_anims.insert(a.clone());
+                keep_anims.insert(a.as_str());
             }
             if let Some(a) = &p.attack {
-                keep_anims.insert(a.clone());
+                keep_anims.insert(a.as_str());
             }
             if let Some(Some(w)) = self.walk.get(i) {
-                keep_anims.insert(w.clone());
+                keep_anims.insert(w.as_str());
             }
             if self.limping.contains_key(&i) {
-                let (walk, run) = self.moves(i);
-                keep_anims.extend(walk.into_iter().chain(run));
+                // The fallback walk was kept just above.
+                if let Some(hurt) = self.hurt.get(&p.skeleton) {
+                    keep_anims.extend(hurt.walk.as_deref());
+                    keep_anims.extend(hurt.run.as_deref());
+                }
             }
             if let Some(s) = self.sit.get(&p.skeleton) {
-                keep_anims.insert(s.clone());
+                keep_anims.insert(s.as_str());
             }
             if let Some((c, _)) = self.overlay.get(&i) {
-                keep_anims.insert(c.clone());
+                keep_anims.insert(c.as_str());
             }
             if let Some((c, _, _)) = self.idle_layer.get(&i) {
-                keep_anims.insert(c.clone());
+                keep_anims.insert(c.as_str());
             }
         }
         for o in self.objects.iter().chain(&self.loose) {
             if o.shown && o.place == here {
-                keep_models.insert(o.model.clone());
+                keep_models.insert(o.model.as_str());
             }
         }
         for o in &self.animated {
             if o.shown && o.place == here {
-                keep_models.insert(o.model.clone());
+                keep_models.insert(o.model.as_str());
+                if !trim_anims { continue; }
                 if let Some((c, _, _)) = &o.clip {
-                    keep_anims.insert(c.clone());
+                    keep_anims.insert(c.as_str());
                 }
             }
         }
@@ -1105,7 +1203,7 @@ impl ActorSet {
             .iter()
             .filter_map(|(name, opt)| {
                 let rc = opt.as_ref()?;
-                if rc.custom || keep_models.contains(name) || Rc::strong_count(rc) > 1 {
+                if rc.custom || keep_models.contains(name.as_str()) || Rc::strong_count(rc) > 1 {
                     return None;
                 }
                 Some(name.clone())
@@ -1118,8 +1216,8 @@ impl ActorSet {
                 }
             }
         }
-        if self.anims.len() > 96 {
-            self.anims.retain(|name, opt| opt.is_none() || keep_anims.contains(name));
+        if trim_anims {
+            self.anims.retain(|name, opt| opt.is_none() || keep_anims.contains(name.as_str()));
         }
     }
 
@@ -1429,6 +1527,7 @@ impl ActorSet {
 
     /// Uploads models the workers read, within the frame budget.
     fn collect(&mut self, r: &mut Renderer) {
+        self.rigs.collect(&mut self.skeletons);
         while let Ok((name, a)) = self.clip_rx.try_recv() {
             self.clips_pending.remove(&name);
             let a = a.map(|a| Rc::new(AnimRt { fps: a.fps.max(1.0), bones: a.bones.iter().map(|&b| b as usize).collect(), frames: a.frames }));
@@ -1508,29 +1607,10 @@ impl ActorSet {
         self.stats.triangles = 0;
         let dt = (seconds - self.last_seconds).clamp(0.0, 0.1);
         self.last_seconds = seconds;
-        // The distance first (the states lie packed, about 40 bytes each), then the place
-        // (in the placed record, about 200), then the two map lookups: in the other order
-        // every placed actor of the game cost the Vita two slow memory reads and two lookups
-        // a frame, 6 then 4 ms outdoors (2026-12-16). In parts on the frame's helpers, each
-        // writing its finds into its own part of a list sized here (nothing allocated off this
-        // thread), read back in order: the same set.
-        let (states, placed, hidden, opacity) = (&self.states, &self.placed, &self.hidden, &self.opacity);
-        let starts = crate::par::even(placed.len(), NEAR_PIECE);
-        let mut found = std::mem::take(&mut self.near_buf);
-        found.resize(placed.len(), 0);
-        let filled = crate::par::parts(&mut found, &starts, |k, out| {
-            let mut n = 0;
-            for i in starts[k]..starts[k + 1] {
-                prefetch(states.get(i + PREFETCH_AHEAD));
-                if states[i].pos.distance(camera) < ACTOR_DISTANCE && placed[i].place == place && !hidden.contains(&i) && opacity.get(&i).is_none_or(|&o| o > 0.0) {
-                    out[n] = i;
-                    n += 1;
-                }
-            }
-            n
-        });
-        let near: Vec<usize> = filled.iter().enumerate().flat_map(|(k, &n)| found[starts[k]..starts[k] + n].iter().copied()).collect();
-        self.near_buf = found;
+        let mut near = Vec::new();
+        let opacity = &self.opacity;
+        scan_near(&self.placed, &self.states, &self.hidden, place, camera, ACTOR_DISTANCE,
+            &mut self.near_buf, &mut near, |i| opacity.get(&i).is_none_or(|&o| o > 0.0));
         mark(2, &mut t);
         let objects: Vec<SwapObject> = self.objects.iter().filter(|o| o.shown && o.place == place && o.world.w_axis.truncate().distance(camera) < ACTOR_DISTANCE).cloned().collect();
         if near.is_empty() && objects.is_empty() && self.loose.is_empty() && self.animated.is_empty() {
@@ -1552,7 +1632,7 @@ impl ActorSet {
             let st = self.states[i];
             // Lit at the chest.
             let light = &crate::lamps::lit(room_light, &lamps, st.pos + Vec3::Z * 80.0 * p.scale);
-            let (Some(sk), Some(m)) = (self.skeleton(&p.skeleton), self.model(r, &p.model, spawn)) else { continue };
+            let (Some(sk), Some(m)) = (self.draw_rig(&p.skeleton, spawn), self.model(r, &p.model, spawn)) else { continue };
             // In layers: each layer's model (all in before it is drawn so), and the skins.
             let layered: Option<(Vec<Rc<ModelRt>>, [Option<usize>; 2], Vec<Option<[f32; 3]>>)> = self.layers.get(&i).cloned().and_then(|l| {
                 let ms: Vec<Option<Rc<ModelRt>>> = l.models.iter().map(|n| self.model(r, n, spawn)).collect();
@@ -1808,21 +1888,12 @@ impl ActorSet {
         mark(6, &mut t);
         // The objects that move in place: posed by their clip, within their distance.
         let animated = std::mem::take(&mut self.animated);
-        // Skeletons are read on this thread: a few a frame (twenty at once held the frame
-        // seconds on entering Goodsprings, 2026-11-30).
-        let mut reads = 0;
         for o in animated.iter().filter(|o| o.shown && o.place == place) {
             let d = o.world.w_axis.truncate().distance(camera);
             if d > ACTOR_DISTANCE {
                 continue;
             }
-            if !self.skeletons.contains_key(&o.skeleton) {
-                if reads >= 2 {
-                    continue;
-                }
-                reads += 1;
-            }
-            let (Some(sk), Some(m)) = (self.skeleton(&o.skeleton), self.model(r, &o.model, spawn)) else { continue };
+            let (Some(sk), Some(m)) = (self.draw_rig(&o.skeleton, spawn), self.model(r, &o.model, spawn)) else { continue };
             let rad = m.radius * o.world.x_axis.truncate().length();
             if (rad < SMALL_RADIUS && d > SMALL_DISTANCE) || (rad < BIG_RADIUS && d > LOOSE_DISTANCE) {
                 continue;
@@ -2717,6 +2788,48 @@ fn shine_of(dir: Option<&Path>, name: Option<&str>) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rig_reads_deduplicate_and_preserve_a_live_pose() {
+        let mut reads = RigReads::new();
+        let jobs = std::cell::RefCell::new(Vec::new());
+        for name in ["a", "a", "b", "c"] {
+            reads.request(Path::new("."), name, &|job| jobs.borrow_mut().push(job));
+        }
+        assert_eq!(jobs.borrow().len(), 2);
+        let live = Rc::new(skel_rt(&SkeletonFile::default()));
+        let mut cache = HashMap::from([("a".to_owned(), Some(live.clone()))]);
+        reads.tx.send(("b".to_owned(), None)).unwrap();
+        reads.tx.send(("a".to_owned(), Some(skel_rt(&SkeletonFile::default())))).unwrap();
+        reads.collect(&mut cache);
+        assert!(reads.pending.is_empty());
+        assert!(cache["b"].is_none());
+        assert!(Rc::ptr_eq(cache["a"].as_ref().unwrap(), &live));
+    }
+
+    #[test]
+    fn near_scan_matches_serial_filters_across_pieces_and_world_changes() {
+        let mut placed = fmt::read_placed("00000001 W00000001 0 0 0 0 0 0 1 s m - - - 30 6 0 0 Test");
+        placed.resize(NEAR_PIECE * 3 + 9, placed[0].clone());
+        let mut states = Vec::new();
+        let mut hidden = HashSet::new();
+        for (i, p) in placed.iter_mut().enumerate() {
+            if i % 7 == 0 { p.place = Place::Interior(7); }
+            if i % 11 == 0 { hidden.insert(i); }
+            states.push(ActorState { pos: Vec3::X * (i % 16) as f32, rot_z: 0.0, health: 1.0,
+                max_health: 1.0, clip: Clip::Idle, anim_t: 0.0, dead: i % 3 == 0, fall: 0.0 });
+        }
+        let (mut scratch, mut out) = (Vec::new(), vec![usize::MAX]);
+        for place in [Place::Exterior(1), Place::Interior(7), Place::Interior(99)] {
+            for idle in [true, false] {
+                scan_near(&placed, &states, &hidden, place, Vec3::ZERO, 10.0, &mut scratch, &mut out,
+                    |i| !idle || !states[i].dead);
+                let serial: Vec<_> = (0..placed.len()).filter(|&i| placed[i].place == place && !hidden.contains(&i)
+                    && (!idle || !states[i].dead) && states[i].pos.distance(Vec3::ZERO) < 10.0).collect();
+                assert_eq!(out, serial);
+            }
+        }
+    }
 
     #[test]
     fn crippled_legs_slow_an_actor() {

@@ -306,15 +306,13 @@ impl IdleDriver {
         self.life_in -= dt;
         if self.life_in <= 0.0 {
             self.life_in = LIFE_EVERY;
-            self.life_near = (0..actors.placed.len())
-                .filter(|&i| actors.placed[i].place == place && !actors.hidden.contains(&i) && !actors.states[i].dead && actors.states[i].pos.distance(eye) < PACKAGE_IDLE_DISTANCE)
-                .collect();
+            actors.idle_candidates(place, eye, PACKAGE_IDLE_DISTANCE, &mut self.life_near);
             let keep: HashSet<FormId> = self.life_near.iter().map(|&i| FormId(actors.placed[i].form_id)).collect();
             self.collections.retain(|a, _| keep.contains(a));
             self.fidget_check.retain(|a, _| keep.contains(a));
         }
-        let near = self.life_near.clone();
-        for i in near {
+        for k in 0..self.life_near.len() {
+            let i = self.life_near[k];
             let (Some(p), Some(st)) = (actors.placed.get(i), actors.states.get(i)) else { continue };
             let id = FormId(p.form_id);
             let seated = st.clip == Clip::Sit;
