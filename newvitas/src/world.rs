@@ -10578,11 +10578,11 @@ impl World {
             }
             None => false,
         };
-        // The sound with the first picture.
-        if let (true, Some(bytes)) = (intro.showing(), intro.audio.take()) {
-            intro.sound = self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner()).play_stream(bytes.into(), "ogg", 1.0, false).ok();
-        }
         if playing && pressed == 0 {
+            if let Some(track) = intro.take_soundtrack() {
+                let mut mixer = self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner());
+                intro.sound = Some(mixer.add_prepared(track, 1.0, false, nvv_audio::Volume::Effects));
+            }
             self.intro = Some(intro);
         } else {
             if pressed != 0 {
@@ -10867,7 +10867,7 @@ impl World {
         crate::info!("Main menu: open ({:.0} ms, theme {})", (crate::now_us() - t) as f32 / 1000.0, self.theme.is_some());
     }
 
-    /// Starts the intro film (`video/intro.mp4` + `intro.ogg`) if it is cooked and was not
+    /// Starts the intro film (`video/intro.nvj` + `intro.ogg`) if it is cooked and was not
     /// shown yet this run.
     fn play_intro(&mut self) {
         let dir = Path::new(config::cooked_dir());
@@ -10879,9 +10879,7 @@ impl World {
             self.intro_shown = true;
             return;
         }
-        if let Some(mut i) = crate::intro::Intro::start(&mut self.renderer, dir) {
-            // Its sound starts with its first picture (`intro_frame`).
-            i.audio = std::fs::read(dir.join("video").join("intro.ogg")).ok();
+        if let Some(i) = crate::intro::Intro::start(&mut self.renderer, dir) {
             self.intro = Some(i);
             self.intro_shown = true;
         }

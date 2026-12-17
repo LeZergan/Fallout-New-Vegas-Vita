@@ -10,9 +10,10 @@
 //! time has come, never early, so the pictures come at even intervals. A device that cannot
 //! decode 24 pictures a second is measured in the first moments and given an easier mode
 //! (pictures at half size, or every second or third picture); a film that keeps falling behind
-//! goes down a mode. The sound (the mixer's) keeps the time. Any button skips it.
+//! goes down a mode. The clock and soundtrack start on the first picture. Any button skips it.
 
-use nvv_game::jpeg::{Film, Image};
+use nvv_game::jpeg::{Film, Image, Playback};
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
@@ -31,12 +32,42 @@ const WORKERS: usize = 2;
 
 /// How many pictures (in strides) the threads may run ahead of the clock.
 const AHEAD: usize = 3;
+// The Vita took 115 ms per full frame. Calibrate using the four pictures
+// already decoded while opening Vorbis, before the presentation clock starts.
+const CALIBRATION: usize = AHEAD + 1;
 
 /// A picture decoded: its place in the film, and the milliseconds it took.
 struct Done {
     idx: usize,
     img: Image,
     ms: f32,
+}
+
+enum Decoded {
+    Picture(Done),
+    FirstFailed,
+    Soundtrack(Option<nvv_audio::Prepared>),
+}
+
+/// Read and open Vorbis on one movie worker while the other decodes pictures.
+/// Only adding the prepared stream needs the mixer lock on the first visible frame.
+fn prepare_audio(path: &Path, stop: &AtomicBool) -> Result<nvv_audio::Prepared, String> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len == 0 || len > LIMIT {
+        return Err(format!("invalid soundtrack size {len}"));
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len as usize).map_err(|e| e.to_string())?;
+    bytes.resize(len as usize, 0);
+    for chunk in bytes.chunks_mut(64 * 1024) {
+        if stop.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        file.read_exact(chunk).map_err(|e| e.to_string())?;
+    }
+    nvv_audio::Mixer::prepare_stream(bytes.into(), "ogg", 0.0)
 }
 
 /// What the main thread and the decoders share.
@@ -60,14 +91,12 @@ pub struct Intro {
     started: Instant,
     /// When the first picture showed (the sound starts with it).
     shown_at: Option<Instant>,
-    /// The picture now on show.
-    shown: Option<usize>,
+    playback: Playback<nvv_audio::Prepared>,
     pictures: u32,
-    /// The sound's id in the mixer, and the sound itself until the first picture shows.
+    /// The sound's id in the mixer.
     pub sound: Option<u32>,
-    pub audio: Option<Vec<u8>>,
     shared: Arc<Shared>,
-    rx: Receiver<Done>,
+    rx: Receiver<Decoded>,
     threads: Vec<std::thread::JoinHandle<()>>,
     /// Pictures decoded and not yet due.
     ready: Vec<Done>,
@@ -77,7 +106,7 @@ pub struct Intro {
     /// A second's account: frames drawn, those a picture was late for, decode times, upload times.
     window: (u32, u32, f32, u32, f32),
     window_at: Instant,
-    mode_at: Instant,
+    cadence: nvv_game::jpeg::Cadence,
     slowest_upload: f32,
     mode_changes: u32,
 }
@@ -104,11 +133,13 @@ impl Intro {
             r.textures.load_rgba(gl, "intro_frame", w as u32, h as u32, &vec![0u8; w * h * 4])?
         };
         let shared = Arc::new(Shared { stop: AtomicBool::new(false), next: AtomicUsize::new(0), due: AtomicUsize::new(0), mode: AtomicUsize::new(0) });
-        let (tx, rx) = sync_channel::<Done>(6);
+        let (tx, rx) = sync_channel::<Decoded>(6);
+        let mut first = Some(film);
         let mut threads = Vec::new();
         for k in 0..WORKERS {
-            // Each thread reads the file on its own.
-            let mut film = Film::open(&path).ok()?;
+            // Reuse the initial open. The other worker opens its own handle off the main thread.
+            let film = first.take();
+            let source = path.clone();
             let (sh, tx) = (shared.clone(), tx.clone());
             let t = std::thread::Builder::new()
                 .name(format!("nv_film{k}"))
@@ -118,10 +149,37 @@ impl Intro {
                     if !crate::cpu::pin_current_thread(if k == 0 { 1 } else { 3 }) {
                         crate::cpu::pin_current_thread(1 + k % 2);
                     }
+                    let mut film = if let Some(film) = film {
+                        let track = match prepare_audio(&source.with_extension("ogg"), &sh.stop) {
+                            Ok(track) => Some(track),
+                            Err(e) => {
+                                if sh.stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                crate::warn!("Intro: no sound ({e})");
+                                None
+                            }
+                        };
+                        if tx.send(Decoded::Soundtrack(track)).is_err() {
+                            return;
+                        }
+                        film
+                    } else {
+                        match Film::open(&source) {
+                            Ok(film) => film,
+                            Err(e) => {
+                                crate::warn!("Intro: single decoder ({e})");
+                                return;
+                            }
+                        }
+                    };
                     while !sh.stop.load(Ordering::Relaxed) {
                         let (half, stride) = MODES[sh.mode.load(Ordering::Relaxed).min(MODES.len() - 1)];
                         let (n, due) = (sh.next.load(Ordering::Relaxed), sh.due.load(Ordering::Relaxed));
-                        if n > due + AHEAD * stride {
+                        // At half resolution twelve pictures fit in the same RGBA
+                        // budget as three full ones. Absorb short card stalls.
+                        let ahead = if half { AHEAD * 4 } else { AHEAD };
+                        if n > due + ahead * stride {
                             std::thread::sleep(Duration::from_millis(2));
                             continue;
                         }
@@ -137,19 +195,32 @@ impl Intro {
                         let t = Instant::now();
                         match film.frame(idx, half) {
                             Ok(img) => {
-                                if tx.send(Done { idx, img, ms: t.elapsed().as_secs_f32() * 1000.0 }).is_err() {
+                                if tx.send(Decoded::Picture(Done { idx, img, ms: t.elapsed().as_secs_f32() * 1000.0 })).is_err() {
                                     break;
                                 }
                             }
-                            Err(e) => crate::warn!("Intro: picture {idx}: {e}"),
+                            Err(e) => {
+                                crate::warn!("Intro: picture {idx}: {e}");
+                                if idx == 0 && tx.send(Decoded::FirstFailed).is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
-                })
-                .ok()?;
-            threads.push(t);
+                });
+            match t {
+                Ok(t) => threads.push(t),
+                Err(e) => {
+                    crate::warn!("Intro: decoder {k} unavailable ({e})");
+                    if threads.is_empty() {
+                        r.textures.free(&r.gl, tex);
+                        return None;
+                    }
+                    break;
+                }
+            }
         }
-        drop(film);
-        crate::info!("Intro: playing {} ({w}x{h}, {frames} pictures at {fps:.0} a second, {:.0} s), {WORKERS} decoding threads", path.display(), frames as f32 / fps);
+        crate::info!("Intro: playing {} ({w}x{h}, {frames} pictures at {fps:.0} a second, {:.0} s), {} decoding threads", path.display(), frames as f32 / fps, threads.len());
         let now = Instant::now();
         Some(Intro {
             tex,
@@ -159,10 +230,9 @@ impl Intro {
             frames,
             started: now,
             shown_at: None,
-            shown: None,
+            playback: Playback::waiting(),
             pictures: 0,
             sound: None,
-            audio: None,
             shared,
             rx,
             threads,
@@ -171,7 +241,7 @@ impl Intro {
             calibrated: false,
             window: (0, 0, 0.0, 0, 0.0),
             window_at: now,
-            mode_at: now,
+            cadence: Default::default(),
             slowest_upload: 0.0,
             mode_changes: 0,
         })
@@ -189,7 +259,7 @@ impl Intro {
         }
         crate::info!("Intro: mode {} -> {m} ({} size, every {} picture of 24): {why}", self.mode(), if MODES[m].0 { "half" } else { "full" }, MODES[m].1);
         self.shared.mode.store(m, Ordering::Relaxed);
-        self.mode_at = Instant::now();
+        self.cadence = Default::default();
         self.mode_changes += 1;
     }
 
@@ -204,25 +274,37 @@ impl Intro {
         let due = (elapsed * self.fps) as usize;
         self.shared.due.store(due, Ordering::Relaxed);
         // What the threads finished.
-        while let Ok(d) = self.rx.try_recv() {
+        while let Ok(message) = self.rx.try_recv() {
+            let d = match message {
+                Decoded::Picture(d) => d,
+                Decoded::FirstFailed => {
+                    self.playback.first_picture_failed();
+                    continue;
+                }
+                Decoded::Soundtrack(track) => {
+                    self.playback.soundtrack(track);
+                    continue;
+                }
+            };
             self.window.2 += d.ms;
             self.window.3 += 1;
-            if self.calibration.len() < 8 && d.img.w == self.size.0 {
+            if self.calibration.len() < CALIBRATION && d.img.w == self.size.0 {
                 self.calibration.push(d.ms);
             }
             self.ready.push(d);
         }
         // The mode: measured on the first pictures (full size, every picture), by how long one takes
-        // for two threads to keep 24 a second (about 40 ms of work each).
-        if !self.calibrated && self.calibration.len() >= 8 {
+        // for the active threads to keep 24 a second.
+        if !self.calibrated && self.calibration.len() >= CALIBRATION {
             self.calibrated = true;
             let avg = self.calibration.iter().sum::<f32>() / self.calibration.len() as f32;
             crate::info!("Intro: a full-size picture takes {avg:.0} ms to decode");
-            // Two threads on their own cores keep 24 a second up to about 80 ms a picture; the
-            // film goes down a mode by itself if it then falls behind.
-            let m = if avg <= 70.0 {
+            // Reserve the same headroom as 70 ms at 24 fps with two workers.
+            let workers = self.threads.iter().filter(|t| !t.is_finished()).count();
+            let budget = 840.0 * workers as f32 / self.fps;
+            let m = if avg <= budget {
                 0
-            } else if avg <= 140.0 {
+            } else if avg <= budget * 2.0 {
                 1
             } else {
                 2
@@ -230,8 +312,7 @@ impl Intro {
             self.set_mode(m, &format!("measured {avg:.0} ms a picture"));
         }
         // The picture to show: the first one at the start; then the newest whose time has come.
-        let pick = if self.shown_at.is_none() { self.ready.iter().enumerate().min_by_key(|(_, d)| d.idx).map(|(i, _)| i) } else { self.ready.iter().enumerate().filter(|(_, d)| d.idx <= due).max_by_key(|(_, d)| d.idx).map(|(i, _)| i) };
-        if let Some(i) = pick.filter(|&i| self.shown.is_none_or(|s| self.ready[i].idx > s)) {
+        if let Some(i) = self.playback.pick(self.ready.iter().map(|d| d.idx), due) {
             let d = self.ready.swap_remove(i);
             let t = Instant::now();
             let (w, h) = (d.img.w, d.img.h);
@@ -245,28 +326,36 @@ impl Intro {
             self.uv = [0.0, 0.0, w as f32 / self.size.0 as f32, h as f32 / self.size.1 as f32];
             if self.shown_at.is_none() {
                 self.shown_at = Some(Instant::now());
+                self.window_at = Instant::now();
+                self.window = (0, 0, 0.0, 0, 0.0);
                 self.shared.due.store(0, Ordering::Relaxed);
                 crate::info!("Intro: first picture after {:.0} ms", self.started.elapsed().as_secs_f32() * 1000.0);
             }
-            self.shown = Some(d.idx);
+            self.playback.show(d.idx);
             self.pictures += 1;
         }
         // Pictures that are past are let go.
-        if let Some(s) = self.shown {
+        if let Some(s) = self.playback.shown() {
             self.ready.retain(|d| d.idx > s);
         }
         // A second's account; a film that keeps falling behind goes down a mode.
         if self.shown_at.is_some() {
             self.window.0 += 1;
-            let (stride, shown) = (MODES[self.mode()].1, self.shown.unwrap_or(0));
+            let (stride, shown) = (MODES[self.mode()].1, self.playback.shown().unwrap_or(0));
             if shown + 2 * stride < due {
                 self.window.1 += 1;
             }
             if self.window_at.elapsed().as_secs_f32() >= 1.0 {
                 let (frames, late, ms, n, up) = self.window;
                 crate::info!("Intro: {:.0} s: {frames} frames, {late} with the picture late; {n} pictures decoded at {:.0} ms; slowest upload {up:.1} ms; mode {}", elapsed, if n > 0 { ms / n as f32 } else { 0.0 }, self.mode());
-                if frames > 10 && late * 10 >= frames * 4 && self.mode_at.elapsed().as_secs_f32() > 2.5 {
-                    self.set_mode(self.mode() + 1, &format!("{late} of {frames} frames had the picture late"));
+                let mode = self.mode();
+                let workers = self.threads.iter().filter(|t| !t.is_finished()).count();
+                let next_stride = MODES[mode.saturating_sub(1)].1;
+                let budget = 700.0 * workers as f32 * next_stride as f32 / self.fps;
+                let headroom = n > 0 && ms < budget * n as f32;
+                if let Some(next) = self.cadence.adjust(mode, frames, late, headroom) {
+                    let why = if next < mode { "decode time recovered" } else { "two late windows" };
+                    self.set_mode(next, why);
                 }
                 self.window = (0, 0, 0.0, 0, 0.0);
                 self.window_at = Instant::now();
@@ -283,16 +372,18 @@ impl Intro {
         true
     }
 
-    /// Whether its first picture has shown (its sound starts with it).
-    pub fn showing(&self) -> bool {
-        self.shown_at.is_some()
+    /// Starts once, on the frame that actually shows the first picture.
+    pub fn take_soundtrack(&mut self) -> Option<nvv_audio::Prepared> {
+        let stream = self.playback.take_soundtrack()?;
+        crate::info!("Intro: starting prepared audio at picture {}", self.playback.shown().unwrap_or(0));
+        Some(stream)
     }
 
     /// Ends the film and lets its threads and GPU texture go.
     pub fn stop(mut self, r: &mut nvv_render::Renderer) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        // A thread may wait to hand over a picture: take them so it can end.
-        while self.rx.try_recv().is_ok() {}
+        // Disconnect even if a decoder is blocked on a full channel.
+        drop(self.rx);
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -304,7 +395,7 @@ impl Intro {
             self.frames as f32 / self.fps,
             self.pictures,
             if shown > 0.0 { self.pictures as f32 / shown } else { 0.0 },
-            self.mode(),
+            self.shared.mode.load(Ordering::Relaxed),
             self.mode_changes,
             self.slowest_upload
         );

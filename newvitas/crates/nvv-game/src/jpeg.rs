@@ -361,6 +361,9 @@ pub fn decode_sized(d: &[u8], half: bool) -> Result<Image, String> {
                 }
                 h = (usize::from(body[1]) << 8) | usize::from(body[2]);
                 w = (usize::from(body[3]) << 8) | usize::from(body[4]);
+                if w == 0 || h == 0 || w > 4096 || h > 4096 || w * h > 4 * 1024 * 1024 {
+                    return Err("JPEG dimensions outside the decoder budget".into());
+                }
                 let n = usize::from(body[5]);
                 if w == 0 || h == 0 || !(n == 1 || n == 3) || body.len() < 6 + 3 * n {
                     return Err("a picture size or component count not handled".into());
@@ -508,6 +511,88 @@ pub struct Film {
     index: Vec<(u32, u32)>,
 }
 
+/// One-second sampling windows. A single slow card read must not halve the
+/// picture rate for the rest of the film. Probe a faster cadence only when
+/// measured decode time leaves headroom for the extra pictures.
+#[derive(Default)]
+pub struct Cadence {
+    slow: u8,
+    spare: u8,
+}
+
+impl Cadence {
+    pub fn adjust(&mut self, mode: usize, frames: u32, late: u32, headroom: bool) -> Option<usize> {
+        let behind = frames > 10 && late * 10 >= frames * 4;
+        self.slow = if behind { self.slow.saturating_add(1) } else { 0 };
+        self.spare = if mode >= 2 && frames > 10 && late == 0 && headroom {
+            self.spare.saturating_add(1)
+        } else { 0 };
+        if self.slow >= 2 && mode < 3 {
+            *self = Self::default();
+            return Some(mode + 1);
+        }
+        if self.spare >= 4 {
+            *self = Self::default();
+            return Some(mode - 1);
+        }
+        None
+    }
+}
+
+/// Coordinates two independent picture decoders with one prepared audio stream.
+/// A pending stream is retained across redraws until the first picture is uploaded.
+pub struct Playback<T> {
+    sound_ready: bool,
+    sound: Option<T>,
+    first_failed: bool,
+    shown: Option<usize>,
+}
+
+impl<T> Playback<T> {
+    pub fn waiting() -> Self {
+        Self { sound_ready: false, sound: None, first_failed: false, shown: None }
+    }
+
+    /// None means silent playback (missing or unreadable soundtrack).
+    pub fn soundtrack(&mut self, sound: Option<T>) {
+        self.sound = sound;
+        self.sound_ready = true;
+    }
+
+    pub fn first_picture_failed(&mut self) {
+        self.first_failed = true;
+    }
+
+    /// Movie::Update (@fnv 0x00ec1060, decomp staging/blk_00ec0000_od.cpp)
+    /// waits for BinkWait before advancing. Decode completion order is not
+    /// presentation order. Return the slot of the newest picture already due.
+    pub fn pick(&self, ready: impl Iterator<Item = usize>, due: usize) -> Option<usize> {
+        if !self.sound_ready {
+            return None;
+        }
+        let slots = ready.enumerate();
+        let pick = match self.shown {
+            None if self.first_failed => slots.min_by_key(|&(_, idx)| idx),
+            None => slots.into_iter().find(|&(_, idx)| idx == 0),
+            Some(shown) => slots.filter(|&(_, idx)| idx > shown && idx <= due).max_by_key(|&(_, idx)| idx),
+        };
+        pick.map(|(slot, _)| slot)
+    }
+
+    pub fn show(&mut self, idx: usize) {
+        self.shown = Some(idx);
+    }
+
+    pub fn shown(&self) -> Option<usize> {
+        self.shown
+    }
+
+    pub fn take_soundtrack(&mut self) -> Option<T> {
+        self.shown?;
+        self.sound.take()
+    }
+}
+
 impl Film {
     pub fn open(path: &std::path::Path) -> Result<Film, String> {
         let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -518,7 +603,7 @@ impl Film {
         }
         let u = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
         let (w, h, fps, n) = (u(4) as usize, u(8) as usize, u(12) as f32 / 1000.0, u(16) as usize);
-        if w == 0 || h == 0 || fps <= 0.0 || n == 0 || n > 1_000_000 {
+        if w == 0 || h == 0 || w > 960 || h > 544 || fps <= 0.0 || fps > 60.0 || n == 0 || n > 36_000 {
             return Err("a film header that is no good".into());
         }
         let mut raw = vec![0u8; n * 8];
@@ -538,16 +623,75 @@ impl Film {
     /// Picture `i` decoded (`half`: at half its size each way, about a third of the work).
     pub fn frame(&mut self, i: usize, half: bool) -> Result<Image, String> {
         let &(off, len) = self.index.get(i).ok_or("a picture past the end")?;
+        if len == 0 || len > 1024 * 1024 {
+            return Err("invalid film picture size".into());
+        }
         let mut jpeg = vec![0u8; len as usize];
         self.file.seek(SeekFrom::Start(u64::from(off))).map_err(|e| e.to_string())?;
         self.file.read_exact(&mut jpeg).map_err(|e| e.to_string())?;
-        decode_sized(&jpeg, half)
+        let image = decode_sized(&jpeg, half)?;
+        let expected = if half { (self.w.div_ceil(2), self.h.div_ceil(2)) } else { (self.w, self.h) };
+        if (image.w, image.h) != expected {
+            return Err("film picture differs from its header".into());
+        }
+        Ok(image)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cadence_recovers_after_io_spikes_without_promoting_to_full_resolution() {
+        let mut c = Cadence::default();
+        // Film2 on the Vita: 16 late draws in the second window alone.
+        assert_eq!(c.adjust(1, 32, 0, false), None);
+        assert_eq!(c.adjust(1, 31, 16, false), None);
+        assert_eq!(c.adjust(1, 30, 0, true), None);
+        assert_eq!(c.adjust(1, 30, 15, false), None);
+        assert_eq!(c.adjust(1, 30, 15, false), Some(2));
+        for _ in 0..5 {
+            assert_eq!(c.adjust(2, 30, 0, false), None);
+        }
+        for _ in 0..3 {
+            assert_eq!(c.adjust(2, 30, 0, true), None);
+        }
+        assert_eq!(c.adjust(2, 30, 0, true), Some(1));
+        for _ in 0..5 {
+            assert_eq!(c.adjust(1, 30, 0, true), None);
+        }
+    }
+
+    #[test]
+    fn playback_keeps_sound_until_frame_zero_despite_reordered_workers() {
+        let mut p = Playback::waiting();
+        p.soundtrack(Some(7));
+        for ready in [&[][..], &[1], &[1, 3, 2]] {
+            assert_eq!(p.pick(ready.iter().copied(), 0), None);
+            assert_eq!(p.take_soundtrack(), None);
+        }
+        assert_eq!(p.pick([1, 3, 0, 2].into_iter(), 0), Some(2));
+        p.show(0);
+        assert_eq!(p.take_soundtrack(), Some(7));
+        assert_eq!(p.take_soundtrack(), None);
+        assert_eq!(p.pick([0, 1, 3].into_iter(), 0), None);
+        assert_eq!(p.pick([1, 4, 3, 2].into_iter(), 3), Some(2));
+        p.show(3);
+        assert_eq!(p.pick([0, 2, 1, 3, 5].into_iter(), 4), None);
+    }
+
+    #[test]
+    fn playback_allows_missing_sound_and_a_broken_first_picture() {
+        let mut p = Playback::<u32>::waiting();
+        assert_eq!(p.pick([0].into_iter(), 0), None);
+        p.soundtrack(None);
+        assert_eq!(p.pick([0].into_iter(), 0), Some(0));
+        p.first_picture_failed();
+        assert_eq!(p.pick([3, 1, 2].into_iter(), 0), Some(1));
+        p.show(1);
+        assert_eq!(p.take_soundtrack(), None);
+    }
 
     /// Peak signal to noise ratio between two RGBA pictures against an RGB reference.
     fn psnr(img: &Image, rgb: &[u8]) -> f64 {
