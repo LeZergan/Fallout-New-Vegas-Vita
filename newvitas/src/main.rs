@@ -238,6 +238,9 @@ fn main() {
     // a frame no longer waited, a 41 ms frame alternating 33/50 ms on screen instead of 50).
     let mut next_start = 0u64;
     let mut present_us = 0u64;
+    // The last frame's main-thread time, and how many late frames were named this window.
+    let mut last_cpu = 0u64;
+    let mut spikes_named = 0u32;
     let mut memory_due = false;
     loop {
         let early = if gfx::timer_pacing() { next_start.saturating_sub(now_us()) } else { 0 };
@@ -249,6 +252,14 @@ fn main() {
         next_start = start + config::FRAME_PERIOD_US;
         let interval = start - last_start;
         last_start = start;
+        // A late frame: name its parts (at most 30 a stats window, so a slow stretch does not
+        // flood the log writer).
+        if interval > 34_000 && frame > 2 && spikes_named < 30 {
+            if let Some(w) = world.as_ref() {
+                w.log_spike(interval, last_cpu, present_us);
+                spikes_named += 1;
+            }
+        }
 
         let mut pad = sys::SceCtrlData::default();
         unsafe { sys::sceCtrlPeekBufferPositive(0, &mut pad, 1) };
@@ -341,6 +352,7 @@ fn main() {
             memory_due = false;
         }
         let cpu = now_us() - start;
+        last_cpu = cpu;
         jobs::add_main_busy(cpu);
         #[cfg(feature = "devscript")]
         if let Some(s) = script.as_mut() {
@@ -355,6 +367,7 @@ fn main() {
         }
         if frame % config::STATS_EVERY_FRAMES == 0 {
             stats.flush();
+            spikes_named = 0;
         }
         if frame % 90 == 45 && world.is_some() {
             mem::balance();

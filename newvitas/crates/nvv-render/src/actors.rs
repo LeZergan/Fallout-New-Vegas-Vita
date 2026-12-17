@@ -414,7 +414,12 @@ pub struct ActorSet {
     /// The near scan's list, kept between frames (sized on the main thread, `par`).
     near_buf: Vec<usize>,
     /// The last pose of bodies beyond `SKIN_EVERY_FRAME_WITHIN`, for the frames they keep it.
-    pose_kept: HashMap<usize, Vec<Affine3A>>,
+    pose_kept: HashMap<usize, Rc<Vec<Affine3A>>>,
+    /// The bone palettes made from that kept pose, by model (its address): a frame that keeps
+    /// the pose draws with them as they were, instead of building them again (the user's
+    /// port: vita/nvv-game/src/gfx.rs `present_actor`/`retain_actor` and
+    /// src/actor_draw_cache.rs, an unchanged pose re-presented without new positions).
+    pal_kept: HashMap<usize, (Vec<usize>, Rc<Vec<Vec<f32>>>)>,
     /// Frames drawn (the LOD's stagger).
     lod_frame: u32,
     dir: PathBuf,
@@ -539,22 +544,25 @@ fn scan_near(
     eye: Vec3, distance: f32, scratch: &mut Vec<usize>, result: &mut Vec<usize>,
     accept: impl Fn(usize) -> bool + Sync,
 ) {
-    let starts = crate::par::even(placed.len(), NEAR_PIECE);
-    scratch.resize(placed.len(), 0);
-    let filled = crate::par::parts(scratch, &starts, |k, out| {
+    // Store one count beside each worker's indices. No temporary partition
+    // allocations or shared counters, and merge in original placement order.
+    scratch.resize(placed.len() + placed.len().div_ceil(NEAR_PIECE), 0);
+    crate::par::chunks_mut(scratch, NEAR_PIECE + 1, |k, chunk| {
+        let (count, out) = chunk.split_first_mut().unwrap();
         let mut n = 0;
-        for i in starts[k]..starts[k + 1] {
+        let start = k * NEAR_PIECE;
+        for i in start..start + out.len() {
             prefetch(states.get(i + PREFETCH_AHEAD));
             if states[i].pos.distance(eye) < distance && placed[i].place == place && !hidden.contains(&i) && accept(i) {
                 out[n] = i;
                 n += 1;
             }
         }
-        n
+        *count = n;
     });
     result.clear();
-    for (&start, n) in starts.iter().zip(filled) {
-        result.extend_from_slice(&scratch[start..start + n]);
+    for chunk in scratch.chunks(NEAR_PIECE + 1) {
+        result.extend_from_slice(&chunk[1..1 + chunk[0]]);
     }
 }
 
@@ -654,6 +662,7 @@ impl ActorSet {
             timed: true,
             near_buf: Vec::new(),
             pose_kept: HashMap::new(),
+            pal_kept: HashMap::new(),
             lod_frame: 0,
             dir: dir.to_path_buf(),
             lamps: crate::lamps::read(dir),
@@ -719,6 +728,7 @@ impl ActorSet {
             timed: false,
             near_buf: Vec::new(),
             pose_kept: HashMap::new(),
+            pal_kept: HashMap::new(),
             lod_frame: 0,
             dir: dir.to_path_buf(),
             lamps: HashMap::new(),
@@ -1587,6 +1597,7 @@ impl ActorSet {
             let now = std::time::Instant::now();
             if timed {
                 ACTOR_US[k].fetch_add((now - *t).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                FRAME_ACTOR_US[k].fetch_add((now - *t).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             *t = now;
         };
@@ -1626,6 +1637,7 @@ impl ActorSet {
         self.lod_frame = self.lod_frame.wrapping_add(1);
         // Poses kept only for those still near (in order: `near` rises).
         self.pose_kept.retain(|k, _| near.binary_search(k).is_ok());
+        self.pal_kept.retain(|k, _| near.binary_search(k).is_ok());
         for i in near {
             let t_one = std::time::Instant::now();
             let p = self.placed[i].clone();
@@ -1718,7 +1730,8 @@ impl ActorSet {
             let skip = away > ANIMATE_WITHIN || self.lod_frame.wrapping_add(i as u32) % if away > SKIN_EVERY_THIRD_BEYOND { 3 } else { 2 } != 0;
             let keep_pose = seconds > 0.0 && still && away > SKIN_EVERY_FRAME_WITHIN && skip;
             let kept = if keep_pose { self.pose_kept.get(&i).cloned() } else { None };
-            let world = match kept {
+            let reused = kept.is_some();
+            let world: Rc<Vec<Affine3A>> = match kept {
                 Some(world) => world,
                 None => {
                     let mut local = pose_locals(&sk, anim.as_deref(), base_t, over.as_ref().map(|(a, _, t)| (a.as_ref(), *t, whole)));
@@ -1768,24 +1781,39 @@ impl ActorSet {
                             nod_head(&sk, &mut world, n);
                         }
                     }
+                    let world = Rc::new(world);
                     if away > SKIN_EVERY_FRAME_WITHIN && seconds > 0.0 {
                         self.pose_kept.insert(i, world.clone());
                     } else {
                         self.pose_kept.remove(&i);
                     }
+                    // A new pose: the palettes made from the old one are of no use.
+                    self.pal_kept.remove(&i);
                     world
                 }
             };
             pose_us += t_pose.elapsed().as_micros() as u64;
-            let mut pal = Vec::with_capacity(m.palette.len() * 12);
-            for &b in &m.palette {
-                let k = world.get(b).copied().unwrap_or(Affine3A::IDENTITY) * sk.inv_bind_world.get(b).copied().unwrap_or(Affine3A::IDENTITY);
-                let mm = Mat4::from(k);
-                for row in 0..3 {
-                    let r4 = mm.row(row);
-                    pal.extend_from_slice(&[r4.x, r4.y, r4.z, r4.w]);
+            // The palettes of the models drawn (the layers', else the one model's): those made
+            // from this same kept pose for these same models when the pose is kept, else made
+            // now (and kept with the pose).
+            let drawn_models: Vec<usize> = match &layered {
+                Some((ms, ..)) => ms.iter().map(|lm| Rc::as_ptr(lm) as usize).collect(),
+                None => vec![Rc::as_ptr(&m) as usize],
+            };
+            let pals: Rc<Vec<Vec<f32>>> = match self.pal_kept.get(&i).filter(|(ids, _)| reused && *ids == drawn_models) {
+                Some((_, pals)) => pals.clone(),
+                None => {
+                    let pals: Vec<Vec<f32>> = match &layered {
+                        Some((ms, ..)) => ms.iter().map(|lm| bone_palette(&world, &sk, lm)).collect(),
+                        None => vec![bone_palette(&world, &sk, &m)],
+                    };
+                    let pals = Rc::new(pals);
+                    if self.pose_kept.get(&i).is_some_and(|k| Rc::ptr_eq(k, &world)) {
+                        self.pal_kept.insert(i, (drawn_models, pals.clone()));
+                    }
+                    pals
                 }
-            }
+            };
             if !drew_any {
                 unsafe { begin(r) };
                 drew_any = true;
@@ -1805,24 +1833,16 @@ impl ActorSet {
                 Some((ms, skins, tints)) => {
                     let names = self.layers.get(&i).map(|l| l.models.clone()).unwrap_or_default();
                     for (k, lm) in ms.iter().enumerate() {
-                        let mut lpal = Vec::with_capacity(lm.palette.len() * 12);
-                        for &b in &lm.palette {
-                            let km = world.get(b).copied().unwrap_or(Affine3A::IDENTITY) * sk.inv_bind_world.get(b).copied().unwrap_or(Affine3A::IDENTITY);
-                            let mm = Mat4::from(km);
-                            for row in 0..3 {
-                                let r4 = mm.row(row);
-                                lpal.extend_from_slice(&[r4.x, r4.y, r4.z, r4.w]);
-                            }
-                        }
+                        let lpal = &pals[k];
                         let f = if k == 0 { face } else { None };
                         let tint = tints.get(k).copied().flatten();
                         let cut_k = names.get(k).and_then(|n| cuts.and_then(|c| c.get(n)));
-                        self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, lm, &lpal, viewproj, &world_m, camera, light, over, &look(lm, tint), f, *skins, cut_k, level) };
+                        self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, lm, lpal, viewproj, &world_m, camera, light, over, &look(lm, tint), f, *skins, cut_k, level) };
                     }
                 }
                 None => {
                     let cut_m = cuts.and_then(|c| c.get(&p.model));
-                    self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &m, &pal, viewproj, &world_m, camera, light, over, &look(&m, None), face, [None; 2], cut_m, level) }
+                    self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &m, &pals[0], viewproj, &world_m, camera, light, over, &look(&m, None), face, [None; 2], cut_m, level) }
                 }
             }
             // A weapon in hand, at the skeleton's weapon node (not on the dead).
@@ -1845,6 +1865,8 @@ impl ActorSet {
         if timed {
             ACTOR_US[8].fetch_add(prep_us, std::sync::atomic::Ordering::Relaxed);
             ACTOR_US[9].fetch_add(pose_us, std::sync::atomic::Ordering::Relaxed);
+            FRAME_ACTOR_US[8].fetch_add(prep_us, std::sync::atomic::Ordering::Relaxed);
+            FRAME_ACTOR_US[9].fetch_add(pose_us, std::sync::atomic::Ordering::Relaxed);
         }
         mark(4, &mut t);
         let level_of = |m: &ModelRt, at: &Mat4| {
@@ -1886,7 +1908,9 @@ impl ActorSet {
         }
         self.loose = loose;
         mark(6, &mut t);
-        // The objects that move in place: posed by their clip, within their distance.
+        // The objects that move in place: posed by their clip, within their distance. (Posing
+        // them on the frame's helpers saved nothing: 1.07 against 1.12 ms a frame, and
+        // 4.1 ms with the helpers allocating, device 2026-12-17 b197/b198.)
         let animated = std::mem::take(&mut self.animated);
         for o in animated.iter().filter(|o| o.shown && o.place == place) {
             let d = o.world.w_axis.truncate().distance(camera);
@@ -2388,6 +2412,21 @@ struct SkinLook {
 /// [`draw_model`] with the wearer's skins (body, hands: texture ids) on a worn model's skin
 /// batches.
 #[allow(clippy::too_many_arguments)]
+/// A model's bone palette for a pose: three rows of each of its bones' skinning matrix (the
+/// pose's world transform times the bone's inverse bind), in the model's palette order.
+fn bone_palette(world: &[Affine3A], sk: &SkelRt, m: &ModelRt) -> Vec<f32> {
+    let mut pal = Vec::with_capacity(m.palette.len() * 12);
+    for &b in &m.palette {
+        let k = world.get(b).copied().unwrap_or(Affine3A::IDENTITY) * sk.inv_bind_world.get(b).copied().unwrap_or(Affine3A::IDENTITY);
+        let mm = Mat4::from(k);
+        for row in 0..3 {
+            let r4 = mm.row(row);
+            pal.extend_from_slice(&[r4.x, r4.y, r4.z, r4.w]);
+        }
+    }
+    pal
+}
+
 unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms); 2], m: &ModelRt, pal: &[f32], viewproj: &Mat4, world_m: &Mat4, camera: Vec3, light: &Lighting, tex_override: Option<glow::Texture>, look: &SkinLook, face: Option<&[(usize, GpuPart)]>, skins: [Option<usize>; 2], cut_set: Option<&CutSet>, level: usize) -> u64 {
     use glow::HasContext;
     let mut tris = 0;
@@ -2986,4 +3025,13 @@ pub fn prefetch<T>(at: Option<&T>) {
 
 pub const ACTOR_PARTS: [&str; 10] = ["shadows", "uploads", "near", "objects", "people", "swapped", "loose", "animated", "of the people: lookups and clips", "poses"];
 static ACTOR_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+/// The same parts for the last frame alone, to name what made one late frame late (the app's
+/// `SPIKE` line).
+pub const FRAME_ACTOR_PARTS: [&str; 10] = ["ac.shadows", "ac.uploads", "ac.near", "ac.objects", "ac.people", "ac.swapped", "ac.loose", "ac.animated", "ac.lookups", "ac.poses"];
+static FRAME_ACTOR_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// The last frame's people draw by part, microseconds ([`FRAME_ACTOR_PARTS`]), reset.
+pub fn take_frame_actor_parts() -> [u64; 10] {
+    std::array::from_fn(|k| FRAME_ACTOR_US[k].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
 static ACTOR_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

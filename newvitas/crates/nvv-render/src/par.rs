@@ -31,12 +31,13 @@ pub fn background_thread() {
     }
 }
 
-/// One job: `count` pieces, `run(i)` for each, claimed one at a time.
+/// One job. Claim short ranges for large scans, single pieces for uneven jobs.
 struct Job {
     /// The caller's closure, its lifetime erased: called only for a piece claimed below
     /// `count`, and [`for_each`] returns only once every claimed piece is done.
     run: *const (dyn Fn(usize) + Sync),
     count: usize,
+    grain: usize,
     next: AtomicUsize,
     done: AtomicUsize,
     panicked: AtomicBool,
@@ -90,40 +91,64 @@ pub fn helper_main() -> ! {
 
 /// Takes pieces of `job` until none is left.
 fn work(job: &Job) {
+    let mut completed = 0;
     loop {
-        let i = job.next.fetch_add(1, Ordering::Relaxed);
-        if i >= job.count {
-            return;
+        let first = job.next.fetch_add(job.grain, Ordering::Relaxed);
+        if first >= job.count {
+            break;
         }
-        // SAFETY: piece `i` was claimed below `count`, so the caller is still waiting in
-        // `for_each` and the closure is alive.
-        let run = unsafe { &*job.run };
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(i))).is_err() {
-            job.panicked.store(true, Ordering::Relaxed);
+        let end = first.saturating_add(job.grain).min(job.count);
+        for i in first..end {
+            // SAFETY: this participant has not published completion for the
+            // claimed range, so the caller still owns a live closure.
+            let run = unsafe { &*job.run };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(i))).is_err() {
+                job.panicked.store(true, Ordering::Relaxed);
+            }
         }
-        job.done.fetch_add(1, Ordering::Release);
+        completed += end - first;
+    }
+    // One release per participant instead of touching the shared completion
+    // counter on every piece. The caller acquires the entire release sequence.
+    if completed != 0 {
+        job.done.fetch_add(completed, Ordering::Release);
     }
 }
 
 /// Runs `f(i)` for every `i` in `0..count`, on the helpers and this thread, and returns once
 /// all are done. The order the pieces run in is not given.
 pub fn for_each(count: usize, f: &(dyn Fn(usize) + Sync)) {
-    let alone = count < 2 || helpers() == 0 || INSIDE.with(Cell::get) || SHARED.busy.swap(true, Ordering::Acquire);
+    let workers = helpers();
+    let alone = count < 2 || workers == 0 || count > usize::MAX / 2 || INSIDE.with(Cell::get) || SHARED.busy.swap(true, Ordering::Acquire);
     if alone {
+        // As on the helpers: every piece runs even when one panics, then the job panics,
+        // so a job does the same work whichever path takes it.
+        let mut failed = false;
         for i in 0..count {
-            f(i);
+            failed |= std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(i))).is_err();
+        }
+        if failed {
+            panic!("par: a piece of a frame job panicked");
         }
         return;
     }
     // SAFETY: only the lifetime is erased; this function does not return while a claimed
     // piece runs (it waits for `done` to reach `count`), and pieces claimed later are none.
     let run: *const (dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) };
-    let job = Arc::new(Job { run, count, next: AtomicUsize::new(0), done: AtomicUsize::new(0), panicked: AtomicBool::new(false) });
-    {
+    let grain = (count / (16 * (workers + 1))).clamp(1, 8);
+    let job = {
         let mut g = SHARED.slot.lock().unwrap_or_else(|p| p.into_inner());
-        g.0 += 1;
-        g.1 = Some(job.clone());
-    }
+        g.0 = g.0.wrapping_add(1);
+        let fresh = Job { run, count, grain, next: AtomicUsize::new(0), done: AtomicUsize::new(0), panicked: AtomicBool::new(false) };
+        // The old record is exhausted. A delayed helper can still have an
+        // Arc to it. Never reset its cursor until ownership is exclusive.
+        if let Some(slot) = g.1.as_mut().and_then(Arc::get_mut) {
+            *slot = fresh;
+        } else {
+            g.1 = Some(Arc::new(fresh));
+        }
+        g.1.as_ref().unwrap().clone()
+    };
     SHARED.wake.notify_all();
     INSIDE.with(|c| c.set(true));
     work(&job);
@@ -131,18 +156,44 @@ pub fn for_each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     // The pieces the helpers took: short, so waited out spinning, then yielding.
     let mut spins = 0u32;
     while job.done.load(Ordering::Acquire) < count {
-        spins += 1;
+        spins = spins.saturating_add(1);
         if spins < 2000 {
             std::hint::spin_loop();
         } else {
             std::thread::yield_now();
         }
     }
-    SHARED.slot.lock().unwrap_or_else(|p| p.into_inner()).1 = None;
+    // The slot may retain an exhausted record. A late helper observes next
+    // >= count and cannot dereference run. Drop our Arc before another caller
+    // checks for exclusive ownership.
+    let failed = job.panicked.load(Ordering::Relaxed);
+    drop(job);
     SHARED.busy.store(false, Ordering::Release);
-    if job.panicked.load(Ordering::Relaxed) {
+    if failed {
         panic!("par: a piece of a frame job panicked");
     }
+}
+
+/// Fixed-width work with no boundary or result vectors. Keep the final
+/// short chunk. A nested dispatch takes the ordinary safe serial path.
+pub fn chunks_mut<T: Send>(buf: &mut [T], width: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    assert!(width != 0);
+    let len = buf.len();
+    if len <= width || helpers() == 0 || INSIDE.with(Cell::get) {
+        for (k, part) in buf.chunks_mut(width).enumerate() {
+            f(k, part);
+        }
+        return;
+    }
+    let base = SendPtr(buf.as_mut_ptr());
+    for_each(len.div_ceil(width), &|k| {
+        let base = &base;
+        let start = k * width;
+        // SAFETY: each k is exclusive and start < len. No borrow survives
+        // the dispatch. As with parts(), the input is borrowed throughout.
+        let part = unsafe { std::slice::from_raw_parts_mut(base.0.add(start), width.min(len - start)) };
+        f(k, part);
+    });
 }
 
 /// Runs `f(k, part)` for every part `k` of `buf`, part `k` being `buf[starts[k]..starts[k + 1]]`
@@ -166,7 +217,7 @@ pub fn parts<T: Send>(buf: &mut [T], starts: &[usize], f: impl Fn(usize, &mut [T
 }
 
 struct SendPtr<T>(*mut T);
-// SAFETY: used only by `parts`, whose pieces touch disjoint parts of a `Send` buffer.
+// SAFETY: parts and chunks_mut touch only disjoint ranges of a Send buffer.
 unsafe impl<T: Send> Sync for SendPtr<T> {}
 
 /// The starts of `0..len` in parts of `piece` (the last shorter), for [`parts`].
@@ -192,6 +243,38 @@ mod tests {
                 std::thread::yield_now();
             }
         });
+    }
+
+    #[test]
+    fn fixed_chunks_cover_partial_tails_and_nested_mutation_in_order() {
+        start_helpers();
+        for width in [1, 2, 32, 48, 513, 1152, usize::MAX] {
+            for n in [0, 1, 7, 31, 32, 33, 384, 512, 513, 1026, 4103] {
+                let mut data = vec![0usize; n];
+                chunks_mut(&mut data, width, |k, chunk| {
+                    chunks_mut(chunk, 3, |j, inner| {
+                        for (i, dst) in inner.iter_mut().enumerate() {
+                            *dst += 1 + k * width + j * 3 + i;
+                        }
+                    });
+                });
+                assert!(data.iter().enumerate().all(|(i, v)| *v == i + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn panic_finishes_claimed_ranges_and_next_job_can_run() {
+        start_helpers();
+        let hits: Vec<_> = (0..4099).map(|_| AtomicU32::new(0)).collect();
+        let bad = std::panic::catch_unwind(|| for_each(hits.len(), &|i| {
+            hits[i].fetch_add(1, Ordering::Relaxed);
+            assert_ne!(i, 333);
+        }));
+        assert!(bad.is_err());
+        assert!(hits.iter().all(|x| x.load(Ordering::Relaxed) == 1));
+        for_each(hits.len(), &|i| { hits[i].fetch_add(1, Ordering::Relaxed); });
+        assert!(hits.iter().all(|x| x.load(Ordering::Relaxed) == 2));
     }
 
     /// `f(i)` for every `i`, each into its own entry, through `parts`.

@@ -63,6 +63,7 @@ pub fn init(dir: &str, path: &str) {
         crate::cpu::background();
         // Ends when every sender is dropped (shutdown), after writing what is queued.
         for line in rx {
+            platform_print(&line);
             if let Some(f) = FILE.lock().unwrap().as_mut() {
                 let _ = f.write_all(line.as_bytes());
             }
@@ -113,15 +114,21 @@ fn heap_mib() -> f32 {
 pub fn write(tag: Tag, msg: std::fmt::Arguments<'_>) {
     let seconds = crate::now_us() as f64 / 1e6;
     let line = format!("{seconds:9.3} {} {msg}\n", tag.text());
-    platform_print(&line);
     if SYNC.load(Ordering::Relaxed) {
+        platform_print(&line);
         if let Some(f) = FILE.lock().unwrap().as_mut() {
             let _ = f.write_all(line.as_bytes());
         }
         return;
     }
-    if let Some(tx) = TX.lock().unwrap().as_ref() {
-        let _ = tx.send(line);
+    // The debug console's copy is printed by the writer thread too: sceClibPrintf waits for
+    // the console when one listens (VitaLab's USB link), and the logging thread is often the
+    // main thread.
+    match TX.lock().unwrap().as_ref() {
+        Some(tx) => {
+            let _ = tx.send(line);
+        }
+        None => platform_print(&line),
     }
 }
 

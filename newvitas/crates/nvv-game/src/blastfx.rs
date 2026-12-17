@@ -111,8 +111,7 @@ impl Player {
             // allocates nothing there), those whose life ended then dropped here in order. The
             // same arithmetic for every particle kept (1.4 ms a frame for Goodsprings' smoke on
             // the Vita's main thread, 2026-12-16).
-            let starts = nvv_render::par::even(self.particles.len(), 48);
-            nvv_render::par::parts(&mut self.particles, &starts, |_, part| {
+            nvv_render::par::chunks_mut(&mut self.particles, 48, |_, part| {
                 for p in part.iter_mut() {
                     p.age += STEP;
                     if p.age >= p.life { continue; }
@@ -121,7 +120,6 @@ impl Player {
                     p.at += p.velocity * STEP;
                     p.angle += p.spin * STEP;
                 }
-                part.len()
             });
             self.particles.retain(|p| p.age < p.life);
             // Each emitter's living particles, in one pass over them (it was a pass for every

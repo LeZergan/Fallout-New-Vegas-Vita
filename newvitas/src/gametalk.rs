@@ -9,6 +9,19 @@
 use crate::gamelayer::GameLayer;
 use fnv_sim::FormId;
 use std::collections::HashMap;
+
+/// A greeting check under way ([`GameLayer::can_talk_step`]).
+pub struct TalkScan {
+    pub actor: u32,
+    lines: Option<Vec<FormId>>,
+    next: usize,
+}
+
+impl TalkScan {
+    pub fn new(actor: u32) -> TalkScan {
+        TalkScan { actor, lines: None, next: 0 }
+    }
+}
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -357,6 +370,33 @@ impl GameLayer {
     pub fn can_talk(&mut self, actor: u32) -> bool {
         let GameLayer::Running(g, ..) = self else { return false };
         g.dialogue.is_none() && !g.is_dead(FormId(actor)) && g.has_greeting(FormId(actor)) && !g.is_talking(FormId(actor))
+    }
+
+    /// [`Self::can_talk`] in slices: the greeting topic's lines asked in NVForever's order
+    /// (its `Game::has_greeting`: `lines_tried` of the GREETING topic, `can_say` by the
+    /// actor to the player, the first that can be said answers) for at most `budget_us`
+    /// a call. None while lines are left; asking one NPC ran 90-110 ms in one frame on the
+    /// Vita (device log 2026-12-17 o195, Doc Mitchell every 4 s).
+    pub fn can_talk_step(&mut self, scan: &mut TalkScan, budget_us: u64) -> Option<bool> {
+        let GameLayer::Running(g, ..) = self else { return Some(false) };
+        let actor = FormId(scan.actor);
+        if g.dialogue.is_some() || g.is_dead(actor) || g.is_talking(actor) {
+            return Some(false);
+        }
+        let Some(topic) = g.data.greeting else { return Some(false) };
+        let lines = scan.lines.get_or_insert_with(|| g.data.lines_tried(topic));
+        let t0 = crate::now_us();
+        while scan.next < lines.len() {
+            let line = lines[scan.next];
+            scan.next += 1;
+            if g.can_say(actor, Some(FormId::PLAYER_REF), line) {
+                return Some(true);
+            }
+            if crate::now_us() - t0 >= budget_us {
+                return None;
+            }
+        }
+        Some(false)
     }
 
     /// The player starts talking to `actor`. Ok(true): a conversation opened; Ok(false): the

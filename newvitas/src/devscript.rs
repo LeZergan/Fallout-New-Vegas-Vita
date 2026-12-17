@@ -173,6 +173,12 @@ impl Script {
                 }
                 true
             }
+            "radio" => {
+                if let Some(w) = world {
+                    w.dev_radio_off();
+                }
+                true
+            }
             "shot" => {
                 if t <= dt {
                     self.shot = words.get(1).map(|n| (n.clone(), 8));
@@ -235,16 +241,18 @@ impl Script {
     /// The frame is drawn and not shown yet: the picture asked for is read off it.
     pub fn drawn(&mut self) {
         let Some((name, left)) = self.shot.take() else { return };
+        // Read back on the last frame only: each read waits for the GPU and made the frames
+        // before a shot 60-75 ms (device log 2026-12-17 o191).
+        if left > 0 {
+            self.shot = Some((name, left - 1));
+            return;
+        }
         let (w, h) = crate::gfx::screen_size();
         let mut px = vec![0u8; w as usize * h as usize * 4];
         extern "C" {
             fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, out: *mut u8);
         }
         unsafe { glReadPixels(0, 0, w as i32, h as i32, 0x1908, 0x1401, px.as_mut_ptr()) }; // GL_RGBA, GL_UNSIGNED_BYTE
-        if left > 0 {
-            self.shot = Some((name, left - 1));
-            return;
-        }
         let mut head = [0u8; 18];
         head[2] = 2;
         head[12..14].copy_from_slice(&w.to_le_bytes());

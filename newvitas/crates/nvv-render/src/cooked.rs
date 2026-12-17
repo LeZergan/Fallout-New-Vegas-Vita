@@ -990,6 +990,15 @@ pub struct Environment<'a> {
 /// 2026-12-16): microseconds by part since [`take_draw_parts`], and the frames counted.
 pub const DRAW_PARTS: [&str; 12] = ["setup", "objects", "terrain", "lod objects", "lod terrain", "horizon", "cutout", "sky", "layers", "actors", "water", "blended"];
 static PARTS_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+/// The same parts for the last frame alone, with the packed GL calls' share of the whole draw,
+/// to name what made one late frame late (the app's `SPIKE` line).
+pub const FRAME_DRAW_PARTS: [&str; 13] = ["dw.setup", "dw.objects", "dw.terrain", "dw.lodobj", "dw.lodterr", "dw.horizon", "dw.cutout", "dw.sky", "dw.layers", "dw.actors", "dw.water", "dw.blended", "dw.gl"];
+static FRAME_US: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+
+/// The last frame's world draw by part, microseconds ([`FRAME_DRAW_PARTS`]), reset.
+pub fn take_frame_draw() -> [u64; 13] {
+    std::array::from_fn(|k| FRAME_US[k].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
 static PARTS_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static PARTS_DRAWS: [std::sync::atomic::AtomicU32; 12] = [const { std::sync::atomic::AtomicU32::new(0) }; 12];
 static PARTS_GL: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
@@ -1132,9 +1141,11 @@ pub fn draw_world(
     let mut mark = |k: usize, draws: u32| {
         let now = std::time::Instant::now();
         PARTS_US[k].fetch_add((now - t).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        FRAME_US[k].fetch_add((now - t).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         PARTS_DRAWS[k].fetch_add(draws.saturating_sub(drawn), std::sync::atomic::Ordering::Relaxed);
         let gl_now = crate::packed::GL_US.load(std::sync::atomic::Ordering::Relaxed);
         PARTS_GL[k].fetch_add(gl_now.saturating_sub(gl_was), std::sync::atomic::Ordering::Relaxed);
+        FRAME_US[12].fetch_add(gl_now.saturating_sub(gl_was), std::sync::atomic::Ordering::Relaxed);
         (t, drawn, gl_was) = (now, draws, gl_now);
     };
     PARTS_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

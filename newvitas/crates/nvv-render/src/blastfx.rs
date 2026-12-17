@@ -108,14 +108,12 @@ impl Billboards {
     /// main thread 2.3 ms a frame worked out on it alone (2026-12-16).
     pub fn draw_par(&mut self, r: &mut Renderer, viewproj: &Mat4, focal: f32, most_pixels: f32, count: usize, make: impl Fn(usize) -> Option<Sprite> + Sync) {
         const PIECE: usize = 32;
-        self.slots.clear();
+        // Each live slot is overwritten by its worker, including culled sprites.
         self.slots.resize(count, None);
-        let starts = crate::par::even(count, PIECE);
-        crate::par::parts(&mut self.slots, &starts, |k, part| {
+        crate::par::chunks_mut(&mut self.slots, PIECE, |k, part| {
             for (j, slot) in part.iter_mut().enumerate() {
                 *slot = make(k * PIECE + j).and_then(|s| project(viewproj, focal, s));
             }
-            part.len()
         });
         self.projected.clear();
         self.projected.extend(self.slots.iter().flatten().copied());
@@ -151,16 +149,13 @@ impl Billboards {
             }
         }
         const FLOATS: usize = 36;
-        self.verts.clear();
         self.verts.resize(self.projected.len() * FLOATS, 0.0);
         if par {
             let projected = &self.projected;
-            let starts: Vec<usize> = crate::par::even(projected.len(), 32).into_iter().map(|s| s * FLOATS).collect();
-            crate::par::parts(&mut self.verts, &starts, |k, part| {
+            crate::par::chunks_mut(&mut self.verts, 32 * FLOATS, |k, part| {
                 for (j, out) in part.chunks_exact_mut(FLOATS).enumerate() {
                     corners(&projected[k * 32 + j], out);
                 }
-                part.len()
             });
         } else {
             for (p, out) in self.projected.iter().zip(self.verts.chunks_exact_mut(FLOATS)) {

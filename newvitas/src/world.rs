@@ -98,6 +98,9 @@ struct MapTouch {
     moved: f32,
 }
 
+/// How many timed parts of one frame `World::log_spike` can name.
+const FRAME_PARTS: usize = 160;
+
 pub struct World {
     renderer: Renderer,
     /// How much of the far world is drawn.
@@ -173,6 +176,8 @@ pub struct World {
     /// now, as last asked (with the time asked).
     everyone: std::collections::HashSet<u32>,
     talk_ok: std::collections::HashMap<u32, (bool, f32)>,
+    /// A greeting check spread over frames (`talk_ok_now`).
+    talk_scan: Option<crate::gametalk::TalkScan>,
     /// The subtitle up (a line said outside a conversation): speaker's name, text, its key.
     subtitle: Option<(String, String, u64)>,
     /// NVForever's AI walking the actors of the loaded area (phase 4), each actor's index
@@ -214,6 +219,16 @@ pub struct World {
     /// A new game waiting for the opening to put the player in Doc Mitchell's house: the
     /// loading screen stays up meanwhile (since when).
     opening_wait: Option<std::time::Instant>,
+    /// Loading-screen frames drawn in a row (0 when none): the game's start waits for one,
+    /// so its long first frame sits behind the loading screen, not behind the menu or the
+    /// intro's last picture.
+    loading_frames: u32,
+    /// The end of the frame's last timed part, and its longest untimed stretch (µs, ms):
+    /// for a late frame's line (`log_spike`).
+    last_note_us: u64,
+    worst_gap: (&'static str, f32),
+    /// Frames the game's start has waited for that loading screen (it goes ahead after 45).
+    begin_wait: u32,
     /// The intro film playing (New Game).
     intro: Option<crate::intro::Intro>,
     credits: Option<nvv_game::credits::Credits>,
@@ -905,6 +920,9 @@ pub struct World {
     progress: nvv_game::xp::Progress,
     /// Longest main-thread time of each system since the last report (ms).
     prof: Vec<(&'static str, f32, f32, u32)>,
+    /// This frame's own timed parts (ms), kept to name what made a late frame late
+    /// (`log_spike`); filled only up to its capacity, so recording allocates nothing.
+    frame_parts: Vec<(&'static str, f32)>,
     /// This frame's noted time so far (ms), for the untracked rest.
     noted_ms: f32,
     /// Seconds to the next look for map markers nearby.
@@ -964,9 +982,33 @@ impl World {
     }
 
     fn note(&mut self, name: &'static str, start: u64) {
-        let ms = (crate::now_us() - start) as f32 / 1000.0;
+        self.note_span(name, start, crate::now_us());
+    }
+
+    /// As [`Self::note`], for a part that ended before now.
+    fn note_span(&mut self, name: &'static str, start: u64, end: u64) {
+        // The longest stretch of the frame no part covers, named by the part after it.
+        if start > self.last_note_us {
+            let gap = (start - self.last_note_us) as f32 / 1000.0;
+            if gap > self.worst_gap.1 {
+                self.worst_gap = (name, gap);
+            }
+        }
+        self.last_note_us = self.last_note_us.max(end);
+        let ms = end.saturating_sub(start) as f32 / 1000.0;
         self.noted_ms += ms;
         self.record(name, ms);
+    }
+
+    /// The draw's own parts this frame (the world's, the actors'), for a late frame's line
+    /// only (`log_spike`).
+    fn take_draw_parts(&mut self) {
+        let actor_parts = nvv_render::actors::FRAME_ACTOR_PARTS.iter().zip(nvv_render::actors::take_frame_actor_parts());
+        for (name, us) in nvv_render::cooked::FRAME_DRAW_PARTS.iter().zip(nvv_render::cooked::take_frame_draw()).chain(actor_parts) {
+            if us >= 500 && self.frame_parts.len() < FRAME_PARTS {
+                self.frame_parts.push((name, us as f32 / 1000.0));
+            }
+        }
     }
 
     /// The frame's whole main-thread time (`frame` and the stats lines, µs): what no system
@@ -975,6 +1017,9 @@ impl World {
     /// The last frame's handing to the display (`vglSwapBuffers`: waits there when the GPU is
     /// behind) and the pacer's wait before this one, on the stats line.
     pub fn note_present(&mut self, present_us: u64, waited_us: u64) {
+        self.frame_parts.clear();
+        self.last_note_us = crate::now_us();
+        self.worst_gap = ("", 0.0);
         self.record("present", present_us as f32 / 1000.0);
         self.record("pace.wait", waited_us as f32 / 1000.0);
     }
@@ -983,6 +1028,10 @@ impl World {
         let total = total_us as f32 / 1000.0;
         let rest = (total - self.noted_ms).max(0.0);
         self.noted_ms = 0.0;
+        let now = crate::now_us();
+        if now > self.last_note_us && (now - self.last_note_us) as f32 / 1000.0 > self.worst_gap.1 {
+            self.worst_gap = ("frame end", (now - self.last_note_us) as f32 / 1000.0);
+        }
         self.record("untracked", rest);
         self.record("frame", total);
     }
@@ -994,7 +1043,26 @@ impl World {
         now
     }
 
+    /// A frame that took more than 34 ms from start to start (a refresh missed at 30 fps):
+    /// its main-thread time, its hand-over to the display, and its own largest parts, in one
+    /// line. Called before the next frame clears them.
+    pub fn log_spike(&self, interval_us: u64, cpu_us: u64, present_us: u64) {
+        let mut parts: Vec<(&str, f32)> = self.frame_parts.iter().filter(|p| p.0 != "frame" && p.1 >= 0.5).copied().collect();
+        parts.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut s = format!("SPIKE {:.1} ms: main {:.1}, present {:.1} |", interval_us as f32 / 1000.0, cpu_us as f32 / 1000.0, present_us as f32 / 1000.0);
+        for (n, ms) in parts.iter().take(18) {
+            s += &format!(" {n} {ms:.1}");
+        }
+        if self.worst_gap.1 >= 2.0 {
+            s += &format!(" | longest untimed stretch {:.1} ms, before {}", self.worst_gap.1, self.worst_gap.0);
+        }
+        crate::info!("{s}");
+    }
+
     fn record(&mut self, name: &'static str, ms: f32) {
+        if self.frame_parts.len() < FRAME_PARTS {
+            self.frame_parts.push((name, ms));
+        }
         match self.prof.iter_mut().find(|p| p.0 == name) {
             Some(p) => {
                 p.1 = p.1.max(ms);
@@ -1494,6 +1562,7 @@ pub fn load() -> Option<World> {
         live: None,
         everyone: std::collections::HashSet::new(),
         talk_ok: std::collections::HashMap::new(),
+        talk_scan: None,
         subtitle: None,
         gai: {
             let g = crate::gameai::GameAi::load(Path::new(config::cooked_dir()));
@@ -1520,6 +1589,10 @@ pub fn load() -> Option<World> {
         controls_off: [false; 7],
         in_menu: false,
         opening_wait: None,
+        loading_frames: 0,
+        last_note_us: 0,
+        worst_gap: ("", 0.0),
+        begin_wait: 0,
         intro: None,
         credits: None,
         flash_left: 0.0,
@@ -2086,6 +2159,7 @@ pub fn load() -> Option<World> {
         },
         progress: Default::default(),
         prof: Vec::new(),
+        frame_parts: Vec::with_capacity(FRAME_PARTS),
         noted_ms: 0.0,
         nav: {
             let ok = nvv_game::nav::NavWorld::available(Path::new(config::cooked_dir()));
@@ -2450,7 +2524,13 @@ impl World {
                 crate::info!("{l}");
             }
             let save = self.pending_slot.as_ref().map(|s| s.game_file());
-            if let Some(l) = self.game.begin(if cont { save.as_deref() } else { None }) {
+            // The start waits until a loading screen is on the screen (at most 45 frames).
+            let shown = self.loading_frames > 0 || self.begin_wait >= 45;
+            if self.game.ready() {
+                self.begin_wait += 1;
+            }
+            let began = if shown { self.game.begin(if cont { save.as_deref() } else { None }) } else { None };
+            if let Some(l) = began {
                 crate::info!("{l}");
                 self.settings_applied = false;
                 self.hotkeys_adopt();
@@ -2463,6 +2543,7 @@ impl World {
                 let (running, shown) = self.game.quest_counts();
                 crate::info!("Game layer: {running} quests running, {shown} with an objective shown (the Pip-Boy's Quests page)");
                 self.game_choice = None;
+                self.begin_wait = 0;
             }
         }
         // The difficulty of the Settings page, once the game runs.
@@ -3262,9 +3343,13 @@ impl World {
             }
         }
         let pressed = if talking { 0 } else { pressed };
+        let t_find = crate::now_us();
         self.find_npc();
+        self.note("find.npc", t_find);
+        let t_find = crate::now_us();
         self.find_corpse();
         self.find_loose();
+        self.note("find.things", t_find);
         let cross_now = pressed & SCE_CTRL_CROSS != 0;
         if cross_now {
             self.cross_buffer.press(());
@@ -3323,9 +3408,13 @@ impl World {
         if heal > 0.0 && self.combat.dead_for.is_none() {
             self.combat.health = (self.combat.health + heal).min(self.combat.max_health);
         }
+        let t_doors = crate::now_us();
         self.check_doors(self.npc.is_none() && self.corpse.is_none() && self.chest.is_none() && item.is_none() && cross);
+        self.note("doors", t_doors);
         if let (Some(i), true) = (self.npc, cross) {
+            let t_talk = crate::now_us();
             self.start_talk(i);
+            self.note("talk.start", t_talk);
         }
         // The debug jump between map markers: only while flying (on foot there is fast travel,
         // and CIRCLE closes the Pip-Boy).
@@ -3441,7 +3530,9 @@ impl World {
         // Loose objects: a finger on one holds it (not in a menu, V.A.T.S., a
         // conversation, nor with "using things" turned off by a script); R throws it.
         let loose_live = self.walking && !talking && !paused && !dead && self.vats.mode == nvv_game::vats::Mode::Off && !self.controls_off[5] && self.opening_cam.is_none();
+        let t_loose = crate::now_us();
         let loose_busy = self.loose_frame(dir, if paused { 0.0 } else { real_dt }, loose_live, pressed & SCE_CTRL_RTRIGGER != 0);
+        self.note("loose", t_loose);
         // Ready Item (SQUARE, the PlayStation 3 release's reload button): with the weapon
         // away a press draws it; out, a tap reloads and a hold of 0.4 s puts it away
         // (`nvv_game::controls`); the trigger draws a weapon put away. A reload asked for
@@ -3708,14 +3799,19 @@ impl World {
         // The hand-made green only without the game's NightScopeISFX (applied with the modifiers).
         let nv_scope = self.active_scope() == Some(true) && self.imads.effect_of(NIGHT_SCOPE_ISFX, 0.0).is_none();
         if let Some(cell) = self.inside.as_ref().map(|i| i.0) {
+            let t_shadow = crate::now_us();
             if let Some(light) = self.interiors.as_ref().and_then(|d| d.interior(cell)).map(nvv_render::sky::interior_actor_light) {
                 self.cast_shadows(&viewproj, cam, &light, Some(cell), dt);
             }
+            self.note("in.shadow", t_shadow);
         }
         self.doors_ahead(real_dt);
         if let Some((cell, w, since, logged)) = &mut self.inside {
+            // The room's parts, noted once the room's borrow ends.
+            let t_update = crate::now_us();
             w.set_upload_budget(if *logged { config::UPLOAD_BUDGET_MS } else { config::LOADING_UPLOAD_BUDGET_MS });
             w.update(&mut self.renderer, self.eye, &spawn_job);
+            let t_update_end = crate::now_us();
             if !*logged && w.settled(self.eye) {
                 *logged = true;
                 let s = &w.stats;
@@ -3758,7 +3854,9 @@ impl World {
                 }
                 let (light, clear) = nvv_render::sky::interior_light(i);
                 let light = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(light));
+                let t_room = crate::now_us();
                 w.draw(&mut self.renderer, &viewproj, cam, &light, clear, self.quality.reach().small);
+                let t_actors = crate::now_us();
                 if let Some(a) = &self.actors {
                     let planes = nvv_render::cooked::frustum_planes(&viewproj);
                     let al = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i)));
@@ -3771,13 +3869,23 @@ impl World {
                     Some(a) => nvv_render::lamps::lit(&al, a.lamps.get(cell).map_or(&[], Vec::as_slice), self.eye),
                     None => al,
                 };
+                let t_drawn = crate::now_us();
+                self.note_span("in.update", t_update, t_update_end);
+                self.note_span("in.light", t_update_end, t_room);
+                self.note_span("in.room", t_room, t_actors);
+                self.note_span("in.actors", t_actors, t_drawn);
+                self.take_draw_parts();
+                let t_body = crate::now_us();
                 self.draw_body(&viewproj, cam, &al, dt);
                 self.placed_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, cam, &al);
                 self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
                 self.draw_gun(dir, &al);
                 self.draw_vats(&viewproj);
+                self.note("in.body", t_body);
+                let t_hud = crate::now_us();
                 self.hud(dt);
                 self.draw_lockpick_now();
+                self.note("in.hud", t_hud);
                 return FrameInfo { draws: self.renderer.stats.draws, triangles: self.renderer.stats.triangles };
             }
         }
@@ -3878,6 +3986,7 @@ impl World {
             Loaded::Live(s) => s.draw(&mut self.renderer, &viewproj, cam, &self.light, clear),
         }
         self.note("draw", t_draw);
+        self.take_draw_parts();
         self.record("draw.plan", nvv_render::cooked::PLAN_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
         let t_body = crate::now_us();
         let mut pt = t_body;
@@ -8581,26 +8690,41 @@ impl World {
         };
         // With NVForever: only an NPC with a greeting now (asked again after 4 s), or one with
         // a cooked conversation.
-        let now = self.seconds;
-        let near = near.filter(|&(_, r)| {
-            if !self.game.running() || self.talkers.contains(&r) {
-                return true;
-            }
-            match self.talk_ok.get(&r) {
-                Some(&(ok, at)) if now - at < 4.0 => ok,
-                _ => {
-                    let ok = self.game.can_talk(r) || self.game.has_wheel(r) || self.game.can_pickpocket(r);
-                    self.talk_ok.insert(r, (ok, now));
-                    ok
-                }
-            }
-        });
+        let near = near.filter(|&(_, r)| !self.game.running() || self.talkers.contains(&r) || self.talk_ok_now(r));
         let near = near.map(|(i, _)| i);
         if near != self.npc {
             if let (Some(i), Some(a)) = (near, &self.actors) {
                 crate::info!("In reach to talk: {} (CROSS)", a.borrow().placed[i].name);
             }
             self.npc = near;
+        }
+    }
+
+    /// Whether NPC `r` can be talked to (a greeting now, its companion wheel, its pockets),
+    /// asked again after 4 s. The greeting's lines are gone through 5 ms a frame
+    /// (`GameLayer::can_talk_step`): the last answer stands meanwhile (none the first time:
+    /// the prompt comes up some frames later), so the 90-130 ms of one NPC's greetings no
+    /// longer fall in one frame (device logs 2026-12-17 o195, o196).
+    fn talk_ok_now(&mut self, r: u32) -> bool {
+        let now = self.seconds;
+        let cached = self.talk_ok.get(&r).copied();
+        if let Some((ok, at)) = cached {
+            if now - at < 4.0 {
+                return ok;
+            }
+        }
+        if self.talk_scan.as_ref().is_none_or(|s| s.actor != r) {
+            self.talk_scan = Some(crate::gametalk::TalkScan::new(r));
+        }
+        let Some(scan) = self.talk_scan.as_mut() else { return false };
+        match self.game.can_talk_step(scan, 5_000) {
+            Some(talk) => {
+                self.talk_scan = None;
+                let ok = talk || self.game.has_wheel(r) || self.game.can_pickpocket(r);
+                self.talk_ok.insert(r, (ok, now));
+                ok
+            }
+            None => cached.is_some_and(|c| c.0),
         }
     }
 
@@ -10423,6 +10547,14 @@ impl World {
     }
 
     #[cfg(feature = "devscript")]
+    /// The test script's `radio off`: the Pip-Boy radio tuned to nothing, as the player's own
+    /// switch leaves it (the game told too).
+    #[cfg(feature = "devscript")]
+    pub fn dev_radio_off(&mut self) {
+        self.radio.tune(None);
+        self.game.pipboy_tuned(None);
+    }
+
     pub fn dev_hour(&mut self, h: f32) {
         self.hour = h;
         self.game.set_game_hour(h);
@@ -10594,6 +10726,14 @@ impl World {
             intro.stop(&mut self.renderer);
             // The opening's wait starts now (the film may have taken minutes).
             self.opening_wait = Some(std::time::Instant::now());
+            // The loading screen in place of the film at once: the world's first frame
+            // and the game's start (about 3 s on the Vita) come behind it, not behind the
+            // film's last picture.
+            if let (true, Some(ui)) = (self.loading_art.ready(), self.ui.as_mut()) {
+                self.loading_art.draw(ui);
+                ui.draw(&mut self.renderer);
+                self.loading_frames = 1;
+            }
         }
         FrameInfo { draws: 0, triangles: 0 }
     }
@@ -10760,6 +10900,11 @@ impl World {
                 self.land_on_ground = true;
                 crate::info!("Main menu: New (the save is replaced at the next save)");
                 self.opening_wait = Some(std::time::Instant::now());
+                // The loading screen's picture read now, behind the intro's own start (its
+                // first picture takes about 2 s): read when the film ends, it held the film's
+                // last picture on the screen for 0.4 s more (device log 2026-12-17 o191).
+                self.loading_art.pick(&mut self.renderer, (crate::now_us() / 1000) as usize);
+                self.loading_was = true;
                 // The intro film, as the original's New: its opening (VCG00 stage 0) asks for
                 // it first thing; shown here at once it covers the game's data still loading.
                 self.play_intro();
@@ -14463,6 +14608,7 @@ impl World {
             }
             return;
         }
+        self.loading_frames = if loading_now { self.loading_frames + 1 } else { 0 };
         if loading_now {
             self.loading_art.angle += dt * 3.0;
             self.loading_art.draw(ui);
