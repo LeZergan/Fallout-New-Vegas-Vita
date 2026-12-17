@@ -914,6 +914,10 @@ pub struct World {
     discover_in: f32,
     /// Periodic CDRAM / actor model trim timer and last observed unloaded-cell count.
     trim_timer: f32,
+    /// The trim's step due this frame (1 actors' models, 2 textures, 3 the VRAM check, 0
+    /// none): one a frame, so no frame takes them all (11 ms on the Vita, run20).
+    trim_step: u8,
+    trim_pruned: usize,
     scene_unloaded_seen: usize,
     /// Cached indices in `actors.placed` currently in `self.here()`, invalidated on place or count changes.
     actors_here: Option<(Place, usize, Vec<usize>)>,
@@ -956,6 +960,12 @@ pub struct FrameInfo {
 impl World {
     /// Streaming state for the periodic log line (resets the per-window maxima).
     /// Notes a system's main-thread time since `start` (µs from `crate::now_us`).
+    /// A part of a system already noted (kept apart from the frame's noted total).
+    fn part(&mut self, name: &'static str, start: u64) {
+        let ms = (crate::now_us() - start) as f32 / 1000.0;
+        self.record(name, ms);
+    }
+
     fn note(&mut self, name: &'static str, start: u64) {
         let ms = (crate::now_us() - start) as f32 / 1000.0;
         self.noted_ms += ms;
@@ -2087,6 +2097,8 @@ pub fn load() -> Option<World> {
         },
         discover_in: 0.0,
         trim_timer: 0.0,
+        trim_step: 0,
+        trim_pruned: 0,
         scene_unloaded_seen: 0,
         actors_here: None,
         block: 0.0,
@@ -3512,6 +3524,7 @@ impl World {
             }
         }
         let place = self.here();
+        let t_mu = crate::now_us();
         if let Some(m) = self.music.as_mut() {
             m.radio_on = self.radio.on();
             let fighting = self.combat.engaged > 0 && self.combat.dead_for.is_none();
@@ -3519,9 +3532,13 @@ impl World {
                 crate::info!("{l}");
             }
         }
+        self.part("mu.music", t_mu);
+        let t_mu = crate::now_us();
         if self.game.running() {
             self.pipboy_script_radio();
         }
+        self.part("mu.pipboy", t_mu);
+        let t_mu = crate::now_us();
         let outside = self.inside.is_none();
         let rpos = self.radio_pos();
         // With the game running each station's next line is the game's pick as the last one
@@ -3541,6 +3558,7 @@ impl World {
             // Lost out of range: the game's Pip-Boy radio goes off too.
             self.game.pipboy_tuned(None);
         }
+        self.part("mu.radio", t_mu);
         self.note("music", t_music);
         let t_sky = crate::now_us();
         // TRIANGLE runs the clock while flying (on foot it opens the Pip-Boy).
@@ -3809,19 +3827,32 @@ impl World {
         self.trim_timer += real_dt;
         if (cells_freed && self.inside.is_none()) || self.trim_timer >= 15.0 {
             self.trim_timer = 0.0;
+            self.trim_step = 1;
+        } else if self.trim_step == 1 {
+            self.trim_step = 2;
             let here = self.here();
+            let t_trim = crate::now_us();
             if let Some(a) = &self.actors {
                 a.borrow_mut().trim_away(&mut self.renderer, here, self.eye);
             }
+            self.part("str.trim", t_trim);
+        } else if self.trim_step == 2 {
+            self.trim_step = 3;
+            let t_prune = crate::now_us();
             let budget = self.renderer.textures.budget_bytes;
-            let pruned = self.renderer.textures.prune(&self.renderer.gl, budget);
+            self.trim_pruned = self.renderer.textures.prune(&self.renderer.gl, budget);
+            self.part("str.prune", t_prune);
+        } else if self.trim_step == 3 {
+            self.trim_step = 0;
+            let t_vram = crate::now_us();
             let vram_free = crate::mem::vram_free();
             if vram_free > 0 && vram_free < 10 * 1024 * 1024 {
                 let extra = self.renderer.textures.prune_unused(&self.renderer.gl);
-                if pruned + extra > 0 {
-                    crate::info!("VMEM relief ({:.1} MiB free): pruned {} + {} unused textures", vram_free as f32 / MIB as f32, pruned, extra);
+                if self.trim_pruned + extra > 0 {
+                    crate::info!("VMEM relief ({:.1} MiB free): pruned {} + {} unused textures", vram_free as f32 / MIB as f32, self.trim_pruned, extra);
                 }
             }
+            self.part("str.vram", t_vram);
         }
         self.note("stream", t_stream);
         let t_shadow = crate::now_us();
@@ -14955,8 +14986,11 @@ impl World {
         if self.combat.dead_for.is_some() || self.menu.is_some() {
             return false;
         }
+        let t0 = crate::now_us();
         let Some(sv) = self.snapshot() else { return false };
+        let t1 = crate::now_us();
         let game = self.game.snapshot();
+        let t2 = crate::now_us();
         let level = self.game.level_view().map_or(self.progress.level, |l| l.level.max(1) as u32);
         let meta = nvv_game::saves::Meta {
             kind,
@@ -14967,16 +15001,23 @@ impl World {
             played: self.played,
             written: nvv_game::saves::now_secs(),
         };
-        let text = sv.to_text();
+        crate::info!("Save: on the frame {:.1} ms (world {:.1}, NVForever's game {:.1})", (crate::now_us() - t0) as f32 / 1000.0, (t1 - t0) as f32 / 1000.0, (t2 - t1) as f32 / 1000.0);
         let job = move || {
             let _one = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let t = std::time::Instant::now();
+            // Written here, not on the frame (14.6 ms on the Vita, run20).
+            let text = sv.to_text();
             let json = game.and_then(|g| serde_json::to_vec(&g).ok());
             let mut files: Vec<(&str, &[u8])> = vec![("save.txt", text.as_bytes())];
             if let Some(j) = &json {
                 files.push(("nvf.json", j));
             }
-            match nvv_game::saves::write(&saves_root(), &meta, &files) {
+            let root = saves_root();
+            #[cfg(feature = "devscript")]
+            let root = if crate::devscript::BENCH_SAVES.load(std::sync::atomic::Ordering::Relaxed) {
+                Path::new(config::play_data_dir()).join("bench-saves")
+            } else { root };
+            match nvv_game::saves::write(&root, &meta, &files) {
                 Ok(dir) => crate::info!("Saved: {} ({}, {}) in {:.0} ms ({:.0} KiB of NVForever's game) -> {}", meta.kind.label(), meta.place, meta.hour_text(), t.elapsed().as_secs_f32() * 1000.0, json.as_ref().map_or(0, |j| j.len()) as f32 / 1024.0, dir.display()),
                 Err(e) => crate::warn!("Save {} failed: {e}", meta.kind.label()),
             }

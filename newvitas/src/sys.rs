@@ -208,6 +208,11 @@ extern "C" {
     pub fn scePowerGetBusClockFrequency() -> c_int;
     pub fn scePowerGetGpuClockFrequency() -> c_int;
     pub fn scePowerGetGpuXbarClockFrequency() -> c_int;
+    pub fn scePowerSetArmClockFrequency(mhz: c_int) -> c_int;
+    pub fn scePowerSetBusClockFrequency(mhz: c_int) -> c_int;
+    pub fn scePowerSetGpuClockFrequency(mhz: c_int) -> c_int;
+    pub fn scePowerSetGpuXbarClockFrequency(mhz: c_int) -> c_int;
+    pub fn sceKernelPowerTick(kind: c_int) -> c_int;
 
     // Threads and cores
     pub fn sceKernelGetThreadId() -> SceUID;

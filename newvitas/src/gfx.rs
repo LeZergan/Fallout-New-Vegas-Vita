@@ -8,7 +8,7 @@
 use crate::config::{self, MIB};
 use crate::{cpu, mem, sys};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// The size the frame is drawn at (width << 16 | height), set by [`init`].
 static SCREEN: AtomicU32 = AtomicU32::new(960 << 16 | 544);
@@ -98,9 +98,9 @@ pub fn init() -> Option<Gfx> {
     // The sizes the Vita's display scales up itself (the user's port, nvv_render.c
     // `nvv_render_set_resolution`); vitaGL pads the rows to 64 pixels as that port did.
     let (width, height) = match std::fs::read_to_string(config::RESOLUTION_FILE).ok().and_then(|t| t.trim().parse().ok()) {
-        Some(960) => (960, 544),
+        Some(720) => (720, 408),
         Some(640) => (640, 368),
-        _ => (720, 408),
+        _ => (960, 544),
     };
     // The return value is NOT success: vitaGL returns true only when the requested resolution
     // was above the display's maximum and it fell back to that maximum (vgl.c, res_fallback).
@@ -120,7 +120,9 @@ pub fn init() -> Option<Gfx> {
         crate::warn!("vitaGL: {width}x{height} is above this display's maximum; using the maximum instead");
     }
     SCREEN.store((width as u32) << 16 | height as u32, Ordering::Relaxed);
-    unsafe { sys::eglSwapInterval(core::ptr::null_mut(), config::SWAP_INTERVAL) };
+    let timer = std::fs::read_to_string(config::PACING_FILE).is_ok_and(|t| t.trim() == "timer");
+    TIMER_PACING.store(timer, Ordering::Relaxed);
+    unsafe { sys::eglSwapInterval(core::ptr::null_mut(), swap_interval()) };
 
     let (vram_pool, ram_pool, phycont_pool) = unsafe {
         (
@@ -131,7 +133,7 @@ pub fn init() -> Option<Gfx> {
     };
     let line = format!(
         "vitaGL up: {width}x{height}, {samples}x antialiasing, swap interval {} ({} FPS lock), pools: VRAM {:.1} MiB, RAM {:.1} MiB (circular {:.1} MiB), phycont {:.1} MiB",
-        config::SWAP_INTERVAL,
+        swap_interval(),
         config::TARGET_FPS,
         vram_pool as f32 / MIB as f32,
         ram_pool as f32 / MIB as f32,
@@ -154,6 +156,18 @@ pub fn draw_placeholder(frame: u32) {
         sys::glClearColor(0.35 + 0.15 * t.sin(), 0.22 + 0.08 * t.sin(), 0.05, 1.0);
         sys::glClear(sys::GL_COLOR_BUFFER_BIT | sys::GL_DEPTH_BUFFER_BIT);
     }
+}
+
+/// True when the CPU timer paces frames ([`config::PACING_FILE`] says "timer").
+static TIMER_PACING: AtomicBool = AtomicBool::new(false);
+
+pub fn timer_pacing() -> bool {
+    TIMER_PACING.load(Ordering::Relaxed)
+}
+
+/// Vblanks per flip: 1 under the timer pacer, else 2 (a steady 30 fps from the display).
+pub fn swap_interval() -> i32 {
+    if timer_pacing() { config::SWAP_INTERVAL } else { 2 }
 }
 
 pub fn present() {

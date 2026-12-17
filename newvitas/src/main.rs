@@ -82,6 +82,7 @@ pub fn now_us() -> u64 {
 struct FrameStats {
     frames: u32,
     late: u32,
+    over_34: u32,
     interval_sum: u64,
     interval_max: u64,
     cpu_sum: u64,
@@ -94,6 +95,7 @@ struct FrameStats {
 impl FrameStats {
     fn add(&mut self, interval: u64, cpu: u64) {
         self.frames += 1;
+        self.over_34 += u32::from(interval > 34_000);
         self.interval_sum += interval;
         self.cpu_sum += cpu;
         self.interval_max = self.interval_max.max(interval);
@@ -128,8 +130,8 @@ impl FrameStats {
         // tag only when more than 5% of the frames were late.
         if self.late * 20 <= self.frames {
             info!(
-                "FRAME {fps:.1} FPS (target {}) | main-thread CPU avg {cpu_avg:.1} max {cpu_max:.1} ms | worst frame {worst:.1} ms{scene} | load{load}",
-                config::TARGET_FPS
+                "FRAME {fps:.1} FPS (target {}) | main-thread CPU avg {cpu_avg:.1} max {cpu_max:.1} ms | worst frame {worst:.1} ms{scene} | load{load} | {}/{} over 40 ms, {} over 34 ms",
+                config::TARGET_FPS, self.late, self.frames, self.over_34
             );
         } else if cpu_max > config::FRAME_BUDGET_MS * 0.9 {
             perf!(CpuBound, "FRAME {fps:.1} FPS, {}/{} frames late | main thread {cpu_max:.1} ms max of {:.1} ms{scene} | load{load}",
@@ -169,6 +171,7 @@ fn main() {
     mem::grow_budget();
 
     // 2. Clocks and cores.
+    cpu::set_clocks();
     cpu::report_clocks();
     let core3 = cpu::probe_core3();
 
@@ -229,14 +232,15 @@ fn main() {
     let mut stats = FrameStats::default();
     let mut last_start = now_us();
     let mut frame: u32 = 1;
-    // The 30 fps ceiling kept by the CPU, the display flipping on the next vblank: a frame
+    // In optional timer mode the CPU sets the ceiling and the display flips on the next vblank. A frame
     // that misses 33.3 ms shows at the next refresh (50 ms), not two later. From the user's
     // Rust port, vita/nvv-game/src/frame_pacer.rs `FramePacer` (device run r26n: up to 9 ms
     // a frame no longer waited, a 41 ms frame alternating 33/50 ms on screen instead of 50).
     let mut next_start = 0u64;
     let mut present_us = 0u64;
+    let mut memory_due = false;
     loop {
-        let early = next_start.saturating_sub(now_us());
+        let early = if gfx::timer_pacing() { next_start.saturating_sub(now_us()) } else { 0 };
         let waited_us = early;
         if early > 0 {
             std::thread::sleep(std::time::Duration::from_micros(early));
@@ -327,6 +331,15 @@ fn main() {
             }
             None => gfx::draw_placeholder(frame),
         }
+        // Vita A: walking vitaGL's heaps immediately after swap stretched the next
+        // frame to 42-43 ms every ten seconds. Use spare time before the flip, and
+        // count this work in CPU time. Pressure relief below remains unconditional.
+        memory_due |= frame % config::MEM_REPORT_EVERY_FRAMES == 0;
+        if memory_due && now_us() - start < config::FRAME_PERIOD_US.saturating_sub(12_000) {
+            mem::report("loop", arena_size, gfx.ram_pool, gfx.vram_pool);
+            mem::report_kept();
+            memory_due = false;
+        }
         let cpu = now_us() - start;
         jobs::add_main_busy(cpu);
         #[cfg(feature = "devscript")]
@@ -346,9 +359,8 @@ fn main() {
         if frame % 90 == 45 && world.is_some() {
             mem::balance();
         }
-        if frame % config::MEM_REPORT_EVERY_FRAMES == 0 {
-            mem::report("loop", arena_size, gfx.ram_pool, gfx.vram_pool);
-            mem::report_kept();
+        if frame % 32 == 0 {
+            cpu::keep_awake();
         }
         frame = frame.wrapping_add(1);
     }

@@ -4,6 +4,7 @@
 //! and keep pictures of the game's own framebuffer.
 //!
 //! ```text
+//! bench-saves             redirect writes to bench-saves/ for this run
 //! wait 2                  seconds
 //! wait-menu               until the main menu takes its input
 //! wait-play               until the world is shown and the controls work (300 s at most)
@@ -23,6 +24,8 @@
 
 use crate::{config, info, sys, warn, world::World};
 use std::io::Write;
+
+pub static BENCH_SAVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct Script {
     lines: std::collections::VecDeque<Vec<String>>,
@@ -66,6 +69,10 @@ impl Script {
         let text = std::fs::read_to_string(format!("{}/script.txt", config::DATA_DIR)).ok()?;
         let lines: std::collections::VecDeque<_> =
             text.lines().map(|l| l.split_whitespace().map(str::to_string).collect::<Vec<_>>()).filter(|w| w.first().is_some_and(|w| !w.starts_with('#'))).collect();
+        if lines.front().is_some_and(|words| words[0] == "bench-saves") {
+            BENCH_SAVES.store(true, std::sync::atomic::Ordering::Relaxed);
+            info!("Script: writes isolated in bench-saves");
+        }
         info!("Script: {} lines", lines.len());
         Some(Self { lines, t: 0.0, shot: None, pace: 1.0, hold: None })
     }
@@ -80,6 +87,7 @@ impl Script {
         let num = |i: usize, or: f32| words.get(i).and_then(|w| w.parse::<f32>().ok()).unwrap_or(or);
         let t = self.t;
         let done = match words[0].as_str() {
+            "bench-saves" => true,
             "wait" => t >= num(1, 1.0),
             "wait-menu" => world.is_some_and(|w| w.dev_menu_ready()) || t > 300.0,
             "wait-credits" => world.is_some_and(|w| w.dev_credits()) || t > 900.0,

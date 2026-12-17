@@ -46,6 +46,32 @@ pub fn current_core() -> usize {
     (unsafe { sys::sceKernelGetCpuId() } & 3) as usize
 }
 
+/// The highest clocks an app may set itself, unless [`config::STOCK_CLOCKS_FILE`] exists.
+/// From the user's port, vita/nvv-game/native/nvv_render.c `nvv_platform_profile`.
+pub fn set_clocks() {
+    if std::fs::metadata(config::STOCK_CLOCKS_FILE).is_ok() {
+        crate::info!("Clocks: {} present, the system's clocks kept", config::STOCK_CLOCKS_FILE);
+        return;
+    }
+    let r = unsafe {
+        [
+            sys::scePowerSetArmClockFrequency(444),
+            sys::scePowerSetBusClockFrequency(222),
+            sys::scePowerSetGpuClockFrequency(222),
+            sys::scePowerSetGpuXbarClockFrequency(166),
+        ]
+    };
+    crate::info!("Clocks set to 444/222/222/166 MHz (results {:#x} {:#x} {:#x} {:#x})", r[0], r[1], r[2], r[3]);
+    keep_awake();
+}
+
+/// Long loads and cutscenes have no button input: keeps the Vita from dimming and
+/// suspending (the user's port, nvv_render.c `platform_keep_awake`, every 32 frames).
+pub fn keep_awake() {
+    // SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND
+    unsafe { sys::sceKernelPowerTick(1) };
+}
+
 pub fn report_clocks() {
     let (arm, bus, gpu, xbar) = unsafe {
         (

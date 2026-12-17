@@ -116,6 +116,7 @@ impl GameLayer {
     /// without responses (the radio plays its cooked file). None: nothing to say.
     pub fn radio_live_next(&mut self, station: u32, after: Option<u32>) -> Option<(u32, bool, Vec<Said>)> {
         let GameLayer::Running(g, _, voices) = self else { return None };
+        let t0 = crate::now_us();
         if let Some(a) = after {
             g.radio_line_ends(FormId(station), FormId(a));
         }
@@ -124,10 +125,21 @@ impl GameLayer {
         if !g.broadcasting(FormId(station)) {
             return None;
         }
-        let (_, info) = g.radio_next(FormId(station), after.map(FormId))?;
+        let t1 = crate::now_us();
+        let picked = g.radio_next(FormId(station), after.map(FormId));
+        let t2 = crate::now_us();
+        let (_, info) = picked?;
         g.radio_line_begins(FormId(station), info);
+        let t3 = crate::now_us();
         let song = g.dialogue_view().info(&info).and_then(|d| d.responses.first()).is_some_and(|r| r.sound.is_some());
         let said = if song { Vec::new() } else { Self::responses(g, voices, FormId(station), info) };
+        let t4 = crate::now_us();
+        if t4 - t0 > 5_000 {
+            crate::info!(
+                "Radio {station:08X}: next line {:08X} took {:.1} ms (end {:.1}, pick {:.1}, begin {:.1}, words {:.1})",
+                info.0, (t4 - t0) as f32 / 1000.0, (t1 - t0) as f32 / 1000.0, (t2 - t1) as f32 / 1000.0, (t3 - t2) as f32 / 1000.0, (t4 - t3) as f32 / 1000.0
+            );
+        }
         Some((info.0, song, said))
     }
 

@@ -2,10 +2,8 @@
 
 pub const MIB: u32 = 1024 * 1024;
 
-/// 30 FPS at most: the main loop starts a frame no sooner than [`FRAME_PERIOD_US`] after the
-/// last (the user's Rust port, vita/nvv-game/src/frame_pacer.rs), and the display flips on
-/// the next vblank, so a late frame waits one refresh, not two (it was a flip every 2
-/// vblanks: a 34 ms frame showed for 50 ms, 20 fps).
+/// Target 30 FPS with a flip every second vblank. Optional timer pacing
+/// (vita/nvv-game/src/frame_pacer.rs) flips on the next vblank instead.
 pub const TARGET_FPS: u32 = 30;
 pub const SWAP_INTERVAL: i32 = 1;
 /// The shortest time from one frame's start to the next: 1/30 s rounded up (the port's
@@ -66,8 +64,16 @@ pub const INTRO_FILM: bool = true;
 /// every run since 2026-11-28). Off: the main menu comes that much sooner; on to check a new build.
 pub const BOOT_SELFTESTS: bool = false;
 
-/// Clocks the project assumes; the user sets the overclock, the app only reads it.
-pub const EXPECTED_ARM_MHZ: i32 = 500;
+/// Expected app profile. No system overclock plugin is required.
+pub const EXPECTED_ARM_MHZ: i32 = 444;
+/// When this file exists the game keeps the system's clocks (for matched A/B runs); otherwise
+/// it sets the highest profile an app may set itself, ARM 444 / bus 222 / GPU 222 / xbar 166
+/// MHz (the user's port, vita/nvv-game/native/nvv_render.c `nvv_platform_profile`). The
+/// system puts its own clocks back when the game closes.
+pub const STOCK_CLOCKS_FILE: &str = "ux0:data/newvitas/stock-clocks.txt";
+/// "timer" paces frames with the CPU timer and flips on the next vblank; anything else (the
+/// default) flips every second vblank (vitaGL swap interval 2, triple buffered).
+pub const PACING_FILE: &str = "ux0:data/newvitas/pacing.txt";
 pub const EXPECTED_GPU_MHZ: i32 = 222;
 
 pub const DATA_DIR: &str = "ux0:data/newvitas";
@@ -110,9 +116,9 @@ pub const DOOR_AHEAD: f32 = 1500.0;
 /// nvv_render.c, `multisampleMode` SCE_GXM_MULTISAMPLE_NONE).
 pub const ANTIALIAS_FILE: &str = "ux0:data/newvitas/antialias.txt";
 /// The size the world is drawn at, which the Vita's display scales to its 960x544 panel:
-/// the file holds 960, 720 (without the file) or 640. Backported from the user's earlier port
-/// (vita/nvv-game/native/nvv_render.c:47-52 and `nvv_render_set_resolution`): its GPU time at
-/// Goodsprings went from ~46 ms at 960x544 to ~35 ms at 720x408, so it defaulted to 720x408.
+/// 960 by default, 720 or 640 to reduce fill cost. Same modes as the user's
+/// vita/nvv-game/native/nvv_render.c nvv_render_set_resolution. On this renderer
+/// Goodsprings runs B/B2 held 30 fps at both 720 and 960 without MSAA.
 pub const RESOLUTION_FILE: &str = "ux0:data/newvitas/resolution.txt";
 /// Cooked cells and textures from `nvv-cook` (copy the PC's `cooked` folder here): the plain
 /// game's. A mod profile has a whole cook of its own (see [`cooked_dir`]).

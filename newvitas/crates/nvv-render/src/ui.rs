@@ -91,6 +91,12 @@ pub struct Ui {
     half_loc: Option<glow::UniformLocation>,
     vbo: glow::Buffer,
     batches: Vec<Batch>,
+    /// Emptied vertex lists of earlier frames, reused (no allocation a batch).
+    spare: Vec<Vec<f32>>,
+    /// The frame's batches one after another: one upload a frame. The user's port,
+    /// vita/nvv-game/native/nvv_render.c (one UI vertex ring a frame, `UI_FRAME_BUFFERS`) and
+    /// its bind cache (texture and blend set only on change).
+    all: Vec<f32>,
     tint: Option<[f32; 3]>,
     opacity: f32,
     /// This frame's blur and double vision of the world's picture ([`Ui::screen_effect`]).
@@ -292,7 +298,7 @@ impl Ui {
             let tex = r.textures.load_mask(&r.gl, "ui cjk glyphs", atlas.width, atlas.height, &alpha);
             Cjk { atlas, tex }
         });
-        Some(Ok(Ui { fonts, strings, program: built.0, tex_loc: built.1, half_loc: built.3, vbo: built.2, batches: Vec::new(), tint: None, opacity: 1.0, screen_fx: None, screen_copy: None, buttons, button_shape, button_size: 1.0, cjk }))
+        Some(Ok(Ui { fonts, strings, program: built.0, tex_loc: built.1, half_loc: built.3, vbo: built.2, batches: Vec::new(), spare: Vec::new(), all: Vec::new(), tint: None, opacity: 1.0, screen_fx: None, screen_copy: None, buttons, button_shape, button_size: 1.0, cjk }))
     }
 
     /// Font `n`, else the nearest there is: text in another font is better than none.
@@ -373,7 +379,7 @@ impl Ui {
         let b = match self.batches.last_mut() {
             Some(b) if b.texture == texture && b.additive == additive && b.blend.is_none() => b,
             _ => {
-                self.batches.push(Batch { texture, additive, blend: None, verts: Vec::new() });
+                self.batches.push(Batch { texture, additive, blend: None, verts: self.spare.pop().unwrap_or_default() });
                 self.batches.last_mut().unwrap()
             }
         };
@@ -426,7 +432,7 @@ impl Ui {
         let b = match self.batches.last_mut() {
             Some(b) if b.texture == texture && !b.additive && b.blend.is_none() => b,
             _ => {
-                self.batches.push(Batch { texture, additive: false, blend: None, verts: Vec::new() });
+                self.batches.push(Batch { texture, additive: false, blend: None, verts: self.spare.pop().unwrap_or_default() });
                 self.batches.last_mut().unwrap()
             }
         };
@@ -449,7 +455,7 @@ impl Ui {
         let b = match self.batches.last_mut() {
             Some(b) if b.texture == texture && !b.additive && b.blend.is_none() => b,
             _ => {
-                self.batches.push(Batch { texture, additive: false, blend: None, verts: Vec::new() });
+                self.batches.push(Batch { texture, additive: false, blend: None, verts: self.spare.pop().unwrap_or_default() });
                 self.batches.last_mut().unwrap()
             }
         };
@@ -495,7 +501,7 @@ impl Ui {
         let b = match self.batches.last_mut() {
             Some(b) if b.texture == texture && b.blend == blend => b,
             _ => {
-                self.batches.push(Batch { texture, additive: false, blend, verts: Vec::new() });
+                self.batches.push(Batch { texture, additive: false, blend, verts: self.spare.pop().unwrap_or_default() });
                 self.batches.last_mut().unwrap()
             }
         };
@@ -682,29 +688,44 @@ impl Ui {
                 self.draw_screen_fx(r, fx);
             }
             let gl = &r.gl;
+            self.all.clear();
             for b in &self.batches {
-                let bytes: &[u8] = std::slice::from_raw_parts(b.verts.as_ptr() as *const u8, b.verts.len() * 4);
+                self.all.extend_from_slice(&b.verts);
+            }
+            if !self.all.is_empty() {
+                let bytes: &[u8] = std::slice::from_raw_parts(self.all.as_ptr() as *const u8, self.all.len() * 4);
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
                 gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
                 gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 24, 12);
                 gl.vertex_attrib_pointer_f32(3, 4, glow::UNSIGNED_BYTE, true, 24, 20);
-                if let Some((src, dst)) = b.blend {
-                    gl.blend_func(src, dst);
-                } else if b.additive {
-                    gl.blend_func(glow::SRC_ALPHA, glow::ONE);
-                } else {
-                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            }
+            // The screen effect above set its own blend and texture: the first batch sets both.
+            let (mut blend_now, mut tex_now) = (None, None);
+            let mut first = 0i32;
+            for b in &self.batches {
+                let count = (b.verts.len() / 6) as i32;
+                let blend = b.blend.unwrap_or(if b.additive { (glow::SRC_ALPHA, glow::ONE) } else { (glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA) });
+                if blend_now != Some(blend) {
+                    gl.blend_func(blend.0, blend.1);
+                    blend_now = Some(blend);
                 }
                 let tex = b.texture.map_or(r.textures.white(), |i| r.textures.get(i));
-                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                gl.draw_arrays(glow::TRIANGLES, 0, (b.verts.len() / 6) as i32);
+                if tex_now != Some(tex) {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    tex_now = Some(tex);
+                }
+                gl.draw_arrays(glow::TRIANGLES, first, count);
+                first += count;
                 r.stats.draws += 1;
             }
             gl.enable(glow::DEPTH_TEST);
             gl.depth_mask(true);
             gl.disable(glow::BLEND);
         }
-        self.batches.clear();
+        for mut b in self.batches.drain(..) {
+            b.verts.clear();
+            self.spare.push(b.verts);
+        }
         r.release_program();
     }
 }
