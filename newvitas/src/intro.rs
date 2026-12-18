@@ -12,7 +12,7 @@
 //! (pictures at half size, or every second or third picture); a film that keeps falling behind
 //! goes down a mode. The clock and soundtrack start on the first picture. Any button skips it.
 
-use nvv_game::jpeg::{Film, Image, Playback};
+use nvv_game::jpeg::{film_buffered, film_lead, Film, Image, Playback};
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -30,11 +30,9 @@ const MODES: [(bool, usize); 4] = [(false, 1), (true, 1), (true, 2), (true, 3)];
 /// Threads that decode.
 const WORKERS: usize = 2;
 
-/// How many pictures (in strides) the threads may run ahead of the clock.
-const AHEAD: usize = 3;
 // The Vita took 115 ms per full frame. Calibrate using the four pictures
 // already decoded while opening Vorbis, before the presentation clock starts.
-const CALIBRATION: usize = AHEAD + 1;
+const CALIBRATION: usize = 4;
 
 /// A picture decoded: its place in the film, and the milliseconds it took.
 struct Done {
@@ -67,7 +65,9 @@ fn prepare_audio(path: &Path, stop: &AtomicBool) -> Result<nvv_audio::Prepared, 
         }
         file.read_exact(chunk).map_err(|e| e.to_string())?;
     }
-    nvv_audio::Mixer::prepare_stream(bytes.into(), "ogg", 0.0)
+    let mut track = nvv_audio::Mixer::prepare_stream(bytes.into(), "ogg", 0.0)?;
+    track.prime();
+    Ok(track)
 }
 
 /// What the main thread and the decoders share.
@@ -91,6 +91,7 @@ pub struct Intro {
     started: Instant,
     /// When the first picture showed (the sound starts with it).
     shown_at: Option<Instant>,
+    buffering_since: Option<Instant>,
     playback: Playback<nvv_audio::Prepared>,
     pictures: u32,
     /// The sound's id in the mixer.
@@ -176,9 +177,7 @@ impl Intro {
                     while !sh.stop.load(Ordering::Relaxed) {
                         let (half, stride) = MODES[sh.mode.load(Ordering::Relaxed).min(MODES.len() - 1)];
                         let (n, due) = (sh.next.load(Ordering::Relaxed), sh.due.load(Ordering::Relaxed));
-                        // At half resolution twelve pictures fit in the same RGBA
-                        // budget as three full ones. Absorb short card stalls.
-                        let ahead = if half { AHEAD * 4 } else { AHEAD };
+                        let ahead = film_lead(half, due);
                         if n > due + ahead * stride {
                             std::thread::sleep(Duration::from_millis(2));
                             continue;
@@ -230,6 +229,7 @@ impl Intro {
             frames,
             started: now,
             shown_at: None,
+            buffering_since: None,
             playback: Playback::waiting(),
             pictures: 0,
             sound: None,
@@ -313,6 +313,15 @@ impl Intro {
         }
         // The picture to show: the first one at the start; then the newest whose time has come.
         if let Some(i) = self.playback.pick(self.ready.iter().map(|d| d.idx), due) {
+            if self.shown_at.is_none() {
+                let waited = self.buffering_since.get_or_insert_with(Instant::now).elapsed();
+                if !film_buffered(self.ready.len(), self.frames, MODES[self.mode()].0, waited.as_millis())
+                    && self.started.elapsed().as_secs_f32() < GIVE_UP
+                {
+                    ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 1.0]);
+                    return true;
+                }
+            }
             let d = self.ready.swap_remove(i);
             let t = Instant::now();
             let (w, h) = (d.img.w, d.img.h);

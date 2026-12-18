@@ -539,6 +539,19 @@ impl Cadence {
     }
 }
 
+/// Four full calibration pictures plus nine half-size pictures cost the
+/// same RGBA storage as 25 half-size pictures. Reuse the released space
+/// as calibration pictures leave the screen (keep one for the display).
+pub fn film_lead(half: bool, due: usize) -> usize {
+    if half { 12 + 3 * due.saturating_sub(1).min(4) } else { 3 }
+}
+
+/// At 24 fps the startup reserve covers half a second. A corrupt picture
+/// or a slow card must never hold up playback indefinitely.
+pub fn film_buffered(ready: usize, frames: usize, half: bool, waited_ms: u128) -> bool {
+    ready >= frames.min(film_lead(half, 0) + 1) || waited_ms >= 400
+}
+
 /// Coordinates two independent picture decoders with one prepared audio stream.
 /// A pending stream is retained across redraws until the first picture is uploaded.
 pub struct Playback<T> {
@@ -641,6 +654,20 @@ impl Film {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn film_reserve_reuses_calibration_memory_and_bounds_startup() {
+        assert!(!film_buffered(12, 6954, true, 399));
+        assert!(film_buffered(13, 6954, true, 0));
+        assert!(film_buffered(1, 6954, true, 400));
+        assert!(film_buffered(2, 2, true, 0));
+        assert!(film_buffered(4, 6954, false, 0));
+        for due in 0usize..100 {
+            let full = 4usize.saturating_sub(due.saturating_sub(1));
+            assert_eq!(film_lead(true, due) + 1 + full * 3, 25);
+            assert_eq!(film_lead(false, due), 3);
+        }
+    }
 
     #[test]
     fn cadence_recovers_after_io_spikes_without_promoting_to_full_resolution() {

@@ -11,6 +11,8 @@ static MIXED: AtomicU32 = AtomicU32::new(0);
 static MIX_US: AtomicU32 = AtomicU32::new(0);
 static MIX_MAX_US: AtomicU32 = AtomicU32::new(0);
 static MIX_LATE: AtomicU32 = AtomicU32::new(0);
+static STARVED: AtomicU32 = AtomicU32::new(0);
+static LOCK_MAX_US: AtomicU32 = AtomicU32::new(0);
 static SOUNDS: AtomicU32 = AtomicU32::new(0);
 /// The decoding thread's packets and microseconds since the last report.
 static DECODED: AtomicU32 = AtomicU32::new(0);
@@ -22,11 +24,13 @@ pub fn take_report() -> Option<String> {
     let sum = MIX_US.swap(0, Ordering::Relaxed);
     let max = MIX_MAX_US.swap(0, Ordering::Relaxed);
     let late = MIX_LATE.swap(0, Ordering::Relaxed);
+    let starved = STARVED.swap(0, Ordering::Relaxed);
+    let lock_us = LOCK_MAX_US.swap(0, Ordering::Relaxed);
     let packets = DECODED.swap(0, Ordering::Relaxed);
     let decode_us = DECODE_US.swap(0, Ordering::Relaxed);
     (n > 0).then(|| {
         format!(
-            "audio mix avg {:.2} max {:.2} ms of {:.1} ms a buffer, {late} late, {} sounds; decoded ahead {packets} packets in {:.1} ms",
+            "audio mix avg {:.2} max {:.2} ms of {:.1} ms a buffer, {late} late, {} sounds; decoded ahead {packets} packets in {:.1} ms; {starved} starved buffers, max mixer lock wait {lock_us} us",
             sum as f32 / n as f32 / 1000.0,
             max as f32 / 1000.0,
             GRAIN as f32 * 1000.0 / nvv_audio::RATE as f32,
@@ -99,7 +103,11 @@ pub fn start(mixer: nvv_audio::Shared) {
             next = (next + 1) % BUFFERS;
             {
                 let mut m = mixer.lock().unwrap_or_else(|p| p.into_inner());
+                LOCK_MAX_US.fetch_max((crate::now_us() - t) as u32, Ordering::Relaxed);
                 m.mix(buf);
+                if m.starved() {
+                    STARVED.fetch_add(1, Ordering::Relaxed);
+                }
                 SOUNDS.store(m.count() as u32, Ordering::Relaxed);
             }
             let us = (crate::now_us() - t) as u32;
