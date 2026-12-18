@@ -57,9 +57,8 @@ def main():
     root = Path(sys.argv[1]) / "sce_sys"
     entries = (
         ("icon0.png", 128, 128, "NV"),
-        ("livearea/contents/bg.png", 840, 500, ""),
-        ("livearea/contents/startup.png", 280, 158, "START"),
-        ("livearea/contents/mods.png", 260, 260, "MODS"),
+        ("livearea/contents/bg0.png", 840, 500, ""),
+        ("livearea/contents/frame1.png", 448, 184, "START"),
     )
     for filename, width, height, label in entries:
         path = root / filename

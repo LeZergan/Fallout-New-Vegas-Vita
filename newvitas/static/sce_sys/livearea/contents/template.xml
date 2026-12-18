@@ -1,15 +1,2 @@
 <?xml version="1.0" encoding="utf-8"?>
-<livearea style="a1" format-ver="01.00" content-rev="3">
-  <livearea-background>
-    <image>bg.png</image>
-  </livearea-background>
-  <gate>
-    <startup-image>startup.png</startup-image>
-  </gate>
-  <frame id="frame2">
-    <liveitem>
-      <target>psla:-mods</target>
-      <background valign="center" align="center">mods.png</background>
-    </liveitem>
-  </frame>
-</livearea>
+<livearea style="ad0" format-ver="01.00" content-rev="1"><livearea-background><image>bg0.png</image></livearea-background><frame id="frame1"><liveitem><image align="center" valign="center" width="448" height="184" x="-16" y="120" origin="frame">frame1.png</image><target>psla:eboot</target></liveitem></frame></livearea>
