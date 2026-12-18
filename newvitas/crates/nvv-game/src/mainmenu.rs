@@ -811,6 +811,7 @@ enum Phase {
 
 /// The pictures behind the menu and its title, read from `ui/menu/` (`nvv-loading --menu`).
 pub struct MenuArt {
+    pending: Option<std::sync::mpsc::Receiver<Option<Vec<u8>>>>,
     files: Vec<PathBuf>,
     shown: usize,
     /// The one texture the pictures take turns in (they fade through black).
@@ -831,6 +832,33 @@ fn dds_size(bytes: &[u8]) -> Option<(f32, f32)> {
     (w > 0 && h > 0).then_some((w as f32, h as f32))
 }
 
+// Cooked slides are 262272 bytes. Bound the one outstanding image and
+// leave all GL work on the render thread. A late read repeats the current
+// slide instead of extending the black frame or spawning another worker.
+const SLIDE_LIMIT: u64 = 2 * 1024 * 1024;
+
+fn read_slide(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if !(128..=SLIDE_LIMIT).contains(&size) {
+        return None;
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(size as usize).ok()?;
+    data.resize(size as usize, 0);
+    file.read_exact(&mut data).ok()?;
+    (data.starts_with(b"DDS ") && dds_size(&data).is_some()).then_some(data)
+}
+
+fn prefetch_slide(path: PathBuf) -> Option<std::sync::mpsc::Receiver<Option<Vec<u8>>>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().name("nv_slide".into()).stack_size(128 * 1024).spawn(move || {
+        let _ = tx.send(read_slide(&path));
+    }).ok()?;
+    Some(rx)
+}
+
 impl MenuArt {
     /// Reads the art; `seed` shuffles the pictures' order. Without `ui/menu/` the loading
     /// screen's background stands in.
@@ -843,6 +871,7 @@ impl MenuArt {
         let mut art = MenuArt {
             files,
             shown: 0,
+            pending: None,
             slide: None,
             slide_aspect: 2.0,
             phase: Phase::In(0.0),
@@ -857,7 +886,7 @@ impl MenuArt {
             let j = (art.next() as usize) % (i + 1);
             art.files.swap(i, j);
         }
-        if let Ok(bytes) = std::fs::read(&art.files[0]) {
+        if let Some(bytes) = read_slide(&art.files[0]) {
             art.slide_aspect = dds_size(&bytes).map_or(2.0, |(w, h)| w / h);
             let gl = &r.gl;
             art.slide = r.textures.load_dds(gl, "main_menu_slide", &bytes, 0);
@@ -875,6 +904,7 @@ impl MenuArt {
     /// Frees the main menu's slideshow, title, and vignette textures from the GPU cache.
     pub fn free(&mut self, r: &mut Renderer) {
         let gl = &r.gl;
+        self.pending = None;
         for id in [self.slide.take(), self.title.take(), self.vignette.take()].into_iter().flatten() {
             r.textures.free(gl, id);
         }
@@ -921,14 +951,30 @@ impl MenuArt {
     /// texture while the screen is black between two.
     pub fn update(&mut self, r: &mut Renderer, dt: f32) {
         self.phase = match self.phase {
-            Phase::In(t) if t + dt >= FADE => Phase::Hold(0.0),
+            Phase::In(t) if t + dt >= FADE => {
+                if self.files.len() > 1 && self.pending.is_none() {
+                    let next = (self.shown + 1) % self.files.len();
+                    self.pending = prefetch_slide(self.files[next].clone());
+                }
+                Phase::Hold(0.0)
+            }
             Phase::In(t) => Phase::In(t + dt),
             Phase::Hold(t) if t + dt >= HOLD => Phase::Out(0.0),
             Phase::Hold(t) => Phase::Hold(t + dt),
             Phase::Out(t) if t + dt >= FADE => {
-                if self.files.len() > 1 {
-                    self.shown = (self.shown + 1) % self.files.len();
-                    if let (Some(slot), Ok(bytes)) = (self.slide, std::fs::read(&self.files[self.shown])) {
+                if let Some(rx) = self.pending.take() {
+                    use std::sync::mpsc::TryRecvError;
+                    let image = match rx.try_recv() {
+                        Err(TryRecvError::Empty) => {
+                            self.pending = Some(rx);
+                            None
+                        }
+                        result => {
+                            self.shown = (self.shown + 1) % self.files.len();
+                            result.ok().flatten()
+                        }
+                    };
+                    if let (Some(slot), Some(bytes)) = (self.slide, image) {
                         let gl = &r.gl;
                         if r.textures.replace_dds(gl, slot, &bytes, 0) {
                             self.slide_aspect = dds_size(&bytes).map_or(2.0, |(w, h)| w / h);
@@ -1100,5 +1146,30 @@ mod tests {
         m.update(Input { page_down: true, ..Default::default() }, 0.016);
         assert_eq!(m.save_sel, 19);
         assert_eq!(m.save_first, 20 - SAVE_ROWS);
+    }
+}
+
+#[cfg(test)]
+mod slide_tests {
+    use super::*;
+
+    #[test]
+    fn prefetch_delivers_exact_image_and_rejects_bad_sizes() {
+        let path = std::env::temp_dir().join(format!("nv-slide-{}.dds", std::process::id()));
+        let mut bytes = vec![0u8; 262272];
+        bytes[..4].copy_from_slice(b"DDS ");
+        bytes[12..16].copy_from_slice(&512u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&1024u32.to_le_bytes());
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        let rx = prefetch_slide(path.clone()).unwrap();
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap(), bytes);
+        file.set_len(SLIDE_LIMIT + 1).unwrap();
+        assert!(read_slide(&path).is_none());
+        file.set_len(127).unwrap();
+        assert!(read_slide(&path).is_none());
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_slide(&path).is_none());
     }
 }
