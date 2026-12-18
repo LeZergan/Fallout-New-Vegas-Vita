@@ -14,6 +14,7 @@ pub mod controls;
 pub mod creature_attacks;
 pub mod dialogue;
 pub mod footsteps;
+pub mod furniture;
 pub mod breathmeter;
 pub mod grenademark;
 pub mod heartbeat;

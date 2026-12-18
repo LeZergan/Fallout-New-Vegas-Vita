@@ -5133,7 +5133,22 @@ impl World {
                 self.actors_here = None;
                 self.ai_index.remove(&r);
                 self.everyone.remove(&r);
-                self.combat.peaceful.remove(&r);
+                self.combat.forget_spawn(r, i);
+                self.flee_checks.remove(&r);
+                self.sight_kept.remove(&r);
+                self.ai_speed.remove(&i);
+                self.npc_seen.remove(&i);
+                self.npc_seats.remove(&i);
+                self.out_cold.remove(&i);
+                a.turning.remove(&i);
+                a.overlay.remove(&i);
+                a.idle_layer.remove(&i);
+                a.seat_clip.remove(&i);
+                a.held.remove(&i);
+                a.layers.remove(&i);
+                a.look_at.remove(&i);
+                a.nod.remove(&i);
+                a.full_attack(i, None);
                 if let Some(gai) = self.gai.as_mut() {
                     gai.drop_actor(r);
                 }
@@ -5641,7 +5656,8 @@ impl World {
                 }
                 // NVForever has it fighting the player: New Vitas's fight takes it (its AI
                 // walked such actors up to the player, who never attacked: 2026-11-28).
-                if present && !a.states[i].dead && !self.combat.arms.hostile.contains_key(&id.0) && g.awareness.actors.get(&id).is_some_and(|w| w.state.in_combat() && w.targets.contains_key(&fnv_sim::FormId::PLAYER_REF)) {
+                if present && !a.states[i].dead && !self.combat.arms.hostile.contains_key(&id.0)
+                    && !g.awareness.tactics.flights.contains_key(&id) && g.combat_target_of(id) == Some(fnv_sim::FormId::PLAYER_REF) {
                     turned.push((i, id.0));
                 }
                 // Alive again in the game (a script's ResurrectActor: 76 quests use it): up
@@ -5709,7 +5725,9 @@ impl World {
                         continue;
                     }
                     let id = fnv_sim::FormId(a.placed[i].form_id);
-                    if self.combat.arms.hostile.contains_key(&id.0) || self.combat.fleeing.contains_key(&id.0) {
+                    // A cooked hostile record supplies equipment, not target priority.
+                    // Keep the rules engine's chosen opponent for this reference.
+                    if self.combat.fleeing.contains_key(&id.0) || g.awareness.tactics.flights.contains_key(&id) {
                         continue;
                     }
                     let Some(t) = g.combat_target_of(id).filter(|t| *t != fnv_sim::FormId::PLAYER_REF) else { continue };
@@ -5786,6 +5804,7 @@ impl World {
                     .and_then(|s| s.inventory.as_ref())
                     .and_then(|inv| inv.equipped().into_iter().find(|w| self.combat.arms.guns.contains_key(&w.0)))
                     .map(|w| w.0);
+                self.combat.track_player_fight(r);
                 self.combat.arms.hostile.insert(r, gun);
                 self.combat.peaceful.remove(&r);
                 crate::info!("NPCs: {} fights the player (NVForever), {}", a.placed[i].name, if gun.is_some() { "with a gun" } else { "up close" });
@@ -5928,7 +5947,8 @@ impl World {
             }
             // A fight takes it over; a hit reaction holds it where it stands (the AI goes
             // on from there after).
-            if self.combat.arms.hostile.contains_key(&r) || self.combat.fleeing.contains_key(&r) || self.combat.flinches.contains_key(&i) {
+            if self.combat.arms.hostile.contains_key(&r) || self.combat.rivals.contains_key(&r)
+                || self.combat.fleeing.contains_key(&r) || self.combat.flinches.contains_key(&i) {
                 let s = a.states[i];
                 gai.hand_back(g, r, s.pos.to_array(), s.rot_z);
                 continue;
@@ -5965,6 +5985,20 @@ impl World {
                     gai.set_feet(r, new.to_array());
                 }
             }
+            // The walker and player separation can both cross a solid on
+            // an otherwise valid path. Door transfers already changed pos.
+            // Keep scripted jumps and furniture root motion out of this check.
+            let old = a.states[i].pos;
+            if a.placed[i].place == me_place && old != new && !self.npc_seats.contains_key(&i)
+                && (new - old).truncate().length_squared() <= 400.0 * 400.0
+                && !nvv_game::combat::walk_clear(old, new, a.movement_body_size(i).1,
+                    &mut |a, b| self.collision.segment_clear(a, b))
+            {
+                new = old;
+                gai.set_feet(r, old.to_array());
+                let cell = g.world.peek(fnv_sim::FormId(r)).and_then(|state| state.cell);
+                let _ = g.set_actor_place(fnv_sim::FormId(r), cell, old.to_array(), heading);
+            }
             let s = &mut a.states[i];
             let moved = (new - s.pos).truncate().length();
             // A jump (a door, a script's MoveTo) is no walk.
@@ -5989,7 +6023,20 @@ impl World {
                 a.set_seat_clip(i, None);
             }
             if let (Some(fr), false) = (using, self.npc_seats.contains_key(&i)) {
-                let near = self.seats_by_ref.get(&fr).and_then(|ks| ks.iter().copied().min_by(|&p, &q| self.seats[p].2.distance_squared(new).total_cmp(&self.seats[q].2.distance_squared(new))));
+                // TESObjectREFR::GetClosestFreeMarker @fnv 0x005686b0 (decomp
+                // src/fallout_shared/tesobjectrefr.cpp). Reserve by entry index
+                // through the exit clip, including the player's seat.
+                let entries = self.seats_by_ref.get(&fr);
+                let near = entries.and_then(|ks| nvv_game::furniture::closest_free_entry(
+                    ks, new, |k| self.seats[k].2,
+                    |k| self.seated.is_some_and(|(player, _)| player == k)
+                        || self.npc_seats.values().any(|other| other.k == k),
+                ));
+                if entries.is_some() && near.is_none() {
+                    // Undo GameAi's provisional marker. Retry on the next AI
+                    // step without putting this actor on top of the occupant.
+                    g.set_furniture_use(fnv_sim::FormId(r), None);
+                }
                 if let Some(k) = near {
                     let human = a.sit.contains_key(&a.placed[i].skeleton);
                     let female = human && g.actor_female(fnv_sim::FormId(r));
@@ -6009,7 +6056,9 @@ impl World {
                         crate::info!("Seats: {} takes {} ({fr:08X}) marker {marker}: entry ({:.0}, {:.0}), heading {:.0} deg, seated at ({:.0}, {:.0}), from ({:.0}, {:.0}){}", a.placed[i].name, self.seats[k].5, entry.x, entry.y, heading.to_degrees(), at.x, at.y, new.x, new.y, if on.is_some() { ", getting on" } else { "" });
                     }
                     self.npc_seats.insert(i, NpcSeat { r: fr, k, phase, t: 0.0, female, human, sounds: 0, walk: new });
-                    g.set_furniture_use(fnv_sim::FormId(r), Some(fnv_game::game::FurnitureUse { reference: fnv_sim::FormId(fr), marker_id: marker, state: if phase == SeatPhase::On { crate::gameterm::GETTING_ON } else { 3 } }));
+                    g.set_furniture_use(fnv_sim::FormId(r), phase.script_state().map(|state| fnv_game::game::FurnitureUse {
+                        reference: fnv_sim::FormId(fr), marker_id: marker, state,
+                    }));
                     let s = &mut a.states[i];
                     s.clip = if phase == SeatPhase::Approach { nvv_render::actors::Clip::Walk } else { nvv_render::actors::Clip::Sit };
                     s.anim_t = 0.0;
@@ -6047,6 +6096,9 @@ impl World {
                     let d = to.length();
                     let step = fnv_ai::NPC_WALK * dt;
                     if d > step.max(2.0) {
+                        // The AI mirrors its package choice each tick. Keep
+                        // GetSitting/GetSleeping clear until the entry clip.
+                        g.set_furniture_use(fnv_sim::FormId(r), None);
                         n.walk += (to / d * step).extend(0.0);
                         s.pos = Vec3::new(n.walk.x, n.walk.y, s.pos.z);
                         s.rot_z = to.x.atan2(to.y);
@@ -6058,6 +6110,9 @@ impl World {
                         continue;
                     }
                     n.phase = SeatPhase::On;
+                    g.set_furniture_use(fnv_sim::FormId(r), n.phase.script_state().map(|state| fnv_game::game::FurnitureUse {
+                        reference: fnv_sim::FormId(n.r), marker_id: marker, state,
+                    }));
                     n.t = 0.0;
                     s.anim_t = 0.0;
                 }
@@ -8085,7 +8140,8 @@ impl World {
             }
             return if self.live.is_none() { pressed & !SCE_CTRL_CROSS } else { pressed };
         }
-        if let Some(k) = self.seat.filter(|_| free && self.activator.is_none() && pressed & SCE_CTRL_CROSS != 0) {
+        if let Some(k) = self.seat.filter(|&k| free && self.activator.is_none() && pressed & SCE_CTRL_CROSS != 0
+            && !self.npc_seats.values().any(|n| n.k == k)) {
             let (r, entry, heading, marker, name) = (self.seats[k].0, self.seats[k].2, self.seats[k].3, self.seats[k].4, self.seats[k].5.clone());
             self.seated = Some((k, self.body.pos));
             // Where getting on leaves the body and how it turns (the player's own clips,
@@ -10654,6 +10710,13 @@ impl World {
             let at = g.world.peek(id).map(|s| (s.cell.map(|c| format!("{:08X}", c.0)), s.pos.map(|x| x.round())));
             let package = g.current_package(id).map(|p| format!("{} ({:08X})", g.data.name(p), p.0));
             crate::info!("Script: where {r:08X}: {at:?}, package {package:?}");
+            if r != 0 {
+                let threshold = g.confidence_threshold(id);
+                crate::info!("Script: actor {r:08X} present={} aggression={} confidence_threshold={threshold:.3} state={} target={:?} flight={:?} hostile={} flee={:?}",
+                    g.present(id), g.aggression_of(id), g.awareness.state(id).name(),
+                    g.combat_target_of(id).map(|t| t.0), g.awareness.tactics.flights.get(&id).map(|f| (f.from.0, f.forced)),
+                    self.combat.arms.hostile.contains_key(&r), self.combat.fleeing.get(&r));
+            }
         }
         // Where it is drawn, and how it moves (the fork's own walks and chases).
         if let Some(a) = self.actors.as_ref() {
@@ -10680,8 +10743,10 @@ impl World {
         if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
             g.player.controls_disabled = [false; 7];
         }
-        // A sheet of the opening left behind stands before everything.
+        // Close both views together. A stale message overlay pauses the
+        // whole simulation and can send its next button to a different menu.
         self.chargen = None;
+        self.nv_menu = None;
         self.game.close_menu_now();
     }
 
@@ -13820,7 +13885,10 @@ impl World {
         let scene = &self.scene;
         let ground = |x: f32, y: f32| if matches!(place, Place::Exterior(_)) { scene.height_at(x, y) } else { None };
         // A line of sight: over the landscape (outside) and through no collision.
-        let coll = &mut self.collision;
+        // Shots can pass through grates. Movement must use solid collision.
+        // The two callbacks run synchronously, one at a time.
+        let coll = std::cell::RefCell::new(&mut self.collision);
+        let mut solid_clear = |a, b| coll.borrow_mut().segment_clear(a, b);
         let outside = matches!(place, Place::Exterior(_));
         let mut sight = |a: Vec3, b: Vec3| {
             if outside {
@@ -13832,7 +13900,7 @@ impl World {
                     }
                 }
             }
-            coll.sight_clear(a, b)
+            coll.borrow_mut().sight_clear(a, b)
         };
         self.combat.rules_decide = self.game.running();
         let ev = if self.live.is_some() {
@@ -13847,7 +13915,7 @@ impl World {
             drop(a);
             nvv_game::combat::Events::default()
         } else {
-            self.combat.update(&mut actors.borrow_mut(), place, self.eye, dir, self.body.pos, shot, dt, &ground, Some(&self.nav), &mut sight)
+            self.combat.update(&mut actors.borrow_mut(), place, self.eye, dir, self.body.pos, shot, dt, &ground, Some(&self.nav), &mut sight, &mut solid_clear)
         };
         let mut ev = ev;
         fight_mark(2, &mut fight_t);
@@ -16186,7 +16254,8 @@ impl World {
                     let _ = (feet, flat);
                     pick_capsule(eye, view, t.2, t.2 + Vec3::Z * 90.0, 40.0, PICK_REACH).map(|d| (k, d))
                 })
-                .filter(|(k, _)| self.game.ref_enabled(self.seats[*k].0) && !self.game.seat_taken(self.seats[*k].0))
+                .filter(|(k, _)| self.game.ref_enabled(self.seats[*k].0) && !self.npc_seats.values().any(|n| n.k == *k)
+                    && !self.game.seat_taken(self.seats[*k].0))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(k, _)| k)
         } else {
@@ -16838,7 +16907,28 @@ impl World {
             return;
         }
         let mut hits = std::mem::take(&mut self.hits_to_react);
-        let fighting = self.game.detection_settle(&self.detect_people, &hits, &self.combat.fleeing, &mut self.flee_checks, &mut self.detect_log);
+        let fighting = self.game.detection_settle(&self.detect_people, &hits, &mut self.flee_checks, &mut self.detect_log);
+        // The engine clears a flight on calm, death and script cancellation.
+        if let Some(g) = self.game.game_mut() {
+            let flights = &g.awareness.tactics.flights;
+            self.combat.sync_player_fights(
+                |r| {
+                    let id = fnv_sim::FormId(r);
+                    !flights.contains_key(&id) && g.combat_target_of(id) == Some(fnv_sim::FormId::PLAYER_REF)
+                },
+                |r| {
+                    if !self.everyone.is_empty() {
+                        self.everyone.insert(r);
+                    }
+                    self.talk_ok.remove(&r);
+                    self.flee_checks.remove(&r);
+                },
+            );
+            self.combat.sync_flights(
+                |r| flights.get(&fnv_sim::FormId(r)).is_some_and(|f| f.from == fnv_sim::FormId::PLAYER_REF),
+                |r| self.ai_index.get(&r).copied(),
+            );
+        }
         hits.clear();
         self.hits_to_react = hits;
         for l in self.detect_log.drain(..) {
@@ -16851,16 +16941,16 @@ impl World {
                 (a.placed[i].name.clone(), (a.states[i].pos - feet).truncate().length())
             };
             if flees {
-                if self.combat.fleeing.insert(r, false).is_none() {
+                if self.combat.begin_flight(r) {
                     self.combat.arms.hostile.remove(&r);
                     self.combat.peaceful.insert(r);
-                    if let Some(ai) = self.gai.as_mut() {
-                        ai.drop_actor(r);
-                    }
+                    // As with fighters, npc_ai hands back the latest feet while
+                    // fleeing, then the original package can resume on calm.
                     crate::info!("NPCs: {name} flees from the player");
                 }
                 continue;
             }
+            self.combat.track_player_fight(r);
             self.npc_takes_up_fight(r, i, &name, distance);
         }
     }
@@ -19335,15 +19425,7 @@ fn pick_move(moves: &HashMap<(u8, bool, bool), FurnitureMove>, marker: u8, off: 
     female.then(|| moves.get(&(marker, off, true))).flatten().or_else(|| moves.get(&(marker, off, false))).cloned()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SeatPhase {
-    /// Walking the last steps to the entry point (NVForever furniture.md §5: "the actor
-    /// takes the last steps to the entry point"); the AI brought it near the furniture.
-    Approach,
-    On,
-    Loop,
-    Off,
-}
+use nvv_game::furniture::SeatPhase;
 
 /// Farther than this from its seat's entry point, an NPC walks there before it gets on.
 const SEAT_APPROACH_NEAR: f32 = 16.0;

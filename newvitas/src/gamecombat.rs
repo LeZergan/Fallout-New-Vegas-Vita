@@ -1120,7 +1120,6 @@ impl GameLayer {
         &mut self,
         people: &[Seen],
         hits: &[(u32, u32, [f32; 3])],
-        fleeing: &std::collections::HashMap<u32, bool>,
         checks: &mut FleeChecks,
         log: &mut Vec<String>,
     ) -> Vec<(u32, bool)> {
@@ -1173,22 +1172,34 @@ impl GameLayer {
             log.push(format!("Detection: {allies} allies take up the fight, {alarmed} comrades alarmed"));
         }
         let player_at = position_of(g, player);
+        // A confidence modifier belongs to this fight only. CombatState_CheckShouldFlee
+        // (decomp src/staging/blk_009a0000_od.cpp @fnv 0x009a1380) requires
+        // a target and compares the actor's own modified confidence.
+        checks.retain(|&r, _| g.combat_target_of(FormId(r)) == Some(player));
         let mut out = Vec::new();
         for p in people {
             let id = FormId(p.id);
             if g.is_dead(id) {
                 continue;
             }
-            let fights = g.awareness.actors.get(&id).is_some_and(|w| w.state.in_combat() && w.targets.contains_key(&player));
-            if !fights {
+            // Being on a target list does not mean the actor picked the player.
+            if g.combat_target_of(id) != Some(player) {
                 continue;
             }
-            let flees = fleeing.contains_key(&p.id) || flees_now(g, id, checks);
-            if flees && !fleeing.contains_key(&p.id) {
-                if let Some(at) = player_at {
-                    g.start_flight(id, player, at);
+            // Respect the rules engine's active flight, including ForceFlee.
+            // A stale renderer flag cannot turn a new encounter into a rout.
+            let flees = if let Some(f) = g.awareness.tactics.flights.get(&id) {
+                if f.from != player {
+                    continue;
                 }
-            }
+                true
+            } else if flees_now(g, id, checks) {
+                let Some(at) = player_at else { continue };
+                g.start_flight(id, player, at);
+                true
+            } else {
+                false
+            };
             out.push((p.id, flees));
         }
         detect_us(9, t);

@@ -1655,7 +1655,7 @@ Stimpak 4")),
                     let p = a.lerp(b, k as f32 / n as f32);
                     !world.height_at(p.x, p.y).is_some_and(|h| h > p.z)
                 })
-            });
+            }, &mut |_, _| true); // Terrain-only viewer has no collision world.
             for &(i, hit, dmg) in &ev.npc_shots {
                 let a = actors.as_ref().unwrap().borrow();
                 if let Some(g) = combat.arms.gun_of(a.placed[i].form_id) {

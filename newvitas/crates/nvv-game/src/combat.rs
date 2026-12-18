@@ -33,8 +33,19 @@ struct Chase {
     failed: bool,
 }
 
+/// Follow the donor actor_physics.rs movement invariant: resolve static
+/// collision even when no other actor clipped this step. This fork uses
+/// the cooked collision mesh rather than the donor Rapier controller.
+pub fn walk_clear(from: Vec3, to: Vec3, height: f32, solid_clear: &mut dyn FnMut(Vec3, Vec3) -> bool) -> bool {
+    if from.truncate() == to.truncate() {
+        return true;
+    }
+    let chest = Vec3::Z * (height * 0.45).clamp(18.0, 48.0);
+    solid_clear(from + chest, to + chest)
+}
+
 /// A sidestep may not cross solid geometry or leave the actor's walkable floor.
-fn adjusted_footing(body: Body, step: Vec2, nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, sight: &mut dyn FnMut(Vec3, Vec3) -> bool) -> Option<Vec3> {
+fn adjusted_footing(body: Body, step: Vec2, nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, solid_clear: &mut dyn FnMut(Vec3, Vec3) -> bool) -> Option<Vec3> {
     if step.length_squared() < 1e-6 {
         return None;
     }
@@ -47,8 +58,7 @@ fn adjusted_footing(body: Body, step: Vec2, nav: Option<&NavWorld>, ground: &dyn
     } else {
         ground(to).unwrap_or(from.z)
     };
-    let chest = Vec3::Z * (body.height * 0.45).clamp(18.0, 48.0);
-    ((to.z - from.z).abs() <= 36.0 && sight(from + chest, to + chest)).then_some(to)
+    ((to.z - from.z).abs() <= 36.0 && walk_clear(from, to, body.height, solid_clear)).then_some(to)
 }
 
 /// The turn rate (radians a second) from which a standing person plays its turn clip.
@@ -269,13 +279,13 @@ fn shot_point(muzzle: Vec3, feet: Vec3, cone_deg: f32, u1: f32, u2: f32) -> Opti
     ((p - feet).truncate().length() <= BODY_RADIUS && (feet.z..=feet.z + BODY_HEIGHT).contains(&p.z)).then_some(p)
 }
 
-fn walk_around(state: &mut ActorState, way: Vec2, dt: f32, speed: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, sight: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
+fn walk_around(state: &mut ActorState, way: Vec2, dt: f32, speed: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, solid_clear: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
     let from = state.pos;
     let step = way.normalize_or_zero() * (speed * dt).min(way.length());
     let body = bodies[slot];
     let clipped = body.map_or(step, |body| body_spacing::clip(body, step, bodies));
     let to = if let Some(body) = body.filter(|_| (clipped - step).length_squared() > 1e-5) {
-        let mut to = adjusted_footing(body, clipped, nav, ground, sight);
+        let mut to = adjusted_footing(body, clipped, nav, ground, solid_clear);
         if clipped.length_squared() < step.length_squared() * 0.5 {
             // Follow the edge of an actor blocking the centre line. Prefer the same
             // side on successive frames, and try the other when there's a wall.
@@ -285,7 +295,7 @@ fn walk_around(state: &mut ActorState, way: Vec2, dt: f32, speed: f32, slot: usi
                 if detour.length_squared() <= clipped.length_squared() {
                     continue;
                 }
-                if let Some(pos) = adjusted_footing(body, detour, nav, ground, sight) {
+                if let Some(pos) = adjusted_footing(body, detour, nav, ground, solid_clear) {
                     to = Some(pos);
                     break;
                 }
@@ -295,7 +305,7 @@ fn walk_around(state: &mut ActorState, way: Vec2, dt: f32, speed: f32, slot: usi
     } else {
         let mut to = from + step.extend(0.0);
         to.z = nav.and_then(|n| n.height_at(to + Vec3::Z * 40.0)).or_else(|| ground(to)).unwrap_or(from.z);
-        to
+        if walk_clear(from, to, body.map_or(128.0, |b| b.height), solid_clear) { to } else { from }
     };
     state.pos = to;
     if let Some(body) = &mut bodies[slot] {
@@ -467,6 +477,9 @@ pub struct Combat {
     /// a melee weapon of the arms list. They chase, swing and shoot at it as at the player,
     /// their blows going to [`Events::npc_hits`] [NVForever combat AI: `combat_target_of`].
     pub rivals: HashMap<u32, (usize, Option<u32>)>,
+    /// Live player fights only, one per participating reference. The weapons
+    /// table also contains preloaded actors who have never acquired a target.
+    player_fights: std::collections::HashSet<u32>,
     /// The gunmen that dodge, keep their range and take cover (by reference; those that can
     /// walk, `World::npc_takes_up_fight`).
     pub tactics: HashMap<u32, Fighter>,
@@ -628,7 +641,91 @@ impl Combat {
     }
 
     pub fn new() -> Combat {
-        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), rules_decide: false, tilted: HashMap::new(), flinches: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
+        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), player_fights: Default::default(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), rules_decide: false, tilted: HashMap::new(), flinches: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
+    }
+
+    /// A recycled render slot has no relationship to its last occupant.
+    /// Drop both outgoing and incoming targets before another reference binds it.
+    pub fn forget_spawn(&mut self, r: u32, i: usize) {
+        self.chases.remove(&i);
+        self.lost.remove(&i);
+        self.flinches.remove(&i);
+        self.tilted.remove(&i);
+        self.stepping.remove(&i);
+        self.aim.remove(&i);
+        self.burst.remove(&i);
+        self.since_shot.remove(&i);
+        self.bitten.retain(|&(actor, _)| actor != i);
+        self.queued_parts.retain(|(_, hit)| hit.actor != i);
+        self.target = self.target.filter(|&target| target != i);
+        self.near_age = NEAR_EVERY + 1.0;
+        self.rivals.retain(|&id, (target, _)| id != r && *target != i);
+        self.peaceful.remove(&r);
+        self.fleeing.remove(&r);
+        self.player_fights.remove(&r);
+        self.arms.hostile.remove(&r);
+        self.detect.remove(&r);
+        self.cones.remove(&r);
+        self.natural_attacks.remove(&r);
+        self.creature_swings.remove(&r);
+        self.fetch.remove(&r);
+        self.tactics.remove(&r);
+        self.strikers.remove(&r);
+        self.npc_blocking.remove(&r);
+        self.delay_mult.remove(&r);
+        self.weapon_attacks.remove(&r);
+    }
+
+    pub fn track_player_fight(&mut self, r: u32) {
+        self.player_fights.insert(r);
+    }
+
+    /// Actor::StopCombat, decomp src/fallout/ai/actor.cpp @fnv 0x008a06c0.
+    /// Drop the actor from the player's combat list when the rules engine
+    /// ends this fight or selects a different enemy. Leave unrelated actors
+    /// and their original equipment alone. The regular idle path ends clips.
+    pub fn sync_player_fights(&mut self, mut still_fighting: impl FnMut(u32) -> bool, mut ended: impl FnMut(u32)) {
+        self.player_fights.retain(|&r| {
+            if still_fighting(r) {
+                return true;
+            }
+            self.arms.hostile.remove(&r);
+            self.peaceful.insert(r);
+            self.npc_blocking.remove(&r);
+            self.weapon_attacks.remove(&r);
+            self.creature_swings.remove(&r);
+            self.tactics.remove(&r);
+            self.strikers.remove(&r);
+            self.fetch.remove(&r);
+            self.delay_mult.remove(&r);
+            self.cones.remove(&r);
+            ended(r);
+            false
+        });
+    }
+
+    /// Only start a run once. Repeated detection must not reset a cowering actor.
+    pub fn begin_flight(&mut self, r: u32) -> bool {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.fleeing.entry(r) {
+            slot.insert(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The rules engine owns flight lifetime. A previous fight must not
+    /// override the next decision for this reference or affect its neighbours.
+    pub fn sync_flights(&mut self, mut active: impl FnMut(u32) -> bool, mut ended: impl FnMut(u32) -> Option<usize>) {
+        self.fleeing.retain(|&r, _| {
+            if active(r) {
+                return true;
+            }
+            if let Some(i) = ended(r) {
+                self.chases.remove(&i);
+            }
+            false
+        });
     }
 
     pub fn committed_weapon(&self, actor: u32) -> Option<u32> {
@@ -647,7 +744,7 @@ impl Combat {
     /// player's weapon fired this frame (`crate::weapon::Gun`); `ground(x, y)` the
     /// landscape's height outside.
     #[allow(clippy::too_many_arguments)]
-    pub fn update(&mut self, actors: &mut ActorSet, place: Place, eye: Vec3, dir: Vec3, feet: Vec3, shot: Option<f32>, dt: f32, ground: &dyn Fn(f32, f32) -> Option<f32>, nav: Option<&NavWorld>, sight: &mut dyn FnMut(Vec3, Vec3) -> bool) -> Events {
+    pub fn update(&mut self, actors: &mut ActorSet, place: Place, eye: Vec3, dir: Vec3, feet: Vec3, shot: Option<f32>, dt: f32, ground: &dyn Fn(f32, f32) -> Option<f32>, nav: Option<&NavWorld>, sight: &mut dyn FnMut(Vec3, Vec3) -> bool, solid_clear: &mut dyn FnMut(Vec3, Vec3) -> bool) -> Events {
         let mut ev = Events::default();
         self.hit_flash = (self.hit_flash - dt).max(0.0);
         if let Some(t) = self.dead_for.as_mut() {
@@ -872,7 +969,7 @@ impl Combat {
                     }
                 }
                 let way = (target - s.pos).truncate();
-                let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, sight);
+                let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
                 s.anim_t += (moved / speed).min(dt);
                 continue;
             }
@@ -923,7 +1020,7 @@ impl Combat {
                     }
                 }
                 let way = (target - s.pos).truncate();
-                let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, sight);
+                let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
                 s.anim_t += (moved / speed).min(dt);
                 continue;
             }
@@ -1081,7 +1178,7 @@ impl Combat {
                     // reach for the moment of contact meant no creature ever hit a moving
                     // player (2026-12-02).
                     if dist > reach * 0.6 {
-                        walk_around(s, (feet - s.pos).truncate(), dt, speed, slot, &mut bodies, nav, &ground_at, sight);
+                        walk_around(s, (feet - s.pos).truncate(), dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
                     }
                     let dist = (s.pos - feet).truncate().length();
                     let in_range = lost_for.is_none() && dist <= reach * MOVING_LEEWAY && (feet.z - s.pos.z).abs() <= until;
@@ -1289,7 +1386,7 @@ impl Combat {
                 }
                 if let Some(w) = c.way.first() {
                     let (facing, way) = (s.rot_z, (*w - s.pos).truncate());
-                    let moved = walk_around(s, way, dt, STEP_SPEED, slot, &mut bodies, Some(nav), &ground_at, sight);
+                    let moved = walk_around(s, way, dt, STEP_SPEED, slot, &mut bodies, Some(nav), &ground_at, solid_clear);
                     s.rot_z = facing;
                     let forward = Vec2::new(facing.sin(), facing.cos());
                     let (ahead, right) = (way.dot(forward), way.dot(Vec2::new(forward.y, -forward.x)));
@@ -1428,7 +1525,7 @@ impl Combat {
                     }
                 }
                 let way = (target - s.pos).truncate();
-                let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, sight);
+                let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
                 anim_dt = (moved / speed).min(dt);
             } else {
                 if s.clip != Clip::Attack {
@@ -1437,7 +1534,7 @@ impl Combat {
                 }
                 // Still after the player while it attacks (see the swing's above).
                 if dist > reach * 0.6 {
-                    walk_around(s, (feet - s.pos).truncate(), dt, speed, slot, &mut bodies, nav, &ground_at, sight);
+                    walk_around(s, (feet - s.pos).truncate(), dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
                 }
                 let dist = (s.pos - feet).truncate().length();
                 // One bite per attack cycle, halfway through it, if the player is in reach then.
@@ -1471,7 +1568,7 @@ impl Combat {
                 let Some(body) = bodies[slot].filter(|b| b.movable) else { continue };
                 let shift = body_spacing::correction(body, &bodies, dt);
                 let shift = body_spacing::clip(body, shift, &bodies);
-                if let Some(pos) = adjusted_footing(body, shift, nav, &ground_at, sight) {
+                if let Some(pos) = adjusted_footing(body, shift, nav, &ground_at, solid_clear) {
                     actors.states[i].pos = pos;
                     bodies[slot] = Some(Body { feet: pos, ..body });
                 }
@@ -1550,6 +1647,76 @@ mod attack_tests {
         assert!(moved > 5.0 && state.pos.y < 0.0);
         assert!(state.pos.distance(blocker.feet) >= 40.0);
         assert_eq!(bodies[0].unwrap().feet, state.pos);
+    }
+
+    #[test]
+    fn stop_combat_releases_only_the_reference_that_lost_its_target() {
+        let mut c = Combat::new();
+        for r in [10, 11, 12] {
+            c.arms.hostile.insert(r, Some(99));
+        }
+        c.track_player_fight(10);
+        c.track_player_fight(11);
+        c.npc_blocking.insert(10);
+        let mut ended = Vec::new();
+        c.sync_player_fights(|r| r == 11, |r| ended.push(r));
+        c.sync_player_fights(|r| r == 11, |r| ended.push(r));
+        assert_eq!(ended, vec![10]);
+        assert!(!c.npc_blocking.contains(&10));
+        assert!(c.peaceful.contains(&10));
+        assert!(!c.arms.hostile.contains_key(&10));
+        assert_eq!(c.arms.hostile[&11], Some(99));
+        assert_eq!(c.arms.hostile[&12], Some(99));
+    }
+
+    #[test]
+    fn spawn_reuse_cannot_inherit_a_pursuit_or_target() {
+        let mut c = Combat::new();
+        c.chases.entry(3).or_default();
+        c.aim.insert(3, 0.1);
+        c.aim.insert(4, 0.4);
+        c.begin_flight(10);
+        c.begin_flight(11);
+        c.target = Some(3);
+        c.rivals.insert(10, (4, None));
+        c.rivals.insert(11, (3, None));
+        c.rivals.insert(12, (4, None));
+        c.forget_spawn(10, 3);
+        assert!(c.chases.is_empty() && c.target.is_none());
+        assert_eq!(c.aim, HashMap::from([(4, 0.4)]));
+        assert_eq!(c.fleeing, HashMap::from([(11, false)]));
+        assert_eq!(c.rivals, HashMap::from([(12, (4, None))]));
+    }
+
+    #[test]
+    fn ending_one_flight_preserves_other_actors_and_cower_state() {
+        let mut combat = Combat::new();
+        assert!(combat.begin_flight(10) && combat.begin_flight(11));
+        combat.fleeing.insert(11, true);
+        assert!(!combat.begin_flight(11));
+        combat.chases.entry(3).or_default();
+        combat.chases.entry(4).or_default();
+        combat.sync_flights(|r| r == 11, |r| { assert_eq!(r, 10); Some(3) });
+        assert!(!combat.fleeing.contains_key(&10));
+        assert_eq!(combat.fleeing.get(&11), Some(&true));
+        assert!(!combat.chases.contains_key(&3) && combat.chases.contains_key(&4));
+        assert!(combat.begin_flight(10));
+    }
+
+    #[test]
+    fn ordinary_steps_check_solids_even_without_neighbours() {
+        for tracked in [true, false] {
+            let mut s = ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 20.0, max_health: 20.0, clip: Clip::Run, anim_t: 0.0, dead: false, fall: 0.0 };
+            let mut bodies = [tracked.then_some(Body { id: 2, feet: s.pos, radius: 20.0, height: 128.0, movable: true })];
+            let mut step = |actor: &mut ActorState, open: bool| {
+                walk_around(actor, Vec2::X * 100.0, 0.1, 200.0, 0, &mut bodies, None, &|_| Some(0.0),
+                    &mut |a, b| open || !(a.x < 10.0 && b.x >= 10.0 && a.z > 0.0))
+            };
+            assert_eq!(step(&mut s, false), 0.0);
+            assert_eq!(s.pos, Vec3::ZERO);
+            assert_eq!(step(&mut s, true), 20.0);
+            assert_eq!(s.pos.x, 20.0);
+        }
     }
 
     #[test]
