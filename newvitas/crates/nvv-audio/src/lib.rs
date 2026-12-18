@@ -288,6 +288,9 @@ struct Queue {
     looping: bool,
     ended: bool,
     pcm: Vec<i16>,
+    // Played samples. Compact on the decoder, never on the output thread.
+    consumed: usize,
+    file_backed: bool,
 }
 
 /// The streams to decode ahead, shared with the app's decoding thread.
@@ -295,8 +298,19 @@ struct Queue {
 pub struct Ahead(Arc<Mutex<Vec<Weak<Mutex<Queue>>>>>);
 
 impl Ahead {
+    /// Allow a card refill to block for 300 ms without interrupting playback.
+    /// 384 ms at 48 kHz (72 KiB stereo plus packet overshoot). Packed
+    /// voices retain the smaller window. This does not delay stream start.
+    pub fn work_for_playback(&self) -> usize {
+        self.work_with_leads(8192, 18432)
+    }
+
     /// At most two packets per stream per pass, so new voices get a turn.
     pub fn work(&self, lead: usize) -> usize {
+        self.work_with_leads(lead, lead)
+    }
+
+    fn work_with_leads(&self, lead: usize, file_lead: usize) -> usize {
         let streams: Vec<_> = {
             let mut list = self.0.lock().unwrap_or_else(|p| p.into_inner());
             list.retain(|w| w.strong_count() > 0);
@@ -306,7 +320,8 @@ impl Ahead {
         for stream in streams {
             let (mut source, looping, need) = {
                 let mut q = stream.lock().unwrap_or_else(|p| p.into_inner());
-                let have = q.pcm.len() / q.channels;
+                let lead = if q.file_backed { file_lead } else { lead };
+                let have = (q.pcm.len() - q.consumed) / q.channels;
                 if q.ended || have >= lead {
                     continue;
                 }
@@ -325,6 +340,8 @@ impl Ahead {
                 }
             }
             let mut q = stream.lock().unwrap_or_else(|p| p.into_inner());
+            let consumed = std::mem::take(&mut q.consumed);
+            q.pcm.drain(..consumed);
             q.pcm.append(&mut source.buf);
             q.ended = ended;
             q.source = Some(source);
@@ -432,6 +449,8 @@ impl Mixer {
                 channels,
                 looping,
                 ended: false,
+                consumed: 0,
+                file_backed: matches!(st.source, Source::File(_)),
                 pcm: std::mem::take(&mut st.buf),
                 source: Some(Box::new(st)),
             }));
@@ -597,15 +616,15 @@ impl Mixer {
                     let q = &mut *guard;
                     // Advance muted stems through the same window. Never seek or
                     // decode on the output thread, including during a fade.
-                    let skip = (p.pos as usize).min(q.pcm.len() / channels);
-                    q.pcm.drain(..skip * channels);
+                    let skip = (p.pos as usize).min((q.pcm.len() - q.consumed) / channels);
+                    q.consumed += skip * channels;
                     p.pos -= skip as f64;
                     short = !q.ended;
                     if g0 == [0.0; 2] && g1 == [0.0; 2] {
                         p.pos += step * frames as f64;
-                        return short || p.pos <= (q.pcm.len() / channels) as f64;
+                        return short || p.pos <= ((q.pcm.len() - q.consumed) / channels) as f64;
                     }
-                    &q.pcm
+                    &q.pcm[q.consumed..]
                 }
             };
             let total = data.len() / channels.max(1);
@@ -867,9 +886,18 @@ mod tests {
 
     #[test]
     fn file_stream_matches_memory_across_seek_and_multiple_loops() {
+        compare_file_loop(false);
+    }
+
+    #[test]
+    fn file_playback_survives_299_ms_decoder_stalls() {
+        compare_file_loop(true);
+    }
+
+    fn compare_file_loop(stalls: bool) {
         let pcm: Vec<i16> = (0..100_000).map(|i| (i * 13 % 17000) as i16).collect();
         let data = wav_bytes(&pcm);
-        let path = std::env::temp_dir().join(format!("nvv-audio-{}.wav", std::process::id()));
+        let path = std::env::temp_dir().join(format!("nvv-audio-{stalls}-{}.wav", std::process::id()));
         let mut f = std::fs::File::create_new(&path).unwrap();
         std::io::Write::write_all(&mut f, &data).unwrap();
         drop(f);
@@ -882,7 +910,13 @@ mod tests {
         actual.add_prepared(track, 1.0, true, Volume::Music);
         let (mut a, mut b) = ([0; 1024], [0; 1024]);
         for i in 0..320 {
-            while ahead.work(8192) > 0 {}
+            // Periodically stop servicing the decoder for 28 callbacks
+            // (299 ms at 48 kHz), including a stall across the loop point.
+            if !stalls {
+                while ahead.work(8192) > 0 {}
+            } else if !(10..38).contains(&(i % 80)) {
+                while ahead.work_for_playback() > 0 {}
+            }
             actual.mix(&mut a);
             reference.mix(&mut b);
             assert_eq!(a, b, "buffer {i}");

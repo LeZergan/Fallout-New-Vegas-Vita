@@ -51,9 +51,6 @@ const MODE_STEREO: i32 = 1;
 const PRIORITY: i32 = 64;
 /// The streams' decoding thread: below the mix, above the workers.
 const DECODE_PRIORITY: i32 = 80;
-/// Frames each stream is decoded ahead of its play point (170 ms; 32 KiB a stereo stream).
-const LEAD: usize = 8192;
-
 pub fn start(mixer: nvv_audio::Shared) {
     // Music, voices and radio decoded on a thread of their own, the mix only reading them:
     // three MP3 music layers decoded in the mix took 4.7 ms of each 10.7 ms buffer, peaks at
@@ -66,7 +63,7 @@ pub fn start(mixer: nvv_audio::Shared) {
         }
         loop {
             let t = crate::now_us();
-            let n = ahead.work(LEAD);
+            let n = ahead.work_for_playback();
             if n > 0 {
                 DECODED.fetch_add(n as u32, Ordering::Relaxed);
                 DECODE_US.fetch_add((crate::now_us() - t) as u32, Ordering::Relaxed);
