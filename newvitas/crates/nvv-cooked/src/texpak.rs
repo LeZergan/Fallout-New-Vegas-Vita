@@ -120,6 +120,8 @@ pub struct Pack {
     entries: Vec<Entry>,
     part_count: usize,
     pool: Mutex<VecDeque<(u16, Arc<File>)>>,
+    // Serialize cold opens only. A hit never waits on the card under the pool lock.
+    opening: Mutex<()>,
 }
 
 impl Pack {
@@ -142,6 +144,7 @@ impl Pack {
             entries,
             part_count,
             pool: Mutex::new(VecDeque::with_capacity(MAX_OPEN_PARTS)),
+            opening: Mutex::new(()),
         })
     }
 
@@ -227,25 +230,41 @@ impl Pack {
         true
     }
 
-    /// The open file of a part.
+    fn cached_part(&self, part: u16) -> Option<Arc<File>> {
+        let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+        let index = pool.iter().rposition(|(p, _)| *p == part)?;
+        let (_, file) = pool.remove(index)?;
+        pool.push_back((part, file.clone()));
+        Some(file)
+    }
+
     fn part(&self, part: u16) -> Option<Arc<File>> {
+        self.part_with(part, || {
+            crate::keep::count_open();
+            File::open(self.dir.join(part_of(&self.stem, part))).ok()
+        })
+    }
+
+    /// Keep a single opener per pack. Recheck after acquiring the gate in case
+    /// another worker just populated this entry. Drop evicted handles outside
+    /// the lookup lock too: closing a file can also wait on the card.
+    fn part_with(&self, part: u16, open: impl FnOnce() -> Option<File>) -> Option<Arc<File>> {
         if part as usize >= self.part_count {
             return None;
         }
-        // Opened under the lock: whoever else needs it waits, instead of opening it as well.
-        let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
-        let open = pool.iter().rposition(|(p, _)| *p == part).and_then(|i| pool.remove(i));
-        let file = match open {
-            Some((_, f)) => f,
-            None => {
-                crate::keep::count_open();
-                Arc::new(File::open(self.dir.join(part_of(&self.stem, part))).ok()?)
-            }
-        };
-        pool.push_back((part, file.clone()));
-        if pool.len() > MAX_OPEN_PARTS {
-            pool.pop_front();
+        if let Some(hit) = self.cached_part(part) {
+            return Some(hit);
         }
+        let _opening = self.opening.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(hit) = self.cached_part(part) {
+            return Some(hit);
+        }
+        let file = Arc::new(open()?);
+        let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+        let evicted = if pool.len() == MAX_OPEN_PARTS { pool.pop_front() } else { None };
+        pool.push_back((part, file.clone()));
+        drop(pool);
+        drop(evicted);
         Some(file)
     }
 }
@@ -273,21 +292,28 @@ fn parse_index(b: &[u8]) -> Option<Vec<Entry>> {
     entries.windows(2).all(|w| w[0].key < w[1].key).then_some(entries)
 }
 
-static PACKS: OnceLock<Mutex<HashMap<PathBuf, Option<Arc<Pack>>>>> = OnceLock::new();
+// Adapt the per-pack lazy initialization from the donor's
+// vita/nvv-game/src/cell_scene.rs (Assets). Cache missing indexes as before.
+// A slow index read blocks only readers of the same directory.
+type PackCache = OnceLock<Mutex<HashMap<PathBuf, Arc<OnceLock<Option<Arc<Pack>>>>>>>;
+static PACKS: PackCache = OnceLock::new();
+static FOLDER_PACKS: PackCache = OnceLock::new();
+
+fn cached_pack(cache: &PackCache, dir: &Path, open: impl FnOnce() -> Option<Pack>) -> Option<Arc<Pack>> {
+    let slot = {
+        let mut map = cache.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+        match map.get(dir) {
+            Some(slot) => slot.clone(),
+            None => map.entry(dir.to_owned()).or_default().clone(),
+        }
+    };
+    slot.get_or_init(|| open().map(Arc::new)).clone()
+}
 
 /// The pack of a cooked folder, opened once per process (None when it has none).
 pub fn pack(cooked: &Path) -> Option<Arc<Pack>> {
-    let all = PACKS.get_or_init(Default::default);
-    let mut g = all.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(p) = g.get(cooked) {
-        return p.clone();
-    }
-    let p = Pack::open(&cooked.join(crate::TEXTURE_DIR)).map(Arc::new);
-    g.insert(cooked.to_path_buf(), p.clone());
-    p
+    cached_pack(&PACKS, cooked, || Pack::open(&cooked.join(crate::TEXTURE_DIR)))
 }
-
-static FOLDER_PACKS: OnceLock<Mutex<HashMap<PathBuf, Option<Arc<Pack>>>>> = OnceLock::new();
 
 /// A file of a packed actor folder (`actors/models`, `anims`, `parts`): from the folder's pack,
 /// else its loose file.
@@ -296,12 +322,7 @@ pub fn read_actor_file(cooked: &Path, sub: &str, name: &str) -> Option<Vec<u8>> 
         return Some(b);
     }
     let dir = cooked.join(crate::actors::ACTOR_DIR).join(sub);
-    let pack = {
-        let all = FOLDER_PACKS.get_or_init(Default::default);
-        let mut g = all.lock().unwrap_or_else(|p| p.into_inner());
-        let packs = cooked.join(PACK_DIR);
-        g.entry(dir.clone()).or_insert_with(|| Pack::open_stem(&packs, sub, true).map(Arc::new)).clone()
-    };
+    let pack = cached_pack(&FOLDER_PACKS, &dir, || Pack::open_stem(&cooked.join(PACK_DIR), sub, true));
     pack.and_then(|p| p.read(name)).or_else(|| std::fs::read(dir.join(name)).ok())
 }
 
@@ -313,8 +334,10 @@ static PREFETCH_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn prefetched(sub: &str, name: &str) -> Option<Vec<u8>> {
     let all = PREFETCHED.get_or_init(Default::default);
-    let g = all.lock().unwrap_or_else(|p| p.into_inner());
-    g.get(&(sub.to_string(), name.to_string())).map(|b| b.as_ref().clone())
+    let key = (sub.to_string(), name.to_string());
+    let bytes = all.lock().unwrap_or_else(|p| p.into_inner()).get(&key).cloned()?;
+    // The generation can be cleared now, even while copying a large model.
+    Some(Arc::unwrap_or_clone(bytes))
 }
 
 /// A texture read ahead, if it was.
@@ -786,6 +809,50 @@ mod tests {
         assert_eq!(pack.read(b).as_deref(), Some(&b"BRAVO_V2"[..]));
         assert_eq!(pack.read(c).as_deref(), Some(&b"charlie"[..]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn independent_indexes_initialize_without_holding_the_directory_map() {
+        let cache = PackCache::new();
+        let a = Path::new("anims");
+        let b = Path::new("models");
+        assert!(cached_pack(&cache, a, || {
+            assert!(cache.get().unwrap().try_lock().is_ok());
+            assert!(cached_pack(&cache, b, || None).is_none());
+            None
+        }).is_none());
+        for path in [a, b] {
+            assert!(cached_pack(&cache, path, || panic!("negative entry was not kept")).is_none());
+        }
+    }
+
+    #[test]
+    fn cold_part_open_does_not_block_a_hit_or_duplicate_an_open() {
+        let pack = Pack {
+            id: 0, dir: PathBuf::new(), stem: String::new(), any_ext: false,
+            entries: Vec::new(), part_count: 2,
+            pool: Mutex::new(VecDeque::with_capacity(MAX_OPEN_PARTS)), opening: Mutex::new(()),
+        };
+        let open = || File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).ok();
+        assert!(pack.part_with(2, || panic!("bad part")).is_none());
+        assert!(pack.part_with(1, || None).is_none());
+        let hot = pack.part_with(0, open).unwrap();
+        std::thread::scope(|scope| {
+            let (entered, wait) = std::sync::mpsc::channel();
+            let (release, paused) = std::sync::mpsc::channel();
+            let pack = &pack;
+            let cold = scope.spawn(move || pack.part_with(1, || {
+                entered.send(()).unwrap();
+                paused.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                open()
+            }).unwrap());
+            wait.recv().unwrap();
+            assert!(pack.pool.try_lock().is_ok());
+            let same = scope.spawn(|| pack.part_with(1, || panic!("duplicate open")).unwrap());
+            assert!(Arc::ptr_eq(&hot, &pack.part_with(0, || panic!("hot miss")).unwrap()));
+            release.send(()).unwrap();
+            assert!(Arc::ptr_eq(&cold.join().unwrap(), &same.join().unwrap()));
+        });
     }
 
     #[test]
