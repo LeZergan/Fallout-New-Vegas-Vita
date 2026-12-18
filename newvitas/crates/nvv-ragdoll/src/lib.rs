@@ -6,7 +6,7 @@
 //! the free turns. Simulated in metres (70 game units a metre, as fnv-phys) at 60 steps a
 //! second against the ground near the body (the caller's triangles).
 //!
-//! Made for a handheld: at most [`MAX_ACTIVE`] ragdolls move at once (the oldest is
+//! Made for a handheld: at most [`MAX_ACTIVE`] ragdolls move at once (the calmest free one is
 //! frozen where it lies), and a ragdoll at rest (or after [`MAX_SECONDS`]) is frozen: its
 //! bodies leave the world and its last pose is kept.
 //!
@@ -344,6 +344,10 @@ pub struct GrabRequest {
 /// One thing asked of the ragdolls' worker, in the order asked.
 pub enum Request {
     Spawn(SpawnRequest),
+    /// Retire an actor slot after all earlier requests for it.
+    Retire(u32),
+    /// Main thread retired the slot, worker cleanup still pending.
+    Remove(u32),
     Push(PushRequest),
     Grab(GrabRequest),
     /// Where the held body's grip point is wanted now.
@@ -362,6 +366,7 @@ impl RagdollWorld {
     pub fn run_all(&mut self, requests: Vec<Request>, dt: f32) {
         for r in requests {
             match r {
+                Request::Retire(id) | Request::Remove(id) => self.remove(id),
                 Request::Spawn(r) => {
                     self.spawn_hit(r.id, &r.def, &r.bones, r.velocity, &r.ground, r.hit_bone, r.shove);
                 }
@@ -455,9 +460,14 @@ impl RagdollWorld {
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|x| x.0)
         });
-        // The oldest moving one is frozen to make room.
+        // Prefer a resting body to one still falling. Never evict a held body.
         while self.active.len() >= MAX_ACTIVE {
-            let Some(&old) = self.active.iter().max_by(|a, b| a.1.age.total_cmp(&b.1.age)).map(|(k, _)| k) else { break };
+            let Some(&old) = self.active.iter()
+                .filter(|(id, _)| Some(**id) != self.gripping())
+                .max_by(|a, b| a.1.calm.total_cmp(&b.1.calm)
+                    .then_with(|| a.1.age.total_cmp(&b.1.age))
+                    .then_with(|| a.0.cmp(b.0)))
+                .map(|(k, _)| k) else { break };
             self.freeze(old);
         }
         let mut handles = Vec::new();
@@ -551,19 +561,24 @@ impl RagdollWorld {
             self.acc = 0.0;
             return;
         }
-        self.acc = (self.acc + dt).min(STEP * MAX_STEPS as f32);
+        // The worker can miss frames. Count only simulated time toward
+        // settling, otherwise a backlog can freeze a body in mid-air.
+        self.acc = (self.acc + dt.max(0.0)).min(STEP * MAX_STEPS as f32);
+        let mut simulated = 0.0;
         while self.acc >= STEP {
             self.acc -= STEP;
+            simulated += STEP;
             let t = std::time::Instant::now();
             self.drive();
             self.w.step();
             self.step_ms = self.step_ms.max(t.elapsed().as_secs_f32() * 1000.0);
         }
+        if simulated == 0.0 { return; }
         let mut done = Vec::new();
         let ids: Vec<u32> = self.active.keys().copied().collect();
         for id in ids {
             let Some(a) = self.active.get(&id) else { continue };
-            let (age, window) = (a.age + dt, a.window + dt);
+            let (age, window) = (a.age + simulated, a.window + simulated);
             // The bones' net motion over the window just ended.
             let mut calm_now = None;
             let mut quiet = false;
@@ -601,8 +616,7 @@ impl RagdollWorld {
                     done.push(id);
                     continue;
                 }
-                let bodies: Vec<(RigidBodyHandle, (f32, f32))> = a.bodies.iter().zip(&a.damping).map(|((_, h, _), d)| (*h, *d)).collect();
-                for (h, (lin, ang)) in bodies {
+                for (&(_, h, _), &(lin, ang)) in a.bodies.iter().zip(&a.damping) {
                     if let Some(b) = self.w.bodies.get_mut(h) {
                         b.set_linear_damping(lin + 12.0 * k);
                         b.set_angular_damping(ang + 12.0 * k);
@@ -775,6 +789,19 @@ impl RagdollWorld {
         Some(a.bodies.iter().filter_map(|(bone, h, bone_from_body)| Some((*bone, mat_of(self.w.bodies.get(*h)?.position()) * *bone_from_body))).collect())
     }
 
+    /// Give the renderer moving poses and transfer each final pose once.
+    /// A later push or grab supplies the renderer's saved bones to thaw().
+    pub fn publish(&mut self, mut emit: impl FnMut(u32, BonePoses)) {
+        for &id in self.active.keys() {
+            if let Some(pose) = self.poses(id) {
+                emit(id, pose);
+            }
+        }
+        for (id, pose) in self.frozen.drain() {
+            emit(id, pose);
+        }
+    }
+
     /// Keeps actor `id`'s pose and takes its bodies out of the world.
     pub fn freeze(&mut self, id: u32) {
         if let Some(p) = self.poses(id) {
@@ -786,6 +813,9 @@ impl RagdollWorld {
     }
 
     fn drop_bodies(&mut self, id: u32) {
+        if self.gripping() == Some(id) {
+            self.grip = None;
+        }
         if let Some(a) = self.active.remove(&id) {
             for (_, h, _) in a.bodies {
                 self.w.remove_body(h);
@@ -903,8 +933,49 @@ joint 1 0 0 0 0 30 0 0 ball\n";
         }
         let gp = w.grip_point().unwrap();
         assert!(gp.z > p0.z + 30.0, "held up: {gp}");
+        for id in 10..10 + MAX_ACTIVE as u32 {
+            w.spawn(id, &d, &bones, Vec3::ZERO, &[]);
+        }
+        assert!(w.is_active(7) && w.gripping() == Some(7));
+        assert_eq!(w.moving(), MAX_ACTIVE);
         w.run_all(vec![Request::Release(None)], 1.0 / 30.0);
         assert!(w.gripping().is_none());
+    }
+
+    #[test]
+    fn final_pose_is_published_once_even_with_other_bodies_moving() {
+        let d = RagdollDef::parse(TWO);
+        let bones = [Mat4::from_translation(Vec3::Z * 100.0), Mat4::from_translation(Vec3::new(30.0, 0.0, 100.0))];
+        let mut w = RagdollWorld::new();
+        w.spawn(2, &d, &bones, Vec3::ZERO, &[]);
+        w.spawn(3, &d, &bones, Vec3::ZERO, &[]);
+        w.freeze(2);
+        let expected = w.poses(2).unwrap();
+        let mut counts = [0; 4];
+        for _ in 0..60 {
+            w.publish(|id, p| {
+                counts[id as usize] += 1;
+                if id == 2 { assert_eq!(p, expected); }
+            });
+        }
+        assert_eq!(counts, [0, 0, 1, 60]);
+        assert!(!w.has(2));
+        w.run_all(vec![Request::Remove(3)], STEP);
+        assert_eq!(w.moving(), 0);
+        w.publish(|_, _| panic!("stale pose after removal"));
+    }
+
+    #[test]
+    fn stalled_worker_does_not_age_a_falling_body_past_its_landing() {
+        let d = RagdollDef::parse(TWO);
+        let mut w = RagdollWorld::new();
+        let bones = [Mat4::from_translation(Vec3::Z * 300.0), Mat4::from_translation(Vec3::new(30.0, 0.0, 300.0))];
+        w.spawn(2, &d, &bones, Vec3::ZERO, &[]);
+        for _ in 0..8 {
+            w.update(1.0);
+        }
+        assert!(w.is_active(2), "only 24 physics steps ran");
+        assert!((w.active[&2].age - 24.0 * STEP).abs() < 1e-5);
     }
 
     #[test]

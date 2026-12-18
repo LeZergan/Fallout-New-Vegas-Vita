@@ -4265,9 +4265,7 @@ impl World {
                 // The body lies where it was put, out of the ragdoll it had.
                 actors.borrow_mut().ragdoll.remove(&i);
                 self.pending_rag.retain(|&k| k != i);
-                if let Ok(mut rag) = self.ragdolls.lock() {
-                    rag.remove(r);
-                }
+                self.rag_queue.push(nvv_ragdoll::Request::Retire(i as u32));
             }
             if let (Some(gai), Some(g)) = (self.gai.as_mut(), self.game.game_mut()) {
                 // Its walk starts again from there: at once in the loaded area, else with
@@ -5128,6 +5126,8 @@ impl World {
                 a.hidden.insert(i);
                 a.states[i].dead = false;
                 a.ragdoll.remove(&i);
+                self.pending_rag.retain(|&k| k != i);
+                self.rag_queue.push(nvv_ragdoll::Request::Retire(i as u32));
                 a.placed[i].form_id = 0;
                 a.placed[i].place = nvv_cooked::interiors::Place::Interior(TEMPLATE_CELL);
                 self.actors_here = None;
@@ -5819,9 +5819,7 @@ impl World {
             }
             for (i, name) in raised {
                 let id = actors.borrow().placed[i].form_id;
-                if let Ok(mut r) = self.ragdolls.lock() {
-                    r.remove(id);
-                }
+                self.rag_queue.push(nvv_ragdoll::Request::Retire(i as u32));
                 self.pending_rag.retain(|&k| k != i);
                 crate::info!("NPCs: {name} is alive again in NVForever's game (resurrected)");
                 if self.respawned.remove(&id) {
@@ -8873,6 +8871,20 @@ impl World {
     /// `dir`; the moving ones move on; the actors are given their bones.
     fn ragdoll_frame(&mut self, dir: Vec3, dt: f32) {
         let t = crate::now_us();
+        // Drain retirement requests once, in order, even when the previous
+        // job is still running. Actor slots, not form IDs, key the worker.
+        for req in &mut self.rag_queue {
+            if let nvv_ragdoll::Request::Retire(id) = *req {
+                let i = id as usize;
+                self.ragdolled.retain(|&k| k != i);
+                self.rag_pushed.remove(&i);
+                if self.holding_body.is_some_and(|(held, _)| held == i) {
+                    self.holding_body = None;
+                    self.rag_target = None;
+                }
+                *req = nvv_ragdoll::Request::Remove(id);
+            }
+        }
         let pending = std::mem::take(&mut self.pending_rag);
         if let Some(actors) = self.actors.as_ref() {
             for i in pending {
@@ -8908,10 +8920,43 @@ impl World {
                     }
                 }
             }
+            // Read the completed job before scheduling another. Reading
+            // just after dispatch could see the old empty world and stop
+            // scheduling updates while the first fall was still queued.
+            let busy = self.rag_busy.load(std::sync::atomic::Ordering::Acquire);
+            if !busy && self.rag_stats.0 > 0 {
+                let mut w = self.ragdolls.lock().unwrap_or_else(|p| p.into_inner());
+                self.rag_stats = (w.moving(), w.step_ms);
+                let mut a = actors.borrow_mut();
+                w.publish(|id, p| {
+                    if id == PLAYER_RAG {
+                        if self.player_rag {
+                            if let Some(b) = self.player_body.as_mut() {
+                                b.set_mut().ragdoll.insert(0, p);
+                            }
+                        }
+                        return;
+                    }
+                    let i = id as usize;
+                    if !a.states.get(i).is_some_and(|s| s.dead)
+                        || self.rag_queue.iter().any(|r| matches!(r, nvv_ragdoll::Request::Remove(k) if *k == id))
+                    {
+                        return;
+                    }
+                    // A corpse the player moved lies where its bones are now (looting and
+                    // aiming go by where the actor is).
+                    if self.rag_pushed.contains(&i) && !p.is_empty() {
+                        let n = p.len() as f32;
+                        let c = p.iter().fold(Vec3::ZERO, |s, (_, m)| s + m.w_axis.truncate()) / n;
+                        let low = p.iter().map(|(_, m)| m.w_axis.z).fold(f32::MAX, f32::min);
+                        a.states[i].pos = Vec3::new(c.x, c.y, low - 6.0);
+                    }
+                    a.ragdoll.insert(i, p);
+                });
+            }
             // The world steps on a worker, one job at a time; the time goes on piling up
             // while one runs.
             self.rag_dt += dt;
-            let busy = self.rag_busy.load(std::sync::atomic::Ordering::Acquire);
             if !busy && (!self.rag_queue.is_empty() || self.rag_stats.0 > 0) {
                 self.rag_busy.store(true, std::sync::atomic::Ordering::Release);
                 let mut reqs = std::mem::take(&mut self.rag_queue);
@@ -8928,28 +8973,6 @@ impl World {
                 self.rag_stats.0 = self.rag_stats.0.max(1);
             } else if !busy {
                 self.rag_dt = 0.0;
-            }
-            if let Ok(w) = self.ragdolls.try_lock() {
-                self.rag_stats = (w.moving(), w.step_ms);
-                if self.player_rag {
-                    if let (Some(p), Some(b)) = (w.poses(PLAYER_RAG), self.player_body.as_mut()) {
-                        b.set_mut().ragdoll.insert(0, p);
-                    }
-                }
-                let mut a = actors.borrow_mut();
-                for &i in &self.ragdolled {
-                    if let Some(p) = w.poses(i as u32) {
-                        // A corpse the player moved lies where its bones are now (looting and
-                        // aiming go by where the actor is).
-                        if self.rag_pushed.contains(&i) && !p.is_empty() {
-                            let n = p.len() as f32;
-                            let c = p.iter().fold(Vec3::ZERO, |s, (_, m)| s + m.w_axis.truncate()) / n;
-                            let low = p.iter().map(|(_, m)| m.w_axis.z).fold(f32::MAX, f32::min);
-                            a.states[i].pos = Vec3::new(c.x, c.y, low - 6.0);
-                        }
-                        a.ragdoll.insert(i, p);
-                    }
-                }
             }
         }
         self.note("ragdoll", t);
@@ -19292,6 +19315,8 @@ impl World {
         }
         self.gore_groups.remove(&i);
         self.gore_cut.remove(&i);
+        self.pending_rag.retain(|&k| k != i);
+        self.rag_queue.push(nvv_ragdoll::Request::Retire(i as u32));
         self.ragdolled.retain(|&k| k != i);
         self.rag_pushed.remove(&i);
         self.kill_bone.remove(&i);
