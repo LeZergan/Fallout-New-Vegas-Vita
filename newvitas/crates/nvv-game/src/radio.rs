@@ -331,13 +331,12 @@ impl Radio {
         };
         let (slot, mixer, gen_now, gens) = (self.id.clone(), self.mixer.clone(), *self.generation.lock().unwrap_or_else(|p| p.into_inner()), self.generation.clone());
         spawn(Box::new(move || {
-            let bytes = match slice {
-                Some((_, off, len)) => crate::sound::read_slice(&path, off, len),
-                None => std::fs::read(&path).ok(),
+            let prep = match slice {
+                Some((_, off, len)) => crate::sound::read_slice(&path, off, len)
+                    .and_then(|bytes| nvv_audio::Mixer::prepare_stream(bytes.into(), &ext, into).ok()),
+                None => nvv_audio::Mixer::prepare_file(&path, &ext, into).ok(),
             };
-            let Some(bytes) = bytes else { return };
-            // Opened and wound on here, then started under the lock at once.
-            let Ok(prep) = nvv_audio::Mixer::prepare_stream(bytes.into(), &ext, into) else { return };
+            let Some(prep) = prep else { return };
             let mut m = mixer.lock().unwrap_or_else(|p| p.into_inner());
             if *gens.lock().unwrap_or_else(|p| p.into_inner()) != gen_now {
                 return; // another line by now

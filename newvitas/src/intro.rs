@@ -13,7 +13,6 @@
 //! goes down a mode. The clock and soundtrack start on the first picture. Any button skips it.
 
 use nvv_game::jpeg::{film_buffered, film_lead, Film, Image, Playback};
-use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
@@ -51,23 +50,10 @@ enum Decoded {
 /// Only adding the prepared stream needs the mixer lock on the first visible frame.
 fn prepare_audio(path: &Path, stop: &AtomicBool) -> Result<nvv_audio::Prepared, String> {
     const LIMIT: u64 = 16 * 1024 * 1024;
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    if len == 0 || len > LIMIT {
-        return Err(format!("invalid soundtrack size {len}"));
+    if stop.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
     }
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len as usize).map_err(|e| e.to_string())?;
-    bytes.resize(len as usize, 0);
-    for chunk in bytes.chunks_mut(64 * 1024) {
-        if stop.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-        file.read_exact(chunk).map_err(|e| e.to_string())?;
-    }
-    let mut track = nvv_audio::Mixer::prepare_stream(bytes.into(), "ogg", 0.0)?;
-    track.prime();
-    Ok(track)
+    nvv_audio::Mixer::prepare_file_bounded(path, "ogg", 0.0, LIMIT)
 }
 
 /// What the main thread and the decoders share.

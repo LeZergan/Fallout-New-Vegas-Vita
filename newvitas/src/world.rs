@@ -1172,29 +1172,26 @@ fn renderer() -> Option<Renderer> {
     }
 }
 
-fn load_lod(r: &mut Renderer, start: Vec3) -> Option<CookedWorld> {
+fn start_lod() -> Option<CookedWorld> {
     if !nvv_cooked::worldpak::has(Path::new(config::cooked_dir()), nvv_cooked::DISTANT_DIR) {
         crate::warn!("World: no distant LOD in {}/lod (cook it with nvv-cook --lod)", config::cooked_dir());
         return None;
     }
-    let mut l = CookedWorld::new_lod(Path::new(config::cooked_dir()), WASTELAND_NV, lod_stream());
-    let t = crate::now_us();
-    while !l.settled(start) {
-        l.update(r, start, &spawn_job);
-        unsafe { sys::sceKernelDelayThread(1000) };
-    }
+    Some(CookedWorld::new_lod(Path::new(config::cooked_dir()), WASTELAND_NV, lod_stream()))
+}
+
+fn report_lod(l: &CookedWorld, elapsed_ms: f32) {
     let s = &l.stats;
     crate::info!(
         "World (LOD): {} squares of 4x4 cells in {:.0} ms ({} without a file) | {} batches, {} tris, {:.1} MiB read, {:.1} MiB on the GPU",
         s.loaded,
-        (crate::now_us() - t) as f32 / 1000.0,
+        elapsed_ms,
         s.missing,
         s.totals.batches,
         s.totals.triangles,
         s.totals.file_bytes as f32 / MIB as f32,
         s.resident_gpu_bytes as f32 / MIB as f32
     );
-    Some(l)
 }
 
 /// How the exterior's cells stream.
@@ -1207,15 +1204,30 @@ fn lod_stream() -> StreamConfig {
     StreamConfig { radius: config::LOD_RADIUS, unload_radius: config::LOD_RADIUS + 1, upload_budget_ms: config::LOD_UPLOAD_BUDGET_MS, max_in_flight: 3 }
 }
 
-fn load_streamed(r: &mut Renderer, start: Vec3, world: u32) -> CookedWorld {
+fn load_streamed(r: &mut Renderer, start: Vec3, world: u32) -> (CookedWorld, Option<CookedWorld>) {
     let mut w = CookedWorld::new(Path::new(config::cooked_dir()), world, scene_stream());
-    // First block before the first frame (vitaGL's splash stays up until the first swap).
+    // Same bounded queues as outdoor play. Let workers read distant
+    // squares while the main thread uploads the nearby cells.
+    let mut lod = if world == WASTELAND_NV { start_lod() } else { None };
     let t = crate::now_us();
-    while !w.settled(start) {
-        w.update(r, start, &spawn_job);
+    w.set_upload_budget(config::LOADING_UPLOAD_BUDGET_MS);
+    loop {
+        if !w.settled(start) {
+            w.update(r, start, &spawn_job);
+        }
+        if let Some(l) = lod.as_mut().filter(|l| !l.settled(start)) {
+            l.update(r, start, &spawn_job);
+        }
+        if w.settled(start) && lod.as_ref().is_none_or(|l| l.settled(start)) {
+            break;
+        }
         unsafe { sys::sceKernelDelayThread(1000) };
     }
+    w.set_upload_budget(config::UPLOAD_BUDGET_MS);
     let t_ms = (crate::now_us() - t) as f32 / 1000.0;
+    if let Some(l) = &lod {
+        report_lod(l, t_ms);
+    }
     let tex = r.textures.stats;
     let s = &w.stats;
     crate::info!(
@@ -1232,7 +1244,7 @@ fn load_streamed(r: &mut Renderer, start: Vec3, world: u32) -> CookedWorld {
         tex.direct_chains,
         s.totals.texture_bytes as f32 / MIB as f32
     );
-    w
+    (w, lod)
 }
 
 fn load_live(r: &mut Renderer) -> Option<Scene> {
@@ -1368,11 +1380,11 @@ pub fn load() -> Option<World> {
         Place::Interior(_) => (s.outside.x, s.outside.y, WASTELAND_NV),
     });
     let scene = if nvv_render::cooked::available(Path::new(config::cooked_dir())) {
-        let w = load_streamed(&mut r, Vec3::new(cx, cy, 0.0), start_world);
+        let (w, mut lod) = load_streamed(&mut r, Vec3::new(cx, cy, 0.0), start_world);
         if w.stats.resident == 0 {
+            if let Some(l) = &mut lod { l.clear(&mut r); }
             Loaded::Live(load_live(&mut r)?)
         } else {
-            let lod = if start_world == WASTELAND_NV { load_lod(&mut r, Vec3::new(cx, cy, 0.0)) } else { None };
             Loaded::Streamed(w, lod)
         }
     } else {
@@ -3931,7 +3943,8 @@ impl World {
         let t_stream = crate::now_us();
         let mut cells_freed = false;
         if let Loaded::Streamed(w, lod) = &mut self.scene {
-            w.set_upload_budget(if self.loading_was { config::LOADING_UPLOAD_BUDGET_MS } else { config::UPLOAD_BUDGET_MS });
+            let uploading = self.travel_loading.is_some() || self.loading_was;
+            w.set_upload_budget(if uploading { config::LOADING_UPLOAD_BUDGET_MS } else { config::UPLOAD_BUDGET_MS });
             w.update(&mut self.renderer, self.eye, &spawn_job);
             if let Some(l) = lod {
                 l.update(&mut self.renderer, self.eye, &spawn_job);
@@ -11153,12 +11166,9 @@ impl World {
             old.free(&mut self.renderer);
         }
         self.menu_screen = Some(nvv_game::mainmenu::MenuArt::load(&mut self.renderer, dir, (crate::now_us() & 0xFFFF_FFFF) as u32));
-        match std::fs::read(dir.join("ui").join("menu").join("theme.mp3")) {
-            Ok(bytes) => match nvv_audio::Mixer::prepare_stream(bytes.into(), "mp3", 0.0) {
-                Ok(p) => self.theme = Some(self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner()).add_prepared(p, nvv_game::mainmenu::THEME_GAIN, true, nvv_audio::Volume::Music)),
-                Err(e) => crate::info!("Main menu: theme not played ({e})"),
-            },
-            Err(e) => crate::info!("Main menu: no theme ({e}); run nvv-loading --menu"),
+        match nvv_audio::Mixer::prepare_file(&dir.join("ui").join("menu").join("theme.mp3"), "mp3", 0.0) {
+            Ok(p) => self.theme = Some(self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner()).add_prepared(p, nvv_game::mainmenu::THEME_GAIN, true, nvv_audio::Volume::Music)),
+            Err(e) => crate::info!("Main menu: theme not played ({e})"),
         }
         crate::info!("Main menu: open ({:.0} ms, theme {})", (crate::now_us() - t) as f32 / 1000.0, self.theme.is_some());
     }
@@ -12478,8 +12488,8 @@ impl World {
             // True iron sights: the gun up onto the eye over the second half of the aim's
             // way (the sights' clips start at its middle), only in the sights' hold and
             // shot when the weapon uses iron sights animations.
-            let pose = self.vats_throw.as_ref().map_or_else(|| self.gun.hands(h.length(Pose::Attack)), |a| {
-                let length = h.length(Pose::Attack);
+            let length = h.length(if sights { Pose::AttackSights } else { Pose::Attack });
+            let pose = self.vats_throw.as_ref().map_or_else(|| self.gun.hands(length), |a| {
                 HandsPose::Shot((a.elapsed / a.duration * length).min((length - 0.001).max(0.0)))
             });
             let up = matches!(pose, HandsPose::Held | HandsPose::Shot(_)) && sights;
@@ -12505,7 +12515,7 @@ impl World {
                 sway += Vec3::new(-4.5 * b, 5.5 * b, -2.5 * b);
             }
             h.flash(self.flash_left > 0.0);
-            h.draw(&mut self.renderer, 960.0, 544.0, dir, light, sway);
+            h.draw_at(&mut self.renderer, 960.0, 544.0, dir, self.eye, light, sway);
             if self.seconds < self.trace_fp {
                 if let Some([c, w, hand]) = h.points() {
                     crate::info!("FP {:.4} pose {pose:?} sway ({:.2} {:.2}) cam ({:.2} {:.2} {:.2}) weapon-cam ({:.2} {:.2} {:.2}) hand-cam ({:.2} {:.2} {:.2})", self.seconds, sway.x, sway.y, c.x, c.y, c.z, w.x - c.x, w.y - c.y, w.z - c.z, hand.x - c.x, hand.y - c.y, hand.z - c.z);
@@ -14441,10 +14451,12 @@ impl World {
         let interior_loading = self.inside.as_ref().is_some_and(|i| !i.3);
         if let Some(t) = self.travel_loading {
             let settled = match &self.scene {
-                Loaded::Streamed(w, _) => w.settled(self.body.pos),
+                Loaded::Streamed(w, lod) => w.settled(self.body.pos)
+                    && lod.as_ref().is_none_or(|l| l.settled(self.body.pos)),
                 _ => true,
             };
             if settled || t.elapsed().as_secs_f32() > 12.0 {
+                crate::info!("Exterior load: {:.0} ms, settled {settled}", t.elapsed().as_secs_f32() * 1000.0);
                 self.travel_loading = None;
             }
         }
@@ -14459,7 +14471,17 @@ impl World {
             self.loading_art.pick(&mut self.renderer, seed);
         }
         self.loading_was = loading_now;
-        let loading_now = loading_now && self.loading_art.ready();
+        // Presentation takes priority over HUD and Pip-Boy work. The
+        // roulette still covers the scene if no picture could be uploaded.
+        self.loading_frames = if loading_now { self.loading_frames + 1 } else { 0 };
+        if loading_now {
+            if let Some(ui) = self.ui.as_mut() {
+                self.loading_art.angle += dt * 3.0;
+                self.loading_art.draw(ui);
+                ui.draw(&mut self.renderer);
+            }
+            return;
+        }
         use nvv_render::ui::{Align, AMBER};
         // Target and health first (the borrows of the actors end before the UI's).
         let compass_marks = self.compass_marks(dt);
@@ -14760,13 +14782,6 @@ impl World {
                     ui.draw_to(&mut self.renderer, 1024.0, 768.0, false);
                 }
             }
-            return;
-        }
-        self.loading_frames = if loading_now { self.loading_frames + 1 } else { 0 };
-        if loading_now {
-            self.loading_art.angle += dt * 3.0;
-            self.loading_art.draw(ui);
-            ui.draw(&mut self.renderer);
             return;
         }
         if let Some(lu) = &self.level_up {
@@ -15332,7 +15347,11 @@ impl World {
 
     /// Save after travel, rest or waiting, and optionally every minute.
     fn autosave(&mut self, dt: f32) {
-        let allowed = self.talk.is_none() && self.live.is_none() && self.walking && self.combat.dead_for.is_none();
+        // Keep the queued event until the destination is usable. Avoid
+        // allocating a snapshot during peak cell and texture uploads.
+        let allowed = self.talk.is_none() && self.live.is_none() && self.walking && self.combat.dead_for.is_none()
+            && self.travel_loading.is_none() && self.opening_wait.is_none()
+            && !self.inside.as_ref().is_some_and(|room| !room.3) && !self.waiting_for_saved_game();
         if self.autosaves.tick(dt, self.settings.save_every_minute, allowed) {
             self.write_slot(nvv_game::saves::Kind::Auto, true);
         }
@@ -16902,7 +16921,9 @@ impl World {
         // A round's measures, then its settling on a frame of its own (the one after its
         // last measures), unless a hit wants it all at once.
         let measuring = self.detect_done < self.detect_people.len() || !self.detect_settled;
-        let start = !measuring && (self.detect_in <= 0.0 || (hit && stale));
+        let (start, all) = nvv_game::combat::detection_work(
+            measuring, self.detect_in <= 0.0, hit, stale, self.shot_noise, self.detect_shot,
+        );
         if !measuring && !start && !hit {
             return;
         }
@@ -16913,7 +16934,6 @@ impl World {
         }
         let mut finished = false;
         if self.detect_done < self.detect_people.len() {
-            let all = hit && stale;
             self.detect_slice(if all { DETECT_MAX } else { DETECT_SLICE });
             finished = all;
         } else if !self.detect_settled {
@@ -17659,11 +17679,13 @@ impl World {
         self.fireballs.clear();
         self.still_room = false;
         let t = std::time::Instant::now();
+        let leaving_room = self.inside.is_some();
         if let Some((_, mut w, ..)) = self.inside.take() {
             w.clear(&mut self.renderer);
         }
         match to {
             Place::Interior(cell) => {
+                self.travel_loading = None;
                 let dir = Path::new(config::cooked_dir());
                 let size = nvv_cooked::worldpak::size(dir, &dir.join("interiors").join(nvv_cooked::interiors::file_name(cell))).unwrap_or(0);
                 if size > BIG_INTERIOR_BYTES {
@@ -17706,6 +17728,11 @@ impl World {
             Place::Exterior(w) => {
                 let other = w != self.world;
                 self.switch_world(w);
+                // Same-world doors skip switch_world. A large interior may
+                // have evicted both the nearby cells and distant geometry.
+                if leaving_room {
+                    self.travel_loading = Some(std::time::Instant::now());
+                }
                 crate::info!("{} in {:.0} ms", if other { format!("Out into {}", self.world_name(w)) } else { "Back outside".to_string() }, t.elapsed().as_secs_f32() * 1000.0);
                 self.toast = Some((self.world_name(w), 2.5));
             }
@@ -18109,7 +18136,7 @@ impl LoadingArt {
             }
         });
         let tip = if self.tips.is_empty() { String::new() } else { self.tips[(seed / 7 + seed) % self.tips.len()].clone() };
-        self.shown = tex.map(|t| (t, tip));
+        self.shown = tex.or(self.screen_tex).map(|t| (t, tip));
     }
 
     /// The loading screen over the whole screen.

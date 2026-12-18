@@ -1602,9 +1602,33 @@ impl Combat {
     }
 }
 
+/// A fresh shot changes the action sound used to decide who detected
+/// the shooter. Do not settle an assault on measurements from before it.
+/// HighProcess::SetActorsDetectionEvent (highprocess.cpp @fnv 0x00903e40)
+/// records sound and time. Actor::GetDetectionLevelAgainstActor
+/// (actor.cpp @fnv 0x008a0d10) uses the action in detection. Scheduling
+/// the bounded measurement batch is specific to the port.
+pub fn detection_work(measuring: bool, due: bool, hit: bool, stale: bool, pending: f64, current: f64) -> (bool, bool) {
+    let fresh = hit && pending > 0.0;
+    let start = fresh || (!measuring && (due || (hit && stale)));
+    let all = hit && (stale || fresh || (measuring && current > 0.0));
+    (start, all)
+}
+
 #[cfg(test)]
 mod attack_tests {
     use super::*;
+
+    #[test]
+    fn impact_measures_shot_before_witnesses_are_selected() {
+        for busy in [false, true] {
+            assert_eq!(detection_work(busy, false, true, false, 50.0, 0.0), (true, true));
+        }
+        assert_eq!(detection_work(true, false, true, false, 0.0, 50.0), (false, true));
+        assert_eq!(detection_work(false, false, true, false, 0.0, 0.0), (false, false));
+        assert_eq!(detection_work(false, true, false, false, 50.0, 0.0), (true, false));
+        assert_eq!(detection_work(false, false, true, true, 0.0, 0.0), (true, true));
+    }
 
     #[test]
     fn traced_shots_hit_by_their_cone() {

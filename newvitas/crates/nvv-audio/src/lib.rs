@@ -12,7 +12,8 @@
 //! audio thread took 4.7 ms of each 10.7 ms buffer on the Vita at 333 MHz, peaks at the
 //! limit (device log 2026-12-16).
 
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use symphonia::core::io::MediaSource;
 use std::sync::{Arc, Mutex, Weak};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions};
@@ -65,7 +66,51 @@ struct Reader {
 }
 
 fn open(bytes: Arc<[u8]>, ext: &str) -> Result<Reader, String> {
-    let mss = MediaSourceStream::new(Box::new(Cursor::new(ArcBytes(bytes))), Default::default());
+    open_source(Box::new(Cursor::new(ArcBytes(bytes))), ext)
+}
+
+// One handle per track. Only the decoder uses its cursor. Looping resets
+// it before building the replacement reader, without reopening the card.
+#[derive(Clone)]
+struct TrackFile(std::sync::Arc<std::fs::File>, u64);
+
+impl Read for TrackFile {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        (&*self.0).read(out)
+    }
+}
+
+impl Seek for TrackFile {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        (&*self.0).seek(pos)
+    }
+}
+
+impl MediaSource for TrackFile {
+    fn is_seekable(&self) -> bool { true }
+    fn byte_len(&self) -> Option<u64> { Some(self.1) }
+}
+
+enum Source {
+    Memory(Arc<[u8]>),
+    File(TrackFile),
+}
+
+impl Source {
+    fn reader(&self, ext: &str) -> Result<Reader, String> {
+        match self {
+            Self::Memory(bytes) => open(bytes.clone(), ext),
+            Self::File(file) => {
+                let mut input = file.clone();
+                input.rewind().map_err(|e| e.to_string())?;
+                open_source(Box::new(input), ext)
+            }
+        }
+    }
+}
+
+fn open_source(source: Box<dyn MediaSource>, ext: &str) -> Result<Reader, String> {
+    let mss = MediaSourceStream::new(source, symphonia::core::io::MediaSourceStreamOptions { buffer_len: 64 * 1024 });
     let mut hint = Hint::new();
     hint.with_extension(ext);
     let probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).map_err(|e| e.to_string())?;
@@ -141,7 +186,7 @@ pub fn decode(bytes: Vec<u8>, ext: &str) -> Result<Sound, String> {
 
 /// A sound decoded as it plays (music): a window of decoded samples ahead of the play point.
 struct Stream {
-    bytes: Arc<[u8]>,
+    source: Source,
     ext: String,
     reader: Reader,
     buf: Vec<i16>,
@@ -164,8 +209,8 @@ impl Stream {
         }
     }
 
-    fn new(bytes: Arc<[u8]>, ext: &str, reader: Reader) -> Stream {
-        Stream { bytes, ext: ext.to_string(), reader, buf: Vec::new(), start: 0 }
+    fn new(source: Source, ext: &str, reader: Reader) -> Stream {
+        Stream { source, ext: ext.to_string(), reader, buf: Vec::new(), start: 0 }
     }
 
     /// Back to the start of the file when looping; false at the end otherwise.
@@ -173,7 +218,7 @@ impl Stream {
         if !looping {
             return false;
         }
-        match open(self.bytes.clone(), &self.ext) {
+        match self.source.reader(&self.ext) {
             Ok(r) if r.channels == self.reader.channels => {
                 self.reader = r;
                 true
@@ -421,9 +466,34 @@ impl Mixer {
     /// a late buffer on each battle music start and radio tune). [`Mixer::add_prepared`]
     /// then starts it at once.
     pub fn prepare_stream(bytes: Arc<[u8]>, ext: &str, seconds: f32) -> Result<Prepared, String> {
-        let reader = open(bytes.clone(), ext)?;
+        Self::prepare(Source::Memory(bytes), ext, seconds)
+    }
+
+    /// Prepare a loose track on a worker. Three whole MP3s plus the
+    /// Vec-to-Arc copy exhausted the Vita heap during door autosaves.
+    pub fn prepare_file(path: &std::path::Path, ext: &str, seconds: f32) -> Result<Prepared, String> {
+        Self::prepare_file_bounded(path, ext, seconds, 64 * 1024 * 1024)
+    }
+
+    /// The caller can impose a smaller input limit, e.g. for movie soundtracks.
+    pub fn prepare_file_bounded(path: &std::path::Path, ext: &str, seconds: f32, limit: u64) -> Result<Prepared, String> {
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        if !(1..=limit.min(64 * 1024 * 1024)).contains(&len) {
+            return Err(format!("invalid audio file size {len}"));
+        }
+        let mut p = Self::prepare(Source::File(TrackFile(Arc::new(file), len)), ext, seconds)?;
+        p.prime();
+        if p.0.buf.is_empty() {
+            return Err("no playable samples".into());
+        }
+        Ok(p)
+    }
+
+    fn prepare(source: Source, ext: &str, seconds: f32) -> Result<Prepared, String> {
+        let reader = source.reader(ext)?;
         let frames = (seconds.max(0.0) * reader.rate as f32) as usize;
-        let mut st = Stream::new(bytes, ext, reader);
+        let mut st = Stream::new(source, ext, reader);
         if frames > 0 && !st.skip(frames, false) {
             return Err("past the end".into());
         }
@@ -438,7 +508,7 @@ impl Mixer {
     /// Starts a sound decoded as it plays (music); `ext` as for [`decode`].
     pub fn play_stream(&mut self, bytes: Arc<[u8]>, ext: &str, gain: f32, looping: bool) -> Result<u32, String> {
         let reader = open(bytes.clone(), ext)?;
-        Ok(self.add_stream(Stream::new(bytes, ext, reader), gain, looping, Volume::Effects))
+        Ok(self.add_stream(Stream::new(Source::Memory(bytes), ext, reader), gain, looping, Volume::Effects))
     }
 
     /// Starts a stream `seconds` into the file (tuning in to a radio station mid-song): the
@@ -446,7 +516,7 @@ impl Mixer {
     pub fn play_stream_from(&mut self, bytes: Arc<[u8]>, ext: &str, gain: f32, seconds: f32) -> Result<u32, String> {
         let reader = open(bytes.clone(), ext)?;
         let frames = (seconds.max(0.0) * reader.rate as f32) as usize;
-        let mut st = Stream::new(bytes, ext, reader);
+        let mut st = Stream::new(Source::Memory(bytes), ext, reader);
         if frames > 0 && !st.skip(frames, false) {
             return Err("past the end".into());
         }
@@ -793,6 +863,33 @@ mod tests {
                 assert_eq!(y, [0; 1024]);
             }
         }
+    }
+
+    #[test]
+    fn file_stream_matches_memory_across_seek_and_multiple_loops() {
+        let pcm: Vec<i16> = (0..100_000).map(|i| (i * 13 % 17000) as i16).collect();
+        let data = wav_bytes(&pcm);
+        let path = std::env::temp_dir().join(format!("nvv-audio-{}.wav", std::process::id()));
+        let mut f = std::fs::File::create_new(&path).unwrap();
+        std::io::Write::write_all(&mut f, &data).unwrap();
+        drop(f);
+        let track = Mixer::prepare_file(&path, "wav", 0.125).unwrap();
+        assert!(matches!(track.0.source, Source::File(_)));
+        assert!(track.0.buf.len() < pcm.len());
+        let (mut reference, mut actual) = (Mixer::new(), Mixer::new());
+        let ahead = actual.decode_ahead();
+        reference.add_prepared(Mixer::prepare_stream(data.into(), "wav", 0.125).unwrap(), 1.0, true, Volume::Music);
+        actual.add_prepared(track, 1.0, true, Volume::Music);
+        let (mut a, mut b) = ([0; 1024], [0; 1024]);
+        for i in 0..320 {
+            while ahead.work(8192) > 0 {}
+            actual.mix(&mut a);
+            reference.mix(&mut b);
+            assert_eq!(a, b, "buffer {i}");
+            assert!(!actual.starved());
+        }
+        drop(actual);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -67,7 +67,25 @@ const CLIP_KEYS: [(&str, &str, Option<&str>); 10] = [
     ("reload ", "fp_reloadstart", Some("fp_reload")),
 ];
 
+fn weapon_clip<'a>(clips: &'a std::collections::HashMap<String, String>, i: usize, default: &'a str) -> &'a str {
+    let (_, key, fallback) = CLIP_KEYS[i];
+    let find = |name: &str| clips.get(name).filter(|c| !c.is_empty()).map(String::as_str);
+    find(key).or_else(|| fallback.and_then(find)).or_else(|| match i {
+        0 => find("fp_aimis"),
+        1 | 7 | 8 => find("fp_attackis"),
+        _ => None,
+    }).unwrap_or(default)
+}
+
+fn local_point(point: [f32; 4], camera: Vec3, eye: Vec3, right: Vec3, forward: Vec3, up: Vec3) -> [f32; 4] {
+    let delta = Vec3::new(point[0], point[1], point[2]) - camera;
+    let at = eye + Vec3::new(delta.dot(right), delta.dot(forward), delta.dot(up));
+    [at.x, at.y, at.z, point[3]]
+}
+
 pub struct FirstPersonRig {
+    defaults: [String; 10],
+    reverse_default: bool,
     set: ActorSet,
     len: [f32; 10],
     /// The unequip pose plays the equip clip backwards (the weapon has no unequip clip).
@@ -127,7 +145,8 @@ impl FirstPersonRig {
         set.preload(r);
         let len = std::array::from_fn(|i| set.clip_length(i, Clip::Idle).unwrap_or(1.0).max(0.05));
         let weapon = field("weapon ");
-        Ok(FirstPersonRig { worn: None, set, len, unequip_reversed, has_reload_open: false, weapon_shown: weapon.is_some(), weapon, pose: Pose::Aim, t: 0.0, sighting: None, share: 0.0, relief: None })
+        let defaults = std::array::from_fn(|i| set.placed[i].anim.clone().unwrap_or_else(|| aim.clone()));
+        Ok(FirstPersonRig { defaults, reverse_default: unequip_reversed, worn: None, set, len, unequip_reversed, has_reload_open: false, weapon_shown: weapon.is_some(), weapon, pose: Pose::Aim, t: 0.0, sighting: None, share: 0.0, relief: None })
     }
 
     /// The arms drawn are another model (the player's skin, a new race or sex): its file name.
@@ -151,21 +170,18 @@ impl FirstPersonRig {
     }
 
     /// Holds another weapon: its model at the `Weapon` node and its clips (`fp_aim`,
-    /// `fp_attack`, `fp_reload`, `fp_equip` from its `weapon/<id>.txt`; a missing one keeps
-    /// the one before). Reads them now.
+    /// `fp_attack`, `fp_reload`, `fp_equip` from its `weapon/<id>.txt`; missing clips use
+    /// this weapon’s alternatives or the initial rig, never the previous weapon).
     pub fn set_weapon(&mut self, r: &mut Renderer, model: Option<&str>, clips: &std::collections::HashMap<String, String>, sighting: Option<[f32; 3]>) {
         self.sighting = sighting.map(Vec3::from);
         self.relief = None;
         self.has_reload_open = clips.contains_key("fp_reloadstart");
         // The sights' clips fall back on the hip ones when a weapon has none, the unequip
         // clip on the equip clip (played backwards).
-        if clips.contains_key("fp_equip") {
-            self.unequip_reversed = !clips.contains_key("fp_unequip");
-        }
-        for (k, (_, key, fallback)) in CLIP_KEYS.iter().enumerate() {
-            if let Some(c) = clips.get(*key).or_else(|| fallback.and_then(|f| clips.get(f))) {
-                self.set.placed[k].anim = Some(c.clone());
-            }
+        self.unequip_reversed = !clips.contains_key("fp_unequip")
+            && (clips.contains_key("fp_equip") || self.reverse_default);
+        for (i, default) in self.defaults.iter().enumerate() {
+            self.set.placed[i].anim = Some(weapon_clip(clips, i, default).to_owned());
         }
         self.weapon = model.map(str::to_string);
         self.worn = clips.get("fp_worn").cloned();
@@ -281,6 +297,12 @@ impl FirstPersonRig {
     /// for a view looking along `dir` (z up) lit by `light`; `offset` moves them in the
     /// view's (right, up, forward) units (the walking sway).
     pub fn draw(&mut self, r: &mut Renderer, width: f32, height: f32, dir: Vec3, light: &Lighting, offset: Vec3) {
+        self.draw_at(r, width, height, dir, Vec3::ZERO, light, offset);
+    }
+
+    /// The point light is in world space, the weapon is in camera space.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_at(&mut self, r: &mut Renderer, width: f32, height: f32, dir: Vec3, camera: Vec3, light: &Lighting, offset: Vec3) {
         let i = self.pose as usize;
         let Some(cam) = self.set.bone_world(i, "Camera1st").map(|m| m.transform_point3(Vec3::ZERO)) else { return };
         // Down the sights the gun comes up onto the eye (the rig sits at the origin: its
@@ -305,10 +327,9 @@ impl FirstPersonRig {
         l.fog_near = 100000.0;
         l.fog_far = 200000.0;
         l.haze = crate::NO_HAZE;
-        // The hands and the weapon take the point light at the eye as a lift of their own
-        // (the rig's space has the eye at its origin).
+        // Preserve lamp, muzzle and blast distance for shader attenuation.
         if l.point[3] > 0.0 {
-            l.point = [eye.x, eye.y + 20.0, eye.z + 10.0, l.point[3]];
+            l.point = local_point(l.point, camera, eye, right, f, up);
         }
         r.begin_overlay();
         self.set.draw(r, PLACE, &vp, &[Vec4::ZERO; 6], eye, &l, 0.0, &|_| {});
@@ -325,5 +346,29 @@ impl FirstPersonRig {
 
     pub fn triangles(&self) -> u64 {
         self.set.stats.triangles
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gun_light_keeps_distance_direction_and_radius() {
+        let eye = Vec3::new(1.0, 2.0, 3.0);
+        let cam = Vec3::new(900.0, 800.0, 700.0);
+        let p = local_point([1200.0, 400.0, 700.0, 450.0], cam, eye, -Vec3::Y, Vec3::X, Vec3::Z);
+        assert_eq!(p, [401.0, 302.0, 3.0, 450.0]);
+        assert_eq!(local_point([900.0, 800.0, 670.0, 80.0], cam, eye, Vec3::X, Vec3::Y, Vec3::Z), [1.0, 2.0, -27.0, 80.0]);
+    }
+
+    #[test]
+    fn sparse_weapon_uses_its_own_actions_then_rig_defaults() {
+        let clips = std::collections::HashMap::from([
+            ("fp_attackis".into(), "shot".into()), ("fp_equip".into(), "draw".into()),
+        ]);
+        assert_eq!(weapon_clip(&clips, Pose::Attack as usize, "default"), "shot");
+        assert_eq!(weapon_clip(&clips, Pose::Unequip as usize, "default"), "draw");
+        assert_eq!(weapon_clip(&clips, Pose::Reload as usize, "reload"), "reload");
     }
 }
