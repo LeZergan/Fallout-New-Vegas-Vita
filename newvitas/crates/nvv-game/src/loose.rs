@@ -134,6 +134,7 @@ fn bucket(place: Place, at: Vec3) -> Bucket {
 /// Every loose object, grouped by place, and the models and names they share.
 #[derive(Default)]
 pub struct LooseSet {
+    pub wind: WindData,
     pub objs: Vec<LooseObj>,
     pub models: Vec<String>,
     pub names: Vec<String>,
@@ -171,6 +172,7 @@ impl LooseSet {
     pub fn read(dir: &Path) -> LooseSet {
         let text = std::fs::read_to_string(dir.join("actors").join("loose.txt")).unwrap_or_default();
         let mut set = LooseSet::default();
+        set.wind = WindData::load(dir);
         let mut model_ix: HashMap<String, u16> = HashMap::new();
         let mut name_ix: HashMap<String, u16> = HashMap::new();
         let index = |table: &mut Vec<String>, ix: &mut HashMap<String, u16>, v: String| -> u16 {
@@ -540,4 +542,67 @@ mod solid_tests {
         assert!((out[0].gap(Vec3::ZERO, &nvv_phys::SPHERES) - 20.0).abs() < 1e-3);
         assert!((out[0].centre - Vec3::new(50.0, 0.0, 45.0)).length() < 1e-4);
     }
+}
+
+
+#[derive(Default)]
+pub struct WindData {
+    pub bodies: HashMap<u32, f32>,
+    weather: HashMap<u32, u8>,
+}
+
+impl WindData {
+    fn load(dir: &Path) -> Self {
+        use std::io::Read;
+        let mut text = String::new();
+        let Ok(file) = std::fs::File::open(dir.join("actors/wind.txt")) else {
+            // Private code-only updates for a pre-wind base cook. Never use
+            // another profile's FormIDs. A current cook always takes priority.
+            if dir == Path::new("ux0:data/newvitas/cooked") {
+                if let Some(raw) = option_env!("NVV_BASE_WIND").filter(|s| s.len() <= 65536) {
+                    return Self::parse(raw);
+                }
+            }
+            return Self::default();
+        };
+        if file.take(65537).read_to_string(&mut text).is_err() || text.len() > 65536 {
+            return Self::default();
+        }
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut data = Self::default();
+        for line in text.lines().take(4096) {
+            let mut fields = line.split_whitespace();
+            let kind = fields.next();
+            let Some(id) = fields.next().and_then(|v| u32::from_str_radix(v, 16).ok()) else { continue };
+            let Some(value) = fields.next() else { continue };
+            match kind {
+                Some("w") => if let Ok(v) = value.parse() { data.weather.insert(id, v); },
+                Some("b") => if let Ok(r) = value.parse::<f32>() {
+                    if (0.0..=512.0).contains(&r) { data.bodies.insert(id, r); }
+                },
+                _ => {}
+            }
+        }
+        data
+    }
+
+    // sky/sky.cpp Sky::UpdateWind @fnv 0x0063c490. TES::UpdateCellAnimations
+    // fallout_shared/tes.cpp @fnv 0x00453550 clears wind inside.
+    pub fn speed(&self, outside: bool, current: u32, previous: Option<u32>, fade: f32) -> f32 {
+        if !outside { return 0.0; }
+        let speed = |id| f32::from(self.weather.get(&id).copied().unwrap_or(0)) / 255.0;
+        previous.map_or_else(|| speed(current), |old| speed(old) * (1.0 - fade) + speed(current) * fade)
+    }
+}
+
+#[test]
+fn wind_tracks_weather_and_rejects_bad_radii() {
+    let wind = WindData::parse("w 1 51\nw 2 255\nb 3 48.1\nb 4 NaN\nb 5 -1");
+    assert_eq!(wind.bodies.len(), 1);
+    assert_eq!(wind.speed(false, 2, None, 1.0), 0.0);
+    assert_eq!(wind.speed(true, 2, Some(1), 0.5), 0.6);
+    assert_eq!(wind.speed(true, 3, None, 1.0), 0.0);
 }

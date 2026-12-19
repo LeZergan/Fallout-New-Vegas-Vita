@@ -587,6 +587,7 @@ pub struct World {
     loose_rx: Option<std::sync::mpsc::Receiver<nvv_game::loose::LooseSet>>,
     loose_near: Vec<usize>,
     loose_check: f32,
+    wind_seen: std::collections::HashSet<u32>,
     /// The world's own sounds: markers and the cell's background loop.
     ambient: nvv_game::ambient::Ambient,
     ambient_logged: Option<(nvv_cooked::interiors::Place, Vec3)>,
@@ -1879,6 +1880,7 @@ pub fn load() -> Option<World> {
         },
         loose_near: Vec::new(),
         loose_check: 0.0,
+        wind_seen: Default::default(),
         fetching: HashMap::new(),
         rearm_in: 0.0,
         fetch_given_up: Default::default(),
@@ -12043,6 +12045,22 @@ impl World {
         if logged {
             crate::info!("Loose objects here: {} near ({} gone or disabled by the game)", near.len(), total.saturating_sub(near.len()));
         }
+        // One activation per visit. Never evict a grabbed object or wake a
+        // settled one every refresh. Keep ground sampling local to loaded cells.
+        self.wind_seen.retain(|id| near.iter().any(|&k| self.loose.objs[k].form_id == *id));
+        if matches!(place, Place::Exterior(_)) && !self.loose.wind.bodies.is_empty() {
+            let candidate = near.iter().map(|&k| &self.loose.objs[k])
+                .filter(|o| !o.fixed && o.holdable && self.loose.wind.bodies.contains_key(&o.base))
+                .filter(|o| !self.wind_seen.contains(&o.form_id) && self.eye.distance_squared(o.pos) < 1800.0 * 1800.0)
+                .min_by_key(|o| self.eye.distance_squared(o.pos).to_bits());
+            if let Some(o) = candidate.filter(|_| self.loose_phys.len() < 3 && self.wind_seen.len() < 64) {
+                let radius = self.loose.wind.bodies.get(&o.base).copied();
+                if self.loose_phys.wake_shape(o.form_id, o.pose(), o.centre.into(), o.half.into(), o.mass, radius) {
+                    self.wind_seen.insert(o.form_id);
+                    crate::info!("Wind: awake {:08X}", o.form_id);
+                }
+            }
+        }
         self.loose_near = near;
         if let Some(a) = &self.actors {
             let mut a = a.borrow_mut();
@@ -12073,6 +12091,7 @@ impl World {
         if let Some(rx) = self.loose_rx.as_ref() {
             match rx.try_recv() {
                 Ok(set) => {
+                    crate::info!("Wind: {} dynamic bases", set.wind.bodies.len());
                     self.loose = set;
                     // An object that moves in place is drawn as one (`crate::gameobjects`),
                     // not as a loose object too.
@@ -12101,6 +12120,7 @@ impl World {
             if self.holding.take().is_some() {
                 self.game.set_player_grab(None);
             }
+            self.wind_seen.clear();
             self.loose_place = Some(place);
             self.loose_check = 0.0;
             self.item = None;
@@ -12174,7 +12194,9 @@ impl World {
                 self.loose_phys.set_ground_around(&tris, centres);
             }
             self.loose_neighbours();
-            let (rested, dropped) = self.loose_phys.step(dt);
+            let speed = self.weather_sys.as_ref().map_or(0.0, |ws|
+                self.loose.wind.speed(matches!(place, Place::Exterior(_)), ws.current, ws.previous, ws.fade));
+            let (rested, dropped) = self.loose_phys.step_wind(dt, speed);
             if dropped.is_some() {
                 if let Some(h) = self.holding.take() {
                     let (released, _) = self.game.set_player_grab(None);
@@ -12242,14 +12264,14 @@ impl World {
             }
         }
         for k in wake {
-            if self.loose_phys.ids().len() >= MAX_MOVING {
+            if self.loose_phys.len() >= MAX_MOVING {
                 // No room: it stands fast.
                 let o = &self.loose.objs[k];
                 statics.push(Static { id: o.form_id, pose: o.pose(), centre: Vec3::from(o.centre), half: Vec3::from(o.half) });
                 continue;
             }
             let o = self.loose.objs[k].clone();
-            if self.loose_phys.wake(o.form_id, o.pose(), Vec3::from(o.centre), Vec3::from(o.half), o.mass) {
+            if self.loose_phys.wake_shape(o.form_id, o.pose(), Vec3::from(o.centre), Vec3::from(o.half), o.mass, self.loose.wind.bodies.get(&o.base).copied()) {
                 if self.loose_pushed.insert(o.form_id) {
                     crate::info!("Loose: {} knocked by another ({:.0} kg)", self.loose.name(k), o.mass);
                 }
@@ -12295,7 +12317,7 @@ impl World {
             crate::info!("Grab: {name} is too heavy ({:.0} kg)", ob.mass);
             return;
         }
-        if !self.loose_phys.wake(ob.form_id, ob.pose(), Vec3::from(ob.centre), Vec3::from(ob.half), ob.mass) {
+        if !self.loose_phys.wake_shape(ob.form_id, ob.pose(), Vec3::from(ob.centre), Vec3::from(ob.half), ob.mass, self.loose.wind.bodies.get(&ob.base).copied()) {
             return;
         }
         let tris = self.ground_around(at, Vec3::new(450.0, 450.0, 350.0));
@@ -12358,13 +12380,13 @@ impl World {
             let id = o.form_id;
             if !self.loose_phys.has(id) {
                 // Room for it: the one moving longest comes to rest where it is.
-                while self.loose_phys.ids().len() >= nvv_ragdoll::loose::MAX_MOVING {
+                while self.loose_phys.len() >= nvv_ragdoll::loose::MAX_MOVING {
                     match self.loose_phys.oldest_free() {
                         Some(old) => self.loose_rest(old),
                         None => break,
                     }
                 }
-                if !self.loose_phys.wake(id, o.pose(), Vec3::from(o.centre), Vec3::from(o.half), o.mass) {
+                if !self.loose_phys.wake_shape(id, o.pose(), Vec3::from(o.centre), Vec3::from(o.half), o.mass, self.loose.wind.bodies.get(&o.base).copied()) {
                     continue;
                 }
             }
@@ -12387,13 +12409,13 @@ impl World {
             return;
         }
         if !self.loose_phys.has(o.form_id) {
-            while self.loose_phys.ids().len() >= nvv_ragdoll::loose::MAX_MOVING {
+            while self.loose_phys.len() >= nvv_ragdoll::loose::MAX_MOVING {
                 match self.loose_phys.oldest_free() {
                     Some(old) => self.loose_rest(old),
                     None => break,
                 }
             }
-            if !self.loose_phys.wake(o.form_id, o.pose(), Vec3::from(o.centre), Vec3::from(o.half), o.mass) {
+            if !self.loose_phys.wake_shape(o.form_id, o.pose(), Vec3::from(o.centre), Vec3::from(o.half), o.mass, self.loose.wind.bodies.get(&o.base).copied()) {
                 return;
             }
         }
@@ -15390,7 +15412,10 @@ impl World {
         let marker = Path::new(config::play_data_dir()).join("resume.txt");
         match slot.and_then(|d| d.file_name()).and_then(|f| f.to_str()) {
             Some(name) => {
-                let _ = std::fs::write(&marker, name);
+                if let Err(e) = std::fs::write(&marker, name) {
+                    crate::error!("Load: cannot select {name} ({e}), keeping the current session");
+                    return;
+                }
                 crate::info!("Load: starting again into {name}");
             }
             None => {
@@ -17084,9 +17109,13 @@ impl World {
             let kept = self.sight_kept.get(&p.id).copied();
             let still = kept.is_some_and(|(f, t, _, _)| f.distance(from) < 30.0 && t.distance(chest) < 30.0);
             if still || budget == 0 {
-                let (f, t, c, age) = kept.unwrap_or((from, chest, false, 0));
-                p.clear = c;
-                self.sight_kept.insert(p.id, (f, t, c, age.saturating_add(1)));
+                // No budget is not a ray result. Keep untested pairs eligible
+                // for the next slice even if neither actor moves.
+                p.clear = false;
+                if let Some((f, t, c, age)) = kept {
+                    p.clear = c;
+                    self.sight_kept.insert(p.id, (f, t, c, age.saturating_add(1)));
+                }
                 continue;
             }
             budget -= 1;

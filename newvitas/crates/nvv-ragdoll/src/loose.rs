@@ -69,6 +69,7 @@ struct Moving {
     age: f32,
     still: f32,
     held: bool,
+    wind: bool,
 }
 
 struct Grip {
@@ -160,6 +161,10 @@ impl LooseWorld {
     /// Puts object `id` in motion from its world matrix `pose` (game units, uniform scale),
     /// as a box of `half` sizes about `centre` (model units) of `mass` kg (at least 0.5).
     pub fn wake(&mut self, id: u32, pose: Mat4, centre: Vec3, half: Vec3, mass: f32) -> bool {
+        self.wake_shape(id, pose, centre, half, mass, None)
+    }
+
+    pub fn wake_shape(&mut self, id: u32, pose: Mat4, centre: Vec3, half: Vec3, mass: f32, radius: Option<f32>) -> bool {
         if self.moving.contains_key(&id) {
             return true;
         }
@@ -181,9 +186,13 @@ impl LooseWorld {
         let mass = if mass.is_finite() { mass.max(0.5) } else { 1.0 };
         // Those in motion meet the ground and the boxes lying about (group 2) and one another
         // (group 1).
-        let collider = ColliderBuilder::cuboid(hh.x, hh.y, hh.z).mass(mass).friction(0.7).restitution(0.1).collision_groups(InteractionGroups::new(Group::GROUP_1, Group::GROUP_1 | Group::GROUP_2, InteractionTestMode::And)).build();
+        let shape = match radius {
+            Some(r) if r > 0.0 => ColliderBuilder::ball(r * scale * K),
+            _ => ColliderBuilder::cuboid(hh.x, hh.y, hh.z),
+        };
+        let collider = shape.mass(mass).friction(0.7).restitution(0.1).collision_groups(InteractionGroups::new(Group::GROUP_1, Group::GROUP_1 | Group::GROUP_2, InteractionTestMode::And)).build();
         self.w.insert_collider(collider, Some(h));
-        self.moving.insert(id, Moving { body: h, centre, scale, mass, age: 0.0, still: 0.0, held: false });
+        self.moving.insert(id, Moving { body: h, centre, scale, mass, age: 0.0, still: 0.0, wind: radius.is_some(), held: false });
         true
     }
 
@@ -377,6 +386,12 @@ impl LooseWorld {
     /// objects that came to rest (still here: the caller keeps their pose, then removes
     /// them) and whether the held one was let go this way.
     pub fn step(&mut self, dt: f32) -> (Vec<u32>, Option<u32>) {
+        self.step_wind(dt, 0.0)
+    }
+
+    pub fn len(&self) -> usize { self.moving.len() }
+
+    pub fn step_wind(&mut self, dt: f32, speed: f32) -> (Vec<u32>, Option<u32>) {
         if self.moving.is_empty() {
             self.acc = 0.0;
             return (Vec::new(), None);
@@ -389,6 +404,26 @@ impl LooseWorld {
             self.acc -= STEP;
             stepped += STEP;
             self.drive();
+            // bhkWindListener_SetWind (blk_00c60000_o2.cpp @fnv 0x00c74550)
+            // and Update (blk_00c60000_od_o2_nood_variant.cpp @fnv 0x00c74570).
+            // Rapier approximation: bounded gust per awake body, never wake sleepers.
+            // Sky constructor starts at one radian. Use NVForever tumble.rs
+            // three-second drive and 200 unit/s limit, not a continuous force.
+            if speed > 0.0 {
+                for (&id, m) in &self.moving {
+                    if !m.wind || m.held || m.age >= 3.0 { continue; }
+                    let Some(b) = self.w.bodies.get_mut(m.body) else { continue };
+                    if b.is_sleeping() { continue; }
+                    let phase = (id % 997) as f32 + 3.0 * (m.age + stepped);
+                    let angle = 1.0 + std::f32::consts::FRAC_PI_4 * phase.sin();
+                    let strength = (250.0 * speed * (0.75 + 0.5 * phase.cos())).min(250.0);
+                    let mut vel = back(b.linvel());
+                    let dir = Vec3::new(-angle.sin(), angle.cos(), 0.0);
+                    let dv = (200.0 - vel.dot(dir)).clamp(0.0, strength * STEP / m.mass);
+                    vel += dir * dv;
+                    b.set_linvel(v(vel), false);
+                }
+            }
             self.w.step();
         }
         let dt = stepped;
@@ -495,7 +530,7 @@ mod tests {
         assert_eq!(w.oldest_free(), Some(7));
     }
 
-    fn floor() -> Vec<[Vec3; 3]> {
+    pub(super) fn floor() -> Vec<[Vec3; 3]> {
         let (a, b, c, d) = (Vec3::new(-500.0, -500.0, 0.0), Vec3::new(500.0, -500.0, 0.0), Vec3::new(500.0, 500.0, 0.0), Vec3::new(-500.0, 500.0, 0.0));
         vec![[a, b, c], [a, c, d]]
     }
@@ -559,5 +594,23 @@ mod tests {
         assert_eq!(w.release(Some(Vec3::Y)), Some(1));
         w.step(1.0 / 60.0);
         assert!(w.holding().is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod wind_tests {
+    use super::*;
+    #[test]
+    fn only_flagged_bodies_roll_in_wind() {
+        for (radius, speed, rolls) in [(None, 1.0, false), (Some(48.0), 0.0, false), (Some(48.0), 0.5, true)] {
+            let mut w = LooseWorld::new();
+            w.set_ground(&super::tests::floor(), Vec3::ZERO);
+            assert!(w.wake_shape(7, Mat4::from_translation(Vec3::Z * 48.0), Vec3::ZERO, Vec3::splat(48.0), 2.5, radius));
+            for _ in 0..60 { w.step_wind(1.0/30.0, speed); }
+            let pose = w.pose(7).unwrap();
+            assert_eq!(pose.w_axis.x < -5.0, rolls, "{pose:?}");
+            if rolls { assert!(pose.z_axis.z < 0.999); }
+        }
     }
 }

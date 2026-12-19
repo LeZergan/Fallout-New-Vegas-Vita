@@ -131,3 +131,37 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
         cooked.values().filter(|m| m.is_some()).count()
     )
 }
+
+/// Optional supplement for old loose.txt cooks. Only single dynamic wind bodies.
+pub fn wind(lo: &LoadOrder, schema: &fnv_esm::Schema, out: &mut Out) {
+    let dir = out.dir.join("actors");
+    let mut text = String::new();
+    for (pi, records) in lo.records.iter().enumerate() {
+        for r in records.iter().filter(|r| &r.header.sig == b"WTHR") {
+            let Some(id) = lo.to_global(pi, r.header.form_id) else { continue };
+            if lo.winner(id).is_some_and(|(_, w)| std::ptr::eq(w, *r)) {
+                if let Some(w) = fnv_world::sky::weather(lo, schema, id) {
+                    text.push_str(&format!("w {id:08X} {}\n", w.wind_speed));
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    for l in std::fs::read_to_string(dir.join("loose.txt")).expect("cook --loose first").lines() {
+        let Some(o) = Loose::parse(l) else { continue };
+        if !o.holdable || o.fixed || !seen.insert(o.base) { continue; }
+        let Some((_, rec)) = lo.winner(o.base) else { continue };
+        let Some(path) = model_path(lo, o.base, rec.header.sig) else { continue };
+        let Some(bytes) = out.vfs.read(&format!("meshes\\{}", path.to_ascii_lowercase().replace('/', "\\"))) else { continue };
+        let Ok(file) = fnv_nif::file::NifFile::parse(&bytes, Some(&out.schema)) else { continue };
+        let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &out.schema);
+        let (objects, _) = fnv_collide::nif::collision_objects(&file, &dec);
+        for b in objects.iter().filter(|b| b.wind && b.motion == fnv_collide::shape::Motion::Dynamic && b.layer as i64 != nvv_cooked::loose::LAYER_NONCOLLIDABLE) {
+            let radius = match &*b.shape { fnv_collide::shape::Shape::Sphere { radius } => *radius, _ => 0.0 };
+            text.push_str(&format!("b {:08X} {radius}\n", o.base));
+            println!("wind {path} radius {radius}");
+        }
+    }
+    assert!(text.len() <= 65536);
+    std::fs::write(dir.join("wind.txt"), text).expect("wind.txt");
+}

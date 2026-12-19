@@ -1509,6 +1509,7 @@ fn main() {
         args.drain(i..i + 2);
         Some(v)
     });
+    let wind_only = args.iter().position(|a| a == "--wind").map(|i| args.remove(i)).is_some();
     let weatherfx_only = args.iter().position(|a| a == "--weatherfx").map(|i| args.remove(i)).is_some();
     let creator_only = args.iter().position(|a| a == "--creator").map(|i| args.remove(i)).is_some();
     let weapon: Option<String> = args.iter().position(|a| a == "--weapon").and_then(|i| {
@@ -1558,6 +1559,11 @@ fn main() {
         // with TriggerScreenSplatter: its settings and its splats.
         let mut vfs = nvv_cook::Vfs::open(&data, &names);
         println!("{}", imads::cook_screen_blood(&lo, &mut vfs, &out_dir.join("ui")));
+        return;
+    }
+    if wind_only {
+        let mut out = Out::new(out_dir, nvv_cook::Vfs::open(&data, &names), nif_schema);
+        loose::wind(&lo, &schema, &mut out);
         return;
     }
     if weatherfx_only {
@@ -1945,6 +1951,7 @@ fn main() {
     // their models.
     if loose_only {
         println!("{}", loose::cook(&lo, &schema, &ix, &forms, &interiors, &worlds, &mut out));
+        loose::wind(&lo, &schema, &mut out);
         return;
     }
     // --objects: only actors/objects.txt (doors that open in place, objects scripts
