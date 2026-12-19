@@ -27,7 +27,7 @@ const GIVE_UP: f32 = 12.0;
 const MODES: [(bool, usize); 4] = [(false, 1), (true, 1), (true, 2), (true, 3)];
 
 /// Threads that decode.
-const WORKERS: usize = 2;
+const WORKERS: usize = 3;
 
 // The Vita took 115 ms per full frame. Calibrate using the four pictures
 // already decoded while opening Vorbis, before the presentation clock starts.
@@ -133,7 +133,12 @@ impl Intro {
                 .stack_size(512 * 1024)
                 .spawn(move || {
                     // Keep the decoders off the frame thread's core and spread them across the worker lanes.
-                    if !crate::cpu::pin_current_thread(if k == 0 { 1 } else { 3 }) {
+                    // A third picture worker shares the audio lane at lower priority.
+                    // Preserve two workers on systems without core 3.
+                    if k == 2 {
+                        if !crate::cpu::pin_current_thread(3) { return; }
+                        crate::cpu::pin_current_thread(2);
+                    } else if !crate::cpu::pin_current_thread(if k == 0 { 1 } else { 3 }) {
                         crate::cpu::pin_current_thread(1 + k % 2);
                     }
                     let mut film = if let Some(film) = film {

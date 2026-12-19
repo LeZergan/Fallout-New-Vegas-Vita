@@ -519,7 +519,7 @@ const AHEAD_CELLS: usize = 6;
 
 /// How far ahead of a moving camera cells are asked for, seconds: about what a dense cell
 /// takes from the memory card to the screen.
-const LOOK_AHEAD: f32 = 3.0;
+const LOOK_AHEAD: f32 = 4.5;
 /// A jump, not a movement (units per second; a running player does about 400).
 const JUMP_SPEED: f32 = 20_000.0;
 
@@ -637,6 +637,7 @@ pub struct CookedWorld {
     uploading: Option<Uploading>,
     motion: Motion,
     reads_ahead: Ahead,
+    settled_grids: Option<((i32, i32), (i32, i32))>,
     /// What freed cells still hold on the GPU, given back within the frame's budget.
     dying: Vec<Cell>,
     pub stats: StreamStats,
@@ -681,6 +682,7 @@ impl CookedWorld {
             uploading: None,
             motion: Motion::default(),
             reads_ahead: Ahead::default(),
+            settled_grids: None,
             dying: Vec::new(),
             stats: StreamStats::default(),
             horizon: None,
@@ -718,6 +720,7 @@ impl CookedWorld {
             h.clear(r);
         }
         self.whole = false;
+        self.settled_grids = None;
         for (_, cell) in self.cells.drain() {
             free_cell(r, cell);
             self.stats.unloaded += 1;
@@ -789,6 +792,20 @@ impl CookedWorld {
         let going = if looks { self.motion.ahead(camera, st as f32 * 4096.0) } else { camera };
         let ahead = self.key_of(going);
 
+        // Grid membership is independent of the exact camera position. Only
+        // skip planning after an empty request scan with no work in flight.
+        if self.settled_grids.take() == Some((centre, ahead)) {
+            self.settled_grids = Some((centre, ahead));
+            if self.kind == Kind::Cells && nvv_cooked::keep::budget() > 0 {
+                self.read_ahead(centre, going, spawn);
+            }
+            if let Some(h) = self.horizon.as_mut().filter(|h| !h.whole) {
+                h.update(r, camera, spawn);
+                h.whole = h.settled(camera);
+            }
+            return;
+        }
+
         // Free what is beyond the unload ring: out of the world now, off the GPU below.
         let far: Vec<(i32, i32)> = self.cells.keys().copied().filter(|&g| !kept(g, centre, ahead, st, radius, unload)).collect();
         for g in far {
@@ -799,20 +816,27 @@ impl CookedWorld {
         }
 
         // Request what is missing.
-        let mut wanted = wanted_squares(centre, ahead, going, st, radius);
-        wanted.retain(|g| {
+        // Reuse the priority list during uploads. With no pending work
+        // the old loop still sorted every square twice per frame.
+        let order = wanted_squares(centre, ahead, going, st, radius);
+        let wanted = order.iter().copied();
+        let wanted = wanted.filter(|g| {
             let busy = self.uploading.as_ref().is_some_and(|u| u.load.grid == *g) || self.queue.iter().any(|l| l.grid == *g);
             !self.cells.contains_key(g) && !self.pending.contains(g) && !self.missing.contains(g) && !busy
         });
         let in_flight = self.pending.len() + self.queue.len() + usize::from(self.uploading.is_some());
+        let requests: Vec<_> = wanted.take(self.cfg.max_in_flight.saturating_sub(in_flight)).collect();
         if self.kind == Kind::Cells && nvv_cooked::keep::budget() > 0 {
-            if wanted.is_empty() && in_flight == 0 {
+            if in_flight == 0 && requests.is_empty() {
                 self.read_ahead(centre, going, spawn);
             } else {
                 self.reads_ahead.hurry.store(true, Ordering::Relaxed);
             }
         }
-        for g in wanted.into_iter().take(self.cfg.max_in_flight.saturating_sub(in_flight)) {
+        if in_flight == 0 && requests.is_empty() && self.cfg.max_in_flight > 0 {
+            self.settled_grids = Some((centre, ahead));
+        }
+        for g in requests {
             self.pending.insert(g);
             self.stats.requested += 1;
             let (dir, world, tx, known) = (self.dir.clone(), self.world, self.tx.clone(), self.known_textures.clone());
@@ -866,7 +890,7 @@ impl CookedWorld {
             if self.uploading.is_none() {
                 // The queued cell wanted most; drop the ones the camera left behind.
                 self.queue.retain(|l| kept(l.grid, centre, ahead, st, radius, unload));
-                let order = wanted_squares(centre, ahead, going, st, radius);
+                if self.queue.is_empty() { break; }
                 let rank = |g: (i32, i32)| order.iter().position(|o| *o == g).unwrap_or(usize::MAX);
                 let Some(i) = (0..self.queue.len()).min_by_key(|&i| rank(self.queue[i].grid)) else {
                     break;
@@ -1066,7 +1090,9 @@ pub fn draw_world(
     let nearer = |block: &Cell, b: &Batch| {
         let side = nvv_cooked::LOD_CELLS;
         let g = (block.grid.0 + (b.cell >> 2) as i32 * side, block.grid.1 + (b.cell & 3) as i32 * side);
-        lod_cells.is_some_and(|c| c.contains_key(&g)) || near_in(g, side)
+        // A single streamed cell cannot replace a whole mountain square.
+        // Keep the horizon until its corresponding LOD square is resident.
+        lod_cells.is_some_and(|c| c.contains_key(&g))
     };
     // What each pass of each cell draws, worked out on all the cores at once (the frame's
     // helpers, `par`), then given to the GPU from this thread in the order it always was: the

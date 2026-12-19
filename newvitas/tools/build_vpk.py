@@ -29,6 +29,8 @@ def main() -> int:
     ap.add_argument("--features", default="", help="cargo features (devscript: scripted test runs)")
     ap.add_argument("--jobs", type=int, default=0)
     ap.add_argument("--cargo-prefix", default="", help="words put before `cargo` (a build lock)")
+    ap.add_argument("--storage-source", default=os.environ.get("NVV_STORAGE_SOURCE"),
+                    help="directory containing the supplied Bloxicon storage sources")
     a = ap.parse_args()
     if not a.sdk:
         ap.error("name the VitaSDK with --sdk or $VITASDK")
@@ -83,6 +85,9 @@ def main() -> int:
     static = here / "static"
     for f in sorted(p for p in static.rglob("*") if p.is_file()):
         pack += ["--add", f"{f.relative_to(here).as_posix()}={f.relative_to(static).as_posix()}"]
+    if a.storage_source:
+        run(sys.executable, here / "tools/storage/build.py", pathlib.Path(a.storage_source).resolve(), out / "storage")
+        pack += ["--add", "out/storage/nvv_storage.skprx=module/nvv_storage.skprx"]
     run(*pack, vpk)
     for f in (elf, velf, sfo):
         f.unlink()

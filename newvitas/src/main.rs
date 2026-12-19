@@ -58,6 +58,8 @@ mod jobs;
 mod log;
 mod mem;
 mod small_cache;
+#[cfg(target_os = "vita")]
+mod storage;
 mod sys;
 mod world;
 
@@ -174,6 +176,8 @@ fn main() {
     cpu::set_clocks();
     cpu::report_clocks();
     let core3 = cpu::probe_core3();
+    #[cfg(target_os = "vita")]
+    storage::start();
 
     // 3. GPU.
     let Some(gfx) = gfx::init() else {

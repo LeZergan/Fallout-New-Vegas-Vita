@@ -79,6 +79,12 @@ void main() {
     wp.z -= u_sink * inside;
     gl_Position = u_viewproj * wp;
 #ifdef PACKED
+#ifdef CUTOUT
+    // Keep wall and floor cutouts in front of coplanar opaque backing.
+    gl_Position.z -= 0.001;
+#endif
+#endif
+#ifdef PACKED
     mediump vec3 nrm = vec3(a_nrm, 1.0 - abs(a_nrm.x) - abs(a_nrm.y));
     mediump float under = max(-nrm.z, 0.0);
     nrm.xy -= under * (step(0.0, a_nrm) * 2.0 - 1.0);

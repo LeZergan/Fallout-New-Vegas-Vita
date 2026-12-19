@@ -428,6 +428,7 @@ pub struct World {
     player_pick: Option<nvv_game::creator::Pick>,
     /// The layers the player's body was last given (set again only when they change).
     player_layers: Option<nvv_render::actors::Layers>,
+    layer_inputs: Option<(nvv_game::creator::Pick, Vec<u32>, [f32; 3])>,
     /// The Reflectron's face turned by L/R (radians), and its Done touched.
     preview_turn: f32,
     /// The player on furniture (`actors/player_furniture.txt`, `nvv-actors --opening`): by
@@ -686,6 +687,7 @@ pub struct World {
     /// The dialogue camera: how far it is onto the speaker (0 to 1) and the field of view
     /// that frames the speaker's head.
     talk_cam: f32,
+    scene_detail: [f32; 2],
     /// The face the dialogue camera holds: the speaker, the point, and where the speaker
     /// stood when it was taken (taken again only when the speaker moves on).
     talk_face: Option<(usize, Vec3, Vec3)>,
@@ -1747,6 +1749,7 @@ pub fn load() -> Option<World> {
         face_serial: 0,
         player_pick: None,
         player_layers: None,
+        layer_inputs: None,
         preview_turn: 0.0,
         player_furniture: std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("player_furniture.txt"))
             .unwrap_or_default()
@@ -1940,6 +1943,7 @@ pub fn load() -> Option<World> {
         third_person: false,
         camera_boom: 1.0,
         talk_cam: 0.0,
+        scene_detail: [3500.0, 2.5],
         talk_face: None,
         quest_marks: Vec::new(),
         quest_check: 0.0,
@@ -2812,7 +2816,9 @@ impl World {
                 if let (Some(i), Some(a)) = (i, &self.actors) {
                     let mut a = a.borrow_mut();
                     let to = self.body.pos - a.states[i].pos;
-                    a.states[i].rot_z = to.x.atan2(to.y);
+                    if !self.npc_seats.contains_key(&i) {
+                        a.states[i].rot_z = to.x.atan2(to.y);
+                    }
                 }
                 self.live = Some(LiveTalk { actor: i.unwrap_or(usize::MAX), npc: r, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0 });
             }
@@ -2860,12 +2866,12 @@ impl World {
         // The face is taken once and held: following the head's bone every frame turned the
         // view with the speaker's idle (Victor's screen swaying, 2026-11-29); it is taken
         // again only when the speaker has moved on.
-        let speaker = if self.live.is_some() && !self.third_person && self.walking && self.opening_cam.is_none() { self.live.as_ref().map(|l| l.actor) } else { None };
+        let speaker = if self.live.is_some() && self.walking && self.opening_cam.is_none() { self.live.as_ref().map(|l| l.actor) } else { None };
         let face = match speaker {
             Some(i) => {
                 let at = self.actors.as_ref().and_then(|a| a.borrow().states.get(i).map(|s| s.pos));
                 match (self.talk_face, at) {
-                    (Some((j, f, stood)), Some(p)) if j == i && stood.distance(p) < 40.0 => Some(f),
+                    (Some((j, f, stood)), Some(p)) if j == i && stood.distance(p) < 16.0 => Some(f + p - stood),
                     (_, Some(p)) => {
                         let f = self.speaker_face(i);
                         if let Some(f) = f {
@@ -2884,15 +2890,18 @@ impl World {
         };
         self.talk_cam = if face.is_some() { (self.talk_cam + real_dt / 0.6).min(1.0) } else { (self.talk_cam - real_dt / 0.3).max(0.0) };
         if let Some(face) = face {
-            // Crown to chin of a person as this view takes it, units at scale 1: 11, measured
-            // on Sunny Smiles's frames (2026-12-15: 26 framed her whole upper body, 17 her
-            // head at 0.19 of the view's height, not the original's 0.30).
-            const HEAD: f32 = 11.0;
-            let scale = self.live.as_ref().and_then(|l| self.actors.as_ref().map(|a| a.borrow().placed.get(l.actor).map_or(1.0, |p| p.scale.abs().max(0.1)))).unwrap_or(1.0);
-            let tall = HEAD * scale / 0.30;
+            // DialogueCameraX @fnv 0x009c7240 (staging/blk_009c0000_od.cpp):
+            // use the speaker body part. Give nonhuman rigs space for the
+            // screen/head; keep the lower third clear for dialogue choices.
+            let (scale, human) = self.actors.as_ref().zip(speaker).map_or((1.0, true), |(actors, i)| {
+                let a = actors.borrow();
+                let p = &a.placed[i];
+                (p.scale.abs().max(0.1), self.idles.folder_of(&p.skeleton).is_some_and(|f| f.starts_with("characters")))
+            });
+            let tall = if self.seated.is_some() { 94.0 } else if human { 60.0 } else { 110.0 } * scale;
             let dist = (face - self.eye).length().max(20.0);
-            self.talk_fov = (2.0 * (tall * 0.5 / dist).atan()).to_degrees().clamp(10.0, 65.0);
-            let aim = face - Vec3::Z * (0.5 - 0.32) * tall - self.eye;
+            self.talk_fov = (2.0 * (tall * 0.5 / dist).atan()).to_degrees().clamp(16.0, 65.0);
+            let aim = face - Vec3::Z * 0.14 * tall - self.eye;
             let (yaw_t, pitch_t) = (aim.y.atan2(aim.x), (aim.z / aim.length().max(1e-3)).clamp(-1.0, 1.0).asin());
             let k = (real_dt * 7.0).min(1.0);
             let dy = (yaw_t - self.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
@@ -3453,7 +3462,7 @@ impl World {
             }
         }
         let dir = Vec3::new(self.yaw.cos() * self.pitch.cos(), self.yaw.sin() * self.pitch.cos(), self.pitch.sin());
-        let third = self.third_person && self.walking && self.player_body.is_some() && self.vats.mode == nvv_game::vats::Mode::Off;
+        let third = self.third_person && !self.scripted_view() && self.walking && self.player_body.is_some() && self.vats.mode == nvv_game::vats::Mode::Off;
         let eye = if self.walking && self.opening_cam.is_none() && self.seated.is_none() {
             self.eye + self.body.draw_offset()
         } else {
@@ -3942,6 +3951,10 @@ impl World {
         }
         let light = self.weather_fx.lit(self.with_pipboy_light(light));
         self.note("sky", t_sky);
+        let reach = self.quality.reach();
+        self.scene_detail = approach_detail(self.scene_detail, [reach.small, reach.pixels], real_dt);
+        // Keep world geometry from jumping to scope-level detail in close-ups.
+        self.renderer.lod_pixels = self.scene_detail[1] * (1.0 + self.talk_cam * 0.45);
         let t_stream = crate::now_us();
         let mut cells_freed = false;
         if let Loaded::Streamed(w, lod) = &mut self.scene {
@@ -4000,7 +4013,7 @@ impl World {
                 cam,
                 &light,
                 clear,
-                self.quality.reach().small,
+                self.scene_detail[0],
                 config::OBJECT_FAR,
                 &Environment {
                     sky: self.sky.as_ref().zip(sky_frame.as_ref()).filter(|_| underwater.is_none()),
@@ -4656,7 +4669,6 @@ impl World {
     /// wears (`force`: looked at now, else when it changed); without a look of its own,
     /// its cooked model.
     fn refresh_player_layers(&mut self, force: bool) {
-        let _ = force;
         let mut pick = self.current_pick();
         // SetPCYoung: the race's own hair, no beard.
         if self.game.player_young() {
@@ -4666,6 +4678,13 @@ impl World {
             }
         }
         let armour = self.game.equipped_armour(0x14);
+        // Outfit polling also runs during conversations. Keep the existing
+        // fitted models until appearance, equipment or the skin tone changes.
+        if !force && self.player_layers.is_some() && self.layer_inputs.as_ref().is_some_and(|(look, worn, tone)| {
+            Some(look) == pick.as_ref() && worn == &armour && *tone == self.skin_ratio
+        }) {
+            return;
+        }
         // The first-person arms take the skin of the face picked (the race's hands, its sleeves).
         let arms = pick.as_ref().and_then(|p| self.creator.arms_of(p)).map(str::to_string);
         if arms != self.player_arms {
@@ -4720,6 +4739,7 @@ impl World {
             }
             self.player_layers = layers;
         }
+        self.layer_inputs = pick.map(|p| (p, armour, self.skin_ratio));
     }
 
     /// The models the pick is drawn from, morphed to its face on the Vita [NVForever
@@ -7952,7 +7972,8 @@ impl World {
         // halfway from crown to chin) is 22 units above it on a person of scale 1, measured
         // on Sunny Smiles in the dialogue camera (2026-12-15; 6 put the view on her chin).
         let scale = a.placed[i].scale.abs().max(0.1);
-        Some(at + Vec3::Z * if head.is_some() { 22.0 * scale } else { 6.0 })
+        let human = self.idles.folder_of(&a.placed[i].skeleton).is_some_and(|f| f.starts_with("characters"));
+        Some(at + Vec3::Z * if human && head.is_some() { 22.0 * scale } else { 6.0 })
     }
 
     fn posture(&mut self, dt: f32) -> Option<(Vec3, Option<Vec3>)> {
@@ -8746,8 +8767,14 @@ impl World {
     }
 
     /// The NPC in reach to talk to (logged when it changes).
+    fn scripted_view(&self) -> bool {
+        self.opening_cam.is_some() || self.opening_wait.is_some() || self.live.is_some()
+            || (self.seated.is_some() && self.seat_move.is_none())
+    }
+
     fn find_npc(&mut self) {
-        if self.controls_off[5] {
+        if self.controls_off[5] || self.opening_cam.is_some() || self.opening_wait.is_some()
+            || (self.controls_off[0] && self.controls_off[4]) {
             self.npc = None;
             return;
         }
@@ -8835,7 +8862,9 @@ impl World {
             if self.game.open_wheel(npc) {
                 let mut a = actors.borrow_mut();
                 let to = self.body.pos - a.states[i].pos;
-                a.states[i].rot_z = to.x.atan2(to.y);
+                if !self.npc_seats.contains_key(&i) {
+                    a.states[i].rot_z = to.x.atan2(to.y);
+                }
                 drop(a);
                 let buttons = self.game.wheel_view();
                 crate::info!("Companion wheel: {name} ({})", buttons.iter().map(|b| format!("{}{}", b.label, if b.enabled { "" } else { " (off)" })).collect::<Vec<_>>().join(", "));
@@ -8850,7 +8879,9 @@ impl World {
                 Ok(open) => {
                     let mut a = actors.borrow_mut();
                     let to = self.body.pos - a.states[i].pos;
-                    a.states[i].rot_z = to.x.atan2(to.y);
+                    if !self.npc_seats.contains_key(&i) {
+                        a.states[i].rot_z = to.x.atan2(to.y);
+                    }
                     drop(a);
                     self.talk_ok.clear();
                     if open {
@@ -8876,7 +8907,9 @@ impl World {
         };
         let mut a = actors.borrow_mut();
         let to = self.body.pos - a.states[i].pos;
-        a.states[i].rot_z = to.x.atan2(to.y);
+        if !self.npc_seats.contains_key(&i) {
+            a.states[i].rot_z = to.x.atan2(to.y);
+        }
         crate::info!("Talking to {} ({} topics cooked)", conv.name, conv.nodes.len());
         drop(a);
         self.talk = Some(nvv_game::dialogue::Talk::new(conv, i));
@@ -10632,9 +10665,11 @@ impl World {
     /// The time the last frame took: what is drawn of the far world goes by it while the game
     /// is played (`nvv_game::quality`), not while a place loads or a menu stands over it.
     pub fn pace_quality(&mut self, late: bool) {
-        if self.playing() && !self.in_menu && self.quality.frame(late) {
+        // Close-ups change focal length, not the outdoor visibility budget.
+        // Avoid degrading the entire landscape for the next minute of play.
+        if self.playing() && !self.in_menu && self.talk_cam == 0.0 && self.quality.frame(late) {
             let at = self.quality.reach();
-            self.renderer.lod_pixels = at.pixels;
+
             crate::info!("Quality: {:.0}% (small objects to {:.0} units, {:.1} pixels of detail)", self.quality.at() * 100.0, at.small, at.pixels);
         }
     }
@@ -11270,7 +11305,10 @@ impl World {
     /// behind its fences do (`ShadowSceneNode::SortShadowLights` 0x00b5cde0).
     fn cast_shadows(&mut self, viewproj: &Mat4, cam: Vec3, light: &nvv_render::Lighting, cell: Option<u32>, dt: f32) {
         use nvv_render::shadows;
-        if !config::ACTOR_SHADOWS {
+        // The projected sun pass cannot model indoor lamp occlusion.
+        // Skip map generation and ground queries during close-ups too.
+        if !config::ACTOR_SHADOWS || cell.is_some() || self.scripted_view() {
+            self.shadowed.clear();
             return;
         }
         if self.renderer.shadows.is_none() {
@@ -11283,7 +11321,7 @@ impl World {
             }
         }
         let here = self.here();
-        let most = shadows::most(cell.is_some()) - self.quality.reach().fewer_shadows;
+        let most = shadows::most(false).saturating_sub(self.quality.reach().fewer_shadows);
         let mut want: Vec<Option<usize>> = Vec::with_capacity(most);
         if self.walking && ((self.third_person && self.vats.mode == nvv_game::vats::Mode::Off) || self.cine) && self.player_body.is_some() && (self.combat.dead_for.is_none() || self.player_rag) {
             want.push(None);
@@ -11364,7 +11402,7 @@ impl World {
 
     /// The player's body in the third-person view.
     fn draw_body(&mut self, viewproj: &Mat4, cam: Vec3, light: &nvv_render::Lighting, dt: f32) {
-        let third = self.third_person && self.vats.mode == nvv_game::vats::Mode::Off;
+        let third = self.third_person && !self.scripted_view() && self.vats.mode == nvv_game::vats::Mode::Off;
         // Dead: the body lies as its ragdoll has it, seen by the death camera.
         if self.combat.dead_for.is_some() {
             if self.player_rag && self.walking {
@@ -12064,6 +12102,8 @@ impl World {
         self.loose_near = near;
         if let Some(a) = &self.actors {
             let mut a = a.borrow_mut();
+            a.loose_foliage.clear();
+            a.loose_foliage.extend(self.loose_near.iter().map(|&k| self.loose.wind.bodies.contains_key(&self.loose.objs[k].base)));
             a.loose = self
                 .loose_near
                 .iter()
@@ -12403,7 +12443,8 @@ impl World {
         let o = self.loose.objs[k].clone();
         let ran = self.game.hit_object(o.form_id, self.gun.def.id);
         crate::info!("Shot strikes {} ({:08X}, an object){}", self.loose.name(k), o.form_id, if ran { ": its script ran" } else { "" });
-        self.impact_queue.push((at, None));
+        // None in the actor impact queue always means flesh.
+        self.add_impact(if self.loose.wind.bodies.contains_key(&o.base) { "dirt" } else { "stone" }, at);
         // Knocked along the shot, harder the lighter it is; a fixed one stays.
         if o.fixed || o.taken || self.holding.as_ref().is_some_and(|h| h.k == k) {
             return;
@@ -12495,7 +12536,7 @@ impl World {
 
     /// The weapon in hand, drawn over the world (not while dead or flying).
     fn draw_gun(&mut self, dir: Vec3, light: &nvv_render::Lighting) {
-        let third = self.third_person && self.vats.mode != nvv_game::vats::Mode::Firing;
+        let third = self.third_person && !self.scripted_view() && self.vats.mode != nvv_game::vats::Mode::Firing;
         if !self.walking || self.combat.dead_for.is_some() || self.pipboy.open || third || self.cine || self.active_scope().is_some() {
             return;
         }
@@ -13972,6 +14013,19 @@ impl World {
         } else {
             self.combat.update(&mut actors.borrow_mut(), place, self.eye, dir, self.body.pos, shot, dt, &ground, Some(&self.nav), &mut sight, &mut solid_clear)
         };
+        // A furniture transition already sampled its root at n.t in npc_ai.
+        // Advancing its skeleton a second time can wrap the last frame back to
+        // the start pose just before the actor stands. Leave seated loops alone.
+        if !self.npc_seats.is_empty() {
+            let mut a = actors.borrow_mut();
+            for (&i, n) in &self.npc_seats {
+                if matches!(n.phase, SeatPhase::On | SeatPhase::Off) {
+                    if let Some(s) = a.states.get_mut(i).filter(|s| s.clip == nvv_render::actors::Clip::Sit) {
+                        s.anim_t = s.anim_t.min(n.t);
+                    }
+                }
+            }
+        }
         let mut ev = ev;
         fight_mark(2, &mut fight_t);
         // Actors fighting each other (NVForever's combat targets): each blow or shot that
@@ -15166,7 +15220,8 @@ impl World {
         } else {
             None
         };
-        if let Some(p) = prompt {
+        if let Some(p) = prompt.filter(|_| self.opening_cam.is_none() && self.opening_wait.is_none()
+            && !self.controls_off[5] && !(self.controls_off[0] && self.controls_off[4])) {
             nvv_game::hud::draw_prompt(ui, &self.hud_art, &p);
         }
         ui.set_opacity(1.0);
@@ -19581,4 +19636,12 @@ fn stagger_hit(game: &mut crate::gamelayer::GameLayer, idles: &crate::gameidles:
         combat.flinches.insert(i, (clip, 0.0, len));
         combat.npc_blocking.remove(&r);
     }
+}
+
+fn approach_detail(mut now: [f32; 2], goal: [f32; 2], dt: f32) -> [f32; 2] {
+    for (i, speed) in [480.0, 0.48].into_iter().enumerate() {
+        let step = speed * dt.clamp(0.0, 0.05);
+        now[i] += (goal[i] - now[i]).clamp(-step, step);
+    }
+    now
 }

@@ -1037,7 +1037,7 @@ const TALK_LIST_MIN: f32 = 110.0;
 /// The safe zone above and below [documented: `iSafeZoneY` 15].
 const SAFE_Y: f32 = 15.0;
 /// The dialogue drawn this much larger than the original, about its middle line.
-const TALK_SCALE: f32 = 1.1;
+const TALK_SCALE: f32 = 1.02;
 
 /// The safe zone at the sides: 15 at 4:3, 15 × 1280 / the view's width in units wider
 /// [hypothesis: NVForever dialogue-menu.md §3].

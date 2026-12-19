@@ -519,6 +519,7 @@ pub struct ActorSet {
     /// The loose objects near the player (items, clutter that can be held), drawn on
     /// their own within [`LOOSE_DISTANCE`] and the view.
     pub loose: Vec<SwapObject>,
+    pub loose_foliage: Vec<bool>,
     /// The objects that move in place in the place shown (`AnimObject`).
     pub animated: Vec<AnimObject>,
     pending: std::collections::HashSet<String>,
@@ -707,6 +708,7 @@ impl ActorSet {
             last_seconds: 0.0,
             objects: Vec::new(),
             loose: Vec::new(),
+            loose_foliage: Vec::new(),
             animated: Vec::new(),
             pending: Default::default(),
             tx,
@@ -773,6 +775,7 @@ impl ActorSet {
             last_seconds: 0.0,
             objects: Vec::new(),
             loose: Vec::new(),
+            loose_foliage: Vec::new(),
             animated: Vec::new(),
             pending: Default::default(),
             tx,
@@ -1849,7 +1852,7 @@ impl ActorSet {
                 let glow = highlight.map(|(_, part, strength, colour)| {
                     (pack_part_mask(&model.palette, &sk.parents, part), [colour[0], colour[1], colour[2], strength])
                 });
-                SkinLook { tint, glow, fade }
+                SkinLook { tint, glow, fade, foliage: false }
             };
             let face = self.face.get(&i).map(Vec::as_slice);
             let cuts = self.cut.get(&i);
@@ -1909,7 +1912,14 @@ impl ActorSet {
         mark(5, &mut t);
         // The loose objects: within their distance (a small one nearer) and the view.
         let loose = std::mem::take(&mut self.loose);
-        for o in loose.iter().filter(|o| o.shown && o.place == place) {
+        // A small clip-space separation from static floors and shelves. Leave
+        // depth ordering between loose objects unchanged.
+        let mut loose_vp = *viewproj;
+        loose_vp.w_axis.z -= 0.001;
+        for (index, o) in loose.iter().enumerate() {
+            if !o.shown || o.place != place {
+                continue;
+            }
             let d = o.world.w_axis.truncate().distance(camera);
             if d > LOOSE_DISTANCE {
                 continue;
@@ -1927,8 +1937,11 @@ impl ActorSet {
                 unsafe { begin(r) };
                 drew_any = true;
             }
-            let light = &crate::lamps::lit(room_light, &lamps, o.world.transform_point3(m.center));
-            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, level_of(&m, &o.world)) };
+            let light = &crate::lamps::lit(room_light, &lamps, c);
+            let look = SkinLook { foliage: self.loose_foliage.get(index).copied().unwrap_or(false), ..Default::default() };
+            self.stats.triangles += unsafe {
+                draw_model_skin(r, &self.programs, &m, &ONE_BONE, &loose_vp, &o.world, camera, light, o.texture, &look, None, [None; 2], None, level_of(&m, &o.world))
+            };
         }
         self.loose = loose;
         mark(6, &mut t);
@@ -2427,6 +2440,7 @@ unsafe fn shadow_model(r: &mut Renderer, sh: &crate::shadows::Shadows, m: &Model
 
 #[derive(Default)]
 struct SkinLook {
+    foliage: bool,
     tint: Option<[f32; 3]>,
     glow: Option<([f32; 4], [f32; 4])>,
     /// How see-through (1 - the script's actor alpha): 0 draws it as it is.
@@ -2494,7 +2508,9 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
     let mut given_blend: Option<(bool, u32, bool)> = None;
     let mut given_tex: Option<glow::Texture> = None;
     for (part, unlit, skin_kind, (first, count), shine) in items {
-        let cut = matches!(part.alpha, Alpha::Test(_));
+        // Blended branch cards otherwise write depth even in transparent texels.
+        let branches = look.foliage && part.alpha == Alpha::Blend;
+        let cut = branches || matches!(part.alpha, Alpha::Test(_));
         let (program, u) = &programs[cut as usize];
         if current != Some(cut) {
             gl.use_program(Some(*program));
@@ -2532,6 +2548,7 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         }
         let alpha_ref = match part.alpha {
             Alpha::Test(t) => t as f32 / 255.0,
+            _ if branches => 0.12,
             _ => -1.0,
         };
         let opacity = (1.0 - look.fade).clamp(0.0, 1.0);

@@ -324,6 +324,10 @@ impl FirstPersonRig {
         let s = light.sun_dir;
         let mut l = light.clone();
         l.sun_dir = Vec3::new(s.dot(right), s.dot(f), s.dot(up)).normalize_or(Vec3::Z);
+        // Preserve the peak light on hands and weapon, with more shape in flat light.
+        let relief = (l.ambient * 0.12).min(l.sun_col * 0.35);
+        l.ambient -= relief;
+        l.sun_col += relief;
         l.fog_near = 100000.0;
         l.fog_far = 200000.0;
         l.haze = crate::NO_HAZE;
