@@ -111,4 +111,65 @@ fn check_sunny_route(
     assert!(game.quest(quest).objectives[&20].completed, "the original arrival script should complete the objective");
     let feet = ai.feet(sunny.0).unwrap().0;
     assert!(fnv_ai::goal::dist(feet, lookout.pos) < 128.0, "Sunny must reach the lookout: {feet:?}");
+
+    let foe = refs.by_edid("VCG02Gecko1REF").unwrap();
+    let den = refs.get(foe).unwrap();
+    let pos = den.pos;
+    let close = [pos[0], pos[1] + 175.0, pos[2]];
+    game.set_actor_place(sunny, den.cell, close, std::f32::consts::PI)
+        .unwrap();
+    game.set_actor_place(foe, den.cell, pos, 0.0).unwrap();
+    let people = [
+        npcsense::Seen {
+            id: foe.0,
+            feet: pos,
+            eyes: [pos[0], pos[1], pos[2] + 46.0],
+            facing: [0., 1.],
+            clear: true,
+        },
+        npcsense::Seen {
+            id: sunny.0,
+            feet: close,
+            eyes: [close[0], close[1], close[2] + 110.0],
+            facing: [0., -1.],
+            clear: true,
+        },
+    ];
+    let me = npcsense::PlayerSense {
+        exterior: true,
+        light: 100.,
+        ..Default::default()
+    };
+    assert!(game.present(foe));
+    assert!(game.held_weapon(sunny).is_some());
+    // Controlled encounter after the original walk and objective checks. Check an obstructed
+    // pair first, then bring them into clear sight. No StartCombat or damage.
+    assert_eq!(game.combat_target_of(sunny), None);
+    assert_eq!(game.combat_target_of(foe), None);
+    for r in 0..3 {
+        game.begin_detection_round();
+        npcsense::sense_fighters(&mut game, &me, &people, &people, r, |_, _| r > 0);
+        game.end_detection_hostility();
+        game.call_allies();
+        game.settle_awareness();
+        game.end_detection_round();
+        eprintln!(
+            "pair {r}: gecko {:?}, Sunny {:?}",
+            game.combat_target_of(foe),
+            game.combat_target_of(sunny)
+        );
+        if r == 0 {
+            assert_eq!(game.combat_target_of(foe), None);
+            assert_eq!(game.combat_target_of(sunny), None);
+        }
+        for _ in 0..12 {
+            game.tick();
+        }
+    }
+    assert_eq!(game.combat_target_of(foe), Some(sunny));
+    assert_eq!(game.combat_target_of(sunny), Some(foe));
+    assert!(!game.provocations.attacked.contains(&sunny));
 }
+
+#[path = "../../../src/npcsense.rs"]
+mod npcsense;

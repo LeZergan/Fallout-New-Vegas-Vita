@@ -608,6 +608,15 @@ pub struct NpcHit {
     pub power: bool,
 }
 
+impl NpcHit {
+    /// Actor::GetShouldAttackActor @fnv 0x008b06d0, fallout/ai/actor.cpp.
+    /// The attacked branch needs the attacker, even when it was not hostile
+    /// on sight. Friendly fire and assistance are resolved by Game::attacked_by.
+    pub fn reaction(&self, victim: u32, by: u32, at: Vec3, died: bool) -> Option<(u32,u32,[f32;3])> {
+        (!died && self.raw > 0.0 && victim != by).then_some((victim, by, at.to_array()))
+    }
+}
+
 impl Combat {
     /// The body part of actor `i` a line from `eye` along `dir` passes nearest, within
     /// 13 units of a head bone or 28 of another [design: about a head's and a limb's
@@ -674,6 +683,29 @@ impl Combat {
         self.npc_blocking.remove(&r);
         self.delay_mult.remove(&r);
         self.weapon_attacks.remove(&r);
+    }
+
+    /// fallout/ai/actor.cpp Actor::GetShouldAttackActor @fnv 0x008b06d0
+    /// distinguishes a relationship from a fight. Cooked arms describe
+    /// equipment, not whether this actor currently controls combat movement.
+    pub fn fighting(&self, id: u32) -> bool {
+        self.player_fights.contains(&id) || self.rivals.contains_key(&id) || self.fleeing.contains_key(&id)
+    }
+
+    /// Actor::ShouldTalkTo @fnv 0x00893190, fallout/ai/actor.cpp.
+    pub fn may_greet(&self, id: u32, vertical: f32, interior: bool) -> bool {
+        !self.fighting(id) && (!interior || vertical.abs() <= 90.0)
+            && (!self.arms.hostile.contains_key(&id) || self.peaceful.contains(&id))
+    }
+
+    /// Actor::GetCombatTarget @fnv 0x008a0360, fallout/ai/actor.cpp. Once the live
+    /// rules have settled a detection round, an equipment record cannot
+    /// start a parallel fight with the player behind the controller's back.
+    fn targets_player(&self, id: u32, natural_hostile: bool) -> bool {
+        if self.rules_decide && self.detect_live {
+            return self.player_fights.contains(&id) && !self.fleeing.contains_key(&id);
+        }
+        !self.peaceful.contains(&id) && (natural_hostile || self.arms.hostile.contains_key(&id))
     }
 
     pub fn track_player_fight(&mut self, r: u32) {
@@ -1032,7 +1064,7 @@ impl Combat {
             // Who is not fighting is settled first, cheaply (most of the place's actors).
             let p = &actors.placed[i];
             let form_id = p.form_id;
-            let hostile =!self.peaceful.contains(&p.form_id) && ((p.aggression >= 1 && p.attack.is_some()) || self.arms.hostile.contains_key(&p.form_id));
+            let hostile = self.targets_player(form, p.aggression >= 1 && p.attack.is_some());
             let dist = (st.pos - feet).truncate().length();
             let full = NOTICE.max(p.aggro_radius as f32);
             let notice = if self.sneaking { full * SNEAK_NOTICE } else { full };
@@ -1642,8 +1674,88 @@ pub fn detection_work(measuring: bool, due: bool, hit: bool, stale: bool, pendin
     (start, all)
 }
 
+/// Actor::GetShouldAttackActor @fnv 0x008b06d0, fallout/ai/actor.cpp.
+/// Check the active target, attackers and potential enemies. Idle actors
+/// can start a fight. Rotate the less urgent checks under the Vita budget.
+pub fn opponent<T>(sorted: &[T], round: usize, mut urgent: impl FnMut(&T) -> bool,
+                   mut legal: impl FnMut(&T) -> bool) -> Option<&T> {
+    let count = sorted.len();
+    if count == 0 { return None; }
+    let urgent = urgent(&sorted[0]);
+    if urgent && legal(&sorted[0]) { return Some(&sorted[0]); }
+    let rest = &sorted[usize::from(urgent)..];
+    if rest.is_empty() { return None; }
+    let start = round % rest.len();
+    rest[start..].iter().chain(&rest[..start]).take(4).find(|p| legal(p))
+}
+
+/// Two NPC sight checks per slice. Rotate first observer every round so
+/// the last guard in a three-person slice also measures threats.
+pub fn observer_order(n: usize, round: usize) -> impl Iterator<Item=usize> {
+    (0..n).map(move |i| (round % n + i) % n)
+}
+
 #[cfg(test)]
 mod attack_tests {
+    #[test]
+    fn loaded_weapon_cannot_override_a_live_target_or_ceasefire() {
+        let mut c = Combat::new();
+        c.arms.hostile.insert(10, Some(99));
+        assert!(c.targets_player(10, false));
+        c.rules_decide = true;
+        c.detect_live = true;
+        assert!(!c.targets_player(10, true));
+        c.track_player_fight(10);
+        assert!(c.targets_player(10, false));
+        c.begin_flight(10);
+        assert!(!c.targets_player(10, true));
+        c.sync_player_fights(|_|false, |_|{});
+        assert!(!c.targets_player(10, true));
+    }
+
+    #[test]
+    fn surviving_hit_identifies_the_actual_attacker() {
+        let mut h = NpcHit {attacker:1, target:2, weapon:None, raw:8.0, shot:false, power:false};
+        assert_eq!(h.reaction(67, 45, Vec3::X, false), Some((67,45,[1.,0.,0.])));
+        assert_eq!(h.reaction(67, 45, Vec3::X, true), None);
+        h.shot=true;
+        h.raw=0.0;
+        assert_eq!(h.reaction(67, 45, Vec3::X, false), None);
+    }
+
+    #[test]
+    fn neutral_guard_resumes_dialogue_after_combat() {
+        let mut c = super::Combat::new();
+        c.arms.hostile.insert(10, None);
+        c.peaceful.insert(10);
+        assert!(c.may_greet(10, 90.0, true));
+        assert!(!c.may_greet(10, -91.0, true));
+        assert!(c.may_greet(10, -91.0, false));
+        c.rivals.insert(10, (1,None));
+        assert!(!c.may_greet(10, 0.0, false));
+        c.rivals.clear();
+        c.track_player_fight(10);
+        assert!(!c.may_greet(10, 0.0, false));
+        c.sync_player_fights(|_|false, |_|{});
+        assert!(c.may_greet(10, 0.0, false));
+    }
+
+    #[test]
+    fn idle_enemy_behind_friendly_candidates_gets_measured() {
+        let ids = [1,2,3,4,5,6];
+        assert_eq!(super::opponent(&ids, 0, |_|false, |&i| i==4), Some(&4));
+        for id in ids {
+            assert!((0..6).any(|r| super::opponent(&ids,r,|_|false,|&i|i==id)==Some(&id)));
+        }
+        assert_eq!(super::opponent(&ids, 3, |_|true, |_|true), Some(&1));
+        assert_eq!(super::opponent(&ids, 0, |_|true, |&i|i==5), Some(&5));
+        assert_eq!(super::opponent(&ids, 0, |_|false, |_|false), None);
+        assert_eq!(super::observer_order(0,0).count(),0);
+        for id in 0..3 {
+            assert_eq!((0..3).filter(|&r| super::observer_order(3,r).take(2).any(|i|i==id)).count(),2);
+        }
+    }
+
     use super::*;
 
     #[test]

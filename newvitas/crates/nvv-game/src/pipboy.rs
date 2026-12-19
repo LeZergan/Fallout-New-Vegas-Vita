@@ -2313,8 +2313,27 @@ mod limb_flash_tests {
     }
 }
 
+/// fallout/interface/interface.cpp IsPipboyOpening @fnv 0x00709bc0,
+/// IsPipboyOpen @fnv 0x00709c00, IsPipboyClosed @fnv 0x00709be0.
+/// The input menu closes before the wrist finishes lowering. The wrist
+/// owns first person until closed, even on the last lowering frames.
+pub fn hides_weapon(menu: bool, wrist_visible: bool, transfer: bool) -> bool {
+    menu || wrist_visible || transfer
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inventory_owns_hands_through_lowering_and_transfer() {
+        for (menu, rig, transfer, hidden) in [
+            (false,false,false,false), (true,false,false,true),
+            (true,true,false,true), (false,true,false,true),
+            (false,false,true,true), (false,false,false,false),
+        ] {
+            assert_eq!(super::hides_weapon(menu,rig,transfer),hidden);
+        }
+    }
+
     use super::*;
 
     #[test]

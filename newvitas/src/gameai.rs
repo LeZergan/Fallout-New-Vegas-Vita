@@ -343,6 +343,7 @@ impl GameAi {
             let request = NavRequest { area, route: route.clone() };
             let worker_request = request.clone();
             let spawned = std::thread::Builder::new().name("nv_navarea".into()).stack_size(512 * 1024).spawn(move || {
+                #[cfg(target_os = "vita")]
                 crate::cpu::background();
                 let t = crate::now_us();
                 let (nav, n) = pieces.assemble(&worker_request);

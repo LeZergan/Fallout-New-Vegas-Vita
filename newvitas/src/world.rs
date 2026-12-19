@@ -200,8 +200,8 @@ pub struct World {
     nearby: Nearby,
     /// Where the would-attack checks are in the nearby actors.
     attack_next: usize,
-    /// The hostile count `everyone` was last trimmed at.
-    everyone_trimmed: usize,
+    /// Alternate NPC detection work across rounds.
+    sense_round: usize,
     /// The seats by their reference (an NPC's seat while its package sits it).
     seats_by_ref: HashMap<u32, Vec<usize>>,
     /// The level-up screen while it is up (phase 6), the player's health as last synced
@@ -1610,7 +1610,7 @@ pub fn load() -> Option<World> {
         status_done: false,
         nearby: Nearby::default(),
         attack_next: 0,
-        everyone_trimmed: usize::MAX,
+        sense_round: 0,
         seats_by_ref: HashMap::new(),
         level_up: None,
         chargen: None,
@@ -4297,7 +4297,7 @@ impl World {
                     a.set_seat_clip(i, None);
                 }
                 let s = &a.states[i];
-                (s.dead, !s.dead && place == here && a.placed[i].aggression == 0 && !self.combat.arms.hostile.contains_key(&r) && !self.combat.fleeing.contains_key(&r))
+                (s.dead, !s.dead && place == here && !self.combat.fighting(r))
             };
             if dead {
                 // The body lies where it was put, out of the ragdoll it had.
@@ -5221,7 +5221,7 @@ impl World {
             let st = nvv_render::actors::ActorState { pos: Vec3::from(b.pos), rot_z: b.rot_z, health: p.health.max(1) as f32, max_health: p.health.max(1) as f32, clip: nvv_render::actors::Clip::Idle, anim_t: (b.r % 997) as f32 * 0.37, dead: false, fall: 0.0 };
             let walk = a.walk.get(t).cloned().flatten();
             let no_walk = p.run.is_none() && walk.is_none();
-            let (name, aggression) = (p.name.clone(), p.aggression);
+            let name = p.name.clone();
             let i = match self.spawn_free.pop() {
                 Some(i) => {
                     a.placed[i] = p;
@@ -5259,7 +5259,7 @@ impl World {
                 if no_walk {
                     gai.cannot_walk.insert(b.r);
                 }
-                if aggression == 0 {
+                if !self.combat.fighting(b.r) {
                     walks = gai.add_actor(g, b.r);
                 }
             }
@@ -5659,6 +5659,7 @@ impl World {
         let Some(g) = self.game.game_mut() else { return };
         // Actors whose legs changed (their pace for the AI's walks, below).
         let mut paces: Vec<(u32, f32)> = Vec::new();
+        let mut changes = Vec::new();
         let mut no_runs: Vec<(u32, bool)> = Vec::new();
         // Who is in the world and who is dead: all of them once, then STATUS_BATCH actors a
         // frame (all of them every second or two; checking all at once took 30 ms on the
@@ -5702,7 +5703,7 @@ impl World {
                 // NVForever has it fighting the player: New Vitas's fight takes it (its AI
                 // walked such actors up to the player, who never attacked: 2026-11-28).
                 if present && !a.states[i].dead && !self.combat.arms.hostile.contains_key(&id.0)
-                    && !g.awareness.tactics.flights.contains_key(&id) && g.combat_target_of(id) == Some(fnv_sim::FormId::PLAYER_REF) {
+                    && !g.ai_off(id) && !g.awareness.tactics.flights.contains_key(&id) && g.combat_target_of(id) == Some(fnv_sim::FormId::PLAYER_REF) {
                     turned.push((i, id.0));
                 }
                 // Alive again in the game (a script's ResurrectActor: 76 quests use it): up
@@ -5754,7 +5755,7 @@ impl World {
                     let id = fnv_sim::FormId(a.placed[i].form_id);
                     if g.would_attack(id, fnv_sim::FormId::PLAYER_REF) {
                         self.combat.peaceful.remove(&id.0);
-                    } else if !self.combat.arms.hostile.contains_key(&id.0) {
+                    } else if g.combat_target_of(id) != Some(fnv_sim::FormId::PLAYER_REF) {
                         self.combat.peaceful.insert(id.0);
                     }
                 }
@@ -5780,19 +5781,17 @@ impl World {
                     if j >= a.placed.len() || a.states[j].dead || a.placed[j].place != here {
                         continue;
                     }
-                    let weapon = match old.get(&id.0) {
-                        Some(&(_, w)) => w,
-                        None => {
-                            let w = g
-                                .world
-                                .peek(id)
-                                .and_then(|s| s.inventory.as_ref())
-                                .and_then(|inv| inv.equipped().into_iter().find(|w| self.combat.arms.guns.contains_key(&w.0) || self.combat.arms.attacks.contains_key(&w.0)))
-                                .map(|w| w.0);
-                            crate::info!("NPC fight: {} fights {} (NVForever), {}", a.placed[i].name, a.placed[j].name, if w.is_some() { "armed" } else { "up close" });
-                            w
-                        }
-                    };
+                    if a.hidden.contains(&j) || g.ai_off(id) || g.is_dead(t) { continue; }
+                    // fallout/ai/combatcontroller.cpp UpdateCurrentWeapon @fnv
+                    // 0x0097f390: use the committed switch, else the active weapon.
+                    // world.peek() misses equipment on unmodified references.
+                    let weapon = self.combat.committed_weapon(id.0).or_else(||
+                        g.held_weapon(id).filter(|(w,hp)| *hp > 0.0 && g.world.forms.item(*w).is_some_and(|it| !it.not_for_npcs))
+                            .map(|(w,_)| w.0));
+                    if old.get(&id.0).map(|p| p.1) != Some(weapon) {
+                        changes.push((i, id.0, weapon));
+                        crate::info!("NPC fight: {} fights {} (NVForever), active weapon {:?}", a.placed[i].name, a.placed[j].name, weapon);
+                    }
                     self.combat.rivals.insert(id.0, (j, weapon));
                 }
             }
@@ -5901,6 +5900,31 @@ impl World {
                 }
             }
         }
+        // A newly active helper needs the same cooked weapon and attack
+        // data as an enemy. Release the actor borrow before loading clips.
+        for (i, id, weapon) in changes {
+            let gun = weapon.filter(|&w| self.register_npc_weapon(w));
+            if let Some(cone) = gun.and_then(|w| self.game.npc_cone(id, w)) {
+                self.combat.cones.insert(id, cone);
+            } else {
+                self.combat.cones.remove(&id);
+            }
+            self.combat.delay_mult.insert(id, self.game.semi_auto_delay_mult(id));
+            if let Some(a) = &self.actors {
+                let mut a = a.borrow_mut();
+                if let Some(armed) = gun.and_then(|w| self.combat.arms.guns.get(&w)) {
+                    a.held.insert(i, armed.model.clone());
+                } else {
+                    a.held.remove(&i);
+                    let p = &a.placed[i];
+                    let forward = a.forward.get(&p.skeleton).copied().zip(self.player_body.as_ref().and_then(|b| a.forward.get(b.skeleton()).copied()));
+                    if let Some(attack) = self.game.natural_attack(id, self.idles.folder_of(&p.skeleton), p.scale, forward) {
+                        self.combat.natural_attacks.insert(id, attack);
+                    }
+                }
+            }
+        }
+        let Some(actors) = self.actors.as_ref() else { return };
         let mut pt = crate::now_us();
         let (me, me_place) = (self.body.pos - Vec3::Z * 40.0, self.here());
         let Some(gai) = self.gai.as_mut() else { return };
@@ -5956,9 +5980,10 @@ impl World {
                         let pos = a.states[i].pos.to_array();
                         // Here, or behind one of the area's doors (low process).
                         let behind = a.placed[i].place != here && crate::gameai::GameAi::in_linked(&linked, a.placed[i].place, pos);
-                        // The unaggressive, and the player's teammates whatever their
-                        // aggression (Rex): NVForever's packages walk them (a companion's Follow).
-                        let ok = (a.placed[i].place == here || behind) && !a.states[i].dead && !a.hidden.contains(&i) && (a.placed[i].aggression == 0 || g.is_teammate(fnv_sim::FormId(a.placed[i].form_id))) && !self.combat.arms.hostile.contains_key(&a.placed[i].form_id) && !self.combat.fleeing.contains_key(&a.placed[i].form_id);
+                        // Actor::EvaluatePackage @fnv 0x008a6ce0, fallout/ai/actor.cpp.
+                        // Guards and followers also run packages. Actual fighting
+                        // temporarily takes over movement in the walker loop below.
+                        let ok = (a.placed[i].place == here || behind) && !a.states[i].dead && !a.hidden.contains(&i);
                         ok.then_some((a.placed[i].form_id, pos, behind))
                     })
                     .collect()
@@ -5990,8 +6015,7 @@ impl World {
             }
             // A fight takes it over; a hit reaction holds it where it stands (the AI goes
             // on from there after).
-            if self.combat.arms.hostile.contains_key(&r) || self.combat.rivals.contains_key(&r)
-                || self.combat.fleeing.contains_key(&r) || self.combat.flinches.contains_key(&i) {
+            if self.combat.fighting(r) || self.combat.flinches.contains_key(&i) {
                 let s = a.states[i];
                 gai.hand_back(g, r, s.pos.to_array(), s.rot_z);
                 continue;
@@ -8757,7 +8781,8 @@ impl World {
             .filter(|&i| i < a.placed.len())
             .filter(|&i| {
                 let (p, s) = (&a.placed[i], &a.states[i]);
-                p.place == here && !s.dead && p.aggression == 0 && talkers.contains(&p.form_id) && !a.hidden.contains(&i) && (s.pos - eye).length() < PICK_REACH + 300.0
+                p.place == here && !s.dead && talkers.contains(&p.form_id)
+                    && self.combat.may_greet(p.form_id, s.pos.z - self.body.pos.z, self.inside.is_some()) && !a.hidden.contains(&i) && (s.pos - eye).length() < PICK_REACH + 300.0
             })
             .filter_map(|i| {
                 let feet = a.states[i].pos;
@@ -8789,21 +8814,11 @@ impl World {
         }
         let near = match (&self.actors, self.walking && self.combat.dead_for.is_none()) {
             (Some(a), true) => {
-                let dir = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
                 let a = a.borrow();
                 if self.game.running() {
                     if self.everyone.is_empty() {
                         self.everyone = a.placed.iter().map(|p| p.form_id).collect();
                     }
-                    // Those fighting the player are not talked to (taken out when their number
-                    // changes, not every frame: 1,429 removals a frame).
-                    if self.everyone_trimmed != self.combat.arms.hostile.len() {
-                        for r in self.combat.arms.hostile.keys() {
-                            self.everyone.remove(r);
-                        }
-                        self.everyone_trimmed = self.combat.arms.hostile.len();
-                    }
-                    let _ = dir;
                     self.picked_npc(&a, &self.everyone).map(|i| (i, a.placed[i].form_id))
                 } else {
                     self.picked_npc(&a, &self.talkers).map(|i| (i, a.placed[i].form_id))
@@ -11590,11 +11605,16 @@ impl World {
         }
     }
 
+    fn inventory_hides_weapon(&self) -> bool {
+        nvv_game::pipboy::hides_weapon(self.pipboy.open, self.rig.as_ref().is_some_and(|r| r.visible()),
+            self.looting.is_some() || self.barter.is_some() || self.craft.is_some() || self.repair_svc.is_some())
+    }
+
     /// Active scope overlay when aiming down a scoped weapon in first-person (`Some(night_vision)`).
     fn active_scope(&self) -> Option<bool> {
         if !self.walking
             || self.third_person
-            || self.pipboy.open
+            || self.inventory_hides_weapon()
             || self.vats.mode != nvv_game::vats::Mode::Off
             || self.cine
             || self.aim <= 0.82
@@ -12537,7 +12557,7 @@ impl World {
     /// The weapon in hand, drawn over the world (not while dead or flying).
     fn draw_gun(&mut self, dir: Vec3, light: &nvv_render::Lighting) {
         let third = self.third_person && !self.scripted_view() && self.vats.mode != nvv_game::vats::Mode::Firing;
-        if !self.walking || self.combat.dead_for.is_some() || self.pipboy.open || third || self.cine || self.active_scope().is_some() {
+        if !self.walking || self.combat.dead_for.is_some() || self.inventory_hides_weapon() || third || self.cine || self.active_scope().is_some() {
             return;
         }
         let allow_is = self.settings.true_iron_sights && self.game.allows_iron_sights_anim(self.gun.def.id);
@@ -14054,6 +14074,8 @@ impl World {
             let done = done.or_else(|| self.game.rules_blow_on(attacker, target, h.raw, &part));
             if let Some(r) = done {
                 crate::info!("NPC fight: {name} hits {victim} ({part}) for {:.1}, health {:.0}{}", r.dealt, r.health, if r.died { ", killed" } else if r.crippled { ", crippled" } else { "" });
+                // Keep the real aggressor for retaliation and requests for help.
+                self.hits_to_react.extend(h.reaction(target, attacker, at, r.died));
                 let a = actors.borrow();
                 if !r.died {
                     stagger_hit(&mut self.game, &self.idles, &mut self.combat, &mut self.flinch_end, self.seconds, &a, h.target, &part, r.crippled, false, if r.crippled { "crippled now" } else { "crippled" });
@@ -17054,12 +17076,9 @@ impl World {
             self.combat.sync_player_fights(
                 |r| {
                     let id = fnv_sim::FormId(r);
-                    !flights.contains_key(&id) && g.combat_target_of(id) == Some(fnv_sim::FormId::PLAYER_REF)
+                    !flights.contains_key(&id) && !g.ai_off(id) && g.combat_target_of(id) == Some(fnv_sim::FormId::PLAYER_REF)
                 },
                 |r| {
-                    if !self.everyone.is_empty() {
-                        self.everyone.insert(r);
-                    }
                     self.talk_ok.remove(&r);
                     self.flee_checks.remove(&r);
                 },
@@ -17098,6 +17117,7 @@ impl World {
     /// A detection round begins: the actors nearest the player within the game's reach
     /// (at most DETECT_MAX), and the shots heard since the last round.
     fn begin_detect_round(&mut self) {
+        self.sense_round = self.sense_round.wrapping_add(1);
         let t = crate::now_us();
         self.detect_gather();
         crate::gamecombat::detect_us(11, t);
@@ -17179,7 +17199,8 @@ impl World {
             let p = &mut self.detect_people[k];
             let from = Vec3::from(p.eyes);
             let kept = self.sight_kept.get(&p.id).copied();
-            let still = kept.is_some_and(|(f, t, _, _)| f.distance(from) < 30.0 && t.distance(chest) < 30.0);
+            // A door or obstacle can change without either actor moving.
+            let still = kept.is_some_and(|(f, t, _, age)| age < 3 && f.distance(from) < 30.0 && t.distance(chest) < 30.0);
             if still || budget == 0 {
                 // No budget is not a ray result. Keep untested pairs eligible
                 // for the next slice even if neither actor moves.
@@ -17202,7 +17223,7 @@ impl World {
         crate::gamecombat::detect_us(10, rays_from);
         self.game.detection_measure(&me, &self.detect_people[from_k..to], &mut self.detect_bands, &mut self.detect_log);
         let collision = &mut self.collision;
-        self.game.sense_fighters(&me, &self.detect_people[from_k..to], &self.detect_people,
+        self.game.sense_fighters(&me, &self.detect_people[from_k..to], &self.detect_people, self.sense_round,
             |from, to| collision.sight_clear(Vec3::from(from), Vec3::from(to)));
         self.detect_done = to;
         for l in self.detect_log.drain(..) {
@@ -19451,9 +19472,8 @@ impl World {
         self.ragdolled.retain(|&k| k != i);
         self.rag_pushed.remove(&i);
         self.kill_bone.remove(&i);
-        let aggression = self.actors.as_ref().map_or(0, |a| a.borrow().placed[i].aggression);
         if let (Some(gai), Some(g)) = (self.gai.as_mut(), self.game.game_mut()) {
-            if aggression == 0 {
+            if !self.combat.fighting(rf) {
                 gai.add_actor(g, rf);
             }
         }
