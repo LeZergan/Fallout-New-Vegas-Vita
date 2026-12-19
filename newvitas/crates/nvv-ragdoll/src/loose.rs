@@ -24,7 +24,7 @@ use rapier3d::prelude::*;
 use std::collections::HashMap;
 
 const STEP: f32 = 1.0 / 60.0;
-/// The most physics steps one frame takes.
+/// Normal step budget. One extra tick is allowed for a missed 30 Hz frame.
 pub const MAX_STEPS: usize = 3;
 /// Objects moving at once; the oldest one not held comes to rest where it is to make room.
 pub const MAX_MOVING: usize = 10;
@@ -397,11 +397,13 @@ impl LooseWorld {
             return (Vec::new(), None);
         }
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
-        self.acc = (self.acc + dt).min(STEP * MAX_STEPS as f32);
+        let limit = super::step_limit(dt);
+        self.acc = (self.acc + dt).min(STEP * limit as f32);
         // The time simulated (a long frame counts as its steps only).
         let mut stepped = 0.0;
-        while self.acc >= STEP {
-            self.acc -= STEP;
+        for _ in 0..limit {
+            if self.acc + 1e-7 < STEP { break; }
+            self.acc = (self.acc - STEP).max(0.0);
             stepped += STEP;
             self.drive();
             // bhkWindListener_SetWind (blk_00c60000_o2.cpp @fnv 0x00c74550)
@@ -533,6 +535,18 @@ mod tests {
     pub(super) fn floor() -> Vec<[Vec3; 3]> {
         let (a, b, c, d) = (Vec3::new(-500.0, -500.0, 0.0), Vec3::new(500.0, -500.0, 0.0), Vec3::new(500.0, 500.0, 0.0), Vec3::new(-500.0, 500.0, 0.0));
         vec![[a, b, c], [a, c, d]]
+    }
+
+    #[test]
+    fn dropped_box_matches_uninterrupted_fall_after_missed_frames() {
+        let fall = |n: usize| {
+            let mut w = LooseWorld::new();
+            assert!(w.wake(7, Mat4::from_translation(Vec3::Z * 150.0), Vec3::ZERO, Vec3::splat(5.0), 2.0));
+            for _ in 0..24/n { w.step(STEP * n as f32); }
+            w.pose(7).unwrap().w_axis.z
+        };
+        assert_eq!(fall(4), fall(2));
+        assert_eq!(fall(3), fall(1));
     }
 
     #[test]

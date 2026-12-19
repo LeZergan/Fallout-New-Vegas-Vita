@@ -9140,7 +9140,7 @@ impl World {
 
     fn ragdoll_push(&mut self, want: glam::Vec2) {
         const REACH: f32 = 46.0;
-        if want.length() < 10.0 || !self.game.running() {
+        if self.rag_stats.0 == 0 || want.length() < 10.0 || !self.game.running() {
             return;
         }
         let feet = self.body.pos;
@@ -9177,8 +9177,6 @@ impl World {
             if !self.ragdolls.try_lock().is_ok_and(|w| w.is_active(i as u32)) {
                 continue;
             }
-            let Some((bones, def, _)) = self.corpse_bones(i) else { continue };
-            let ground = Vec::new();
             if !self.ragdolled.contains(&i) {
                 self.ragdolled.push(i);
             }
@@ -9186,7 +9184,7 @@ impl World {
                 let name = self.actors.as_ref().map(|a| a.borrow().placed[i].name.clone()).unwrap_or_default();
                 crate::info!("Corpse: {name} pushed by the player");
             }
-            self.rag_queue.push(nvv_ragdoll::Request::Push(nvv_ragdoll::PushRequest { id: i as u32, def, bones, ground, at, vel: vel.extend(0.0), radius: 70.0 }));
+            self.rag_queue.push(nvv_ragdoll::Request::Contact { id: i as u32, at, vel: vel.extend(0.0), radius: 70.0 });
         }
     }
 

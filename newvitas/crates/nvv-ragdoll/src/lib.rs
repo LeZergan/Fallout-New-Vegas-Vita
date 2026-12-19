@@ -42,8 +42,15 @@ pub const SETTLE: f32 = 0.45;
 /// The share of the shot's shove the bodies it did not strike get [design].
 pub const SHOVE_REST: f32 = 0.25;
 const STEP: f32 = 1.0 / 60.0;
-/// The most physics steps one frame takes (a long frame does not make a long catch-up).
+/// Normal cap, also used after a long stall.
 const MAX_STEPS: usize = 3;
+
+// havok/physics/dynamics/world/hkpworld.cpp @fnv 0x00c6ae70 steps by
+// physics delta. Vita scheduling: allow one extra fixed tick for a missed
+// 30 Hz dispatch. A long hitch must not trigger unbounded catch-up.
+fn step_limit(dt: f32) -> usize {
+    if dt > STEP * 3.0 && dt <= STEP * 5.0 { 4 } else { MAX_STEPS }
+}
 /// fnv-phys's `JOINT_DAMPING` and `MAX_FRICTION`, and its limit clamp.
 const JOINT_DAMPING: f32 = 6.0;
 const MAX_FRICTION: f32 = 1.0;
@@ -349,6 +356,7 @@ pub enum Request {
     /// Main thread retired the slot, worker cleanup still pending.
     Remove(u32),
     Push(PushRequest),
+    Contact { id: u32, at: Vec3, vel: Vec3, radius: f32 },
     Grab(GrabRequest),
     /// Where the held body's grip point is wanted now.
     Target(Vec3),
@@ -369,6 +377,9 @@ impl RagdollWorld {
                 Request::Retire(id) | Request::Remove(id) => self.remove(id),
                 Request::Spawn(r) => {
                     self.spawn_hit(r.id, &r.def, &r.bones, r.velocity, &r.ground, r.hit_bone, r.shove);
+                }
+                Request::Contact { id, at, vel, radius } => {
+                    self.contact(id, at, vel, radius);
                 }
                 Request::Push(p) => {
                     self.push(&p);
@@ -567,9 +578,9 @@ impl RagdollWorld {
         self.acc = (self.acc + dt.max(0.0)).min(STEP * (MAX_STEPS + 2) as f32);
         let mut steps = 0;
         let mut simulated = 0.0;
-        while steps < MAX_STEPS && self.acc >= STEP {
+        while steps < step_limit(dt) && self.acc + 1e-7 >= STEP {
             steps += 1;
-            self.acc -= STEP;
+            self.acc = (self.acc - STEP).max(0.0);
             simulated += STEP;
             let t = std::time::Instant::now();
             self.drive();
@@ -677,13 +688,20 @@ impl RagdollWorld {
         if !self.thaw(p.id, &p.def, &p.bones, &p.ground) {
             return false;
         }
-        let Some(a) = self.active.get(&p.id) else { return false };
-        let hs: Vec<RigidBodyHandle> = a.bodies.iter().map(|(_, h, _)| *h).collect();
-        let dir = Vec3::new(p.vel.x, p.vel.y, 0.0).normalize_or_zero();
-        let want = Vec3::new(p.vel.x, p.vel.y, 0.0).length();
-        for h in hs {
+        self.contact(p.id, p.at, p.vel, p.radius)
+    }
+
+    /// fallout/ai/actor_o2_nood_variant.cpp @fnv 0x00c7b6a0 resets the
+    /// controller timer on explicit activation. A walking contact is only a
+    /// velocity correction. Never restart the expiry clock for passive contact.
+    pub fn contact(&mut self, id: u32, point: Vec3, vel: Vec3, radius: f32) -> bool {
+        let Some(a) = self.active.get(&id) else { return false };
+        if a.settling.is_some() { return false; }
+        let dir = Vec3::new(vel.x, vel.y, 0.0).normalize_or_zero();
+        let want = Vec3::new(vel.x, vel.y, 0.0).length();
+        for &(_, h, _) in &a.bodies {
             let at = self.body_at(h).0;
-            if (at - p.at).length() > p.radius {
+            if (at - point).length() > radius {
                 continue;
             }
             let Some(b) = self.w.bodies.get_mut(h) else { continue };
@@ -693,9 +711,10 @@ impl RagdollWorld {
             if along < want {
                 now += dir * (want - along);
             }
-            if p.vel.z > 0.0 {
-                now.z = now.z.max(p.vel.z);
+            if vel.z > 0.0 {
+                now.z = now.z.max(vel.z);
             }
+            if along >= want && (vel.z <= 0.0 || lin.z >= vel.z * K) { continue; }
             b.set_linvel(Vector::new(now.x * K, now.y * K, now.z * K), true);
         }
         true
@@ -976,6 +995,22 @@ joint 1 0 0 0 0 30 0 0 ball\n";
         w.update(STEP * 4.0);
         w.update(STEP * 2.0);
         assert!((w.active[&2].age - 6.0 * STEP).abs() < 1e-5);
+    }
+
+    #[test]
+    fn every_other_frame_worker_stays_on_time_and_contact_expires() {
+        let d = std::sync::Arc::new(RagdollDef::parse(TWO));
+        let mut w = RagdollWorld::new();
+        let bones = [Mat4::from_translation(Vec3::Z * 300.0), Mat4::from_translation(Vec3::new(30.0, 0.0, 300.0))];
+        w.spawn(2, &d, &bones, Vec3::ZERO, &[]);
+        for i in 1..=75 {
+            w.contact(2, Vec3::ZERO, Vec3::X, 46.0);
+            w.update(4.0 * STEP);
+            if i == 15 { assert!((w.active[&2].age - 1.0).abs() < 1e-5); }
+        }
+        assert!(!w.is_active(2));
+        assert!(!w.contact(2, Vec3::ZERO, Vec3::X, 46.0));
+        assert_eq!(w.w.bodies.len(), 0);
     }
 
     #[test]
