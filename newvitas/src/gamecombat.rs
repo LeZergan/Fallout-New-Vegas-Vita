@@ -1111,6 +1111,52 @@ impl GameLayer {
         detect_us(0, t);
     }
 
+    /// CombatController::IsTargetUndetectable (fallout/ai/combatcontroller.cpp,
+    /// @fnv 0x009818b0) depends on the target. Reuse NVForever's pair detection
+    /// and faction rules for nearby combatants. Never substitute player LOS.
+    pub fn sense_fighters(&mut self, me: &PlayerSense, observers: &[Seen], nearby: &[Seen], mut clear: impl FnMut([f32; 3], [f32; 3]) -> bool) {
+        use fnv_game::detection::{Settings, Situation};
+        let GameLayer::Running(g, ..) = self else { return };
+        let mut settings = None;
+        let mut budget = 2;
+        for watcher in observers {
+            let id = FormId(watcher.id);
+            if g.is_dead(id) || g.ai_off(id) || g.asleep(id) {
+                continue;
+            }
+            let current = g.combat_target_of(id);
+            if current == Some(FormId::PLAYER_REF) { continue; }
+            let mut candidates = nearby.iter().filter_map(|other| {
+                let target = FormId(other.id);
+                if target == id { return None; }
+                let attacking = g.awareness.get(target).is_some_and(|a| a.state.in_combat());
+                if !attacking && current != Some(target) { return None; }
+                let d = (0..3).map(|i| (watcher.eyes[i] - other.eyes[i]).powi(2)).sum::<f32>();
+                (d < 3000.0 * 3000.0).then_some((current != Some(target), d, other))
+            }).collect::<Vec<_>>();
+            candidates.sort_unstable_by(|a,b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            for (_, d, other) in candidates.into_iter().take(3) {
+                let target = FormId(other.id);
+                if g.is_dead(target) || !g.would_attack(id, target) { continue; }
+                let visible = fnv_game::sight::in_view(watcher.eyes, watcher.facing, other.eyes);
+                let sit = Situation {
+                    distance: d.sqrt() as f64, exterior: me.exterior,
+                    line_of_sight: visible && clear(watcher.eyes, other.eyes), in_view: visible,
+                    light: me.light, moving: false, running: false, sneaking: false,
+                    action_sound: 0.0, sound_cover: 0.0, detector_alert: current.is_some(),
+                    detector_asleep: false, in_combat_with_someone_else: current.is_some_and(|t| t != target),
+                    camera_sight: None,
+                };
+                let settings = settings.get_or_insert_with(|| Settings::read(g));
+                let (det, _) = g.detect(settings, id, target, &sit);
+                g.observe_threat(id, target, &det, other.feet);
+                budget -= 1;
+                if budget == 0 { return; }
+                break;
+            }
+        }
+    }
+
     /// A detection round's end, after its measures ([`GameLayer::detection_measure`]):
     /// measures older than a second are forgotten, awareness that went unmeasured is lost;
     /// then the hits (`attacked_by`, `hurt_by`), allies, states and alarms as

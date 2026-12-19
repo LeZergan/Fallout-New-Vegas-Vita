@@ -989,6 +989,33 @@ mod tests {
     }
 
     #[test]
+    fn revolver_loads_four_then_plays_the_close_once() {
+        let mut g = drawn();
+        g.def.clip = 6;
+        g.mag = 2;
+        g.reserve = 4;
+        g.round_reload = Some(RoundReload { open: 1.07, round: 0.633, close: 1.167 });
+        let mut done = 0;
+        let mut openings = 0;
+        let mut inserts = 0;
+        let mut prev = None;
+        for i in 0..180 {
+            let events = g.update(false, i == 0, true, 0.0, 1.0 / 30.0);
+            done += events.iter().filter(|e| **e == GunEvent::ReloadDone).count();
+            match g.hands(0.5) {
+                HandsPose::ReloadOpen(_) => openings += 1,
+                HandsPose::Reloading(t) => {
+                    if prev.is_none_or(|old| t < old) { inserts += 1; }
+                    prev = Some(t);
+                }
+                _ => {}
+            }
+        }
+        assert!(openings > 0 && prev.unwrap() > 0.95);
+        assert_eq!((inserts, done, g.mag, g.reserve), (4, 1, 6, 0));
+    }
+
+    #[test]
     fn round_reload_interrupt_and_broken_gate() {
         let mut g = drawn();
         g.def.clip = 6;

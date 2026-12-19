@@ -1534,6 +1534,16 @@ pub fn load() -> Option<World> {
         gun.def.sounds.len(),
         held.as_ref().map_or("none".to_string(), |h| format!("{} tris", h.triangles))
     );
+    // Compile the two shadow shaders with the rest of the renderer. The
+    // first outdoor frame otherwise pays the entire cold compiler cost.
+    if config::ACTOR_SHADOWS && r.shadows.is_none() {
+        let start = crate::now_us();
+        match nvv_render::shadows::Shadows::new(&r) {
+            Ok(shadow) => r.shadows = Some(Box::new(shadow)),
+            Err(e) => crate::warn!("No shadows: {e}"),
+        }
+        crate::info!("Shadow setup: {:.1} ms", (crate::now_us() - start) as f32 / 1000.0);
+    }
     let mut w = World {
         renderer: r,
         scene,
@@ -8980,7 +8990,7 @@ impl World {
                     if id == PLAYER_RAG {
                         if self.player_rag {
                             if let Some(b) = self.player_body.as_mut() {
-                                b.set_mut().ragdoll.insert(0, p);
+                                b.set_mut().publish_body(0, p);
                             }
                         }
                         return;
@@ -8999,7 +9009,7 @@ impl World {
                         let low = p.iter().map(|(_, m)| m.w_axis.z).fold(f32::MAX, f32::min);
                         a.states[i].pos = Vec3::new(c.x, c.y, low - 6.0);
                     }
-                    a.ragdoll.insert(i, p);
+                    a.publish_body(i, p);
                 });
             }
             // The world steps on a worker, one job at a time; the time goes on piling up
@@ -9136,7 +9146,6 @@ impl World {
         }
         let feet = self.body.pos;
         let place = self.here();
-        let outside = self.inside.is_none();
         let Some(actors) = self.actors.as_ref() else { return };
         // The corpses in reach: where a bone touches the player's body.
         let mut touched: Vec<(usize, Vec3, glam::Vec2)> = Vec::new();
@@ -9164,12 +9173,13 @@ impl World {
             }
         }
         for (i, at, vel) in touched {
-            let Some((bones, def, c)) = self.corpse_bones(i) else { continue };
-            // Where it already moves its ground is in the world; where it lies still it is
-            // gathered (a corpse placed dead was never a ragdoll here).
-            let active = self.ragdolls.try_lock().ok().map(|w| w.is_active(i as u32));
-            let Some(active) = active else { continue };
-            let ground = if active { Vec::new() } else { Self::ragdoll_ground(&mut self.collision, &self.scene, outside, c) };
+            // Walking past a sleeping body should not restart its simulation.
+            // Deliberate grabs still thaw it with fresh ground geometry.
+            if !self.ragdolls.try_lock().is_ok_and(|w| w.is_active(i as u32)) {
+                continue;
+            }
+            let Some((bones, def, _)) = self.corpse_bones(i) else { continue };
+            let ground = Vec::new();
             if !self.ragdolled.contains(&i) {
                 self.ragdolled.push(i);
             }
@@ -11312,13 +11322,7 @@ impl World {
             return;
         }
         if self.renderer.shadows.is_none() {
-            match shadows::Shadows::new(&self.renderer) {
-                Ok(s) => self.renderer.shadows = Some(Box::new(s)),
-                Err(e) => {
-                    crate::info!("No shadows: {e}");
-                    return;
-                }
-            }
+            return;
         }
         let here = self.here();
         let most = shadows::most(false).saturating_sub(self.quality.reach().fewer_shadows);
@@ -11338,7 +11342,7 @@ impl World {
                 .filter(|(d, _)| *d < 1400.0 * 1400.0)
                 .collect();
             near.sort_by(|x, y| x.0.total_cmp(&y.0));
-            want.extend(near.iter().take(most - want.len()).map(|(_, i)| Some(*i)));
+            want.extend(near.iter().take(most.saturating_sub(want.len())).map(|(_, i)| Some(*i)));
         }
         self.shadowed.retain_mut(|s| {
             s.age = if s.place == here && want.contains(&s.who) { (s.age + dt).min(shadows::FADE_TIME) } else { s.age.min(shadows::FADE_TIME) - dt };
@@ -12572,7 +12576,7 @@ impl World {
             if let Some((p, t)) = self.swing {
                 h.set(p, t);
             }
-            let mut sway = self.gun.sway();
+            let mut sway = if self.gun.reloading() { Vec3::ZERO } else { self.gun.sway() };
             if self.block > 0.001 {
                 let b = self.block * self.block * (3.0 - 2.0 * self.block);
                 sway += Vec3::new(-4.5 * b, 5.5 * b, -2.5 * b);
@@ -17184,6 +17188,9 @@ impl World {
         }
         crate::gamecombat::detect_us(10, rays_from);
         self.game.detection_measure(&me, &self.detect_people[from_k..to], &mut self.detect_bands, &mut self.detect_log);
+        let collision = &mut self.collision;
+        self.game.sense_fighters(&me, &self.detect_people[from_k..to], &self.detect_people,
+            |from, to| collision.sight_clear(Vec3::from(from), Vec3::from(to)));
         self.detect_done = to;
         for l in self.detect_log.drain(..) {
             crate::info!("{l}");

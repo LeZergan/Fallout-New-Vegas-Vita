@@ -5,6 +5,8 @@
 
 use crate::{GpuPart, Lighting, Renderer, ATTR_BONES, ATTR_WEIGHTS};
 use glam::{Affine3A, Mat4, Quat, Vec3, Vec4};
+#[path = "sockets.rs"]
+mod sockets;
 use nvv_cooked::actors::{self as fmt, AnimFile, ModelFile, Placed, Pose, SkeletonFile};
 use nvv_cooked::interiors::Place;
 use nvv_mesh::Alpha;
@@ -813,6 +815,12 @@ impl ActorSet {
     /// others are their bone's transform under its parent node; the nodes without a body
     /// keep their bind pose. Drawn as a ragdoll at rest (its bones' world matrices), it does
     /// not fall. False when the skeleton or the root body's node is missing.
+    pub fn publish_body(&mut self, i: usize, bones: Vec<(usize, Mat4)>) {
+        self.pose_kept.remove(&i);
+        self.pal_kept.remove(&i);
+        self.ragdoll.insert(i, bones);
+    }
+
     pub fn set_stored_pose(&mut self, i: usize, at: Vec3, angles: [f32; 3], scale: f32, bodies: &[([f32; 3], [f32; 3], String)]) -> bool {
         let Some(p) = self.placed.get(i).cloned() else { return false };
         let Some(sk) = self.skeleton(&p.skeleton) else { return false };
@@ -841,7 +849,7 @@ impl ActorSet {
             }
         }
         let rag: Vec<(usize, Mat4)> = world.iter().enumerate().filter_map(|(b, w)| Some((b, Mat4::from(*w.as_ref()?)))).collect();
-        self.ragdoll.insert(i, rag);
+        self.publish_body(i, rag);
         true
     }
 
@@ -868,6 +876,20 @@ impl ActorSet {
     /// Sets `bone_name`'s rest local transform on `actor`'s skeleton from the last frame of
     /// `clip_name` when that clip keys it, or restores the skeleton bind pose when absent
     /// [NVForever weapons.rs `WeaponHold::rest`].
+    // First-person rigs use explicit clip time, not the scene animation clock.
+    // Seed a short transition from the actual pose displayed at the insert key.
+    pub(crate) fn reload_transition(&mut self, from: usize, to: usize, restart: bool, time: f32) {
+        if restart {
+            self.fading.remove(&to);
+            if let Some((_, local)) = self.shown.get(&from) {
+                self.fading.insert(to, (local.clone(), 0.0));
+            }
+        }
+        if let Some((_, age)) = self.fading.get_mut(&to) {
+            *age = BLEND * (time / 0.10).clamp(0.0, 1.0);
+        }
+    }
+
     pub fn set_bone_rest_from_clip(&mut self, actor: usize, bone_name: &str, clip_name: Option<&str>) {
         let Some(skel_name) = self.placed.get(actor).map(|p| p.skeleton.clone()) else { return };
         let _ = self.skeleton(&skel_name);
@@ -1482,7 +1504,8 @@ impl ActorSet {
         let t = std::time::Instant::now();
         let bytes = nvv_cooked::texpak::read_actor_file(dir, "models", name)?;
         let t1 = t.elapsed().as_micros() as u64;
-        let f = ModelFile::from_bytes(&bytes).ok()?;
+        let mut f = ModelFile::from_bytes(&bytes).ok()?;
+        sockets::fit(&mut f);
         let t2 = t.elapsed().as_micros() as u64;
         let tex: Vec<(String, Option<Vec<u8>>)> = f.textures.iter().cloned().zip(nvv_cooked::read_textures(dir, &f.textures)).collect();
         let t3 = t.elapsed().as_micros() as u64;
@@ -1756,7 +1779,7 @@ impl ActorSet {
             let still = !changed && over.is_none() && !ragdolled && !self.fading.contains_key(&i) && !(st.dead && st.fall < 1.0);
             let skip = away > ANIMATE_WITHIN || self.lod_frame.wrapping_add(i as u32) % if away > SKIN_EVERY_THIRD_BEYOND { 3 } else { 2 } != 0;
             let keep_pose = seconds > 0.0 && still && away > SKIN_EVERY_FRAME_WITHIN && skip;
-            let kept = if keep_pose { self.pose_kept.get(&i).cloned() } else { None };
+            let kept = if keep_pose || (ragdolled && st.dead) { self.pose_kept.get(&i).cloned() } else { None };
             let reused = kept.is_some();
             let world: Rc<Vec<Affine3A>> = match kept {
                 Some(world) => world,
@@ -1809,7 +1832,7 @@ impl ActorSet {
                         }
                     }
                     let world = Rc::new(world);
-                    if away > SKIN_EVERY_FRAME_WITHIN && seconds > 0.0 {
+                    if (ragdolled && st.dead) || (away > SKIN_EVERY_FRAME_WITHIN && seconds > 0.0) {
                         self.pose_kept.insert(i, world.clone());
                     } else {
                         self.pose_kept.remove(&i);
@@ -2137,7 +2160,16 @@ fn apply_ragdoll(sk: &SkelRt, world: &mut [Affine3A], rag: &[(usize, Mat4)], wor
     }
     let before = world.to_vec();
     for b in 0..world.len() {
-        if let Some(m) = set[b] {
+        if let Some(mut m) = set[b] {
+            // Keep joint separation close to the animated bone length, even
+            // when the solver lets adjacent bodies pull apart under impulse.
+            if let Some(p) = sk.parents[b].filter(|&p| p < b && set[p].is_some()) {
+                let length = (before[b].translation - before[p].translation).length();
+                let delta = m.translation - world[p].translation;
+                if length > 0.01 && delta.length_squared() > (1.08 * length).powi(2) {
+                    m.translation = world[p].translation + delta.normalize_or_zero() * (1.08 * length);
+                }
+            }
             world[b] = m;
         } else if let Some(p) = sk.parents[b].filter(|&p| p < b) {
             // Its place under its parent as the clip had it.

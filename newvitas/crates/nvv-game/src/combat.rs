@@ -1521,11 +1521,36 @@ impl Combat {
                         c.way.remove(0);
                     }
                     if let Some(w) = c.way.first() {
-                        target = *w;
+                        // A moving target may already have left the last path
+                        // point. Do not wait there until the next path query.
+                        if c.way.len() > 1 || w.truncate().distance(s.pos.truncate()) > speed * dt {
+                            target = *w;
+                        }
                     }
                 }
                 let way = (target - s.pos).truncate();
-                let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
+                let mut moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
+                if moved < 0.01 && dt > 0.0 && way.length_squared() > 1.0 {
+                    // A nav edge can cross a small solid. Slide to one side on
+                    // checked footing, keeping the side stable across frames.
+                    if let Some(body) = bodies[slot] {
+                        let step = way.normalize() * (dt * speed).min(way.length());
+                        let side = if body.id & 1 == 0 { step.perp() } else { -step.perp() };
+                        for turn in [side, -side] {
+                            let clipped = body_spacing::clip(body, turn, &bodies);
+                            if let Some(next) = adjusted_footing(body, clipped, nav, &ground_at, solid_clear) {
+                                let delta = (next - s.pos).truncate();
+                                moved = delta.length();
+                                if moved > 0.01 {
+                                    s.rot_z = delta.x.atan2(delta.y);
+                                    s.pos = next;
+                                    bodies[slot].as_mut().unwrap().feet = next;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 anim_dt = (moved / speed).min(dt);
             } else {
                 if s.clip != Clip::Attack {
@@ -1541,7 +1566,9 @@ impl Combat {
                 let cycle = (s.anim_t / attack_len) as u32;
                 let into = s.anim_t - cycle as f32 * attack_len;
                 let done = self.bitten.iter().any(|&(a, c)| a == i && c == cycle);
-                if into >= attack_len * 0.5 && !done && lost_for.is_none() && dist <= reach * MOVING_LEEWAY {
+                if into >= attack_len * 0.5 && !done && lost_for.is_none() && dist <= reach * MOVING_LEEWAY
+                    && (feet.z - s.pos.z).abs() <= reach
+                    && sight(s.pos + Vec3::Z * 32.0, feet + Vec3::Z * 32.0) {
                     self.bitten.retain(|&(a, _)| a != i);
                     self.bitten.push((i, cycle));
                     match rival {

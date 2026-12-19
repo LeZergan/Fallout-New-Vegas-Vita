@@ -225,6 +225,12 @@ impl FirstPersonRig {
 
     /// Shows clip `p` at `t` seconds (clamped inside a one-off clip; the aim clip loops).
     pub fn set(&mut self, p: Pose, t: f32) {
+        if matches!(p, Pose::ReloadOpen | Pose::Reload) {
+            // ReloadStart and the repeating insert are distinct clips. The
+            // latter rewinds at the ammo key, before its closing frames.
+            let restart = self.pose != p || t + 0.001 < self.t;
+            self.set.reload_transition(self.pose as usize, p as usize, restart, t);
+        }
         self.pose = p;
         let len = self.len[p as usize];
         self.t = if p == Pose::Aim || p == Pose::AimSights { t } else { t.clamp(0.0, len - 0.001) };

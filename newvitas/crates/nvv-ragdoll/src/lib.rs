@@ -30,15 +30,15 @@ pub const K: f32 = 1.0 / 70.0;
 /// Ragdolls moving at once.
 pub const MAX_ACTIVE: usize = 3;
 /// A ragdoll is frozen this long after it fell at the latest.
-pub const MAX_SECONDS: f32 = 7.0;
+pub const MAX_SECONDS: f32 = 4.5;
 /// Rest: the bones' net motion over a window, game units and radians a second, held for
 /// this long (NVForever's CALM_SPEED, CALM_SPIN, CALM_TIME, CALM_WINDOW).
 pub const CALM_SPEED: f32 = 12.0;
 pub const CALM_SPIN: f32 = 0.6;
-pub const CALM_TIME: f32 = 1.5;
+pub const CALM_TIME: f32 = 0.75;
 pub const CALM_WINDOW: f32 = 0.25;
 /// The motion damped out over this long before a ragdoll is frozen, seconds [design].
-pub const SETTLE: f32 = 0.8;
+pub const SETTLE: f32 = 0.45;
 /// The share of the shot's shove the bodies it did not strike get [design].
 pub const SHOVE_REST: f32 = 0.25;
 const STEP: f32 = 1.0 / 60.0;
@@ -563,9 +563,12 @@ impl RagdollWorld {
         }
         // The worker can miss frames. Count only simulated time toward
         // settling, otherwise a backlog can freeze a body in mid-air.
-        self.acc = (self.acc + dt.max(0.0)).min(STEP * MAX_STEPS as f32);
+        // Preserve a missed display frame for the next job, without increasing its work cap.
+        self.acc = (self.acc + dt.max(0.0)).min(STEP * (MAX_STEPS + 2) as f32);
+        let mut steps = 0;
         let mut simulated = 0.0;
-        while self.acc >= STEP {
+        while steps < MAX_STEPS && self.acc >= STEP {
+            steps += 1;
             self.acc -= STEP;
             simulated += STEP;
             let t = std::time::Instant::now();
@@ -963,6 +966,16 @@ joint 1 0 0 0 0 30 0 0 ball\n";
         w.run_all(vec![Request::Remove(3)], STEP);
         assert_eq!(w.moving(), 0);
         w.publish(|_, _| panic!("stale pose after removal"));
+    }
+
+    #[test]
+    fn missed_frame_is_recovered_by_the_next_job() {
+        let d = RagdollDef::parse(TWO);
+        let mut w = RagdollWorld::new();
+        w.spawn(2, &d, &[Mat4::IDENTITY, Mat4::from_translation(Vec3::X * 30.0)], Vec3::ZERO, &[]);
+        w.update(STEP * 4.0);
+        w.update(STEP * 2.0);
+        assert!((w.active[&2].age - 6.0 * STEP).abs() < 1e-5);
     }
 
     #[test]
