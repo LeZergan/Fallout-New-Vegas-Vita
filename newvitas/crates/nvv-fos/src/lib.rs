@@ -110,6 +110,7 @@ pub fn import(bytes: &[u8], cosave: Option<&[u8]>, state: &State, cooked: &Path,
     for w in r.warnings.iter().take(10) {
         lines.push(format!("  warning: {w}"));
     }
+    let engine = &converted.body.engine;
     let snapshot = converted.body.game;
     snapshot.check().map_err(|e| format!("the converted game does not hold together: {e}"))?;
 
@@ -153,15 +154,23 @@ pub fn import(bytes: &[u8], cosave: Option<&[u8]>, state: &State, cooked: &Path,
     carried.sort_unstable();
     carried.dedup();
     let held = inv.equipped().into_iter().find(|&id| is_weapon(id)).map(|id| id.0);
-    // Each gun's magazine full from the rounds carried (the .fos keeps no magazine New
-    // Vitas reads; the Vita counts a magazine's rounds out of the inventory's).
+    // The converter exposes weapon extra 0x6E. Preserve even a zero-round
+    // magazine, using the old full-clip fallback only for missing records.
+    let mut chosen_ammo = std::collections::BTreeMap::new();
     let mut rounds_of = |w: u32| -> (u32, u32) {
         let Some(def) = nvv_game::weapon::WeaponDef::load_id(cooked, w) else { return (0, 0) };
         if def.melee.is_some() || def.clip == 0 {
             return (0, 0);
         }
-        let rounds = def.ammo_ids.iter().map(|&a| count(&mut g, FormId(a))).find(|&n| n > 0).unwrap_or(0);
-        (rounds.min(def.clip), rounds)
+        let saved = engine.magazine.filter(|&(weapon, _)| weapon == w);
+        let preferred = saved.and(engine.magazine_ammo).or_else(|| engine.chosen_ammo.get(&w).copied());
+        let Some(kind) = nvv_game::weapon::select_ammo(&def.ammo_ids, preferred, false, |a| count(&mut g, FormId(a)) > 0) else { return (0, 0) };
+        if def.ammo_ids.len() > 1 {
+            chosen_ammo.insert(w, kind);
+        }
+        let rounds = count(&mut g, FormId(kind));
+        let loaded = saved.map_or(def.clip, |(_, n)| if engine.magazine_ammo.is_some_and(|id| id != kind) { 0 } else { n });
+        (loaded.min(def.clip).min(rounds), rounds)
     };
     let mags: Vec<(u32, u32)> = carried.iter().map(|&w| (w, rounds_of(w).0)).collect();
     let (held_mag, held_rounds) = held.map_or((0, 0), &mut rounds_of);
@@ -197,11 +206,16 @@ pub fn import(bytes: &[u8], cosave: Option<&[u8]>, state: &State, cooked: &Path,
         items: Some((stimpaks, caps)),
         xp: Some((standing.xp.max(0.0) as u32, standing.level.max(1) as u32)),
         radio: None,
-        active_quest: None,
+        active_quest: engine.active_quest.and_then(|id| g.data.quests.get(&FormId(id))?.name.clone()),
         weapons: held.map(|h| (h, mags.clone())),
         pins: Some(pins),
         skills: Some((0, skills)),
         hotkeys: [None; 8],
+        chosen_ammo,
+        sneaking: engine.sneak,
+        pipboy_light: engine.flashlight,
+        third_person: engine.third_person,
+        holstered: false,
         ammo: Vec::new(),
         taken: Vec::new(),
         actors: Vec::new(),

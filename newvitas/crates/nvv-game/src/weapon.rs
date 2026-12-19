@@ -133,6 +133,19 @@ pub struct Blast {
     pub grid: (u32, u32),
 }
 
+/// PlayerCharacter::AmmoSwapHelper, fallout/ai/playercharacter.cpp @fnv 0x009462c0.
+/// A depleted type continues at the following list entry, wrapping once.
+/// A manual swap must find a different carried type, even for duplicate entries.
+pub fn select_ammo(ids: &[u32], current: Option<u32>, manual: bool, mut carried: impl FnMut(u32) -> bool) -> Option<u32> {
+    let Some(slot) = current.and_then(|id| ids.iter().position(|&a| a == id)) else {
+        return ids.iter().copied().find(|&id| carried(id));
+    };
+    if !manual && carried(ids[slot]) {
+        return Some(ids[slot]);
+    }
+    ids[slot + 1..].iter().chain(&ids[..slot]).copied().find(|&id| id != ids[slot] && carried(id))
+}
+
 impl WeaponDef {
     /// Without a cooked weapon: about a 9mm pistol's numbers, no model or sounds of its own.
     pub fn fallback() -> WeaponDef {
@@ -490,6 +503,16 @@ impl Gun {
         self.ammo_use == 0
             || self.mag >= self.ammo_use
             || (self.free_fourth_shot && (self.shots + 1).is_multiple_of(4) && self.mag > 0)
+    }
+
+    /// Inventory includes rounds in the magazine. Only a fresh equip gets
+    /// a free fill. Switching stacks on the same weapon plays its reload.
+    pub fn reconcile_rounds(&mut self, total: u32, equip: bool) {
+        if equip && self.mag == 0 && !self.def.thrown && !self.reloading() {
+            self.mag = total.min(self.def.clip.max(1));
+        }
+        self.mag = self.mag.min(total);
+        self.reserve = total - self.mag;
     }
 
     fn can_manual_reload(&self) -> bool {
@@ -986,6 +1009,39 @@ mod tests {
         assert!(r.update(false, true, true, 0.0, 0.1).is_empty(), "cannot manually reload recharger");
         r.update(false, false, true, 0.0, 1.0);
         assert_eq!(r.mag, 2);
+    }
+
+    #[test]
+    fn changed_ammo_waits_for_reload_and_keeps_total() {
+        let mut g = drawn();
+        g.mag = 0;
+        g.reconcile_rounds(7, false);
+        assert_eq!((g.mag, g.reserve), (0, 7));
+        assert!(g.update(false, true, true, 0.0, 0.01).contains(&GunEvent::ReloadStart));
+        g.reconcile_rounds(7, false);
+        assert_eq!(g.mag, 0);
+        for _ in 0..40 {
+            g.update(false, false, true, 0.0, 1.0 / 30.0);
+            g.reconcile_rounds(7, false);
+        }
+        assert_eq!((g.mag, g.reserve), (2, 5));
+        g.reconcile_rounds(1, false);
+        assert_eq!((g.mag, g.reserve), (1, 0));
+        g.mag = 0;
+        g.reconcile_rounds(4, true);
+        assert_eq!((g.mag, g.reserve), (2, 2));
+    }
+
+    #[test]
+    fn ammo_swap_follows_weapon_order_and_never_reselects_current() {
+        let ids = [1, 2, 2, 3, 4];
+        assert_eq!(select_ammo(&ids, Some(2), false, |_| true), Some(2));
+        assert_eq!(select_ammo(&ids, Some(2), true, |_| true), Some(3));
+        assert_eq!(select_ammo(&ids, Some(2), false, |a| a != 2), Some(3));
+        assert_eq!(select_ammo(&ids, Some(4), true, |_| true), Some(1));
+        assert_eq!(select_ammo(&ids, Some(2), true, |a| a == 2), None);
+        assert_eq!(select_ammo(&ids, Some(9), false, |a| a == 4), Some(4));
+        assert_eq!(select_ammo(&[], None, true, |_| true), None);
     }
 
     #[test]

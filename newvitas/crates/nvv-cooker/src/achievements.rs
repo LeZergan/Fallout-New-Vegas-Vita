@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Fallout: New Vegas's Steam app.
-const APP: &str = "22380";
+const APPS: [&str; 2] = ["22380", "22490"];
 
 /// A binary KeyValues value.
 enum Value {
@@ -99,14 +99,14 @@ fn json(s: &str) -> String {
 
 /// Where Steam keeps the game's stats schema, if it is on this PC.
 pub fn schema_file(steam_dirs: &[PathBuf]) -> Option<PathBuf> {
-    steam_dirs.iter().map(|s| s.join("appcache").join("stats").join(format!("UserGameStatsSchema_{APP}.bin"))).find(|p| p.is_file())
+    steam_dirs.iter().flat_map(|s| APPS.map(|app| s.join("appcache").join("stats").join(format!("UserGameStatsSchema_{app}.bin")))).find(|p| p.is_file())
 }
 
 /// Writes `<cooked>/achievements.json` from Steam's schema; a line to report.
 pub fn write(schema: &Path, cooked: &Path) -> Result<String, String> {
     let data = std::fs::read(schema).map_err(|e| format!("{}: {e}", schema.display()))?;
     let root = read(&data)?;
-    let stats = root.get(APP).and_then(|a| a.get("stats")).ok_or("no stats in the schema")?;
+    let stats = APPS.iter().find_map(|app| root.get(app)?.get("stats")).ok_or("no stats in the schema")?;
     let mut found: BTreeMap<u32, String> = BTreeMap::new();
     for (_, stat) in stats.entries() {
         if stat.get("type").and_then(Value::text) != Some("ACHIEVEMENTS") {

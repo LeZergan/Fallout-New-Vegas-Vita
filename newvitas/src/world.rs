@@ -2382,7 +2382,7 @@ impl World {
             self.sync_gun_if_needed();
             let id = self.gun.def.id;
             self.hud_condition = if self.game.running() { self.game.player_weapon_condition(id).or_else(|| self.game.weapon_condition(id)) } else { None };
-            self.hud_ammo_label = self.ammo_pool().first().and_then(|a| crate::gamecombat::ammo_label(*a));
+            self.hud_ammo_label = self.ammo_type().and_then(crate::gamecombat::ammo_label);
             if self.game.running() {
                 self.gun.reload_rate = self.game.player_reload_rate(id);
                 self.gun.attack_rate = self.game.player_attack_rate(id);
@@ -6395,18 +6395,16 @@ impl World {
     /// The held gun's rounds follow NVForever's inventory when the player has that gun
     /// there: the shots fired since the last sync are taken from it, then the magazine and
     /// the reserve are what it holds. A gun only New Vitas knows keeps its own count.
-    /// The ammunition the held gun fires now: the type chosen for it (Ammo Swap) while
-    /// carried, else the first of its types carried, else all of them (none carried).
-    fn ammo_pool(&self) -> Vec<u32> {
+    /// One type feeds the gun at a time. Keep the last type for the HUD
+    /// when completely empty. No inventory vector allocation per frame.
+    fn ammo_type(&self) -> Option<u32> {
         let ids = &self.gun.def.ammo_ids;
-        if ids.len() <= 1 || !self.game.running() {
-            return ids.clone();
-        }
-        let carried = |a: u32| self.game.item_count(a) > 0;
-        match self.ammo_sel.get(&self.gun.def.id).copied().filter(|&a| ids.contains(&a) && carried(a)) {
-            Some(a) => vec![a],
-            None => ids.iter().copied().find(|&a| carried(a)).map_or_else(|| ids.clone(), |a| vec![a]),
-        }
+        let first = ids.first().copied();
+        if ids.len() <= 1 { return first; }
+        let selected = self.ammo_sel.get(&self.gun.def.id).copied().filter(|a| ids.contains(a));
+        if !self.game.running() { return selected.or(first); }
+        nvv_game::weapon::select_ammo(ids, selected, false, |a| self.game.item_count(a) > 0)
+            .or(selected).or(first)
     }
 
     /// Ammo Swap (LEFT on the pad): the next type of the held gun's ammunition the player
@@ -6417,9 +6415,8 @@ impl World {
         if ids.len() <= 1 || !self.game.running() || self.holstered || !self.gun.ready() || self.gun.reloading() {
             return;
         }
-        let now = self.ammo_pool().first().copied();
-        let start = now.and_then(|a| ids.iter().position(|&x| x == a)).unwrap_or(0);
-        let next = (1..ids.len()).map(|k| ids[(start + k) % ids.len()]).find(|&a| self.game.item_count(a) > 0);
+        let now = self.ammo_type();
+        let next = nvv_game::weapon::select_ammo(&ids, now, true, |a| self.game.item_count(a) > 0);
         let Some(next) = next else {
             self.toast = Some(("No ammunition left".to_string(), 1.5));
             return;
@@ -6428,9 +6425,13 @@ impl World {
         let name = crate::gamecombat::ammo_name(next).unwrap_or_else(|| format!("{next:08X}"));
         crate::info!("Ammo Swap: {} now fires {name}", self.gun.def.name);
         self.notices.push_back((name, NOTICE_TIME));
-        // The magazine's rounds stay in the inventory; the new type is loaded.
+        // PlayerCharacter::AmmoSwapHelper @fnv 0x009462c0 and ReloadLoop
+        // @fnv 0x0095d450, fallout/ai/playercharacter.cpp. The new stack
+        // starts empty. Mark it as the same weapon so equip cannot fill it.
         self.gun.mag = 0;
-        self.ammo_seen = (u32::MAX, 0);
+        self.gun.reserve = 0;
+        self.ammo_seen_type = next;
+        self.ammo_seen = (self.gun.def.id, 0);
         self.sync_ammo();
         self.reload_buffer.press(());
         self.hud_check = 0.0;
@@ -6449,14 +6450,18 @@ impl World {
             self.ammo_seen = (u32::MAX, 0);
             return;
         }
-        let ids = self.ammo_pool();
+        let ammo = self.ammo_type();
+        let ids = ammo.as_slice();
         // Another type than the one counted (Ammo Swap, or the last of a type gone): the
         // count starts again on it.
         let kind = ids.first().copied().unwrap_or(0);
         if kind != self.ammo_seen_type {
             self.ammo_seen_type = kind;
             if self.ammo_seen.0 == id && ids.len() == 1 {
-                self.ammo_seen = (u32::MAX, 0);
+                // A new ammo stack is neither a fresh weapon nor a shot.
+                self.gun.mag = 0;
+                self.gun.reserve = 0;
+                self.ammo_seen = (id, 0);
             }
         }
         if self.gun.def.thrown && self.game.running() && self.ammo_seen.0 == id && self.game.item_count(id) <= 0 && self.gun.mag == 0 {
@@ -6476,23 +6481,17 @@ impl World {
         }
         let have = self.gun.mag + self.gun.reserve;
         if self.ammo_seen.0 == id && self.ammo_seen.1 > have {
-            self.game.spend_ammo(&ids, (self.ammo_seen.1 - have) as i32);
+            self.game.spend_ammo(ids, (self.ammo_seen.1 - have) as i32);
         }
-        let total = self.game.ammo_count(&ids).max(0) as u32;
-        // A weapon just come to hand with nothing in it is loaded at once, without a reload,
-        // as the original's equip fills the magazine from the carried rounds (switching
-        // weapons gave a full clip in Fallout 3 and New Vegas).
-        if self.ammo_seen.0 != id && self.gun.mag == 0 && !self.gun.def.thrown && !self.gun.reloading() {
-            self.gun.mag = total.min(self.gun.def.clip.max(1));
-            if self.gun.mag > 0 {
-                crate::info!("Weapon: {} loaded on equip ({}/{})", self.gun.def.name, self.gun.mag, self.gun.def.clip);
-            }
+        let total = self.game.ammo_count(ids).max(0) as u32;
+        if total > 0 && self.gun.def.ammo_ids.len() > 1 && ids.len() == 1 && self.ammo_sel.get(&id) != Some(&kind) {
+            self.ammo_sel.insert(id, kind);
+            self.hud_check = 0.0;
         }
-        if total < self.gun.mag {
-            self.gun.mag = total;
-            self.gun.reserve = 0;
-        } else {
-            self.gun.reserve = total - self.gun.mag;
+        let equip = self.ammo_seen.0 != id;
+        self.gun.reconcile_rounds(total, equip);
+        if equip && self.gun.mag > 0 {
+            crate::info!("Weapon: {} loaded on equip ({}/{})", self.gun.def.name, self.gun.mag, self.gun.def.clip);
         }
         // A thrown weapon has the next one in the hand at once (no reload between throws:
         // its attack's length paces them).
@@ -6895,7 +6894,7 @@ impl World {
         std::array::from_fn(|k| {
             if k == AMMO_SWAP {
                 let kinds: Vec<u32> = self.gun.def.ammo_ids.iter().copied().filter(|&a| running && self.game.item_count(a) > 0).collect();
-                let now = self.ammo_pool().first().copied().filter(|a| kinds.contains(a));
+                let now = self.ammo_type().filter(|a| kinds.contains(a));
                 let name = now.and_then(|a| self.game.item_name(a));
                 let count = now.map_or(0, |a| self.game.item_count(a));
                 let mut info = vec!["AMMO SWAP".to_string()];
@@ -9431,7 +9430,7 @@ impl World {
                     self.vats.cost = cost;
                     self.vats_whole_targets.clear();
                     self.vats_search_dir = self.view_ray().1;
-                    let loaded = self.ammo_pool().first().copied();
+                    let loaded = self.ammo_type();
                     self.vats_cone_now = self.game.vats_cone(self.gun.def.id, loaded).unwrap_or(self.gun.def.vats_cone);
                     for i in self.vats_candidates(self.vats_search_dir, false) {
                         if self.vats_select(i) {
@@ -10302,7 +10301,7 @@ impl World {
             self.vats.skip_attack(round);
             return;
         };
-        let loaded = self.ammo_pool().first().copied();
+        let loaded = self.ammo_type();
         if !self.gun.fire_now() {
             self.vats.skip_attack(round);
             return;
@@ -10331,7 +10330,7 @@ impl World {
             let gravity = p.fall() * nvv_game::projectiles::GRAVITY;
             let dir = lob_direction(self.eye, aim, p.speed, gravity);
             crate::info!("V.A.T.S. throw at the {}: {:.0} %, {} (it flies)", part.name, chance, if hit { "on target" } else { "off target" });
-            self.launch(dir, Vec::new());
+            self.launch(dir, Vec::new(), loaded);
         } else {
             crate::info!("V.A.T.S. attack {}, round {}: {} at {:.0} %, {}", index + 1, round + 1, part.name, chance, if hit { "hit" } else { "missed" });
             if hit {
@@ -10346,7 +10345,7 @@ impl World {
                 }
             }
         }
-        if self.player_shot_effects(spent) {
+        if self.player_shot_effects(spent, loaded) {
             self.vats_weapon = 0;
         }
     }
@@ -11677,12 +11676,11 @@ impl World {
 
     /// Effects of a round leaving the weapon, whether fired normally or through V.A.T.S.
     /// Returns true when that round broke the weapon.
-    fn player_shot_effects(&mut self, spent_ammo: bool) -> bool {
+    fn player_shot_effects(&mut self, spent_ammo: bool, loaded: Option<u32>) -> bool {
         let id = self.gun.def.id;
         self.flash_left = self.gun.def.muzzle.as_ref().map_or(0.0, |m| m.1.max(0.034));
         let mods = self.game.weapon_mods_on(id);
         self.shot_noise = self.shot_noise.max(self.game.shot_sound(id, mods));
-        let loaded = self.ammo_pool().first().copied();
         let roll = self.roll();
         let Some((condition, broke)) = self.game.player_fired(id, loaded, spent_ammo, roll) else { return false };
         self.gun.condition = condition;
@@ -12836,9 +12834,8 @@ impl World {
     /// its line of the spread (`lines`, or the view's), from before the eye on the hand's
     /// side, as NVForever's `fnv_combat::projectile` spawns them (the PROJ's speed, its
     /// gravity under the world's, a mod's projectile speed).
-    fn launch(&mut self, dir: Vec3, lines: Vec<Vec3>) {
+    fn launch(&mut self, dir: Vec3, lines: Vec<Vec3>, loaded: Option<u32>) {
         let id = self.gun.def.id;
-        let loaded = self.ammo_pool().first().copied();
         let (Some((p, chain)), Some(cd)) = (self.game.flying_shot(id, loaded), crate::gamecombat::data()) else { return };
         let f = dir.normalize_or(Vec3::Y);
         let right = f.cross(Vec3::Z).normalize_or(Vec3::X);
@@ -13868,7 +13865,7 @@ impl World {
         self.nav.update(self.here(), self.body.pos, &spawn_job);
         let melee_reach = self.gun.def.melee;
         let (pull, reload) = if melee_reach.is_some() { (false, false) } else { (pull, reload) };
-        let loaded = self.ammo_pool().first().copied();
+        let loaded = self.ammo_type();
         // A thrown explosive with a fuse (dynamite, a grenade) is lit by the press and held
         // while R is: its fuse burns in the hand and it leaves when R is let go, with what
         // is left of the fuse; held past the fuse, it goes off in the hand (2026-12-01: it
@@ -13911,6 +13908,8 @@ impl World {
             self.cook = None;
             pull
         };
+        // Keep the pre-shot ammo for casing, projectile and impact even if
+        // sync_ammo consumes the last round and selects the next stack.
         let gev = self.gun.update(pull, reload, armed && self.combat.dead_for.is_none(), self.speed, dt / self.turbo);
         self.sync_ammo();
         let mut shot = None;
@@ -13920,7 +13919,7 @@ impl World {
                 nvv_game::weapon::GunEvent::Shot => {
                     shot = Some(self.gun.def.damage);
                     let spent = self.gun.last_shot_spent();
-                    self.player_shot_effects(spent);
+                    self.player_shot_effects(spent, loaded);
                 }
                 nvv_game::weapon::GunEvent::ReloadStart => crate::info!("Reloading ({} left in reserve)", self.gun.reserve),
                 nvv_game::weapon::GunEvent::Jammed => crate::info!("Weapon jammed ({})", self.gun.def.name),
@@ -13972,7 +13971,7 @@ impl World {
             // NVForever's projectiles instead of striking at once.
             if self.game.flying_shot(self.gun.def.id, loaded).is_some() {
                 let lines = std::mem::take(&mut self.combat.pellets);
-                self.launch(dir, lines);
+                self.launch(dir, lines, loaded);
                 shot = None;
             }
         }
@@ -14097,7 +14096,7 @@ impl World {
                     }
                     // A melee strike's power attack bonus.
                     let scale = if melee_reach.is_some() && !ph.vats { self.strike_scale } else { 1.0 };
-                    let (weapon, loaded) = ph.source.unwrap_or_else(|| (self.gun.def.id, self.ammo_pool().first().copied()));
+                    let (weapon, loaded) = ph.source.unwrap_or((self.gun.def.id, loaded));
                     let mut last = None;
                     let (mut guard_broken, mut crippled_now) = (false, false);
                     for pellet in 0..ph.landed {
@@ -15295,6 +15294,11 @@ impl World {
             pins: Some(self.items.pins),
             skills: Some((self.progress.points, self.xp_rules.skills.iter().map(|s| s.1).collect())),
             hotkeys: self.hotkeys,
+            chosen_ammo: self.ammo_sel.iter().map(|(&w, &a)| (w, a)).collect(),
+            sneaking: self.sneaking,
+            pipboy_light: self.pipboy_light,
+            third_person: self.third_person,
+            holstered: self.holstered,
             radio: self.radio.tuned.map(|i| self.radio.stations[i].edid.clone()),
             active_quest: self.pipboy.active_quest.clone(),
             weapons: (self.gun.def.id != 0).then(|| (self.gun.def.id, self.carried.iter().map(|(id, _)| (*id, if *id == self.gun.def.id { self.gun.mag } else { self.mags.get(id).copied().unwrap_or(0) })).collect())),
@@ -16016,8 +16020,8 @@ impl World {
         self.combat.kills = sv.kills;
         self.pipboy.set_found(&sv.found);
         self.pipboy.active_quest = sv.active_quest.clone();
-        if let Some(edid) = &sv.radio {
-            let i = self.radio.stations.iter().position(|s| &s.edid == edid);
+        {
+            let i = sv.radio.as_ref().and_then(|edid| self.radio.stations.iter().position(|s| &s.edid == edid));
             self.radio.tune(i);
             self.game.pipboy_tuned(i.map(|i| self.radio.stations[i].reference).filter(|&r| r != 0));
         }
@@ -16027,6 +16031,11 @@ impl World {
         }
         self.items.ammo = sv.ammo.iter().cloned().collect();
         self.hotkeys = sv.hotkeys;
+        self.sneaking = sv.sneaking;
+        self.pipboy_light = sv.pipboy_light;
+        self.third_person = sv.third_person;
+        self.holstered = sv.holstered;
+        self.ammo_sel = sv.chosen_ammo.iter().map(|(&w, &a)| (w, a)).collect();
         nvv_game::hotkeys::free_ammo_swap(&mut self.hotkeys);
         self.loot.taken = sv.taken.iter().copied().collect();
         // The weapons carried and the one held (its magazine and rounds are `mag` and
@@ -16045,6 +16054,12 @@ impl World {
         }
         self.gun.mag = sv.mag.min(self.gun.def.clip);
         self.gun.reserve = sv.reserve;
+        // Never bill this save for the previous session's inventory delta.
+        // The simulation inventory may still be reading on a worker.
+        self.ammo_seen_type = self.ammo_sel.get(&self.gun.def.id).copied()
+            .or_else(|| self.gun.def.ammo_ids.first().copied()).unwrap_or(0);
+        self.ammo_seen = (self.gun.def.id, 0);
+        self.reload_buffer.clear();
         let mut found = 0;
         if let Some(a) = &self.actors {
             let mut a = a.borrow_mut();

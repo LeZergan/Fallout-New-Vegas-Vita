@@ -29,6 +29,15 @@ impl Achievements {
         let catalog_path = Path::new(crate::config::cooked_dir()).join(achievements::CATALOG_FILE);
         let catalog = std::fs::read(&catalog_path)
             .and_then(|bytes| Ok(serde_json::from_slice::<Catalog>(&bytes)?))
+            .or_else(|error| {
+                // Optional private compatibility build for older cooked data.
+                // Keep the award profile independent of the display strings.
+                if error.kind() != std::io::ErrorKind::NotFound { return Err(error); }
+                let Some(names) = option_env!("NVV_BASE_ACHIEVEMENTS") else { return Err(error) };
+                let names = serde_json::from_str::<Catalog>(names)?;
+                crate::info!("Achievement catalog: {} bundled names", names.len());
+                Ok(names)
+            })
             .unwrap_or_else(|error| {
                 crate::warn!("Achievement catalog {}: {error}", catalog_path.display());
                 Catalog::new()

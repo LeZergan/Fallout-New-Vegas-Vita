@@ -45,11 +45,15 @@ def read_schema(data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("schema", type=Path, help="Steam/appcache/stats/UserGameStatsSchema_22380.bin")
+    parser.add_argument("schema", type=Path, help="Steam/appcache/stats/UserGameStatsSchema_22380.bin or UserGameStatsSchema_22490.bin")
     parser.add_argument("cooked", type=Path, help="New Vitas cooked directory")
     args = parser.parse_args()
     achievements = {}
-    for stat in read_schema(args.schema.read_bytes())["22380"]["stats"].values():
+    schema = read_schema(args.schema.read_bytes())
+    stats = next((schema[app]["stats"] for app in ("22380", "22490") if app in schema and "stats" in schema[app]), None)
+    if stats is None:
+        raise ValueError("no New Vegas achievement schema")
+    for stat in stats.values():
         if stat.get("type") != "ACHIEVEMENTS":
             continue
         for bit in stat["bits"].values():

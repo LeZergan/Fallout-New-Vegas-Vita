@@ -65,6 +65,11 @@ pub struct SaveGame {
     pub skills: Option<(u32, Vec<u32>)>,
     /// Quick-select hotkey slots (`D-Pad UP` wheel): 8 optional item FormIDs.
     pub hotkeys: [Option<u32>; 8],
+    pub chosen_ammo: std::collections::BTreeMap<u32, u32>,
+    pub sneaking: bool,
+    pub pipboy_light: bool,
+    pub third_person: bool,
+    pub holstered: bool,
     pub ammo: Vec<(String, u32)>,
     pub taken: Vec<u32>,
     pub actors: Vec<ActorSave>,
@@ -138,6 +143,10 @@ impl SaveGame {
             }
             t += "\n";
         }
+        for (weapon, ammo) in self.chosen_ammo.iter().take(1024) {
+            t += &format!("ammotype {weapon:08X} {ammo:08X}\n");
+        }
+        t += &format!("playerflags {} {} {} {}\n", self.sneaking as u8, self.pipboy_light as u8, self.third_person as u8, self.holstered as u8);
         if self.hotkeys.iter().any(Option::is_some) {
             t += "hotkeys";
             for slot in &self.hotkeys {
@@ -171,7 +180,7 @@ impl SaveGame {
             return None;
         }
         let (mut place, mut pos) = (None, None);
-        let mut s = SaveGame { place: Place::Exterior(0), pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, outside: Vec3::ZERO, hour: 10.0, health: 100.0, mag: 0, reserve: 0, kills: 0, found: Vec::new(), items: None, xp: None, radio: None, active_quest: None, weapons: None, pins: None, skills: None, hotkeys: [None; 8], ammo: Vec::new(), taken: Vec::new(), actors: Vec::new() };
+        let mut s = SaveGame { place: Place::Exterior(0), pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, outside: Vec3::ZERO, hour: 10.0, health: 100.0, mag: 0, reserve: 0, kills: 0, found: Vec::new(), items: None, xp: None, radio: None, active_quest: None, weapons: None, pins: None, skills: None, hotkeys: [None; 8], chosen_ammo: Default::default(), sneaking: false, pipboy_light: false, third_person: false, holstered: false, ammo: Vec::new(), taken: Vec::new(), actors: Vec::new() };
         let mut outside = None;
         for l in lines {
             let f: Vec<&str> = l.split_whitespace().collect();
@@ -219,6 +228,18 @@ impl SaveGame {
                             .collect();
                         s.weapons = Some((held, carried));
                     }
+                }
+                Some("ammotype") if s.chosen_ammo.len() < 1024 => {
+                    let id = |k: usize| f.get(k).and_then(|v| u32::from_str_radix(v, 16).ok()).filter(|v| *v != 0);
+                    if let (Some(w), Some(a)) = (id(1), id(2)) {
+                        s.chosen_ammo.insert(w, a);
+                    }
+                }
+                Some("playerflags") => {
+                    s.sneaking = f.get(1) == Some(&"1");
+                    s.pipboy_light = f.get(2) == Some(&"1");
+                    s.third_person = f.get(3) == Some(&"1");
+                    s.holstered = f.get(4) == Some(&"1");
                 }
                 Some("ammo") => {
                     if let (Some(k), Some(n)) = (f.get(1), f.get(2).and_then(|x| x.parse().ok())) {
@@ -285,6 +306,11 @@ mod tests {
             pins: Some(7),
             skills: Some((12, vec![15, 15, 15, 15, 40, 15, 15, 15, 15, 15, 15, 15, 15])),
             hotkeys: [Some(0x000E_3778), None, Some(0x0001_5169), None, None, None, None, Some(0x0008_F21A)],
+            chosen_ammo: [(0x1234, 0x5678)].into_iter().collect(),
+            sneaking: true,
+            pipboy_light: true,
+            third_person: true,
+            holstered: true,
             ammo: vec![("E_Cell".into(), 8)],
             taken: vec![0x0010_A0B1],
             actors: vec![
@@ -299,6 +325,13 @@ mod tests {
         let s = sample();
         let back = SaveGame::parse(&s.to_text()).expect("parses");
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn legacy_save_has_no_stale_ammo_or_player_flags() {
+        let old = sample().to_text().lines().filter(|l| !l.starts_with("playerflags ") && !l.starts_with("ammotype ")).collect::<Vec<_>>().join("\n");
+        let s = SaveGame::parse(&format!("{old}\nammotype 0000 dead\nammotype bad-data 1234\n")).unwrap();
+        assert!(!s.sneaking && !s.pipboy_light && !s.third_person && !s.holstered && s.chosen_ammo.is_empty());
     }
 
     #[test]
