@@ -115,7 +115,7 @@ void main() {
 /// Actors are drawn within this distance of the camera.
 pub const ACTOR_DISTANCE: f32 = 9000.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Uniforms {
     viewproj: Option<glow::UniformLocation>,
     model: Option<glow::UniformLocation>,
@@ -596,6 +596,32 @@ impl ActorSet {
 
     /// Reads `dir/actors/actors.txt` and builds the skinning shaders; None without actors.
     pub fn load(r: &mut Renderer, dir: &Path) -> Option<Result<ActorSet, String>> {
+        Self::load_with(dir, || shared_programs(r))
+    }
+
+    /// A set without a renderer, for host tests of the fight (`nvv_game::combat`): the
+    /// cooked actors, clips and skeletons as [`Self::load`] reads them. Nothing is uploaded
+    /// or drawn; [`Self::headless_model`] gives a model its bounds and body size.
+    #[doc(hidden)]
+    pub fn headless(dir: &Path) -> Option<ActorSet> {
+        let none = glow::NativeProgram(std::num::NonZeroU32::MIN);
+        Self::load_with(dir, || Ok([(none, Uniforms::default()); 2]))?.ok()
+    }
+
+    /// For a [`Self::headless`] set: model `name`'s bounds and body size, read from the
+    /// cooked file with no upload (as [`upload_model`] works them out). False without it.
+    #[doc(hidden)]
+    pub fn headless_model(&mut self, name: &str) -> bool {
+        let Some((f, _)) = Self::read_model(&self.dir, name) else { return false };
+        let (lo, hi) = (Vec3::from(f.min), Vec3::from(f.max));
+        let m = ModelRt { palette: Vec::new(), batches: Vec::new(), tex_ids: Vec::new(), custom: false, file_index: Vec::new(), levels: Vec::new(),
+            unlit: Vec::new(), skin: Vec::new(), shine: Vec::new(), center: (lo + hi) * 0.5, radius: (hi - lo).length() * 0.5,
+            body_size: body_size(hi - lo), additive: false, file_batches: Vec::new() };
+        self.models.insert(name.to_string(), Some(Rc::new(m)));
+        true
+    }
+
+    fn load_with(dir: &Path, programs: impl FnOnce() -> Result<[(glow::Program, Uniforms); 2], String>) -> Option<Result<ActorSet, String>> {
         let text = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("actors.txt")).ok()?;
         let placed = fmt::read_placed(&text);
         // Walk clips by reference (`nvv-actors`: `actors/walk.txt`, "REF clip" a line).
@@ -617,7 +643,7 @@ impl ActorSet {
             .filter_map(|l| u32::from_str_radix(l.trim(), 16).ok())
             .collect();
         let hidden: std::collections::HashSet<usize> = placed.iter().enumerate().filter(|(_, p)| disabled.contains(&p.form_id)).map(|(i, _)| i).collect();
-        let programs = match shared_programs(r) {
+        let programs = match programs() {
             Ok(p) => p,
             Err(e) => return Some(Err(e)),
         };
@@ -2462,8 +2488,7 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
     }
     let (lo, hi) = (Vec3::from(f.min), Vec3::from(f.max));
     let size = hi - lo;
-    // The narrower horizontal dimension avoids counting arms or tails as body width.
-    let body_size = ((size.z * 0.17).max(size.x.min(size.y) * 0.375), size.z);
+    let body_size = body_size(size);
     ModelRt { palette: f.palette.iter().map(|&p| p as usize).collect(), batches, tex_ids: retained_tex, custom, file_index, levels, unlit, skin, shine, center: (lo + hi) * 0.5, radius: size.length() * 0.5, body_size, additive: f.batches.iter().any(|b| b.alpha & 0x0F == 3), file_batches }
 }
 
@@ -2896,6 +2921,12 @@ fn placement(p: &Placed) -> Mat4 {
 
 /// Compiles the pair of actor skinning shaders once per [`Renderer`] and reuses it across
 /// `ActorSet`, `FirstPersonRig`, `PlayerBody`, `PipBoyRig`, and `ViewModel`.
+/// A model's movement body (radius, height) from its bounds' size. The narrower horizontal
+/// dimension avoids counting arms or tails as body width.
+fn body_size(size: Vec3) -> (f32, f32) {
+    ((size.z * 0.17).max(size.x.min(size.y) * 0.375), size.z)
+}
+
 pub(crate) fn shared_programs(r: &mut Renderer) -> Result<[(glow::Program, Uniforms); 2], String> {
     if let Some(cached) = r.actor_programs {
         return Ok(cached);

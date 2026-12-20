@@ -20,8 +20,20 @@ fn sunny_walks_to_the_gecko_lookout() {
     let refs = Box::leak(Box::new(refs));
     let data = Box::leak(Box::new(data));
     for blocked in [false, true] {
-        check_sunny_route(&cooked, forms, refs, data, blocked);
+        check_sunny_route(&cooked, forms, refs, data, blocked, false);
     }
+}
+
+#[test]
+#[ignore = "requires NVV_COOKED pointing to the cooked game and navmesh"]
+fn sunny_fights_the_gecko_in_real_time() {
+    let cooked = PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked data"));
+    let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
+        fnv_snap::from_reader(std::fs::File::open(cooked.join("game.snap")).unwrap()).unwrap();
+    let forms = Box::leak(Box::new(forms));
+    let refs = Box::leak(Box::new(refs));
+    let data = Box::leak(Box::new(data));
+    check_sunny_route(&cooked, forms, refs, data, false, true);
 }
 
 fn check_sunny_route(
@@ -30,6 +42,7 @@ fn check_sunny_route(
     refs: &'static fnv_sim::RefTable,
     data: &'static fnv_game::GameData,
     blocked: bool,
+    live: bool,
 ) {
     let world = fnv_sim::World::new(forms, refs, Default::default());
     let cfg = fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, package_interval: Some(10.0), quest_scripts_per_frame: Some(16), ..Default::default() };
@@ -113,6 +126,10 @@ fn check_sunny_route(
     assert!(fnv_ai::goal::dist(feet, lookout.pos) < 128.0, "Sunny must reach the lookout: {feet:?}");
 
     let foe = refs.by_edid("VCG02Gecko1REF").unwrap();
+    if live {
+        live_fight(cooked, &mut game, &mut ai, sunny, foe);
+        return;
+    }
     let den = refs.get(foe).unwrap();
     let pos = den.pos;
     let close = [pos[0], pos[1] + 175.0, pos[2]];
@@ -243,3 +260,9 @@ fn check_sunny_route(
 
 #[path = "../../../src/npcsense.rs"]
 mod npcsense;
+#[path = "../../../src/hitrules.rs"]
+#[allow(dead_code)]
+mod hitrules;
+#[path = "fight/live.rs"]
+mod live;
+use live::live_fight;

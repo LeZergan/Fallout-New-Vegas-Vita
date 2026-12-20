@@ -31,3 +31,8 @@ fnv-save = { path = "../../../nvforever/crates/fnv-save" }
 nvv-fos = { path = "../nvv-fos" }
 nvv-game = { path = "../nvv-game" }
 glam = "0.30"
+
+[dev-dependencies]
+# The fight's host test (tests/fight/live.rs): the actors without a renderer, the hit rules.
+nvv-render = { path = "../nvv-render" }
+serde = "1"

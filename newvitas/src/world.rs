@@ -5917,6 +5917,8 @@ impl World {
                 self.combat.cones.remove(&id);
             }
             self.combat.delay_mult.insert(id, self.game.semi_auto_delay_mult(id));
+            // Its combat style goes with it whoever it fights, not only against the player.
+            self.npc_combat_style(id, gun);
             if let Some(a) = &self.actors {
                 let mut a = a.borrow_mut();
                 if let Some(armed) = gun.and_then(|w| self.combat.arms.guns.get(&w)) {
@@ -17318,6 +17320,22 @@ impl World {
         }
     }
 
+    /// The combat style a fighter keeps whoever its target is: its tactics (range, dodges,
+    /// cover) if it can walk, and its melee timing and block (`Striker`), each made once.
+    /// CombatController::CombatController (@fnv 0x0097d3a0, decomp fallout/ai/combat/
+    /// combatmanager.cpp) is made for every attacker, and UpdateCurrentCombatStyle (@fnv
+    /// 0x0097f3f0, fallout/ai/combatcontroller.cpp) reads the style from the attacker, not
+    /// from its target. Before, an NPC fighting another NPC (Sunny Smiles and the geckos)
+    /// fought with neither: no range band, cover or melee decisions.
+    fn npc_combat_style(&mut self, r: u32, weapon: Option<u32>) {
+        if !self.combat.tactics.contains_key(&r) && self.gai.as_ref().is_some_and(|g| !g.cannot_walk.contains(&r)) {
+            self.combat.tactics.insert(r, nvv_game::tactics::Fighter::new(self.game.combat_tactics(r)));
+        }
+        if !self.combat.strikers.contains_key(&r) {
+            self.combat.strikers.insert(r, nvv_game::tactics::Striker::new(self.game.melee_style(r, weapon)));
+        }
+    }
+
     /// NPC `r` (actor `i`, `distance` from the player) fights the player: the weapon it
     /// takes up (a throw within its range, else the one it holds), or its natural attack.
     fn npc_takes_up_fight(&mut self, r: u32, i: usize, name: &str, distance: f32) {
@@ -17326,11 +17344,8 @@ impl World {
                 let mult = self.game.semi_auto_delay_mult(r);
                 self.combat.delay_mult.insert(r, mult);
             }
-            // Who can walk keeps its range, dodges and takes cover as its combat style says.
-            if !self.combat.tactics.contains_key(&r) && self.gai.as_ref().is_some_and(|g| !g.cannot_walk.contains(&r)) {
-                self.combat.tactics.insert(r, nvv_game::tactics::Fighter::new(self.game.combat_tactics(r)));
-            }
             if self.combat.committed_weapon(r).is_some() {
+                self.npc_combat_style(r, self.combat.committed_weapon(r));
                 return;
             }
             let (held, explosive) = self.game.npc_gear(r, (550.0..=1500.0).contains(&distance));
@@ -17351,9 +17366,7 @@ impl World {
                     self.combat.cones.remove(&r);
                 }
             }
-            if !self.combat.strikers.contains_key(&r) {
-                self.combat.strikers.insert(r, nvv_game::tactics::Striker::new(self.game.melee_style(r, gun)));
-            }
+            self.npc_combat_style(r, gun);
             let was = self.combat.arms.hostile.get(&r).copied();
             self.combat.peaceful.remove(&r);
             if let Some(a) = &self.actors {

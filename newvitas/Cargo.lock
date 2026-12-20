@@ -1667,7 +1667,9 @@ dependencies = [
  "nvv-cooked",
  "nvv-fos",
  "nvv-game",
+ "nvv-render",
  "rand_core",
+ "serde",
  "serde_json",
  "swash",
 ]

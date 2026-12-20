@@ -53,6 +53,7 @@ mod input;
 mod intro;
 mod ime;
 mod gfx;
+mod hitrules;
 mod jobs;
 #[macro_use]
 mod log;

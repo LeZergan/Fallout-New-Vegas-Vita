@@ -139,3 +139,173 @@ pub fn sense_fighters(
         }
     }
 }
+
+/// The player's eye height above the feet (game units), for its chest in detection.
+pub const PLAYER_EYE: f32 = 118.0;
+
+/// The first half of a detection round: each of `people` measures the player
+/// (`Game::detect`, NVForever's detection with light, movement, sneaking, sight and the
+/// shot's sound) and weighs it as a threat; their bands (0 hidden, 1 noticed, 2 detected)
+/// go to `bands`, changes to `log`. `probe(k)` marks where the time went
+/// (`gamecombat::DETECT_PARTS`).
+pub fn measure_player(g: &mut fnv_game::Game<'_>, me: &PlayerSense, people: &[Seen], bands: &mut Vec<(u32, u8)>, log: &mut Vec<String>, probe: &mut dyn FnMut(usize)) {
+    use fnv_game::detection::{Band, Settings, Situation};
+    let player = FormId::PLAYER_REF;
+    // How the player moves, for IsSneaking, IsMoving and the round.
+    g.set_motion(player, fnv_game::functions::senses::Motion {
+        moving: me.moving, running: me.running, sneaking: me.sneaking, run_mode: !me.sneaking,
+        swimming: me.swimming, in_air: me.in_air, ..Default::default()
+    });
+    let settings = Settings::read(g);
+    g.detection.measures_player = true;
+    g.begin_detection_round();
+    let chest = [me.feet[0], me.feet[1], me.feet[2] + PLAYER_EYE * 0.75];
+    probe(0);
+    for p in people {
+        let id = FormId(p.id);
+        if g.is_dead(id) || g.ai_off(id) {
+            continue;
+        }
+        let d = ((p.feet[0] - me.feet[0]).powi(2) + (p.feet[1] - me.feet[1]).powi(2) + (p.feet[2] - me.feet[2]).powi(2)).sqrt();
+        let aware = g.awareness.get(id);
+        let alert = aware.is_some_and(|a| a.state.in_combat());
+        let busy = aware.is_some_and(|a| a.state == fnv_game::awareness::State::Combat && !a.targets.contains_key(&player));
+        let clear = p.clear;
+        let sit = Situation {
+            distance: d as f64,
+            exterior: me.exterior,
+            line_of_sight: clear,
+            in_view: fnv_game::sight::in_view(p.eyes, p.facing, chest),
+            light: me.light,
+            moving: me.moving,
+            running: me.running,
+            sneaking: me.sneaking,
+            action_sound: me.shot,
+            sound_cover: 0.0,
+            detector_alert: alert,
+            detector_asleep: g.asleep(id),
+            in_combat_with_someone_else: busy,
+            camera_sight: None,
+        };
+        probe(0);
+        let (det, before) = g.detect(&settings, id, player, &sit);
+        probe(1);
+        g.observe_threat(id, player, &det, me.feet);
+        probe(2);
+        let band = match det.band {
+            Band::Hidden => 0,
+            Band::Noticed => 1,
+            Band::Detected => 2,
+        };
+        if before.is_some_and(|b| b != det.band) {
+            log.push(format!(
+                "Detection: {} has the player {} ({:.0}: sight {}, light {:.0}, sound {:.1}, visual {:.1}, sneak {:.0})",
+                g.data.name(id),
+                det.band.name(),
+                det.value,
+                if clear && sit.in_view { "yes" } else if clear { "out of view" } else { "blocked" },
+                me.light,
+                det.sound,
+                det.visual,
+                det.target_skill
+            ));
+        }
+        bands.push((p.id, band));
+    }
+    // The NPC pairs immediately following use the same faction cache.
+    probe(0);
+}
+
+/// The end of a detection round: who was not measured is lost, crimes and hostility are
+/// settled, hits (victim, attacker, where) make their victims turn and fight, allies take up
+/// fights and comrades are alarmed. Back: who of `people` now fights the player, and
+/// whether each flees from it (`hitrules::flees_now`). `probe(k)` as [`measure_player`].
+pub fn settle_round(
+    cd: Option<&crate::hitrules::CombatData>,
+    g: &mut fnv_game::Game<'static>,
+    people: &[Seen],
+    hits: &[(u32, u32, [f32; 3])],
+    checks: &mut crate::hitrules::FleeChecks,
+    log: &mut Vec<String>,
+    probe: &mut dyn FnMut(usize),
+) -> Vec<(u32, bool)> {
+    let player = FormId::PLAYER_REF;
+    g.detection.measures_player = true;
+    g.begin_detection_round();
+    g.detection.forget_older_than(g.time - 1.0);
+    let drawn: std::collections::BTreeSet<FormId> = people.iter().map(|p| FormId(p.id)).chain([player]).collect();
+    g.lose_unmeasured(&drawn);
+    probe(3);
+    g.crime_tick();
+    g.end_detection_hostility();
+    probe(4);
+    for &(v, by, _) in hits {
+        let (v, by) = (FormId(v), FormId(by));
+        if g.is_dead(v) {
+            continue;
+        }
+        if g.attacked_by(v, by) {
+            log.push(format!("Hit reaction: {} turns on {} (attacked)", g.data.name(v), g.data.name(by)));
+        }
+    }
+    for &(v, by, at) in hits {
+        let (v, by) = (FormId(v), FormId(by));
+        if g.is_dead(v) {
+            continue;
+        }
+        g.hurt_by(v, by, at);
+        if g.would_attack(v, by) && !g.awareness.state(v).in_combat() {
+            g.start_combat(v, by);
+        }
+    }
+    probe(5);
+    let allies = g.call_allies();
+    probe(6);
+    g.settle_awareness();
+    probe(7);
+    let map: std::collections::BTreeMap<FormId, [f32; 3]> = people.iter().map(|p| (FormId(p.id), p.feet)).collect();
+    let alarmed = g.raise_alarms(&map);
+    g.end_detection_round();
+    probe(8);
+    for c in g.awareness.take_changes() {
+        if c.about == Some(player) || c.to == fnv_game::awareness::State::Combat {
+            log.push(format!("Awareness: {} {} -> {}{}", g.data.name(c.actor), c.from.name(), c.to.name(), c.about.map(|a| format!(" about {}", g.data.name(a))).unwrap_or_default()));
+        }
+    }
+    if allies > 0 || alarmed > 0 {
+        log.push(format!("Detection: {allies} allies take up the fight, {alarmed} comrades alarmed"));
+    }
+    let player_at = g.world.peek(player).map(|s| s.pos);
+    // A confidence modifier belongs to this fight only. CombatState_CheckShouldFlee
+    // (decomp src/staging/blk_009a0000_od.cpp @fnv 0x009a1380) requires
+    // a target and compares the actor's own modified confidence.
+    checks.retain(|&r, _| g.combat_target_of(FormId(r)) == Some(player));
+    let mut out = Vec::new();
+    for p in people {
+        let id = FormId(p.id);
+        if g.is_dead(id) || g.ai_off(id) {
+            continue;
+        }
+        // Being on a target list does not mean the actor picked the player.
+        if g.combat_target_of(id) != Some(player) {
+            continue;
+        }
+        // Respect the rules engine's active flight, including ForceFlee.
+        // A stale renderer flag cannot turn a new encounter into a rout.
+        let flees = if let Some(f) = g.awareness.tactics.flights.get(&id) {
+            if f.from != player {
+                continue;
+            }
+            true
+        } else if crate::hitrules::flees_now(cd, g, id, checks, log) {
+            let Some(at) = player_at else { continue };
+            g.start_flight(id, player, at);
+            true
+        } else {
+            false
+        };
+        out.push((p.id, flees));
+    }
+    probe(9);
+    out
+}
