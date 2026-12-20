@@ -292,29 +292,147 @@ const LEAD_MARGIN: f32 = 48.0;
 /// The share of a trigger radius a target is walked to within [our choice].
 const LEAD_INSIDE_RADIUS: f32 = 0.75;
 
-/// How much of an actor is tested against a trigger location's volume: its feet, its
-/// middle and its head, this far apart [our choice; the game tests the actor's
-/// collision object against trigger volumes, docs/spec-notes/level-design.md §11.2].
+/// Standing collision capsule radius & height matching `fnv_phys::character::CharacterParams::default()`
+/// and `nvf_play::script_trigger`, so Dialogue/Ambush trigger boxes agree with OnTrigger
+/// capsule overlap at box/sphere boundaries (avoids freezing player controls outside a
+/// trigger box that AI considers unentered).
+const ACTOR_CAPSULE_RADIUS: f32 = 22.0;
+const ACTOR_CAPSULE_HEIGHT: f32 = 128.9;
+
+/// Height steps when checking a point-only trigger fallback without an actor capsule.
 const BODY_STEP: f32 = 64.0;
 
-/// Whether a point is inside the volume a reference carries (REFR XPRM), where the
-/// reference is now.
-fn in_volume(game: &Game, reference: FormId, p: [f32; 3]) -> bool {
-    let Some(placed) = game.world.placed.get(reference) else { return false };
-    let Some(prim) = placed.primitive else { return false };
-    let (pos, rot) = match game.world.peek(reference) {
-        Some(s) => (s.pos, s.rot),
-        None => (placed.pos, placed.rot),
-    };
-    // world = pos + R·local·scale, R row-major (`fnv_world::transform::ref_rotation`).
-    let r = fnv_world::transform::ref_rotation(rot);
-    let scale = placed.scale.filter(|s| *s > 0.0).unwrap_or(1.0);
-    let d = [p[0] - pos[0], p[1] - pos[1], p[2] - pos[2]];
-    let local = [0, 1, 2].map(|i| (r[i] * d[0] + r[3 + i] * d[1] + r[6 + i] * d[2]) / scale);
-    if prim.sphere {
-        local.iter().map(|v| v * v).sum::<f32>() <= prim.bounds[0] * prim.bounds[0]
-    } else {
-        (0..3).all(|i| local[i].abs() <= prim.bounds[i])
+/// Primitive volume carried by `reference` (script `AddPrimitive`/`SetPrimitiveBound` override
+/// via `Game::script_primitive`, which excludes shape 3 collision planes, else `REFR XPRM`).
+/// Returns `(is_sphere, half_extents_or_radius)`.
+fn trigger_primitive(game: &Game, reference: FormId) -> Option<(bool, [f32; 3])> {
+    if let Some((sphere, bounds)) = game.script_primitive(reference) {
+        return Some((sphere, bounds.map(f32::abs)));
+    }
+    let prim = game.world.placed.get(reference)?.primitive?;
+    Some((prim.sphere, prim.bounds.map(f32::abs)))
+}
+
+/// Shared by the host script listener and package queries. The original checks listener
+/// membership in fallout_shared/packagelocation.cpp PackageLocation::IsRefAtLocationTrigger
+/// @fnv 0x0067f220. Capsule approximation adapted from NVForever db78d0aac.
+pub struct TriggerVolume {
+    pos: [f32; 3],
+    rot_m: [f32; 9],
+    scale: f32,
+    sphere: bool,
+    bounds: [f32; 3],
+}
+
+impl TriggerVolume {
+    /// Prefer the live transform and bounds over baked trigger data.
+    pub fn from_reference(game: &Game, reference: FormId) -> Option<Self> {
+        let placed = game.world.placed.get(reference)?;
+        let (sphere, bounds) = trigger_primitive(game, reference)?;
+        let (pos, rot) = game.world.peek(reference).map_or((placed.pos, placed.rot), |s| (s.pos, s.rot));
+        let scale = fnv_game::functions::scale_of(game, reference) as f32;
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        Some(Self { pos, rot_m: fnv_world::transform::ref_rotation(rot), scale, sphere, bounds })
+    }
+
+    /// Fallback for mesh triggers without an XPRM.
+    pub fn baked_box(pos: [f32; 3], yaw: f32, bounds: [f32; 3]) -> Self {
+        Self { pos, rot_m: fnv_world::transform::ref_rotation([0.0, 0.0, yaw]), scale: 1.0, sphere: false, bounds }
+    }
+
+    pub fn overlaps_actor(&self, game: &Game, actor: FormId, feet: [f32; 3]) -> bool {
+        if actor == FormId::PLAYER_REF {
+            if let Some([r, h]) = game.player.live_capsule {
+                return self.overlaps(feet, r, h);
+            }
+        }
+        let k = (fnv_game::functions::scale_of(game, actor) as f32).max(0.0);
+        self.overlaps(feet, ACTOR_CAPSULE_RADIUS * k, ACTOR_CAPSULE_HEIGHT * k)
+    }
+
+    fn overlaps(&self, feet: [f32; 3], radius: f32, height: f32) -> bool {
+        let Self { pos, rot_m, scale, sphere, bounds } = *self;
+        let to_local = |p: [f32; 3]| -> [f32; 3] {
+            let d = [p[0] - pos[0], p[1] - pos[1], p[2] - pos[2]];
+            [0, 1, 2].map(|i| (rot_m[i] * d[0] + rot_m[3 + i] * d[1] + rot_m[6 + i] * d[2]) / scale)
+        };
+        let cap_r = radius.max(0.0);
+        let (lo, hi) = if height > 2.0 * cap_r { (cap_r, height - cap_r) } else { (height * 0.5, height * 0.5) };
+        let a = to_local([feet[0], feet[1], feet[2] + lo]);
+        let b = to_local([feet[0], feet[1], feet[2] + hi]);
+        let r = cap_r / scale;
+        let at = |t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+        if sphere {
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let len2: f32 = ab.iter().map(|v| v * v).sum();
+            let t = if len2 > 0.0 { (-(a[0] * ab[0] + a[1] * ab[1] + a[2] * ab[2]) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            let p = at(t);
+            let d2: f32 = p.iter().map(|v| v * v).sum();
+            let reach = bounds[0] + r;
+            d2 <= reach * reach
+        } else if a[0] == b[0] && a[1] == b[1] {
+            // Upright boxes (including yaw) need only the gap on each axis.
+            let x = (a[0].abs() - bounds[0]).max(0.0);
+            let y = (a[1].abs() - bounds[1]).max(0.0);
+            let z = (a[2].min(b[2]) - bounds[2]).max(-a[2].max(b[2]) - bounds[2]).max(0.0);
+            x * x + y * y + z * z <= r * r
+        } else {
+            // Reject disjoint projected intervals before searching a tilted box.
+            if (0..3).any(|i| a[i].min(b[i]) > bounds[i] + r || a[i].max(b[i]) < -bounds[i] - r) {
+                return false;
+            }
+            let dist2 = |t: f32| -> f32 {
+                let p = at(t);
+                (0..3).map(|i| (p[i].abs() - bounds[i]).max(0.0)).map(|v| v * v).sum()
+            };
+            const GOLDEN: f32 = 0.618_034;
+            let (mut lo_t, mut hi_t) = (0.0f32, 1.0f32);
+            let (mut x1, mut x2) = (hi_t - GOLDEN * (hi_t - lo_t), lo_t + GOLDEN * (hi_t - lo_t));
+            let (mut f1, mut f2) = (dist2(x1), dist2(x2));
+            for _ in 0..40 {
+                if f1 <= f2 {
+                    hi_t = x2;
+                    (x2, f2) = (x1, f1);
+                    x1 = hi_t - GOLDEN * (hi_t - lo_t);
+                    f1 = dist2(x1);
+                } else {
+                    lo_t = x1;
+                    (x1, f1) = (x2, f2);
+                    x2 = lo_t + GOLDEN * (hi_t - lo_t);
+                    f2 = dist2(x2);
+                }
+            }
+            dist2(0.5 * (lo_t + hi_t)) <= r * r
+        }
+    }
+}
+
+#[cfg(test)]
+mod contact_tests {
+    use super::*;
+
+    #[test]
+    fn trigger_box_tests_the_rounded_edge_and_both_caps() {
+        let volume = TriggerVolume::baked_box([0.0; 3], 0.0, [40.0, 60.0, 10.0]);
+        let touches = |feet| volume.overlaps(feet, 20.0, 128.0);
+        assert!(touches([60.0, 0.0, -40.0]));
+        assert!(!touches([60.1, 0.0, -40.0]));
+        assert!(!touches([55.0, 75.0, -40.0]));
+        assert!(touches([0.0, 0.0, -138.0]));
+        assert!(!touches([0.0, 0.0, -138.1]));
+        assert!(touches([0.0, 0.0, 10.0]));
+        assert!(!touches([0.0, 0.0, 10.1]));
+    }
+
+    #[test]
+    fn trigger_rotations_and_scale_keep_the_long_axis() {
+        let mut volume = TriggerVolume::baked_box([0.0; 3], std::f32::consts::FRAC_PI_2, [100.0, 5.0, 5.0]);
+        volume.scale = 2.0;
+        assert!(volume.overlaps([0.0, 215.0, -50.0], 20.0, 128.0));
+        assert!(!volume.overlaps([40.0, 0.0, -50.0], 20.0, 128.0));
+        volume.rot_m = fnv_world::transform::ref_rotation([0.0, std::f32::consts::FRAC_PI_4, 0.0]);
+        assert!(volume.overlaps([75.0, 0.0, -100.0], 20.0, 200.0));
+        assert!(!volume.overlaps([75.0, 0.0, -20.0], 20.0, 40.0));
     }
 }
 
@@ -322,13 +440,33 @@ impl Trigger {
     /// Whether the target, standing at `target`, is in the trigger location of an
     /// actor standing at `feet`. Without a trigger location this always holds.
     pub fn holds(&self, game: &Game, feet: Place, target: Place) -> bool {
+        self.holds_inner(game, feet, None, target)
+    }
+
+    /// Like [`Trigger::holds`], testing `target_id`'s scaled collision capsule against
+    /// `XPRM` / `AddPrimitive` trigger volumes so AI trigger checks agree with script
+    /// `OnTrigger` volume checks.
+    pub fn holds_actor(&self, game: &Game, feet: Place, target_id: FormId, target: Place) -> bool {
+        self.holds_inner(game, feet, Some(target_id), target)
+    }
+
+    fn holds_inner(&self, game: &Game, feet: Place, target_id: Option<FormId>, target: Place) -> bool {
         let near = |place: Place, radius: f32| place.space == target.space && radius > 0.0 && dist(place.pos, target.pos) <= radius;
         match self {
             Trigger::None => true,
             Trigger::NearReference { reference, radius } => {
                 let Some(place) = place_of_ref(game, *reference) else { return false };
-                let body = |i: usize| [target.pos[0], target.pos[1], target.pos[2] + BODY_STEP * i as f32];
-                near(place, *radius) || place.space == target.space && (0..3).any(|i| in_volume(game, *reference, body(i)))
+                if near(place, *radius) {
+                    return true;
+                }
+                if place.space != target.space {
+                    return false;
+                }
+                let Some(volume) = TriggerVolume::from_reference(game, *reference) else { return false };
+                match target_id {
+                    Some(id) => volume.overlaps_actor(game, id, target.pos),
+                    None => (0..3).any(|i| volume.overlaps([target.pos[0], target.pos[1], target.pos[2] + BODY_STEP * i as f32], 0.0, 0.0)),
+                }
             }
             Trigger::Near { place, radius } => near(*place, *radius),
             Trigger::NearActor { radius } => near(feet, *radius),
@@ -359,23 +497,20 @@ impl Trigger {
                 if place.space != target.space {
                     return None;
                 }
-                match game.world.placed.get(*reference).and_then(|p| p.primitive.map(|prim| (p, prim))) {
-                    Some((placed, prim)) if !prim.sphere => {
-                        let (pos, rot) = game.world.peek(*reference).map_or((placed.pos, placed.rot), |s| (s.pos, s.rot));
-                        let r = fnv_world::transform::ref_rotation(rot);
-                        let scale = placed.scale.filter(|s| *s > 0.0).unwrap_or(1.0);
+                match TriggerVolume::from_reference(game, *reference) {
+                    Some(TriggerVolume { pos, rot_m: r, scale, sphere: false, bounds }) => {
                         let d = [target.pos[0] - pos[0], target.pos[1] - pos[1], target.pos[2] - pos[2]];
                         let mut local = [0, 1, 2].map(|i| (r[i] * d[0] + r[3 + i] * d[1] + r[6 + i] * d[2]) / scale);
                         // x and y into the box, a margin inside its sides; the height kept.
                         for (i, l) in local.iter_mut().enumerate().take(2) {
-                            let half = prim.bounds[i];
+                            let half = bounds[i];
                             let keep = (half - LEAD_MARGIN.min(half / 2.0)).max(0.0);
                             *l = l.clamp(-keep, keep);
                         }
                         let w = [0, 1, 2].map(|i| (r[3 * i] * local[0] + r[3 * i + 1] * local[1] + r[3 * i + 2] * local[2]) * scale);
                         Some([pos[0] + w[0], pos[1] + w[1], target.pos[2]])
                     }
-                    Some((_, prim)) => toward(place, prim.bounds[0]),
+                    Some(volume) => toward(place, volume.bounds[0] * volume.scale),
                     None => toward(place, *radius),
                 }
             }
@@ -390,7 +525,7 @@ impl Trigger {
     pub fn has_room(&self, game: &Game) -> bool {
         match self {
             Trigger::None | Trigger::Never => false,
-            Trigger::NearReference { reference, radius } => *radius > 0.0 || game.world.placed.get(*reference).is_some_and(|p| p.primitive.is_some()),
+            Trigger::NearReference { reference, radius } => *radius > 0.0 || trigger_primitive(game, *reference).is_some(),
             Trigger::Near { radius, .. } | Trigger::NearActor { radius } => *radius > 0.0,
             Trigger::InCell(_) => true,
         }

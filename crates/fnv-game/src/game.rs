@@ -964,6 +964,9 @@ mod table_release_tests {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlayerState {
+    /// NVForever db78d0aac. Physics collider for AI trigger checks only.
+    #[serde(skip)]
+    pub live_capsule: Option<[f32; 2]>,
     pub xp: f64,
     /// AutoDisplayObjectives: the active quest's objectives show on their own
     /// (`functions::ui::auto_display_objectives`).
@@ -8992,9 +8995,17 @@ impl<'a> Game<'a> {
                     .iter_mut()
                     .find(|x| !x.permanent && x.target == target && x.source == source && x.index == index);
                 if let Some(x) = active {
+                    // fallout/magic/scripteffect.cpp ScriptEffect::Finish @fnv 0x00827b20
+                    // runs the finish block. Repeat-hit timing follows NVForever ca84880c6.
+                    let before = x.duration;
                     if mods.hit {
-                        // A hit's effect starts its time again (hit-effects.md §2).
-                        x.duration = x.duration.max(x.elapsed + seconds);
+                        // A hit's effect starts its time again, but a Script effect keeps
+                        // its own: its Finish (the Repellent Stick's head explosion) comes
+                        // its duration after the hit that started it, however often the
+                        // target is hit again (#9071; hit-effects.md §2).
+                        if x.script.is_none() {
+                            x.duration = x.duration.max(x.elapsed + seconds);
+                        }
                     } else {
                         x.duration += seconds;
                     }
@@ -9003,7 +9014,9 @@ impl<'a> Game<'a> {
                         x.usage += e.magnitude as f64;
                     }
                     let (id, duration, change) = (x.id, x.duration, x.change);
-                    self.emit(EventKind::EffectExtended { id, target, source, duration });
+                    if duration != before {
+                        self.emit(EventKind::EffectExtended { id, target, source, duration });
+                    }
                     started.push(crate::aid::Applied { id, effect: e.effect, change, duration, extended: true, inactive: false });
                     continue;
                 }

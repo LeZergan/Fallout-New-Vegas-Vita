@@ -1742,6 +1742,26 @@ impl Game<'_> {
         shared.any(|f| self.faction_names_reactions(f)) || (any_shared && (!fa.fights || !fb.fights))
     }
 
+    /// Actor::GetActorAggression @fnv 0x008bea10 (fallout/ai/actor.cpp)
+    /// consults cached process values. NVForever 0c532dbfa invalidates
+    /// the round cache when a script changes the actor value.
+    /// [design] A live AV write can supersede the snapshot between pairs.
+    /// Both sides of a pair, including teammate checks, can consult aggression.
+    pub(crate) fn invalidate_aggression(&mut self, actor: FormId, code: u16) {
+        if code != AGGRESSION {
+            return;
+        }
+        if let Some(round) = self.detection_round.as_mut() {
+            if round.aggression.remove(&actor).is_none() {
+                return;
+            }
+            if let Some(answers) = round.hostile.as_mut() {
+                answers.clear();
+            }
+            self.aggression_kept(actor);
+        }
+    }
+
     /// `actor`'s Aggression, kept for the rest of a detection round's hostility
     /// (`detection::Round::aggression`).
     fn aggression_kept(&mut self, actor: FormId) -> i64 {

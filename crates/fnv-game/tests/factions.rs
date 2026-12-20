@@ -2689,6 +2689,24 @@ fn hostility_text_names_every_grudge_kind_and_neutral_aggression() {
     assert!(aggro_text.contains("stayed inside its aggro radius"), "{aggro_text}");
 }
 
+#[test]
+fn scripted_aggression_replaces_cached_hostility_in_the_same_round() {
+    const SET_AV: u16 = 0x100F;
+    let f = fixture();
+    let mut g = game(&f);
+    let (leader, member) = (FormId(LEADER_REF), FormId(MEMBER_REF));
+    g.forms.faction_reactions.entry(FormId(RAIDERS)).or_default().insert(FormId(RAIDERS), 2);
+    g.begin_detection_round();
+    g.prepare_round_hostility(&[leader, member]);
+    for (value, hostile) in [(3.0, true), (0.0, false), (3.0, true)] {
+        call(&mut g, SET_AV, LEADER_REF, &[ArgValue::Enum(av::AGGRESSION), ArgValue::Value(Value::Num(value))]);
+        assert_eq!(g.round_hostility(leader, member), Some(hostile));
+        assert_eq!(g.would_attack(leader, member), hostile);
+        g.keep_round_hostility([((leader, member), hostile)]);
+    }
+    g.end_detection_round();
+}
+
 /// #5553 (docs/spec-notes/npc-behaviour-compare.md §16.7): a Frenzied actor
 /// (Aggression 3) attacks members of its own faction, forms no combat groups,
 /// sends/takes no ally alarms, and fellow faction members fight back when hit.

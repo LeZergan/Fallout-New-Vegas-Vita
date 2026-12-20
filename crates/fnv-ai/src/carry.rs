@@ -2240,7 +2240,7 @@ impl Ai {
         let near = away <= talk.distance.max(self.cfg.arrive);
         match phase {
             Talking::Waiting => {
-                let triggered = talk.trigger.holds(game, feet, target);
+                let triggered = talk.trigger.holds_actor(game, feet, talk.target, target);
                 // Case 2: a trigger location and a wait location without a radius.
                 let on_the_spot = talk.trigger != goal::Trigger::None && talk.wait_radius == 0.0;
                 // With "Do Not Control Target Movement" off the target "will walk
@@ -2315,7 +2315,7 @@ impl Ai {
             return;
         }
         match phase {
-            Talking::Waiting if talk.trigger.holds(game, feet, target) => self.approach(game, nav, actor, package, &talk, target, true),
+            Talking::Waiting if talk.trigger.holds_actor(game, feet, talk.target, target) => self.approach(game, nav, actor, package, &talk, target, true),
             Talking::Approaching { to, .. } if !travelling => {
                 let moved = to.space != target.space || goal::dist(to.pos, target.pos) > REPLAN_DISTANCE;
                 if moved {
@@ -3793,6 +3793,7 @@ impl Ai {
                 a.activity = Activity::There;
                 a.wait_until = Some(game.time + seconds as f64);
                 self.log(game, actor, AiEvent::PatrolWait { patrol_point: point, seconds });
+                self.face_patrol_marker(game, actor, point);
                 // A patrol point that is furniture is used for the idle time
                 // [observed: Gomorrah's courtesans (vGOMVarProstitutes, the template's
                 // DefaultPatrolCasual to "Near linked reference") are linked to
@@ -3809,6 +3810,16 @@ impl Ai {
         self.agents.get_mut(&actor).expect("listed").activity = Activity::There;
         reached(game, actor);
         self.settle(game, actor);
+    }
+
+    // fallout/ai/lowprocess.cpp LowProcess::ProcessPatrolStartAtRefBehavior
+    // @fnv 0x00912960 enters the at-reference state. Facing at stops follows
+    // NVForever 7990ab13e (#9092), not a turn at every passing waypoint.
+    fn face_patrol_marker(&mut self, game: &Game, actor: FormId, point: FormId) {
+        let Some(p) = game.world.placed.get(point).filter(|p| p.base == X_MARKER_HEADING) else { return };
+        let heading = game.world.peek(point).map_or(p.rot[2], |s| s.rot[2]);
+        self.agents.get_mut(&actor).expect("listed").face_to = Some(heading);
+        self.log(game, actor, AiEvent::ArrivalFacing { heading });
     }
 
     /// From the patrol point just reached (and waited at) to the next: along the chain;
@@ -3843,6 +3854,10 @@ impl Ai {
                 // point with an idle time is in use already (`arrived`).
                 if let Some(point) = route.points.get(at).map(|p| p.0).filter(|_| !on_point) {
                     self.use_patrol_furniture(game, actor, point);
+                    // A timed stop already turned on arrival.
+                    if !game.world.placed.get(point).and_then(|p| p.patrol_idle).is_some_and(|t| t > 0.0) {
+                        self.face_patrol_marker(game, actor, point);
+                    }
                 }
                 self.agents.get_mut(&actor).expect("listed").activity = Activity::There;
                 game.package_goal_met(actor);
