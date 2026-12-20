@@ -176,6 +176,69 @@ fn check_sunny_route(
         assert_eq!(game.combat_target_of(sunny), Some(foe));
     }
     assert!(!game.provocations.attacked.contains(&sunny));
+
+    // Feed the acquired pair and the real equipped gun into the same spread and
+    // cover trace as Combat::update. This checks trajectory, not the fire clock or damage.
+    let (weapon, condition) = game.held_weapon(sunny).unwrap();
+    let arms = nvv_game::arms::Arms::load(cooked);
+    let gun = arms.guns.get(&weapon.0).unwrap_or_else(|| panic!("missing NPC gun {weapon:?}"));
+    assert!(condition > 0.0 && gun.attack_clip.is_some() && gun.aim_clip.is_some());
+    let muzzle = glam::Vec3::from(people[1].eyes);
+    let target = glam::Vec3::from(people[0].feet);
+    assert!(muzzle.distance(target) < gun.range);
+    let body = nvv_game::combat::ShotBody::new(target, Some((15.0, people[0].eyes[2] - target.z)));
+    let mut landed = Vec::with_capacity(32);
+    for k in 1..=32 {
+        let (u, v) = ((k as f32 * 0.618).fract(), (k as f32 * 0.414).fract());
+        let trace = |visible| nvv_game::combat::shot_point(muzzle, body, gun.spread, u, v, &mut |_, _| visible);
+        assert!(trace(false).is_none());
+        if let Some(p) = trace(true) {
+            assert!(p.z >= target.z && p.z <= people[0].eyes[2]);
+            landed.push(p);
+        }
+    }
+    let hits = landed.len();
+    assert!(hits > 0, "no clear shot reached the gecko");
+    eprintln!("weapon {weapon:?}, spread {}, range {}, {hits}/32 clear traces, 0 blocked", gun.spread, gun.range);
+
+    // Component boundary. Feed only successful traces to the rules engine at
+    // the cooked weapon's base damage. This isolates attribution, death and
+    // disengagement from animation timing, armour and the full damage formula.
+    let mut combat = nvv_game::combat::Combat::new();
+    combat.rivals.insert(sunny.0, (0, Some(weapon.0)));
+    combat.rivals.insert(foe.0, (1, None));
+    let mut deaths = 0;
+    for point in landed {
+        if game.combat_target_of(sunny) != Some(foe) || game.is_dead(foe) {
+            break;
+        }
+        let event = nvv_game::combat::NpcHit {
+            attacker: 1, target: 0, trace: Some((muzzle, point)), weapon: Some(weapon.0),
+            shot: true, raw: gun.damage, power: false,
+        };
+        let damage = f64::from(event.raw);
+        let hit = game.hit(foe, damage, fnv_game::combat::HitInfo {
+            attacker: Some(sunny), weapon: Some(weapon), location: 0,
+            base_weapon_damage: damage, ..Default::default()
+        });
+        eprintln!("Sunny -> gecko dealt {}, remaining {}, died {}", hit.dealt, hit.health, hit.died);
+        assert!(hit.dealt > 0.0);
+        if let Some((victim, by, _)) = event.reaction(foe.0, sunny.0, close.into(), hit.died) {
+            game.attacked_by(FormId(victim), FormId(by));
+        }
+        if hit.died {
+            combat.release_rivals(foe.0, event.target);
+            deaths += 1;
+        }
+        game.frames((gun.delay * 30.0).ceil().clamp(1.0, 300.0) as u64);
+    }
+    assert_eq!(deaths, 1);
+    assert!(game.is_dead(foe));
+    assert!(!combat.fighting(sunny.0) && !combat.fighting(foe.0));
+    let last = game.extra[&foe].last_hit.unwrap();
+    assert_eq!((last.attacker, last.weapon), (Some(sunny), Some(weapon)));
+    game.settle_awareness();
+    assert_ne!(game.combat_target_of(sunny), Some(foe));
 }
 
 #[path = "../../../src/npcsense.rs"]

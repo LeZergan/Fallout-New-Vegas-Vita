@@ -64,9 +64,7 @@ fn adjusted_footing(body: Body, step: Vec2, nav: Option<&NavWorld>, ground: &dyn
 /// The turn rate (radians a second) from which a standing person plays its turn clip.
 const TURN_SHOWN: f32 = 0.6;
 
-/// Where a gunman aims on its target, above the feet, and the pitch its up and down aim
-/// clips stand for [design: as the player's body, `nvv_render::thirdperson`].
-const CHEST_AT: f32 = 96.0;
+/// Pitch the up and down aim clips stand for.
 const AIM_PITCH_FULL: f32 = 1.0;
 
 /// Lays `tilt` (an aim clip, its time, its weight) over actor `i`'s pose, or takes the one
@@ -255,28 +253,55 @@ pub fn player_hit_condition(point: Vec3, feet: Vec3, yaw: f32) -> u16 {
     }
 }
 
+// fallout/ai/combat/combatprocedureattackranged.cpp GetTargetedPoint @fnv 0x009d1c90,
+// AimAtTarget @fnv 0x009d1de0 and Update @fnv 0x009d0a30 use a target point and
+// check the projectile path. Approximate a loaded rival by its scaled model dimensions.
+// Keep the player's existing cylinder and aim fraction, including for suppression.
+#[derive(Clone, Copy)]
+pub struct ShotBody {
+    feet: Vec3,
+    radius: f32,
+    height: f32,
+}
+
+impl ShotBody {
+    /// Use a rival’s scaled radius and height, or the player cylinder for None.
+    pub fn new(feet: Vec3, size: Option<(f32, f32)>) -> Self {
+        let (radius, height) = size.unwrap_or((BODY_RADIUS, BODY_HEIGHT));
+        Self { feet, radius, height }
+    }
+
+    fn aim(self) -> Vec3 {
+        self.feet + Vec3::Z * (self.height * 0.6)
+    }
+}
+
 /// Whether a shot from `muzzle` aimed at the chest of a body standing at `feet`, sent
 /// within a cone of `cone_deg` (half-angle) by the uniform numbers `u1`, `u2`, passes
 /// through that body.
 #[cfg(test)]
 fn shot_hits(muzzle: Vec3, feet: Vec3, cone_deg: f32, u1: f32, u2: f32) -> bool {
-    shot_point(muzzle, feet, cone_deg, u1, u2).is_some()
+    shot_point(muzzle, ShotBody::new(feet, None), cone_deg, u1, u2, &mut |_, _| true).is_some()
 }
 
 /// Where such a shot passes through the body (on its axis, for the part it strikes), or
 /// None when it misses.
-fn shot_point(muzzle: Vec3, feet: Vec3, cone_deg: f32, u1: f32, u2: f32) -> Option<Vec3> {
-    let chest = feet + Vec3::Z * (BODY_HEIGHT * 0.6);
+pub fn shot_point(muzzle: Vec3, body: ShotBody, cone_deg: f32, u1: f32, u2: f32, sight: &mut dyn FnMut(Vec3, Vec3) -> bool) -> Option<Vec3> {
+    let feet = body.feet;
+    let chest = body.aim();
     let aim = chest - muzzle;
     if aim.length_squared() < 1.0 {
-        return Some(chest);
+        return sight(muzzle, chest).then_some(chest);
     }
     let d = Vec3::from(fnv_combat::spread::spread_dir(aim.normalize().to_array(), cone_deg.max(0.0), u1, u2));
     // Where the line comes nearest the body's axis, horizontally.
     let (o, dh) = ((muzzle - feet).truncate(), d.truncate());
     let t = if dh.length_squared() < 1e-6 { aim.length() } else { (-o.dot(dh) / dh.length_squared()).max(0.0) };
     let p = muzzle + d * t;
-    ((p - feet).truncate().length() <= BODY_RADIUS && (feet.z..=feet.z + BODY_HEIGHT).contains(&p.z)).then_some(p)
+    // A clear centre line does not guarantee that the spread ray clears cover.
+    ((p - feet).truncate().length_squared() <= body.radius * body.radius
+        && (feet.z..=feet.z + body.height).contains(&p.z)
+        && sight(muzzle, p)).then_some(p)
 }
 
 fn walk_around(state: &mut ActorState, way: Vec2, dt: f32, speed: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, solid_clear: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
@@ -633,6 +658,24 @@ pub struct Events {
     pub npc_hits: Vec<NpcHit>,
 }
 
+/// fallout/ai/actor.cpp Actor::Kill @fnv 0x0089d900 and Actor::GetLastHitData
+/// @fnv 0x008a5270. A spawn owns at most one pending killing impact. Keep the
+/// actual shot direction when available, even if the player subsequently turns.
+#[derive(Default)]
+pub struct KillingImpacts(HashMap<usize, (usize, Vec3)>);
+
+impl KillingImpacts {
+    pub fn record(&mut self, victim: usize, killed: bool, bone: Option<usize>, direction: Vec3) {
+        if let (true, Some(bone)) = (killed, bone) {
+            self.0.entry(victim).or_insert((bone, direction));
+        }
+    }
+
+    pub fn take(&mut self, victim: usize) -> Option<(usize, Vec3)> {
+        self.0.remove(&victim)
+    }
+}
+
 /// An actor's blow on another actor (not the player).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NpcHit {
@@ -728,7 +771,7 @@ impl Combat {
         self.queued_parts.retain(|(_, hit)| hit.actor != i);
         self.target = self.target.filter(|&target| target != i);
         self.near_age = NEAR_EVERY + 1.0;
-        self.rivals.retain(|&id, (target, _)| id != r && *target != i);
+        self.release_rivals(r, i);
         self.peaceful.remove(&r);
         self.fleeing.remove(&r);
         self.player_fights.remove(&r);
@@ -743,6 +786,25 @@ impl Combat {
         self.npc_blocking.remove(&r);
         self.delay_mult.remove(&r);
         self.weapon_attacks.remove(&r);
+    }
+
+    /// fallout/ai/actor.cpp Actor::HandleHealthDamage @fnv 0x008be0a0 and
+    /// Actor::Kill @fnv 0x0089d900. Commit a confirmed death immediately,
+    /// without waiting for the background status scan to reach the victim.
+    pub fn apply_npc_damage(&mut self, victim: u32, slot: usize, state: &mut ActorState, health: f32, max: f32, died: bool) {
+        state.max_health = max.max(1.0);
+        state.health = health.max(0.0);
+        if died {
+            state.dead = true;
+            state.health = 0.0;
+            self.release_rivals(victim, slot);
+        }
+    }
+
+    /// Actor::GetCombatTarget @fnv 0x008a0360, fallout/ai/actor.cpp.
+    /// Drop both sides of the old pairing before the next package update.
+    pub fn release_rivals(&mut self, dead: u32, slot: usize) {
+        self.rivals.retain(|&id, (target, _)| id != dead && *target != slot);
     }
 
     /// fallout/ai/actor.cpp Actor::GetShouldAttackActor @fnv 0x008b06d0
@@ -1372,10 +1434,10 @@ impl Combat {
             self.weapon_attacks.remove(&form);
             actors.full_attack(i, None);
             let gun = gun.filter(|_| special.is_none());
+            let target = ShotBody::new(feet, gun.as_ref().and(rival).map(|(j, _)| actors.movement_body_size(j)));
             let s = &mut actors.states[i];
             let mut anim_dt = dt;
-            // A gunman stands and fires once in range and in sight (close by, always: a
-            // gunman next to the player shoots rather than bites).
+            // Check the gunman's line to the same point used for pitch and spread.
             let band = gun.as_ref().zip(self.tactics.get(&form)).and_then(|(g, f)| g.reach.band(&f.style));
             let fire_from = gun.as_ref().map(|g| match band {
                 // CombatProcedureAttackRanged::Update (@fnv 0x009d0a30): up to the weapon's
@@ -1388,7 +1450,7 @@ impl Combat {
                 _ if lost_for.is_some_and(|t| t >= SUPPRESS) => false,
                 // Close shots still require a clear line. Use the same
                 // condition for the player and another actor.
-                Some(d) if dist <= d || dist <= reach * 2.0 => sight(s.pos + Vec3::Z * GUNMAN_EYE, feet + Vec3::Z * CHEST_AT),
+                Some(d) if dist <= d || dist <= reach * 2.0 => sight(s.pos + Vec3::Z * GUNMAN_EYE, target.aim()),
                 _ => false,
             };
             // Its tactics: where it goes between its shots, and whether it holds them.
@@ -1431,7 +1493,7 @@ impl Combat {
                 // Aimed up or down at a target above or below it: the up or down aim laid
                 // over as far as it pitches (as the player's body, `thirdperson`).
                 let flat_d = (feet - s.pos).truncate().length().max(1.0);
-                let pitch = ((feet.z + CHEST_AT) - (s.pos.z + GUNMAN_EYE)).atan2(flat_d);
+                let pitch = (target.aim().z - (s.pos.z + GUNMAN_EYE)).atan2(flat_d);
                 let tilt = if pitch > 0.0 { &g.aim_up_clip } else { &g.aim_down_clip };
                 tilted_now.push(i);
                 set_tilt(&mut actors.idle_layer, &mut self.tilted, i, tilt.as_deref().filter(|_| pitch.abs() > 0.05).map(|c| (c, s.anim_t, (pitch.abs() / AIM_PITCH_FULL).min(1.0))));
@@ -1572,7 +1634,7 @@ impl Combat {
                         && match self.cones.get(&form).copied() {
                             Some(cone) => {
                                 let (u1, u2) = ((self.rng % 10_007) as f32 / 10_007.0, ((self.rng >> 20) % 10_009) as f32 / 10_009.0);
-                                struck = shot_point(muzzle, feet, cone, u1, u2);
+                                struck = shot_point(muzzle, target, cone, u1, u2, sight);
                                 struck.is_some()
                             }
                             None => (self.rng % 1000) as f32 / 1000.0 < crate::arms::hit_chance(g, dist),
@@ -1809,6 +1871,33 @@ mod attack_tests {
     }
 
     #[test]
+    fn only_a_killing_impact_reaches_the_next_fall() {
+        let mut pending = super::KillingImpacts::default();
+        pending.record(2, false, Some(11), Vec3::X);
+        assert!(pending.take(2).is_none());
+        pending.record(2, true, Some(6), -Vec3::Y);
+        pending.record(2, true, Some(1), Vec3::X);
+        assert_eq!(pending.take(2), Some((6, -Vec3::Y)));
+        assert!(pending.take(2).is_none());
+        pending.record(2, true, None, Vec3::X);
+        assert!(pending.take(2).is_none());
+    }
+
+    #[test]
+    fn death_releases_every_attacker_but_keeps_other_fights() {
+        let mut c = super::Combat::new();
+        c.rivals.extend([(11, (2, None)), (22, (1, None)), (33, (2, Some(99))), (44, (5, Some(100)))]);
+        let mut state = ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 20.0, max_health: 20.0, clip: Clip::Run, anim_t: 0.0, dead: false, fall: 0.0 };
+        c.apply_npc_damage(22, 2, &mut state, 1.0, 40.0, false);
+        assert_eq!((state.health, state.max_health, state.dead), (1.0, 40.0, false));
+        assert!(c.fighting(11) && c.fighting(22));
+        c.apply_npc_damage(22, 2, &mut state, 0.0, 40.0, true);
+        assert!(state.dead && state.health == 0.0);
+        assert!(!c.fighting(11) && !c.fighting(22) && !c.fighting(33));
+        assert_eq!(c.rivals.get(&44), Some(&(5, Some(100))));
+    }
+
+    #[test]
     fn surviving_hit_identifies_the_actual_attacker() {
         let mut h = NpcHit {trace:None, attacker:1, target:2, weapon:None, raw:8.0, shot:false, power:false};
         assert_eq!(h.reaction(67, 45, Vec3::X, false), Some((67,45,[1.,0.,0.])));
@@ -1862,6 +1951,23 @@ mod attack_tests {
         assert_eq!(detection_work(false, false, true, false, 0.0, 0.0), (false, false));
         assert_eq!(detection_work(false, true, false, false, 50.0, 0.0), (true, false));
         assert_eq!(detection_work(false, false, true, true, 0.0, 0.0), (true, true));
+    }
+
+    #[test]
+    fn small_target_and_spread_respect_cover() {
+        let muzzle = Vec3::Z * GUNMAN_EYE;
+        let feet = Vec3::Y * 300.0;
+        let small = ShotBody::new(feet, Some((15.0, 46.0)));
+        let human = ShotBody::new(feet, None);
+        let mut wall = |from: Vec3, to: Vec3| from.lerp(to, 0.9).z > 55.0;
+        assert!(shot_point(muzzle, human, 0.0, 0.0, 0.0, &mut wall).is_some());
+        assert!(shot_point(muzzle, small, 0.0, 0.0, 0.0, &mut wall).is_none());
+        let hit = shot_point(muzzle, small, 0.0, 0.0, 0.0, &mut |_, _| true).unwrap();
+        assert!(hit.distance(small.aim()) < 0.001);
+        let mut narrow_gap = |_: Vec3, to: Vec3| to.distance(small.aim()) < 0.1;
+        assert!(narrow_gap(muzzle, small.aim()));
+        assert!(shot_point(muzzle, small, 1.0, 0.75, 0.25, &mut |_, _| true).is_some());
+        assert!(shot_point(muzzle, small, 1.0, 0.75, 0.25, &mut narrow_gap).is_none());
     }
 
     #[test]

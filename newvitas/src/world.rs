@@ -733,8 +733,8 @@ pub struct World {
     death_spin: f32,
     /// Actors killed this frame, whose ragdolls start after the fight.
     pending_rag: Vec<usize>,
-    /// The bone each actor's killing hit struck (its part's), for its ragdoll's shove.
-    kill_bone: HashMap<usize, usize>,
+    /// Only confirmed killing blows supply an impact to the next fall.
+    kill_impact: nvv_game::combat::KillingImpacts,
     /// The weapons carried (id, name), the held one among them, and each one's magazine
     /// while it is not held.
     carried: Vec<(u32, String)>,
@@ -1980,7 +1980,7 @@ pub fn load() -> Option<World> {
         turbo: 1.0,
         death_spin: 0.0,
         pending_rag: Vec::new(),
-        kill_bone: HashMap::new(),
+        kill_impact: Default::default(),
         carried: carried0,
         looting: None,
         craft: None,
@@ -4303,6 +4303,8 @@ impl World {
                 // The body lies where it was put, out of the ragdoll it had.
                 actors.borrow_mut().ragdoll.remove(&i);
                 self.pending_rag.retain(|&k| k != i);
+                self.kill_impact.take(i);
+                self.rag_blast.remove(&i);
                 self.rag_queue.push(nvv_ragdoll::Request::Retire(i as u32));
             }
             if let (Some(gai), Some(g)) = (self.gai.as_mut(), self.game.game_mut()) {
@@ -5172,6 +5174,8 @@ impl World {
                 a.states[i].dead = false;
                 a.ragdoll.remove(&i);
                 self.pending_rag.retain(|&k| k != i);
+                self.kill_impact.take(i);
+                self.rag_blast.remove(&i);
                 self.rag_queue.push(nvv_ragdoll::Request::Retire(i as u32));
                 a.placed[i].form_id = 0;
                 a.placed[i].place = nvv_cooked::interiors::Place::Interior(TEMPLATE_CELL);
@@ -5865,6 +5869,8 @@ impl World {
                 let id = actors.borrow().placed[i].form_id;
                 self.rag_queue.push(nvv_ragdoll::Request::Retire(i as u32));
                 self.pending_rag.retain(|&k| k != i);
+                self.kill_impact.take(i);
+                self.rag_blast.remove(&i);
                 crate::info!("NPCs: {name} is alive again in NVForever's game (resurrected)");
                 if self.respawned.remove(&id) {
                     self.respawn_pending.push((i, id));
@@ -5884,6 +5890,7 @@ impl World {
                 // script's hit): its weapon's On Hit and the part it struck, so a kill not
                 // the player's takes a limb by the same rule [NVForever dismemberment.md §2].
                 let rf = actors.borrow().placed[i].form_id;
+                self.combat.release_rivals(rf, i);
                 let (on_hit, part, by_player) = match self.game.last_hit(rf) {
                     Some((weapon, loc, by_player)) => {
                         let part = (loc > 0)
@@ -5995,6 +6002,7 @@ impl World {
         }
         ai_mark(1, &mut ai_t);
         if !paused && g.dialogue.is_none() && talking_to.is_none() {
+            g.player.live_capsule = Some([nvv_phys::RADIUS, nvv_phys::HEIGHT]);
             for l in gai.step(g, dt) {
                 crate::info!("{l}");
             }
@@ -7775,47 +7783,43 @@ impl World {
             return;
         }
         let here = self.here();
-        let p = self.body.pos + Vec3::Z * 60.0;
-        let player = fnv_sim::FormId::PLAYER_REF.0;
+        // fallout_shared/tesscriptfunctions.cpp Script::OnTriggerFunction @fnv 0x005cabd0.
+        // Test the same contacts as dialogue and ambush packages before dispatching.
+        let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game else { return };
+        g.player.live_capsule = Some([nvv_phys::RADIUS, nvv_phys::HEIGHT]);
+        let player = fnv_sim::FormId::PLAYER_REF;
         let mut now = std::collections::BTreeSet::new();
+        let actors = self.actors.as_ref().map(|a| a.borrow());
+        let p = self.body.pos + Vec3::Z * (nvv_phys::HEIGHT * 0.5);
         for (id, place, c, rz, h) in &self.triggers {
-            if *place != here || (p - *c).length() > h.length() + 200.0 || !self.game.ref_enabled(*id) {
+            if *place != here {
                 continue;
             }
-            // Into the box's own frame (placements turn clockwise about z).
-            let d = p - *c;
-            let (s, co) = rz.sin_cos();
-            let local = Vec3::new(d.x * co - d.y * s, d.x * s + d.y * co, d.z);
-            if local.x.abs() <= h.x && local.y.abs() <= h.y && local.z.abs() <= h.z {
-                now.insert((*id, player));
+            let distance2 = (p - *c).length_squared();
+            let nearby = distance2 <= 3000.0 * 3000.0;
+            if (!nearby && distance2 > (h.length() + 200.0).powi(2)) || !g.present(fnv_sim::FormId(*id)) {
+                continue;
             }
-        }
-        // The other actors in the triggers near the player (a script's `OnTrigger <actor>`
-        // block: VCG01DocMitchellChairTriggerSCRIPT waits for Doc Mitchell in his chair
-        // before the psych test).
-        if let Some(a) = &self.actors {
-            let a = a.borrow();
-            for (id, place, c, rz, h) in &self.triggers {
-                if *place != here || (p - *c).length() > 3000.0 || !self.game.ref_enabled(*id) {
+            use fnv_ai::goal::TriggerVolume;
+            let volume = TriggerVolume::from_reference(g, fnv_sim::FormId(*id))
+                .unwrap_or_else(|| TriggerVolume::baked_box(c.to_array(), *rz, h.to_array()));
+            if volume.overlaps_actor(g, player, self.body.pos.to_array()) {
+                now.insert((*id, player.0));
+            }
+            // Scripted OnTrigger <actor> blocks also listen for nearby NPCs.
+            let Some(a) = actors.as_ref().filter(|_| nearby) else { continue };
+            for &i in &self.nearby.actors {
+                let Some(st) = a.states.get(i) else { continue };
+                if st.dead || a.hidden.contains(&i) || a.placed[i].place != here {
                     continue;
                 }
-                let (s, co) = rz.sin_cos();
-                for &i in &self.nearby.actors {
-                    let Some(st) = a.states.get(i) else { continue };
-                    if st.dead || a.hidden.contains(&i) || a.placed[i].place != here {
-                        continue;
-                    }
-                    let d = st.pos + Vec3::Z * 60.0 - *c;
-                    if d.length() > h.length() + 60.0 {
-                        continue;
-                    }
-                    let local = Vec3::new(d.x * co - d.y * s, d.x * s + d.y * co, d.z);
-                    if local.x.abs() <= h.x && local.y.abs() <= h.y && local.z.abs() <= h.z {
-                        now.insert((*id, a.placed[i].form_id));
-                    }
+                let actor = fnv_sim::FormId(a.placed[i].form_id);
+                if volume.overlaps_actor(g, actor, st.pos.to_array()) {
+                    now.insert((*id, actor.0));
                 }
             }
         }
+        drop(actors);
         for &(t, who) in now.difference(&self.inside_triggers) {
             let ok = self.game.trigger_event_by(t, 0, who, false);
             crate::info!("Trigger {t:08X}: {who:08X} walked in (answered: {ok})");
@@ -8960,14 +8964,13 @@ impl World {
         let pending = std::mem::take(&mut self.pending_rag);
         if let Some(actors) = self.actors.as_ref() {
             for i in pending {
-                // A corpse already lying (or falling) is not started again from its standing
-                // pose.
+                let (hit_bone, dir) = self.kill_impact.take(i).map_or((None, dir), |(bone, d)| (Some(bone), d));
+                let blast = self.rag_blast.remove(&i);
+                // Consume even a duplicate request. A body already falling keeps its pose.
                 if self.ragdolled.contains(&i) && actors.borrow().ragdoll.contains_key(&i) {
                     continue;
                 }
                 let outside = self.inside.is_none();
-                let hit_bone = self.kill_bone.remove(&i);
-                let blast = self.rag_blast.remove(&i);
                 if let Some(mut r) = Self::start_ragdoll(&mut self.ragdoll_defs, &mut self.collision, &self.scene, outside, actors, i, dir, hit_bone) {
                     // Thrown by a blast: the whole body moves off with it.
                     if let Some(v) = blast {
@@ -14055,7 +14058,7 @@ impl World {
         // game's last hit) [NVForever combat-rules.md, dismemberment.md §2].
         for (k, h) in std::mem::take(&mut ev.npc_hits).into_iter().enumerate() {
             let (pick_roll, roll) = (rolls[(k * 2 + 3) % rolls.len()], rolls[(k * 2 + 4) % rolls.len()]);
-            let (attacker, target, part, mult, front, gun_sound, at, name, victim) = {
+            let (attacker, target, part, mult, bone, front, gun_sound, at, name, victim) = {
                 let mut a = actors.borrow_mut();
                 // CombatProcedureAttackRanged::Update @fnv 0x009d0a30
                 // (ai/combat/combatprocedureattackranged.cpp): carry the original
@@ -14073,14 +14076,14 @@ impl World {
                 let front = !h.shot && fnv_combat::damage::from_front([facing.sin(), facing.cos()],
                     (a.states[h.target].pos - a.states[h.attacker].pos).to_array());
                 let sound = h.weapon.filter(|_| h.shot).and_then(|w| self.combat.arms.guns.get(&w)).map(|g| (g.files.clone(), g.min, g.max));
-                (a.placed[h.attacker].form_id, a.placed[h.target].form_id, pick, mult, front, sound, a.states[h.attacker].pos, a.placed[h.attacker].name.clone(), a.placed[h.target].name.clone())
+                (a.placed[h.attacker].form_id, a.placed[h.target].form_id, pick, mult, traced.map(|p| p.bone), front, sound, a.states[h.attacker].pos, a.placed[h.attacker].name.clone(), a.placed[h.target].name.clone())
             };
             if let Some((files, min, max)) = gun_sound {
                 self.sound.effect_at(&files, at + Vec3::new(0.0, 0.0, 110.0), min, max, self.eye, dir, 1.0);
             } else {
                 self.sound.creature(attacker, "attack", at, self.eye, dir);
             }
-            if h.raw <= 0.0 || !self.game.running() {
+            if h.raw <= 0.0 || !self.game.running() || self.game.game_mut().is_some_and(|g| g.is_dead(fnv_sim::FormId(target))) {
                 continue;
             }
             let blocking = front && self.combat.npc_blocking.contains(&target);
@@ -14089,6 +14092,36 @@ impl World {
             let done = done.or_else(|| self.game.rules_blow_on(attacker, target, h.raw, &part, blocking, h.power));
             if let Some(r) = done {
                 crate::info!("NPC fight: {name} hits {victim} ({part}) for {:.1}, health {:.0}{}", r.dealt, r.health, if r.died { ", killed" } else if r.crippled { ", crippled" } else { "" });
+                // Do this in the hit frame. The batched status scan can take seconds
+                // to reach this slot, during which the victim used to keep attacking.
+                let pos = {
+                    let mut a = actors.borrow_mut();
+                    let state = &mut a.states[h.target];
+                    self.combat.apply_npc_damage(target, h.target, state, r.health, r.max, r.died);
+                    state.pos
+                };
+                if r.died {
+                    let direction = h.trace.map_or(pos - at, |(from, point)| point - from);
+                    self.kill_impact.record(h.target, r.died, bone, direction);
+                    self.pending_rag.push(h.target);
+                    if let Some(ai) = self.gai.as_mut() {
+                        ai.drop_actor(target);
+                    }
+                    // A simultaneous player pellet must not report a second kill.
+                    for (_, killed) in ev.hit_actors.iter_mut().filter(|(i, _)| *i == h.target) {
+                        if *killed {
+                            self.combat.kills = self.combat.kills.saturating_sub(1);
+                            *killed = false;
+                        }
+                    }
+                    self.hits_to_react.retain(|(victim, _, _)| *victim != target);
+                    let on_hit = h.weapon.map(crate::gamegore::weapon_on_hit).unwrap_or(fnv_combat::dismember::OnHit::Normal);
+                    self.gore_events.push(crate::gamegore::GoreEvent {
+                        actor: h.target, part: Some(part.clone()), bone: None, corpse: false, on_hit,
+                        dir: direction.normalize_or_zero(), scripted: None, by_player: false,
+                    });
+                    self.decal_casts.push(nvv_game::decals::Cast { at: pos, dir: Vec3::ZERO, marks: 1, size: 90.0 });
+                }
                 // Keep the real aggressor for retaliation and requests for help.
                 self.hits_to_react.extend(h.reaction(target, attacker, at, r.died));
                 let a = actors.borrow();
@@ -14111,6 +14144,7 @@ impl World {
             if rules {
                 for (k, ph) in ev.part_hits.iter().enumerate() {
                     let r = a.placed[ph.actor].form_id;
+                    if self.game.game_mut().is_some_and(|g| g.is_dead(fnv_sim::FormId(r))) { continue; }
                     // A shot at the weapon in its hand (`crate::gamedisarm`): the weapon takes
                     // the hit, the actor is not hurt; at 0 it falls.
                     if ph.part == WEAPON_PART {
@@ -14200,12 +14234,18 @@ impl World {
                         }
                     }
                     if let Some(h) = last {
+                        if h.died {
+                            let skel = &a.placed[ph.actor].skeleton;
+                            let bone = self.combat.parts.get(skel).and_then(|ps| ps.iter().find(|p| p.name == ph.part)).map(|p| p.bone);
+                            self.kill_impact.record(ph.actor, h.died, bone, dir);
+                        }
                         views.push((ph.actor, crate::gameitems::HitView { health: h.health, max: h.max, died: h.died, xp: h.xp }));
                     }
                 }
             } else {
                 for &(i, dmg, head) in &ev.dealt {
                     let r = a.placed[i].form_id;
+                    if self.game.game_mut().is_some_and(|g| g.is_dead(fnv_sim::FormId(r))) { continue; }
                     if let Some(h) = self.game.player_hit(r, self.gun.def.id, dmg, head, self.sneaking) {
                         views.push((i, h));
                     }
@@ -14222,6 +14262,9 @@ impl World {
             }
             self.hits_to_react.extend(struck_alive);
             for (i, h) in views {
+                if h.died {
+                    self.combat.release_rivals(a.placed[i].form_id, i);
+                }
                 let s = &mut a.states[i];
                 s.max_health = h.max.max(1.0);
                 s.health = h.health.max(0.0);
@@ -14433,18 +14476,16 @@ impl World {
             }
             self.impact_queue.extend(world_misses.into_iter().map(|d| (self.eye, Some(d))));
         }
-        // The killed fall as ragdolls (started after the fight, `ragdoll_frame`), shoved
-        // at the part the killing hit struck.
-        {
+        // A game without the damage rules still reports the final death flag here.
+        if !self.game.running() || crate::gamecombat::data().is_none() {
             let a = actors.borrow();
             for ph in &ev.part_hits {
-                if ph.part.is_empty() {
+                if ph.part.is_empty() || !ev.hit_actors.iter().any(|&(i, dead)| i == ph.actor && dead) {
                     continue;
                 }
                 let skel = &a.placed[ph.actor].skeleton;
-                if let Some(p) = self.combat.parts.get(skel).and_then(|ps| ps.iter().find(|p| p.name == ph.part)) {
-                    self.kill_bone.insert(ph.actor, p.bone);
-                }
+                let bone = self.combat.parts.get(skel).and_then(|ps| ps.iter().find(|p| p.name == ph.part)).map(|p| p.bone);
+                self.kill_impact.record(ph.actor, true, bone, dir);
             }
         }
         // A kill by the player's hit may take a part, and so may a shot at a corpse.
@@ -19517,7 +19558,8 @@ impl World {
         self.rag_queue.push(nvv_ragdoll::Request::Retire(i as u32));
         self.ragdolled.retain(|&k| k != i);
         self.rag_pushed.remove(&i);
-        self.kill_bone.remove(&i);
+        self.kill_impact.take(i);
+        self.rag_blast.remove(&i);
         if let (Some(gai), Some(g)) = (self.gai.as_mut(), self.game.game_mut()) {
             if !self.combat.fighting(rf) {
                 gai.add_actor(g, rf);
