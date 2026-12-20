@@ -598,8 +598,16 @@ impl GameAi {
         let id = FormId(r);
         let cell = g.world.peek(id).and_then(|s| s.cell);
         let _ = g.set_actor_place(id, cell, feet, heading);
-        if self.ai.agents.contains_key(&id) {
-            self.ai.relocate(g, id);
+        // Actor::StopCombat (ai/actor.cpp @fnv 0x008a06c0) ends a combat
+        // procedure. Ordinary combat motion is not a scripted teleport.
+        // Keep the walker in sync without clearing its package or starting
+        // SCRIPT_MOVE_HOLD again every frame.
+        if let Some(agent) = self.ai.agents.get_mut(&id) {
+            if agent.walker.feet != feet {
+                agent.walker.tri = fnv_nav::graph::NONE;
+                agent.walker.feet = feet;
+            }
+            agent.walker.heading = heading;
         }
     }
 

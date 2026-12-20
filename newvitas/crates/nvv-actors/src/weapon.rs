@@ -55,14 +55,19 @@ pub fn model_with_bounds(out: &mut Out, modl: &str, glow: Glow) -> Result<(Strin
     let additive = glow == Glow::All;
     let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
     let bytes = out.vfs.read(&path).ok_or_else(|| format!("missing {path}"))?;
-    let model = nvv_mesh::extract(&bytes, &out.schema).map_err(|e| e.to_string())?;
+    let mut rig = crate::weapon_motion::Rig::default();
+    let mut slots = Vec::new();
+    let weapon = path.starts_with("meshes\\weapons\\") && glow == Glow::None;
+    let model = nvv_mesh::extract_parts(&bytes, &out.schema, &HashMap::new(), |shape, nodes| {
+        if weapon { slots.push(rig.slot(shape, nodes)); }
+    }).map_err(|e| e.to_string())?;
     eprintln!("weapon model {path}: {} parts, {} triangles, bounds {:?} .. {:?}", model.parts.len(), model.triangle_count(), model.min, model.max);
 
     // One bone: palette slot 0 is bone 0, which the game leaves at identity.
     let mut file = ModelFile { palette: vec![0], min: model.min, max: model.max, ..Default::default() };
     let mut tex_index: HashMap<String, u16> = HashMap::new();
     let mut batch_of: HashMap<(u16, u8, u8), usize> = HashMap::new();
-    for p in &model.parts {
+    for (part, p) in model.parts.iter().enumerate() {
         let tex = match p.texture.as_deref().and_then(|t| out.texture(t)) {
             Some(name) => *tex_index.entry(name.clone()).or_insert_with(|| {
                 file.textures.push(name);
@@ -94,7 +99,7 @@ pub fn model_with_bounds(out: &mut Out, modl: &str, glow: Glow) -> Result<(Strin
             let nrm = p.normals.get(v).copied().unwrap_or([0.0, 0.0, 1.0]);
             let uv = p.uvs.get(v).copied().unwrap_or([0.0, 0.0]);
             let c = p.colors.get(v).copied().unwrap_or([255; 4]);
-            fmt::pack_vertex(&mut b.vertices, p.positions[v], nrm, uv, c, [0; 4], [1.0, 0.0, 0.0, 0.0]);
+            fmt::pack_vertex(&mut b.vertices, p.positions[v], nrm, uv, c, [slots.get(part).copied().unwrap_or(0), 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
         }
         b.indices.extend(p.indices.iter().map(|&i| base + i as u16));
     }
@@ -104,6 +109,18 @@ pub fn model_with_bounds(out: &mut Out, modl: &str, glow: Glow) -> Result<(Strin
         Glow::Blended => "|glow",
     };
     let model_name = format!("{}.nvm", crate::short_hash(&format!("weapon|{path}{tag}")));
+    if !rig.chains.is_empty() {
+        file.palette = (0..=rig.chains.len() as u16).collect();
+        out.write("models", &crate::weapon_motion::model_file(&model_name), &file.to_packed());
+        out.weapon_rigs.insert(model_name.clone(), rig);
+        // Keep the original rigid file usable by pickups and older executables.
+        file.palette.truncate(1);
+        for b in &mut file.batches {
+            for vertex in b.vertices.chunks_exact_mut(fmt::VERTEX_BYTES) {
+                vertex[28] = 0;
+            }
+        }
+    }
     out.write("models", &model_name, &file.to_packed());
 
     Ok((model_name, model.min, model.max))

@@ -46,6 +46,7 @@ mod outfits;
 mod opening;
 mod imads;
 mod weapon;
+mod weapon_motion;
 mod weatherfx;
 
 const WORLD: u32 = 0x000D_A726;
@@ -138,6 +139,8 @@ struct Out {
     skeletons: HashMap<String, Option<(String, Skeleton)>>,
     models: HashMap<String, Option<String>>,
     anims: HashMap<String, Option<String>>,
+    weapon_rigs: HashMap<String, weapon_motion::Rig>,
+    reload_paths: HashMap<String, String>,
     /// A cooked clip's length and text keys (seconds from its start), by cooked name.
     clip_keys: HashMap<String, (f32, Vec<(f32, String)>)>,
     /// A cooked clip's own speed over the ground (units a second): how far its accumulation
@@ -214,6 +217,8 @@ impl Out {
             skeletons: HashMap::new(),
             models: HashMap::new(),
             anims: HashMap::new(),
+            weapon_rigs: HashMap::new(),
+            reload_paths: HashMap::new(),
             clip_keys: HashMap::new(),
             speeds: HashMap::new(),
             forward: HashMap::new(),
@@ -659,10 +664,16 @@ impl Out {
                 }
             }
             let len = (seq.stop_time - seq.start_time).max(0.0);
-            let n = ((len * FPS).round() as usize).max(1) + 1;
+            // Preserve the actual reload duration and last key. 15 Hz
+            // rounding could cut the end off a 30 Hz insert or closing motion.
+            let reload = c.to_ascii_lowercase().contains("reload") && len.is_finite() && len > 0.001;
+            let rate = if reload { 30.0 } else { FPS };
+            if !len.is_finite() || len * rate > 65534.0 { continue; }
+            let n = ((len * rate).round() as usize).max(1) + 1;
+            let fps = if reload { (n - 1) as f32 / len } else { FPS };
             let mut frames = Vec::with_capacity(n);
             for f in 0..n {
-                let t = seq.start_time + (f as f32 / FPS).min(len);
+                let t = if reload && f + 1 == n { seq.stop_time } else { seq.start_time + (f as f32 / fps).min(len) };
                 frames.push(
                     bones
                         .iter()
@@ -678,7 +689,8 @@ impl Out {
                 );
             }
             let name = format!("{}.nvk", short_hash(c));
-            self.write("anims", &name, &AnimFile { fps: FPS, bones, frames }.to_packed());
+            self.write("anims", &name, &AnimFile { fps, bones, frames }.to_packed());
+            if reload { self.reload_paths.insert(name.clone(), c.clone()); }
             let root = seq.tracks.iter().find(|t| t.node_name.is_some() && t.node_name == seq.accum_root_name).and_then(|t| match &t.data {
                 fnv_nif::anim::TrackData::Transform(tt) => {
                     let (a, b) = (tt.translation.sample(seq.start_time)?, tt.translation.sample(seq.stop_time)?);
@@ -1867,7 +1879,8 @@ fn main() {
                         reload_sounds += &weapon::cook_throw_sound(&lo, &mut out, &attack, &soun_edids, &listing);
                     }
                     let worn = firstperson::weapon_addon_layer(&actor_forms, &resolver, &mut out, id.0).map_or(String::new(), |m| format!("fp_worn {m}\n"));
-                    let text = t + &reload_sounds + &format!("vats {ap:.1} {cone:.3}\n") + &clips_text + &worn + &weapon::weapon_fx(&lo, &combat, &fx, &mut out, id, w, &modl, &listing);
+                    let motion = weapon_motion::cook(&mut out, &t, &clips_text);
+                    let text = t + &motion + &reload_sounds + &format!("vats {ap:.1} {cone:.3}\n") + &clips_text + &worn + &weapon::weapon_fx(&lo, &combat, &fx, &mut out, id, w, &modl, &listing);
                     let name = text.lines().find_map(|l| l.strip_prefix("name ")).unwrap_or("?").to_string();
                     std::fs::write(out_dir.join("weapon").join(format!("{:08X}.txt", id.0)), &text).unwrap();
                     println!("{:08X} {name}: {} clips", id.0, text.lines().filter(|l| l.starts_with("fp_") || l.starts_with("tp_")).count());

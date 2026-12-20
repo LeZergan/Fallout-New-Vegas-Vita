@@ -183,6 +183,7 @@ impl FirstPersonRig {
         for (i, default) in self.defaults.iter().enumerate() {
             self.set.placed[i].anim = Some(weapon_clip(clips, i, default).to_owned());
         }
+        self.set.weapon_motion(r, model, clips, "fp");
         self.weapon = model.map(str::to_string);
         self.worn = clips.get("fp_worn").cloned();
         self.dress();

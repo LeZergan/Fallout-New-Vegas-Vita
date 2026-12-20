@@ -420,6 +420,43 @@ pub const FLEE_DISTANCE: f32 = 1800.0;
 /// walked to itself: design].
 pub const FETCH_REACH: f32 = 60.0;
 
+// Shared firearm cycle after Actor::ReloadWeaponNV (ai/actor.cpp
+// @fnv 0x008a83c0). Match NVForever engine/nvforever/src/npc_combat.rs:
+// the weapon owns its magazine, AI supplies reserve, body guns require a clip.
+#[derive(Clone)]
+struct Magazine {
+    weapon: u32,
+    cycle: fnv_combat::attack::Cycle,
+    reload: Option<String>,
+    opener: Option<String>,
+}
+
+impl Magazine {
+    fn advance(&mut self, tuning: &fnv_combat::CombatTuning, dt: f32) -> bool {
+        let c = &mut self.cycle;
+        let empty = c.magazine < c.ammo_use;
+        if empty || c.reloading() || c.regen.is_some() {
+            c.step(tuning, fnv_combat::attack::Input {
+                trigger: false, reload: empty && !c.reloading() && c.regen.is_none(), dt, carried: u32::MAX / 2,
+            });
+        }
+        c.reloading() || c.magazine < c.ammo_use
+    }
+
+    fn overlay(&self) -> Option<(String, f32)> {
+        use fnv_combat::attack::Phase::*;
+        let t = self.cycle.timing;
+        let elapsed = match self.cycle.phase {
+            Reloading { left } => t.reload - left,
+            ReloadOpen { left, .. } => return Some((self.opener.clone()?, (t.rounds?.open - left).max(0.))),
+            ReloadRound { left, .. } => t.rounds?.round - left,
+            ReloadClose { left, .. } => t.rounds?.round + t.rounds?.close - left,
+            _ => return None,
+        };
+        Some((self.reload.clone()?, elapsed.max(0.)))
+    }
+}
+
 pub struct Combat {
     pub health: f32,
     /// The player's maximum health (by level, `crate::xp`).
@@ -509,6 +546,9 @@ pub struct Combat {
     pub delay_mult: HashMap<u32, (f32, f32)>,
     /// Seconds since each gunman's last shot (its attack clip shows for a moment).
     since_shot: HashMap<usize, f32>,
+    magazines: HashMap<usize, Magazine>,
+    magazine_defs: HashMap<u32, Magazine>,
+    reload_tuning: Option<fnv_combat::CombatTuning>,
     weapon_attacks: HashMap<u32, WeaponAttack>,
     /// Each skeleton's body parts (by its cooked file name): a shot's damage is the part's.
     pub parts: HashMap<String, Vec<crate::vats::Part>>,
@@ -596,6 +636,8 @@ pub struct Events {
 /// An actor's blow on another actor (not the player).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NpcHit {
+    /// Muzzle and resolved point on the victim, only for traced hits.
+    pub trace: Option<(Vec3, Vec3)>,
     pub attacker: usize,
     pub target: usize,
     /// The weapon (a gun's shot, a melee weapon's strike); none for a creature's bite.
@@ -618,6 +660,23 @@ impl NpcHit {
 }
 
 impl Combat {
+    pub fn register_magazine(&mut self, id: u32, stats: &fnv_combat::data::WeaponStats, def: &crate::weapon::WeaponDef,
+        tuning: &fnv_combat::CombatTuning) {
+        let duration = |key: &str| def.clips.get(key)?.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.);
+        let reload_len = duration("tp_reload_len").or_else(|| def.clips.contains_key("tp_reload").then_some(def.reload));
+        let open_len = duration("tp_reloadstart_len");
+        use fnv_combat::attack::{Cycle, ClipTiming, Timing};
+        if def.thrown || def.melee.is_some() || stats.clip_size == 0 || stats.ammo_use == 0 ||
+            !fnv_combat::body_weapon::has_magazine(stats.embedded, reload_len) { return; }
+        let clips = ClipTiming { reload_len: reload_len.or(Some(def.reload)), reload_open_len: open_len,
+            reload_hit: def.clips.get("tp_reload_hit").or_else(|| def.clips.get("fp_reload_hit")).and_then(|v| v.parse().ok()),
+            ..Default::default() };
+        let cycle = Cycle::new(stats, Timing::of(stats, &clips, tuning), false, stats.clip_size);
+        self.reload_tuning.get_or_insert_with(|| tuning.clone());
+        self.magazine_defs.insert(id, Magazine { weapon: id, cycle,
+            reload: def.clips.get("tp_reload").cloned(), opener: def.clips.get("tp_reloadstart").cloned() });
+    }
+
     /// The body part of actor `i` a line from `eye` along `dir` passes nearest, within
     /// 13 units of a head bone or 28 of another [design: about a head's and a limb's
     /// reach from their bones].
@@ -650,7 +709,7 @@ impl Combat {
     }
 
     pub fn new() -> Combat {
-        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), player_fights: Default::default(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), rules_decide: false, tilted: HashMap::new(), flinches: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
+        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), player_fights: Default::default(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), rules_decide: false, tilted: HashMap::new(), flinches: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), magazines: HashMap::new(), magazine_defs: HashMap::new(), reload_tuning: None, weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
     }
 
     /// A recycled render slot has no relationship to its last occupant.
@@ -664,6 +723,7 @@ impl Combat {
         self.aim.remove(&i);
         self.burst.remove(&i);
         self.since_shot.remove(&i);
+        self.magazines.remove(&i);
         self.bitten.retain(|&(actor, _)| actor != i);
         self.queued_parts.retain(|(_, hit)| hit.actor != i);
         self.target = self.target.filter(|&target| target != i);
@@ -1219,7 +1279,7 @@ impl Combat {
                         let toward = (feet - st.pos).truncate().normalize_or(forward);
                         if forward.dot(toward) >= 0.0 && sight(from, feet + Vec3::Z * 48.0) {
                             match rival {
-                                Some((j, _)) => ev.npc_hits.push(NpcHit { attacker: i, target: j, weapon: None, raw: natural.damage, shot: false, power: strike.power }),
+                                Some((j, _)) => ev.npc_hits.push(NpcHit { trace: None, attacker: i, target: j, weapon: None, raw: natural.damage, shot: false, power: strike.power }),
                                 None => {
                                     self.health -= natural.damage;
                                     ev.bites.push((p.name.clone(), natural.damage));
@@ -1284,7 +1344,7 @@ impl Combat {
                     }
                     if attack_state.step(dt, attack) && in_range {
                         match rival {
-                            Some((j, _)) => ev.npc_hits.push(NpcHit { attacker: i, target: j, weapon: Some(weapon), raw: gun.damage, shot: false, power: false }),
+                            Some((j, _)) => ev.npc_hits.push(NpcHit { trace: None, attacker: i, target: j, weapon: Some(weapon), raw: gun.damage, shot: false, power: false }),
                             None => {
                                 ev.npc_attacks.push((i, weapon, attack.kind));
                                 if matches!(attack.kind, Attack::Melee { .. }) {
@@ -1326,8 +1386,9 @@ impl Combat {
             let in_sight = match fire_from {
                 // Searching: it goes to the place, its weapon down.
                 _ if lost_for.is_some_and(|t| t >= SUPPRESS) => false,
-                Some(_) if dist <= reach * 2.0 => true,
-                Some(d) if dist <= d => sight(s.pos + Vec3::new(0.0, 0.0, GUNMAN_EYE), feet + Vec3::new(0.0, 0.0, 100.0)),
+                // Close shots still require a clear line. Use the same
+                // condition for the player and another actor.
+                Some(d) if dist <= d || dist <= reach * 2.0 => sight(s.pos + Vec3::Z * GUNMAN_EYE, feet + Vec3::Z * CHEST_AT),
                 _ => false,
             };
             // Its tactics: where it goes between its shots, and whether it holds them.
@@ -1343,6 +1404,13 @@ impl Combat {
             // Closing in, or running to cover: the weapon is down. Hidden, it waits.
             let in_sight = in_sight && !hold_fire;
             let waits = go.is_none() && hold_fire && !close;
+            let magazine = gun.as_ref().and(weapon).and_then(|w| self.magazine_defs.get(&w));
+            let mut loading = false;
+            if let (Some(template), Some(tuning)) = (magazine, &self.reload_tuning) {
+                let mag = self.magazines.entry(i).or_insert_with(|| template.clone());
+                if mag.weapon != template.weapon { *mag = template.clone(); }
+                loading = mag.advance(tuning, dt);
+            }
             // The gunman's arms: the weapon held out while it aims, its attack clip for a
             // moment after each shot, the run with the weapon (the base clip) while it runs.
             if let (Some(g), true) = (&gun, in_sight || waits) {
@@ -1370,6 +1438,13 @@ impl Combat {
             } else {
                 actors.overlay.remove(&i);
                 set_tilt(&mut actors.idle_layer, &mut self.tilted, i, None);
+            }
+            if loading {
+                self.burst.remove(&i);
+                if let Some(clip) = self.magazines.get(&i).and_then(Magazine::overlay) {
+                    actors.overlay.insert(i, clip);
+                    set_tilt(&mut actors.idle_layer, &mut self.tilted, i, None);
+                }
             }
             if let Some(t) = self.since_shot.get_mut(&i) {
                 *t += dt;
@@ -1455,7 +1530,7 @@ impl Combat {
                 }
                 let t = self.aim.entry(i).or_insert(DRAW_TIME + (i % 5) as f32 * 0.25);
                 *t -= dt;
-                if *t <= 0.0 && !facing {
+                if *t <= 0.0 && (!facing || loading) {
                     // Ready, still turning: it fires once it faces its target.
                     *t = 0.0;
                 } else if *t <= 0.0 {
@@ -1503,13 +1578,16 @@ impl Combat {
                             None => (self.rng % 1000) as f32 / 1000.0 < crate::arms::hit_chance(g, dist),
                         };
                     let dmg = g.damage * crate::arms::NPC_DAMAGE;
+                    if let Some(mag) = self.magazines.get_mut(&i).filter(|m| Some(m.weapon) == weapon) {
+                        mag.cycle.magazine = mag.cycle.magazine.saturating_sub(mag.cycle.ammo_use);
+                    }
                     self.since_shot.insert(i, 0.0);
                     if let Some(f) = self.tactics.get_mut(&form) {
                         f.shots = f.shots.wrapping_add(1);
                     }
                     match rival {
                         // Every shot is heard; a hit is dealt by the game's rules.
-                        Some((j, w)) => ev.npc_hits.push(NpcHit { attacker: i, target: j, weapon: w, raw: if hit { g.damage } else { 0.0 }, shot: true, power: false }),
+                        Some((j, w)) => ev.npc_hits.push(NpcHit { attacker: i, target: j, weapon: w, raw: if hit { g.damage } else { 0.0 }, shot: true, power: false, trace: struck.map(|p| (muzzle, p)) }),
                         None => {
                             if hit {
                                 self.health -= dmg;
@@ -1604,7 +1682,7 @@ impl Combat {
                     self.bitten.retain(|&(a, _)| a != i);
                     self.bitten.push((i, cycle));
                     match rival {
-                        Some((j, w)) => ev.npc_hits.push(NpcHit { attacker: i, target: j, weapon: w.filter(|_| gun.is_none()), raw: natural_damage, shot: false, power: false }),
+                        Some((j, w)) => ev.npc_hits.push(NpcHit { trace: None, attacker: i, target: j, weapon: w.filter(|_| gun.is_none()), raw: natural_damage, shot: false, power: false }),
                         None => {
                             self.health -= natural_damage;
                             ev.bites.push((actors.placed[i].name.clone(), natural_damage));
@@ -1714,8 +1792,25 @@ mod attack_tests {
     }
 
     #[test]
+    fn helper_and_enemy_magazines_reload_independently() {
+        let mut combat = Combat::new();
+        let stats = fnv_combat::data::WeaponStats { clip_size: 6, ammo_use: 1, ..Default::default() };
+        let tuning = fnv_combat::CombatTuning::default();
+        let def = crate::weapon::WeaponDef::parse("tp_reload load\ntp_reload_len 1");
+        combat.register_magazine(1, &stats, &def, &tuning);
+        let mut empty = combat.magazine_defs[&1].clone();
+        empty.cycle.magazine = 0;
+        assert!(empty.advance(&tuning, 0.1));
+        assert_eq!(empty.overlay().unwrap().0, "load");
+        assert_eq!(combat.magazine_defs[&1].cycle.magazine, 6);
+        for _ in 0..11 { empty.advance(&tuning, 0.1); }
+        assert_eq!(empty.cycle.magazine, 6);
+        assert!(empty.overlay().is_none());
+    }
+
+    #[test]
     fn surviving_hit_identifies_the_actual_attacker() {
-        let mut h = NpcHit {attacker:1, target:2, weapon:None, raw:8.0, shot:false, power:false};
+        let mut h = NpcHit {trace:None, attacker:1, target:2, weapon:None, raw:8.0, shot:false, power:false};
         assert_eq!(h.reaction(67, 45, Vec3::X, false), Some((67,45,[1.,0.,0.])));
         assert_eq!(h.reaction(67, 45, Vec3::X, true), None);
         h.shot=true;

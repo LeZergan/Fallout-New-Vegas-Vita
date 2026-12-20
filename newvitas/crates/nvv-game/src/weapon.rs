@@ -168,6 +168,24 @@ impl WeaponDef {
         }
     }
 
+    /// Apply to a fresh manifest. GetReloadAnim @fnv 0x0051e2a0
+    /// (fallout_shared/tesobjectweap.cpp) falls back to the base group.
+    pub fn select_reload(&mut self, flags: u8) {
+        let mask = self.clips.get("fp_reload_mask").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+        if flags & mask == 0 { return; }
+        for tag in ["fp", "tp"] {
+            if !self.clips.contains_key(&format!("{tag}_mod_reload")) { continue; }
+            for key in ["reload", "reloadstart", "reload_hit"] {
+                let active = format!("{tag}_{key}");
+                if let Some(value) = self.clips.get(&format!("{tag}_mod_{key}")).cloned() {
+                    self.clips.insert(active, value);
+                } else {
+                    self.clips.remove(&active);
+                }
+            }
+        }
+    }
+
     pub fn parse(text: &str) -> WeaponDef {
         let mut w = WeaponDef::fallback();
         for l in text.lines() {
@@ -1009,6 +1027,18 @@ mod tests {
         assert!(r.update(false, true, true, 0.0, 0.1).is_empty(), "cannot manually reload recharger");
         r.update(false, false, true, 0.0, 1.0);
         assert_eq!(r.mag, 2);
+    }
+
+    #[test]
+    fn reload_group_follows_clip_mod_without_stale_insert_keys() {
+        let mut d = WeaponDef::parse("fp_reload_mask 2\nfp_reload base\nfp_reloadstart open\nfp_reload_hit 0.4\nfp_mod_reload alt\ntp_reload body\n");
+        d.select_reload(1);
+        assert_eq!(d.clips["fp_reload"], "base");
+        d.select_reload(3);
+        assert_eq!(d.clips["fp_reload"], "alt");
+        assert_eq!(d.clips["tp_reload"], "body");
+        assert!(!d.clips.contains_key("fp_reloadstart"));
+        assert!(!d.clips.contains_key("fp_reload_hit"));
     }
 
     #[test]

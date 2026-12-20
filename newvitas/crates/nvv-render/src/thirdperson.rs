@@ -202,6 +202,7 @@ impl PlayerBody {
         if self.actions.is_empty() && model.is_some() && clips.is_empty() {
             self.actions.clone_from(&self.defaults);
         }
+        self.set.weapon_motion(r, model, clips, "tp");
         self.weapon = model.map(str::to_string);
         self.set.held.remove(&0);
         if let Some(model) = &self.weapon {

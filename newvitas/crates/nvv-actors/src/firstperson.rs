@@ -317,6 +317,13 @@ pub fn weapon_clips_with_reload(out: &mut Out, w: &fnv_combat::data::WeaponStats
     let reload = w.reload_anim.clone().unwrap_or_else(|| "ReloadA".into()).replace(' ', "");
     let mut text = format!("prefix {prefix}\n");
     let mut reload_clip = None;
+    // fallout_shared/tesobjectweap.cpp GetReloadAnim @fnv 0x0051e2a0.
+    // Effect 2 selects the alternate group, independent of model changes.
+    let mask = w.mods.iter().filter(|m| m.effect.as_deref() == Some("Increase Clip Capacity"))
+        .fold(0u8, |bits, m| bits | fnv_combat::data::mod_flag(m.slot));
+    let alternate = w.reload_anim_mod.as_ref().map(|s| s.replace(' ', ""))
+        .filter(|s| mask != 0 && !s.eq_ignore_ascii_case(&reload));
+    if alternate.is_some() { text += &format!("fp_reload_mask {mask}\n"); }
     // Melee and unarmed weapons swing (`melee <reach multiplier>`, × fCombatDistance).
     let melee = matches!(prefix, "1hm" | "2hm" | "h2h");
     if melee {
@@ -367,6 +374,24 @@ pub fn weapon_clips_with_reload(out: &mut Out, w: &fnv_combat::data::WeaponStats
     for (skel, tag, sets) in rigs {
         let Some((_, sk)) = out.skeleton(skel) else { continue };
         let folder = skel.rsplit_once('\\').map_or("", |(f, _)| f).to_string();
+        if let Some(group) = &alternate {
+            for (kind, names) in [
+                ("reload", player_clips::reload_clips(Stance::Stand, prefix, group)),
+                ("reloadstart", player_clips::reload_open_clips(Stance::Stand, prefix, group)),
+            ] {
+                if names.is_empty() { continue; }
+                let paths: Vec<_> = names.into_iter().map(|n| format!(r"{folder}\{n}")).collect();
+                let memo = format!("{tag}_{prefix}_{kind}_{}", short_hash(&paths.join("|")));
+                if let Some(c) = out.clip(&folder, &memo, &paths, &sk) {
+                    text += &format!("{tag}_mod_{kind} {c}\n");
+                    if tag == "fp" && kind == "reload" {
+                        if let Some(hit) = out.reload_hit_key(&c) {
+                            text += &format!("fp_mod_reload_hit {hit:.3}\n");
+                        }
+                    }
+                }
+            }
+        }
         for (kind, cands) in sets {
             if cands.is_empty() {
                 continue;
@@ -378,6 +403,14 @@ pub fn weapon_clips_with_reload(out: &mut Out, w: &fnv_combat::data::WeaponStats
             let memo = format!("{tag}_{prefix}_{kind}_{}", short_hash(&cands.join("|")));
             if let Some(c) = out.clip(&folder, &memo, &cands, &sk) {
                 text += &format!("{tag}_{kind} {c}\n");
+                if tag == "tp" && kind == "reload" {
+                    if let Some((len, _)) = out.clip_keys.get(&c) {
+                        text += &format!("tp_reload_len {len:.6}\n");
+                    }
+                    if let Some(hit) = out.reload_hit_key(&c) {
+                        text += &format!("tp_reload_hit {hit:.6}\n");
+                    }
+                }
                 if tag == "fp" && kind == "reload" {
                     reload_clip = Some(c.clone());
                     if let Some(hit) = out.reload_hit_key(&c) {
@@ -493,6 +526,11 @@ pub fn thirdperson_action_clips(out: &mut Out, w: &fnv_combat::data::WeaponStats
                 }
             } else {
                 text += &format!("tp_{kind} {clip}\n");
+                if kind == "reloadstart" {
+                    if let Some((len, _)) = out.clip_keys.get(&clip) {
+                        text += &format!("tp_reloadstart_len {len:.6}\n");
+                    }
+                }
             }
         }
     }

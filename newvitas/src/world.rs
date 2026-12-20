@@ -9015,9 +9015,9 @@ impl World {
                     {
                         return;
                     }
-                    // A corpse the player moved lies where its bones are now (looting and
+                    // A fallen or blasted corpse lies where its bones are now (looting and
                     // aiming go by where the actor is).
-                    if self.rag_pushed.contains(&i) && !p.is_empty() {
+                    if !p.is_empty() {
                         let n = p.len() as f32;
                         let c = p.iter().fold(Vec3::ZERO, |s, (_, m)| s + m.w_axis.truncate()) / n;
                         let low = p.iter().map(|(_, m)| m.w_axis.z).fold(f32::MAX, f32::min);
@@ -14055,12 +14055,25 @@ impl World {
         // game's last hit) [NVForever combat-rules.md, dismemberment.md §2].
         for (k, h) in std::mem::take(&mut ev.npc_hits).into_iter().enumerate() {
             let (pick_roll, roll) = (rolls[(k * 2 + 3) % rolls.len()], rolls[(k * 2 + 4) % rolls.len()]);
-            let (attacker, target, part, gun_sound, at, name, victim) = {
-                let a = actors.borrow();
-                let parts = self.combat.parts.get(&a.placed[h.target].skeleton).filter(|p| !p.is_empty());
-                let pick = parts.map(|p| p[(pick_roll * p.len() as f32) as usize % p.len()].name.clone()).unwrap_or_else(|| "Torso".into());
+            let (attacker, target, part, mult, front, gun_sound, at, name, victim) = {
+                let mut a = actors.borrow_mut();
+                // CombatProcedureAttackRanged::Update @fnv 0x009d0a30
+                // (ai/combat/combatprocedureattackranged.cpp): carry the original
+                // shot ray into the same limb volumes as a player shot.
+                let traced = h.trace.and_then(|(o, p)| self.combat.part_hit(&mut a, h.target, o, p - o));
+                let (pick, mult) = if let Some(part) = traced {
+                    (part.name.clone(), part.mult)
+                } else if h.shot {
+                    ("Torso".into(), 1.0)
+                } else {
+                    let parts = self.combat.parts.get(&a.placed[h.target].skeleton).filter(|p| !p.is_empty());
+                    (parts.map(|p| p[(pick_roll * p.len() as f32) as usize % p.len()].name.clone()).unwrap_or_else(|| "Torso".into()), 1.0)
+                };
+                let facing = a.states[h.target].rot_z;
+                let front = !h.shot && fnv_combat::damage::from_front([facing.sin(), facing.cos()],
+                    (a.states[h.target].pos - a.states[h.attacker].pos).to_array());
                 let sound = h.weapon.filter(|_| h.shot).and_then(|w| self.combat.arms.guns.get(&w)).map(|g| (g.files.clone(), g.min, g.max));
-                (a.placed[h.attacker].form_id, a.placed[h.target].form_id, pick, sound, a.states[h.attacker].pos, a.placed[h.attacker].name.clone(), a.placed[h.target].name.clone())
+                (a.placed[h.attacker].form_id, a.placed[h.target].form_id, pick, mult, front, sound, a.states[h.attacker].pos, a.placed[h.attacker].name.clone(), a.placed[h.target].name.clone())
             };
             if let Some((files, min, max)) = gun_sound {
                 self.sound.effect_at(&files, at + Vec3::new(0.0, 0.0, 110.0), min, max, self.eye, dir, 1.0);
@@ -14070,8 +14083,10 @@ impl World {
             if h.raw <= 0.0 || !self.game.running() {
                 continue;
             }
-            let done = h.weapon.and_then(|w| self.game.rules_hit(attacker, w, None, target, &part, 1.0, 1, false, false, roll, false, 1.0));
-            let done = done.or_else(|| self.game.rules_blow_on(attacker, target, h.raw, &part));
+            let blocking = front && self.combat.npc_blocking.contains(&target);
+            let done = h.weapon.and_then(|w| self.game.rules_hit_inner(attacker, w, None, target, &part, mult,
+                1, false, false, roll, false, 1.0, blocking, front, h.power).map(|v| v.0));
+            let done = done.or_else(|| self.game.rules_blow_on(attacker, target, h.raw, &part, blocking, h.power));
             if let Some(r) = done {
                 crate::info!("NPC fight: {name} hits {victim} ({part}) for {:.1}, health {:.0}{}", r.dealt, r.health, if r.died { ", killed" } else if r.crippled { ", crippled" } else { "" });
                 // Keep the real aggressor for retaliation and requests for help.
@@ -16226,6 +16241,9 @@ impl World {
                     g.reach = self.game.weapon_reach(id);
                     if let Some(def) = self.npc_weapons.entry(id).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), id)) {
                         g.step_clips = STEP_CLIPS.map(|c| def.clips.get(c).cloned());
+                        if let Some(cd) = crate::gamecombat::data() {
+                            self.combat.register_magazine(id, s, def, &cd.tuning);
+                        }
                     }
                 }
             }
@@ -16254,6 +16272,7 @@ impl World {
             let fallback = def.delay.max(contact.unwrap_or(0.0) + 0.2).max(0.55);
             self.combat.arms.attacks.insert(id, TimedAttack::new(kind, contact, duration.unwrap_or(fallback)));
         }
+        self.combat.register_magazine(id, stats, def, &cd.tuning);
         self.combat.arms.guns.insert(id, NpcGun {
             model,
             damage: def.damage,
@@ -16480,8 +16499,13 @@ impl World {
     fn apply_weapon_mods(&mut self) {
         let id = self.gun.def.id;
         let cooked = nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), id);
-        if let Some((model, sighting)) = cooked.as_ref().map(|d| d.with_mods(self.game.weapon_mods_on(id))) {
-            if model != self.gun.def.model {
+        if let Some(mut manifest) = cooked.clone() {
+            let flags = self.game.weapon_mods_on(id);
+            let (model, sighting) = manifest.with_mods(flags);
+            manifest.select_reload(flags);
+            if model != self.gun.def.model || manifest.clips != self.gun.def.clips {
+                self.gun.def.clips = manifest.clips;
+                self.draw_clips_for = None;
                 crate::info!("Weapon: {} looks modded now ({:?} -> {:?})", self.gun.def.name, self.gun.def.model, model);
                 self.gun.def.model = model;
                 self.gun.def.sighting = sighting;
@@ -16522,11 +16546,31 @@ impl World {
             crate::warn!("Weapon {id:08X}: no weapon/{id:08X}.txt");
             return;
         };
-        let mut models: Vec<String> = def.with_mods(self.game.weapon_mods_on(id)).0.into_iter().collect();
+        let mut def = def;
+        let flags = self.game.weapon_mods_on(id);
+        def.select_reload(flags);
+        let mut models: Vec<String> = def.with_mods(flags).0.into_iter().collect();
+        let mut clips: Vec<String> = def.clips.iter()
+            .filter(|(k, v)| v.ends_with(".nvk") && !k.contains("_parts_") && !k.contains("_mod_"))
+            .map(|(_, v)| v.clone()).collect();
+        // Only fetch the current variant's rig and motions. The numeric
+        // animation keys are metadata, never file names.
+        if let Some(model) = models.first().cloned() {
+            let before = clips.len();
+            for tag in ["fp", "tp"] {
+                for action in ["reload", "reloadstart"] {
+                    if let Some(c) = def.clips.get(&format!("{tag}_{action}")) {
+                        clips.extend(def.clips.get(&format!("{tag}_parts_{model}_{c}")).cloned());
+                    }
+                }
+            }
+            if clips.len() > before { models.extend(def.clips.get(&format!("fp_rig_{model}")).cloned()); }
+        }
+        clips.sort_unstable();
+        clips.dedup();
         models.extend(def.muzzle.as_ref().map(|m| m.0.clone()));
         // A fist weapon's hand model worn over the first-person arms is a model, not a clip.
         models.extend(def.clips.get("fp_worn").cloned());
-        let clips: Vec<String> = def.clips.iter().filter(|(k, _)| k.as_str() != "fp_worn").map(|(_, v)| v.clone()).collect();
         let gen = nvv_cooked::texpak::begin_prefetch();
         let (tx, rx) = std::sync::mpsc::channel();
         rayon::spawn(move || {
@@ -16592,7 +16636,9 @@ impl World {
         }
         let mut def = def;
         // Its look with its mods on (a scope, a longer barrel: the WEAP's MWD models).
-        (def.model, def.sighting) = def.with_mods(self.game.weapon_mods_on(id));
+        let flags = self.game.weapon_mods_on(id);
+        (def.model, def.sighting) = def.with_mods(flags);
+        def.select_reload(flags);
         // Its mods' magazine (Extended Magazines) [NVForever WeaponStats::modded].
         if let Some(c) = self.game.modded_clip(id) {
             def.clip = c;

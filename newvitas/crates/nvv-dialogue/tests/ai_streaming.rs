@@ -168,6 +168,13 @@ fn check_sunny_route(
     }
     assert_eq!(game.combat_target_of(foe), Some(sunny));
     assert_eq!(game.combat_target_of(sunny), Some(foe));
+    let before = ai.ai.agents[&sunny].activity;
+    for _ in 0..3 {
+        ai.hand_back(&mut game, sunny.0, close, std::f32::consts::PI);
+        assert_eq!(ai.ai.agents[&sunny].activity, before);
+        assert_eq!(ai.feet(sunny.0).unwrap().0, close);
+        assert_eq!(game.combat_target_of(sunny), Some(foe));
+    }
     assert!(!game.provocations.attacked.contains(&sunny));
 }
 

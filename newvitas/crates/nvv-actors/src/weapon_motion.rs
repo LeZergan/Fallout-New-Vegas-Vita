@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Weapon KF transforms belong to the equipped NIF's nodes. Bake model-space
+//! deltas so the existing skin shader can move parts in the same draw calls.
+//! NiControllerSequence::AttachInterpolators @fnv 0x00a30900
+//! (gamebryo2.2/corelibs/nianimation/nicontrollersequence.cpp).
+use crate::{pose_of, short_hash, AnimFile, Out, Pose};
+use fnv_nif::{anim::TrackData, scene::SceneObject};
+use glam::{Mat4, Quat, Vec3};
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub struct Rig {
+    pub chains: Vec<Vec<(usize, String, Pose)>>,
+}
+
+impl Rig {
+    pub fn slot(&mut self, shape: &SceneObject, nodes: &HashMap<usize, &SceneObject>) -> u8 {
+        let mut next = shape.parent;
+        let mut chain = Vec::new();
+        while let Some(node) = next.and_then(|i| nodes.get(&i)) {
+            if node.parent.is_none() { break; } // mesh extractor discards the root
+            if chain.len() >= 32 { return 0; }
+            chain.push((node.block, node.name.as_deref().unwrap_or("").to_ascii_lowercase(), pose_of(&node.transform)));
+            next = node.parent;
+        }
+        if !chain.iter().any(|(_, name, _)| name.starts_with("##")) { return 0; }
+        if let Some(i) = self.chains.iter().position(|c| c[0].0 == chain[0].0) { return i as u8 + 1; }
+        if self.chains.len() >= 31 { return 0; }
+        self.chains.push(chain);
+        self.chains.len() as u8
+    }
+}
+
+fn matrix(p: &Pose) -> Mat4 {
+    Mat4::from_scale_rotation_translation(Vec3::splat(p.s),
+        Quat::from_xyzw(p.q[1], p.q[2], p.q[3], p.q[0]), p.t.into())
+}
+
+fn bake(rig: &Rig, bytes: &[u8], schema: &fnv_nif::schema::Schema) -> Option<AnimFile> {
+    let file = fnv_nif::file::NifFile::parse(bytes, Some(schema)).ok()?;
+    let dec = fnv_nif::scene::Decoded::new(&file, bytes, schema);
+    let seq = fnv_nif::anim::sequences(&file, &dec).into_iter().next()?;
+    let seconds = seq.stop_time - seq.start_time;
+    if !(0.001..=60.0).contains(&seconds) { return None; }
+    let mut tracks = HashMap::new();
+    for tr in &seq.tracks {
+        if let (Some(name), TrackData::Transform(t)) = (&tr.node_name, &tr.data) {
+            tracks.entry(name.to_ascii_lowercase()).or_insert(t);
+        }
+    }
+    let mut bindings = Vec::new();
+    for (i, chain) in rig.chains.iter().enumerate() {
+        if !chain.iter().any(|(_, n, _)| tracks.contains_key(n)) { continue; }
+        let bind = chain.iter().rev().fold(Mat4::IDENTITY, |m, (_, _, p)| m * matrix(p));
+        if bind.determinant().abs() < 1e-8 { continue; }
+        bindings.push(((i + 1) as u16, chain, bind.inverse()));
+    }
+    if bindings.is_empty() { return None; }
+    let last = ((seconds * 30.).round() as usize).max(1);
+    let fps = last as f32 / seconds;
+    let mut frames = Vec::with_capacity(last + 1);
+    for f in 0..=last {
+        let t = if f == last { seq.stop_time } else { seq.start_time + f as f32 / fps };
+        let mut frame = Vec::with_capacity(bindings.len());
+        for (_, chain, inv) in &bindings {
+            let mut world = Mat4::IDENTITY;
+            for (_, name, bind) in chain.iter().rev() {
+                let mut p = bind.clone();
+                if let Some(tt) = tracks.get(name) {
+                    p.t = tt.translation.sample(t).unwrap_or(p.t);
+                    p.q = tt.rotation_at(t).unwrap_or(p.q);
+                }
+                world *= matrix(&p);
+            }
+            let delta = world * *inv;
+            if !delta.is_finite() { return None; }
+            let (_, q, pos) = delta.to_scale_rotation_translation();
+            let q = q.normalize();
+            if !q.is_finite() { return None; }
+            frame.push(Pose { t: pos.to_array(), q: [q.w, q.x, q.y, q.z], s: 1. });
+        }
+        frames.push(frame);
+    }
+    Some(AnimFile { bones: bindings.iter().map(|b| b.0).collect(), frames, fps })
+}
+
+// Folder packs index a 16-digit hex basename. Keep the rig and rigid
+// model distinct even after loose files are packed.
+pub fn model_file(model: &str) -> String {
+    format!("{}.nvm", short_hash(&format!("joint-{model}")))
+}
+
+pub fn cook(out: &mut Out, models: &str, clips: &str) -> String {
+    let mut text = String::new();
+    for model in models.lines().filter(|l| l.starts_with("model ") || l.starts_with("model_mod "))
+        .filter_map(|l| l.split_whitespace().last()).take(8) {
+        let Some(rig) = out.weapon_rigs.get(model) else { continue };
+        text += &format!("fp_rig_{model} {}\n", model_file(model));
+        for (key, clip) in clips.lines().filter_map(|l| l.split_once(' ')).filter(|(k, _)| k.ends_with("reload") || k.ends_with("reloadstart")).take(8) {
+            let Some(path) = out.reload_paths.get(clip) else { continue };
+            let Some(bytes) = out.vfs.read(path) else { continue };
+            let Some(anim) = bake(rig, &bytes, &out.schema) else { continue };
+            let name = format!("{}.nvk", short_hash(&format!("joint|{model}|{clip}")));
+            out.write("anims", &name, &anim.to_packed());
+            text += &format!("{}_parts_{model}_{clip} {name}\n", &key[..2]);
+        }
+    }
+    text
+}

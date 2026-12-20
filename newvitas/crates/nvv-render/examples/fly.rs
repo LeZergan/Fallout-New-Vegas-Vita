@@ -1656,7 +1656,7 @@ Stimpak 4")),
                     !world.height_at(p.x, p.y).is_some_and(|h| h > p.z)
                 })
             }, &mut |_, _| true); // Terrain-only viewer has no collision world.
-            for &(i, hit, dmg) in &ev.npc_shots {
+            for &(i, hit, dmg, _) in &ev.npc_shots {
                 let a = actors.as_ref().unwrap().borrow();
                 if let Some(g) = combat.arms.gun_of(a.placed[i].form_id) {
                     snd.effect_at(&g.files.clone(), a.states[i].pos + Vec3::new(0.0, 0.0, 110.0), g.min, g.max, eye_at, dir, 1.0);

@@ -858,7 +858,7 @@ impl GameLayer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn rules_hit_inner(
+    pub(crate) fn rules_hit_inner(
         &mut self,
         attacker_ref: u32,
         weapon: u32,
@@ -1376,7 +1376,7 @@ impl GameLayer {
     /// body part `location` (0 the whole body) so its death and lost limb are the game's
     /// [NVForever combat-rules.md; dismemberment.md §2]. The attacker's unarmed effect
     /// rides with it as on the player.
-    pub fn rules_blow_on(&mut self, attacker_ref: u32, target: u32, raw: f32, part: &str) -> Option<HitResultView> {
+    pub fn rules_blow_on(&mut self, attacker_ref: u32, target: u32, raw: f32, part: &str, frontal_block: bool, power: bool) -> Option<HitResultView> {
         let cd = data()?;
         let GameLayer::Running(g, ..) = self else { return None };
         let (a_id, t_id) = (FormId(attacker_ref), FormId(target));
@@ -1385,12 +1385,15 @@ impl GameLayer {
         if g.is_dead(t_id) {
             return None;
         }
-        if let Some((item, _)) = g.unarmed_effect(a_id) {
-            g.apply_hit_effect(t_id, item, Some(a_id));
+        if !frontal_block || power {
+            if let Some((item, _)) = g.unarmed_effect(a_id) {
+                g.apply_hit_effect(t_id, item, Some(a_id));
+            }
         }
         let (dt, dr) = target_armor(g, &cd.forms, t_id);
         let through = (raw - dt) * (1.0 - dr.clamp(0.0, cd.rules.max_armor_rating) / 100.0);
         let dealt = through.max(raw * cd.tuning.dt_floor).max(0.0);
+        let (dealt, _, _) = incoming_block_outcome(&cd.tuning, dealt, frontal_block, frontal_block, power);
         let limb = pi.condition.map(|code| fnv_game::combat::LimbHit { condition: code, health_percent: pi.health_percent, damage: dealt as f64, points: false });
         let info = fnv_game::combat::HitInfo { attacker: Some(a_id), location, base_weapon_damage: raw as f64, limb, ..Default::default() };
         let r = g.hit(t_id, dealt as f64, info);

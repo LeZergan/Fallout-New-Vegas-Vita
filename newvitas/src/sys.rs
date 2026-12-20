@@ -221,6 +221,7 @@ extern "C" {
     pub fn sceKernelChangeThreadCpuAffinityMask(thid: SceUID, mask: c_int) -> c_int;
     pub fn sceKernelGetCpuId() -> c_int;
     pub fn sceKernelDelayThread(usec: c_uint) -> c_int;
+    #[cfg(target_os = "vita")]
     pub fn sceKernelGetProcessTimeWide() -> u64;
     /// Ends the process at once (std::process::exit hangs while vitaGL's splash thread runs).
     pub fn sceKernelExitProcess(res: c_int) -> c_int;
@@ -297,6 +298,14 @@ extern "C" {
     pub fn glClear(mask: c_uint);
 }
 
+#[cfg(not(target_os = "vita"))]
+#[allow(non_snake_case)]
+pub unsafe fn sceKernelGetProcessTimeWide() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+#[cfg(target_os = "vita")]
 extern "C" {
     fn __errno() -> *mut i32;
 }
@@ -304,6 +313,7 @@ extern "C" {
 /// `readlink` for Rust's std (`std::fs::read_link`, reached through NVForever's game layer):
 /// newlib on the Vita has none, and the Vita's file systems have no symbolic links, so it
 /// fails with ENOSYS [documented: newlib's errno.h, ENOSYS 88].
+#[cfg(target_os = "vita")]
 #[no_mangle]
 pub extern "C" fn readlink(_path: *const c_char, _buf: *mut c_char, _size: usize) -> isize {
     unsafe { *__errno() = 88 };

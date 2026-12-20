@@ -461,6 +461,8 @@ pub struct ActorSet {
     pub sync: bool,
     /// Models held in the hand (actor index → one-bone model in `actors/models`).
     pub held: HashMap<usize, String>,
+    // Player rigs only, keyed by their selected arm clip.
+    weapon_motion: HashMap<String, (Rc<ModelRt>, Rc<AnimRt>)>,
     /// A change laid over an actor's whole pose (model space), its weapon included: the
     /// first-person arms brought up onto the eye down the sights (true iron sights).
     pub adjust: HashMap<usize, Mat4>,
@@ -685,6 +687,7 @@ impl ActorSet {
             stats,
             sync: false,
             held: HashMap::new(),
+            weapon_motion: HashMap::new(),
             adjust: HashMap::new(),
             attached: HashMap::new(),
             attached_on: false,
@@ -752,6 +755,7 @@ impl ActorSet {
             stats: ActorStats::default(),
             sync: true,
             held: HashMap::new(),
+            weapon_motion: HashMap::new(),
             adjust: HashMap::new(),
             attached: HashMap::new(),
             attached_on: false,
@@ -1270,6 +1274,39 @@ impl ActorSet {
         Some((name.as_str(), self.models.get(name).is_some_and(|m| m.is_some())))
     }
 
+    pub(crate) fn weapon_motion(&mut self, r: &mut Renderer, model: Option<&str>, clips: &HashMap<String, String>, view: &str) {
+        // The player rigs live through every weapon change. Release the
+        // previous moving model before uploading another one. Ordinary
+        // actor trim does not run on the first-person set.
+        let next = model.and_then(|m| clips.get(&format!("fp_rig_{m}")));
+        if let Some((old, _)) = self.weapon_motion.values().next() {
+            let previous = self.models.iter().find_map(|(name, m)|
+                m.as_ref().filter(|v| Rc::ptr_eq(v, old)).map(|_| name.clone()));
+            self.anims.retain(|_, a| !a.as_ref().is_some_and(|a|
+                self.weapon_motion.values().any(|(_, v)| Rc::ptr_eq(v, a))));
+            self.weapon_motion.clear();
+            if let Some(name) = previous.filter(|n| Some(n) != next) {
+                if self.models.get(&name).and_then(Option::as_ref).is_some_and(|m| Rc::strong_count(m) == 1) {
+                    if let Some(Some(m)) = self.models.remove(&name) {
+                        if let Ok(model) = Rc::try_unwrap(m) { free_model_rt(r, model); }
+                    }
+                }
+            }
+        }
+        let Some(model) = model else { return };
+        let Some(rig_file) = clips.get(&format!("fp_rig_{model}")) else { return };
+        for action in ["reload", "reloadstart"] {
+            let Some(clip) = clips.get(&format!("{view}_{action}")) else { continue };
+            let Some(file) = clips.get(&format!("{view}_parts_{model}_{clip}")) else { continue };
+            let Some(anim) = self.anim(file) else { continue };
+            let Some(rig) = self.model(r, rig_file, &|_| {}) else { continue };
+            if rig.palette.len() <= 32 && anim.frames.len() >= 2 &&
+                anim.bones.iter().all(|&b| b > 0 && b < rig.palette.len()) {
+                self.weapon_motion.insert(clip.clone(), (rig, anim));
+            }
+        }
+    }
+
     pub fn preload_model(&mut self, r: &mut Renderer, name: &str) {
         let _ = self.model(r, name, &|_| {});
     }
@@ -1469,7 +1506,14 @@ impl ActorSet {
         let sk = self.skeleton(&p.skeleton)?;
         let b = sk.names.iter().position(|n| n.eq_ignore_ascii_case(name))?;
         let anim = p.anim.as_deref().and_then(|a| self.anim(a));
-        let world = pose(&sk, anim.as_deref(), st.anim_t);
+        // Camera1st, sights and muzzle must sample exactly the pose shown
+        // during ReloadStart and every insert rewind (playercharacter.cpp
+        // PlayerCharacter::ReloadLoop @fnv 0x0095d450).
+        let mut local = pose_locals(&sk, anim.as_deref(), st.anim_t, None);
+        if let Some((from, age)) = self.fading.get(&i) {
+            blend_locals(&mut local, from, *age);
+        }
+        let world = compose(&sk, &local);
         Some(state_matrix(&p, &st) * Mat4::from(world[b]))
     }
 
@@ -1801,14 +1845,8 @@ impl ActorSet {
                     }
                     if let Some((from, age)) = self.fading.get_mut(&i) {
                         *age += dt;
-                        let k = (*age / BLEND).clamp(0.0, 1.0);
-                        if k >= 1.0 || from.len() != local.len() {
+                        if !blend_locals(&mut local, from, *age) {
                             self.fading.remove(&i);
-                        } else {
-                            let k = k * k * (3.0 - 2.0 * k);
-                            for (l, f) in local.iter_mut().zip(from.iter()) {
-                                *l = blend_affine(f, l, k);
-                            }
                         }
                     }
                     self.shown.insert(i, (drawn_clip, local.clone()));
@@ -1907,7 +1945,15 @@ impl ActorSet {
                             }
                         }
                     }
-                    self.stats.triangles += unsafe { draw_model(r, &self.programs, &hm, &ONE_BONE, viewproj, &hand, camera, light, None, level) };
+                    let (key, time) = self.overlay.get(&i).map_or((clip_name, base_t), |(n, t)| (Some(n.as_str()), *t));
+                    if let Some((rig, motion)) = key.and_then(|key| self.weapon_motion.get(key)) {
+                        let mut palette = [0.0; 32 * 12];
+                        let palette = &mut palette[..rig.palette.len() * 12];
+                        weapon_palette(palette, motion, time);
+                        self.stats.triangles += unsafe { draw_model(r, &self.programs, rig, palette, viewproj, &hand, camera, light, None, level) };
+                    } else {
+                        self.stats.triangles += unsafe { draw_model(r, &self.programs, &hm, &ONE_BONE, viewproj, &hand, camera, light, None, level) };
+                    }
                 }
             }
             self.stats.drawn += 1;
@@ -2052,7 +2098,17 @@ pub const LOOSE_DISTANCE: f32 = 3500.0;
 const SMALL_RADIUS: f32 = 12.0;
 const SMALL_DISTANCE: f32 = 1800.0;
 
-/// Blends two bone transforms: `k` 0 is `a`, 1 is `b`.
+/// Crossfade the displayed pose and any queried bones on the same clock.
+fn blend_locals(local: &mut [Affine3A], from: &[Affine3A], age: f32) -> bool {
+    let k = (age / BLEND).clamp(0.0, 1.0);
+    if k >= 1.0 || from.len() != local.len() { return false; }
+    let k = k * k * (3.0 - 2.0 * k);
+    for (l, f) in local.iter_mut().zip(from) {
+        *l = blend_affine(f, l, k);
+    }
+    true
+}
+
 fn blend_affine(a: &Affine3A, b: &Affine3A, k: f32) -> Affine3A {
     let (sa, ra, ta) = a.to_scale_rotation_translation();
     let (sb, rb, tb) = b.to_scale_rotation_translation();
@@ -2166,12 +2222,17 @@ fn apply_ragdoll(sk: &SkelRt, world: &mut [Affine3A], rag: &[(usize, Mat4)], wor
             if let Some(p) = sk.parents[b].filter(|&p| p < b && set[p].is_some()) {
                 let length = (before[b].translation - before[p].translation).length();
                 let delta = m.translation - world[p].translation;
-                if length > 0.01 && delta.length_squared() > (1.08 * length).powi(2) {
-                    m.translation = world[p].translation + delta.normalize_or_zero() * (1.08 * length);
+                if length > 0.01 && !(0.92 * length..=1.08 * length).contains(&delta.length()) {
+                    let rest = (world[p] * (before[p].inverse() * before[b])).translation - world[p].translation;
+                    m.translation = world[p].translation + delta.normalize_or(rest.normalize_or_zero())
+                        * delta.length().clamp(0.92 * length, 1.08 * length);
                 }
             }
             world[b] = m;
         } else if let Some(p) = sk.parents[b].filter(|&p| p < b) {
+            // Preserve a simulated ancestor through a twist/helper node
+            // without a second per-frame allocation.
+            set[b] = set[p];
             // Its place under its parent as the clip had it.
             let local = before[p].inverse() * before[b];
             world[b] = world[p] * local;
@@ -2484,6 +2545,18 @@ struct SkinLook {
 #[allow(clippy::too_many_arguments)]
 /// A model's bone palette for a pose: three rows of each of its bones' skinning matrix (the
 /// pose's world transform times the bone's inverse bind), in the model's palette order.
+fn weapon_palette(palette: &mut [f32], motion: &AnimRt, time: f32) {
+    let mut local = [Affine3A::IDENTITY; 32];
+    let end = (motion.frames.len() - 1) as f32 / motion.fps;
+    sample_into(&mut local, motion, time.clamp(0., (end - 0.0001).max(0.)), None, None);
+    for (dst, bone) in palette.chunks_exact_mut(12).zip(local.iter()) {
+        let m = Mat4::from(*bone);
+        for row in 0..3 {
+            dst[row * 4..row * 4 + 4].copy_from_slice(&m.row(row).to_array());
+        }
+    }
+}
+
 fn bone_palette(world: &[Affine3A], sk: &SkelRt, m: &ModelRt) -> Vec<f32> {
     let mut pal = Vec::with_capacity(m.palette.len() * 12);
     for &b in &m.palette {
@@ -3026,6 +3099,85 @@ mod tests {
         let all = [65535.0_f32; 4];
         for slot in 0..64 {
             assert_eq!(hl_at_cpu(all, slot as f32), 1.0, "all-ones slot {slot}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NVV_WEAPON_FIXTURES pointing to cooked weapons with moving parts"]
+    fn cooked_reload_parts_drive_vertices_on_the_arm_clock() {
+        let root = std::path::PathBuf::from(std::env::var_os("NVV_WEAPON_FIXTURES").expect("weapon data"));
+        let mut checked = 0;
+        let mut moving = std::collections::HashSet::new();
+        for entry in std::fs::read_dir(root.join("weapon")).unwrap() {
+            let entry = entry.unwrap();
+            let text = std::fs::read_to_string(entry.path()).unwrap();
+            for line in text.lines().filter(|l| l.starts_with("fp_parts_") || l.starts_with("tp_parts_")) {
+                let (key, file) = line.split_once(' ').unwrap();
+                let (model, clip) = key[9..].split_once('_').unwrap();
+                let read = |folder: &str, name: &str| std::fs::read(root.join("actors").join(folder).join(name)).unwrap();
+                let rig_file = text.lines().find_map(|s| s.strip_prefix(&format!("fp_rig_{model} "))).unwrap();
+                assert!(nvv_cooked::texpak::key_of_any(rig_file).is_some());
+                let rig = ModelFile::from_bytes(&read("models", rig_file)).unwrap();
+                let arm = AnimFile::from_bytes(&read("anims", clip)).unwrap();
+                let part = AnimFile::from_bytes(&read("anims", file)).unwrap();
+                assert_eq!((arm.fps, arm.frames.len()), (part.fps, part.frames.len()));
+                assert!(rig.palette.len() <= 32);
+                for &slot in &part.bones {
+                    assert!(slot > 0 && (slot as usize) < rig.palette.len());
+                    assert!(rig.batches.iter().any(|b| b.vertices.chunks_exact(nvv_cooked::actors::VERTEX_BYTES).any(|v| v[28] == slot as u8)));
+                }
+                let anim = AnimRt { fps: part.fps, bones: part.bones.iter().map(|&b| b as usize).collect(), frames: part.frames };
+                let mut palette = vec![0.; rig.palette.len() * 12];
+                let mut initial = Vec::new();
+                let mut motion = false;
+                for frame in 0..anim.frames.len() {
+                    weapon_palette(&mut palette, &anim, frame as f32 / anim.fps);
+                    assert_eq!(&palette[..12], &ONE_BONE);
+                    assert!(palette.iter().all(|v| v.is_finite()));
+                    if frame == 0 { initial.clone_from(&palette); }
+                    motion |= palette.iter().zip(&initial).any(|(a, b)| (a - b).abs() > 0.001);
+                }
+                if motion && text.lines().any(|l| l == format!("model {model}")) &&
+                    text.lines().any(|l| l == format!("fp_reload {clip}")) {
+                    moving.insert(entry.path().file_stem().unwrap().to_string_lossy().to_string());
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+        eprintln!("checked {checked} weapon model / reload clip pairs, {} base guns move in first person", moving.len());
+        for form in ["0008F216", "0008F21A", "0007EA24", "00004333", "0008ED0B", "000E3778"] {
+            assert!(moving.contains(form), "missing moving first-person parts for {form}");
+        }
+    }
+
+    #[test]
+    fn ragdoll_preserves_length_across_unmapped_twist_joint() {
+        let sk = SkelRt {
+            parents: vec![None, Some(0), Some(1)],
+            bind_local: vec![Affine3A::IDENTITY; 3],
+            orig_bind_local: vec![Affine3A::IDENTITY; 3],
+            inv_bind_world: vec![Affine3A::IDENTITY; 3],
+            weapon_bone: None,
+            names: vec!["upper".into(), "twist".into(), "lower".into()],
+            upper: vec![false; 3],
+            accum: None,
+        };
+        for x in [10., 200.] {
+            let mut world = [Affine3A::IDENTITY, Affine3A::from_translation(Vec3::X * 10.), Affine3A::from_translation(Vec3::X * 20.)];
+            apply_ragdoll(&sk, &mut world, &[(0, Mat4::IDENTITY), (2, Mat4::from_translation(Vec3::X * x))], &Mat4::IDENTITY);
+            let d = world[1].translation.distance(world[2].translation);
+            assert!((9.19..=10.81).contains(&d));
+        }
+    }
+
+    #[test]
+    fn reload_camera_and_grip_share_the_same_blend() {
+        let start = [Affine3A::IDENTITY, Affine3A::from_translation(Vec3::X)];
+        for step in 0..=10 {
+            let mut end = [Affine3A::from_translation(Vec3::X * 20.), Affine3A::from_translation(Vec3::X * 21.)];
+            blend_locals(&mut end, &start, step as f32 * BLEND / 10.);
+            assert!((end[1].translation.x - end[0].translation.x - 1.).abs() < 1e-5);
         }
     }
 

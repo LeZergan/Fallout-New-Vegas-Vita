@@ -304,6 +304,12 @@ pub fn node_names(data: &[u8], schema: &Schema) -> Result<Vec<String>, MeshError
 /// the pose its reference stores (`XRGD`: the cave's skeletons lying where the original
 /// has them, not standing in the file's pose with their arms out).
 pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [f32; 9])>) -> Result<Model, MeshError> {
+    extract_parts(data, schema, pose, |_, _| {})
+}
+
+/// Report each emitted shape and its ancestry in exactly the mesh's part order.
+pub fn extract_parts(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [f32; 9])>,
+    mut visit: impl FnMut(&SceneObject, &HashMap<usize, &SceneObject>)) -> Result<Model, MeshError> {
     let file = NifFile::parse(data, Some(schema)).map_err(|e| MeshError::Parse(e.to_string()))?;
     let dec = Decoded::new(&file, data, schema);
     let objects = scene_objects(&file, &dec);
@@ -401,6 +407,7 @@ pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
         } else {
             None
         };
+        visit(o, &by_block);
         model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, two_sided: two_sided(&dec, shape), unlit, external_emittance: shader_flag(&dec, shape, 29), glow: if unlit { None } else { glow(&dec, shape) }, segments });
     }
     if model.parts.is_empty() {

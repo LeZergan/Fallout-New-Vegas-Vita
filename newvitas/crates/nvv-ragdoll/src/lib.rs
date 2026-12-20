@@ -42,14 +42,14 @@ pub const SETTLE: f32 = 0.45;
 /// The share of the shot's shove the bodies it did not strike get [design].
 pub const SHOVE_REST: f32 = 0.25;
 const STEP: f32 = 1.0 / 60.0;
-/// Normal cap, also used after a long stall.
+/// Limit after a long stall.
 const MAX_STEPS: usize = 3;
 
 // havok/physics/dynamics/world/hkpworld.cpp @fnv 0x00c6ae70 steps by
-// physics delta. Vita scheduling: allow one extra fixed tick for a missed
-// 30 Hz dispatch. A long hitch must not trigger unbounded catch-up.
+// physics delta. Vita scheduling: recover up to three 30 Hz frames per worker
+// dispatch, with one tick of scheduling jitter. Bound long hitches.
 fn step_limit(dt: f32) -> usize {
-    if dt > STEP * 3.0 && dt <= STEP * 5.0 { 4 } else { MAX_STEPS }
+    if dt <= STEP * 7.0 { 6 } else { MAX_STEPS }
 }
 /// fnv-phys's `JOINT_DAMPING` and `MAX_FRICTION`, and its limit clamp.
 const JOINT_DAMPING: f32 = 6.0;
@@ -294,6 +294,7 @@ fn mat_of(p: &Pose) -> Mat4 {
 }
 
 struct Active {
+    slot: usize,
     /// (bone, body, the original scaled bone in the rigid body's local frame).
     bodies: Vec<(usize, RigidBodyHandle, Mat4)>,
     age: f32,
@@ -481,6 +482,11 @@ impl RagdollWorld {
                 .map(|(k, _)| k) else { break };
             self.freeze(old);
         }
+        // Each patch belongs to one fall. Overlapping copies of a floor must
+        // never apply duplicate contacts or support a neighbour on a different deck.
+        let slot = (0..MAX_ACTIVE).find(|s| !self.active.values().any(|a| a.slot == *s)).unwrap();
+        let body_group = Group::from_bits_truncate(1 << (2 * slot));
+        let ground_group = Group::from_bits_truncate(2 << (2 * slot));
         let mut handles = Vec::new();
         let mut by_def = vec![None; def.bodies.len()];
         let mut damping = Vec::new();
@@ -524,7 +530,7 @@ impl RagdollWorld {
                     // The bodies of a ragdoll meet the ground only, not one another: shapes
                     // that start overlapping (an arm in the torso in the pose it died in)
                     // pushed limbs off at speed, as if cut off (seen 2026-11-28).
-                    .collision_groups(InteractionGroups::new(Group::GROUP_1, Group::GROUP_2, InteractionTestMode::And))
+                    .collision_groups(InteractionGroups::new(body_group, ground_group, InteractionTestMode::And))
                     .build();
                 self.w.insert_collider(c, Some(h));
             }
@@ -544,13 +550,13 @@ impl RagdollWorld {
             let verts: Vec<Vector> = ground.iter().flat_map(|t| t.iter().map(|p| Vector::new(p.x * K, p.y * K, p.z * K))).collect();
             let idx: Vec<[u32; 3]> = (0..ground.len() as u32).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
             if let Ok(mesh) = SharedShape::trimesh(verts, idx) {
-                let g = self.w.insert_collider(ColliderBuilder::new(mesh).friction(0.8).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::GROUP_1, InteractionTestMode::And)).build(), None);
+                let g = self.w.insert_collider(ColliderBuilder::new(mesh).friction(0.8).collision_groups(InteractionGroups::new(ground_group, body_group, InteractionTestMode::And)).build(), None);
                 self.ground.insert(id, g);
             }
         }
         let n = handles.len();
         let marks = handles.iter().map(|(_, h, _)| self.body_at(*h)).collect();
-        self.active.insert(id, Active { bodies: handles, age: 0.0, marks, window: 0.0, calm: 0.0, settling: None, damping });
+        self.active.insert(id, Active { slot, bodies: handles, age: 0.0, marks, window: 0.0, calm: 0.0, settling: None, damping });
         n
     }
 
@@ -574,8 +580,8 @@ impl RagdollWorld {
         }
         // The worker can miss frames. Count only simulated time toward
         // settling, otherwise a backlog can freeze a body in mid-air.
-        // Preserve a missed display frame for the next job, without increasing its work cap.
-        self.acc = (self.acc + dt.max(0.0)).min(STEP * (MAX_STEPS + 2) as f32);
+        // Keep one fractional tick of backlog across dispatches.
+        self.acc = (self.acc + dt.max(0.0)).min(STEP * (step_limit(dt) + 1) as f32);
         let mut steps = 0;
         let mut simulated = 0.0;
         while steps < step_limit(dt) && self.acc + 1e-7 >= STEP {
@@ -985,6 +991,22 @@ joint 1 0 0 0 0 30 0 0 ball\n";
         w.run_all(vec![Request::Remove(3)], STEP);
         assert_eq!(w.moving(), 0);
         w.publish(|_, _| panic!("stale pose after removal"));
+    }
+
+    #[test]
+    fn three_frame_dispatch_keeps_time_and_ground_is_private() {
+        let d = RagdollDef::parse(TWO);
+        let mut w = RagdollWorld::new();
+        let bones = [Mat4::from_translation(Vec3::Z * 100.0), Mat4::from_translation(Vec3::new(30.0, 0.0, 100.0))];
+        let floor = [[Vec3::new(-500., -500., 0.), Vec3::new(500., -500., 0.), Vec3::new(0., 500., 0.)]];
+        w.spawn(2, &d, &bones, Vec3::ZERO, &floor);
+        w.spawn(3, &d, &bones, Vec3::ZERO, &[]);
+        for _ in 0..10 { w.update(0.1); }
+        assert!((w.active[&3].age - 1.0).abs() < 1e-5);
+        assert!(w.poses(3).unwrap()[0].1.w_axis.z < -10.0);
+        assert!(w.poses(2).unwrap()[0].1.w_axis.z > 0.0);
+        for _ in 0..40 { w.update(0.1); }
+        assert_eq!(w.moving(), 0);
     }
 
     #[test]
