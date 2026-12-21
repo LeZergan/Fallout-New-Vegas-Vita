@@ -214,6 +214,20 @@ impl PlayerBody {
         self.set.set_bone_rest_from_clip(0, "Weapon", equip);
     }
 
+    /// The files [`Self::set_weapon`] reads for this weapon that are not in yet (its clips,
+    /// the weapon held), as jobs for workers ([`crate::actors::FileJob::read`]); give the
+    /// results to [`Self::take_weapon_files`] before `set_weapon`, which then reads nothing.
+    pub fn weapon_jobs(&self, model: Option<&str>, clips: &HashMap<String, String>) -> Vec<crate::actors::FileJob> {
+        let mut names: Vec<String> = BASES.iter().chain(ACTIONS).filter_map(|key| clips.get(&format!("tp_{key}")).cloned()).collect();
+        names.extend(clips.get("tp_equip").or_else(|| clips.get("fp_equip")).cloned());
+        self.set.weapon_jobs(model, clips, "tp", model.map(str::to_string).into_iter().collect(), names)
+    }
+
+    /// Takes in the files read for [`Self::weapon_jobs`].
+    pub fn take_weapon_files(&mut self, r: &mut Renderer, model: Option<&str>, clips: &HashMap<String, String>, files: Vec<(crate::actors::FileJob, crate::actors::FileRead)>) {
+        self.set.take_weapon_files(r, model, clips, "tp", files);
+    }
+
     /// The body's skeleton (cooked file name).
     pub fn skeleton(&self) -> &str {
         &self.set.placed[0].skeleton

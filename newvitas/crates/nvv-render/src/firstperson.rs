@@ -274,6 +274,20 @@ impl FirstPersonRig {
         self.len = std::array::from_fn(|i| self.set.clip_length(i, Clip::Idle).unwrap_or(1.0).max(0.05));
     }
 
+    /// The files [`Self::set_weapon`] reads for this weapon that are not in yet, as jobs for
+    /// workers ([`crate::actors::FileJob::read`]); give the results to
+    /// [`Self::take_weapon_files`] before `set_weapon`, which then reads nothing.
+    pub fn weapon_jobs(&self, model: Option<&str>, clips: &std::collections::HashMap<String, String>) -> Vec<crate::actors::FileJob> {
+        let mut names: Vec<String> = self.defaults.iter().enumerate().map(|(i, d)| weapon_clip(clips, i, d).to_owned()).collect();
+        names.extend(clips.get("fp_equip").cloned());
+        self.set.weapon_jobs(model, clips, "fp", hand_models(model, clips), names)
+    }
+
+    /// Takes in the files read for [`Self::weapon_jobs`].
+    pub fn take_weapon_files(&mut self, r: &mut Renderer, model: Option<&str>, clips: &std::collections::HashMap<String, String>, files: Vec<(crate::actors::FileJob, crate::actors::FileRead)>) {
+        self.set.take_weapon_files(r, model, clips, "fp", files);
+    }
+
     pub fn has_reload_open(&self) -> bool {
         self.has_reload_open
     }

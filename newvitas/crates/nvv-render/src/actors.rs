@@ -842,10 +842,6 @@ impl ActorSet {
         }
     }
 
-    fn read(&self, sub: &str, name: &str) -> Option<Vec<u8>> {
-        nvv_cooked::texpak::read_actor_file(&self.dir, sub, name)
-    }
-
     /// Lays corpse `i` out in the pose its reference stores (`XRGD`, cooked as
     /// `actors/poses.txt`), as NVForever does for a corpse placed by the designers
     /// (dead-on-spawn.md §5, engine `authored_pose`): `bodies` are its skeleton's ragdoll
@@ -967,9 +963,7 @@ impl ActorSet {
             return a.clone();
         }
         let t = std::time::Instant::now();
-        let a = self.read("anims", name).and_then(|b| AnimFile::from_bytes(&b).ok()).filter(|a| !a.frames.is_empty()).map(|a| {
-            Rc::new(AnimRt { fps: a.fps.max(1.0), bones: a.bones.iter().map(|&b| b as usize).collect(), frames: a.frames })
-        });
+        let a = clip_rt(read_clip(&self.dir, name));
         SYNC_LOAD_US[2].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         SYNC_LOAD_US[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.anims.insert(name.to_string(), a.clone());
@@ -1326,6 +1320,36 @@ impl ActorSet {
         Some((name.as_str(), self.models.get(name).is_some_and(|m| m.is_some())))
     }
 
+    /// The jobs for the files a player rig's weapon change reads (`models` and `clips`
+    /// besides the moving parts of [`Self::weapon_motion`] for `view`).
+    pub(crate) fn weapon_jobs(&self, model: Option<&str>, clips: &HashMap<String, String>, view: &str, mut models: Vec<String>, mut names: Vec<String>) -> Vec<FileJob> {
+        let (rig, parts) = Self::weapon_motion_files(model, clips, view);
+        models.extend(rig);
+        names.extend(parts);
+        self.file_jobs(&models, &names)
+    }
+
+    /// Takes in files read for a weapon change ([`Self::weapon_jobs`]). The moving model is
+    /// left out when none of its parts' clips could be read: [`Self::weapon_motion`] does
+    /// not read it then either.
+    pub(crate) fn take_weapon_files(&mut self, r: &mut Renderer, model: Option<&str>, clips: &HashMap<String, String>, view: &str, files: Vec<(FileJob, FileRead)>) {
+        let (rig, parts) = Self::weapon_motion_files(model, clips, view);
+        let read: Vec<String> = files.iter().filter(|(j, f)| j.clip && matches!(f, FileRead::Clip(Some(_)))).map(|(j, _)| j.name.clone()).collect();
+        let no_parts = !parts.iter().any(|c| read.contains(c) || self.anims.get(c).is_some_and(Option::is_some));
+        self.take_files(r, files.into_iter().filter(|(j, _)| !(no_parts && !j.clip && rig.contains(&j.name))).collect());
+    }
+
+    /// The files [`Self::weapon_motion`] reads: the moving model and its parts' clips.
+    pub(crate) fn weapon_motion_files(model: Option<&str>, clips: &HashMap<String, String>, view: &str) -> (Vec<String>, Vec<String>) {
+        let Some(model) = model else { return (Vec::new(), Vec::new()) };
+        let Some(rig_file) = clips.get(&format!("fp_rig_{model}")) else { return (Vec::new(), Vec::new()) };
+        let parts: Vec<String> = ["reload", "reloadstart"]
+            .iter()
+            .filter_map(|action| clips.get(&format!("{view}_parts_{model}_{}", clips.get(&format!("{view}_{action}"))?)).cloned())
+            .collect();
+        (if parts.is_empty() { Vec::new() } else { vec![rig_file.clone()] }, parts)
+    }
+
     pub(crate) fn weapon_motion(&mut self, r: &mut Renderer, model: Option<&str>, clips: &HashMap<String, String>, view: &str) {
         // The player rigs live through every weapon change. Release the
         // previous moving model before uploading another one. Ordinary
@@ -1592,6 +1616,38 @@ impl ActorSet {
     pub fn take_model(&mut self, r: &mut Renderer, name: &str, load: ModelRead) {
         if !self.models.contains_key(name) {
             let _ = self.upload(r, name, load);
+        }
+    }
+
+    /// The files among `models` and `clips` this set has not read yet, as jobs for workers
+    /// ([`FileJob::read`]); hand the results back with [`ActorSet::take_files`]. The
+    /// player's rigs read a weapon's files this way, all at once, instead of one after
+    /// another in the frame of the swap.
+    pub fn file_jobs(&self, models: &[String], clips: &[String]) -> Vec<FileJob> {
+        let mut jobs: Vec<FileJob> = Vec::new();
+        let named = models.iter().map(|n| (n, false)).chain(clips.iter().map(|n| (n, true)));
+        for (name, clip) in named {
+            let missing = if clip { !self.anims.contains_key(name) } else { !self.models.contains_key(name) };
+            let job = FileJob { dir: self.dir.clone(), name: name.clone(), clip };
+            if missing && !jobs.contains(&job) {
+                jobs.push(job);
+            }
+        }
+        jobs
+    }
+
+    /// Files read by [`FileJob::read`] taken in: clips kept, models uploaded and kept, as
+    /// reading them here would have (a file already in stays as it is).
+    pub fn take_files(&mut self, r: &mut Renderer, files: Vec<(FileJob, FileRead)>) {
+        for (job, read) in files {
+            match read {
+                FileRead::Clip(a) => {
+                    if !self.anims.contains_key(&job.name) {
+                        self.anims.insert(job.name, clip_rt(a));
+                    }
+                }
+                FileRead::Model(m) => self.take_model(r, &job.name, m),
+            }
         }
     }
 
@@ -2257,36 +2313,40 @@ fn nod_head(sk: &SkelRt, world: &mut [Affine3A], [pitch, roll, yaw]: [f32; 3]) {
 }
 
 /// Puts a ragdoll's bones (world matrices) into a pose in the actor's space: those bones
-/// where the bodies are, the others kept where they hang from their parents.
+/// turned as their bodies are, the others kept where they hang from their parents.
+///
+/// Each joint of a cooked ragdoll holds its child body's bone origin (`pivot_a` 0) at a
+/// point of its parent body (`pivot_b`) that is where the skeleton's bind pose puts that
+/// bone (actors/ragdolls/*.txt, read against the skeletons: within 1.3 units). The bones
+/// between two bodies (pelvis, neck, clavicles) are not simulated: hung from the parent
+/// body with the clip's pose, they put the child up to 19 units from its joint (a raised
+/// clavicle) while the physics held the child at the joint, and the skin between them
+/// stretched over the gap. So those bones hang in their bind pose, and each simulated bone
+/// starts exactly where its parent chain ends: the solver's gap at a joint (about 1.5
+/// units) is not drawn, the limbs keep their length and the bodies' turns are kept.
 fn apply_ragdoll(sk: &SkelRt, world: &mut [Affine3A], rag: &[(usize, Mat4)], world_m: &Mat4) {
     let inv = Affine3A::from_mat4(world_m.inverse());
     let mut set: Vec<Option<Affine3A>> = vec![None; world.len()];
-    for (b, m) in rag {
-        if *b < set.len() {
-            set[*b] = Some(inv * Affine3A::from_mat4(*m));
+    for (b, m) in rag { if *b < set.len() { set[*b] = Some(inv * Affine3A::from_mat4(*m)); } }
+    // The bones with a simulated bone below them.
+    let mut feeds = vec![false; world.len()];
+    for b in (0..world.len()).rev() {
+        if set[b].is_some() || feeds[b] {
+            if let Some(p) = sk.parents[b].filter(|&p| p < b) { feeds[p] = true; }
         }
     }
+    let bind = |b: usize| sk.bind_local.get(b).copied().unwrap_or(Affine3A::IDENTITY);
     let before = world.to_vec();
     for b in 0..world.len() {
+        let parent = sk.parents[b].filter(|&p| p < b);
         if let Some(mut m) = set[b] {
-            // Keep joint separation close to the animated bone length, even
-            // when the solver lets adjacent bodies pull apart under impulse.
-            if let Some(p) = sk.parents[b].filter(|&p| p < b && set[p].is_some()) {
-                let length = (before[b].translation - before[p].translation).length();
-                let delta = m.translation - world[p].translation;
-                if length > 0.01 && !(0.92 * length..=1.08 * length).contains(&delta.length()) {
-                    let rest = (world[p] * (before[p].inverse() * before[b])).translation - world[p].translation;
-                    m.translation = world[p].translation + delta.normalize_or(rest.normalize_or_zero())
-                        * delta.length().clamp(0.92 * length, 1.08 * length);
-                }
+            if let Some(p) = parent.filter(|&p| set[p].is_some()) {
+                m.translation = world[p].transform_point3a(bind(b).translation);
             }
             world[b] = m;
-        } else if let Some(p) = sk.parents[b].filter(|&p| p < b) {
-            // Preserve a simulated ancestor through a twist/helper node
-            // without a second per-frame allocation.
+        } else if let Some(p) = parent {
+            let local = if set[p].is_some() && feeds[b] { bind(b) } else { before[p].inverse() * before[b] };
             set[b] = set[p];
-            // Its place under its parent as the clip had it.
-            let local = before[p].inverse() * before[b];
             world[b] = world[p] * local;
         }
     }
@@ -2411,6 +2471,46 @@ pub static MODEL_READ_US: [std::sync::atomic::AtomicU64; 4] = [std::sync::atomic
 
 /// A model's file and its textures' bytes, as read from the cooked folder.
 pub type ModelRead = Option<(ModelFile, Vec<(String, Option<Vec<u8>>)>)>;
+
+/// A clip's file read and parsed (any thread): None when it is missing, unreadable or
+/// empty, as [`ActorSet`] keeps such a clip.
+pub type ClipRead = Option<AnimFile>;
+
+/// Clip `name` read and parsed, as every reader of the sets reads one.
+fn read_clip(dir: &Path, name: &str) -> ClipRead {
+    nvv_cooked::texpak::read_actor_file(dir, "anims", name).and_then(|b| AnimFile::from_bytes(&b).ok()).filter(|a| !a.frames.is_empty())
+}
+
+/// A clip read, as the sets keep it.
+fn clip_rt(a: ClipRead) -> Option<Rc<AnimRt>> {
+    a.map(|a| Rc::new(AnimRt { fps: a.fps.max(1.0), bones: a.bones.iter().map(|&b| b as usize).collect(), frames: a.frames }))
+}
+
+/// One file an [`ActorSet`] is to read: a model (and its textures) or a clip.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FileJob {
+    dir: PathBuf,
+    name: String,
+    clip: bool,
+}
+
+/// A file read by [`FileJob::read`].
+#[derive(Clone)]
+pub enum FileRead {
+    Model(ModelRead),
+    Clip(ClipRead),
+}
+
+impl FileJob {
+    /// Reads and unpacks the file (any thread).
+    pub fn read(&self) -> FileRead {
+        if self.clip {
+            FileRead::Clip(read_clip(&self.dir, &self.name))
+        } else {
+            FileRead::Model(ActorSet::read_model(&self.dir, &self.name))
+        }
+    }
+}
 
 /// Time spent loading in place (the player's rigs at boot), microseconds: models read and
 /// unpacked, models uploaded, clips read and parsed; and how many files.
@@ -3210,11 +3310,172 @@ mod tests {
         }
     }
 
+    /// Evidence, not a gate (reads the private cooked data, `NVV_COOKED`): each cooked
+    /// ragdoll's bodies on its skeleton, and how far apply_ragdoll stretches the drawn bones
+    /// when the bodies turn about their joints with a 1.5 unit gap at each.
+    #[test]
+    #[ignore]
+    fn probe_ragdoll_stretch() {
+        let dir = std::path::PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked"));
+        let only = std::env::var("PROBE_RAG").ok();
+        for e in std::fs::read_dir(dir.join("actors").join("ragdolls")).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let stem = name.trim_end_matches(".txt").to_string();
+            if only.as_ref().is_some_and(|o| *o != stem) { continue; }
+            let Some(sk) = read_rig(&dir, &format!("{stem}.nvb")) else { eprintln!("{stem}: no skeleton"); continue };
+            let text = std::fs::read_to_string(e.path()).unwrap();
+            let bodies: Vec<usize> = text.lines().filter_map(|l| l.strip_prefix("body ")?.split_whitespace().next()?.parse().ok()).collect();
+            let sim: Vec<bool> = (0..sk.names.len()).map(|b| bodies.contains(&b)).collect();
+            eprintln!("== {stem}: {} bones, {} bodies", sk.names.len(), bodies.len());
+            for &b in &bodies {
+                let mut chain = Vec::new();
+                let mut q = sk.parents[b];
+                while let Some(p) = q { if sim[p] { break; } chain.push(sk.names[p].clone()); q = sk.parents[p]; }
+                eprintln!("  body {b} {:?} <- sim parent {:?} via {:?} order_ok={}", sk.names[b], q.map(|p| &sk.names[p]), chain, q.is_none_or(|p| p < b));
+            }
+            // Where each joint holds its child (`pivot_b`, the parent body's frame) against
+            // where the skeleton puts the child under that body: bound, and in the clips
+            // named in `PROBE_CLIPS` at their middle.
+            let joints: Vec<(usize, usize, Vec3)> = text.lines().filter_map(|l| {
+                let f: Vec<f32> = l.strip_prefix("joint ")?.split_whitespace().take(8).filter_map(|x| x.parse().ok()).collect();
+                Some((f[0] as usize, f[1] as usize, Vec3::new(f[5], f[6], f[7])))
+            }).collect();
+            let mut poses = vec![("bind".to_string(), compose(&sk, &sk.bind_local))];
+            for clip in std::env::var("PROBE_CLIPS").unwrap_or_default().split(',').filter(|c| !c.is_empty()) {
+                let Some(bytes) = nvv_cooked::texpak::read_actor_file(&dir, "anims", clip) else { continue };
+                let a = AnimFile::from_bytes(&bytes).unwrap();
+                let a = AnimRt { fps: a.fps.max(1.0), bones: a.bones.iter().map(|&b| b as usize).collect(), frames: a.frames };
+                let t = (a.frames.len() as f32 / a.fps) * 0.5;
+                poses.push((clip.to_string(), pose(&sk, Some(&a), t)));
+            }
+            for (label, w) in &poses {
+                for &(c, pb, pivot) in &joints {
+                    let (cb, pbn) = (bodies[c], bodies[pb]);
+                    let at = w[pbn].inverse().transform_point3(w[cb].translation.into());
+                    let off = (at - pivot).length();
+                    if off > 0.5 { eprintln!("  {label}: joint {} under {}: skeleton puts it {off:.2} from the pivot", sk.names[cb], sk.names[pbn]); }
+                }
+            }
+            let rest = compose(&sk, &sk.bind_local);
+            // Turn each body about its own origin (the joint), every sim bone below too.
+            let mut world = rest.clone();
+            let mut turn: Vec<Affine3A> = vec![Affine3A::IDENTITY; world.len()];
+            for b in 0..world.len() {
+                let up = sk.parents[b].map_or(Affine3A::IDENTITY, |p| turn[p]);
+                turn[b] = if sim[b] {
+                    let o = (up * rest[b]).translation;
+                    let ang = 0.6 * (((b * 37) % 11) as f32 / 11.0 - 0.5);
+                    Affine3A::from_translation(o.into()) * Affine3A::from_axis_angle(Vec3::new(0.3, 1.0, 0.2).normalize(), ang) * Affine3A::from_translation((-o).into()) * up
+                } else { up };
+                world[b] = turn[b] * rest[b];
+            }
+            let rag: Vec<(usize, Mat4)> = bodies.iter().map(|&b| {
+                let gap = Vec3::new(((b * 13) % 7) as f32 - 3.0, ((b * 7) % 5) as f32 - 2.0, 1.0).normalize() * 1.5;
+                (b, Mat4::from(Affine3A::from_translation(gap) * world[b]))
+            }).collect();
+            let mut drawn = rest.clone();
+            apply_ragdoll(&sk, &mut drawn, &rag, &Mat4::IDENTITY);
+            let mut worst: Vec<(f32, String)> = Vec::new();
+            for b in 0..drawn.len() {
+                let Some(p) = sk.parents[b] else { continue };
+                let l0 = (rest[b].translation - rest[p].translation).length();
+                if l0 < 0.5 { continue; }
+                let l = (drawn[b].translation - drawn[p].translation).length();
+                worst.push(((l / l0 - 1.0).abs(), format!("{} -> {} {l0:.2} -> {l:.2}", sk.names[p], sk.names[b])));
+            }
+            worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (r, w) in worst.iter().take(6) { eprintln!("  stretch {:.1}% {w}", r * 100.0); }
+        }
+    }
+
+    /// The files a player rig's weapon change reads ahead are the moving parts'
+    /// [`ActorSet::weapon_motion`] reads: the rig only with a parts clip of its view.
+    #[test]
+    fn weapon_motion_files_are_the_ones_weapon_motion_reads() {
+        let clips: HashMap<String, String> = [
+            ("fp_rig_gun.nvm", "rig.nvm"), ("fp_reload", "fpr.nvk"), ("fp_reloadstart", "fps.nvk"),
+            ("fp_parts_gun.nvm_fpr.nvk", "fpparts.nvk"), ("tp_reload", "tpr.nvk"), ("tp_parts_gun.nvm_tpr.nvk", "tpparts.nvk"),
+        ].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(ActorSet::weapon_motion_files(Some("gun.nvm"), &clips, "fp"), (vec!["rig.nvm".to_string()], vec!["fpparts.nvk".to_string()]));
+        assert_eq!(ActorSet::weapon_motion_files(Some("gun.nvm"), &clips, "tp"), (vec!["rig.nvm".to_string()], vec!["tpparts.nvk".to_string()]));
+        assert_eq!(ActorSet::weapon_motion_files(Some("other.nvm"), &clips, "fp"), (vec![], vec![]));
+        assert_eq!(ActorSet::weapon_motion_files(None, &clips, "fp"), (vec![], vec![]));
+        let mut no_parts = clips.clone();
+        no_parts.retain(|k, _| !k.contains("_parts_"));
+        assert_eq!(ActorSet::weapon_motion_files(Some("gun.nvm"), &no_parts, "fp"), (vec![], vec![]));
+    }
+
+    /// A clip read ahead on a worker is the clip the set reads itself; an empty or missing
+    /// one is kept as missing either way.
+    #[test]
+    fn clips_read_ahead_are_the_clips_read_in_place() {
+        let root = std::env::temp_dir().join(format!("nvv-clip-read-{}", std::process::id()));
+        let anims = root.join(fmt::ACTOR_DIR).join("anims");
+        std::fs::create_dir_all(&anims).unwrap();
+        let clip = AnimFile { fps: 30.0, bones: vec![1, 3], frames: vec![vec![Pose { t: [1.0, 2.0, 3.0], q: [1.0, 0.0, 0.0, 0.0], s: 1.0 }; 2]; 3] };
+        std::fs::write(anims.join("a.nvk"), clip.to_packed()).unwrap();
+        std::fs::write(anims.join("empty.nvk"), AnimFile { fps: 30.0, bones: vec![1], frames: Vec::new() }.to_packed()).unwrap();
+        let job = |name: &str| FileJob { dir: root.clone(), name: name.into(), clip: true };
+        let FileRead::Clip(Some(read)) = job("a.nvk").read() else { panic!("a.nvk not read") };
+        assert_eq!(read, clip);
+        let kept = clip_rt(Some(read)).unwrap();
+        let direct = clip_rt(read_clip(&root, "a.nvk")).unwrap();
+        assert_eq!((kept.fps, &kept.bones, &kept.frames), (direct.fps, &direct.bones, &direct.frames));
+        assert!(matches!(job("empty.nvk").read(), FileRead::Clip(None)));
+        assert!(matches!(job("none.nvk").read(), FileRead::Clip(None)));
+        let _ = std::fs::remove_file(anims.join("a.nvk"));
+        let _ = std::fs::remove_file(anims.join("empty.nvk"));
+    }
+
+    /// A clavicle raised by the clip between the spine's body and the upper arm's: the arm
+    /// is drawn at its joint (where the bind pose puts it, as the ragdoll's joint holds it)
+    /// and the clavicle ends where the arm starts, with the solver's gap at the joint not
+    /// drawn and the bodies' turns kept.
+    #[test]
+    fn ragdoll_limbs_start_where_their_parent_bones_end() {
+        let bind_local = vec![
+            Affine3A::IDENTITY,
+            Affine3A::from_translation(Vec3::Z * 10.),
+            Affine3A::from_translation(Vec3::X * 10.),
+            Affine3A::from_translation(Vec3::X * 5.),
+        ];
+        let sk = SkelRt {
+            parents: vec![None, Some(0), Some(1), Some(2)],
+            bind_local: bind_local.clone(),
+            orig_bind_local: bind_local.clone(),
+            inv_bind_world: vec![Affine3A::IDENTITY; 4],
+            weapon_bone: None,
+            names: vec!["spine".into(), "clavicle".into(), "upperarm".into(), "twist".into()],
+            upper: vec![false; 4],
+            accum: None,
+        };
+        // The clip raises the clavicle 60 degrees and twists the twist bone.
+        let mut local = bind_local.clone();
+        local[1] = local[1] * Affine3A::from_rotation_y(-60f32.to_radians());
+        local[3] = local[3] * Affine3A::from_rotation_x(0.4);
+        let animated = compose(&sk, &local);
+        // The physics: the spine where it was, the arm turned down at its joint plus a gap.
+        let arm_turn = glam::Quat::from_rotation_y(1.0);
+        let joint = Vec3::new(10., 0., 10.);
+        for gap in [Vec3::ZERO, Vec3::new(1.5, 0., 0.), Vec3::new(-0.9, 1.1, 0.5)] {
+            let mut world = animated.clone();
+            let rag = [(0, Mat4::IDENTITY), (2, Mat4::from_rotation_translation(arm_turn, joint + gap))];
+            apply_ragdoll(&sk, &mut world, &rag, &Mat4::IDENTITY);
+            assert!(world[2].translation.distance(joint.into()) < 1e-4, "arm at {:?}", world[2].translation);
+            assert!(world[2].translation.distance(world[1].transform_point3a(bind_local[2].translation)) < 1e-4);
+            assert!((world[2].translation - world[1].translation).length() - 10. < 1e-4);
+            assert!(glam::Quat::from_mat3a(&world[2].matrix3).angle_between(arm_turn) < 1e-4);
+            // The twist bone keeps its clip pose under the arm.
+            let twist = world[2].inverse() * world[3];
+            assert!(twist.abs_diff_eq(local[3], 1e-4));
+        }
+    }
+
     #[test]
     fn ragdoll_preserves_length_across_unmapped_twist_joint() {
         let sk = SkelRt {
             parents: vec![None, Some(0), Some(1)],
-            bind_local: vec![Affine3A::IDENTITY; 3],
+            bind_local: vec![Affine3A::IDENTITY, Affine3A::from_translation(Vec3::X * 10.), Affine3A::from_translation(Vec3::X * 10.)],
             orig_bind_local: vec![Affine3A::IDENTITY; 3],
             inv_bind_world: vec![Affine3A::IDENTITY; 3],
             weapon_bone: None,
@@ -3234,6 +3495,39 @@ mod tests {
     /// moves on screen at 30 fps through the first-person clips in `PROBE_CLIPS`, seen from
     /// Camera1st's position only (this port's overlay) and from its position and rotation
     /// (playercharacter.cpp, the first-person camera takes the node's world rotate).
+    /// Evidence (`NVV_COOKED`): Camera1st's view (pitch, yaw, roll in degrees, as
+    /// `hold_view_turn` takes it) at 30 fps through the first-person clips in `PROBE_CLIPS`.
+    #[test]
+    #[ignore]
+    fn probe_camera1st_turn() {
+        let dir = std::path::PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked"));
+        let sk = read_rig(&dir, "b4d220a7a73e28f2.nvb").unwrap();
+        let cam = sk.names.iter().position(|n| n == "Camera1st").unwrap();
+        let mut c = Some(cam);
+        let mut chain = String::new();
+        while let Some(b) = c { chain += &format!("{} <- ", sk.names[b]); c = sk.parents[b]; }
+        eprintln!("chain: {chain}");
+        for clip in std::env::var("PROBE_CLIPS").unwrap().split(',') {
+            let bytes = nvv_cooked::texpak::read_actor_file(&dir, "anims", clip).unwrap();
+            let a = AnimFile::from_bytes(&bytes).unwrap();
+            let a = AnimRt { fps: a.fps.max(1.0), bones: a.bones.iter().map(|&b| b as usize).collect(), frames: a.frames };
+            let len = (a.frames.len().max(2) - 1) as f32 / a.fps;
+            eprintln!("== {clip}: {} keys at {} Hz, {len:.2} s, Camera1st keyed {}", a.frames.len(), a.fps, a.bones.contains(&cam));
+            let n = (len * 30.0) as usize;
+            let mut last: Option<Vec3> = None;
+            for f in 0..=n {
+                let t = (f as f32 / 30.0).min(len - 0.001);
+                let w = compose(&sk, &pose_locals(&sk, Some(&a), t, None));
+                let q = glam::Quat::from_affine3(&w[cam]).normalize();
+                let fwd = q * Vec3::Y;
+                let up = q * Vec3::Z;
+                let step = last.map_or(0.0, |l: Vec3| l.angle_between(fwd).to_degrees());
+                last = Some(fwd);
+                eprintln!("  {f:3} pitch {:7.2} yaw {:7.2} up.x {:6.3} step {step:.3}", fwd.z.asin().to_degrees(), fwd.x.atan2(fwd.y).to_degrees(), up.x);
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn probe_fp_screen_motion() {

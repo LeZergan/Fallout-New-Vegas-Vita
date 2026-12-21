@@ -90,3 +90,44 @@ impl GameLayer {
         g.world.lock_of(FormId(r)).filter(|l| l.locked).map(|l| l.level)
     }
 }
+
+/// HUDMainMenu::SetMenuMode (@fnv 0x00771700, decomp interface/menus/hudmainmenu.cpp):
+/// with the player's movement turned off (DisablePlayerControls, control flag 1) and no
+/// lock being picked, the HUD takes mode 12 (HMM_MOVEMENT_DISABLED) and shows only the
+/// pieces of flags 0x1514. Those leave out 0x1 and 0x8 (the left and right corners: in
+/// the sniper scope's mode only 0x8 stays, the corner with the ammunition) and 0x40 (the
+/// crosshair, the bit the iron sights take away). The opening keeps the player still in
+/// Doc Mitchell's house with no HUD until the Vit-o-Matic.
+pub const MOVEMENT_DISABLED_FLAGS: u32 = 0x1514;
+
+/// HUD flags of the original's run-and-gun mode (mode 2): every piece.
+pub const RUN_AND_GUN_FLAGS: u32 = 0x1ffff;
+
+/// The HUD's flags for this frame from the movement control (see
+/// [`MOVEMENT_DISABLED_FLAGS`]).
+pub fn hud_flags(movement_off: bool) -> u32 {
+    if movement_off { MOVEMENT_DISABLED_FLAGS } else { RUN_AND_GUN_FLAGS }
+}
+
+/// Whether the corners (health, compass; action points, weapon) show under `flags`.
+pub fn corners_shown(flags: u32) -> bool {
+    flags & 0x1 != 0 && flags & 0x8 != 0
+}
+
+/// Whether the crosshair shows under `flags`.
+pub fn crosshair_shown(flags: u32) -> bool {
+    flags & 0x40 != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hud_corners_and_crosshair_go_while_movement_is_off() {
+        assert!(corners_shown(hud_flags(false)) && crosshair_shown(hud_flags(false)));
+        assert!(!corners_shown(hud_flags(true)) && !crosshair_shown(hud_flags(true)));
+        // The subtitles' and messages' pieces stay (0x100, 0x1000).
+        assert_eq!(hud_flags(true) & 0x1100, 0x1100);
+    }
+}

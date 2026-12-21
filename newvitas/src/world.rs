@@ -15804,7 +15804,10 @@ impl World {
         // (hud.md §14.4). Hidden in V.A.T.S., through a scope and in true iron sights.
         let cross = if hit || self.cross_hostile { nvv_game::hud::HUD_ALT } else { AMBER };
         let vats_on = self.vats.mode != nvv_game::vats::Mode::Off;
-        let cross = if scope_nv.is_some() || hide_for_is || vats_on || !self.settings.crosshair { [0.0, 0.0, 0.0, 0.0] } else { cross };
+        // Movement turned off by a script (the opening): HUD mode 12, no crosshair and no
+        // corners (crate::gamehud::MOVEMENT_DISABLED_FLAGS, @fnv 0x00771700).
+        let hud_flags = crate::gamehud::hud_flags(self.controls_off[0]);
+        let cross = if scope_nv.is_some() || hide_for_is || vats_on || !self.settings.crosshair || !crate::gamehud::crosshair_shown(hud_flags) { [0.0, 0.0, 0.0, 0.0] } else { cross };
         let usable = self.npc.is_some() || self.door.is_some() || self.chest.is_some() || self.corpse.is_some() || self.activator.is_some() || self.terminal.is_some() || self.seat.is_some() || item_prompt.is_some();
         let picture = if usable { self.hud_art.crosshair_filled.or(self.hud_art.crosshair) } else { self.hud_art.crosshair };
         // Drawn texel for unit, its middle on the view's middle.
@@ -15864,7 +15867,9 @@ impl World {
                 radiation: self.hud_radiation.clone(),
                 time: self.seconds,
             };
-            nvv_game::hud::draw_hud(ui, &self.hud_art, &view);
+            if crate::gamehud::corners_shown(hud_flags) {
+                nvv_game::hud::draw_hud(ui, &self.hud_art, &view);
+            }
             self.limb_flash.draw(ui, &self.pipboy.art, view.alpha);
             self.xp_meter.draw(ui, &self.hud_art, view.alpha);
             // The grenade indicator: live grenades whose blast would reach the player.
@@ -17416,18 +17421,43 @@ impl World {
             g.def.clips.get("fp_equip"),
             g.def.clips.get("tp_aim")
         );
+        // Both rigs' files for this weapon (clips, the weapon, its moving parts) read at
+        // once on workers, each file once, then handed to the rigs: read one rig after the
+        // other here, the swap held the frame 628 ms + 761 ms on the Vita.
+        let t_read = crate::now_us();
+        let fp_jobs = self.hands.as_ref().map(|h| h.weapon_jobs(model.as_deref(), &g.def.clips)).unwrap_or_default();
+        let tp_jobs = self.player_body.as_ref().map(|b| b.weapon_jobs(model.as_deref(), &g.def.clips)).unwrap_or_default();
+        let mut unique: Vec<nvv_render::actors::FileJob> = Vec::new();
+        for j in fp_jobs.iter().chain(&tp_jobs) {
+            if !unique.contains(j) {
+                unique.push(j.clone());
+            }
+        }
+        let mut read: HashMap<nvv_render::actors::FileJob, nvv_render::actors::FileRead> = {
+            use rayon::prelude::*;
+            unique.par_iter().map(|j| (j.clone(), j.read())).collect()
+        };
+        // A file both rigs read (the weapon's model) is copied for the first.
+        let fp_files: Vec<_> = fp_jobs.into_iter().filter_map(|j| {
+            let f = if tp_jobs.contains(&j) { read.get(&j)?.clone() } else { read.remove(&j)? };
+            Some((j, f))
+        }).collect();
+        let tp_files: Vec<_> = tp_jobs.into_iter().filter_map(|j| Some((j.clone(), read.remove(&j)?))).collect();
+        let t_read = crate::now_us() - t_read;
         let t_hands = crate::now_us();
         if let Some(h) = self.hands.as_mut() {
+            h.take_weapon_files(&mut self.renderer, model.as_deref(), &g.def.clips, fp_files);
             h.set_weapon(&mut self.renderer, model.as_deref(), &g.def.clips, g.def.sighting);
             h.set_muzzle(&mut self.renderer, g.def.muzzle.as_ref().map(|(m, _, t)| (m.clone(), Mat4::from_cols_array(t))));
         }
         let t_hands = crate::now_us() - t_hands;
         let t_body = crate::now_us();
         if let Some(b) = self.player_body.as_mut() {
+            b.take_weapon_files(&mut self.renderer, model.as_deref(), &g.def.clips, tp_files);
             b.set_weapon(&mut self.renderer, model.as_deref(), &g.def.clips);
         }
         let t_body = crate::now_us() - t_body;
-        crate::info!("Weapon: swap took model {:.0} ms, first-person {:.0} ms, third-person {:.0} ms", t_model as f32 / 1000.0, t_hands as f32 / 1000.0, t_body as f32 / 1000.0);
+        crate::info!("Weapon: swap took model {:.0} ms, files read {:.0} ms ({} files on workers), first-person {:.0} ms, third-person {:.0} ms", t_model as f32 / 1000.0, t_read as f32 / 1000.0, unique.len(), t_hands as f32 / 1000.0, t_body as f32 / 1000.0);
         let files: Vec<String> = g.def.sounds.values().flatten().cloned().collect();
         self.sound.preload_async(&files);
         crate::info!(
