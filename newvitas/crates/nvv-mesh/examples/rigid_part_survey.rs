@@ -13,9 +13,10 @@ fn main() {
     let skel_path = a[3].to_ascii_lowercase();
     let (_, rec) = entries.iter().find(|(p, _)| p.to_ascii_lowercase() == skel_path).expect("skeleton");
     let sk = nvv_mesh::actor::skeleton(&bsa.extract(rec).unwrap(), &schema).unwrap();
-    for name in ["Bip01 Head", "Bip01 Neck1", "Bip01"] {
+    for name in ["Bip01 Head", "Bip01 Neck1", "Bip01", "EyesBlue", "EyesOneBlue", "Eyes", "Bip01 HeadEyes"] {
         if let Some(&b) = sk.by_name.get(name) {
-            println!("skeleton {name}: world {:?}", sk.bones[b].world);
+            let parent = sk.bones[b].parent.map(|p| sk.bones[p].name.clone());
+            println!("skeleton {name}: parent {parent:?} local {:?} world {:?}", sk.bones[b].local, sk.bones[b].world);
         }
     }
     for (path, rec) in &entries {
@@ -55,10 +56,16 @@ fn main() {
                 cur = n.parent;
             }
         }
-        if let Ok((shapes, _)) = nvv_mesh::actor::part_shapes(&data, &schema, &sk, false, None) {
+        if let Ok((shapes, _)) = nvv_mesh::actor::part_shapes_framed(&data, &schema, &sk, false, None, lp.starts_with("meshes\\creatures\\"), &mut |_, _, _| {}) {
             for s in shapes.iter().filter(|s| !s.skinned) {
                 let c = s.positions.iter().fold([0.0f32; 3], |acc, p| [acc[0] + p[0], acc[1] + p[1], acc[2] + p[2]]).map(|x| x / s.positions.len().max(1) as f32);
                 println!("  cooked {:?} centre {c:?} on bone {}", s.name, sk.bones[s.bones[0][0] as usize].name);
+                if s.positions.len() == 72 {
+                    for half in s.positions.chunks(36) {
+                        let h = half.iter().fold([0.0f32; 3], |a, p| [a[0] + p[0], a[1] + p[1], a[2] + p[2]]).map(|x| x / 36.0);
+                        println!("    ball centre {h:?}");
+                    }
+                }
             }
         }
     }

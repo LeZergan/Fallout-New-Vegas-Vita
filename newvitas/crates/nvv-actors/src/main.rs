@@ -17,7 +17,7 @@ use fnv_sim::{FormId, FormStore};
 use fnv_world::WorldIndex;
 use nvv_cooked::actors::{self as fmt, ActorBatch, AnimFile, ModelFile, Placed, Pose, SkeletonBone, SkeletonFile};
 use nvv_cooked::interiors::Place;
-use nvv_mesh::actor::{part_shapes, part_shapes_morphed, skeleton, ActorShape, Skeleton};
+use nvv_mesh::actor::{part_shapes, part_shapes_framed, skeleton, ActorShape, Skeleton};
 use nvv_mesh::Alpha;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -770,7 +770,9 @@ impl Out {
                     fitted += 1;
                 }
             };
-            let read = part_shapes_morphed(&bytes, &self.schema, sk, hat, texture.as_deref(), &mut morph);
+            // Only an NPC has a skin (race, FaceGen): without one the parts are a creature's
+            // (and the Pip-Boy's, whose rigid parts name their own bone).
+            let read = part_shapes_framed(&bytes, &self.schema, sk, hat, texture.as_deref(), skin.is_none(), &mut morph);
             for _ in 0..fitted {
                 self.bump("FaceGen shapes morphed");
             }

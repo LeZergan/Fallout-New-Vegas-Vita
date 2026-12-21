@@ -267,6 +267,17 @@ pub fn part_shapes(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool, textu
 /// many shapes the file has, its vertex positions in its own space, the file's order):
 /// an NPC's FaceGen shape on its head and the parts fitted to it.
 pub fn part_shapes_morphed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool, texture: Option<&str>, morph: &mut dyn FnMut(&str, usize, &mut [[f32; 3]])) -> Result<(Vec<ActorShape>, usize), String> {
+    part_shapes_framed(data, schema, sk, hat, texture, false, morph)
+}
+
+/// [`part_shapes_morphed`] for an NPC's parts (`creature` false) or a creature's (true).
+/// A creature's rigid part is an ordinary child of the bone it hangs from (its nearest
+/// ancestor the skeleton has, else its `Prn`), its root's own transform kept, as a NiNode
+/// attached there [NVForever fnv_actor::mesh::creature_rigid_bone, actors.md §10.2]: the
+/// dog's eye sets (`creatures\dog\eyesset*.nif`, root turned into the head bone's frame)
+/// then sit under the eyelids, side by side. The skeleton-axes rule below stays for an NPC's
+/// head parts (hair, observed in skeleton axes).
+pub fn part_shapes_framed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool, texture: Option<&str>, creature: bool, morph: &mut dyn FnMut(&str, usize, &mut [[f32; 3]])) -> Result<(Vec<ActorShape>, usize), String> {
     let (file, bytes) = parse(data, schema)?;
     let dec = Decoded::new(&file, &bytes, schema);
     let objects = scene_objects(&file, &dec);
@@ -436,12 +447,14 @@ pub fn part_shapes_morphed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: boo
                 Some(b) => (b, compose(&sk.bones[b].world, &local)),
                 None => {
                     // Without a Prn: the head, as NVForever's DEFAULT_RIGID_BONE (headgear).
-                    let b = prn.or_else(|| sk.by_name.get("Bip01 Head").copied()).unwrap_or(0);
+                    // A creature's part that names no bone hangs from the skeleton's root
+                    // [NVForever fnv_actor::mesh::creature_rigid_at_root].
+                    let b = prn.or_else(|| if creature { None } else { sk.by_name.get("Bip01 Head").copied() }).unwrap_or(0);
                     let bw = &sk.bones[b].world;
                     let root = chain.last().map_or(Transform::IDENTITY, |r| r.transform);
                     let inv = inverse(bw);
                     let head = sk.by_name.get("Bip01 Head").copied();
-                    if prn.is_some() && prn != head {
+                    if creature || (prn.is_some() && prn != head) {
                         // A part named onto another bone by its Prn (the Pip-Boy on the left
                         // forearm, a weapon in the hand) is that bone's child, as a Gamebryo
                         // node attached there [documented: NVForever nif.md, Prn "parent node"].
