@@ -8,11 +8,13 @@ fn food_heals_when_the_simulation_advances() {
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
         fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
-    for (name, doses, delayed) in [("Sunset Sarsaparilla", 2, true), ("Stimpak", 1, false)] {
+    // FalloutNV.esm ALCH records. The displayed names depend on the language plugin.
+    for (name, food, doses, delayed) in [
+        ("Sunset Sarsaparilla", FormId(0x0010_3b1e), 2, true),
+        ("Stimpak", FormId(0x0001_5169), 1, false),
+    ] {
         let player = FormId::PLAYER_REF;
-        let food = data.ingestibles.keys().copied()
-            .find(|&id| forms.get(id).and_then(|f| f.name.as_deref()) == Some(name))
-            .unwrap_or_else(|| panic!("missing {name}"));
+        assert!(data.ingestibles.contains_key(&food), "missing {name}");
         let world = fnv_sim::World::new(&forms, &refs, fnv_sim::SimConfig::default());
         let mut game = fnv_game::Game::new(&data, world, fnv_game::GameConfig {
             frame_seconds: 1.0 / 30.0, modal_message_boxes: false, answer_ok_boxes: true,

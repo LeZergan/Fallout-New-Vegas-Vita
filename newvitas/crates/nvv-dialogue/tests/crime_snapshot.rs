@@ -23,9 +23,9 @@ fn ownership_witnesses_and_actual_reputation_changes() {
         data.reputation_names.contains_key(rep) && data.reputations.get(rep).is_some_and(|&scale| scale > 1.0)
             && game.faction_flags(*faction) & (faction_flags::TRACK_CRIME | faction_flags::EVIL) == faction_flags::TRACK_CRIME
     }).min_by_key(|(&faction, _)| faction).expect("crime-tracking faction with a reputation");
-    let item = data.ingestibles.keys().copied()
-        .find(|&id| forms.get(id).is_some_and(|form| form.name.as_deref() == Some("Sunset Sarsaparilla")))
-        .expect("Sunset Sarsaparilla");
+    // FalloutNV.esm SSBottleFull, independent of the localized display name.
+    let item = FormId(0x0010_3b1e);
+    assert!(data.ingestibles.contains_key(&item), "missing Sunset Sarsaparilla");
     let container = refs.refs.values().find(|r| forms.sig(r.base).as_ref() == Some(b"CONT")).unwrap().base;
     let witness = refs.refs.values().find(|r| &r.sig == b"ACHR" && game.present(r.id) && !game.is_dead(r.id) && r.id != player).unwrap().id;
     let start_karma = karma(&mut game);
