@@ -15,6 +15,10 @@ use std::path::Path;
 type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
 
 fn jsonl<T: DeserializeOwned>(path: &Path, required: bool, bad: &mut Vec<String>) {
+    records::<T>(path, required, bad, |_, _| {});
+}
+
+fn records<T: DeserializeOwned>(path: &Path, required: bool, bad: &mut Vec<String>, mut visit: impl FnMut(u32, T)) {
     let Ok(text) = std::fs::read_to_string(path) else {
         if required {
             bad.push(format!("{}: missing", path.display()));
@@ -23,10 +27,20 @@ fn jsonl<T: DeserializeOwned>(path: &Path, required: bool, bad: &mut Vec<String>
     };
     let (mut n, mut first) = (0, None);
     for l in text.lines() {
-        let Some((id, json)) = l.split_once(' ') else { continue };
-        if let Err(e) = serde_json::from_str::<T>(json) {
+        if l.trim().is_empty() {
+            continue;
+        }
+        let Some((id, json)) = l.split_once(' ').and_then(|(id, v)| u32::from_str_radix(id, 16).ok().map(|n| (n, v))) else {
             n += 1;
-            first.get_or_insert(format!("{id}: {e}"));
+            first.get_or_insert_with(|| "invalid form ID".to_string());
+            continue;
+        };
+        match serde_json::from_str::<T>(json) {
+            Ok(record) => visit(id, record),
+            Err(e) => {
+                n += 1;
+                first.get_or_insert(format!("{id:08X}: {e}"));
+            }
         }
     }
     if n > 0 {
@@ -55,8 +69,18 @@ fn main() {
     }
     jsonl::<WeaponStats>(&combat.join("weapons.jsonl"), true, &mut bad);
     jsonl::<ArmorStats>(&combat.join("armor.jsonl"), true, &mut bad);
-    jsonl::<AmmoStats>(&combat.join("ammo.jsonl"), true, &mut bad);
-    jsonl::<AmmoEffect>(&combat.join("ammo_effects.jsonl"), false, &mut bad);
+    // A readable ammo list alone does not ensure the damage and spread modifiers exist.
+    let mut effects = std::collections::BTreeSet::new();
+    records::<AmmoEffect>(&combat.join("ammo_effects.jsonl"), true, &mut bad, |id, _| {
+        effects.insert(id);
+    });
+    let mut missing = std::collections::BTreeSet::new();
+    records::<AmmoStats>(&combat.join("ammo.jsonl"), true, &mut bad, |_, ammo| {
+        missing.extend(ammo.effects.iter().map(|id| id.0).filter(|id| !effects.contains(id)));
+    });
+    if let Some(first) = missing.first() {
+        bad.push(format!("combat/ammo_effects.jsonl lacks {} referenced effects (first {first:08X}). Re-cook --only weapons.", missing.len()));
+    }
     jsonl::<ProjectileStats>(&combat.join("projectiles.jsonl"), true, &mut bad);
     jsonl::<ExplosionStats>(&combat.join("explosions.jsonl"), true, &mut bad);
     jsonl::<Vec<fnv_sim::FormId>>(&combat.join("form_lists.jsonl"), false, &mut bad);

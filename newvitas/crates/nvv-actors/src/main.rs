@@ -1472,6 +1472,22 @@ fn combat_stats(lo: &LoadOrder, base: u32, sig: &[u8; 4]) -> CombatStats {
     st
 }
 
+/// Ammo records store references to AMEF. Export their definitions too, so the
+/// runtime can resolve armour, damage and spread modifiers from the same load order.
+fn write_ammo_effects(dir: &Path, forms: &fnv_combat::CombatForms) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut effects: Vec<_> = forms.ammo_effects.iter().collect();
+    effects.sort_unstable_by_key(|(id, _)| id.0);
+    std::fs::create_dir_all(dir)?;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(dir.join("ammo_effects.jsonl"))?);
+    for (id, effect) in effects {
+        write!(out, "{:08X} ", id.0)?;
+        serde_json::to_writer(&mut out, effect)?;
+        writeln!(out)?;
+    }
+    out.flush()
+}
+
 fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
@@ -1502,6 +1518,7 @@ fn main() {
     let pipboy_only = args.iter().position(|a| a == "--pipboy").map(|i| args.remove(i)).is_some();
     let explosion_fx = args.iter().position(|a| a == "--explosion-fx").map(|i| args.remove(i)).is_some();
     let placed_fx = args.iter().position(|a| a == "--placed-fx").map(|i| args.remove(i)).is_some();
+    let effects_only = args.iter().position(|a| a == "--ammo-effects").map(|i| args.remove(i)).is_some();
     let weapons_all = args.iter().position(|a| a == "--weapons").map(|i| args.remove(i)).is_some();
     let scopes_only = args.iter().position(|a| a == "--scopes").map(|i| args.remove(i)).is_some();
     let thirdperson_only = args.iter().position(|a| a == "--thirdperson-animations").map(|i| args.remove(i)).is_some();
@@ -1535,7 +1552,7 @@ fn main() {
         Some(v)
     });
     if args.len() < 5 {
-        eprintln!("usage: nvv-actors <Data dir> <ESM schema dir> <NIF schema dir> <cooked dir> [--near X,Y,R | --weapon EDID | --weapons | --firstperson EDID | --footsteps | --loot | --arms | --pipboy | --creature-attacks] <plugin>...");
+        eprintln!("usage: nvv-actors <Data dir> <ESM schema dir> <NIF schema dir> <cooked dir> [--near X,Y,R | --weapon EDID | --weapons | --ammo-effects | --firstperson EDID | --footsteps | --loot | --arms | --pipboy | --creature-attacks] <plugin>...");
         std::process::exit(2);
     }
     let data = PathBuf::from(&args[0]);
@@ -1552,6 +1569,12 @@ fn main() {
     }
     let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
     let lo = LoadOrder::new(&plugins).expect("load order");
+    if effects_only {
+        let combat = fnv_combat::CombatForms::build(&lo, &schema);
+        write_ammo_effects(&out_dir.join("combat"), &combat).expect("write ammo effects");
+        println!("{} ammunition effects", combat.ammo_effects.len());
+        return;
+    }
     if explosion_fx {
         let forms = fnv_combat::CombatForms::build(&lo, &schema);
         let mut vfs = nvv_cook::Vfs::open(&data, &names);
@@ -1836,6 +1859,7 @@ fn main() {
         let lines = |m: Vec<(FormId, String)>| m.into_iter().map(|(id, j)| format!("{:08X} {j}\n", id.0)).collect::<String>();
         std::fs::write(cdir.join("weapons.jsonl"), lines(combat.weapons.iter().map(|(id, w)| (*id, serde_json::to_string(w).unwrap())).collect())).unwrap();
         std::fs::write(cdir.join("armor.jsonl"), lines(combat.armor.iter().map(|(id, a)| (*id, serde_json::to_string(a).unwrap())).collect())).unwrap();
+        write_ammo_effects(&cdir, &combat).expect("write ammo effects");
         std::fs::write(cdir.join("ammo.jsonl"), lines(combat.ammo.iter().map(|(id, a)| (*id, serde_json::to_string(a).unwrap())).collect())).unwrap();
         // The projectiles and explosions (for `fnv_combat::projectile` there), and the form
         // lists (a weapon's ammunition list, the shot chain's choices).

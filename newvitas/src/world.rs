@@ -201,7 +201,7 @@ pub struct World {
     /// Where the would-attack checks are in the nearby actors.
     attack_next: usize,
     /// Alternate NPC detection work across rounds.
-    sense_round: usize,
+    fight_scan: crate::gamecombat::FightScan,
     /// The seats by their reference (an NPC's seat while its package sits it).
     seats_by_ref: HashMap<u32, Vec<usize>>,
     /// The level-up screen while it is up (phase 6), the player's health as last synced
@@ -1610,7 +1610,7 @@ pub fn load() -> Option<World> {
         status_done: false,
         nearby: Nearby::default(),
         attack_next: 0,
-        sense_round: 0,
+        fight_scan: Default::default(),
         seats_by_ref: HashMap::new(),
         level_up: None,
         chargen: None,
@@ -15462,7 +15462,8 @@ impl World {
         let t0 = crate::now_us();
         let Some(sv) = self.snapshot() else { return false };
         let t1 = crate::now_us();
-        let game = self.game.snapshot();
+        // Never replace a playable slot with the world half alone during load.
+        let Some(game) = self.game.snapshot() else { return false };
         let t2 = crate::now_us();
         let level = self.game.level_view().map_or(self.progress.level, |l| l.level.max(1) as u32);
         let meta = nvv_game::saves::Meta {
@@ -15480,18 +15481,22 @@ impl World {
             let t = std::time::Instant::now();
             // Written here, not on the frame (14.6 ms on the Vita, run20).
             let text = sv.to_text();
-            let json = game.and_then(|g| serde_json::to_vec(&g).ok());
-            let mut files: Vec<(&str, &[u8])> = vec![("save.txt", text.as_bytes())];
-            if let Some(j) = &json {
-                files.push(("nvf.json", j));
-            }
+            let json = match serde_json::to_vec(&game) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    crate::warn!("Save {} failed encoding game: {e}", meta.kind.label());
+                    return;
+                }
+            };
+            drop(game);
+            let files = [("save.txt", text.as_bytes()), ("nvf.json", json.as_slice())];
             let root = saves_root();
             #[cfg(feature = "devscript")]
             let root = if crate::devscript::BENCH_SAVES.load(std::sync::atomic::Ordering::Relaxed) {
                 Path::new(config::play_data_dir()).join("bench-saves")
             } else { root };
             match nvv_game::saves::write(&root, &meta, &files) {
-                Ok(dir) => crate::info!("Saved: {} ({}, {}) in {:.0} ms ({:.0} KiB of NVForever's game) -> {}", meta.kind.label(), meta.place, meta.hour_text(), t.elapsed().as_secs_f32() * 1000.0, json.as_ref().map_or(0, |j| j.len()) as f32 / 1024.0, dir.display()),
+                Ok(dir) => crate::info!("Saved: {} ({}, {}) in {:.0} ms ({:.0} KiB of NVForever's game) -> {}", meta.kind.label(), meta.place, meta.hour_text(), t.elapsed().as_secs_f32() * 1000.0, json.len() as f32 / 1024.0, dir.display()),
                 Err(e) => crate::warn!("Save {} failed: {e}", meta.kind.label()),
             }
         };
@@ -17206,9 +17211,9 @@ impl World {
     /// A detection round begins: the actors nearest the player within the game's reach
     /// (at most DETECT_MAX), and the shots heard since the last round.
     fn begin_detect_round(&mut self) {
-        self.sense_round = self.sense_round.wrapping_add(1);
         let t = crate::now_us();
         self.detect_gather();
+        self.fight_scan.begin(&self.detect_people);
         crate::gamecombat::detect_us(11, t);
     }
 
@@ -17312,7 +17317,7 @@ impl World {
         crate::gamecombat::detect_us(10, rays_from);
         self.game.detection_measure(&me, &self.detect_people[from_k..to], &mut self.detect_bands, &mut self.detect_log);
         let collision = &mut self.collision;
-        self.game.sense_fighters(&me, &self.detect_people[from_k..to], &self.detect_people, self.sense_round,
+        self.game.sense_fighters(&me, &self.detect_people[from_k..to], &self.detect_people, &mut self.fight_scan,
             |from, to| collision.sight_clear(Vec3::from(from), Vec3::from(to)));
         self.detect_done = to;
         for l in self.detect_log.drain(..) {

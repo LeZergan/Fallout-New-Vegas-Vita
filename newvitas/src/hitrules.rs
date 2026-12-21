@@ -342,7 +342,7 @@ pub struct Hit<'a> {
     pub weapon: u32,
     /// The weapon's mods on (the player's; 0 for an NPC's).
     pub mods: u8,
-    /// The loaded ammunition, for its effects (DT, DR, damage mods); None: none applied.
+    /// Explicit ammunition wins. An NPC without an override uses its weapon and inventory.
     pub ammo: Option<u32>,
     pub target: u32,
     pub part: &'a str,
@@ -369,6 +369,26 @@ pub struct Dealt {
     pub crippled_arm: Option<u16>,
 }
 
+/// staging/blk_00520000_od.cpp TESObjectWEAP::GetCurrentAmmo @fnv 0x00525980
+/// checks the holder before falling back to the weapon. Use NVForever's
+/// ammo_in_use order for an NPC without explicit loaded ammo. Player shots
+/// retain the ammo captured when fired, including a shot of the last round.
+pub(crate) fn shot_effects<'a>(
+    forms: &'a CombatForms,
+    game: &mut Game,
+    actor: FormId,
+    weapon: FormId,
+    loaded: Option<u32>,
+) -> Vec<&'a AmmoEffect> {
+    let ammo = loaded.map(FormId).or_else(|| {
+        forms.ammo_for(weapon, |ammo| {
+            actor != FormId::PLAYER_REF && game.world.item_count(actor, ammo).is_ok_and(|n| n > 0)
+        })
+    });
+    let Some(round) = ammo.and_then(|id| forms.ammo.get(&id)) else { return Vec::new() };
+    round.effects.iter().filter_map(|id| forms.ammo_effects.get(id)).collect()
+}
+
 /// A weapon's hit through the game's damage formula (skill, condition, criticals, the loaded
 /// ammunition's effects, DT and DR of the target's armour, the body part, perks) dealt
 /// through NVForever's `Game::hit`, after `magic` puts on what the hit carries
@@ -379,11 +399,7 @@ pub fn weapon_hit(cd: &CombatData, g: &mut Game, h: &Hit, magic: &mut dyn FnMut(
     let w = modded.as_ref().unwrap_or(base_w);
     // The loaded ammunition's effects (AMEF: Damage, DT, DR mods) [NVForever fnv_combat
     // damage: `apply_effects` on DT and DR].
-    let effects: Vec<&AmmoEffect> = h
-        .ammo
-        .and_then(|a| cd.forms.ammo.get(&FormId(a)))
-        .map(|a| a.effects.iter().filter_map(|e| cd.forms.ammo_effects.get(e)).collect())
-        .unwrap_or_default();
+    let effects = shot_effects(&cd.forms, g, FormId(h.attacker), FormId(h.weapon), h.ammo);
     let (a_id, t_id, w_id) = (FormId(h.attacker), FormId(h.target), FormId(h.weapon));
     let att = attacker(g, &cd.rules, a_id, w, h.sneak, h.in_vats);
     let (ap, tp) = hit_perks(g, a_id, w_id, t_id);
@@ -444,8 +460,7 @@ pub fn blow_on(cd: &CombatData, g: &mut Game, attacker_ref: u32, target: u32, ra
 /// player's (NVForever fnv_combat::spread).
 pub fn npc_cone(cd: &CombatData, g: &mut Game, actor: u32, weapon: u32) -> Option<f32> {
     let w = cd.forms.weapons.get(&FormId(weapon))?.clone();
-    let chain = cd.forms.chain(FormId(weapon), None)?;
-    let effects: Vec<&AmmoEffect> = chain.ammo_effects.iter().filter_map(|e| cd.forms.ammo_effects.get(e)).collect();
+    let effects = shot_effects(&cd.forms, g, FormId(actor), FormId(weapon), None);
     use fnv_game::actor_values as avs;
     let a = FormId(actor);
     let skill = w.skill.as_deref().and_then(fnv_game::functions::av_by_name).map_or(0.0, |c| g.actor_value_now(a, c) as f32);

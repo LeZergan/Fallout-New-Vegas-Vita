@@ -41,7 +41,7 @@ pub fn detect_us(k: usize, since: u64) -> u64 {
 
 #[path = "npcsense.rs"]
 mod npcsense;
-pub use npcsense::{PlayerSense, Seen};
+pub use npcsense::{FightScan, PlayerSense, Seen};
 
 /// Reads `combat/` under the cooked folder on a thread of its own.
 pub fn start_loading(cooked: &Path) {
@@ -557,9 +557,9 @@ impl GameLayer {
         npcsense::measure_player(g, me, people, bands, log, &mut |k| t = detect_us(k, t));
     }
 
-    pub fn sense_fighters(&mut self, me: &PlayerSense, observers: &[Seen], nearby: &[Seen], round: usize, clear: impl FnMut([f32; 3], [f32; 3]) -> bool) {
+    pub fn sense_fighters(&mut self, me: &PlayerSense, observers: &[Seen], nearby: &[Seen], scan: &mut FightScan, clear: impl FnMut([f32; 3], [f32; 3]) -> bool) {
         let GameLayer::Running(g, ..) = self else { return };
-        npcsense::sense_fighters(g, me, observers, nearby, round, clear);
+        npcsense::sense_fighters(g, me, observers, nearby, scan, clear);
         g.end_detection_round();
     }
 

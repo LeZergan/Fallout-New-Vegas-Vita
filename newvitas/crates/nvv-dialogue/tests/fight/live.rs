@@ -4,7 +4,8 @@
 //! moves, aims and fires (its fire clock, facing, spread cone and magazine), and each shot
 //! or blow that reaches its mark is dealt by the same rules as the game (`hitrules`: the
 //! weapon damage formula with skill, condition, criticals, armour and body part). Nothing
-//! forces a hit, a position or a stage; the rolls are seeded. The player only walks.
+//! forces a hit, a position or a stage at the first den. The player only walks.
+//! The follow-up at wells two and three isolates scripts with controlled hits.
 //!
 //! The glue between them follows `World::npc_status` (shown actors, `Combat::rivals`, the
 //! active weapon, `World::npc_combat_style`), `World::detection_frame`,
@@ -133,7 +134,7 @@ pub fn live_fight(cooked: &Path, game: &mut fnv_game::Game<'static>, ai: &mut ga
     let mut blows: Vec<Blow> = Vec::new();
     let mut held: HashMap<u32, Option<u32>> = HashMap::new();
     let mut died: HashMap<u32, f32> = HashMap::new();
-    let mut round = 0usize;
+    let mut scan = npcsense::FightScan::default();
     let (mut people, mut detect_log, mut flee_checks) = (Vec::new(), Vec::new(), hitrules::FleeChecks::new());
     let mut hits_to_react: Vec<(u32, u32, [f32; 3])> = Vec::new();
     let mut settle = false;
@@ -190,10 +191,10 @@ pub fn live_fight(cooked: &Path, game: &mut fnv_game::Game<'static>, ai: &mut ga
             // World::detect_slice: the player measured, then the NPC pairs.
             let mut bands = Vec::new();
             npcsense::measure_player(game, &me, &people, &mut bands, &mut detect_log, &mut |_| {});
-            npcsense::sense_fighters(game, &me, &people, &people, round, |_, _| true);
+            scan.begin(&people);
+            npcsense::sense_fighters(game, &me, &people, &people, &mut scan, |_, _| true);
             game.end_detection_round();
             combat.detect = bands.into_iter().collect();
-            round += 1;
             settle = true;
         }
         // World::detection_frame: the round settles, with the hits since the last.
@@ -361,6 +362,164 @@ pub fn live_fight(cooked: &Path, game: &mut fnv_game::Game<'static>, ai: &mut ga
     }
     assert!(stage(game) > stage0, "the quest should go on once the den is clear");
     assert!(!game.awareness.state(sunny).in_combat(), "Sunny should be out of combat");
+
+    follow_wells(&cd, game, sunny, &mut rolls);
+}
+
+fn finish_lines(game: &mut fnv_game::Game<'_>) {
+    for _ in 0..48 {
+        if game.menu == Some(fnv_game::game::menus::MESSAGE) {
+            game.close_menu();
+        }
+        let Some(line) = game.dialogue.as_ref().and_then(|d| d.line.as_ref()) else { break };
+        eprintln!("line {:?}", line.info);
+        assert!(game.skip_response());
+    }
+    eprintln!("choices {:?}", game.dialogue_choices().iter().map(|c| (c.info, game.data.name(c.topic))).collect::<Vec<_>>());
+}
+
+fn follow_wells(cd: &hitrules::CombatData, game: &mut fnv_game::Game<'static>, sunny: FormId, rolls: &mut Rolls) {
+    let quest = game.data.by_edid("VCG02").unwrap();
+    let settler = game.world.placed.by_edid("VCG02GSSettlerREF").unwrap();
+    let player = FormId::PLAYER_REF;
+    if game.dialogue.is_none() {
+        game.start_dialogue(sunny, None).expect("Sunny greets after the first den");
+    }
+    finish_lines(game);
+    let ammo_reward = FormId(0x4240);
+    let initial = game.world.item_count(player, ammo_reward).unwrap();
+    let more = game.dialogue_choices().iter().position(|c| c.info == FormId(0x10a1eb)).expect("accept the other wells");
+    game.choose(more).unwrap();
+    finish_lines(game);
+    assert!(game.quest(quest).objectives[&40].completed);
+    assert!(game.present(settler));
+    assert_eq!(game.world.item_count(player, ammo_reward).unwrap() - initial, 60);
+    // Replay the loss branch from a mid-quest snapshot. The restored game
+    // must keep the original spawns, script locals, objectives and ammo.
+    {
+        // Round-trip the same nvf.json payload written by World::write_slot.
+        let bytes = serde_json::to_vec(&game.snapshot()).expect("encode quest save");
+        let snap: fnv_game::game::GameSnapshot = serde_json::from_slice(&bytes).expect("reload quest save");
+        eprintln!("mid-quest nvf.json {} bytes", bytes.len());
+        let world = fnv_sim::World::restore(game.world.forms, game.world.placed, &snap.sim).unwrap();
+        let mut back = fnv_game::Game::restore(game.data, world, game.cfg, &snap).unwrap();
+        assert_eq!(back.world.item_count(player, ammo_reward).unwrap(), initial + 60);
+        clear_wells(cd, &mut back, sunny, &mut Rolls(rolls.0), false);
+    }
+    clear_wells(cd, game, sunny, rolls, true);
+}
+
+fn clear_wells(cd: &hitrules::CombatData, game: &mut fnv_game::Game<'static>, sunny: FormId, rolls: &mut Rolls, rescue: bool) {
+    let quest = game.data.by_edid("VCG02").unwrap();
+    let settler = game.world.placed.by_edid("VCG02GSSettlerREF").unwrap();
+    let player = FormId::PLAYER_REF;
+    let ammo_reward = FormId(0x4240);
+    let water = game.data.by_edid("WaterPurified").unwrap();
+    let town = game.data.by_edid("RepNVGoodsprings").unwrap();
+    let fame = |g: &fnv_game::Game<'_>| g.player.reputation.get(&town).map_or(0.0, |v| v[1]);
+    let bottles = game.world.item_count(player, water).unwrap();
+    let standing = fame(game);
+    eprintln!("rescue {rescue}, settler {:?}, weapon {:?}", settler, game.held_weapon(player));
+    let (rifle, _) = game.held_weapon(player).expect("tutorial weapon");
+    let ammo = cd.forms.ammo_for(rifle, |a| game.world.item_count(player, a).unwrap_or(0) > 0).unwrap();
+    // Exercise the real record conditions and hit/death scripts of the remaining wells.
+    // These are controlled torso hits, separate from the real-time den encounter above.
+    for well in [2, 3] {
+        for index in 1..=3 {
+            let name = format!("VFreeformGoodspringsWell{well}Gecko{index}REF");
+            let id = game.world.placed.by_edid(&name).unwrap_or_else(|| panic!("missing {name}"));
+            assert!(game.present(id) && !game.is_dead(id), "{name} unavailable");
+            // The original reference scripts call ResetHealth before intervention.
+            // A real player OnHit on one gecko changes vulnerability for the group.
+            let bite = |game: &mut fnv_game::Game<'static>| {
+                let hp = game.actor_value_now(settler, fnv_game::actor_values::HEALTH);
+                let (base, _) = game.creature_attack(id).expect("well gecko attack");
+                let hit = hitrules::blow_on(cd, game, id.0, settler.0, base as f32, "Torso", false, false).unwrap();
+                assert!(hit.view.dealt > 0.0);
+                game.frames(2);
+                hp - game.actor_value_now(settler, fnv_game::actor_values::HEALTH)
+            };
+            if well == 3 && index == 1 {
+                assert_eq!(bite(game), 0.0, "protected settler must recover before the first intervention");
+            }
+            if well == 3 && index == 2 {
+                assert!(bite(game) > 0.0, "the previous gecko's OnHit should release the settler's protection");
+                if !rescue {
+                    for _ in 0..64 {
+                        if game.is_dead(settler) { break; }
+                        game.frames(30);
+                        bite(game);
+                    }
+                    assert!(game.is_dead(settler));
+                }
+            }
+            for _ in 0..12 {
+                let hit = hitrules::Hit {
+                    attacker: player.0, weapon: rifle.0, ammo: Some(ammo.0), mods: 0, target: id.0,
+                    part: "Torso", part_mult: 1.0, projectiles: 1, sneak: false, in_vats: false,
+                    roll: rolls.next(), unaware: false, scale: 1.0, blocking: false, from_front: false, is_power: false,
+                };
+                let result = hitrules::weapon_hit(cd, game, &hit, &mut |_| {}).expect("rifle damage").view;
+                game.frames(12);
+                if result.died { break; }
+            }
+            assert!(game.is_dead(id), "{name} survived");
+            let completed = game.quest(quest).objectives[&50].completed;
+            eprintln!("{name} down, objective 50 completed {completed}");
+            assert_eq!(completed, well == 3 && index == 3);
+        }
+    }
+    assert_eq!(!game.is_dead(settler), rescue);
+    game.settle_awareness();
+    if rescue {
+        assert!(game.present(settler));
+        // INFO 0010B3D6 is a Goodbye greeting spoken in the world. The
+        // reward runs at the end of the line, outside the dialogue menu.
+        let greeting = game.start_dialogue(settler, None).expect("survivor greeting");
+        assert_eq!(greeting, FormId(0x10b3d6));
+        for _ in 0..900 {
+            if !game.is_greeting_player(settler) { break; }
+            game.frames(1);
+        }
+        assert!(!game.is_greeting_player(settler));
+    }
+    assert_eq!(game.world.item_count(player, water).unwrap() - bottles, if rescue { 3 } else { 0 });
+    assert_eq!(fame(game) > standing, rescue);
+    eprintln!("rescue {rescue}, purified water +{}, fame delta {}", game.world.item_count(player, water).unwrap() - bottles, fame(game) - standing);
+    let caps = FormId(0xf);
+    let before = game.world.item_count(player, caps).unwrap();
+    game.settle_awareness();
+    if game.dialogue.is_none() {
+        game.start_dialogue(sunny, None).expect("return to Sunny");
+    }
+    finish_lines(game);
+    let reward = game.world.item_count(player, caps).unwrap() - before;
+    eprintln!("Sunny reward {reward} caps");
+    assert_eq!(reward, 50);
+    assert!(game.quest(quest).objectives[&60].completed);
+    let campfire = game.data.by_edid("VCG03").unwrap();
+    let next = game.dialogue_choices().iter().position(|c| c.info == FormId(0x15d97e)).expect("accept campfire training");
+    game.choose(next).unwrap();
+    finish_lines(game);
+    assert!(game.quest(quest).completed);
+    assert!(game.quest(campfire).stages_done.contains(&10));
+    assert_eq!(game.world.item_count(player, caps).unwrap() - before, 50, "reward paid only once");
+    eprintln!("VCG02 complete, VCG03 stage 10");
+
+    // Isolated inventory check after the quest. Use real 5.56 mm records.
+    if !rescue { return; }
+    // The settler has no plain rounds. Supplying only HP must select both
+    // of its modifiers, while an explicit player round overrides inventory.
+    let hp = FormId(0x13e441);
+    assert_eq!(game.world.item_count(settler, ammo_reward).unwrap(), 0);
+    game.world.add_item(settler, hp, 1).unwrap();
+    let effects = hitrules::shot_effects(&cd.forms, game, settler, rifle, None);
+    assert_eq!(fnv_combat::damage::apply_effects(20.0, &effects, "Damage Mod"), 35.0);
+    assert_eq!(fnv_combat::damage::apply_effects(2.0, &effects, "DT Mod"), 6.0);
+    let explicit = hitrules::shot_effects(&cd.forms, game, player, rifle, Some(hp.0));
+    assert_eq!(fnv_combat::damage::apply_effects(20.0, &explicit, "Damage Mod"), 35.0);
+    game.world.add_item(settler, ammo_reward, 1).unwrap();
+    assert!(hitrules::shot_effects(&cd.forms, game, settler, rifle, None).is_empty());
 }
 
 /// A fighter takes up its fight with `weapon` against actor `j` (World::npc_status's

@@ -163,9 +163,11 @@ fn check_sunny_route(
     // pair first, then bring them into clear sight. No StartCombat or damage.
     assert_eq!(game.combat_target_of(sunny), None);
     assert_eq!(game.combat_target_of(foe), None);
+    let mut scan = npcsense::FightScan::default();
     for r in 0..3 {
+        scan.begin(&people);
         game.begin_detection_round();
-        npcsense::sense_fighters(&mut game, &me, &people, &people, r, |_, _| r > 0);
+        npcsense::sense_fighters(&mut game, &me, &people, &people, &mut scan, |_, _| r > 0);
         game.end_detection_hostility();
         game.call_allies();
         game.settle_awareness();

@@ -73,6 +73,18 @@ struct Step {
     after: Vec<usize>,
 }
 
+/// An older, completed weapons step already wrote the meshes, clips and ammo
+/// records. On a normal resume only fill in the missing AMEF table.
+fn resume_weapons(s: &mut Step, done: bool, ammo: bool, effects: bool) -> bool {
+    if done && ammo && !effects && s.name == "weapons" && s.tool == "nvv-actors" {
+        if let Some(flag) = s.args.iter_mut().find(|a| a.as_str() == "--weapons") {
+            *flag = "--ammo-effects".to_string();
+            return true;
+        }
+    }
+    false
+}
+
 /// The list's steps, or what is wrong with it.
 fn parse_steps(text: &str) -> Result<Vec<Step>, String> {
     let mut steps: Vec<Step> = Vec::new();
@@ -112,7 +124,7 @@ fn main() {
         Some(p) => std::fs::read_to_string(&p).unwrap_or_else(|e| fail(&format!("cannot read {p}: {e}"))),
         None => STEPS.to_string(),
     };
-    let steps = parse_steps(&steps_text).unwrap_or_else(|e| fail(&e));
+    let mut steps = parse_steps(&steps_text).unwrap_or_else(|e| fail(&e));
     if args.iter().any(|a| a == "--list") {
         for s in &steps {
             println!("{}{:12} {} {}", if s.optional { "?" } else { " " }, s.name, s.tool, s.args.join(" "));
@@ -237,14 +249,19 @@ mods {}
     let total = Instant::now();
     let first = from.as_ref().and_then(|f| steps.iter().position(|s| &s.name == f)).unwrap_or(0);
     let mut state: Vec<State> = Vec::new();
-    for (k, s) in steps.iter().enumerate() {
+    let count = steps.len();
+    for (k, s) in steps.iter_mut().enumerate() {
+        let marker = done_dir.join(&s.name);
+        let repair = only.is_none() && from.is_none() && s.name == "weapons"
+            && resume_weapons(s, marker.is_file(), out.join("combat/ammo.jsonl").is_file(),
+                out.join("combat/ammo_effects.jsonl").is_file());
         // `--from`: that step and those after it run again, done or not.
         let run = match &only {
             Some(o) => &s.name == o,
-            None => k >= first && (from.is_some() || !done_dir.join(&s.name).exists()),
+            None => k >= first && (from.is_some() || !marker.exists() || repair),
         };
         if !run && only.is_none() && k >= first {
-            println!("[{}/{}] {}: done before", k + 1, steps.len(), s.name);
+            println!("[{}/{}] {}: done before", k + 1, count, s.name);
         }
         state.push(if run { State::Waiting } else { State::Done });
     }
@@ -845,6 +862,20 @@ fn free_bytes(p: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_completed_legacy_weapons_step_needs_the_small_repair() {
+        let mut steps = parse_steps(STEPS).unwrap();
+        let s = steps.iter_mut().find(|s| s.name == "weapons").unwrap();
+        let args = s.args.clone();
+        assert!(!resume_weapons(s, false, true, false));
+        assert!(!resume_weapons(s, true, false, false));
+        assert!(!resume_weapons(s, true, true, true));
+        assert_eq!(s.args, args);
+        assert!(resume_weapons(s, true, true, false));
+        assert_eq!(s.args.join(" "), args.join(" ").replace("--weapons", "--ammo-effects"));
+        assert!(!resume_weapons(s, true, true, false));
+    }
 
     /// An Epic Games manifest's install folder, its backslashes escaped as JSON writes them.
     #[test]

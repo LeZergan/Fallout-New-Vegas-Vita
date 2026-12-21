@@ -29,6 +29,63 @@ pub struct Seen {
     pub clear: bool,
 }
 
+/// Keep only scan positions, never hostility, sight results or target IDs.
+/// Using the same round for observer and opponent rotation permanently
+/// skipped pairs when the two list lengths shared a factor.
+#[derive(Default)]
+pub struct FightScan {
+    round: u64,
+    visits: Vec<Visit>,
+}
+
+struct Visit {
+    id: u32,
+    last: u64,
+    next: usize,
+}
+
+const MAX_PEOPLE: usize = 24;
+const PAIR_BUDGET: usize = 2;
+
+impl FightScan {
+    pub fn begin(&mut self, nearby: &[Seen]) {
+        self.round = self.round.saturating_add(1);
+        let people = &nearby[..nearby.len().min(MAX_PEOPLE)];
+        self.visits.retain(|v| people.iter().any(|p| p.id == v.id));
+        // Record arrival even for an observer we cannot serve yet. Otherwise
+        // repeated reshuffling can keep it "new" indefinitely.
+        for person in people {
+            if !self.visits.iter().any(|v| v.id == person.id) {
+                self.visits.push(Visit { id: person.id, last: self.round - 1, next: 0 });
+            }
+        }
+    }
+
+    /// Older observers go first even if the player sight cache reorders
+    /// the slice. New arrivals start alongside those seen last round.
+    fn order(&self, observers: &[Seen]) -> impl Iterator<Item = usize> {
+        let n = observers.len().min(MAX_PEOPLE);
+        let mut order = [(0u64, 0usize, 0usize); MAX_PEOPLE];
+        for (rank, i) in nvv_game::combat::observer_order(n, self.round as usize).enumerate() {
+            let last = self.visits.iter().find(|v| v.id == observers[i].id)
+                .map_or(self.round.saturating_sub(1), |v| v.last);
+            order[rank] = (last, rank, i);
+        }
+        order[..n].sort_unstable();
+        order.into_iter().take(n).map(|(_, _, i)| i)
+    }
+
+    fn advance(&mut self, id: u32) -> usize {
+        if let Some(v) = self.visits.iter_mut().find(|v| v.id == id) {
+            v.last = self.round;
+            let turn = v.next;
+            v.next = turn.wrapping_add(1);
+            return turn;
+        }
+        0
+    }
+}
+
 /// CombatController::IsTargetUndetectable (fallout/ai/combatcontroller.cpp,
 /// @fnv 0x009818b0) depends on the target. Reuse NVForever's pair detection
 /// and faction rules for nearby combatants. Never substitute player LOS.
@@ -37,17 +94,17 @@ pub fn sense_fighters(
     me: &PlayerSense,
     observers: &[Seen],
     nearby: &[Seen],
-    round: usize,
+    scan: &mut FightScan,
     mut clear: impl FnMut([f32; 3], [f32; 3]) -> bool,
 ) {
     use fnv_game::detection::{Settings, Situation};
     let mut settings = None;
-    let mut budget = 2;
+    let mut budget = PAIR_BUDGET;
     // fallout/ai/actor.cpp Actor::GetShouldAttackActor @fnv 0x008b06d0.
     // Test actual relations before spending sight rays. Requiring combat
     // here deadlocked encounters where neither side had started a fight.
-    let mut candidates = Vec::with_capacity(nearby.len().min(24));
-    for n in nvv_game::combat::observer_order(observers.len(), round) {
+    let mut candidates = Vec::with_capacity(nearby.len().min(MAX_PEOPLE));
+    for n in scan.order(observers) {
         let watcher = &observers[n];
         let id = FormId(watcher.id);
         if g.is_dead(id) || g.ai_off(id) || g.asleep(id) {
@@ -58,7 +115,7 @@ pub fn sense_fighters(
             continue;
         }
         candidates.clear();
-        for other in nearby.iter().take(24) {
+        for other in nearby.iter().take(MAX_PEOPLE) {
             let target = FormId(other.id);
             if target == id {
                 continue;
@@ -87,7 +144,7 @@ pub fn sense_fighters(
         });
         if let Some(&(priority, d, other)) = nvv_game::combat::opponent(
             &candidates,
-            round,
+            scan.advance(watcher.id),
             |p| p.0 < 3,
             |p| {
                 let target = FormId(p.2.id);
@@ -308,4 +365,77 @@ pub fn settle_round(
     }
     probe(9);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn actor(id: u32) -> Seen {
+        Seen { id, feet: [0.; 3], eyes: [0.; 3], facing: [0., 1.], clear: true }
+    }
+
+    #[test]
+    fn each_observer_checks_every_opponent_under_the_two_pair_budget() {
+        let mut scan = FightScan::default();
+        let mut seen = [[false; 6]; 3];
+        let mut people = [actor(0), actor(1), actor(2)];
+        let ids = [0, 1, 2, 3, 4, 5];
+        for r in 0..18 {
+            // The player sight cache can change the order every slice.
+            people.rotate_left(r % 3);
+            scan.begin(&people);
+            for i in scan.order(&people).take(PAIR_BUDGET) {
+                let id = people[i].id;
+                let turn = scan.advance(id);
+                let target = nvv_game::combat::opponent(&ids, turn, |_| false, |_| true).unwrap();
+                seen[id as usize][*target] = true;
+            }
+        }
+        assert_eq!(seen, [[true; 6]; 3]);
+    }
+
+    #[test]
+    fn unserved_observers_keep_their_place_across_reorders() {
+        let mut scan = FightScan::default();
+        let mut people = [actor(0), actor(1), actor(2), actor(3)];
+        let mut checked = [false; 4];
+        for r in 1..=4 {
+            people.rotate_left(r % 4);
+            scan.begin(&people);
+            for i in scan.order(&people).take(PAIR_BUDGET) {
+                let id = people[i].id;
+                scan.advance(id);
+                checked[id as usize] = true;
+            }
+        }
+        assert!(checked.into_iter().all(|v| v), "{checked:?}");
+    }
+
+    #[test]
+    fn crowd_turnover_cannot_displace_waiting_observers_or_reuse_a_departed_turn() {
+        let mut scan = FightScan::default();
+        let mut people: Vec<_> = (0..24).map(actor).collect();
+        let mut checked = [0; 22];
+        for r in 0..48 {
+            people[22] = actor(100 + r * 2);
+            people[23] = actor(101 + r * 2);
+            scan.begin(&people);
+            for i in scan.order(&people).take(PAIR_BUDGET) {
+                let turn = scan.advance(people[i].id);
+                if i < 22 {
+                    assert_eq!(turn, checked[i]);
+                    checked[i] += 1;
+                } else {
+                    assert_eq!(turn, 0);
+                }
+            }
+            assert!(scan.visits.len() <= MAX_PEOPLE);
+        }
+        assert!(checked.iter().all(|n| *n >= 2), "{checked:?}");
+        scan.begin(&[]);
+        assert!(scan.visits.is_empty());
+        scan.begin(&people);
+        assert_eq!(scan.advance(people[0].id), 0);
+    }
 }

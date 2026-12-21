@@ -179,31 +179,126 @@ pub fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The saves under `root`, the newest first. A slot's `.tmp` left complete (a save cut
-/// between its last two steps) takes the slot's place first; one left incomplete goes.
-pub fn list(root: &Path) -> Vec<Slot> {
-    let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
-    let names: Vec<String> = rd.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().to_str().map(str::to_string)).collect();
-    for n in names.iter().filter(|n| n.ends_with(".tmp")) {
-        let tmp = root.join(n);
-        let slot = root.join(n.trim_end_matches(".tmp"));
-        if tmp.join("info.txt").exists() && tmp.join("save.txt").exists() {
-            let _ = std::fs::remove_dir_all(&slot);
-            let _ = std::fs::rename(&tmp, &slot);
+// Menu reads must never recover a temporary directory while a worker is
+// still writing it. This lock also covers imports and slot deletion.
+static SLOT_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn canonical(name: &str) -> bool {
+    matches!(name, "auto" | "quick") || name.strip_prefix("save")
+        .and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| Kind::Manual(n).dir_name() == name)
+}
+
+// New metadata starts with both lengths, so a torn file cannot look like
+// legacy metadata. Older slots can be world-only (including migrations).
+fn complete(dir: &Path) -> Option<Meta> {
+    use std::io::Read;
+    if !std::fs::symlink_metadata(dir).ok()?.is_dir() { return None; }
+    let mut text = String::new();
+    std::fs::File::open(dir.join("info.txt")).ok()?.take(16385).read_to_string(&mut text).ok()?;
+    if text.len() > 16384 || !text.ends_with('\n') { return None; }
+    let meta = Meta::parse(&text)?;
+    text.lines().last()?.strip_prefix("written ")?.parse::<u64>().ok()?;
+    let size = |name: &str| std::fs::symlink_metadata(dir.join(name)).ok().filter(|m| m.is_file()).map(|m| m.len());
+    let world = size("save.txt")?;
+    if world == 0 { return None; }
+    if let Some(first) = text.lines().next()?.strip_prefix("sizes ") {
+        let (w, g) = first.split_once(' ')?;
+        if w.parse::<u64>().ok()? != world { return None; }
+        let game = g.parse::<u64>().ok()?;
+        if size("nvf.json") != (game > 0).then_some(game) { return None; }
+    } else if !text.starts_with("kind ") {
+        return None;
+    }
+    Some(meta)
+}
+
+fn promote(slot: &Path, tmp: &Path, previous: &Path) -> std::io::Result<()> {
+    let had_slot = slot.try_exists()?;
+    if had_slot {
+        if !std::fs::symlink_metadata(slot)?.is_dir() || previous.try_exists()? {
+            return Err(std::io::Error::other("cannot rotate save directories"));
+        }
+        if slot.join("nvf.json").try_exists()? && !tmp.join("nvf.json").try_exists()? {
+            return Err(std::io::Error::other("missing game snapshot"));
+        }
+        std::fs::rename(slot, previous)?;
+    }
+    if let Err(e) = std::fs::rename(tmp, slot) {
+        if had_slot {
+            let _ = std::fs::rename(previous, slot);
+        }
+        return Err(e);
+    }
+    if had_slot {
+        let _ = std::fs::remove_dir_all(previous);
+    }
+    Ok(())
+}
+
+fn recover(root: &Path, name: &str) -> std::io::Result<()> {
+    let slot = root.join(name);
+    let tmp = root.join(format!("{name}.tmp"));
+    let previous = root.join(format!("{name}.prev"));
+    let valid = |dir: &Path| complete(dir).is_some_and(|m| m.kind.dir_name() == name);
+    if previous.try_exists()? {
+        if !valid(&previous) {
+            return Err(std::io::Error::other("unrecognized previous save"));
+        }
+        if !slot.try_exists()? {
+            std::fs::rename(&previous, &slot)?;
+        } else if valid(&slot) {
+            std::fs::remove_dir_all(&previous)?;
         } else {
-            let _ = std::fs::remove_dir_all(&tmp);
+            // A crash after promotion can leave a truncated final payload.
+            // Keep it for inspection and restore the intact previous save.
+            let incomplete = root.join(format!("{name}.incomplete"));
+            if incomplete.try_exists()? {
+                return Err(std::io::Error::other("incomplete save with previous copy"));
+            }
+            std::fs::rename(&slot, &incomplete)?;
+            std::fs::rename(&previous, &slot)?;
+        }
+    }
+    if tmp.try_exists()? {
+        if valid(&tmp) {
+            promote(&slot, &tmp, &previous)?;
+        } else if !tmp.join("info.txt").try_exists()? {
+            // An uncommitted write has no completion record.
+            std::fs::remove_dir_all(&tmp)?;
+        } else {
+            // Preserve a questionable copy for inspection without wedging
+            // every later autosave. Do not overwrite an earlier quarantine.
+            let incomplete = root.join(format!("{name}.incomplete"));
+            if incomplete.try_exists()? {
+                return Err(std::io::Error::other("incomplete save metadata or payload"));
+            }
+            std::fs::rename(&tmp, incomplete)?;
+        }
+    }
+    Ok(())
+}
+
+/// Only recover canonical slot names. Never interpret another directory
+/// with a .tmp suffix as an instruction to replace its neighbour.
+pub fn list(root: &Path) -> Vec<Slot> {
+    let _guard = SLOT_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
+    for e in rd.flatten() {
+        let file = e.file_name();
+        let Some(n) = file.to_str() else { continue };
+        let Some(name) = n.strip_suffix(".tmp").or_else(|| n.strip_suffix(".prev")) else { continue };
+        if canonical(name) && e.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = recover(root, name);
         }
     }
     let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
-    let mut out: Vec<Slot> = rd
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| {
-            let dir = e.path();
-            let meta = Meta::parse(&std::fs::read_to_string(dir.join("info.txt")).ok()?)?;
-            dir.join("save.txt").exists().then_some(Slot { dir, meta })
-        })
-        .collect();
+    let mut out: Vec<Slot> = rd.flatten().filter_map(|e| {
+        let dir = e.path();
+        let n = dir.file_name()?.to_str()?;
+        if n.ends_with(".tmp") || n.ends_with(".prev") || n.ends_with(".incomplete") || !e.file_type().ok()?.is_dir() { return None; }
+        let meta = complete(&dir)?;
+        Some(Slot { dir, meta })
+    }).collect();
     out.sort_by(|a, b| b.meta.written.cmp(&a.meta.written).then_with(|| b.dir.cmp(&a.dir)));
     out
 }
@@ -217,6 +312,7 @@ pub fn manual(root: &Path) -> Vec<Slot> {
 
 /// Deletes a save: its folder, only when it is one of `root`'s slots.
 pub fn delete(root: &Path, slot: &Slot) -> std::io::Result<()> {
+    let _guard = SLOT_IO.lock().unwrap_or_else(|e| e.into_inner());
     if slot.dir.parent() != Some(root) || !slot.dir.join("info.txt").exists() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a save slot"));
     }
@@ -231,18 +327,37 @@ pub fn next_number(root: &Path) -> u32 {
 /// Writes a slot: `files` (name, bytes) and then its `info.txt`, into `<slot>.tmp`, put in
 /// place of the slot after. Returns the slot's folder.
 pub fn write(root: &Path, meta: &Meta, files: &[(&str, &[u8])]) -> std::io::Result<PathBuf> {
-    let slot = root.join(meta.kind.dir_name());
-    let tmp = root.join(format!("{}.tmp", meta.kind.dir_name()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp)?;
-    for (name, bytes) in files {
-        std::fs::write(tmp.join(name), bytes)?;
+    let _guard = SLOT_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let name = meta.kind.dir_name();
+    let slot = root.join(&name);
+    let tmp = root.join(format!("{name}.tmp"));
+    let previous = root.join(format!("{name}.prev"));
+    let mut world = 0;
+    let mut game = 0;
+    for &(file, bytes) in files {
+        match file {
+            "save.txt" if world == 0 && !bytes.is_empty() => world = bytes.len(),
+            "nvf.json" if game == 0 && !bytes.is_empty() => game = bytes.len(),
+            _ => return Err(std::io::Error::other("invalid save payload")),
+        }
     }
-    std::fs::write(tmp.join("info.txt"), meta.to_text())?;
-    if slot.exists() {
-        std::fs::remove_dir_all(&slot)?;
+    let info = format!("sizes {world} {game}\n{}", meta.to_text());
+    if world == 0 || info.len() > 16384 {
+        return Err(std::io::Error::other("missing world or excessive save metadata"));
     }
-    std::fs::rename(&tmp, &slot)?;
+    std::fs::create_dir_all(root)?;
+    recover(root, &name)?;
+    // A legacy world-only save must never overwrite a paired save.
+    if game == 0 && slot.join("nvf.json").try_exists()? {
+        return Err(std::io::Error::other("missing game snapshot"));
+    }
+    std::fs::create_dir(&tmp)?;
+    for (file, bytes) in files {
+        std::fs::write(tmp.join(file), bytes)?;
+    }
+    std::fs::write(tmp.join("info.part"), info)?;
+    std::fs::rename(tmp.join("info.part"), tmp.join("info.txt"))?;
+    promote(&slot, &tmp, &previous)?;
     Ok(slot)
 }
 
@@ -326,6 +441,87 @@ mod tests {
         assert_eq!(std::fs::read(l[0].save_file()).unwrap(), b"d");
         assert_eq!((l[0].meta.played_text(), l[0].meta.hour_text()), ("1:02".to_string(), "10:15".to_string()));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interrupted_replacement_keeps_matching_world_game_and_metadata() {
+        for phase in 0..=3 {
+            let root = tmp_root(&format!("rotate_{phase}"));
+            let old = write(&root, &meta(Kind::Quick, 100), &[("save.txt", b"before"), ("nvf.json", b"[1]")]).unwrap();
+            let next = write(&root.join("prepare"), &meta(Kind::Quick, 200), &[("save.txt", b"after"), ("nvf.json", b"[2]")]).unwrap();
+            let tmp = root.join("quick.tmp");
+            std::fs::rename(next, &tmp).unwrap();
+            if phase == 0 {
+                std::fs::rename(tmp.join("info.txt"), tmp.join("info.part")).unwrap();
+            }
+            if phase >= 2 {
+                std::fs::rename(&old, root.join("quick.prev")).unwrap();
+            }
+            if phase == 3 {
+                std::fs::rename(&tmp, &old).unwrap();
+            }
+            for _ in 0..2 {
+                let slots = list(&root);
+                assert_eq!(slots.len(), 1);
+                let slot = &slots[0];
+                assert_eq!(slot.meta.written, if phase == 0 { 100 } else { 200 });
+                let expected: &[u8] = if phase == 0 { b"before" } else { b"after" };
+                assert_eq!(std::fs::read(slot.save_file()).unwrap(), expected);
+                assert_eq!(std::fs::read(slot.game_file()).unwrap(), if phase == 0 { b"[1]" } else { b"[2]" });
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_pending_saves_cannot_replace_the_previous_pair() {
+        for damage in ["metadata", "world", "game", "missing"] {
+            let root = tmp_root(damage);
+            let dir = write(&root, &meta(Kind::Auto, 10), &[("save.txt", b"world"), ("nvf.json", b"[1]")]).unwrap();
+            let tmp = root.join("auto.tmp");
+            std::fs::create_dir(&tmp).unwrap();
+            std::fs::copy(dir.join("info.txt"), tmp.join("info.txt")).unwrap();
+            std::fs::write(tmp.join("save.txt"), if damage == "world" { "w" } else { "other" }).unwrap();
+            if damage != "missing" {
+                std::fs::write(tmp.join("nvf.json"), if damage == "game" { "[" } else { "[2]" }).unwrap();
+            }
+            if damage == "metadata" {
+                std::fs::write(tmp.join("info.txt"), "kind auto\nname incomplete\n").unwrap();
+            }
+            let slots = list(&root);
+            assert_eq!(slots.len(), 1);
+            assert_eq!(std::fs::read(slots[0].save_file()).unwrap(), b"world");
+            assert_eq!(std::fs::read(slots[0].game_file()).unwrap(), b"[1]");
+            assert!(write(&root, &meta(Kind::Auto, 20), &[("save.txt", b"unpaired")]).is_err());
+            assert!(write(&root, &meta(Kind::Auto, 30), &[("save.txt", b"new"), ("nvf.json", b"[3]")]).is_ok());
+            assert_eq!(list(&root)[0].meta.written, 30);
+        }
+    }
+
+    #[test]
+    fn truncated_promoted_game_recovers_the_previous_slot() {
+        let root = tmp_root("promoted");
+        let slot = write(&root, &meta(Kind::Quick, 10), &[("save.txt", b"before"), ("nvf.json", b"[1]")]).unwrap();
+        let other = write(&root.join("prepare"), &meta(Kind::Quick, 20), &[("save.txt", b"after"), ("nvf.json", b"[2]")]).unwrap();
+        std::fs::rename(&slot, root.join("quick.prev")).unwrap();
+        std::fs::rename(other, &slot).unwrap();
+        std::fs::write(slot.join("nvf.json"), b"[").unwrap();
+        let slots = list(&root);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].meta.written, 10);
+        assert_eq!(std::fs::read(slots[0].save_file()).unwrap(), b"before");
+        assert_eq!(std::fs::read(slots[0].game_file()).unwrap(), b"[1]");
+    }
+
+    #[test]
+    fn failed_promotion_rolls_the_slot_back_and_ignores_foreign_directories() {
+        let root = tmp_root("rollback");
+        let slot = write(&root, &meta(Kind::Auto, 1), &[("save.txt", b"good")]).unwrap();
+        assert!(promote(&slot, &root.join("absent"), &root.join("auto.prev")).is_err());
+        let foreign = root.join("notes.tmp");
+        std::fs::create_dir(&foreign).unwrap();
+        assert_eq!(list(&root).len(), 1);
+        assert!(foreign.is_dir());
+        assert_eq!(std::fs::read(slot.join("save.txt")).unwrap(), b"good");
     }
 
     #[test]
