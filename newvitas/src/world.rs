@@ -495,6 +495,9 @@ pub struct World {
     /// The light at the player, 0 to 100 (detection): the sun's brightest channel outdoors,
     /// the cell's ambient and its lamps indoors, the Pip-Boy light.
     light_level: f64,
+    /// The same without the lamps and the Pip-Boy: the sun outdoors, the cell's ambient
+    /// indoors (an NPC's light where it stands adds the lamps there).
+    ambient_level: f64,
     /// The interiors' lamps (`interiors/lights.txt`, `nvv-cook --lights`): by cell, (where,
     /// radius, brightest channel 0-1).
     lamps: HashMap<u32, Vec<(Vec3, f32, f32)>>,
@@ -1814,6 +1817,7 @@ pub fn load() -> Option<World> {
         move_sense: (false, false),
         shot_noise: 0.0,
         light_level: 100.0,
+        ambient_level: 100.0,
         lamps: {
             let mut m: HashMap<u32, Vec<(Vec3, f32, f32)>> = HashMap::new();
             for l in std::fs::read_to_string(Path::new(config::cooked_dir()).join("interiors").join("lights.txt")).unwrap_or_default().lines() {
@@ -3895,12 +3899,8 @@ impl World {
                 {
                     let feet = self.body.pos;
                     let ambient = i.ambient.iter().copied().max().unwrap_or(0) as f64 / 255.0 * 100.0;
-                    let lamps: f64 = self.lamps.get(cell).map_or(0.0, |ls| {
-                        ls.iter().map(|&(at, r, c)| {
-                            let d = (at - feet).truncate().length();
-                            if d < r { c as f64 * 100.0 * (1.0 - (d / r).powi(2)) as f64 } else { 0.0 }
-                        }).sum()
-                    });
+                    let lamps = lamp_light(self.lamps.get(cell), feet);
+                    self.ambient_level = ambient.min(100.0);
                     self.light_level = (ambient + lamps + if self.pipboy_light { PIPBOY_DETECT_LIGHT } else { 0.0 }).min(100.0);
                 }
                 let (light, clear) = nvv_render::sky::interior_light(i);
@@ -3961,6 +3961,7 @@ impl World {
         // The light at the player for detection: 100 x the brightest channel of the
         // weather's sunlight, day and night (NVForever detection.md §3, fitted to the
         // original), plus the Pip-Boy light.
+        self.ambient_level = (light.sun_col.max_element() as f64 * 100.0).clamp(0.0, 100.0);
         self.light_level = (light.sun_col.max_element() as f64 * 100.0 + if self.pipboy_light { PIPBOY_DETECT_LIGHT } else { 0.0 }).clamp(0.0, 100.0);
         let underwater = self.water.as_ref().filter(|_| self.world == WASTELAND_NV)
             .and_then(|w| w.look_under(cam)).map(|look| look.deep);
@@ -17332,10 +17333,13 @@ impl World {
         crate::gamecombat::detect_us(10, rays_from);
         self.game.detection_measure(&me, &self.detect_people[from_k..to], &mut self.detect_bands, &mut self.detect_log);
         let (outside, scene, collision) = (self.inside.is_none(), &self.scene, &mut self.collision);
+        // The light at the NPC seen, as the player's (ambient and the lamps there).
+        let (ambient, lamps) = (self.ambient_level, self.inside.as_ref().and_then(|(c, ..)| self.lamps.get(c)));
+        let light = |at: [f32; 3]| (ambient + lamp_light(lamps, Vec3::from(at))).min(100.0);
         self.game.sense_fighters(&me, &self.detect_people[from_k..to], &self.detect_people, &mut self.fight_scan, |from, to| {
             let (from, to) = (Vec3::from(from), Vec3::from(to));
             (!outside || scene.land_clear(from, to)) && collision.sight_clear(from, to)
-        });
+        }, light);
         self.detect_done = to;
         for l in self.detect_log.drain(..) {
             crate::info!("{l}");
@@ -19807,4 +19811,17 @@ fn approach_detail(mut now: [f32; 2], goal: [f32; 2], dt: f32) -> [f32; 2] {
         now[i] += (goal[i] - now[i]).clamp(-step, step);
     }
     now
+}
+
+/// The detection light of an interior's lamps at `feet`: each lamp's brightest channel x 100
+/// x (1 - (d/r)^2) within its radius, summed (NVForever detection.md section 3).
+fn lamp_light(lamps: Option<&Vec<(Vec3, f32, f32)>>, feet: Vec3) -> f64 {
+    lamps.map_or(0.0, |ls| {
+        ls.iter()
+            .map(|&(at, r, c)| {
+                let d = (at - feet).truncate().length();
+                if d < r { c as f64 * 100.0 * (1.0 - (d / r).powi(2)) as f64 } else { 0.0 }
+            })
+            .sum()
+    })
 }

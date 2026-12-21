@@ -96,6 +96,7 @@ pub fn sense_fighters(
     nearby: &[Seen],
     scan: &mut FightScan,
     mut clear: impl FnMut([f32; 3], [f32; 3]) -> bool,
+    light: impl Fn([f32; 3]) -> f64,
 ) {
     use fnv_game::detection::{Settings, Situation};
     let mut settings = None;
@@ -164,7 +165,8 @@ pub fn sense_fighters(
                 exterior: me.exterior,
                 line_of_sight: visible && clear(watcher.eyes, other.eyes),
                 in_view: visible,
-                light: me.light,
+                // The light where the target stands, not the player's (no Pip-Boy).
+                light: light(other.feet),
                 moving: motion.moving,
                 running: motion.running,
                 sneaking: motion.sneaking,

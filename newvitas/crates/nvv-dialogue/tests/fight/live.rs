@@ -192,7 +192,7 @@ pub fn live_fight(cooked: &Path, game: &mut fnv_game::Game<'static>, ai: &mut ga
             let mut bands = Vec::new();
             npcsense::measure_player(game, &me, &people, &mut bands, &mut detect_log, &mut |_| {});
             scan.begin(&people);
-            npcsense::sense_fighters(game, &me, &people, &people, &mut scan, |_, _| true);
+            npcsense::sense_fighters(game, &me, &people, &people, &mut scan, |_, _| true, |_| me.light);
             game.end_detection_round();
             combat.detect = bands.into_iter().collect();
             settle = true;

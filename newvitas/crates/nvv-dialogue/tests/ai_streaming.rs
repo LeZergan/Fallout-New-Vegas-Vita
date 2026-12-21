@@ -167,7 +167,7 @@ fn check_sunny_route(
     for r in 0..3 {
         scan.begin(&people);
         game.begin_detection_round();
-        npcsense::sense_fighters(&mut game, &me, &people, &people, &mut scan, |_, _| r > 0);
+        npcsense::sense_fighters(&mut game, &me, &people, &people, &mut scan, |_, _| r > 0, |_| me.light);
         game.end_detection_hostility();
         game.call_allies();
         game.settle_awareness();

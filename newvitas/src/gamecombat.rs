@@ -564,9 +564,9 @@ impl GameLayer {
         npcsense::measure_player(g, me, people, bands, log, &mut |k| t = detect_us(k, t));
     }
 
-    pub fn sense_fighters(&mut self, me: &PlayerSense, observers: &[Seen], nearby: &[Seen], scan: &mut FightScan, clear: impl FnMut([f32; 3], [f32; 3]) -> bool) {
+    pub fn sense_fighters(&mut self, me: &PlayerSense, observers: &[Seen], nearby: &[Seen], scan: &mut FightScan, clear: impl FnMut([f32; 3], [f32; 3]) -> bool, light: impl Fn([f32; 3]) -> f64) {
         let GameLayer::Running(g, ..) = self else { return };
-        npcsense::sense_fighters(g, me, observers, nearby, scan, clear);
+        npcsense::sense_fighters(g, me, observers, nearby, scan, clear, light);
         g.end_detection_round();
     }
 
