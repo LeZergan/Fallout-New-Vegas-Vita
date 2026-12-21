@@ -2368,8 +2368,9 @@ fn stick(v: u8) -> f32 {
 
 impl World {
     pub fn frame(&mut self, pad: &sys::SceCtrlData, touch: Option<(f32, f32)>, back_tap: bool, dt: f32) -> FrameInfo {
+        let buttons = pad.buttons;
         #[cfg(feature = "devscript")]
-        self.dev_scene_watch(pad.buttons as u32, dt);
+        let buttons = self.dev_scene_watch(buttons, dt);
         // The sticks about where they rest (a worn stick off the middle turned the view by itself).
         let before = self.sticks.centres();
         let [lx, ly, rx, ry] = self.sticks.feed([pad.lx, pad.ly, pad.rx, pad.ry], dt);
@@ -2378,7 +2379,7 @@ impl World {
             crate::info!("Sticks: rest at {:.0}, {:.0} (left) and {:.0}, {:.0} (right)", after[0], after[1], after[2], after[3]);
         }
         // Settings > Controls: the buttons as bound.
-        let pad = &sys::SceCtrlData { time_stamp: pad.time_stamp, buttons: self.settings.remap(pad.buttons), lx, ly, rx, ry, pressure: pad.pressure, reserved: pad.reserved };
+        let pad = &sys::SceCtrlData { time_stamp: pad.time_stamp, buttons: self.settings.remap(buttons), lx, ly, rx, ry, pressure: pad.pressure, reserved: pad.reserved };
         self.race_stick = (rx, ry);
         let pressed = pad.buttons & !self.held;
         self.held = pad.buttons;
@@ -10884,6 +10885,9 @@ impl World {
         let room = nvv_cooked::interiors::TEST_INTERIORS[0];
         self.dev_go(true, room, nvv_cooked::interiors::ARENA_START, 90.0);
         self.dev_panel = Some(Vec::new());
+        // The script's cast owns the initial load. Do not run item grants
+        // or reset the encounter twice while the interior streams in.
+        self.dev_scene_stamp = dev_stamp(&format!("{}/testroom.txt", crate::config::DATA_DIR));
         self.dev_dt.clear();
     }
 
@@ -10949,13 +10953,17 @@ impl World {
     /// SELECT+R in the test room: the scene again, at once. And every 2 s a look at the
     /// scene file: a new one (pushed from the PC) is loaded by itself.
     #[cfg(feature = "devscript")]
-    fn dev_scene_watch(&mut self, buttons: u32, dt: f32) {
-        let combo = buttons & 0x201 == 0x201;
-        let pressed = combo && !self.dev_combo_was;
-        self.dev_combo_was = combo;
+    fn dev_scene_watch(&mut self, buttons: u32, dt: f32) -> u32 {
         if self.dev_panel.is_none() {
-            return;
+            self.dev_combo_was = false;
+            return buttons;
         }
+        // Consume both raw buttons until both are up. The reset used to
+        // fire a shot at the freshly spawned cast and toggle the camera.
+        const RELOAD_SCENE: u32 = 0x201;
+        let combo = buttons & RELOAD_SCENE;
+        let pressed = combo == RELOAD_SCENE && !self.dev_combo_was;
+        self.dev_combo_was = pressed || (self.dev_combo_was && combo != 0);
         self.dev_scene_age += dt;
         self.dev_scene_check -= dt;
         let mut changed = false;
@@ -10968,6 +10976,7 @@ impl World {
             crate::info!("Test room: reload ({})", if pressed { "SELECT+R" } else { "file changed" });
             self.dev_scene_load();
         }
+        if self.dev_combo_was { buttons & !RELOAD_SCENE } else { buttons }
     }
 
     /// The test map's debug panel: frame rate and cost, memory, the player, and for each of
