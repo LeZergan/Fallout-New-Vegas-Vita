@@ -27,6 +27,40 @@ const FOV_43: f32 = 55.0;
 /// rifles' sighting node lies on the receiver, the forearm would reach past the eye).
 const MIN_GRIP_AHEAD: f32 = 12.0;
 
+/// `fFirstPersonHandFollowMult`, `fFirstPersonHandChaseSeconds`,
+/// `fFirstPersonHandChaseSecondsAttack`: the original's defaults (FalloutNV.exe 1.4.0.525
+/// data 0x01019de0, 0x010162c0, 0x010181bc; decomp setting_float_initializers.cpp 212-214).
+const HAND_FOLLOW: f32 = 0.85;
+const HAND_CHASE: f32 = 2.0;
+const HAND_CHASE_ATTACK: f32 = 0.05;
+
+/// The share of the view's pitch the arms follow, moved one frame toward `target`
+/// (PlayerCharacter::UpdateArmRotation @fnv 0x00952290, decomp
+/// fallout/ai/playercharacter.cpp): a step of (target - now) * dt / seconds, the attack's
+/// seconds when the target is whole, and never past the target.
+fn chase_follow(now: f32, target: f32, dt: f32) -> f32 {
+    if now == target {
+        return now;
+    }
+    let seconds = if target == 1.0 { HAND_CHASE_ATTACK } else { HAND_CHASE };
+    let step = (target - now) * (dt / seconds);
+    let next = now + step;
+    if (step < 0.0 && next < target) || (step > 0.0 && next > target) { target } else { next }
+}
+
+/// How far the arms turn up (radians, about the view's right axis) against a view pitched
+/// `pitch` up when they follow `follow` of it (UpdateArmRotation @fnv 0x00952290): the
+/// original's correction acos(forward · flat) × (1 − follow), where `flat` is the view's
+/// forward with its height dropped and not made unit again (so the angle is
+/// acos(cos² pitch), not the pitch), against the pitch's sign. The camera takes the
+/// correction back (playercharacter.cpp, the first-person camera: Camera1st's rotation ×
+/// Pitch(−correction)), so only the arms lag the view.
+fn arm_turn(pitch: f32, follow: f32) -> f32 {
+    let c = pitch.cos();
+    let angle = (c * c).clamp(-1.0, 1.0).acos() * (1.0 - follow);
+    if pitch > 0.0 { -angle } else { angle }
+}
+
 /// Smootherstep: no speed and no jolt at 0 and at 1.
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -77,6 +111,12 @@ fn weapon_clip<'a>(clips: &'a std::collections::HashMap<String, String>, i: usiz
     }).unwrap_or(default)
 }
 
+/// The models a weapon puts on the arms besides their own: the weapon itself and the hand
+/// model worn over the arms (`fp_worn`, a fist weapon's).
+fn hand_models(model: Option<&str>, clips: &std::collections::HashMap<String, String>) -> Vec<String> {
+    model.map(str::to_string).into_iter().chain(clips.get("fp_worn").cloned()).collect()
+}
+
 fn local_point(point: [f32; 4], camera: Vec3, eye: Vec3, right: Vec3, forward: Vec3, up: Vec3) -> [f32; 4] {
     let delta = Vec3::new(point[0], point[1], point[2]) - camera;
     let at = eye + Vec3::new(delta.dot(right), delta.dot(forward), delta.dot(up));
@@ -105,6 +145,9 @@ pub struct FirstPersonRig {
     sighting: Option<Vec3>,
     share: f32,
     relief: Option<f32>,
+    /// The share of the view's pitch the arms follow now ([`chase_follow`]); None before
+    /// the first frame.
+    follow: Option<f32>,
 }
 
 impl FirstPersonRig {
@@ -146,7 +189,18 @@ impl FirstPersonRig {
         let len = std::array::from_fn(|i| set.clip_length(i, Clip::Idle).unwrap_or(1.0).max(0.05));
         let weapon = field("weapon ");
         let defaults = std::array::from_fn(|i| set.placed[i].anim.clone().unwrap_or_else(|| aim.clone()));
-        Ok(FirstPersonRig { defaults, reverse_default: unequip_reversed, worn: None, set, len, unequip_reversed, has_reload_open: false, weapon_shown: weapon.is_some(), weapon, pose: Pose::Aim, t: 0.0, sighting: None, share: 0.0, relief: None })
+        Ok(FirstPersonRig { defaults, reverse_default: unequip_reversed, worn: None, set, len, unequip_reversed, has_reload_open: false, weapon_shown: weapon.is_some(), weapon, pose: Pose::Aim, t: 0.0, sighting: None, share: 0.0, relief: None, follow: None })
+    }
+
+    /// Whether arms model `model` still has to be read (not in this rig's set yet).
+    pub fn arms_missing(&self, model: &str) -> bool {
+        !self.set.missing_models(&[model.to_string()]).1.is_empty()
+    }
+
+    /// An arms model read on a worker ([`ActorSet::read_model_file`]): uploaded and kept, so
+    /// [`Self::set_arms`] finds it in place instead of reading it on the main thread.
+    pub fn take_arms_model(&mut self, r: &mut Renderer, model: &str, load: crate::actors::ModelRead) {
+        self.set.take_model(r, model, load);
     }
 
     /// The arms drawn are another model (the player's skin, a new race or sex): its file name.
@@ -192,6 +246,13 @@ impl FirstPersonRig {
         self.weapon_shown = !shown;
         self.show_weapon(shown);
         self.set.preload(r);
+        // The weapon goes into the hand later (the equip clip's `Attach` key): read it now,
+        // while the equip's read-ahead holds its files (`World::equip_frame`), not in the
+        // frame it is first shown, where it held the frame 213 ms on the Vita
+        // (cx-room-1221/duel-device.log 45.415 s, `body.gun`).
+        for m in hand_models(model, clips) {
+            self.set.preload_model(r, &m);
+        }
         self.set.set_bone_rest_from_clip(0, "Weapon", clips.get("fp_equip").map(String::as_str));
         self.len = std::array::from_fn(|i| self.set.clip_length(i, Clip::Idle).unwrap_or(1.0).max(0.05));
     }
@@ -243,6 +304,19 @@ impl FirstPersonRig {
             pl.place = if i == p as usize { PLACE } else { HIDDEN };
         }
         self.set.states[p as usize].anim_t = self.t;
+    }
+
+    /// One frame of the arms following the view's pitch (UpdateArmRotation @fnv
+    /// 0x00952290): wholly while a draw, holster, shot or reload clip plays (the original's
+    /// animation group types 24 to 168) or down the sights (`aiming`), else
+    /// `fFirstPersonHandFollowMult`; chased over `dt` seconds. Call after [`Self::set`].
+    pub fn follow_view(&mut self, dt: f32, aiming: bool) {
+        let whole = aiming || self.pose != Pose::Aim;
+        let target = if whole { 1.0 } else { HAND_FOLLOW };
+        self.follow = Some(match self.follow {
+            Some(now) => chase_follow(now, target, dt.max(0.0)),
+            None => target,
+        });
     }
 
     /// How far the gun is up on the eye down the sights (0 the clip's own pose, 1 the
@@ -314,7 +388,19 @@ impl FirstPersonRig {
         let Some(cam) = self.set.bone_world(i, "Camera1st").map(|m| m.transform_point3(Vec3::ZERO)) else { return };
         // Down the sights the gun comes up onto the eye (the rig sits at the origin: its
         // model space is the world's).
-        let adjust = self.sights_correction(cam);
+        let mut adjust = self.sights_correction(cam);
+        // The arms lag the view's pitch, turned about `Bip01 Looking` (UpdateArmRotation
+        // @fnv 0x00952290 sets that node's rotation); the camera, a child of the node, is
+        // carried along in place and keeps the view's own direction.
+        let turn = arm_turn(dir.normalize_or(Vec3::Y).z.clamp(-1.0, 1.0).asin(), self.follow.unwrap_or(1.0));
+        let mut cam = cam;
+        if turn != 0.0 {
+            if let Some(pivot) = self.set.bone_world(i, "Bip01 Looking").map(|m| m.transform_point3(Vec3::ZERO)) {
+                let lag = Mat4::from_translation(pivot) * Mat4::from_rotation_x(turn) * Mat4::from_translation(-pivot);
+                cam = lag.transform_point3(cam);
+                adjust = Some(lag * adjust.unwrap_or(Mat4::IDENTITY));
+            }
+        }
         self.set.adjust.clear();
         if let Some(a) = adjust {
             self.set.adjust.insert(i, a);
@@ -371,6 +457,44 @@ mod tests {
         let p = local_point([1200.0, 400.0, 700.0, 450.0], cam, eye, -Vec3::Y, Vec3::X, Vec3::Z);
         assert_eq!(p, [401.0, 302.0, 3.0, 450.0]);
         assert_eq!(local_point([900.0, 800.0, 670.0, 80.0], cam, eye, Vec3::X, Vec3::Y, Vec3::Z), [1.0, 2.0, -27.0, 80.0]);
+    }
+
+    #[test]
+    fn the_hands_chase_the_view_as_update_arm_rotation_does() {
+        let dt = 1.0 / 30.0;
+        // Back to the hip: (0.85 - 1) × (dt / 2.0) a frame.
+        let a = chase_follow(1.0, HAND_FOLLOW, dt);
+        assert!((a - (1.0 - 0.15 * dt / 2.0)).abs() < 1e-6, "{a}");
+        // A shot: (1 - 0.85) × (dt / 0.05), two thirds of the way in a frame, then a third.
+        let b = chase_follow(HAND_FOLLOW, 1.0, dt);
+        assert!((b - 0.95).abs() < 1e-5, "{b}");
+        let c = chase_follow(b, 1.0, dt);
+        assert!((c - (0.95 + 0.05 * dt / 0.05)).abs() < 1e-5, "{c}");
+        // Never past the target: a long frame lands on it.
+        assert_eq!(chase_follow(HAND_FOLLOW, 1.0, 0.1), 1.0);
+        assert_eq!(chase_follow(1.0, HAND_FOLLOW, 5.0), HAND_FOLLOW);
+        assert_eq!(chase_follow(HAND_FOLLOW, HAND_FOLLOW, dt), HAND_FOLLOW);
+    }
+
+    #[test]
+    fn the_arms_lag_the_pitch_by_the_originals_correction() {
+        // 30 degrees up at the hip: acos(cos² 30°) = 41.41°, × 0.15 = 6.21° down against it.
+        let up = arm_turn(30f32.to_radians(), HAND_FOLLOW).to_degrees();
+        assert!((up + 41.4096 * 0.15).abs() < 1e-3, "{up}");
+        // Looking down the arms turn up by as much; level, wholly following: none.
+        let down = arm_turn(-30f32.to_radians(), HAND_FOLLOW).to_degrees();
+        assert!((down - 41.4096 * 0.15).abs() < 1e-3, "{down}");
+        assert_eq!(arm_turn(0.0, HAND_FOLLOW), 0.0);
+        assert_eq!(arm_turn(0.7, 1.0).abs(), 0.0);
+    }
+
+    #[test]
+    fn a_weapon_change_reads_the_gun_and_the_worn_hands_before_they_are_shown() {
+        let none = std::collections::HashMap::new();
+        assert_eq!(hand_models(Some("gun.nvm"), &none), ["gun.nvm"]);
+        let fist = std::collections::HashMap::from([("fp_worn".to_string(), "knuckles.nvm".to_string())]);
+        assert_eq!(hand_models(Some("fist.nvm"), &fist), ["fist.nvm", "knuckles.nvm"]);
+        assert!(hand_models(None, &none).is_empty());
     }
 
     #[test]

@@ -33,14 +33,26 @@ pub struct Reach {
     pub fewer_shadows: usize,
 }
 
-/// The most and the least that is drawn.
-const BEST: (f32, f32) = (3500.0, 2.5);
-const LEAST: (f32, f32) = (2000.0, 4.0);
+/// The most and the least that is drawn. The level of detail stays where it is at every
+/// step: a coarser one saved 3% to 5% of the triangles (`nvv_render::cooked::LOD_PIXELS`) and
+/// changed the shape of everything in view at once, each time the step was taken (device logs
+/// of 2026-12-18 show two to three steps in the first seconds on the Strip). One pixel, not
+/// the renderer's 2.5: levels change 2.5 times farther off, where a change is not seen, and
+/// on the Vita the same frames cost the same (claude-vis-20261218 lodab-vd3: Strip 29.60
+/// against 29.44 FPS, Caesar's tent 29.80 against 29.76, same route and binary).
+const BEST: (f32, f32) = (3500.0, 1.0);
+const LEAST: (f32, f32) = (2000.0, 1.0);
+/// How fast what is drawn follows a step, a share of the whole a frame: a step of [`DOWN`]
+/// over a second, so the edge of the small objects moves out or in by some 12 units a frame
+/// and they come or go one at a time, not hundreds in one frame.
+const GLIDE: f32 = DOWN / 30.0;
 
 #[derive(Debug)]
 pub struct Quality {
     /// 1 the best, 0 the least.
     at: f32,
+    /// What is drawn: follows `at` by [`GLIDE`] a frame.
+    shown: f32,
     frames: u32,
     late: u32,
     good: u32,
@@ -53,7 +65,7 @@ pub struct Quality {
 
 impl Default for Quality {
     fn default() -> Self {
-        Quality { at: 1.0, frames: 0, late: 0, good: 0, patience: PATIENCE, since_up: u32::MAX, held: false }
+        Quality { at: 1.0, shown: 1.0, frames: 0, late: 0, good: 0, patience: PATIENCE, since_up: u32::MAX, held: false }
     }
 }
 
@@ -64,7 +76,8 @@ impl Quality {
 
     /// Stays at `at` from now on.
     pub fn hold(&mut self, at: f32) {
-        *self = Quality { at: at.clamp(0.0, 1.0), held: true, ..Quality::default() };
+        let at = at.clamp(0.0, 1.0);
+        *self = Quality { at, shown: at, held: true, ..Quality::default() };
     }
 
     /// One frame of play, `late` when it took longer than its time. True when what is drawn
@@ -73,6 +86,7 @@ impl Quality {
         if self.held {
             return false;
         }
+        self.shown = if self.shown < self.at { (self.shown + GLIDE).min(self.at) } else { (self.shown - GLIDE).max(self.at) };
         self.frames += 1;
         self.late += late as u32;
         // Too many already: not waited for the window's end.
@@ -109,8 +123,8 @@ impl Quality {
     }
 
     pub fn reach(&self) -> Reach {
-        let mix = |best: f32, least: f32| least + (best - least) * self.at;
-        Reach { small: mix(BEST.0, LEAST.0), pixels: mix(BEST.1, LEAST.1), fewer_shadows: if self.at < 0.5 { 1 } else { 0 } }
+        let mix = |best: f32, least: f32, at: f32| least + (best - least) * at;
+        Reach { small: mix(BEST.0, LEAST.0, self.shown), pixels: mix(BEST.1, LEAST.1, self.at), fewer_shadows: if self.at < 0.5 { 1 } else { 0 } }
     }
 }
 
@@ -127,7 +141,7 @@ mod tests {
     fn a_light_place_is_drawn_whole() {
         let mut q = Quality::default();
         assert_eq!(play(&mut q, 600, 1.0), 0);
-        assert_eq!(q.reach(), Reach { small: 3500.0, pixels: 2.5, fewer_shadows: 0 });
+        assert_eq!(q.reach(), Reach { small: 3500.0, pixels: 1.0, fewer_shadows: 0 });
         // One late frame in a while, a read or a save, changes nothing.
         assert!(!(0..9000).any(|i| q.frame(i % 40 == 0)));
     }
@@ -148,6 +162,7 @@ mod tests {
         let mut q = Quality::default();
         play(&mut q, 10, -1.0);
         assert_eq!((q.at(), q.reach().small, q.reach().fewer_shadows), (0.0, 2000.0, 1));
+        assert_eq!(q.reach().pixels, 1.0);
         q.moved();
         play(&mut q, 80, 1.0);
         assert_eq!(q.at(), 1.0);
@@ -159,5 +174,26 @@ mod tests {
         q.hold(0.5);
         assert!(!(0..1000).any(|_| q.frame(true)));
         assert_eq!(q.at(), 0.5);
+    }
+
+    #[test]
+    fn a_step_is_drawn_over_a_second() {
+        let mut q = Quality::default();
+        // Nine late frames: one step down, what is drawn not yet.
+        for _ in 0..9 {
+            q.frame(true);
+        }
+        assert_eq!(q.at(), 0.75);
+        let first = q.reach().small;
+        assert!(first > 3400.0, "{first}");
+        let mut last = first;
+        for _ in 0..40 {
+            q.frame(false);
+            let now = q.reach().small;
+            assert!(last - now <= 1500.0 * GLIDE + 0.01, "{last} {now}");
+            last = now;
+        }
+        assert_eq!(last, 3125.0);
+        assert_eq!(q.reach().pixels, 1.0);
     }
 }
