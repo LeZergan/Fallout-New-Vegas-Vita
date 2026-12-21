@@ -1043,8 +1043,82 @@ pub fn ammo_label(ammo: u32) -> Option<String> {
     data()?.forms.ammo.get(&FormId(ammo))?.abbrev.clone().filter(|a| !a.trim().is_empty())
 }
 
+/// The NPCs' weapon files (`weapon/<id>.txt`, a loose file) read ahead on a worker while
+/// they are near, so taking up a fight finds its weapon in memory: Sunny Smiles drawing
+/// her rifle read it on the main thread and held the frame 224 ms (`npc.status`, device
+/// 2026-12-21, reports/local/cx-room-1221/room-end.log 72.413 s). What is read is what
+/// the main thread would read (`WeaponDef::load_id`), kept the same way (`World::npc_weapons`).
+pub struct WeaponAhead {
+    tx: std::sync::mpsc::Sender<(u32, Option<nvv_game::weapon::WeaponDef>)>,
+    rx: std::sync::mpsc::Receiver<(u32, Option<nvv_game::weapon::WeaponDef>)>,
+    asked: std::collections::HashSet<u32>,
+    in_flight: usize,
+}
+
+impl Default for WeaponAhead {
+    fn default() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        WeaponAhead { tx, rx, asked: Default::default(), in_flight: 0 }
+    }
+}
+
+impl WeaponAhead {
+    /// Reads under way at once [design].
+    pub const MAX_IN_FLIGHT: usize = 2;
+    /// Weapons asked for at most (each kept once read; more are read in place) [design].
+    pub const MAX_ASKED: usize = 512;
+
+    /// Asks for weapon `id`'s file unless it is kept already (`have`) or asked before.
+    /// True when a read started.
+    pub fn ask(&mut self, id: u32, have: bool, spawn: impl FnOnce(Box<dyn FnOnce() + Send>), load: impl FnOnce(u32) -> Option<nvv_game::weapon::WeaponDef> + Send + 'static) -> bool {
+        if have || self.in_flight >= Self::MAX_IN_FLIGHT || self.asked.len() >= Self::MAX_ASKED || !self.asked.insert(id) {
+            return false;
+        }
+        self.in_flight += 1;
+        let tx = self.tx.clone();
+        spawn(Box::new(move || {
+            let _ = tx.send((id, load(id)));
+        }));
+        true
+    }
+
+    /// The files read since: kept in `into` unless read there meanwhile (that one stays).
+    pub fn collect(&mut self, into: &mut std::collections::HashMap<u32, Option<nvv_game::weapon::WeaponDef>>) -> usize {
+        let mut n = 0;
+        while let Ok((id, def)) = self.rx.try_recv() {
+            self.in_flight = self.in_flight.saturating_sub(1);
+            into.entry(id).or_insert(def);
+            n += 1;
+        }
+        n
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn weapons_are_read_ahead_once_and_never_replace_one_kept() {
+        use nvv_game::weapon::WeaponDef;
+        let mut w = super::WeaponAhead::default();
+        let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        let def = |id: u32| { let mut d = WeaponDef::parse(""); d.id = id; d.name = format!("w{id}"); Some(d) };
+        assert!(w.ask(1, false, |j| jobs.push(j), def));
+        assert!(!w.ask(1, false, |j| jobs.push(j), def), "asked once");
+        assert!(!w.ask(2, true, |j| jobs.push(j), def), "kept already");
+        assert!(w.ask(3, false, |j| jobs.push(j), def));
+        assert!(!w.ask(4, false, |j| jobs.push(j), def), "two at once");
+        for j in jobs.drain(..) {
+            j();
+        }
+        let mut kept = std::collections::HashMap::new();
+        // Weapon 3 was read in place meanwhile: that one stays.
+        kept.insert(3, None);
+        assert_eq!(w.collect(&mut kept), 2);
+        assert_eq!(kept.get(&1).and_then(|d| d.as_ref()).map(|d| d.name.as_str()), Some("w1"));
+        assert!(kept.get(&3).is_some_and(|d| d.is_none()));
+        assert!(w.ask(4, false, |j| jobs.push(j), def), "room again");
+    }
+
     use super::*;
     use fnv_combat::tuning::CombatTuning;
 

@@ -86,3 +86,167 @@ pub fn weapon_on_hit(id: u32) -> OnHit {
     let w = crate::gamecombat::data().and_then(|d| d.forms.weapons.get(&FormId(id)));
     OnHit::from_label(w.and_then(|w| w.on_hit.as_deref()))
 }
+
+/// The cooked files of one body's cut, by (folder, name): None for one the cook does not
+/// have (read as missing, not again).
+pub type CutFileSet = std::collections::HashMap<(String, String), Option<Vec<u8>>>;
+
+/// Where a body's cut files are.
+pub enum CutFiles {
+    /// Read ahead: cut from these.
+    Ready(CutFileSet),
+    /// Still being read on a worker: cut it later.
+    Waiting,
+    /// Read them in place (too many reads at once, or the worker took too long): the cut
+    /// as it always was.
+    InPlace,
+}
+
+/// A cut asked for whose files are being read: actor `actor` (reference `rf`) loses `new`
+/// (location, exploded), struck along `dir`.
+pub struct CutWait {
+    pub actor: usize,
+    pub rf: u32,
+    pub data: fnv_combat::data::BodyPartData,
+    pub new: Vec<(i32, bool)>,
+    pub dir: Vec3,
+}
+
+struct CutRead {
+    names: Vec<(&'static str, String)>,
+    slot: std::sync::Arc<std::sync::Mutex<Option<CutFileSet>>>,
+    since_us: u64,
+}
+
+/// The bodies' cut files read on a worker. Cutting a body read its models and body part
+/// files on the main thread: a gecko's leg held the frame 163 ms, two bodies cut after a
+/// load 958 ms (device, reports/local/cx-room-1221/room-end.log). The game's side of the
+/// dismemberment (`GameLayer::dismember`) is unchanged and immediate; only the drawn cut
+/// waits for its files, at most [`CutReads::WAIT_US`].
+#[derive(Default)]
+pub struct CutReads {
+    reads: std::collections::HashMap<usize, CutRead>,
+}
+
+impl CutReads {
+    /// Bodies' files read at once (a person's layers are about 1 MiB of models; the budget
+    /// keeps the bytes held to a few MiB) [design].
+    pub const MAX_READS: usize = 3;
+    /// How long a cut waits for its worker before it reads in place (Vita workers starve
+    /// behind the main thread) [design].
+    pub const WAIT_US: u64 = 2_000_000;
+
+    /// The files `names` of body `i`: ready, still being read, or to be read in place.
+    /// `spawn` runs the read on a worker, `read` reads one file (folder, name).
+    pub fn files(
+        &mut self,
+        i: usize,
+        names: &[(&'static str, String)],
+        now_us: u64,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
+        read: impl Fn(&str, &str) -> Option<Vec<u8>> + Send + 'static,
+    ) -> CutFiles {
+        if let Some(r) = self.reads.get(&i) {
+            if r.names == names {
+                let done = r.slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+                if let Some(files) = done {
+                    self.reads.remove(&i);
+                    return CutFiles::Ready(files);
+                }
+                if now_us.saturating_sub(r.since_us) > Self::WAIT_US {
+                    self.reads.remove(&i);
+                    return CutFiles::InPlace;
+                }
+                return CutFiles::Waiting;
+            }
+            // It wears something else now: what was read is not its.
+            self.reads.remove(&i);
+        }
+        if self.reads.len() >= Self::MAX_READS {
+            return CutFiles::InPlace;
+        }
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (out, list) = (slot.clone(), names.to_vec());
+        spawn(Box::new(move || {
+            let files: CutFileSet = list.into_iter().map(|(sub, name)| {
+                let b = read(sub, &name);
+                ((sub.to_string(), name), b)
+            }).collect();
+            *out.lock().unwrap_or_else(|p| p.into_inner()) = Some(files);
+        }));
+        self.reads.insert(i, CutRead { names: names.to_vec(), slot, since_us: now_us });
+        CutFiles::Waiting
+    }
+
+    /// Body `i`'s read is not wanted any more (it stood up again, its slot went to another).
+    pub fn forget(&mut self, i: usize) {
+        self.reads.remove(&i);
+    }
+
+    /// Whether body `i` has a read under way.
+    pub fn reading(&self, i: usize) -> bool {
+        self.reads.contains_key(&i)
+    }
+}
+
+/// One file of a body's cut: from those read ahead (a missing one stays missing), else read
+/// in place.
+pub fn cut_file(files: Option<&CutFileSet>, cooked: &std::path::Path, sub: &str, name: &str) -> Option<Vec<u8>> {
+    match files.and_then(|f| f.get(&(sub.to_string(), name.to_string()))) {
+        Some(b) => b.clone(),
+        None => nvv_cooked::texpak::read_actor_file(cooked, sub, name),
+    }
+}
+
+#[cfg(test)]
+mod cut_read_tests {
+    use super::*;
+
+    fn names() -> Vec<(&'static str, String)> {
+        vec![("models", "gecko.nvm".to_string()), ("parts", "gecko.nvp".to_string())]
+    }
+
+    #[test]
+    fn a_cut_waits_for_its_worker_then_has_its_files() {
+        let mut r = CutReads::default();
+        let mut job: Option<Box<dyn FnOnce() + Send>> = None;
+        let got = r.files(7, &names(), 0, |f| job = Some(f), |sub, name| (sub == "models").then(|| name.as_bytes().to_vec()));
+        assert!(matches!(got, CutFiles::Waiting));
+        // Not run yet: still waiting, and no second read is started.
+        assert!(matches!(r.files(7, &names(), 10, |_| panic!("read twice"), |_, _| None), CutFiles::Waiting));
+        job.take().unwrap()();
+        match r.files(7, &names(), 20, |_| panic!("read twice"), |_, _| None) {
+            CutFiles::Ready(f) => {
+                assert_eq!(f.get(&("models".into(), "gecko.nvm".into())), Some(&Some(b"gecko.nvm".to_vec())));
+                // A file the cook lacks stays missing: not read again in place.
+                assert_eq!(f.get(&("parts".into(), "gecko.nvp".into())), Some(&None));
+                assert_eq!(cut_file(Some(&f), std::path::Path::new("/nonexistent"), "parts", "gecko.nvp"), None);
+            }
+            _ => panic!("files read"),
+        }
+        assert!(!r.reading(7));
+    }
+
+    #[test]
+    fn a_slow_worker_or_too_many_reads_fall_back_to_reading_in_place() {
+        let mut r = CutReads::default();
+        for i in 0..CutReads::MAX_READS {
+            assert!(matches!(r.files(i, &names(), 0, |_| {}, |_, _| None), CutFiles::Waiting));
+        }
+        assert!(matches!(r.files(99, &names(), 0, |_| panic!("over budget"), |_, _| None), CutFiles::InPlace));
+        assert!(matches!(r.files(0, &names(), CutReads::WAIT_US + 1, |_| {}, |_, _| None), CutFiles::InPlace));
+        assert!(!r.reading(0));
+    }
+
+    #[test]
+    fn a_body_that_changed_clothes_is_read_again() {
+        let mut r = CutReads::default();
+        let mut job: Option<Box<dyn FnOnce() + Send>> = None;
+        let _ = r.files(3, &names(), 0, |f| job = Some(f), |_, _| Some(vec![1]));
+        job.take().unwrap()();
+        let other = vec![("models", "armour.nvm".to_string())];
+        let mut again = false;
+        assert!(matches!(r.files(3, &other, 5, |_| again = true, |_, _| None), CutFiles::Waiting));
+        assert!(again);
+    }
+}

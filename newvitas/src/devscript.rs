@@ -241,6 +241,15 @@ impl Script {
                 }
                 true
             }
+            // Pixels a level of detail may be off by (`Renderer::lod_pixels`), held: `lodpx`
+            // alone gives it back to the quality.
+            "lodpx" => {
+                if let Some(w) = world {
+                    w.dev_lod_px = words.get(1).and_then(|q| q.parse().ok());
+                    crate::info!("Script: level of detail pixels {:?}", w.dev_lod_px);
+                }
+                true
+            }
             "keep" => {
                 crate::mem::KEEP_OFF.store(words.get(1).is_some_and(|w| w == "off"), std::sync::atomic::Ordering::Relaxed);
                 crate::mem::balance();

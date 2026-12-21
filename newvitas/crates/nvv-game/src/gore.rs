@@ -399,6 +399,26 @@ pub struct PieceOut {
 /// returned as models skinned to where they lie now (the actor's pose as drawn). `serial`
 /// numbers the models made. False when the actor's models are not up (nothing is cut then).
 pub fn cut_actor(r: &mut nvv_render::Renderer, a: &mut nvv_render::actors::ActorSet, i: usize, groups: &[Group], spawn: Option<usize>, cooked: &Path, serial: &mut u32) -> Option<Vec<PieceOut>> {
+    cut_actor_with(r, a, i, groups, spawn, &mut |sub, name| nvv_cooked::texpak::read_actor_file(cooked, sub, name), serial)
+}
+
+/// The cooked files [`cut_actor`] reads for actor `i` (folder, name): each model it wears
+/// (its layers, else its own) and that model's body part file. None when it is not placed.
+pub fn cut_files(a: &nvv_render::actors::ActorSet, i: usize) -> Option<Vec<(&'static str, String)>> {
+    let models: Vec<String> = match a.layers.get(&i) {
+        Some(l) => l.models.clone(),
+        None => vec![a.placed.get(i)?.model.clone()],
+    };
+    Some(models.into_iter().flat_map(|m| {
+        let parts = format!("{}.nvp", m.trim_end_matches(".nvm"));
+        [("models", m), ("parts", parts)]
+    }).collect())
+}
+
+/// As [`cut_actor`], its files from `read` (folder, name): read ahead on a worker, so the
+/// cut takes no card reads on the main thread (a gecko's leg held the frame 163 ms, two
+/// cut bodies 958 ms, device 2026-12-21).
+pub fn cut_actor_with(r: &mut nvv_render::Renderer, a: &mut nvv_render::actors::ActorSet, i: usize, groups: &[Group], spawn: Option<usize>, read: &mut dyn FnMut(&str, &str) -> Option<Vec<u8>>, serial: &mut u32) -> Option<Vec<PieceOut>> {
     let pose = a.skin_pose(i)?;
     let models: Vec<String> = match a.layers.get(&i) {
         Some(l) => l.models.clone(),
@@ -407,10 +427,10 @@ pub fn cut_actor(r: &mut nvv_render::Renderer, a: &mut nvv_render::actors::Actor
     let mut out = Vec::new();
     let mut cut_any = false;
     for name in &models {
-        let Some(bytes) = nvv_cooked::texpak::read_actor_file(cooked, "models", name) else { continue };
+        let Some(bytes) = read("models", name) else { continue };
         let Ok(file) = ModelFile::from_bytes(&bytes) else { continue };
         let stem = name.trim_end_matches(".nvm");
-        let parts = nvv_cooked::texpak::read_actor_file(cooked, "parts", &format!("{stem}.nvp"))
+        let parts = read("parts", &format!("{stem}.nvp"))
             .and_then(|b| PartsFile::from_bytes(&b).ok())
             .unwrap_or_default();
         let plans = plan(&file, &parts, groups);

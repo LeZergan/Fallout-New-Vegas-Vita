@@ -378,6 +378,9 @@ fn main() {
         if memory_due && now_us() - start < config::FRAME_PERIOD_US.saturating_sub(12_000) {
             mem::report("loop", arena_size, gfx.ram_pool, gfx.vram_pool);
             mem::report_kept();
+            if let Some(w) = world.as_ref() {
+                info!("MEM {}", w.sound_cache_report());
+            }
             memory_due = false;
         }
         let cpu = now_us() - start;

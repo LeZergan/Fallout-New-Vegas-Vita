@@ -51,6 +51,31 @@ const MAX_STEPS: usize = 3;
 fn step_limit(dt: f32) -> usize {
     if dt <= STEP * 7.0 { 6 } else { MAX_STEPS }
 }
+/// The longest substep a lagging worker takes (two 60 Hz ticks) [design].
+const MAX_H: f32 = 2.0 * STEP;
+/// A dispatch's time up to this is a worker lagging behind the frames, not a hitch [design].
+const LAG_MAX: f32 = 0.25;
+
+/// The steps a dispatch takes for `acc` seconds owed, `dt` of them new: how many and how
+/// long each. bhkWorld::StepSimulation (@fnv 0x00c6ae70, decomp
+/// havok/physics/dynamics/world/hkpworld.cpp) steps until the simulation reaches the
+/// frame's time marker, so the world keeps the game's time. A Vita worker that lags (a
+/// gecko's 25 bodies cost 5 to 15 ms a step on the device) got dispatches of 0.12 to 0.15 s
+/// and stepped 3 ticks of them: the falls ran at a third of their speed and settled late
+/// (reports/local/cx-room-1221/room-end.log). Up to 6 ticks are taken as before; a lag
+/// beyond them is caught up in 6 longer substeps (at most [`MAX_H`]), the same cost; only
+/// a long hitch (over [`LAG_MAX`]) is still cut to [`MAX_STEPS`] ticks.
+fn plan_steps(acc: f32, dt: f32) -> (usize, f32) {
+    let owed = ((acc + 1e-7) / STEP).floor() as usize;
+    if dt > LAG_MAX {
+        return (owed.min(MAX_STEPS), STEP);
+    }
+    if owed <= 6 {
+        (owed, STEP)
+    } else {
+        (6, (acc / 6.0).min(MAX_H))
+    }
+}
 /// fnv-phys's `JOINT_DAMPING` and `MAX_FRICTION`, and its limit clamp.
 const JOINT_DAMPING: f32 = 6.0;
 const MAX_FRICTION: f32 = 1.0;
@@ -581,18 +606,23 @@ impl RagdollWorld {
         // The worker can miss frames. Count only simulated time toward
         // settling, otherwise a backlog can freeze a body in mid-air.
         // Keep one fractional tick of backlog across dispatches.
-        self.acc = (self.acc + dt.max(0.0)).min(STEP * (step_limit(dt) + 1) as f32);
-        let mut steps = 0;
+        let dt = dt.max(0.0);
+        let cap = if dt > LAG_MAX { STEP * (step_limit(dt) + 1) as f32 } else { 6.0 * MAX_H + STEP };
+        self.acc = (self.acc + dt).min(cap);
+        let (steps, h) = plan_steps(self.acc, dt);
         let mut simulated = 0.0;
-        while steps < step_limit(dt) && self.acc + 1e-7 >= STEP {
-            steps += 1;
-            self.acc = (self.acc - STEP).max(0.0);
-            simulated += STEP;
+        for _ in 0..steps {
+            self.acc = (self.acc - h).max(0.0);
+            simulated += h;
             let t = std::time::Instant::now();
-            self.drive();
+            self.w.integration_parameters.dt = h;
+            self.drive(h);
             self.w.step();
             self.step_ms = self.step_ms.max(t.elapsed().as_secs_f32() * 1000.0);
         }
+        self.w.integration_parameters.dt = STEP;
+        // One fractional tick of backlog is kept across dispatches.
+        self.acc = self.acc.min(STEP);
         if simulated == 0.0 { return; }
         let mut done = Vec::new();
         let ids: Vec<u32> = self.active.keys().copied().collect();
@@ -782,13 +812,13 @@ impl RagdollWorld {
 
     /// One step's drive of the held body: its grip point closes on the target (the hold of
     /// `loose`), the corpse following by its joints.
-    fn drive(&mut self) {
+    fn drive(&mut self, tick: f32) {
         let Some(g) = self.grip.as_ref() else { return };
         if !self.active.contains_key(&g.id) {
             self.grip = None;
             return;
         }
-        let up = -self.w.gravity * STEP;
+        let up = -self.w.gravity * tick;
         let (local, target, mass, p, h) = (g.local, g.target, g.mass, g.params, g.body);
         let Some(body) = self.w.bodies.get_mut(h) else {
             self.grip = None;
@@ -799,12 +829,12 @@ impl RagdollWorld {
         let gap = Vector::new(target.x * K, target.y * K, target.z * K) - at;
         let want = (gap * p.stiffness).clamp_length_max(p.max_speed * 0.5 * K);
         let now = body.linvel();
-        let max_dv = p.max_force / mass.max(1e-3) * STEP * K;
+        let max_dv = p.max_force / mass.max(1e-3) * tick * K;
         let vel = now + (want - now).clamp_length_max(max_dv) + up;
         if vel.is_finite() {
             body.set_linvel(vel, true);
         }
-        let spin = body.angvel() * p.spin_kept.clamp(0.0, 1.0).powf(STEP);
+        let spin = body.angvel() * p.spin_kept.clamp(0.0, 1.0).powf(tick);
         body.set_angvel(spin, true);
     }
 
@@ -1049,6 +1079,36 @@ joint 1 0 0 0 0 30 0 0 ball\n";
     }
 
     #[test]
+    fn a_lagging_worker_keeps_the_fall_on_the_games_time() {
+        // The device's dispatches: a job of 6 ticks at 15 ms each spans four 30 Hz frames,
+        // so the next one owes 0.133 s. The fall must keep the game's time, as one stepped
+        // every 60 Hz tick (bhkWorld::StepSimulation steps up to the frame's marker).
+        let d = RagdollDef::parse(TWO);
+        let bones = [Mat4::from_translation(Vec3::Z * 2000.0), Mat4::from_translation(Vec3::new(30.0, 0.0, 2000.0))];
+        let fall = |dispatch: f32, n: usize| {
+            let mut w = RagdollWorld::new();
+            w.spawn(2, &d, &bones, Vec3::ZERO, &[]);
+            for _ in 0..n {
+                w.update(dispatch);
+            }
+            (w.active[&2].age, 2000.0 - w.poses(2).unwrap()[0].1.w_axis.z)
+        };
+        let (age_ref, drop_ref) = fall(STEP, 64);
+        let (age, drop) = fall(4.0 * STEP + 0.0, 16);
+        assert!((age - age_ref).abs() < 1e-4, "on time at 4 ticks a job: {age} vs {age_ref}");
+        assert!((drop - drop_ref).abs() < 1.0);
+        // Eight frames a job (0.133 s): 6 longer substeps, the same time simulated.
+        let (age, drop) = fall(8.0 * STEP, 8);
+        assert!((age - age_ref).abs() < 1e-3, "on time at 8 ticks a job: {age} vs {age_ref}");
+        // Free fall over 1.07 s: about 0.5 * 9.81 m/s2 * t2 in game units (70 a metre),
+        // less the bodies' own damping; the coarser steps stay within a few percent.
+        assert!((drop - drop_ref).abs() < drop_ref * 0.05, "drop {drop} vs {drop_ref}");
+        assert!(drop_ref > 200.0, "fell {drop_ref}");
+        // Was: 3 ticks a job, a third of the time.
+        assert!(age > 0.9);
+    }
+
+    #[test]
     fn a_ragdoll_falls_onto_the_ground_and_freezes() {
         let d = RagdollDef::parse(TWO);
         let mut w = RagdollWorld::new();
@@ -1068,5 +1128,103 @@ joint 1 0 0 0 0 30 0 0 ball\n";
         // The joint held: the second body's origin stays about 30 units from the first's.
         let d01 = (p[0].1.w_axis - p[1].1.w_axis).truncate().length();
         assert!((d01 - 30.0).abs() < 3.0, "joint length {d01}");
+    }
+}
+
+/// The cooked gecko's ragdoll held together (stretched limbs, 2026-12-21): how far its joints
+/// come apart when it falls and is shot down, as cooked and with its masses made equal.
+#[cfg(test)]
+mod stretch_tests {
+    use super::*;
+
+    fn quat(r: Rotation) -> Quat {
+        Quat::from_xyzw(r.x, r.y, r.z, r.w).normalize()
+    }
+
+    /// The bodies' world frames with every joint met (each hanging body placed from the
+    /// body it hangs from, its joint frames lined up), then the bones under them.
+    fn rest_bones(def: &RagdollDef, scale: f32, at: Vec3) -> Vec<Mat4> {
+        let mut world: Vec<Option<(Quat, Vec3)>> = vec![None; def.bodies.len()];
+        world[0] = Some((Quat::IDENTITY, at));
+        for _ in 0..def.joints.len() {
+            for j in &def.joints {
+                let (Some((rb, tb)), None) = (world[j.b], world[j.a]) else { continue };
+                let rel = match &j.kind {
+                    JointKind::Ragdoll { twist_a, plane_a, twist_b, plane_b, .. } => frame(*twist_b, *plane_b).zip(frame(*twist_a, *plane_a)).map(|(fb, fa)| quat(fb) * quat(fa).inverse()),
+                    JointKind::Hinge { axis_a, perp_a, axis_b, perp_b, .. } => frame(*axis_b, *perp_b).zip(frame(*axis_a, *perp_a)).map(|(fb, fa)| quat(fb) * quat(fa).inverse()),
+                    _ => None,
+                }
+                .unwrap_or(Quat::IDENTITY);
+                let ra = rb * rel;
+                let pivot = tb + rb * (Vec3::from(j.pivot_b) * scale);
+                world[j.a] = Some((ra, pivot - ra * (Vec3::from(j.pivot_a) * scale)));
+            }
+        }
+        let n = def.bodies.iter().map(|b| b.bone + 1).max().unwrap_or(0);
+        let mut bones = vec![Mat4::from_translation(at); n];
+        for (b, w) in def.bodies.iter().zip(&world) {
+            let (r, t) = w.expect("every body hangs from the root");
+            let body = Mat4::from_scale_rotation_translation(Vec3::splat(scale), r, t);
+            bones[b.bone] = body * b.frame.mat4().inverse();
+        }
+        bones
+    }
+
+    /// The widest a joint comes apart (game units, its two pivots in the world) while the
+    /// ragdoll falls 70 units onto flat ground and settles, shoved at its head as a shot.
+    fn widest_gap(def: &RagdollDef, scale: f32, shove: Vec3) -> (f32, usize) {
+        let bones = rest_bones(def, scale, Vec3::new(0.0, 0.0, 70.0));
+        let g = 3000.0;
+        let ground = [[Vec3::new(-g, -g, 0.0), Vec3::new(g, -g, 0.0), Vec3::new(g, g, 0.0)], [Vec3::new(-g, -g, 0.0), Vec3::new(g, g, 0.0), Vec3::new(-g, g, 0.0)]];
+        let mut w = RagdollWorld::new();
+        let head = def.bodies.get(5).map(|b| b.bone);
+        assert_eq!(w.spawn_hit(1, def, &bones, Vec3::ZERO, &ground, head, shove), def.bodies.len());
+        let gap = |w: &RagdollWorld| -> Vec<f32> {
+            let a = &w.active[&1];
+            def.joints
+                .iter()
+                .map(|j| {
+                    let (pa, qa) = w.body_at(a.bodies[j.a].1);
+                    let (pb, qb) = w.body_at(a.bodies[j.b].1);
+                    ((pa + qa * (Vec3::from(j.pivot_a) * scale)) - (pb + qb * (Vec3::from(j.pivot_b) * scale))).length()
+                })
+                .collect()
+        };
+        let start = gap(&w).into_iter().fold(0.0f32, f32::max);
+        assert!(start < 0.05, "the rest pose meets every joint ({start})");
+        let (mut widest, mut at) = (0.0f32, 0);
+        for _ in 0..(MAX_SECONDS * 30.0) as usize {
+            w.update(1.0 / 30.0);
+            if !w.is_active(1) {
+                break;
+            }
+            for (k, d) in gap(&w).into_iter().enumerate() {
+                if d > widest {
+                    (widest, at) = (d, k);
+                }
+            }
+        }
+        (widest, at)
+    }
+
+    #[test]
+    fn the_cooked_gecko_keeps_its_joints_together() {
+        let Ok(dir) = std::env::var("NVV_COOKED") else { return };
+        let Ok(text) = std::fs::read_to_string(std::path::Path::new(&dir).join("actors").join("ragdolls").join("6aec09b76c6600bb.txt")) else { return };
+        let cooked = RagdollDef::parse(&text);
+        let mut even = cooked.clone();
+        for b in &mut even.bodies {
+            b.mass = 5.0;
+        }
+        for shove in [Vec3::ZERO, Vec3::new(260.0, 0.0, 30.0)] {
+            let (a, ja) = widest_gap(&cooked, 0.8, shove);
+            let (b, jb) = widest_gap(&even, 0.8, shove);
+            eprintln!("gecko shove {shove}: widest joint gap as cooked {a:.2} units (joint {ja}: {} on {}), masses even {b:.2} (joint {jb})", cooked.joints[ja].a, cooked.joints[ja].b);
+            // Measured 2026-12-21: 1.37 / 1.39 units falling, 1.61 / 1.39 shot (joints 10 to
+            // 25 units long at scale 0.8). The two 0.1 kg bodies (the cooked Havok masses,
+            // bones 15 and 16) do not pull the rig apart: stretched limbs are not the solver's.
+            assert!(a < 2.5, "a joint came {a} units apart");
+            assert!((a - b).abs() < 1.0, "the 50:1 masses stretch it: {a} against {b}");
+        }
     }
 }

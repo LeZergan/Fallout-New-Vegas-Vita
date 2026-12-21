@@ -359,6 +359,11 @@ pub struct World {
     gore_serial: u32,
     gore_next: u32,
     gore_check: f32,
+    /// Bodies' cut files read on a worker, and the cuts waiting for them (`crate::gamegore::CutReads`).
+    gore_reads: crate::gamegore::CutReads,
+    gore_waiting: Vec<crate::gamegore::CutWait>,
+    /// NPCs' weapon files read ahead on a worker (`crate::gamecombat::WeaponAhead`).
+    weapon_ahead: crate::gamecombat::WeaponAhead,
     /// A vendor's repair service while the player is at it (`crate::gamerepair`).
     repair_svc: Option<crate::gamerepair::RepairService>,
     /// The idles the game asks actors to play and the talking gestures (`gameidles`).
@@ -443,6 +448,10 @@ pub struct World {
     /// The layers the player's body was last given (set again only when they change).
     player_layers: Option<nvv_render::actors::Layers>,
     layer_inputs: Option<(nvv_game::creator::Pick, Vec<u32>, [f32; 3])>,
+    /// The player's look's files read ahead on a worker (`crate::gameact::LookAhead`), and the
+    /// raw files it read, used by the look being made now.
+    look_ahead: crate::gameact::LookAhead<(Option<nvv_game::creator::Pick>, Vec<u32>, [f32; 3])>,
+    look_raw: HashMap<String, Option<Vec<u8>>>,
     /// The Reflectron's face turned by L/R (radians), and its Done touched.
     preview_turn: f32,
     /// The player on furniture (`actors/player_furniture.txt`, `nvv-actors --opening`): by
@@ -509,6 +518,8 @@ pub struct World {
     dev_scene_age: f32,
     dev_scene_check: f32,
     dev_combo_was: bool,
+    dev_god: bool,
+    dev_later: Vec<(f32, String)>,
     /// The interiors' lamps (`interiors/lights.txt`, `nvv-cook --lights`): by cell, (where,
     /// radius, brightest channel 0-1).
     lamps: HashMap<u32, Vec<(Vec3, f32, f32)>>,
@@ -715,6 +726,10 @@ pub struct World {
     /// The dialogue camera: how far it is onto the speaker (0 to 1) and the field of view
     /// that frames the speaker's head.
     talk_cam: f32,
+    /// Third person before a conversation took the view to first person, given back at its end.
+    talk_view: Option<bool>,
+    /// Level-of-detail pixels held by a test script (`lodpx`), over the quality's.
+    pub dev_lod_px: Option<f32>,
     scene_detail: [f32; 2],
     /// The face the dialogue camera holds: the speaker, the point, and where the speaker
     /// stood when it was taken (taken again only when the speaker moves on).
@@ -919,6 +934,9 @@ pub struct World {
     /// Objects scripts swap textures on (`actors/swaps.txt`: the psych test's card):
     /// reference, place, world matrix, model; the cooked textures by game path.
     swap_objects: Vec<(u32, Place, Mat4, String)>,
+    /// Files read ahead on a worker by name (`crate::gameact::FilesAhead`): the slide boards'
+    /// list and slides.
+    files_ahead: crate::gameact::FilesAhead,
     swap_textures: HashMap<String, String>,
     /// R was taken by a menu and is still held: it does not fire.
     r_blocked: bool,
@@ -1018,6 +1036,7 @@ impl World {
 
     /// As [`Self::note`], for a part that ended before now.
     fn note_span(&mut self, name: &'static str, start: u64, end: u64) {
+        crate::log::set_last_part(name);
         // The longest stretch of the frame no part covers, named by the part after it.
         if start > self.last_note_us {
             let gap = (start - self.last_note_us) as f32 / 1000.0;
@@ -1080,7 +1099,11 @@ impl World {
     /// its main-thread time, its hand-over to the display, and its own largest parts, in one
     /// line. Called before the next frame clears them.
     pub fn log_spike(&self, interval_us: u64, cpu_us: u64, present_us: u64, run: &str) {
-        let mut parts: Vec<(&str, f32)> = self.frame_parts.iter().filter(|p| p.0 != "frame" && p.1 >= 0.5).copied().collect();
+        // The previous swap and pace wait feed the rolling averages. They
+        // predate this frame, whose actual swap is already in the header.
+        let mut parts: Vec<(&str, f32)> = self.frame_parts.iter()
+            .filter(|p| !matches!(p.0, "frame" | "present" | "pace.wait" | "pfx.sprites") && p.1 >= 0.5)
+            .copied().collect();
         parts.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut s = format!("SPIKE {:.1} ms: main {:.1}, present {:.1} |", interval_us as f32 / 1000.0, cpu_us as f32 / 1000.0, present_us as f32 / 1000.0);
         for (n, ms) in parts.iter().take(18) {
@@ -1123,6 +1146,11 @@ impl World {
             s += &format!(" | ragdolls {} moving, {} lying, step {:.1} ms (on a worker)", self.rag_stats.0, self.ragdolled.len(), self.rag_stats.1);
         }
         s
+    }
+
+    /// The decoded sound effects held, for the memory line (`main`).
+    pub fn sound_cache_report(&self) -> String {
+        self.sound.cache_report()
     }
 
     pub fn stream_report(&mut self) -> Option<String> {
@@ -1727,6 +1755,9 @@ pub fn load() -> Option<World> {
         gore_serial: 0,
         gore_next: 0xFD00_0000,
         gore_check: 0.0,
+        gore_reads: crate::gamegore::CutReads::default(),
+        gore_waiting: Vec::new(),
+        weapon_ahead: crate::gamecombat::WeaponAhead::default(),
         repair_svc: None,
         objects: {
             let o = crate::gameobjects::ObjectDriver::load(Path::new(config::cooked_dir()));
@@ -1788,6 +1819,8 @@ pub fn load() -> Option<World> {
         player_pick: None,
         player_layers: None,
         layer_inputs: None,
+        look_ahead: Default::default(),
+        look_raw: HashMap::new(),
         preview_turn: 0.0,
         player_furniture: std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("player_furniture.txt"))
             .unwrap_or_default()
@@ -1836,6 +1869,8 @@ pub fn load() -> Option<World> {
         dev_scene_age: 0.0,
         dev_scene_check: 2.0,
         dev_combo_was: false,
+        dev_god: false,
+        dev_later: Vec::new(),
         lamps: {
             let mut m: HashMap<u32, Vec<(Vec3, f32, f32)>> = HashMap::new();
             for l in std::fs::read_to_string(Path::new(config::cooked_dir()).join("interiors").join("lights.txt")).unwrap_or_default().lines() {
@@ -1989,6 +2024,8 @@ pub fn load() -> Option<World> {
         third_person: false,
         camera_boom: 1.0,
         talk_cam: 0.0,
+        talk_view: None,
+        dev_lod_px: None,
         scene_detail: [3500.0, 2.5],
         talk_face: None,
         quest_marks: Vec::new(),
@@ -2170,6 +2207,7 @@ pub fn load() -> Option<World> {
         opening_clips: read_opening_clips(),
         opening_cam: None,
         swap_objects: Vec::new(),
+        files_ahead: Default::default(),
         swap_textures: HashMap::new(),
         r_blocked: false,
         geiger: (0, 0.0, None),
@@ -2369,8 +2407,15 @@ fn stick(v: u8) -> f32 {
 impl World {
     pub fn frame(&mut self, pad: &sys::SceCtrlData, touch: Option<(f32, f32)>, back_tap: bool, dt: f32) -> FrameInfo {
         let buttons = pad.buttons;
+        // The test room's own work (scene reloads, timed lines) timed apart from the game's,
+        // so a lab build's late frame names it instead of "untracked".
         #[cfg(feature = "devscript")]
-        let buttons = self.dev_scene_watch(buttons, dt);
+        let buttons = {
+            let t_dev = crate::now_us();
+            let b = self.dev_scene_watch(buttons, dt);
+            self.note("dev", t_dev);
+            b
+        };
         // The sticks about where they rest (a worn stick off the middle turned the view by itself).
         let before = self.sticks.centres();
         let [lx, ly, rx, ry] = self.sticks.feed([pad.lx, pad.ly, pad.rx, pad.ry], dt);
@@ -2911,6 +2956,18 @@ impl World {
         // from the top, centred) from any distance; closing, it is back in about 0.3 s. The
         // psych test looked past Doc Mitchell and his card (2026-11-29).
         let talk_before = self.talk_cam;
+        // A conversation is seen in first person, as the original's: its camera goes to first
+        // person whatever the view was (PlayerCharacter::FocusOnActor @fnv 0x00953060,
+        // ai/playercharacter.cpp, `PlayerCharacter_SetFirstPerson(true)`); the view the player
+        // had comes back when it ends.
+        if self.live.is_some() && self.opening_cam.is_none() {
+            if self.third_person && self.talk_view.is_none() {
+                self.talk_view = Some(true);
+                self.third_person = false;
+            }
+        } else if let Some(v) = self.talk_view.take() {
+            self.third_person = v;
+        }
         // Not while the opening's animated camera holds the view (waking, sitting up).
         // The face is taken once and held: following the head's bone every frame turned the
         // view with the speaker's idle (Victor's screen swaying, 2026-11-29); it is taken
@@ -3566,6 +3623,7 @@ impl World {
             }
             s => s,
         };
+        let mut view_up = Vec3::Z;
         let (cam, view_dir) = match shot {
             Some((t, c)) if c.angle == 0 => {
                 // Over the shoulder, both in the frame.
@@ -3598,10 +3656,14 @@ impl World {
             }
             _ => {
                 self.camera_boom = 1.0;
-                (eye, dir)
+                // The view turns with the arms' Camera1st node, as the original's
+                // first-person camera does (`nvv_render::firstperson::turned_view`).
+                let (d, up) = self.first_person_view_turn(dir);
+                view_up = up;
+                (eye, d)
             }
         };
-        let viewproj = self.proj * Mat4::look_at_rh(cam, cam + view_dir, Vec3::Z);
+        let viewproj = self.proj * Mat4::look_at_rh(cam, cam + view_dir, view_up);
         self.last_viewproj = viewproj;
         // Loose objects: a finger on one holds it (not in a menu, V.A.T.S., a
         // conversation, nor with "using things" turned off by a script); R throws it.
@@ -4002,7 +4064,7 @@ impl World {
         let reach = self.quality.reach();
         self.scene_detail = approach_detail(self.scene_detail, [reach.small, reach.pixels], real_dt);
         // Keep world geometry from jumping to scope-level detail in close-ups.
-        self.renderer.lod_pixels = self.scene_detail[1] * (1.0 + self.talk_cam * 0.45);
+        self.renderer.lod_pixels = self.dev_lod_px.unwrap_or(self.scene_detail[1] * (1.0 + self.talk_cam * 0.45));
         let t_stream = crate::now_us();
         let mut cells_freed = false;
         if let Loaded::Streamed(w, lod) = &mut self.scene {
@@ -4737,6 +4799,33 @@ impl World {
         }) {
             return;
         }
+        // Polled (not forced): the files the new look reads are read on a worker first and
+        // the old look stays until they are in (a load's first look held the main thread
+        // 1194 ms on the Vita, reports/local/cx-room-1221/duel-device.log 44.489 s). Forced
+        // (the Reflectron, a race change): made at once, read in place as before.
+        self.look_raw.clear();
+        if force {
+            self.look_ahead.cancel();
+        } else {
+            let needs = self.look_needs(pick.as_ref(), &armour);
+            let key = (pick.clone(), armour.clone(), self.skin_ratio);
+            let dir = Path::new(config::cooked_dir()).to_path_buf();
+            match self.look_ahead.poll(key, needs, crate::now_us(), &dir, |job| crate::jobs::spawn(job)) {
+                crate::gameact::LookState::Wait => return,
+                crate::gameact::LookState::Go(None) => {}
+                crate::gameact::LookState::Go(Some(read)) => {
+                    if let (Some((name, load)), Some(h)) = (read.arms, self.hands.as_mut()) {
+                        h.take_arms_model(&mut self.renderer, &name, load);
+                    }
+                    if let Some(b) = self.player_body.as_mut() {
+                        for (name, load) in read.models {
+                            b.set_mut().take_model(&mut self.renderer, &name, load);
+                        }
+                    }
+                    self.look_raw = read.raw;
+                }
+            }
+        }
         // The first-person arms take the skin of the face picked (the race's hands, its sleeves).
         let arms = pick.as_ref().and_then(|p| self.creator.arms_of(p)).map(str::to_string);
         if arms != self.player_arms {
@@ -4791,7 +4880,64 @@ impl World {
             }
             self.player_layers = layers;
         }
+        self.look_raw.clear();
         self.layer_inputs = pick.map(|p| (p, armour, self.skin_ratio));
+    }
+
+    /// The files [`Self::refresh_player_layers`] would read for this look that are not in
+    /// yet, by the same rules it reads them (`custom_models`, `custom_face`, `morphed`,
+    /// `face_skin`): the arms model, the layer models (with the bases the morphs start
+    /// from), the morph modes and deltas, the morphed bases' bytes, the kept skin.
+    fn look_needs(&mut self, pick: Option<&nvv_game::creator::Pick>, armour: &[u32]) -> Vec<crate::gameact::LookFile> {
+        use crate::gameact::LookFile;
+        let mut needs = Vec::new();
+        let arms = pick.and_then(|p| self.creator.arms_of(p)).map(str::to_string);
+        if let (Some(a), Some(h)) = (arms.as_deref(), self.hands.as_ref()) {
+            if arms != self.player_arms && h.arms_missing(a) {
+                needs.push(LookFile::Arms(a.to_string()));
+            }
+        }
+        let Some(p) = pick else { return needs };
+        let Some(d) = self.creator.layers(p, armour) else { return needs };
+        if let Some(b) = self.player_body.as_mut() {
+            needs.extend(b.set_mut().missing_models(&d.models).1.into_iter().map(LookFile::Model));
+        }
+        let Some(pre) = self.creator.preset(p).cloned() else { return needs };
+        let creator_face = |name: String| LookFile::Raw { key: format!("fgm:{name}"), actor: None, path: Some(Path::new(config::cooked_dir()).join("actors").join("creator_face").join(name)) };
+        let model = |m: &str| LookFile::Raw { key: format!("model:{m}"), actor: Some(("models", m.to_string())), path: None };
+        let whole = p.own.is_some();
+        if !whole && p.tweak.iter().any(|&t| t != 0) && self.face_custom.as_ref().map(|(k, _)| k) != Some(&(pre.npc, p.tweak.clone())) {
+            needs.push(creator_face(format!("{:08X}.nvd", pre.npc)));
+            needs.push(model(&pre.face));
+        }
+        if whole && self.face_skin_key.is_none() {
+            needs.push(LookFile::Raw { key: "skin".into(), actor: None, path: Some(Path::new(config::play_data_dir()).join("cache").join("skin.bin")) });
+        }
+        let face_steps = self.creator.face_steps(p).unwrap_or_default();
+        let part_steps = self.creator.part_steps(p);
+        for m in &d.models {
+            let (fgm, steps) = if whole && *m == pre.face {
+                (format!("{:08X}.fgm", pre.npc), &face_steps)
+            } else if whole && p.eyes.and_then(|e| self.creator.eyes.get(&(pre.npc, e))) == Some(m) {
+                (format!("{:08X}e.fgm", pre.npc), &face_steps)
+            } else if self.creator.hairs.iter().any(|h| h.model == *m || h.hat.as_deref() == Some(m.as_str())) || self.creator.beards.iter().any(|b| b.1 == *m) {
+                (format!("{m}.fgm"), &part_steps)
+            } else {
+                continue;
+            };
+            let key: Vec<i32> = steps.iter().map(|x| (x * 200.0).round() as i32).collect();
+            if key.iter().all(|&k| k == 0) && !(whole && *m == pre.face) {
+                continue;
+            }
+            if self.morphs.get(m).is_some_and(|((k, _), _)| *k == key) {
+                continue;
+            }
+            if !self.fgm_cache.contains_key(&fgm) {
+                needs.push(creator_face(fgm));
+            }
+            needs.push(model(m));
+        }
+        needs
     }
 
     /// The models the pick is drawn from, morphed to its face on the Vita [NVForever
@@ -4864,12 +5010,19 @@ impl World {
         let deltas = match self.fgm_cache.get(fgm) {
             Some(d) => d.clone(),
             None => {
-                let d = std::rc::Rc::new(std::fs::read(cooked.join("actors").join("creator_face").join(fgm)).unwrap_or_default());
+                let d = std::rc::Rc::new(match self.look_raw.remove(&format!("fgm:{fgm}")) {
+                    Some(b) => b.unwrap_or_default(),
+                    None => std::fs::read(cooked.join("actors").join("creator_face").join(fgm)).unwrap_or_default(),
+                });
                 self.fgm_cache.insert(fgm.to_string(), d.clone());
                 d
             }
         };
-        let mut mf = nvv_cooked::actors::ModelFile::from_bytes(&nvv_cooked::texpak::read_actor_file(cooked, "models", base)?).ok()?;
+        let bytes = match self.look_raw.remove(&format!("model:{base}")) {
+            Some(b) => b,
+            None => nvv_cooked::texpak::read_actor_file(cooked, "models", base),
+        };
+        let mut mf = nvv_cooked::actors::ModelFile::from_bytes(&bytes?).ok()?;
         if steps.iter().any(|&s| s.abs() > 1e-4) && !self.morph_unfit.contains(&unfit) {
             if nvv_game::creator::apply_face_deltas(&mut mf, &deltas, steps) {
                 nvv_game::creator::recompute_normals(&mut mf);
@@ -4930,7 +5083,11 @@ impl World {
             h
         };
         let kept = Path::new(config::play_data_dir()).join("cache").join("skin.bin");
-        if let Ok(b) = std::fs::read(&kept) {
+        let kept_bytes = match self.look_raw.remove("skin") {
+            Some(b) => b,
+            None => std::fs::read(&kept).ok(),
+        };
+        if let Some(b) = kept_bytes {
             let f = |at: usize| f32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
             let u = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
             if b.len() >= 28 && u64::from_le_bytes(b[0..8].try_into().unwrap_or_default()) == hash {
@@ -5019,8 +5176,15 @@ impl World {
         }
         let steps: Vec<f32> = self.creator.sliders[p.female as usize].iter().enumerate().map(|(j, s)| f32::from(self.creator.notches(p, j)) * s.notch()).collect();
         let dir = Path::new(config::cooked_dir()).join("actors");
-        let deltas = std::fs::read(dir.join("creator_face").join(format!("{npc:08X}.nvd"))).ok()?;
-        let mut mf = nvv_cooked::actors::ModelFile::from_bytes(&nvv_cooked::texpak::read_actor_file(Path::new(config::cooked_dir()), "models", &face)?).ok()?;
+        let deltas = match self.look_raw.remove(&format!("fgm:{npc:08X}.nvd")) {
+            Some(b) => b,
+            None => std::fs::read(dir.join("creator_face").join(format!("{npc:08X}.nvd"))).ok(),
+        }?;
+        let bytes = match self.look_raw.remove(&format!("model:{face}")) {
+            Some(b) => b,
+            None => nvv_cooked::texpak::read_actor_file(Path::new(config::cooked_dir()), "models", &face),
+        };
+        let mut mf = nvv_cooked::actors::ModelFile::from_bytes(&bytes?).ok()?;
         if !nvv_game::creator::apply_face_deltas(&mut mf, &deltas, &steps) {
             return None;
         }
@@ -5700,6 +5864,7 @@ impl World {
                 self.seats_by_ref.entry(s.0).or_default().push(k);
             }
         }
+        self.weapon_ahead.collect(&mut self.npc_weapons);
         let Some(g) = self.game.game_mut() else { return };
         // Actors whose legs changed (their pace for the AI's walks, below).
         let mut paces: Vec<(u32, f32)> = Vec::new();
@@ -5749,6 +5914,19 @@ impl World {
                 if present && !a.states[i].dead && !self.combat.arms.hostile.contains_key(&id.0)
                     && !g.ai_off(id) && !g.awareness.tactics.flights.contains_key(&id) && g.combat_target_of(id) == Some(fnv_sim::FormId::PLAYER_REF) {
                     turned.push((i, id.0));
+                }
+                // The health the game has (a heal, a script's RestoreAV, a hit dealt by the
+                // game's own rules between actors): the drawn bar and the test room panel
+                // read it, not the cooked base value they started from. The actors of the
+                // place within 8000 units in turn, as the presence check (a bar or the panel
+                // shows no farther one; two actor value reads each, bounded so a crowded
+                // exterior does not pay them for 120 actors a frame); a far one is read as it
+                // comes near, before any bar can show it.
+                if present && !g.is_dead(id) && !a.states[i].dead && a.states[i].pos.distance(feet) < 8000.0 {
+                    let (now, full) = g.health_now_and_full(id);
+                    let s = &mut a.states[i];
+                    s.max_health = (full as f32).max(1.0);
+                    s.health = (now as f32).clamp(1.0, s.max_health);
                 }
                 // Alive again in the game (a script's ResurrectActor: 76 quests use it): up
                 // from where it lay, out of its ragdoll [NVForever resurrect.rs].
@@ -5801,6 +5979,14 @@ impl World {
                         self.combat.peaceful.remove(&id.0);
                     } else if g.combat_target_of(id) != Some(fnv_sim::FormId::PLAYER_REF) {
                         self.combat.peaceful.insert(id.0);
+                    }
+                    // Its weapon's file read ahead on a worker while it is near, so a fight it
+                    // takes up finds it in memory (`crate::gamecombat::WeaponAhead`).
+                    if let Some((w, _)) = g.held_weapon(id) {
+                        if !self.npc_weapons.contains_key(&w.0) {
+                            let dir = std::path::PathBuf::from(config::cooked_dir());
+                            self.weapon_ahead.ask(w.0, false, |j| crate::jobs::spawn(j), move |w| nvv_game::weapon::WeaponDef::load_id(&dir, w));
+                        }
                     }
                 }
             }
@@ -5915,6 +6101,20 @@ impl World {
                 if self.respawned.remove(&id) {
                     self.respawn_pending.push((i, id));
                 }
+                // Actor::Resurrect (@fnv 0x0089f780, decomp fallout/ai/actor.cpp): the actor
+                // gets a new process, queued with the others, so it is moved by the AI again
+                // (its death let it go, `GameAi::drop_actor`; a resurrected actor never
+                // searched, turned or walked until the next area, test room 2026-12-21).
+                // One the AI's area holds; the next area takes any other.
+                let (place, at) = {
+                    let a = actors.borrow();
+                    (a.placed[i].place, a.states[i].pos)
+                };
+                if let (Some(gai), Some(g)) = (self.gai.as_mut(), self.game.game_mut()) {
+                    if gai.loaded_holds(place, at.to_array()) && gai.add_actor(g, id) {
+                        crate::info!("NPC AI: {name} walks again (resurrected)");
+                    }
+                }
             }
             for (i, name) in died {
                 crate::info!("NPCs: {name} died in NVForever's game");
@@ -5949,6 +6149,8 @@ impl World {
         }
         // A newly active helper needs the same cooked weapon and attack
         // data as an enemy. Release the actor borrow before loading clips.
+        let mut wt = crate::now_us();
+        let changed = !changes.is_empty();
         for (i, id, weapon) in changes {
             let gun = weapon.filter(|&w| self.register_npc_weapon(w));
             if let Some(cone) = gun.and_then(|w| self.game.npc_cone(id, w)) {
@@ -5972,6 +6174,11 @@ impl World {
                     }
                 }
             }
+        }
+        if changed {
+            // Who takes up which weapon (its files, clips and style): its own timer, to tell
+            // it from the scan (`npc.status` held a frame 224 ms, device 2026-12-21).
+            probe("st.weapons", &mut wt);
         }
         let Some(actors) = self.actors.as_ref() else { return };
         let mut pt = crate::now_us();
@@ -7969,8 +8176,26 @@ impl World {
     /// The objects scripts swap textures on (the psych test's card): drawn while the game
     /// has them in the world, with the texture the last SwapTexture named.
     fn swap_objects_frame(&mut self) {
+        self.swap_objects_ready(false);
+        self.swap_objects_draw();
+    }
+
+    /// The slide boards' list (`actors/swaps.txt`) parsed once; `wait`: read in place (a
+    /// cell change into a slide room), else read on a worker while frames go on (`files_ahead`).
+    fn swap_objects_ready(&mut self, wait: bool) -> bool {
         if self.swap_objects.is_empty() {
-            let text = std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("swaps.txt")).unwrap_or_default();
+            const SWAPS: &str = "actors/swaps.txt";
+            let path = Path::new(config::cooked_dir()).join("actors").join("swaps.txt");
+            let bytes = if wait {
+                std::fs::read(&path).ok()
+            } else {
+                let p = path.clone();
+                match self.files_ahead.get(SWAPS, |job| crate::jobs::spawn(job), move || std::fs::read(p).ok()) {
+                    Some(b) => b,
+                    None => return false,
+                }
+            };
+            let text = bytes.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
             for l in text.lines() {
                 let f: Vec<&str> = l.split_whitespace().collect();
                 if f.first() == Some(&"tex") && f.len() == 3 {
@@ -7993,6 +8218,13 @@ impl World {
                 self.swap_objects.push((0, Place::Interior(0), Mat4::IDENTITY, String::new()));
             }
         }
+        true
+    }
+
+    fn swap_objects_draw(&mut self) {
+        if self.swap_objects.is_empty() {
+            return;
+        }
         let Some(actors) = self.actors.as_ref() else { return };
         let here = self.here();
         let mut objects = Vec::new();
@@ -8005,17 +8237,29 @@ impl World {
                 crate::info!("Slide: {r:08X} shows {}", swapped.as_deref().unwrap_or("its own picture"));
                 self.slide_shown = swapped.clone();
             }
+            // The slide not in yet is read on a worker; the board keeps what it showed
+            // meanwhile (a few frames).
+            let mut reading = false;
             let texture = swapped.and_then(|t| self.swap_textures.get(&t.to_ascii_lowercase()).cloned()).and_then(|name| {
                 let id = match self.renderer.textures.lookup(&name) {
                     Some(id) => id,
                     None => {
-                        let bytes = nvv_cooked::read_texture(Path::new(config::cooked_dir()), &name)?;
+                        let n = name.clone();
+                        let Some(bytes) = self.files_ahead.get(&name, |job| crate::jobs::spawn(job), move || nvv_cooked::read_texture(Path::new(config::cooked_dir()), &n)) else {
+                            reading = true;
+                            return None;
+                        };
                         let gl = &self.renderer.gl;
-                        self.renderer.textures.load_dds(gl, &name, &bytes, 0)
+                        self.renderer.textures.load_dds(gl, &name, &bytes?, 0)
                     }
                 }?;
                 Some(self.renderer.textures.get(id))
             });
+            let texture = if reading {
+                actors.borrow().objects.iter().find(|o| o.place == place && o.world == m && o.model == model).and_then(|o| o.texture)
+            } else {
+                texture
+            };
             objects.push(nvv_render::actors::SwapObject { place, world: m, model, texture, shown: true });
         }
         actors.borrow_mut().objects = objects;
@@ -10831,7 +11075,21 @@ impl World {
                 Ok(Some((level, pins))) => self.start_lockpick(Pick::Ref(id, "Lock".into()), level, pins),
                 r => crate::info!("Script: lock {id:08X}: {r:?}"),
             },
-            _ => crate::info!("Script: use {id:08X}: {:?}", self.game.activate_ref(id)),
+            _ => {
+                let before = self.game.player_place();
+                let r = self.game.activate_ref(id);
+                crate::info!("Script: use {id:08X}: {r:?}");
+                // A door taken by the script counts as the player's own (`check_doors`): the
+                // trip and the travel autosave follow, so a door soak loads and saves as play does.
+                let door = self.interiors.as_ref().is_some_and(|d| d.doors.iter().any(|d| d.form_id == id));
+                if door && self.game.player_place() != before {
+                    self.trip = true;
+                    crate::info!("Door {id:08X}: through (script)");
+                    if self.settings.save_on_travel {
+                        self.autosaves.queue();
+                    }
+                }
+            }
         }
     }
 
@@ -10906,6 +11164,8 @@ impl World {
         self.dev_scene_stamp = dev_stamp(&path);
         let at = nvv_cooked::interiors::ARENA_START;
         let mut shown = Vec::new();
+        let mut god = false;
+        let mut later: Vec<(f32, String)> = Vec::new();
         for raw in text.lines() {
             let line = raw.split('#').next().unwrap_or("").trim();
             let words: Vec<&str> = line.split_whitespace().collect();
@@ -10919,6 +11179,10 @@ impl World {
                         continue;
                     };
                     let (ahead, side) = (num(2, 300.0), num(3, 0.0));
+                    // Its heading (degrees, clockwise from north): facing the player's start
+                    // unless given. A resurrected actor kept the heading it died with, and one
+                    // facing away never saw a still, quiet player.
+                    let face = words.get(4).and_then(|w| w.parse::<f32>().ok()).unwrap_or_else(|| (-ahead).atan2(-side).to_degrees());
                     for l in [
                         format!("{edid}.StopCombat"),
                         format!("{edid}.Enable"),
@@ -10928,18 +11192,31 @@ impl World {
                         format!("{edid}.SetPos X {:.0}", at[0] + ahead),
                         format!("{edid}.SetPos Y {:.0}", at[1] + side),
                         format!("{edid}.SetPos Z {:.0}", at[2] + 20.0),
+                        format!("{edid}.SetAngle Z {face:.0}"),
                     ] {
                         self.dev_run(&l);
                     }
                     shown.push(r);
                 }
                 "hour" => self.dev_hour(num(1, 12.0)),
+                // The player kept alive (health topped up each second) while testing.
+                "god" => god = true,
+                // A line of game script some seconds after the scene is loaded (a kill once
+                // the cast stands, a second wave): `after 2 VCG02Gecko1REF.Kill`.
+                "after" => {
+                    let rest = line.splitn(3, char::is_whitespace).nth(2).unwrap_or("").trim();
+                    if !rest.is_empty() {
+                        later.push((num(1, 1.0), rest.to_string()));
+                    }
+                }
                 "run" => self.dev_run(line.trim_start_matches("run").trim()),
                 other => crate::warn!("Test room: unknown line '{other}'"),
             }
         }
-        crate::info!("Test room: {from} loaded, {} cast", shown.len());
-        self.dev_scene_note = format!("{from}, {} cast", shown.len());
+        crate::info!("Test room: {from} loaded, {} cast{}", shown.len(), if god { ", god mode" } else { "" });
+        self.dev_scene_note = format!("{from}, {} cast{}", shown.len(), if god { ", god" } else { "" });
+        self.dev_god = god;
+        self.dev_later = later;
         self.dev_scene_age = 0.0;
         self.dev_panel = Some(shown);
     }
@@ -10966,10 +11243,29 @@ impl World {
         self.dev_combo_was = pressed || (self.dev_combo_was && combo != 0);
         self.dev_scene_age += dt;
         self.dev_scene_check -= dt;
+        // The scene's `after` lines whose time has come.
+        let age = self.dev_scene_age;
+        let due: Vec<String> = self.dev_later.iter().filter(|(t, _)| *t <= age).map(|(_, l)| l.clone()).collect();
+        if !due.is_empty() {
+            self.dev_later.retain(|(t, _)| *t > age);
+            for l in due {
+                self.dev_run(&l);
+            }
+        }
         let mut changed = false;
         if self.dev_scene_check <= 0.0 {
             self.dev_scene_check = 2.0;
-            let now = dev_stamp(&format!("{}/testroom.txt", crate::config::DATA_DIR));
+            if self.dev_god {
+                // Quietly (not through dev_run's log line every 2 s).
+                if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
+                    let ctx = fnv_game::game::RunCtx { self_ref: Some(fnv_sim::FormId::PLAYER_REF), action_ref: None, quest: None };
+                    let _ = g.run_source("player.RestoreAV Health 9999", ctx);
+                }
+            }
+            // The file's stamp as a background thread last read it: a stat on the memory card
+            // from the main thread cost 90-435 ms whenever the card was busy (radio, a voice:
+            // cx-room-1221/weapons.log 57.051, 126.002, 190.086 s, all "untracked, before input").
+            let now = dev_stamp_polled();
             changed = now.is_some() && now != self.dev_scene_stamp;
         }
         if pressed || changed {
@@ -12772,6 +13068,28 @@ impl World {
         }
         self.draw_clips_for = Some(id);
         crate::info!("Draw cycle for {}: equip {equip:.2} s (in the hand at {attach:.2}), unequip {unequip:.2} s (out of it at {detach:.2}), reload {}", self.gun.def.name, match self.gun.round_reload { Some(r) => format!("round by round (open {:.2}, round {:.2}, close {:.2})", r.open, r.round, r.close), None => format!("whole {reload_len:.2} s") });
+    }
+
+    /// The first-person view's direction and up: turned by the arms' Camera1st node in the
+    /// clip they show (PlayerCharacter's first-person camera, decomp
+    /// fallout/ai/playercharacter.cpp beside UpdateArmRotation @fnv 0x00952290), while the
+    /// arms are drawn ([`Self::draw_gun`]'s conditions); else along `dir`. Shots still go
+    /// along `dir`.
+    fn first_person_view_turn(&mut self, dir: Vec3) -> (Vec3, Vec3) {
+        let drawn = self.walking
+            && self.combat.dead_for.is_none()
+            && !self.inventory_hides_weapon()
+            && !self.cine
+            && self.active_scope().is_none()
+            && self.gun.shown();
+        match self.hands.as_mut() {
+            Some(h) if drawn => h.hold_view_turn(dir),
+            Some(h) => {
+                h.clear_view_turn();
+                (dir, Vec3::Z)
+            }
+            None => (dir, Vec3::Z),
+        }
     }
 
     /// The weapon in hand, drawn over the world (not while dead or flying).
@@ -18147,7 +18465,7 @@ impl World {
                     // no door leads there): black, its slide board drawn (`swap_objects`),
                     // the player held where the script put them.
                     if self.swap_objects.is_empty() {
-                        self.swap_objects_frame();
+                        self.swap_objects_ready(true);
                     }
                     if self.swap_objects.iter().any(|o| o.1 == to) {
                         crate::info!("Entering the slide room {cell:08X} (not cooked: black, its slide board drawn)");
@@ -18532,6 +18850,10 @@ pub struct LoadingArt {
     /// The picture (texture) and text shown now.
     shown: Option<(usize, String)>,
     angle: f32,
+    /// The next picture's file, read on a worker ahead of the next loading screen: read
+    /// when the screen came up, it held the frame 330-540 ms at every door on the Vita
+    /// (`in.hud`, reports/local/lead-1221/doors-run1.txt, 40 doors).
+    ahead: Option<(usize, std::sync::mpsc::Receiver<Vec<u8>>)>,
 }
 
 impl LoadingArt {
@@ -18555,7 +18877,22 @@ impl LoadingArt {
             _ => None,
         };
         crate::info!("Loading screens: {screens} pictures, {} texts, roulette {}", tips.len(), roulette.is_some());
-        LoadingArt { screens, icon, roulette, tips, screen_tex: None, shown: None, angle: 0.0 }
+        LoadingArt { screens, icon, roulette, tips, screen_tex: None, shown: None, angle: 0.0, ahead: None }
+    }
+
+    fn screen_file(k: usize) -> PathBuf {
+        Path::new(config::cooked_dir()).join("ui").join("loading").join(format!("screen{k:02}.dds"))
+    }
+
+    /// Reads picture `k` on a worker for the next [`Self::pick`].
+    fn read_ahead(&mut self, k: usize) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_job(Box::new(move || {
+            if let Ok(b) = std::fs::read(LoadingArt::screen_file(k)) {
+                let _ = tx.send(b);
+            }
+        }));
+        self.ahead = Some((k, rx));
     }
 
     fn ready(&self) -> bool {
@@ -18567,8 +18904,28 @@ impl LoadingArt {
         if self.screens == 0 {
             return;
         }
-        let k = seed % self.screens + 1;
-        let tex = std::fs::read(Path::new(config::cooked_dir()).join("ui").join("loading").join(format!("screen{k:02}.dds"))).ok().and_then(|b| {
+        // The picture read ahead, if it is in; none yet: the one shown stays (only the very
+        // first is read here, at boot, under the boot's own screen).
+        let t0 = crate::now_us();
+        let ahead = self.ahead.take().and_then(|(k, rx)| rx.try_recv().ok().map(|b| (k, b)));
+        let was_ahead = ahead.is_some();
+        let bytes = match ahead {
+            Some(kb) => Some(kb),
+            None if self.screen_tex.is_none() => {
+                let k = seed % self.screens + 1;
+                std::fs::read(Self::screen_file(k)).ok().map(|b| (k, b))
+            }
+            None => None,
+        };
+        let now = bytes.as_ref().map_or(0, |(k, _)| *k);
+        // The next one, different from this one where there is a choice.
+        let mut next = (seed / 3 + 7) % self.screens + 1;
+        if next == now && self.screens > 1 {
+            next = next % self.screens + 1;
+        }
+        self.read_ahead(next);
+        let t_read = crate::now_us();
+        let tex = bytes.map(|(_, b)| b).and_then(|b| {
             let gl = &r.gl;
             match self.screen_tex {
                 Some(slot) if r.textures.replace_dds(gl, slot, &b, 0) => Some(slot),
@@ -18582,6 +18939,10 @@ impl LoadingArt {
         });
         let tip = if self.tips.is_empty() { String::new() } else { self.tips[(seed / 7 + seed) % self.tips.len()].clone() };
         self.shown = tex.or(self.screen_tex).map(|t| (t, tip));
+        let (read, upload) = ((t_read - t0) as f32 / 1000.0, (crate::now_us() - t_read) as f32 / 1000.0);
+        if read + upload > 10.0 {
+            crate::info!("Slow: loading picture {read:.0} ms reading ({}), {upload:.0} ms to the GPU", if was_ahead { "read ahead" } else { "read here" });
+        }
     }
 
     /// The loading screen over the whole screen.
@@ -19393,6 +19754,7 @@ impl World {
         for ev in std::mem::take(&mut self.gore_events) {
             self.gore_resolve(ev);
         }
+        self.gore_cuts_frame();
         self.gore_check -= dt;
         if self.gore_check <= 0.0 {
             self.gore_check = 1.5;
@@ -19472,21 +19834,67 @@ impl World {
             if ev.corpse { "a shot corpse" } else { "the killing blow" },
             if ev.scripted.is_some() { ", by a script" } else { "" }
         );
-        self.gore_apply(ev.actor, &data, &new, ev.dir, true);
+        // The game has the parts gone now; the drawn cut once its files are read on a
+        // worker (`gore_cuts_frame`).
+        self.gore_waiting.push(crate::gamegore::CutWait { actor: ev.actor, rf, data, new, dir: ev.dir });
+    }
+
+    /// Body `i`'s cut files: read ahead (or to read in place), None while a worker reads them.
+    fn gore_files(&mut self, i: usize) -> Option<Option<crate::gamegore::CutFileSet>> {
+        let names = nvv_game::gore::cut_files(&self.actors.as_ref()?.borrow(), i)?;
+        let dir = std::path::PathBuf::from(config::cooked_dir());
+        match self.gore_reads.files(i, &names, crate::now_us(), |job| crate::jobs::spawn(job), move |sub, name| nvv_cooked::texpak::read_actor_file(&dir, sub, name)) {
+            crate::gamegore::CutFiles::Ready(f) => Some(Some(f)),
+            crate::gamegore::CutFiles::InPlace => Some(None),
+            crate::gamegore::CutFiles::Waiting => None,
+        }
+    }
+
+    /// The cuts whose files are read: drawn, each body's in the order they came, with the
+    /// pieces thrown (as `gore_resolve` did at once before the files were read ahead).
+    fn gore_cuts_frame(&mut self) {
+        let mut k = 0;
+        while k < self.gore_waiting.len() {
+            let (i, rf) = (self.gore_waiting[k].actor, self.gore_waiting[k].rf);
+            let same = self.actors.as_ref().is_some_and(|a| a.borrow().placed.get(i).is_some_and(|p| p.form_id == rf));
+            if !same {
+                self.gore_waiting.remove(k);
+                self.gore_reads.forget(i);
+                continue;
+            }
+            let Some(files) = self.gore_files(i) else {
+                k += 1;
+                continue;
+            };
+            let mut n = k;
+            let mut mine = Vec::new();
+            while n < self.gore_waiting.len() {
+                if self.gore_waiting[n].actor == i {
+                    mine.push(self.gore_waiting.remove(n));
+                } else {
+                    n += 1;
+                }
+            }
+            for w in mine {
+                self.gore_apply(w.actor, &w.data, &w.new, w.dir, true, files.as_ref());
+            }
+        }
     }
 
     /// Parts gone from actor `i`: its models cut (the triangles of what is gone left off,
     /// the caps of it drawn), and, with `spawn`, what a body gives up: a severed limb flying
     /// off with its skin, the bits of an exploded part, the blood. False when its models are
     /// not up yet (asked again later).
-    fn gore_apply(&mut self, i: usize, data: &fnv_combat::data::BodyPartData, new: &[(i32, bool)], dir: Vec3, spawn: bool) -> bool {
+    fn gore_apply(&mut self, i: usize, data: &fnv_combat::data::BodyPartData, new: &[(i32, bool)], dir: Vec3, spawn: bool, files: Option<&crate::gamegore::CutFileSet>) -> bool {
         let Some(actors) = self.actors.as_ref() else { return false };
         let Some(pose) = actors.borrow_mut().skin_pose(i) else { return false };
         let group = nvv_game::gore::group_of(data, new, &pose.names, &pose.parents);
         let mut groups = self.gore_groups.get(&i).cloned().unwrap_or_default();
         groups.push(group);
         let gi = groups.len() - 1;
-        let Some(pieces) = nvv_game::gore::cut_actor(&mut self.renderer, &mut actors.borrow_mut(), i, &groups, spawn.then_some(gi), Path::new(config::cooked_dir()), &mut self.gore_serial) else { return false };
+        let cooked = Path::new(config::cooked_dir());
+        let mut read = |sub: &str, name: &str| crate::gamegore::cut_file(files, cooked, sub, name);
+        let Some(pieces) = nvv_game::gore::cut_actor_with(&mut self.renderer, &mut actors.borrow_mut(), i, &groups, spawn.then_some(gi), &mut read, &mut self.gore_serial) else { return false };
         self.gore_groups.insert(i, groups);
         self.gore_cut.insert(i);
         if !spawn {
@@ -19629,7 +20037,7 @@ impl World {
         let here = self.here();
         let list: Vec<(usize, u32)> = {
             let a = actors.borrow();
-            self.nearby.actors.iter().copied().filter(|&i| i < a.placed.len() && a.placed[i].place == here && a.states[i].dead && !self.gore_cut.contains(&i)).map(|i| (i, a.placed[i].form_id)).collect()
+            self.nearby.actors.iter().copied().filter(|&i| i < a.placed.len() && a.placed[i].place == here && a.states[i].dead && !self.gore_cut.contains(&i) && !self.gore_waiting.iter().any(|w| w.actor == i)).map(|i| (i, a.placed[i].form_id)).collect()
         };
         for (i, rf) in list {
             let gone = self.game.limbs_gone(rf);
@@ -19638,7 +20046,12 @@ impl World {
             }
             let Some(base) = self.game.ref_base(rf) else { continue };
             let Some(data) = self.gore.of_base(base).cloned() else { continue };
-            if self.gore_apply(i, &data, &gone, Vec3::Z, false) {
+            // Its files read on a worker first: looked at again soon.
+            let Some(files) = self.gore_files(i) else {
+                self.gore_check = self.gore_check.min(0.1);
+                continue;
+            };
+            if self.gore_apply(i, &data, &gone, Vec3::Z, false, files.as_ref()) {
                 crate::info!("Dismember: a body lies with parts gone ({} of them), cut as the game has it", gone.len());
             }
         }
@@ -19787,6 +20200,8 @@ impl World {
         }
         self.gore_groups.remove(&i);
         self.gore_cut.remove(&i);
+        self.gore_waiting.retain(|w| w.actor != i);
+        self.gore_reads.forget(i);
         self.pending_rag.retain(|&k| k != i);
         self.rag_queue.push(nvv_ragdoll::Request::Retire(i as u32));
         self.ragdolled.retain(|&k| k != i);
@@ -20030,4 +20445,26 @@ const DEFAULT_SCENE: &str = "cast SunnyREF 250 -160\ncast CheyenneREF 250 160\nc
 #[cfg(feature = "devscript")]
 fn dev_stamp(path: &str) -> Option<(u64, Option<std::time::SystemTime>)> {
     std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+/// The test room file's stamp, read every 2 s by a thread of its own (started on first use)
+/// so the frame never waits on the card for it. `None` until the first read.
+#[cfg(feature = "devscript")]
+fn dev_stamp_polled() -> Option<(u64, Option<std::time::SystemTime>)> {
+    type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+    static LAST: std::sync::Mutex<Stamp> = std::sync::Mutex::new(None);
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let spawned = std::thread::Builder::new().name("dev-scene-poll".into()).stack_size(64 * 1024).spawn(|| loop {
+            let s = dev_stamp(&format!("{}/testroom.txt", crate::config::DATA_DIR));
+            if let Ok(mut l) = LAST.lock() {
+                *l = s;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        if let Err(e) = spawned {
+            crate::warn!("Test room: no file watcher thread ({e}); SELECT+R still reloads");
+        }
+    });
+    LAST.try_lock().ok().and_then(|l| *l)
 }
