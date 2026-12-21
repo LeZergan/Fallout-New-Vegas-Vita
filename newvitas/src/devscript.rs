@@ -12,7 +12,8 @@
 //! stick lx ly rx ry secs  the sticks, 0..255
 //! go <world hex> x y z degrees          / in <interior hex> x y z degrees
 //! arena                   into the masters' test room HDCombatTest (no real world around)
-//! near <REF hex> distance the player that far from a placed actor, facing it
+//! near <REF> distance    the player that far from a placed actor, facing it (hex or Editor ID)
+//! den                     quick test map: the Goodsprings gecko den, Sunny, Cheyenne, geckos
 //! hour h                  the time of day
 //! give <item hex>         one of it for the player (the Pip-Boy: 00015038)
 //! term | lock | use <REF hex>  opens a terminal, a lock, or activates
@@ -148,6 +149,18 @@ impl Script {
                 }
                 true
             }
+            // Quick test map: the player beside the Goodsprings gecko den (VCG02), where
+            // Sunny Smiles, her dog and the den geckos fight; the controls given back.
+            "den" => {
+                if let Some(w) = world {
+                    match w.dev_form("VCG02Gecko1REF") {
+                        Some(gecko) => w.dev_near(gecko, num(1, 900.0)),
+                        None => warn!("Script: den: VCG02Gecko1REF not in the load order"),
+                    }
+                    w.dev_free();
+                }
+                true
+            }
             "where" => {
                 if let Some(w) = world {
                     w.dev_where(words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok()).unwrap_or(0));
@@ -162,7 +175,11 @@ impl Script {
             }
             "near" | "hour" | "free" | "give" | "term" | "lock" | "use" => {
                 if let Some(w) = world {
-                    let id = words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok()).unwrap_or(0);
+                    // A form ID in hex, or an Editor ID (`near VCG02Gecko1REF 900`).
+                    let id = words.get(1).and_then(|n| u32::from_str_radix(n, 16).ok().or_else(|| w.dev_form(n))).unwrap_or(0);
+                    if id == 0 && words.get(1).is_some() && words[0] != "hour" {
+                        warn!("Script: no form {}", words[1]);
+                    }
                     match words[0].as_str() {
                         "near" => w.dev_near(id, num(2, 600.0)),
                         "hour" => w.dev_hour(num(1, 12.0)),

@@ -10853,6 +10853,12 @@ impl World {
         }
     }
 
+    /// The form an Editor ID names, for the test scripts.
+    #[cfg(feature = "devscript")]
+    pub fn dev_form(&self, edid: &str) -> Option<u32> {
+        self.game.form_by_edid(edid)
+    }
+
     #[cfg(feature = "devscript")]
     pub fn dev_free(&mut self) {
         if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
