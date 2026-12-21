@@ -339,6 +339,8 @@ pub struct World {
     dest_refs: Option<(usize, Vec<usize>)>,
     dest_hits: Vec<(usize, f32, Option<u32>, u32)>,
     dest_models: HashMap<String, String>,
+    /// `actors/destroyed.txt` was read (on a worker, `files_ahead`).
+    dest_models_read: bool,
     dest_swapped: std::collections::HashSet<u32>,
     dest_by_ref: HashMap<u32, usize>,
     dest_tick: f32,
@@ -1746,6 +1748,7 @@ pub fn load() -> Option<World> {
         dest_refs: None,
         dest_hits: Vec::new(),
         dest_models: HashMap::new(),
+        dest_models_read: false,
         dest_swapped: std::collections::HashSet::new(),
         dest_by_ref: HashMap::new(),
         dest_tick: 0.0,
@@ -13662,7 +13665,22 @@ impl World {
             return;
         }
         let Some(cd) = crate::gamecombat::data() else { return };
+        // The hulk models are read on a worker: read on the main thread they held the first
+        // frame after a load (fly.dest 357.9 ms with the card busy, device run3 52.205 s).
+        // A damaged object is drawn as its hulk once they are in (`sync_hulks` then).
+        if !self.dest_models_read {
+            let path = Path::new(config::cooked_dir()).join("actors").join("destroyed.txt");
+            if let Some(bytes) = self.files_ahead.get("actors/destroyed.txt", |job| crate::jobs::spawn(job), move || std::fs::read(path).ok()) {
+                self.dest_models_read = true;
+                self.dest_models = crate::gamedestruct::parse_hulks(&bytes.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default());
+                crate::info!("Destructibles: {} hulk models", self.dest_models.len());
+                if self.dest_refs.is_some() {
+                    self.sync_hulks();
+                }
+            }
+        }
         if self.dest_refs.as_ref().map_or(true, |(n, _)| *n != self.loose.objs.len()) {
+            let t = crate::now_us();
             let mut known: HashMap<u32, bool> = HashMap::new();
             let list: Vec<usize> = (0..self.loose.objs.len())
                 .filter(|&k| {
@@ -13671,11 +13689,7 @@ impl World {
                 })
                 .collect();
             self.dest_by_ref = list.iter().map(|&k| (self.loose.objs[k].form_id, k)).collect();
-            if self.dest_models.is_empty() {
-                let text = std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("destroyed.txt")).unwrap_or_default();
-                self.dest_models = text.lines().filter_map(|l| l.rsplit_once(' ')).map(|(p, m)| (p.to_string(), m.to_string())).collect();
-            }
-            crate::info!("Destructibles: {} loose objects can be destroyed, {} hulk models", list.len(), self.dest_models.len());
+            crate::info!("Destructibles: {} of {} loose objects can be destroyed ({} bases looked at in {} us)", list.len(), self.loose.objs.len(), known.len(), crate::now_us() - t);
             self.dest_refs = Some((self.loose.objs.len(), list));
             self.sync_hulks();
         }

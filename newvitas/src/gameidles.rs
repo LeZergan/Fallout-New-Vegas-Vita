@@ -97,6 +97,8 @@ pub struct IdleDriver {
     /// The crucifixes (furniture whose Editor ID names one) and the hanging loop played on
     /// them (`DynamicIdle_NVCrucifiedIdle`), read once.
     cross: Option<(HashSet<FormId>, Option<FormId>)>,
+    /// The crucifix bases being found on a worker ([`crosses`]).
+    cross_ahead: Option<std::sync::Arc<std::sync::Mutex<Option<(HashSet<FormId>, Option<FormId>)>>>>,
     /// The idle the player's own activation plays (`activation`).
     player_run: Option<Run>,
     /// Idles the rules asked of the player, for the player's body (`play_player`).
@@ -149,6 +151,7 @@ impl IdleDriver {
             fidgets: 0,
             collection_idles: 0,
             cross: None,
+            cross_ahead: None,
             player_run: None,
             player_asked: Vec::new(),
         }
@@ -300,6 +303,29 @@ impl IdleDriver {
     #[allow(clippy::too_many_arguments)]
     fn background(&mut self, g: &mut fnv_game::Game<'static>, actors: &mut nvv_render::actors::ActorSet, talking: &HashSet<FormId>, place: nvv_cooked::interiors::Place, eye: glam::Vec3, dt: f32, log: &mut Vec<String>) {
         use nvv_render::actors::Clip;
+        // The crucifix bases, found once on a worker: every editor ID looked at, on the main
+        // thread the first frame after a load held `idles` 118 ms on the Vita (device run3,
+        // reports/local/lead-1221/run3.txt 51.738 s). Background life starts once they are in.
+        if self.cross.is_none() {
+            let data: &'static fnv_game::GameData = g.data;
+            let slot = self.cross_ahead.get_or_insert_with(|| {
+                let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let out = slot.clone();
+                crate::jobs::spawn(move || {
+                    let c = crosses(data);
+                    *out.lock().unwrap_or_else(|p| p.into_inner()) = Some(c);
+                });
+                slot
+            });
+            let done = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+            match done {
+                Some(c) => {
+                    self.cross = Some(c);
+                    self.cross_ahead = None;
+                }
+                None => return,
+            }
+        }
         self.life_in -= dt;
         if self.life_in <= 0.0 {
             self.life_in = LIFE_EVERY;
@@ -325,10 +351,7 @@ impl IdleDriver {
             // whenever nothing else plays; the package's own idles (giving up, a fidget)
             // take turns with it. Without it the crucified stood on the ground between
             // those (device log 2026-12-01: only `specialidle_nvcrucified*` one-shots).
-            let (cross_bases, hang_idle) = self.cross.get_or_insert_with(|| {
-                let bases = g.data.edids.iter().filter(|(k, _)| k.contains("crucifix")).map(|(_, v)| *v).collect();
-                (bases, g.data.by_edid("DynamicIdle_NVCrucifiedIdle"))
-            });
+            let (cross_bases, hang_idle) = self.cross.get_or_insert_with(|| crosses(g.data));
             let hang = *hang_idle;
             let on_furniture_cross = g.furniture_use(id).and_then(|u| g.world.placed.get(u.reference)).is_some_and(|r| cross_bases.contains(&r.base));
             // (Or its package's idles are the crucified's own.)
@@ -511,6 +534,12 @@ impl IdleDriver {
         g.set_idle_playing(actor, Some(idle));
         Some(line)
     }
+}
+
+/// The bases whose editor ID names a crucifix, and the crucified's hanging loop (any thread).
+fn crosses(data: &fnv_game::GameData) -> (HashSet<FormId>, Option<FormId>) {
+    let bases = data.edids.iter().filter(|(k, _)| k.contains("crucifix")).map(|(_, v)| *v).collect();
+    (bases, data.by_edid("DynamicIdle_NVCrucifiedIdle"))
 }
 
 /// Whether a conversation's line (or a turn to listen) may start a talking gesture on an

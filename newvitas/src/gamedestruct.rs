@@ -66,3 +66,20 @@ impl GameLayer {
         std::mem::take(&mut g.destruction_changes).into_iter().map(|(r, c)| (r.0, c.into())).collect()
     }
 }
+
+/// The hulk models (`actors/destroyed.txt`: each line a damaged model's path as the record
+/// names it, a space, the cooked model drawn for it).
+pub fn parse_hulks(text: &str) -> std::collections::HashMap<String, String> {
+    text.lines().filter_map(|l| l.rsplit_once(' ')).map(|(p, m)| (p.to_string(), m.to_string())).collect()
+}
+
+#[cfg(test)]
+mod hulk_tests {
+    #[test]
+    fn hulk_lines_split_at_their_last_space() {
+        let m = super::parse_hulks("vehicles\\car wreck01.nif aa.nvm\nbad\nx\\y.nif bb.nvm\n");
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["vehicles\\car wreck01.nif"], "aa.nvm");
+        assert_eq!(m["x\\y.nif"], "bb.nvm");
+    }
+}
