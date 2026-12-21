@@ -880,7 +880,7 @@ pub struct World {
     /// the game came from (its NVForever game is read from it), seconds played, the pause
     /// menu, and a save to go into at once (the app started again to load it).
     slots: Vec<nvv_game::saves::Slot>,
-    pending_slot: Option<nvv_game::saves::Slot>,
+    pending_game: Option<PathBuf>,
     played: f32,
     pause: Option<Pause>,
     resume_at: Option<usize>,
@@ -905,6 +905,7 @@ pub struct World {
     /// Where the player last was outside (an interior's save comes back out near it).
     outside: Vec3,
     autosaves: nvv_game::saves::AutoSaves,
+    save_job: nvv_game::saves::PendingWrite,
     footsteps: nvv_game::footsteps::Footsteps,
     breath: fnv_game::breath::Breath,
     /// The breath left, 0 to 1, for the HUD's meter (`nvv_game::breathmeter`).
@@ -2097,7 +2098,7 @@ pub fn load() -> Option<World> {
         import_wanted: None,
         pending_save: None,
         slots: Vec::new(),
-        pending_slot: None,
+        pending_game: None,
         played: 0.0,
         pause: None,
         resume_at: None,
@@ -2137,6 +2138,7 @@ pub fn load() -> Option<World> {
         speed: 0.0,
         outside: Vec3::new(cx, cy, ground),
         autosaves: Default::default(),
+        save_job: Default::default(),
         footsteps: Default::default(),
         breath: fnv_game::breath::Breath { left: 0.0, under: false },
         breath_share: 1.0,
@@ -2663,13 +2665,24 @@ impl World {
             if let Some(l) = self.game.frame(false, false) {
                 crate::info!("{l}");
             }
-            let save = self.pending_slot.as_ref().map(|s| s.game_file());
             // The start waits until a loading screen is on the screen (at most 45 frames).
             let shown = self.loading_frames > 0 || self.begin_wait >= 45;
             if self.game.ready() {
                 self.begin_wait += 1;
             }
-            let began = if shown { self.game.begin(if cont { save.as_deref() } else { None }) } else { None };
+            let save = if cont { self.pending_game.as_deref() } else { None };
+            let began = if shown { self.game.begin(save) } else { Ok(None) };
+            let began = match began {
+                Ok(line) => line,
+                Err(e) => {
+                    // The world has already been applied. Discard this session
+                    // before any frame can save a mixed world and quest state.
+                    crate::error!("Load failed: {e}. Returning to the main menu.");
+                    self.game_choice = None;
+                    self.relaunch(None);
+                    return FrameInfo { draws: 0, triangles: 0 };
+                }
+            };
             if let Some(l) = began {
                 crate::info!("{l}");
                 self.settings_applied = false;
@@ -11063,10 +11076,6 @@ impl World {
         let _ = (name, health, ap, ap_left, max_ap, rounds_left);
     }
 
-    pub fn in_menu(&self) -> bool {
-        self.menu.is_some()
-    }
-
     #[cfg(feature = "devscript")]
     pub fn dev_menu_ready(&self) -> bool {
         self.menu.is_some() && (self.game.running() || self.game.ready())
@@ -15209,6 +15218,7 @@ impl World {
             crate::info!("Player died ({} kills so far)", self.combat.kills);
         }
         if self.death_clock.is_some_and(|t| t >= self.death_shot.reload) {
+            self.finish_save();
             // As the original: the last save is loaded.
             if let Some(s) = nvv_game::saves::list(&saves_root()).into_iter().next() {
                 crate::info!("Player died: loading {} ({})", s.meta.kind.label(), s.meta.place);
@@ -15373,9 +15383,9 @@ impl World {
         // The pause menu's chosen save (the load page's, or the save page's under NEW SAVE;
         // on NEW SAVE what it will be), worked out before the interface is borrowed.
         let pause_details: Vec<String> = match self.pause.as_ref() {
-            Some(Pause { save: Some((slots, sel)), .. }) => match sel.checked_sub(1).and_then(|k| slots.get(k)) {
+            Some(Pause { save: Some((slots, sel)), next_save, .. }) => match sel.checked_sub(1).and_then(|k| slots.get(k)) {
                 Some(s) => self.save_info(s).details,
-                None => vec![self.phrase(&format!("{{Save}} {}", nvv_game::saves::next_number(&saves_root()))), self.place_label(self.here())],
+                None => vec![self.phrase(&format!("{{Save}} {}", next_save)), self.place_label(self.here())],
             },
             Some(p) => p.load.as_ref().and_then(|(slots, sel)| slots.get(*sel)).map(|s| self.save_info(s).details).unwrap_or_default(),
             None => Vec::new(),
@@ -16061,6 +16071,20 @@ impl World {
     /// Goes into save `i` of the list (the newest is 0): its world now, its NVForever game
     /// once that is read.
     fn take_save(&mut self, i: usize) {
+        let slot = self.slots.get(i).cloned();
+        let sv = match (&slot, self.pending_save.take()) {
+            // The one the world loaded around at boot.
+            (_, Some(sv)) if i == self.resume_at.unwrap_or(0) => Some(sv),
+            (Some(s), _) => nvv_game::save::SaveGame::read(&s.save_file()),
+            (None, _) => None,
+        };
+        let Some((s, sv, game)) = slot.zip(sv).and_then(|(s, sv)| {
+            s.checked_game_file().ok().map(|game| (s, sv, game))
+        }) else {
+            crate::error!("Load failed: save missing, changed or unreadable");
+            self.open_menu();
+            return;
+        };
         self.menu = None;
         self.game_choice = Some(true);
         // A save gone into at boot (`resume.txt`, after a load from the pause menu) skips the
@@ -16070,27 +16094,18 @@ impl World {
             self.game = crate::gamelayer::GameLayer::start(Path::new(config::cooked_dir()));
             crate::gamecombat::start_loading(Path::new(config::cooked_dir()));
         }
-        let slot = self.slots.get(i).cloned();
-        let sv = match (&slot, self.pending_save.take()) {
-            // The one the world loaded around at boot.
-            (_, Some(sv)) if i == self.resume_at.unwrap_or(0) => Some(sv),
-            (Some(s), _) => nvv_game::save::SaveGame::read(&s.save_file()),
-            (None, _) => None,
-        };
-        if let Some(s) = &slot {
-            self.played = s.meta.played;
-            crate::info!("Load: {} ({}, level {}, {})", s.meta.kind.label(), s.meta.name, s.meta.level, s.dir.display());
-        }
-        self.pending_slot = slot;
-        if let Some(sv) = sv {
-            self.restore(&sv);
-        }
+        self.played = s.meta.played;
+        crate::info!("Load: {} ({}, level {}, {})", s.meta.kind.label(), s.meta.name, s.meta.level, s.dir.display());
+        self.pending_game = game;
+        self.restore(&sv);
     }
 
     /// Writes the game into save slot `kind` (`nvv_game::saves`): New Vitas's save and
     /// NVForever's game together, on a worker when `background`. Not while dead (the game
     /// would come back dead).
-    pub fn write_slot(&self, kind: nvv_game::saves::Kind, background: bool) -> bool {
+    fn write_slot(&mut self, kind: nvv_game::saves::Kind, background: bool, create_only: bool) -> bool {
+        if background && self.save_job.busy() { return false; }
+        if !background { self.finish_save(); }
         // Never among the slides: the save from before the end stays the one to go on from.
         let cell = self.inside.as_ref().map(|i| i.0);
         if cell.and_then(|c| self.interiors.as_ref()?.interior(c)).is_some_and(|i| slide_room(&i.name)) {
@@ -16116,8 +16131,12 @@ impl World {
             written: nvv_game::saves::now_secs(),
         };
         crate::info!("Save: on the frame {:.1} ms (world {:.1}, NVForever's game {:.1})", (crate::now_us() - t0) as f32 / 1000.0, (t1 - t0) as f32 / 1000.0, (t2 - t1) as f32 / 1000.0);
+        let root = saves_root();
+        #[cfg(feature = "devscript")]
+        let root = if crate::devscript::BENCH_SAVES.load(std::sync::atomic::Ordering::Relaxed) {
+            Path::new(config::play_data_dir()).join("bench-saves")
+        } else { root };
         let job = move || {
-            let _one = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let t = std::time::Instant::now();
             // Written here, not on the frame (14.6 ms on the Vita, run20).
             let text = sv.to_text();
@@ -16125,32 +16144,30 @@ impl World {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     crate::warn!("Save {} failed encoding game: {e}", meta.kind.label());
-                    return;
+                    return false;
                 }
             };
             drop(game);
             let files = [("save.txt", text.as_bytes()), ("nvf.json", json.as_slice())];
-            let root = saves_root();
-            #[cfg(feature = "devscript")]
-            let root = if crate::devscript::BENCH_SAVES.load(std::sync::atomic::Ordering::Relaxed) {
-                Path::new(config::play_data_dir()).join("bench-saves")
-            } else { root };
-            match nvv_game::saves::write(&root, &meta, &files) {
+            let write = if create_only { nvv_game::saves::create } else { nvv_game::saves::write };
+            let result = write(&root, &meta, &files);
+            match &result {
                 Ok(dir) => crate::info!("Saved: {} ({}, {}) in {:.0} ms ({:.0} KiB of NVForever's game) -> {}", meta.kind.label(), meta.place, meta.hour_text(), t.elapsed().as_secs_f32() * 1000.0, json.len() as f32 / 1024.0, dir.display()),
                 Err(e) => crate::warn!("Save {} failed: {e}", meta.kind.label()),
             }
+            result.is_ok()
         };
         if background {
-            spawn_job(Box::new(job));
+            self.save_job.start(kind, job, spawn_job)
         } else {
-            job();
+            job()
         }
-        true
     }
 
-    /// Saves now on this thread (on the way out): the autosave.
-    pub fn save_now(&self) {
-        self.write_slot(nvv_game::saves::Kind::Auto, false);
+    fn finish_save(&mut self) {
+        if let Some((kind, false)) = self.save_job.wait() {
+            crate::warn!("Save {} failed before transition", kind.label());
+        }
     }
 
     /// Save after travel, rest or waiting, and optionally every minute.
@@ -16160,8 +16177,12 @@ impl World {
         let allowed = self.talk.is_none() && self.live.is_none() && self.walking && self.combat.dead_for.is_none()
             && self.travel_loading.is_none() && self.opening_wait.is_none()
             && !self.inside.as_ref().is_some_and(|room| !room.3) && !self.waiting_for_saved_game();
-        if self.autosaves.tick(dt, self.settings.save_every_minute, allowed) {
-            self.write_slot(nvv_game::saves::Kind::Auto, true);
+        // fallout/misc/saveload/bgssaveloadmanager.cpp ProcessQueuedSaveLoad
+        // @fnv 0x00851d90 defers queued work during the save/load interface.
+        let ready = allowed && self.pause.is_none() && !self.save_job.busy();
+        if self.autosaves.tick(dt, self.settings.save_every_minute, ready)
+            && !self.write_slot(nvv_game::saves::Kind::Auto, true, false) {
+            self.autosaves.queue();
         }
     }
 
@@ -16195,6 +16216,7 @@ impl World {
     }
 
     fn relaunch(&mut self, slot: Option<&Path>) {
+        self.finish_save();
         let marker = Path::new(config::play_data_dir()).join("resume.txt");
         match slot.and_then(|d| d.file_name()).and_then(|f| f.to_str()) {
             Some(name) => {
@@ -16209,8 +16231,6 @@ impl World {
                 crate::info!("Main menu: starting again");
             }
         }
-        // The saves under way finish first.
-        drop(SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner()));
         crate::log::shutdown();
         #[cfg(target_os = "vita")]
         unsafe {
@@ -16312,15 +16332,32 @@ impl World {
     /// main menu), QUIT (the autosave, then out). Returns the buttons left.
     fn pause_frame(&mut self, pressed: u32, touch: Option<(f32, f32)>) -> u32 {
         use nvv_game::mainmenu::UNIT as K;
+        if let Some((kind, ok)) = self.save_job.poll() {
+            if let Some(p) = self.pause.as_mut() {
+                p.msg = match (kind, ok) {
+                    (_, false) => "Save failed.".into(),
+                    (nvv_game::saves::Kind::Manual(_), true) => "Save successful.".into(),
+                    _ => String::new(),
+                };
+            } else if !ok {
+                crate::warn!("Save {} did not complete", kind.label());
+            }
+        }
         if self.pause.is_none() {
             let free = self.casino.is_none() && self.caravan.is_none() && self.repair_svc.is_none() && self.act_menu.is_none() && self.wheel.is_none() && self.chargen.is_none() && self.race_menu.is_none() && self.live.is_none() && self.talk.is_none() && self.term.is_none() && self.barter.is_none() && self.looting.is_none() && self.craft.is_none() && self.picking.is_none() && self.level_up.is_none() && self.nv_menu.is_none() && !self.pipboy.open && self.vats.mode == nvv_game::vats::Mode::Off && self.combat.dead_for.is_none();
             if free && pressed & SCE_CTRL_START != 0 {
-                self.pause = Some(Pause { load: None, save: None, ask: None, sel: 0, msg: String::new(), quit: None, settings: None });
+                self.pause = Some(Pause { load: None, save: None, next_save: 1, quit_unsaved: false, ask: None, sel: 0, msg: String::new(), quit: None, settings: None });
                 self.sound.player("menu_ok", 1, 0.6);
                 crate::info!("Pause menu");
                 return 0;
             }
             return pressed;
+        }
+        // Avoid opening a list, deleting a slot or issuing another save
+        // while the first snapshot is queued or being written.
+        if self.save_job.busy() {
+            if let Some(p) = self.pause.as_mut() { p.msg = "Saving...".into(); }
+            return 0;
         }
         let Some(mut p) = self.pause.take() else { return pressed };
         let (item, right) = (48.0 * K, 960.0 - 50.0 * K);
@@ -16354,9 +16391,7 @@ impl World {
                 self.sound.player("menu_ok", 1, 0.6);
                 match ask {
                     Ask::Overwrite(slot) => {
-                        let label = slot.meta.kind.label();
-                        p.msg = if self.write_slot(slot.meta.kind, true) { "Save successful.".to_string() } else { "Cannot save now".into() };
-                        crate::info!("Pause menu: {label} overwritten");
+                        p.msg = if self.write_slot(slot.meta.kind, true, false) { "Saving...".into() } else { "Cannot save now".into() };
                         p.save = None;
                     }
                     Ask::Delete(slot) => {
@@ -16368,6 +16403,7 @@ impl World {
                         // The page again without it.
                         if let Some((slots, sel)) = p.save.as_mut() {
                             *slots = nvv_game::saves::manual(&saves_root());
+                            p.next_save = nvv_game::saves::next_manual(&saves_root(), slots);
                             *sel = (*sel).min(slots.len());
                         }
                         if let Some((slots, sel)) = p.load.as_mut() {
@@ -16425,8 +16461,7 @@ impl World {
                 self.sound.player("menu_cancel", 1, 0.6);
             } else if ok && sel == 0 {
                 self.sound.player("menu_ok", 1, 0.6);
-                let k = nvv_game::saves::next_number(&saves_root());
-                p.msg = if self.write_slot(nvv_game::saves::Kind::Manual(k), true) { "Save successful.".to_string() } else { "Cannot save now".into() };
+                p.msg = if self.write_slot(nvv_game::saves::Kind::Manual(p.next_save), true, true) { "Saving...".into() } else { "Cannot save now".into() };
             } else if ok {
                 self.sound.player("menu_ok", 1, 0.6);
                 p.ask = Some((Ask::Overwrite(slots[sel - 1].clone()), false));
@@ -16525,7 +16560,12 @@ impl World {
                     if yes {
                         self.sound.player("menu_ok", 1, 0.6);
                         crate::info!("Pause menu: quit to the main menu");
-                        self.write_slot(nvv_game::saves::Kind::Auto, false);
+                        if !p.quit_unsaved && !self.write_slot(nvv_game::saves::Kind::Auto, false, false) {
+                            p.quit_unsaved = true;
+                            p.quit = Some(false);
+                            self.pause = Some(p);
+                            return 0;
+                        }
                         self.relaunch(None);
                         return 0;
                     }
@@ -16577,7 +16617,9 @@ impl World {
                                 p.msg = "Cannot save now".into();
                             } else {
                                 p.msg.clear();
-                                p.save = Some((nvv_game::saves::manual(&saves_root()), 0));
+                                let slots = nvv_game::saves::manual(&saves_root());
+                                p.next_save = nvv_game::saves::next_manual(&saves_root(), &slots);
+                                p.save = Some((slots, 0));
                             }
                         }
                         "LOAD" => {
@@ -16588,7 +16630,7 @@ impl World {
                                 p.load = Some((slots, 0));
                             }
                         }
-                        _ => p.quit = Some(false),
+                        _ => { p.quit_unsaved = false; p.quit = Some(false); }
                     }
                 }
                 self.pause = Some(p);
@@ -16647,6 +16689,7 @@ impl World {
         let question = match (&p.ask, p.quit) {
             (Some((Ask::Overwrite(s), yes)), _) => Some((format!("{} ({})", ui.own("Overwrite this game?"), ui.phrase(&s.meta.kind.phrase())), *yes)),
             (Some((Ask::Delete(s), yes)), _) => Some((format!("{} ({})", ui.own("Delete this game?"), ui.phrase(&s.meta.kind.phrase())), *yes)),
+            (None, Some(yes)) if p.quit_unsaved => Some((ui.own("Save failed. Quit anyway?"), yes)),
             (None, Some(yes)) => Some((ui.own("Quit to the main menu?"), yes)),
             _ => None,
         };
@@ -19527,6 +19570,8 @@ pub struct Pause {
     /// The save page: the numbered saves (newest first) under NEW SAVE (row 0), the row
     /// chosen.
     save: Option<(Vec<nvv_game::saves::Slot>, usize)>,
+    next_save: u32,
+    quit_unsaved: bool,
     /// A question over a page (overwrite or delete that save), whether YES is chosen.
     ask: Option<(Ask, bool)>,
     sel: usize,
@@ -19602,9 +19647,6 @@ const PIPBOY_LIGHT_HOLD: f32 = 0.5;
 /// The Pip-Boy's light: radius, colour [observed: FalloutNV.esm LIGH PipboyLight640
 /// 0002923E: radius 768, colour (194, 245, 209), fade 1.2].
 const PIPBOY_LIGHT: (f32, [f32; 3]) = (768.0, [194.0 / 255.0 * 1.2, 245.0 / 255.0 * 1.2, 209.0 / 255.0 * 1.2]);
-
-/// One save written at a time (an autosave and a save made at once wrote one folder twice).
-static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Where the saves are.
 /// V.A.T.S.'s touch targets besides the parts (`vats_hits`): Accept is `usize::MAX`.

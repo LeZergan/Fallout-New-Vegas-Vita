@@ -310,12 +310,9 @@ fn main() {
             }
         }
         let quit = world.as_ref().is_some_and(|w| w.quit_requested());
-        // START is the game's pause menu (`World::pause_frame`); QUIT there ends the run.
+        // A relaunch already drained the pending write. Saving here would
+        // overwrite the autosave when loading a different slot on PC.
         if quit {
-            // Saved only once a game is under way (not from the main menu).
-            if let Some(w) = world.as_ref().filter(|w| !w.in_menu()) {
-                w.save_now();
-            }
             break;
         }
 
