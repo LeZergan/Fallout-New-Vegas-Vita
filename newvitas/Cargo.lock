@@ -1700,6 +1700,7 @@ dependencies = [
 name = "nvv-game"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "fnv-combat",
  "fnv-sim",
  "glam 0.30.10",

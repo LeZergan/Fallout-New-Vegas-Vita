@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+crc32fast = "1"
 glam = "0.30"
 nvv-cooked = { path = "../nvv-cooked" }
 nvv-render = { path = "../nvv-render" }

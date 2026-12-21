@@ -249,7 +249,7 @@ impl GameLayer {
 
     /// None while loading. A failed restore must never enter New Game
     /// on top of the selected slot's already restored world.
-    pub fn begin(&mut self, save: Option<&std::path::Path>) -> Result<Option<String>, String> {
+    pub fn begin(&mut self, save: Option<&nvv_game::saves::Slot>) -> Result<Option<String>, String> {
         let GameLayer::Ready(state, _) = *self else { return Ok(None) };
         let t = crate::now_us();
         // Packages chosen every 10 s for the actors around the player (phase 4: NVForever's AI
@@ -265,7 +265,7 @@ impl GameLayer {
                 markers.entry(world.0).or_default().push((glam::Vec2::new(placed.pos[0], placed.pos[1]), placed.id));
             }
         }
-        if let Some(snap) = save.map(read_game_snapshot).transpose()? {
+        if let Some(snap) = save.map(|s| read_game_snapshot(&s.game_file(), s.game_checksum())).transpose()? {
             // The world as saved (its references, inventories, globals, the player's place),
             // then the game on it: a fresh world lost all of that on every Continue (the
             // clock back at 12:00, the inventory as new; found 2026-11-29 by the save probe).
@@ -868,14 +868,8 @@ fn message_text(g: &fnv_game::Game, message: FormId, event: &str) -> String {
     }
 }
 
-fn read_game_snapshot(path: &std::path::Path) -> Result<fnv_game::game::GameSnapshot, String> {
-    use std::io::Read;
-    // Bound the encoded buffer before decoding on the handheld.
-    const MAX_JSON: u64 = nvv_game::saves::MAX_GAME_BYTES as u64;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).and_then(|f| f.take(MAX_JSON + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("cannot read {} ({e})", path.display()))?;
-    if bytes.len() as u64 > MAX_JSON { return Err("game snapshot exceeds 16 MiB".into()); }
+fn read_game_snapshot(path: &std::path::Path, checksum: Option<u32>) -> Result<fnv_game::game::GameSnapshot, String> {
+    let bytes = nvv_game::saves::read_game_bytes(path, checksum)?;
     serde_json::from_slice(&bytes).map_err(|e| format!("cannot decode {} ({e})", path.display()))
 }
 
@@ -885,9 +879,9 @@ fn broken_game_snapshots_are_load_errors() {
     let dir = std::env::temp_dir().join(format!("nvv_broken_game_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("nvf.json");
-    assert!(read_game_snapshot(&path).is_err());
+    assert!(read_game_snapshot(&path, None).is_err());
     std::fs::write(&path, b"{}").unwrap();
-    assert!(read_game_snapshot(&path).is_err());
+    assert!(read_game_snapshot(&path, None).is_err());
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }

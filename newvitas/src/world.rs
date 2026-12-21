@@ -872,7 +872,7 @@ pub struct World {
     /// import under way on its thread, and what the menu says of it.
     import_files: Vec<PathBuf>,
     import_job: Option<std::sync::mpsc::Receiver<Result<nvv_fos::Imported, String>>>,
-    import_status: Option<String>,
+    menu_status: Option<String>,
     /// An import picked before the game's data was read: started once it is.
     import_wanted: Option<usize>,
     pending_save: Option<nvv_game::save::SaveGame>,
@@ -880,7 +880,7 @@ pub struct World {
     /// the game came from (its NVForever game is read from it), seconds played, the pause
     /// menu, and a save to go into at once (the app started again to load it).
     slots: Vec<nvv_game::saves::Slot>,
-    pending_game: Option<PathBuf>,
+    pending_game: Option<nvv_game::saves::Slot>,
     played: f32,
     pause: Option<Pause>,
     resume_at: Option<usize>,
@@ -1443,7 +1443,7 @@ pub fn load() -> Option<World> {
         crate::info!("Save: L held at boot, new game");
         None
     } else {
-        slots.get(resume_at.unwrap_or(0)).and_then(|s| nvv_game::save::SaveGame::read(&s.save_file()))
+        slots.get(resume_at.unwrap_or(0)).and_then(|s| s.read_world())
     };
     // The first cells load around where the player comes back (outside).
     // An interior's save comes back out near where the player last was in the Mojave; one
@@ -2094,7 +2094,7 @@ pub fn load() -> Option<World> {
         menu: None,
         import_files: Vec::new(),
         import_job: None,
-        import_status: None,
+        menu_status: None,
         import_wanted: None,
         pending_save: None,
         slots: Vec::new(),
@@ -2670,7 +2670,7 @@ impl World {
             if self.game.ready() {
                 self.begin_wait += 1;
             }
-            let save = if cont { self.pending_game.as_deref() } else { None };
+            let save = if cont { self.pending_game.as_ref() } else { None };
             let began = if shown { self.game.begin(save) } else { Ok(None) };
             let began = match began {
                 Ok(line) => line,
@@ -11637,7 +11637,7 @@ impl World {
         }
         let Some(m) = self.menu.as_mut() else { return FrameInfo { draws: 0, triangles: 0 } };
         m.importing = self.import_job.is_some() || self.import_wanted.is_some();
-        m.status = if let Some(s) = &self.import_status {
+        m.status = if let Some(s) = &self.menu_status {
             Some(s.clone())
         } else {
             (!game_ready).then(|| "Loading the game's quests...".to_string())
@@ -11661,7 +11661,7 @@ impl World {
             self.import_wanted = Some(j);
             if self.game.state().is_none() {
                 crate::info!("Import: picked; waiting for the game's data");
-                self.import_status = Some("Waiting for the game's data to import...".into());
+                self.menu_status = Some("Waiting for the game's data to import...".into());
             }
         }
         if let (Some(j), Some(_)) = (self.import_wanted, self.game.state()) {
@@ -11680,7 +11680,7 @@ impl World {
                 }
                 Err(e) => {
                     crate::warn!("Import: {e}");
-                    self.import_status = Some(format!("Not imported: {e}"));
+                    self.menu_status = Some(format!("Not imported: {e}"));
                 }
             }
         }
@@ -16050,7 +16050,7 @@ impl World {
     fn save_info(&self, s: &nvv_game::saves::Slot) -> nvv_game::mainmenu::SaveInfo {
         let m = &s.meta;
         let place = if m.place.is_empty() {
-            nvv_game::save::SaveGame::read(&s.save_file()).map_or(String::new(), |sv| self.place_label(sv.place))
+            s.read_world().map_or(String::new(), |sv| self.place_label(sv.place))
         } else {
             m.place.clone()
         };
@@ -16075,13 +16075,14 @@ impl World {
         let sv = match (&slot, self.pending_save.take()) {
             // The one the world loaded around at boot.
             (_, Some(sv)) if i == self.resume_at.unwrap_or(0) => Some(sv),
-            (Some(s), _) => nvv_game::save::SaveGame::read(&s.save_file()),
+            (Some(s), _) => s.read_world(),
             (None, _) => None,
         };
         let Some((s, sv, game)) = slot.zip(sv).and_then(|(s, sv)| {
             s.checked_game_file().ok().map(|game| (s, sv, game))
         }) else {
             crate::error!("Load failed: save missing, changed or unreadable");
+            self.menu_status = Some("Load failed. Save missing or damaged.".into());
             self.open_menu();
             return;
         };
@@ -16096,14 +16097,14 @@ impl World {
         }
         self.played = s.meta.played;
         crate::info!("Load: {} ({}, level {}, {})", s.meta.kind.label(), s.meta.name, s.meta.level, s.dir.display());
-        self.pending_game = game;
+        self.pending_game = game.map(|_| s);
         self.restore(&sv);
     }
 
     /// Writes the game into save slot `kind` (`nvv_game::saves`): New Vitas's save and
     /// NVForever's game together, on a worker when `background`. Not while dead (the game
     /// would come back dead).
-    fn write_slot(&mut self, kind: nvv_game::saves::Kind, background: bool, create_only: bool) -> bool {
+    fn write_slot(&mut self, kind: nvv_game::saves::Kind, background: bool, selected: Option<nvv_game::saves::Slot>) -> bool {
         if background && self.save_job.busy() { return false; }
         if !background { self.finish_save(); }
         // Never among the slides: the save from before the end stays the one to go on from.
@@ -16149,8 +16150,11 @@ impl World {
             };
             drop(game);
             let files = [("save.txt", text.as_bytes()), ("nvf.json", json.as_slice())];
-            let write = if create_only { nvv_game::saves::create } else { nvv_game::saves::write };
-            let result = write(&root, &meta, &files);
+            let result = match selected {
+                Some(old) => nvv_game::saves::replace(&root, &meta, &files, &old),
+                None if matches!(kind, nvv_game::saves::Kind::Manual(_)) => nvv_game::saves::create(&root, &meta, &files),
+                None => nvv_game::saves::write(&root, &meta, &files),
+            };
             match &result {
                 Ok(dir) => crate::info!("Saved: {} ({}, {}) in {:.0} ms ({:.0} KiB of NVForever's game) -> {}", meta.kind.label(), meta.place, meta.hour_text(), t.elapsed().as_secs_f32() * 1000.0, json.len() as f32 / 1024.0, dir.display()),
                 Err(e) => crate::warn!("Save {} failed: {e}", meta.kind.label()),
@@ -16181,7 +16185,7 @@ impl World {
         // @fnv 0x00851d90 defers queued work during the save/load interface.
         let ready = allowed && self.pause.is_none() && !self.save_job.busy();
         if self.autosaves.tick(dt, self.settings.save_every_minute, ready)
-            && !self.write_slot(nvv_game::saves::Kind::Auto, true, false) {
+            && !self.write_slot(nvv_game::saves::Kind::Auto, true, None) {
             self.autosaves.queue();
         }
     }
@@ -16209,9 +16213,9 @@ impl World {
             Ok(_) => {
                 crate::info!("Import: converting {file}");
                 self.import_job = Some(rx);
-                self.import_status = Some(format!("Importing {file}..."));
+                self.menu_status = Some(format!("Importing {file}..."));
             }
-            Err(e) => self.import_status = Some(format!("Not imported: no thread ({e})")),
+            Err(e) => self.menu_status = Some(format!("Not imported: no thread ({e})")),
         }
     }
 
@@ -16391,7 +16395,7 @@ impl World {
                 self.sound.player("menu_ok", 1, 0.6);
                 match ask {
                     Ask::Overwrite(slot) => {
-                        p.msg = if self.write_slot(slot.meta.kind, true, false) { "Saving...".into() } else { "Cannot save now".into() };
+                        p.msg = if self.write_slot(slot.meta.kind, true, Some(slot)) { "Saving...".into() } else { "Cannot save now".into() };
                         p.save = None;
                     }
                     Ask::Delete(slot) => {
@@ -16461,7 +16465,7 @@ impl World {
                 self.sound.player("menu_cancel", 1, 0.6);
             } else if ok && sel == 0 {
                 self.sound.player("menu_ok", 1, 0.6);
-                p.msg = if self.write_slot(nvv_game::saves::Kind::Manual(p.next_save), true, true) { "Saving...".into() } else { "Cannot save now".into() };
+                p.msg = if self.write_slot(nvv_game::saves::Kind::Manual(p.next_save), true, None) { "Saving...".into() } else { "Cannot save now".into() };
             } else if ok {
                 self.sound.player("menu_ok", 1, 0.6);
                 p.ask = Some((Ask::Overwrite(slots[sel - 1].clone()), false));
@@ -16560,7 +16564,7 @@ impl World {
                     if yes {
                         self.sound.player("menu_ok", 1, 0.6);
                         crate::info!("Pause menu: quit to the main menu");
-                        if !p.quit_unsaved && !self.write_slot(nvv_game::saves::Kind::Auto, false, false) {
+                        if !p.quit_unsaved && !self.write_slot(nvv_game::saves::Kind::Auto, false, None) {
                             p.quit_unsaved = true;
                             p.quit = Some(false);
                             self.pause = Some(p);

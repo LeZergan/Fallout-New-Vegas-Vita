@@ -8,10 +8,12 @@
 //! a save cut short (the battery, a crash) leaves the last good one; a `.tmp` left complete
 //! (its `info.txt` is written last) between the two steps is taken up by [`list`].
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Maximum encoded game snapshot on the handheld, shared by writer and reader.
 pub const MAX_GAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WORLD_BYTES: usize = 16 * 1024 * 1024;
 
 /// A single pending event, like vita/nvv-game/src/save.rs AutoSaves and
 /// fallout/misc/saveload/bgssaveloadmanager.cpp QueueAutosave @fnv 0x00851d30,
@@ -201,6 +203,9 @@ impl PendingWrite {
 pub struct Slot {
     pub dir: PathBuf,
     pub meta: Meta,
+    // Captured at listing so a same-second replacement cannot inherit
+    // the old selection. Legacy slots have lengths only or no header.
+    checksums: Option<[u32; 2]>,
 }
 
 impl Slot {
@@ -209,21 +214,56 @@ impl Slot {
         self.dir.join("save.txt")
     }
 
+    /// Validate the bytes actually parsed, without reading either file
+    /// twice or scanning every slot's payload when the menu opens.
+    pub fn read_world(&self) -> Option<crate::save::SaveGame> {
+        let mut text = String::new();
+        std::fs::File::open(self.save_file()).ok()?.take(MAX_WORLD_BYTES as u64 + 1)
+            .read_to_string(&mut text).ok()?;
+        if text.len() > MAX_WORLD_BYTES
+            || self.checksums.is_some_and(|c| crc32fast::hash(text.as_bytes()) != c[0]) {
+            return None;
+        }
+        crate::save::SaveGame::parse(&text)
+    }
+
+    pub fn game_checksum(&self) -> Option<u32> {
+        self.checksums.map(|c| c[1])
+    }
+
+    fn current(&self) -> Option<bool> {
+        let (m, paired, checksums) = inspect(&self.dir)?;
+        (m.kind == self.meta.kind && m.written == self.meta.written && checksums == self.checksums)
+            .then_some(paired)
+    }
+
     /// Recheck both payloads at selection. Only an intact world-only slot
     /// may start without a game snapshot.
     pub fn checked_game_file(&self) -> std::io::Result<Option<PathBuf>> {
         let _guard = SLOT_IO.lock().unwrap_or_else(|e| e.into_inner());
-        match inspect(&self.dir) {
-            Some((m, paired)) if m.kind == self.meta.kind && m.written == self.meta.written =>
-                Ok(paired.then(|| self.game_file())),
-            _ => Err(std::io::Error::other("save changed or incomplete")),
-        }
+        self.current().map(|paired| paired.then(|| self.game_file()))
+            .ok_or_else(|| std::io::Error::other("save changed or incomplete"))
     }
 
     /// NVForever's game in it.
     pub fn game_file(&self) -> PathBuf {
         self.dir.join("nvf.json")
     }
+}
+
+/// Check the exact buffer passed to the game decoder. Do not reread it
+/// between verification and decoding.
+pub fn read_game_bytes(path: &Path, checksum: Option<u32>) -> Result<Vec<u8>, String> {
+    // Bound the encoded buffer before decoding on the handheld.
+    const MAX_JSON: u64 = MAX_GAME_BYTES as u64;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).and_then(|f| f.take(MAX_JSON + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("cannot read {} ({e})", path.display()))?;
+    if bytes.len() as u64 > MAX_JSON { return Err("game snapshot exceeds 16 MiB".into()); }
+    if checksum.is_some_and(|expected| crc32fast::hash(&bytes) != expected) {
+        return Err(format!("game checksum mismatch in {}", path.display()));
+    }
+    Ok(bytes)
 }
 
 /// Seconds since 1970 now (0 when the clock cannot be read).
@@ -243,11 +283,10 @@ fn canonical(name: &str) -> bool {
 // New metadata starts with both lengths, so a torn file cannot look like
 // legacy metadata. Older slots can be world-only (including migrations).
 fn complete(dir: &Path) -> Option<Meta> {
-    inspect(dir).map(|(meta, _)| meta)
+    inspect(dir).map(|(meta, _, _)| meta)
 }
 
-fn inspect(dir: &Path) -> Option<(Meta, bool)> {
-    use std::io::Read;
+fn inspect(dir: &Path) -> Option<(Meta, bool, Option<[u32; 2]>)> {
     if !std::fs::symlink_metadata(dir).ok()?.is_dir() { return None; }
     let mut text = String::new();
     std::fs::File::open(dir.join("info.txt")).ok()?.take(16385).read_to_string(&mut text).ok()?;
@@ -261,16 +300,52 @@ fn inspect(dir: &Path) -> Option<(Meta, bool)> {
         _ => return None,
     };
     let world = size("save.txt")?;
-    if world == 0 { return None; }
+    if world == 0 || world > MAX_WORLD_BYTES as u64 || game_size.unwrap_or(0) > MAX_GAME_BYTES as u64 {
+        return None;
+    }
+    let mut checksums = None;
     if let Some(first) = text.lines().next()?.strip_prefix("sizes ") {
         let (w, g) = first.split_once(' ')?;
         if w.parse::<u64>().ok()? != world { return None; }
         let game = g.parse::<u64>().ok()?;
         if game_size != (game > 0).then_some(game) { return None; }
+        let second = text.lines().nth(1)?;
+        if let Some(pair) = second.strip_prefix("crc32 ") {
+            let (w, rest) = pair.split_once(' ')?;
+            let (g, m) = rest.split_once(' ')?;
+            let fields = text.splitn(3, '\n').nth(2)?;
+            if w.len() != 8 || g.len() != 8 || m.len() != 8 || !fields.starts_with("kind ")
+                || crc32fast::hash(fields.as_bytes()) != u32::from_str_radix(m, 16).ok()? {
+                return None;
+            }
+            checksums = Some([u32::from_str_radix(w, 16).ok()?, u32::from_str_radix(g, 16).ok()?]);
+        } else if !second.starts_with("kind ") {
+            return None;
+        }
     } else if !text.starts_with("kind ") {
         return None;
     }
-    Some((meta, game_size.is_some()))
+    Some((meta, game_size.is_some(), checksums))
+}
+
+// Only recovery must stream both files before choosing which copy to
+// retire. In particular a torn payload can have the correct final length.
+fn recoverable(dir: &Path, name: &str) -> bool {
+    let Some((meta, paired, checksums)) = inspect(dir) else { return false };
+    if meta.kind.dir_name() != name { return false; }
+    let Some([world, game]) = checksums else { return true };
+    let checksum = |file: &str, limit: usize| -> std::io::Result<u32> {
+        let mut input = std::fs::File::open(dir.join(file))?.take(limit as u64 + 1);
+        let mut hash = crc32fast::Hasher::new();
+        let mut buf = [0; 8192];
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 { return Ok(hash.finalize()); }
+            hash.update(&buf[..n]);
+        }
+    };
+    checksum("save.txt", MAX_WORLD_BYTES).ok() == Some(world)
+        && (!paired || checksum("nvf.json", MAX_GAME_BYTES).ok() == Some(game))
 }
 
 fn recognized(slot: &Path) -> bool {
@@ -318,7 +393,7 @@ fn recover(root: &Path, name: &str) -> std::io::Result<()> {
     let slot = root.join(name);
     let tmp = root.join(format!("{name}.tmp"));
     let previous = root.join(format!("{name}.prev"));
-    let valid = |dir: &Path| complete(dir).is_some_and(|m| m.kind.dir_name() == name);
+    let valid = |dir: &Path| recoverable(dir, name);
     if previous.try_exists()? {
         if !valid(&previous) {
             return Err(std::io::Error::other("unrecognized previous save"));
@@ -377,9 +452,9 @@ pub fn list(root: &Path) -> Vec<Slot> {
         let dir = e.path();
         let n = dir.file_name()?.to_str()?;
         if !canonical(n) || !e.file_type().ok()?.is_dir() { return None; }
-        let meta = complete(&dir)?;
+        let (meta, _, checksums) = inspect(&dir)?;
         if meta.kind.dir_name() != n { return None; }
-        Some(Slot { dir, meta })
+        Some(Slot { dir, meta, checksums })
     }).collect();
     out.sort_by(|a, b| b.meta.written.cmp(&a.meta.written).then_with(|| b.dir.cmp(&a.dir)));
     out
@@ -396,7 +471,7 @@ pub fn manual(root: &Path) -> Vec<Slot> {
 pub fn delete(root: &Path, slot: &Slot) -> std::io::Result<()> {
     let _guard = SLOT_IO.lock().unwrap_or_else(|e| e.into_inner());
     if slot.dir != root.join(slot.meta.kind.dir_name())
-        || !complete(&slot.dir).is_some_and(|m| m.kind == slot.meta.kind && m.written == slot.meta.written) {
+        || slot.current().is_none() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a save slot"));
     }
     std::fs::remove_dir_all(&slot.dir)
@@ -424,15 +499,26 @@ pub fn next_manual(root: &Path, slots: &[Slot]) -> u32 {
 /// Writes a slot: `files` (name, bytes) and then its `info.txt`, into `<slot>.tmp`, put in
 /// place of the slot after. Returns the slot's folder.
 pub fn write(root: &Path, meta: &Meta, files: &[(&str, &[u8])]) -> std::io::Result<PathBuf> {
-    store(root, meta, files, false)
+    store(root, meta, files, Destination::Any)
 }
 
 /// New Save must not replace a slot created or recovered since the menu opened.
 pub fn create(root: &Path, meta: &Meta, files: &[(&str, &[u8])]) -> std::io::Result<PathBuf> {
-    store(root, meta, files, true)
+    store(root, meta, files, Destination::New)
 }
 
-fn store(root: &Path, meta: &Meta, files: &[(&str, &[u8])], create_only: bool) -> std::io::Result<PathBuf> {
+/// The confirmed slot may have changed while waiting for the worker.
+pub fn replace(root: &Path, meta: &Meta, files: &[(&str, &[u8])], expected: &Slot) -> std::io::Result<PathBuf> {
+    store(root, meta, files, Destination::Selected(expected))
+}
+
+enum Destination<'a> {
+    Any,
+    New,
+    Selected(&'a Slot),
+}
+
+fn store(root: &Path, meta: &Meta, files: &[(&str, &[u8])], destination: Destination<'_>) -> std::io::Result<PathBuf> {
     let _guard = SLOT_IO.lock().unwrap_or_else(|e| e.into_inner());
     let name = meta.kind.dir_name();
     let slot = root.join(&name);
@@ -447,20 +533,31 @@ fn store(root: &Path, meta: &Meta, files: &[(&str, &[u8])], create_only: bool) -
             _ => return Err(std::io::Error::other("invalid save payload")),
         }
     }
-    let info = format!("sizes {world} {game}\n{}", meta.to_text());
     if game > MAX_GAME_BYTES {
         return Err(std::io::Error::other("game snapshot exceeds 16 MiB"));
     }
-    if world == 0 || info.len() > 16384 {
+    if world == 0 || world > MAX_WORLD_BYTES {
+        return Err(std::io::Error::other("missing or oversized world snapshot"));
+    }
+    let mut sums = [0u32; 2];
+    for &(file, bytes) in files {
+        sums[usize::from(file == "nvf.json")] = crc32fast::hash(bytes);
+    }
+    let fields = meta.to_text();
+    let info = format!("sizes {world} {game}\ncrc32 {:08x} {:08x} {:08x}\n{fields}",
+        sums[0], sums[1], crc32fast::hash(fields.as_bytes()));
+    if info.len() > 16384 {
         return Err(std::io::Error::other("missing world or excessive save metadata"));
     }
     std::fs::create_dir_all(root)?;
     recover(root, &name)?;
-    if create_only && slot.try_exists()? {
-        return Err(std::io::Error::other("save already exists"));
-    }
-    if slot.try_exists()? && !recognized(&slot) {
-        return Err(std::io::Error::other("unrecognized save directory"));
+    match destination {
+        Destination::New if slot.try_exists()? => return Err(std::io::Error::other("save already exists")),
+        Destination::Selected(old) if slot != old.dir || old.current().is_none() =>
+            return Err(std::io::Error::other("selected save changed")),
+        Destination::Any if slot.try_exists()? && !recognized(&slot) =>
+            return Err(std::io::Error::other("unrecognized save directory")),
+        _ => {}
     }
     // A legacy world-only save must never overwrite a paired save.
     if game == 0 && slot.join("nvf.json").try_exists()? {
@@ -590,7 +687,7 @@ mod tests {
         let other = root.join("save0001");
         std::fs::rename(dir, &other).unwrap();
         assert!(list(&root).is_empty());
-        assert!(delete(&root, &Slot { dir: other, meta: meta(Kind::Manual(1), 1) }).is_err());
+        assert!(delete(&root, &Slot { dir: other, checksums: None, meta: meta(Kind::Manual(1), 1) }).is_err());
     }
 
     #[test]
@@ -721,6 +818,62 @@ mod tests {
     }
 
     #[test]
+    fn same_second_replacement_is_a_different_selection() {
+        let root = tmp_root("same_second");
+        let m = meta(Kind::Quick, 1);
+        let world = b"newvitas save 1\nplace W00000001\npos 1 2 3\n";
+        write(&root, &m, &[("nvf.json", b"[1]"), ("save.txt", world)]).unwrap();
+        let first = list(&root).pop().unwrap();
+        assert!(first.read_world().is_some());
+        write(&root, &m, &[("save.txt", world), ("nvf.json", b"[2]")]).unwrap();
+        assert!(first.checked_game_file().is_err());
+        assert!(delete(&root, &first).is_err());
+        assert!(replace(&root, &m, &[("save.txt", world), ("nvf.json", b"[3]")], &first).is_err());
+        let next = list(&root).pop().unwrap();
+        assert_eq!(read_game_bytes(&next.game_file(), next.game_checksum()).unwrap(), b"[2]");
+        std::fs::write(next.game_file(), b"[1]").unwrap();
+        assert!(read_game_bytes(&next.game_file(), next.game_checksum()).is_err());
+        let changed = b"newvitas save 1\nplace W00000001\npos 9 2 3\n";
+        std::fs::write(next.save_file(), changed).unwrap();
+        assert!(next.read_world().is_none());
+        // A sizes-only save from the previous build still reads.
+        std::fs::write(next.dir.join("info.txt"), format!("sizes {} 3\n{}", changed.len(), m.to_text())).unwrap();
+        let old_format = list(&root).pop().unwrap();
+        assert!(old_format.read_world().is_some());
+        assert_eq!(old_format.game_checksum(), None);
+    }
+
+    #[test]
+    fn same_length_corruption_cannot_replace_the_last_good_pair() {
+        for file in ["save.txt", "nvf.json", "info.txt"] {
+            for promoted in [false, true] {
+                let root = tmp_root(&format!("mixed_{file}_{promoted}"));
+                let old = write(&root, &meta(Kind::Quick, 1), &[("save.txt", b"before"), ("nvf.json", b"[1]")]).unwrap();
+                let new = write(&root.join("prepare"), &meta(Kind::Quick, 2), &[("save.txt", b"after"), ("nvf.json", b"[2]")]).unwrap();
+                let bad: &[u8] = if file == "save.txt" { b"other" } else { b"[1]" };
+                if file == "info.txt" {
+                    let info = std::fs::read_to_string(new.join(file)).unwrap();
+                    assert!(info.contains("written 2"));
+                    std::fs::write(new.join(file), info.replace("written 2", "written 9")).unwrap();
+                } else {
+                    std::fs::write(new.join(file), bad).unwrap();
+                }
+                if promoted {
+                    std::fs::rename(&old, root.join("quick.prev")).unwrap();
+                    std::fs::rename(new, &old).unwrap();
+                } else {
+                    std::fs::rename(new, root.join("quick.tmp")).unwrap();
+                }
+                let slots = list(&root);
+                assert_eq!(slots.len(), 1);
+                assert_eq!(slots[0].meta.written, 1);
+                assert_eq!(std::fs::read(slots[0].save_file()).unwrap(), b"before");
+                assert_eq!(std::fs::read(slots[0].game_file()).unwrap(), b"[1]");
+            }
+        }
+    }
+
+    #[test]
     fn truncated_promoted_game_recovers_the_previous_slot() {
         let root = tmp_root("promoted");
         let slot = write(&root, &meta(Kind::Quick, 10), &[("save.txt", b"before"), ("nvf.json", b"[1]")]).unwrap();
@@ -801,7 +954,7 @@ mod tests {
         delete(&root, &manual(&root)[0]).unwrap();
         assert_eq!(manual(&root).len(), 1);
         assert_eq!(list(&root).len(), 2, "the autosave stays");
-        let outside = Slot { dir: std::env::temp_dir(), meta: meta(Kind::Manual(9), 0) };
+        let outside = Slot { dir: std::env::temp_dir(), checksums: None, meta: meta(Kind::Manual(9), 0) };
         assert!(delete(&root, &outside).is_err(), "only a slot of the saves folder");
         let _ = std::fs::remove_dir_all(&root);
     }
