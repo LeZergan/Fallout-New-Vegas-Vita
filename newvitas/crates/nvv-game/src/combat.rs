@@ -31,6 +31,8 @@ struct Chase {
     /// led there.
     to: Option<Vec3>,
     failed: bool,
+    // A blocked pursuit still owns movement while the body stands idle.
+    blocked: bool,
 }
 
 /// Follow the donor actor_physics.rs movement invariant: resolve static
@@ -341,6 +343,21 @@ fn walk_around(state: &mut ActorState, way: Vec2, dt: f32, speed: f32, slot: usi
         state.rot_z = moved.x.atan2(moved.y);
     }
     moved.length()
+}
+
+// fallout/ai/actor.cpp Actor::UpdateAnimationMovement @fnv 0x008885e0
+// advances idle time when stationary. Use the port's resolved horizontal
+// step to choose the clip, including detours. A paused frame changes neither.
+fn gait_time(s: &mut ActorState, gait: Clip, moved: f32, speed: f32, dt: f32) -> f32 {
+    if dt <= 0.0 {
+        return 0.0;
+    }
+    let clip = if moved > 0.0 { gait } else { Clip::Idle };
+    if s.clip != clip {
+        s.clip = clip;
+        s.anim_t = 0.0;
+    }
+    if moved > 0.0 { (moved / speed).min(dt) } else { dt }
 }
 
 /// The world as a gunman's tactics see it.
@@ -810,7 +827,19 @@ impl Combat {
     /// Actor::GetCombatTarget @fnv 0x008a0360, fallout/ai/actor.cpp.
     /// Drop both sides of the old pairing before the next package update.
     pub fn release_rivals(&mut self, dead: u32, slot: usize) {
-        self.rivals.retain(|&id, (target, _)| id != dead && *target != slot);
+        // fallout/ai/combatcontroller.cpp CombatController::StopCombat
+        // @fnv 0x0097f4d0 clears the old procedures when the target is gone.
+        // Damage can be resolved again before the next animation update.
+        self.rivals.retain(|&id, (target, _)| {
+            if id != dead && *target != slot {
+                return true;
+            }
+            self.npc_blocking.remove(&id);
+            if let Some(striker) = self.strikers.get_mut(&id) {
+                striker.end_block();
+            }
+            false
+        });
     }
 
     /// fallout/ai/actor.cpp Actor::GetShouldAttackActor @fnv 0x008b06d0
@@ -1028,6 +1057,9 @@ impl Combat {
             bodies.push(Some(Body { id: 0x14, feet, radius: nvv_phys::RADIUS, height: nvv_phys::HEIGHT, movable: false }));
         }
         let ground_at = |pos: Vec3| ground(pos.x, pos.y);
+        // Rebuild this frame's guards. Flight, a weapon change or leaving
+        // the near list can otherwise bypass the melee procedure's release.
+        self.npc_blocking.clear();
         let mut tilted_now: Vec<usize> = Vec::new();
         for (slot, &i) in near.iter().enumerate() {
             let form = actors.placed[i].form_id;
@@ -1058,7 +1090,6 @@ impl Combat {
                         actors.overlay.remove(&i);
                         self.weapon_attacks.remove(&form);
                         self.creature_swings.remove(&form);
-                        self.npc_blocking.remove(&form);
                         continue;
                     }
                     self.flinches.remove(&i);
@@ -1106,10 +1137,6 @@ impl Combat {
                 if let Some(b) = &mut bodies[slot] {
                     b.movable = true;
                 }
-                if s.clip != gait {
-                    s.clip = gait;
-                    s.anim_t = 0.0;
-                }
                 // A point a few metres on, away from the player; along the navmesh when
                 // there is a way there, else straight.
                 let away = (s.pos - feet).truncate().normalize_or(glam::Vec2::X);
@@ -1131,7 +1158,8 @@ impl Combat {
                 }
                 let way = (target - s.pos).truncate();
                 let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
-                s.anim_t += (moved / speed).min(dt);
+                let elapsed = gait_time(s, gait, moved, speed, dt);
+                s.anim_t += elapsed;
                 continue;
             }
             // Going for a weapon on the ground: along the navmesh to it, then standing by it.
@@ -1161,10 +1189,6 @@ impl Combat {
                 if let Some(b) = &mut bodies[slot] {
                     b.movable = true;
                 }
-                if s.clip != gait {
-                    s.clip = gait;
-                    s.anim_t = 0.0;
-                }
                 let mut target = goal;
                 if let Some(nav) = nav {
                     let c = self.chases.entry(i).or_default();
@@ -1182,7 +1206,8 @@ impl Combat {
                 }
                 let way = (target - s.pos).truncate();
                 let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
-                s.anim_t += (moved / speed).min(dt);
+                let elapsed = gait_time(s, gait, moved, speed, dt);
+                s.anim_t += elapsed;
                 continue;
             }
             // One fighting another actor (NVForever's combat target): that actor's feet
@@ -1210,7 +1235,8 @@ impl Combat {
                 _ => dist < notice,
             };
             // A gunman standing to aim plays its idle under the aim: it fights too.
-            let fighting = (st.clip != Clip::Idle || self.aim.contains_key(&i)) && (self.chases.contains_key(&i) || self.aim.contains_key(&i) || st.clip == Clip::Attack);
+            let pursuing = self.chases.get(&i).is_some_and(|c| c.blocked || st.clip != Clip::Idle);
+            let fighting = pursuing || self.aim.contains_key(&i) || st.clip == Clip::Attack;
             // Out of its sight (NVForever's detection no longer has the player detected), a
             // fighter keeps to where it saw the player last: a gunman fires there for
             // SUPPRESS seconds (the original's suppressive fire, CombatProcedureAttackRanged::
@@ -1246,6 +1272,7 @@ impl Combat {
                 // gives the actor stays (resetting it each frame froze walkers on their clip's
                 // first frame, 2026-11-28).
                 if st.clip == Clip::Attack || self.chases.contains_key(&i) || self.aim.contains_key(&i) {
+                    self.bitten.retain(|&(actor, _)| actor != i);
                     self.chases.remove(&i);
                     self.aim.remove(&i);
                     self.burst.remove(&i);
@@ -1383,11 +1410,8 @@ impl Combat {
                 let guards = waiting && self.strikers.get(&form).is_some_and(|f| f.blocking());
                 if guards {
                     self.npc_blocking.insert(form);
-                } else {
-                    self.npc_blocking.remove(&form);
-                    if let Some(f) = self.strikers.get_mut(&form) {
-                        f.end_block();
-                    }
+                } else if let Some(f) = self.strikers.get_mut(&form) {
+                    f.end_block();
                 }
                 if waiting {
                     // It holds its weapon ready before its target until then, or its block.
@@ -1444,6 +1468,9 @@ impl Combat {
             let target = ShotBody::new(feet, gun.as_ref().and(rival).map(|(j, _)| actors.movement_body_size(j)));
             let s = &mut actors.states[i];
             let mut anim_dt = dt;
+            if let Some(chase) = self.chases.get_mut(&i) {
+                chase.blocked = false;
+            }
             // Check the gunman's line to the same point used for pitch and spread.
             let band = gun.as_ref().zip(self.tactics.get(&form)).and_then(|(g, f)| g.reach.band(&f.style));
             let fire_from = gun.as_ref().map(|g| match band {
@@ -1666,10 +1693,6 @@ impl Combat {
                     }
                 }
             } else if special.is_some() || strikes.is_some() || (dist > reach && !(s.clip == Clip::Attack && dist <= reach * MOVING_LEEWAY * 1.5)) {
-                if s.clip != gait {
-                    s.clip = gait;
-                    s.anim_t = 0.0;
-                }
                 // The next waypoint of the way to the player (straight at the player without one).
                 let goal = if retreat {
                     s.pos + (s.pos - feet).with_z(0.0).normalize_or(Vec3::Y) * 320.0
@@ -1730,9 +1753,17 @@ impl Combat {
                         }
                     }
                 }
-                anim_dt = (moved / speed).min(dt);
+                anim_dt = gait_time(s, gait, moved, speed, dt);
+                if s.clip == Clip::Idle {
+                    if let Some(chase) = self.chases.get_mut(&i) {
+                        chase.blocked = true;
+                    }
+                }
             } else {
                 if s.clip != Clip::Attack {
+                    // Actor::MeleeAttack, fallout/ai/actor.cpp @fnv 0x00899200:
+                    // a new attack has its own contact, even on cycle zero.
+                    self.bitten.retain(|&(actor, _)| actor != i);
                     s.clip = Clip::Attack;
                     s.anim_t = 0.0;
                 }
@@ -1898,9 +1929,11 @@ mod attack_tests {
         c.apply_npc_damage(22, 2, &mut state, 1.0, 40.0, false);
         assert_eq!((state.health, state.max_health, state.dead), (1.0, 40.0, false));
         assert!(c.fighting(11) && c.fighting(22));
+        c.npc_blocking.extend([11, 22, 33, 44]);
         c.apply_npc_damage(22, 2, &mut state, 0.0, 40.0, true);
         assert!(state.dead && state.health == 0.0);
         assert!(!c.fighting(11) && !c.fighting(22) && !c.fighting(33));
+        assert_eq!(c.npc_blocking, [44].into_iter().collect());
         assert_eq!(c.rivals.get(&44), Some(&(5, Some(100))));
     }
 
@@ -2072,6 +2105,93 @@ mod attack_tests {
         assert_eq!(combat.fleeing.get(&11), Some(&true));
         assert!(!combat.chases.contains_key(&3) && combat.chases.contains_key(&4));
         assert!(combat.begin_flight(10));
+    }
+
+    #[test]
+    #[ignore = "requires NVV_COOKED actors"]
+    fn pursuit_stops_at_a_wall_and_releases_the_pose_after_a_kill() {
+        let root = std::path::PathBuf::from(std::env::var_os("NVV_COOKED").unwrap());
+        let mut a = ActorSet::headless(&root).unwrap();
+        let i = a.placed.iter().position(|p| p.form_id == 0x10588e).unwrap();
+        let j = if i == 0 { 1 } else { 0 };
+        let (dog, foe) = (a.placed[i].form_id, a.placed[j].form_id);
+        let place = a.placed[i].place;
+        a.placed[j].place = place;
+        a.hidden = (0..a.placed.len()).filter(|&k| k != i && k != j).collect();
+        a.states[i].pos = Vec3::ZERO;
+        a.states[j].pos = Vec3::Y * 600.0;
+        let mut c = Combat::new();
+        c.rules_decide = true;
+        c.detect_live = true;
+        c.rivals.insert(dog, (j, None));
+        let nav = NavWorld::new(&root);
+        let tick = |c: &mut Combat, a: &mut ActorSet, open: bool| {
+            let feet = Vec3::X * 800.0;
+            c.update(a, place, feet + Vec3::Z * 110.0, Vec3::Y, feet, None, 0.05,
+                &|_, _| Some(0.0), Some(&nav), &mut |_, _| true, &mut |_, _| open)
+        };
+        tick(&mut c, &mut a, true);
+        let at = a.states[i].pos;
+        assert!(at.y > 0.0);
+        tick(&mut c, &mut a, false);
+        assert_eq!(a.states[i].pos, at);
+        assert_eq!(a.states[i].clip, Clip::Idle);
+        let t = a.states[i].anim_t;
+        tick(&mut c, &mut a, false);
+        assert!(a.states[i].anim_t > t && c.fighting(dog));
+        assert!(c.chases[&i].blocked);
+        tick(&mut c, &mut a, true);
+        assert_eq!(a.states[i].clip, Clip::Run);
+        assert!(a.states[i].pos.y > at.y);
+        assert!(!c.chases[&i].blocked);
+
+        a.states[j].pos = a.states[i].pos + Vec3::Y * 100.0;
+        for _ in 0..40 {
+            if !tick(&mut c, &mut a, true).npc_hits.is_empty() { break; }
+        }
+        assert!(c.bitten.iter().any(|&(actor, _)| actor == i));
+        c.apply_npc_damage(foe, j, &mut a.states[j], 0.0, 20.0, true);
+        tick(&mut c, &mut a, true);
+        assert_eq!(a.states[i].clip, Clip::Idle);
+        assert!(!a.whole(i) && !a.overlay.contains_key(&i));
+        assert!(!c.bitten.iter().any(|&(actor, _)| actor == i));
+
+        // Repeat with the rig's keyed strike instead of the legacy bite.
+        c.creature_catalogue = Catalogue::load(&root);
+        assert!(c.creature_catalogue.rigs.contains_key(&a.placed[i].skeleton));
+        c.natural_attacks.insert(dog, NaturalAttack { damage: 10.0, reach: 140.0, power_chance: 0.25 });
+        a.states[j].dead = false;
+        a.states[j].health = 10.0;
+        a.states[j].pos = a.states[i].pos + Vec3::Y * 100.0;
+        c.rivals.insert(dog, (j, None));
+        let contact = (0..40).find_map(|_| tick(&mut c, &mut a, true).npc_hits.into_iter().next()).unwrap();
+        assert_eq!((contact.attacker, contact.target), (i, j));
+        assert!(a.whole(i));
+        c.apply_npc_damage(foe, j, &mut a.states[j], 0.0, 10.0, true);
+        for _ in 0..3 {
+            assert!(tick(&mut c, &mut a, true).npc_hits.is_empty());
+            assert!(!a.whole(i) && !a.overlay.contains_key(&i));
+            assert_eq!(a.states[i].clip, Clip::Idle);
+        }
+        assert!(a.states[i].anim_t > 0.1);
+        assert!(!c.creature_swings.contains_key(&dog));
+        assert!(!c.chases.contains_key(&i));
+    }
+
+
+    #[test]
+    fn stopped_gait_ticks_idle_and_pause_preserves_the_pose() {
+        let mut s = ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 20.0, max_health: 20.0,
+            clip: Clip::Walk, anim_t: 0.25, dead: false, fall: 0.0 };
+        assert_eq!(gait_time(&mut s, Clip::Walk, 0.0, 100.0, 0.0), 0.0);
+        assert_eq!((s.clip, s.anim_t), (Clip::Walk, 0.25));
+        assert_eq!(gait_time(&mut s, Clip::Walk, 0.0, 100.0, 0.1), 0.1);
+        assert_eq!((s.clip, s.anim_t), (Clip::Idle, 0.0));
+        s.anim_t = 0.5;
+        assert_eq!(gait_time(&mut s, Clip::Walk, 0.0, 100.0, 0.1), 0.1);
+        assert_eq!(s.anim_t, 0.5);
+        assert_eq!(gait_time(&mut s, Clip::Walk, 5.0, 100.0, 0.1), 0.05);
+        assert_eq!((s.clip, s.anim_t), (Clip::Walk, 0.0));
     }
 
     #[test]
