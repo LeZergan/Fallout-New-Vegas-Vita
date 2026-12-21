@@ -93,11 +93,12 @@ impl FightScan {
 // equally urgent threats, even when the nearest never clears cover.
 fn order_threats(candidates: &mut [(u8, f32, &Seen)], turn: usize) {
     // Start with the nearest. On later visits use stable IDs within
-    // urgent groups so crossing paths cannot cancel the rotation.
+    // each group so crossing paths cannot cancel the rotation. opponent()
+    // rotates idle candidates itself, so only rotate urgent groups here.
     candidates.sort_unstable_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| {
-                if turn > 0 && matches!(a.0, 1 | 2) {
+                if turn > 0 && a.0 != 0 {
                     a.2.id.cmp(&b.2.id)
                 } else {
                     a.1.total_cmp(&b.1).then(a.2.id.cmp(&b.2.id))
@@ -419,6 +420,23 @@ mod tests {
         let mut locked = [(0, 40., &people[2]), (1, 10., &people[0]), (1, 20., &people[1])];
         order_threats(&mut locked, 1);
         assert_eq!(locked[0].2.id, 3);
+    }
+
+    #[test]
+    fn crossing_idle_opponents_cannot_keep_the_clear_target_out_of_sight() {
+        let people = [actor(1), actor(2)];
+        let mut rays = Vec::new();
+        for turn in 0..4 {
+            // Actor 1 is behind cover. Neither has a combat target yet.
+            let mut candidates = [
+                (3, 10., &people[0]),
+                (3, if turn % 2 == 0 { 20. } else { 5. }, &people[1]),
+            ];
+            order_threats(&mut candidates, turn);
+            let pick = nvv_game::combat::opponent(&candidates, turn, |p| p.0 < 3, |_| true).unwrap();
+            rays.push(pick.2.id);
+        }
+        assert_eq!(rays, [1, 2, 1, 2]);
     }
 
     #[test]

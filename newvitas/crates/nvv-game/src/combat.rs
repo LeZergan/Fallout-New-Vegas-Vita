@@ -278,6 +278,15 @@ impl ShotBody {
     }
 }
 
+// fnv_combat::spread::spread_dir requires two [0,1) samples. Split
+// one draw evenly so we retain the combat RNG sequence. A 12-bit angle
+// divided by 10009 previously left both lower quadrants unreachable.
+// Cf. fallout/ai/combat/projectile.cpp ContinuousBeamProjectile::UpdateProjectile
+// @fnv 0x009ab390 for full-circle azimuth. Keep the existing NPC cone law.
+fn spread_sample(word: u32) -> (f32, f32) {
+    ((word & 0xffff) as f32 / 65536.0, (word >> 16) as f32 / 65536.0)
+}
+
 /// Whether a shot from `muzzle` aimed at the chest of a body standing at `feet`, sent
 /// within a cone of `cone_deg` (half-angle) by the uniform numbers `u1`, `u2`, passes
 /// through that body.
@@ -1667,7 +1676,7 @@ impl Combat {
                     let hit = lost_for.is_none()
                         && match self.cones.get(&form).copied() {
                             Some(cone) => {
-                                let (u1, u2) = ((self.rng % 10_007) as f32 / 10_007.0, ((self.rng >> 20) % 10_009) as f32 / 10_009.0);
+                                let (u1, u2) = spread_sample(self.rng);
                                 struck = shot_point(muzzle, target, cone, u1, u2, sight);
                                 struck.is_some()
                             }
@@ -2008,6 +2017,21 @@ mod attack_tests {
         assert!(narrow_gap(muzzle, small.aim()));
         assert!(shot_point(muzzle, small, 1.0, 0.75, 0.25, &mut |_, _| true).is_some());
         assert!(shot_point(muzzle, small, 1.0, 0.75, 0.25, &mut narrow_gap).is_none());
+    }
+
+    #[test]
+    fn npc_spread_covers_both_axes_without_an_extra_random_draw() {
+        let mut quadrants = [0; 4];
+        for high in 0..=u16::MAX {
+            let (r, a) = spread_sample((u32::from(high) << 16) | 0x8000);
+            assert!((0.0..1.0).contains(&r) && (0.0..1.0).contains(&a));
+            let [x, _, z] = fnv_combat::spread::spread_dir([0.0, 1.0, 0.0], 10.0, r, a);
+            quadrants[usize::from(x < 0.0) + 2 * usize::from(z < 0.0)] += 1;
+        }
+        assert!(quadrants.iter().all(|n| (16383..=16385).contains(n)), "{quadrants:?}");
+        assert_eq!(spread_sample(0), (0.0, 0.0));
+        let (r, a) = spread_sample(u32::MAX);
+        assert!(r > 0.999 && a > 0.999);
     }
 
     #[test]
