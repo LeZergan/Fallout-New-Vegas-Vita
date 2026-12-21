@@ -528,7 +528,9 @@ pub fn weapon_reach(cd: &CombatData, weapon: u32) -> nvv_game::tactics::Reach {
 /// `forward`: its skeleton's forward length and its target's (the player's), at scale 1.
 pub fn natural_attack(g: &Game, r: u32, folder: Option<&str>, scale: f32, forward: Option<(f32, f32)>) -> Option<nvv_game::creature_attacks::NaturalAttack> {
     let (damage, reach) = g.creature_attack(FormId(r))?;
-    let power_chance = g.combat_style(FormId(r)).map(|s| s.power_attack_chance).filter(|c| *c > 0.0).unwrap_or(25.0) / 100.0;
+    // The combat style's Power Attack Chance as authored: a style that sets 0 never power
+    // attacks (it became 25). 25 only without any style.
+    let power_chance = g.combat_style(FormId(r)).map_or(25.0, |s| s.power_attack_chance) / 100.0;
     // The original measures melee reach between the two bodies' fronts: it strikes when
     // the distance less both forward lengths (GetDistanceBetweenFacingActors @fnv
     // 0x009a64d0, GetAttackerTargetExtentSum @fnv 0x009a6770) is within its reach, an

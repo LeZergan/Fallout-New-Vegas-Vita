@@ -239,6 +239,13 @@ impl GameLayer {
         crate::hitrules::semi_auto_delay_mult(g, r)
     }
 
+    /// How far actor `r` flees from the player before it cowers: the game's flee distance
+    /// for an interior or the exterior [NVForever `fnv_ai::goal::flee_distance`].
+    pub fn flee_distance(&self, r: u32) -> f32 {
+        let GameLayer::Running(g, ..) = self else { return nvv_game::combat::FLEE_DISTANCE };
+        fnv_ai::goal::flee_distance(g, FormId(r))
+    }
+
     /// How actor `r`'s combat style keeps its range and uses cover.
     pub fn combat_tactics(&self, r: u32) -> nvv_game::tactics::Style {
         let GameLayer::Running(g, ..) = self else { return Default::default() };

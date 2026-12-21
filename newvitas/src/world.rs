@@ -17204,6 +17204,8 @@ impl World {
             };
             if flees {
                 if self.combat.begin_flight(r) {
+                    let away = self.game.flee_distance(r);
+                    self.combat.flee_distance.insert(r, away);
                     self.combat.arms.hostile.remove(&r);
                     self.combat.peaceful.insert(r);
                     // As with fighters, npc_ai hands back the latest feet while

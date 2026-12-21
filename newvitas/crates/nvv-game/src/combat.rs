@@ -436,9 +436,12 @@ pub const PLAYER_HEALTH: f32 = 100.0;
 /// A dead actor takes this long to fall over.
 const FALL_TIME: f32 = 0.6;
 /// A fleeing actor runs until it is this far from the player, then cowers; it runs again
-/// when the player comes within half of it [hypothesis: NVForever `fnv_ai::goal::flee_distance`
-/// gives the game's own distance; this stands in for it while the fight is New Vitas's].
-pub const FLEE_DISTANCE: f32 = 1800.0;
+/// when the player comes within half of it [hypothesis: the half]. The distance is the
+/// game's own, set per actor in [`Combat::flee_distance`] when it starts to flee
+/// (fFleeDistanceExterior / fFleeDistanceInterior, CombatFormulas @fnv 0x00f61d40 /
+/// 0x00f61d70, by NVForever `fnv_ai::goal::flee_distance`); this is that function's
+/// standard distance, for an actor without one.
+pub const FLEE_DISTANCE: f32 = 2048.0;
 
 /// How near a weapon on the ground an actor going for it stands to pick it up, units
 /// [NVForever `fnv_ai::rearm::ARRIVE_WITHIN` is 160 beyond the navmesh; here the item is
@@ -569,6 +572,9 @@ pub struct Combat {
     /// Each fighter's combat style's Semi-Auto Firing Delay multipliers (min, max), by
     /// reference (set when it takes up the fight; (1, 1) without).
     pub delay_mult: HashMap<u32, (f32, f32)>,
+    /// How far each fleeing actor runs from the player before it cowers (the game's flee
+    /// distance for where it is), by reference; [`FLEE_DISTANCE`] without.
+    pub flee_distance: HashMap<u32, f32>,
     /// Seconds since each gunman's last shot (its attack clip shows for a moment).
     since_shot: HashMap<usize, f32>,
     magazines: HashMap<usize, Magazine>,
@@ -752,7 +758,7 @@ impl Combat {
     }
 
     pub fn new() -> Combat {
-        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), player_fights: Default::default(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), rules_decide: false, tilted: HashMap::new(), flinches: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), since_shot: HashMap::new(), magazines: HashMap::new(), magazine_defs: HashMap::new(), reload_tuning: None, weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
+        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), player_fights: Default::default(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), rules_decide: false, tilted: HashMap::new(), flinches: HashMap::new(), player_attacking: false, player_blocking: false, stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), flee_distance: HashMap::new(), since_shot: HashMap::new(), magazines: HashMap::new(), magazine_defs: HashMap::new(), reload_tuning: None, weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
     }
 
     /// A recycled render slot has no relationship to its last occupant.
@@ -1082,7 +1088,8 @@ impl Combat {
                 let speed = actors.run_speed(i).unwrap_or(CREATURE_SPEED);
                 let gait = actors.gait(i);
                 let s = &mut actors.states[i];
-                if dist >= FLEE_DISTANCE || (cowering && dist >= FLEE_DISTANCE * 0.5) {
+                let flee = self.flee_distance.get(&form).copied().unwrap_or(FLEE_DISTANCE);
+                if dist >= flee || (cowering && dist >= flee * 0.5) {
                     if !cowering {
                         self.fleeing.insert(actors.placed[i].form_id, true);
                         self.chases.remove(&i);
