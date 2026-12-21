@@ -63,6 +63,8 @@ struct Reader {
     /// The last packet's conversion buffer, kept (its capacity, channels): one allocation
     /// per packet less.
     sb: Option<(u64, usize, SampleBuffer<i16>)>,
+    /// Frames the file says it holds, when it says (WAV always, Ogg usually).
+    frames: Option<u64>,
 }
 
 fn open(bytes: Arc<[u8]>, ext: &str) -> Result<Reader, String> {
@@ -119,7 +121,8 @@ fn open_source(source: Box<dyn MediaSource>, ext: &str) -> Result<Reader, String
     let decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| e.to_string())?;
     let rate = track.codec_params.sample_rate.ok_or("no sample rate")?;
     let channels = track.codec_params.channels.map_or(1, |c| c.count()) as u16;
-    Ok(Reader { track: track.id, format, decoder, rate, channels, sb: None })
+    let frames = track.codec_params.n_frames;
+    Ok(Reader { track: track.id, format, decoder, rate, channels, sb: None, frames })
 }
 
 impl Reader {
@@ -176,8 +179,15 @@ pub fn duration(bytes: Arc<[u8]>, ext: &str) -> Option<f32> {
 /// Decodes a whole sound file; `ext` (`ogg`, `wav`, `mp3`) is a hint for the format.
 pub fn decode(bytes: Vec<u8>, ext: &str) -> Result<Sound, String> {
     let mut r = open(bytes.into(), ext)?;
-    let mut data = Vec::new();
+    // Sized from the header: grown by doubling, a sound kept in memory held up to twice its
+    // samples and its last growth asked for a block three times as large at once (a 3 MiB
+    // block refused after a door, codex-crash-20261218 517.8 s). A header that lies only
+    // costs a growth; 64 Mi samples at most are reserved from it.
+    let mut data = Vec::with_capacity(r.frames.map_or(0, |f| (f.saturating_mul(r.channels as u64)).min(64 << 20) as usize));
     while r.next(&mut data).is_some() {}
+    if data.capacity() > data.len() + data.len() / 8 {
+        data.shrink_to_fit();
+    }
     if data.is_empty() {
         return Err("no samples".into());
     }
@@ -716,6 +726,39 @@ pub fn wav_bytes(samples: &[i16]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A mono 16-bit PCM WAV of `n` samples.
+    fn wav(n: usize) -> Vec<u8> {
+        let data = n * 2;
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + data as u32).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&22050u32.to_le_bytes());
+        w.extend_from_slice(&44100u32.to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(data as u32).to_le_bytes());
+        w.extend((0..n).flat_map(|k| ((k % 300) as i16 - 150).to_le_bytes()));
+        w
+    }
+
+    #[test]
+    fn a_decoded_sound_holds_no_more_than_its_samples() {
+        for n in [1usize, 1000, 100_003, 400_000] {
+            let s = decode(wav(n), "wav").expect("decodes");
+            assert_eq!(s.data.len(), n);
+            assert!(s.data.capacity() <= n + n / 8, "{n}: capacity {}", s.data.capacity());
+            if n > 299 {
+                assert_eq!(s.data[299], 149);
+            }
+        }
+    }
+
     use super::*;
 
     fn tone(rate: u32, seconds: f32) -> Sound {

@@ -31,10 +31,101 @@ enum VoiceState {
     Failed,
 }
 
+/// Decoded effects held at most (16-bit samples), besides those asked for together at boot
+/// and those playing. Every effect decoded used to stay for the whole run: the heap climbed
+/// from 225 to 257 MiB of 292 in Goodsprings and a 3 MiB block was then refused after a door
+/// (codex-crash-20261218/device.log 517.8 s) [our budget: about 40 s of stereo].
+pub const SOUND_CACHE_BYTES: usize = 8 << 20;
+
+/// An effect decoded (None: being decoded, or missing), when it was last wanted, and whether
+/// it was asked for with others at once (the player's own sounds: kept).
+struct Slot {
+    snd: Option<Arc<Sound>>,
+    used: u64,
+    kept: bool,
+}
+
+/// The decoded effects by file, held within [`SOUND_CACHE_BYTES`]: past it the one wanted
+/// longest ago that no voice of the mixer still plays is dropped (decoded again if wanted).
+#[derive(Default)]
+pub struct SoundCache {
+    map: HashMap<String, Slot>,
+    tick: u64,
+    /// Samples' bytes of the entries that may go (not `kept`).
+    bytes: usize,
+    pub dropped: u64,
+    pub dropped_bytes: u64,
+}
+
+fn sound_bytes(s: &Option<Arc<Sound>>) -> usize {
+    s.as_ref().map_or(0, |s| s.data.len() * 2)
+}
+
+impl SoundCache {
+    /// The effect (Some(None) while it is decoded or when it is missing), as wanted now.
+    pub fn get(&mut self, k: &str) -> Option<Option<Arc<Sound>>> {
+        self.tick += 1;
+        let t = self.tick;
+        self.map.get_mut(k).map(|e| {
+            e.used = t;
+            e.snd.clone()
+        })
+    }
+
+    pub fn contains_key(&self, k: &str) -> bool {
+        self.map.contains_key(k)
+    }
+
+    pub fn insert(&mut self, k: String, snd: Option<Arc<Sound>>) {
+        self.put(k, snd, false);
+    }
+
+    /// As [`Self::insert`], `kept` marking it as never dropped.
+    pub fn put(&mut self, k: String, snd: Option<Arc<Sound>>, kept: bool) {
+        self.tick += 1;
+        let add = sound_bytes(&snd);
+        let kept = kept || self.map.get(&k).is_some_and(|e| e.kept);
+        if let Some(old) = self.map.insert(k.clone(), Slot { snd, used: self.tick, kept }) {
+            if !old.kept {
+                self.bytes -= sound_bytes(&old.snd);
+            }
+        }
+        if !kept {
+            self.bytes += add;
+        }
+        self.trim(&k);
+    }
+
+    /// Drops the effects wanted longest ago until the budget holds; never `keep`, one asked
+    /// to be kept, one being decoded, or one the mixer still holds.
+    fn trim(&mut self, keep: &str) {
+        while self.bytes > SOUND_CACHE_BYTES {
+            let oldest = self
+                .map
+                .iter()
+                .filter(|(k, e)| !e.kept && k.as_str() != keep && e.snd.as_ref().is_some_and(|s| Arc::strong_count(s) == 1))
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone());
+            let Some(k) = oldest else { break };
+            if let Some(e) = self.map.remove(&k) {
+                let b = sound_bytes(&e.snd);
+                self.bytes -= b;
+                self.dropped += 1;
+                self.dropped_bytes += b as u64;
+            }
+        }
+    }
+
+    /// Bytes held by the effects that may be dropped.
+    pub fn held(&self) -> usize {
+        self.bytes
+    }
+}
+
 pub struct GameSound {
     pub mixer: Shared,
     dir: PathBuf,
-    cache: Arc<Mutex<HashMap<String, Option<Arc<Sound>>>>>,
+    cache: Arc<Mutex<SoundCache>>,
     /// Runs decoding jobs on a worker; None decodes here (the PC examples).
     pub spawn: Option<fn(Box<dyn FnOnce() + Send>)>,
     /// Writes a line to the app's log (from any thread; its time stamps it).
@@ -148,7 +239,7 @@ impl GameSound {
         let n = self.scripted.get(&id)?.files.len();
         let k = self.random(n);
         let rel = self.scripted.get(&id)?.files.get(k)?.clone();
-        let known = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(&rel).cloned();
+        let known = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(&rel);
         match known {
             Some(Some(snd)) => Some(self.mixer().play_on(snd, gain, pan, false, Volume::Effects)),
             Some(None) => None,
@@ -203,7 +294,7 @@ impl GameSound {
     /// being decoded (asked again, it starts once it is) or when it was not cooked.
     pub fn scripted_loop(&mut self, id: u32, gain: f32) -> Option<u32> {
         let rel = self.scripted.get(&id)?.files.first()?.clone();
-        let known = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(&rel).cloned();
+        let known = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(&rel);
         match known {
             Some(Some(snd)) => Some(self.mixer().play_on(snd, gain, 0.0, true, Volume::Effects)),
             Some(None) => None,
@@ -268,7 +359,7 @@ impl GameSound {
         for f in files {
             let s = Self::decode(&self.dir, f);
             n += s.is_some() as usize;
-            self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(f.clone(), s);
+            self.cache.lock().unwrap_or_else(|p| p.into_inner()).put(f.clone(), s, true);
         }
         n
     }
@@ -299,7 +390,8 @@ impl GameSound {
         let job = move || {
             for rel in &wanted {
                 let snd = Self::decode(&dir, rel);
-                cache.lock().unwrap_or_else(|p| p.into_inner()).insert(rel.clone(), snd);
+                // Asked for with others at once (the player's own, at boot): kept.
+                cache.lock().unwrap_or_else(|p| p.into_inner()).put(rel.clone(), snd, many);
             }
             if let Some(note) = note {
                 note(format!("Sound: the {} sounds asked for together are decoded", wanted.len()));
@@ -332,7 +424,7 @@ impl GameSound {
     /// Plays a short sound (path relative to the cooked folder): now if it is decoded, else
     /// once a worker has decoded it.
     fn play(&mut self, rel: &str, gain: f32, pan: f32, volume: Volume) {
-        let known = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(rel).cloned();
+        let known = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(rel);
         match known {
             Some(Some(snd)) => {
                 self.mixer().play_on(snd, gain, pan, false, volume);
@@ -354,6 +446,21 @@ impl GameSound {
                 }
             }
         }
+    }
+
+    /// The decoded effects held (those that may go, and all), and how many went, for the log.
+    pub fn cache_report(&self) -> String {
+        let c = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let all: usize = c.map.values().map(|e| sound_bytes(&e.snd)).sum();
+        format!(
+            "sounds decoded {} ({:.1} MiB, {:.1} of {:.0} MiB may go), {} dropped ({:.1} MiB)",
+            c.map.len(),
+            all as f32 / 1048576.0,
+            c.held() as f32 / 1048576.0,
+            SOUND_CACHE_BYTES as f32 / 1048576.0,
+            c.dropped,
+            c.dropped_bytes as f32 / 1048576.0
+        )
     }
 
     fn mixer(&self) -> std::sync::MutexGuard<'_, Mixer> {
@@ -531,5 +638,63 @@ mod item_sound_tests {
         // The item lines are not sounds.
         assert_eq!(s.scripted_count(), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn snd(bytes: usize) -> Option<Arc<Sound>> {
+        Some(Arc::new(Sound { rate: 22050, channels: 1, data: vec![0; bytes / 2] }))
+    }
+
+    #[test]
+    fn drops_the_oldest_unplayed_effect_past_the_budget() {
+        let mut c = SoundCache::default();
+        let mb = 1 << 20;
+        for k in 0..8 {
+            c.insert(format!("s{k}"), snd(mb));
+        }
+        assert_eq!(c.held(), 8 * mb);
+        // Wanted again: no longer the oldest.
+        assert!(c.get("s0").is_some());
+        c.insert("s8".into(), snd(mb));
+        assert!(c.held() <= SOUND_CACHE_BYTES);
+        assert!(c.contains_key("s0") && c.contains_key("s8"));
+        assert!(!c.contains_key("s1"), "s1 was wanted longest ago");
+        assert_eq!(c.dropped, 1);
+    }
+
+    #[test]
+    fn never_drops_kept_playing_or_decoding_effects() {
+        let mut c = SoundCache::default();
+        let mb = 1 << 20;
+        c.put("player".into(), snd(4 * mb), true);
+        let playing = snd(4 * mb);
+        let held_by_mixer = playing.clone();
+        c.insert("loop".into(), playing);
+        c.insert("decoding".into(), None);
+        c.insert("big".into(), snd(6 * mb));
+        // Over budget (10 MiB may go) but nothing can: the loop plays, the new one is kept.
+        assert_eq!(c.held(), 10 * mb);
+        assert!(c.contains_key("player") && c.contains_key("loop") && c.contains_key("decoding") && c.contains_key("big"));
+        drop(held_by_mixer);
+        c.insert("small".into(), snd(mb));
+        assert!(!c.contains_key("loop"), "the loop stopped and is the oldest");
+        assert!(c.contains_key("player") && c.contains_key("decoding"));
+        assert!(c.held() <= SOUND_CACHE_BYTES);
+    }
+
+    #[test]
+    fn replacing_an_entry_keeps_the_count_exact() {
+        let mut c = SoundCache::default();
+        c.insert("a".into(), None);
+        c.insert("a".into(), snd(1000));
+        c.insert("a".into(), snd(3000));
+        assert_eq!(c.held(), 3000);
+        c.put("b".into(), snd(500), true);
+        c.insert("b".into(), snd(700));
+        assert_eq!(c.held(), 3000, "a kept entry stays kept");
     }
 }
