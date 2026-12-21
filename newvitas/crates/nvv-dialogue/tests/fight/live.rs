@@ -51,7 +51,51 @@ struct Blow {
     died: bool,
 }
 
-pub fn live_fight(cooked: &Path, game: &mut fnv_game::Game<'static>, ai: &mut gameai::GameAi, sunny: FormId, foe: FormId) {
+/// What the den fight and the rest of the quest came to: compared between a run straight
+/// through and one saved and loaded in the middle of the den fight.
+#[derive(Debug, PartialEq)]
+pub struct Outcome {
+    /// The den's fighters that died (references, sorted).
+    pub deaths: Vec<u32>,
+    pub sunny_alive: bool,
+    /// The quest's stage once the den is clear, and Sunny's package after.
+    pub stage: u32,
+    pub package: Option<u32>,
+    /// Combat targets held after the fight (Sunny's, and any living fighter's).
+    pub targets: Vec<(u32, u32)>,
+}
+
+/// A fresh fight layer, as World makes it (and makes it again after a load).
+fn new_combat(cooked: &Path) -> Combat {
+    let mut combat = Combat::new();
+    combat.arms = Arms::load(cooked);
+    combat.creature_catalogue = nvv_game::creature_attacks::Catalogue::load(cooked);
+    if let Ok(rd) = std::fs::read_dir(cooked.join("actors").join("bodyparts")) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().replace(".txt", ".nvb");
+            if let Ok(t) = std::fs::read_to_string(e.path()) {
+                combat.parts.insert(name, nvv_game::vats::parse_parts(&t));
+            }
+        }
+    }
+    combat.rules_decide = true;
+    combat.detect_live = true;
+    combat
+}
+
+/// The game saved and loaded as World::write_slot / the load path do it: the `nvf.json`
+/// payload (`Game::snapshot` through serde_json) restored over the same records.
+fn save_and_load(game: &mut fnv_game::Game<'static>) -> usize {
+    let bytes = serde_json::to_vec(&game.snapshot()).expect("encode save");
+    let snap: fnv_game::game::GameSnapshot = serde_json::from_slice(&bytes).expect("decode save");
+    let world = fnv_sim::World::restore(game.world.forms, game.world.placed, &snap.sim).unwrap();
+    *game = fnv_game::Game::restore(game.data, world, game.cfg, &snap).unwrap();
+    bytes.len()
+}
+
+/// `reload`: the game is saved and loaded at the first blow that lands in the den, and the
+/// fight goes on from the loaded game with a fresh fight layer and AI (as after a load).
+pub fn live_fight(cooked: &Path, game: &mut fnv_game::Game<'static>, ai: &mut gameai::GameAi, sunny: FormId, foe: FormId, reload: bool) -> Outcome {
     let (cd, stale) = hitrules::CombatData::load(&cooked.join("combat")).expect("cooked combat rules");
     assert!(stale.is_empty(), "combat data cooked before this build: {stale:?}");
     let mut actors = ActorSet::headless(cooked).expect("cooked actors");
@@ -103,20 +147,8 @@ pub fn live_fight(cooked: &Path, game: &mut fnv_game::Game<'static>, ai: &mut ga
     let mut nav = nvv_game::nav::NavWorld::new(cooked);
     nav.sync = true;
     nav.update(place, actors.states[si].pos, &|_| {});
-    let mut combat = Combat::new();
-    combat.arms = Arms::load(cooked);
-    combat.creature_catalogue = nvv_game::creature_attacks::Catalogue::load(cooked);
-    if let Ok(rd) = std::fs::read_dir(cooked.join("actors").join("bodyparts")) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().replace(".txt", ".nvb");
-            if let Ok(t) = std::fs::read_to_string(e.path()) {
-                combat.parts.insert(name, nvv_game::vats::parse_parts(&t));
-            }
-        }
-    }
+    let mut combat = new_combat(cooked);
     let idles = nvv_game::idleplay::IdleClips::load(cooked);
-    combat.rules_decide = true;
-    combat.detect_live = true;
     // The player walks on from the well toward the den as a pad held forward would (the
     // walk's 150 units a second) and stops short of it: Sunny goes by her own packages.
     let mut player = Vec3::from(game.world.peek(FormId::PLAYER_REF).unwrap().pos);
@@ -143,6 +175,7 @@ pub fn live_fight(cooked: &Path, game: &mut fnv_game::Game<'static>, ai: &mut ga
     let sunny_hp0 = game.actor_value_now(sunny, 16);
     let mut last_pkg = None;
     let mut quiet_since: Option<f32> = None;
+    let mut reloaded = false;
     for n in 0..30 * 150 {
         let to = (den - player).truncate();
         let walking = to.length() > STOP_SHORT;
@@ -298,6 +331,48 @@ pub fn live_fight(cooked: &Path, game: &mut fnv_game::Game<'static>, ai: &mut ga
             eprintln!("{t:.2}s {blow:?}");
             blows.push(blow);
         }
+        // Saved and loaded mid-fight: everything New Vitas keeps outside the save starts
+        // again from the loaded game (World::load_slot rebuilds the fight, the AI area and
+        // the drawn actors from it).
+        if reload && !reloaded && blows.iter().any(|b| b.landed) {
+            reloaded = true;
+            for &(i, id) in &fighters {
+                if !actors.states[i].dead && combat.fighting(id.0) {
+                    let s = actors.states[i];
+                    ai.hand_back(game, id.0, s.pos.to_array(), s.rot_z);
+                }
+            }
+            let before: Vec<(u32, bool, f64, Option<FormId>)> = fighters.iter().map(|&(_, id)| (id.0, game.is_dead(id), game.actor_value_now(id, 16), game.combat_target_of(id))).collect();
+            let size = save_and_load(game);
+            let after: Vec<(u32, bool, f64, Option<FormId>)> = fighters.iter().map(|&(_, id)| (id.0, game.is_dead(id), game.actor_value_now(id, 16), game.combat_target_of(id))).collect();
+            eprintln!("{t:.2}s saved and loaded mid-fight ({size} bytes): before {before:X?}, after {after:X?}");
+            for (b, a) in before.iter().zip(&after) {
+                assert_eq!((b.0, b.1, b.2), (a.0, a.1, a.2), "deaths and health survive the load");
+            }
+            combat = new_combat(cooked);
+            *ai = gameai::GameAi::load(cooked).expect("Vita navmesh");
+            for &(i, id) in &fighters {
+                let st = &mut actors.states[i];
+                if let Some(s) = game.world.peek(id) {
+                    st.pos = Vec3::from(s.pos);
+                    st.rot_z = s.rot[2];
+                }
+                st.dead = game.is_dead(id);
+                st.health = game.actor_value_now(id, 16) as f32;
+                st.anim_t = 0.0;
+            }
+            held.clear();
+            scan = npcsense::FightScan::default();
+            people.clear();
+            flee_checks = hitrules::FleeChecks::new();
+            hits_to_react.clear();
+            settle = false;
+            last_pkg = None;
+            game.tick();
+            game.events.clear();
+            t += DT;
+            continue;
+        }
         // The fight moves its fighters; the game and the AI go on from where it leaves them.
         for &(i, id) in &fighters {
             if !actors.states[i].dead && combat.fighting(id.0) {
@@ -362,8 +437,14 @@ pub fn live_fight(cooked: &Path, game: &mut fnv_game::Game<'static>, ai: &mut ga
     }
     assert!(stage(game) > stage0, "the quest should go on once the den is clear");
     assert!(!game.awareness.state(sunny).in_combat(), "Sunny should be out of combat");
+    assert!(!reload || reloaded, "the fight was never saved and loaded");
+    let mut deaths: Vec<u32> = died.keys().copied().collect();
+    deaths.sort_unstable();
+    let targets = fighters.iter().filter(|&&(_, id)| !game.is_dead(id)).filter_map(|&(_, id)| game.combat_target_of(id).map(|t| (id.0, t.0))).collect();
+    let outcome = Outcome { deaths, sunny_alive: !game.is_dead(sunny), stage: stage(game) as u32, package: pkg.map(|p| p.0), targets };
 
     follow_wells(&cd, game, sunny, &mut rolls);
+    outcome
 }
 
 fn finish_lines(game: &mut fnv_game::Game<'_>) {

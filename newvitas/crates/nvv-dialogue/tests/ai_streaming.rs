@@ -20,7 +20,7 @@ fn sunny_walks_to_the_gecko_lookout() {
     let refs = Box::leak(Box::new(refs));
     let data = Box::leak(Box::new(data));
     for blocked in [false, true] {
-        check_sunny_route(&cooked, forms, refs, data, blocked, false);
+        check_sunny_route(&cooked, forms, refs, data, blocked, false, false);
     }
 }
 
@@ -33,7 +33,27 @@ fn sunny_fights_the_gecko_in_real_time() {
     let forms = Box::leak(Box::new(forms));
     let refs = Box::leak(Box::new(refs));
     let data = Box::leak(Box::new(data));
-    check_sunny_route(&cooked, forms, refs, data, false, true);
+    check_sunny_route(&cooked, forms, refs, data, false, true, false);
+}
+
+/// P0.1/P0.2: the same route saved and loaded in the middle of the den fight (the
+/// `nvf.json` payload, restored over the same records) ends as the straight run does:
+/// the same dead, Sunny alive, the same stage and package after, no combat target left,
+/// and the wells, rescue and loss, rewards and campfire as before (`follow_wells` checks
+/// each reward is paid once and the loss branch again from a mid-quest load).
+#[test]
+#[ignore = "requires NVV_COOKED pointing to the cooked game and navmesh"]
+fn a_load_in_the_middle_of_the_den_fight_ends_as_the_straight_run() {
+    let cooked = PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked data"));
+    let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
+        fnv_snap::from_reader(std::fs::File::open(cooked.join("game.snap")).unwrap()).unwrap();
+    let forms = Box::leak(Box::new(forms));
+    let refs = Box::leak(Box::new(refs));
+    let data = Box::leak(Box::new(data));
+    let straight = check_sunny_route(&cooked, forms, refs, data, false, true, false).expect("live run");
+    let loaded = check_sunny_route(&cooked, forms, refs, data, false, true, true).expect("live run");
+    eprintln!("straight {straight:?}\nloaded   {loaded:?}");
+    assert_eq!(straight, loaded);
 }
 
 fn check_sunny_route(
@@ -43,7 +63,8 @@ fn check_sunny_route(
     data: &'static fnv_game::GameData,
     blocked: bool,
     live: bool,
-) {
+    reload: bool,
+) -> Option<live::Outcome> {
     let world = fnv_sim::World::new(forms, refs, Default::default());
     let cfg = fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, package_interval: Some(10.0), quest_scripts_per_frame: Some(16), ..Default::default() };
     let mut game = fnv_game::Game::new(data, world, cfg);
@@ -127,8 +148,7 @@ fn check_sunny_route(
 
     let foe = refs.by_edid("VCG02Gecko1REF").unwrap();
     if live {
-        live_fight(cooked, &mut game, &mut ai, sunny, foe);
-        return;
+        return Some(live_fight(cooked, &mut game, &mut ai, sunny, foe, reload));
     }
     let den = refs.get(foe).unwrap();
     let pos = den.pos;
@@ -258,6 +278,7 @@ fn check_sunny_route(
     assert_eq!((last.attacker, last.weapon), (Some(sunny), Some(weapon)));
     game.settle_awareness();
     assert_ne!(game.combat_target_of(sunny), Some(foe));
+    None
 }
 
 #[path = "../../../src/npcsense.rs"]
