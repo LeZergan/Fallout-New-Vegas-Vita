@@ -83,6 +83,20 @@ impl Loaded {
             Loaded::Live(s) => s.height_at(x, y),
         }
     }
+
+    /// Whether the landscape leaves the line from `a` to `b` open, sampled every 256 units
+    /// (the collision world holds no landscape: `CollisionWorld::sight_clear`). One test
+    /// for every line of sight outdoors: a gunman's shot and a detection's look alike
+    /// (the original's LOS pick hits the terrain as any other geometry:
+    /// Actor::GetDetectionLOS / CombatController::IsTargetUndetectable,
+    /// fallout/ai/combatcontroller.cpp @fnv 0x009818b0).
+    fn land_clear(&self, a: Vec3, b: Vec3) -> bool {
+        let n = ((b - a).length() / 256.0).ceil().max(1.0) as i32;
+        (1..n).all(|k| {
+            let p = a.lerp(b, k as f32 / n as f32);
+            !self.height_at(p.x, p.y).is_some_and(|h| h > p.z)
+        })
+    }
 }
 
 fn spawn_job(job: Box<dyn FnOnce() + Send>) {
@@ -11832,13 +11846,19 @@ impl World {
     }
 
     /// Why the Sleep / Wait menu cannot open now (the game's own refusal texts,
-    /// wait-menu.md §9): enemies near (an actor hostile to the player within 2,000 units
-    /// outside or 1,000 inside, or a fight going on [hypothesis: the distances]), or
-    /// someone else's bed.
+    /// wait-menu.md §9): enemies near (an actor hostile to the player within the game
+    /// settings fHostileActorExteriorDistance / fHostileActorInteriorDistance, GamePlayFormulas
+    /// @fnv 0x00f686b0 / 0x00f68680, 3000 / 2000 in 1.4.0.525 [observed: NVForever
+    /// builtin-gmst-defaults.md], or a fight going on), or someone else's bed. Fast travel
+    /// asks the same.
     fn wait_refusal(&mut self, sleep: bool, bed: Option<u32>) -> Option<String> {
         let text = |w: &Self, k: &str| w.ui.as_ref().map_or_else(|| k.to_string(), |u| u.string(k).to_string());
         let place = self.here();
-        let reach = if self.inside.is_some() { 1000.0 } else { 2000.0 };
+        let reach = if self.inside.is_some() {
+            self.game.setting("fHostileActorInteriorDistance", 2000.0) as f32
+        } else {
+            self.game.setting("fHostileActorExteriorDistance", 3000.0) as f32
+        };
         let near: Vec<u32> = self.actors.as_ref().map_or_else(Vec::new, |a| {
             let a = a.borrow();
             (0..a.placed.len()).filter(|&i| a.placed[i].place == place && !a.states[i].dead && a.states[i].pos.distance(self.body.pos) < reach).map(|i| a.placed[i].form_id).collect()
@@ -14012,18 +14032,7 @@ impl World {
         let coll = std::cell::RefCell::new(&mut self.collision);
         let mut solid_clear = |a, b| coll.borrow_mut().segment_clear(a, b);
         let outside = matches!(place, Place::Exterior(_));
-        let mut sight = |a: Vec3, b: Vec3| {
-            if outside {
-                let n = ((b - a).length() / 256.0).ceil().max(1.0) as i32;
-                for k in 1..n {
-                    let p = a.lerp(b, k as f32 / n as f32);
-                    if scene.height_at(p.x, p.y).is_some_and(|h| h > p.z) {
-                        return false;
-                    }
-                }
-            }
-            coll.borrow_mut().sight_clear(a, b)
-        };
+        let mut sight = |a: Vec3, b: Vec3| (!outside || scene.land_clear(a, b)) && coll.borrow_mut().sight_clear(a, b);
         self.combat.rules_decide = self.game.running();
         let ev = if self.live.is_some() {
             // A conversation holds the fight, as NVForever's game is held behind it; the
@@ -17306,19 +17315,25 @@ impl World {
                 continue;
             }
             budget -= 1;
-            let mut c = self.collision.sight_clear(from, chest);
+            // Over the landscape outdoors, as a gunman's line (land_clear).
+            let outside = self.inside.is_none();
+            let (scene, collision) = (&self.scene, &mut self.collision);
+            let mut look = |to: Vec3| (!outside || scene.land_clear(from, to)) && collision.sight_clear(from, to);
+            let mut c = look(chest);
             if !c && budget > 0 {
                 budget -= 1;
-                c = self.collision.sight_clear(from, head);
+                c = look(head);
             }
             p.clear = c;
             self.sight_kept.insert(p.id, (from, chest, c, 0));
         }
         crate::gamecombat::detect_us(10, rays_from);
         self.game.detection_measure(&me, &self.detect_people[from_k..to], &mut self.detect_bands, &mut self.detect_log);
-        let collision = &mut self.collision;
-        self.game.sense_fighters(&me, &self.detect_people[from_k..to], &self.detect_people, &mut self.fight_scan,
-            |from, to| collision.sight_clear(Vec3::from(from), Vec3::from(to)));
+        let (outside, scene, collision) = (self.inside.is_none(), &self.scene, &mut self.collision);
+        self.game.sense_fighters(&me, &self.detect_people[from_k..to], &self.detect_people, &mut self.fight_scan, |from, to| {
+            let (from, to) = (Vec3::from(from), Vec3::from(to));
+            (!outside || scene.land_clear(from, to)) && collision.sight_clear(from, to)
+        });
         self.detect_done = to;
         for l in self.detect_log.drain(..) {
             crate::info!("{l}");
