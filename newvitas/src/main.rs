@@ -6,6 +6,8 @@ mod config;
 mod cpu;
 #[cfg(feature = "devscript")]
 mod devscript;
+#[cfg(feature = "devscript")]
+mod display_trace;
 mod formats;
 mod gameachievements;
 mod gamequestevents;
@@ -137,11 +139,11 @@ impl FrameStats {
                 config::TARGET_FPS, self.late, self.frames, self.over_34
             );
         } else if cpu_max > config::FRAME_BUDGET_MS * 0.9 {
-            perf!(CpuBound, "FRAME {fps:.1} FPS, {}/{} frames late | main thread {cpu_max:.1} ms max of {:.1} ms{scene} | load{load}",
-                self.late, self.frames, config::FRAME_BUDGET_MS);
+            perf!(CpuBound, "FRAME {fps:.1} FPS, {}/{} frames late | main thread {cpu_max:.1} ms max of {:.1} ms{scene} | load{load} | {} over 34 ms, worst {worst:.1} ms",
+                self.late, self.frames, config::FRAME_BUDGET_MS, self.over_34);
         } else {
-            perf!(GpuBound, "FRAME {fps:.1} FPS, {}/{} frames late while the main thread peaked at {cpu_max:.1} ms: GPU or display wait (probable){scene} | load{load}",
-                self.late, self.frames);
+            perf!(GpuBound, "FRAME {fps:.1} FPS, {}/{} frames late while the main thread peaked at {cpu_max:.1} ms: GPU or display wait (probable){scene} | load{load} | {} over 34 ms, worst {worst:.1} ms",
+                self.late, self.frames, self.over_34);
         }
         *self = FrameStats::default();
     }
@@ -251,6 +253,7 @@ fn main() {
     let mut samples: Option<(cpu::RunSample, cpu::RunSample)> = None;
     let mut spikes_named = 0u32;
     let mut memory_due = false;
+    log::mark_main_thread();
     loop {
         let early = if gfx::timer_pacing() { next_start.saturating_sub(now_us()) } else { 0 };
         let waited_us = early;
@@ -263,12 +266,21 @@ fn main() {
         next_start = start + config::FRAME_PERIOD_US;
         let interval = start - last_start;
         last_start = start;
+        // The start-to-start interval belongs to the frame that just flipped.
+        if frame > 1 {
+            stats.add(interval, last_cpu);
+        }
         // A late frame: name its parts (at most 30 a stats window, so a slow stretch does not
         // flood the log writer).
         if interval > 34_000 && frame > 2 && spikes_named < 30 {
             if let Some(w) = world.as_ref() {
                 #[cfg(feature = "devscript")]
-                let run = samples.map(|(a, b)| b.report(a)).unwrap_or_default();
+                let run = {
+                    let mut line = samples.map(|(a, b)| b.report(a)).unwrap_or_default();
+                    display_trace::append(&mut line);
+                    nvv_render::cooked::plan_trace::append(&mut line);
+                    line
+                };
                 #[cfg(not(feature = "devscript"))]
                 let run = "";
                 w.log_spike(interval, last_cpu, present_us, run.as_ref());
@@ -276,6 +288,8 @@ fn main() {
             }
         }
 
+        #[cfg(feature = "devscript")]
+        nvv_render::cooked::plan_trace::clear();
         let mut pad = sys::SceCtrlData::default();
         unsafe { sys::sceCtrlPeekBufferPositive(0, &mut pad, 1) };
         // Settings > Controls > DualShock 4 Controller: the external pads too, and the
@@ -375,13 +389,12 @@ fn main() {
         if let Some(s) = script.as_mut() {
             s.drawn();
         }
+        #[cfg(feature = "devscript")]
+        display_trace::reset();
         let t_present = now_us();
         gfx::present();
         present_us = now_us() - t_present;
 
-        if frame > 1 {
-            stats.add(interval, cpu);
-        }
         if frame % config::STATS_EVERY_FRAMES == 0 {
             stats.flush();
             spikes_named = 0;

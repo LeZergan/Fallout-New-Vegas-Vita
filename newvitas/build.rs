@@ -31,6 +31,10 @@ fn main() {
     let gap = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("vita-gap.ld");
     println!("cargo:rerun-if-changed={}", gap.display());
     println!("cargo:rustc-link-arg=-Wl,-T,{}", gap.display());
+    if std::env::var_os("CARGO_FEATURE_DEVSCRIPT").is_some() {
+        println!("cargo:rustc-link-arg=-Wl,--wrap=sceGxmDisplayQueueAddEntry");
+        println!("cargo:rustc-link-arg=-Wl,--wrap=sceGxmEndScene");
+    }
     // Order matters for static archives: users first, their dependencies after.
     for lib in [
         "vitaGL",

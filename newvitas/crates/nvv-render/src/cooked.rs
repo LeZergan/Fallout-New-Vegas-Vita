@@ -20,6 +20,10 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
+#[cfg(feature = "plan-trace")]
+#[path = "plan_trace.rs"]
+pub mod plan_trace;
+
 pub struct Batch {
     look: Look,
     page: u16,
@@ -1078,18 +1082,18 @@ pub fn draw_world(
     let near_in = |g: (i32, i32), side: i32| loaded.iter().any(|k| k.0 >= g.0 && k.0 < g.0 + side && k.1 >= g.1 && k.1 < g.1 + side);
     // The cell maps alone go to the helpers (the worlds hold their readers' channels).
     let (near_cells, lod_cells) = (&near.cells, lod.map(|l| &l.cells));
-    let replaced = |sq: &Cell, b: &Batch| -> bool {
-        if b.cell == nvv_cooked::NO_CELL {
+    let replaced = |sq: &Cell, id: u8| -> bool {
+        if id == nvv_cooked::NO_CELL {
             near_in(sq.grid, 4)
         } else {
-            near_cells.contains_key(&(sq.grid.0 + (b.cell >> 2) as i32, sq.grid.1 + (b.cell & 3) as i32))
+            near_cells.contains_key(&(sq.grid.0 + (id >> 2) as i32, sq.grid.1 + (id & 3) as i32))
         }
     };
     let horizon_view = View::new(viewproj, &planes, camera, [light.fog_far; 3], nvv_cooked::HORIZON_LOD_ERRORS, LOD_PIXELS);
     let blocks: Vec<&Cell> = lod.and_then(|l| l.horizon.as_ref()).map_or(Vec::new(), |h| h.cells.values().collect());
-    let nearer = |block: &Cell, b: &Batch| {
+    let nearer = |block: &Cell, id: u8| {
         let side = nvv_cooked::LOD_CELLS;
-        let g = (block.grid.0 + (b.cell >> 2) as i32 * side, block.grid.1 + (b.cell & 3) as i32 * side);
+        let g = (block.grid.0 + (id >> 2) as i32 * side, block.grid.1 + (id & 3) as i32 * side);
         // A single streamed cell cannot replace a whole mountain square.
         // Keep the horizon until its corresponding LOD square is resident.
         lod_cells.is_some_and(|c| c.contains_key(&g))
@@ -1101,24 +1105,24 @@ pub fn draw_world(
     let mut ends = [0usize; 12];
     // The main thread draws the two near opaque passes directly while the
     // helpers plan the remaining passes. Both use the same runs() traversal.
-    tasks.extend(squares.iter().map(|&c| Task::NotReplaced(c, Pass::Objects)));
+    tasks.extend(squares.iter().map(|&c| Task::NotReplaced(c, Pass::Objects)).filter(Task::has_batches));
     ends[3] = tasks.len();
     if !squares.is_empty() {
-        tasks.extend(squares.iter().map(|&c| Task::All(&far_view, c, Pass::Terrain)));
+        tasks.extend(squares.iter().map(|&c| Task::All(&far_view, c, Pass::Terrain)).filter(Task::has_batches));
     }
     ends[4] = tasks.len();
-    tasks.extend(blocks.iter().map(|&c| Task::Horizon(c)));
+    tasks.extend(blocks.iter().map(|&c| Task::Horizon(c)).filter(Task::has_batches));
     ends[5] = tasks.len();
-    tasks.extend(cells.iter().map(|&c| Task::All(&view, c, Pass::Cutout)));
-    tasks.extend(squares.iter().map(|&c| Task::NotReplaced(c, Pass::Cutout)));
-    tasks.extend(blocks.iter().map(|&c| Task::NotNearer(c)));
+    tasks.extend(cells.iter().map(|&c| Task::All(&view, c, Pass::Cutout)).filter(Task::has_batches));
+    tasks.extend(squares.iter().map(|&c| Task::NotReplaced(c, Pass::Cutout)).filter(Task::has_batches));
+    tasks.extend(blocks.iter().map(|&c| Task::NotNearer(c)).filter(Task::has_batches));
     ends[6] = tasks.len();
     ends[7] = tasks.len();
-    tasks.extend(cells.iter().map(|&c| Task::All(&view, c, Pass::TerrainLayers)));
+    tasks.extend(cells.iter().map(|&c| Task::All(&view, c, Pass::TerrainLayers)).filter(Task::has_batches));
     ends[8] = tasks.len();
     ends[9] = tasks.len();
     ends[10] = tasks.len();
-    tasks.extend(cells.iter().rev().map(|&c| Task::All(&view, c, Pass::Blended)));
+    tasks.extend(cells.iter().rev().map(|&c| Task::All(&view, c, Pass::Blended)).filter(Task::has_batches));
     ends[11] = tasks.len();
     // Each task's runs go into its own part of one list sized here: a run begins at a batch,
     // so a pass has at most as many runs as batches (nothing is allocated on the helpers,
@@ -1144,27 +1148,32 @@ pub fn draw_world(
     PARTS_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     GL_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut joined = std::time::Instant::now();
+    #[cfg(feature = "plan-trace")]
+    let trace = plan_trace::Trace::new();
     let filled = PLAN_BUF.with(|buf| {
         let mut buf = buf.borrow_mut();
         let total = starts.last().copied().unwrap_or(0);
         if buf.len() < total {
             buf.resize(total, Run { batch: 0, level: 0, first: 0, end: 0, reach: 0 });
         }
-        crate::par::parts_with(&mut buf[..], &starts, |k, out| match tasks[k] {
+        let plan = |k: usize, out: &mut [Run]| match tasks[k] {
             Task::All(v, cell, pass) => v.plan(cell, pass, |_| true, out),
-            Task::NotReplaced(sq, pass) => far_view.plan(sq, pass, |b| !replaced(sq, b), out),
+            Task::NotReplaced(sq, pass) => far_view.plan(sq, pass, by_cell(|id| !replaced(sq, id)), out),
             Task::Horizon(block) => {
                 // None of it in view: none of it drawn, nothing to ask.
                 if !horizon_view.may_see(block, Pass::Terrain) {
                     return 0;
                 }
                 // In one piece where none of its squares gives way to a nearer one.
-                let gives_way = |b: &Batch| b.cell != nvv_cooked::NO_CELL && nearer(block, b);
-                let whole = !block.batches.iter().any(gives_way);
+                let mut gives_way = by_cell(|id| id != nvv_cooked::NO_CELL && nearer(block, id));
+                let whole = !block.batches.iter().any(&mut gives_way);
                 horizon_view.plan(block, Pass::Terrain, |b| if b.cell == nvv_cooked::NO_CELL { whole } else { !whole && !gives_way(b) }, out)
             }
-            Task::NotNearer(block) => horizon_view.plan(block, Pass::Cutout, |b| !nearer(block, b), out),
-        }, || {
+            Task::NotNearer(block) => horizon_view.plan(block, Pass::Cutout, by_cell(|id| !nearer(block, id)), out),
+        };
+        #[cfg(feature = "plan-trace")]
+        let plan = |k, out: &mut [Run]| trace.measure(k, || plan(k, out));
+        crate::par::parts_with(&mut buf[..], &starts, plan, || {
             // GL stays on the context owner. No simulation or camera data
             // crosses a frame boundary. No helper touches the renderer.
             r.begin(viewproj, camera, light, clear);
@@ -1181,7 +1190,10 @@ pub fn draw_world(
         })
     });
     // Only the planning tail still on the critical path after the near draws.
-    PLAN_US.fetch_add(joined.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    let tail_us = joined.elapsed().as_micros() as u64;
+    PLAN_US.fetch_add(tail_us, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "plan-trace")]
+    trace.finish(&tasks, joined, tail_us);
     let submit = |r: &mut Renderer, range: std::ops::Range<usize>| {
         PLAN_BUF.with(|buf| {
             let buf = buf.borrow();
@@ -1252,6 +1264,10 @@ enum Task<'a> {
 }
 
 impl Task<'_> {
+    fn has_batches(&self) -> bool {
+        !self.cell().passes[self.pass() as usize].is_empty()
+    }
+
     fn cell(&self) -> &Cell {
         match *self {
             Task::All(_, c, _) | Task::NotReplaced(c, _) | Task::Horizon(c) | Task::NotNearer(c) => c,
@@ -1421,7 +1437,7 @@ impl<'a> View<'a> {
     /// their places in the pages allow.
     /// [`View::draw`]'s runs, worked out only (no GL) into `out` (as long as the pass has
     /// batches at least), for [`Cell::submit`] later, maybe on another thread. How many.
-    fn plan(&self, cell: &Cell, pass: Pass, wanted: impl Fn(&Batch) -> bool, out: &mut [Run]) -> usize {
+    fn plan(&self, cell: &Cell, pass: Pass, mut wanted: impl FnMut(&Batch) -> bool, out: &mut [Run]) -> usize {
         if !self.may_see(cell, pass) {
             return 0;
         }
@@ -1465,8 +1481,16 @@ impl Cell {
     }
 }
 
+/// Within one pass a streamed replacement depends only on the batch's cell byte.
+/// Keep all 256 keys distinct (including NO_CELL). A new closure per job avoids
+/// sharing mutable data between helpers or retaining answers across stream changes.
+fn by_cell(mut lookup: impl FnMut(u8) -> bool) -> impl FnMut(&Batch) -> bool {
+    let mut answers = [None; 256];
+    move |batch| *answers[batch.cell as usize].get_or_insert_with(|| lookup(batch.cell))
+}
+
 /// Goes through `range` of a cell's batches and gives each run of indices to draw to `flush`.
-fn runs(batches: &[Batch], range: std::ops::Range<usize>, seen: impl Fn(&Batch) -> Seen, flush: &mut dyn FnMut(Option<Run>)) {
+fn runs(batches: &[Batch], range: std::ops::Range<usize>, mut seen: impl FnMut(&Batch) -> Seen, flush: &mut dyn FnMut(Option<Run>)) {
     let mut run: Option<Run> = None;
     for i in range {
         let b = &batches[i];
@@ -1586,6 +1610,49 @@ mod streaming_tests {
         let mut out = Vec::new();
         runs(batches, 0..batches.len(), |b| seen[b.cell as usize], &mut |r| out.extend(r.map(|r| (r.first, r.end))));
         out
+    }
+
+    #[test]
+    fn streamed_replacement_cache_preserves_runs_across_loads_and_unloads() {
+        let mut cell = new_cell(&CookedCell::default());
+        cell.batches = row(&(0..4096).map(|k| k / 13).collect::<Vec<_>>());
+        let p = Pass::Objects as usize;
+        cell.passes[p] = 0..cell.batches.len();
+        cell.bounds[p] = (Vec3::ZERO, 10.0);
+        for (i, b) in cell.batches.iter_mut().enumerate() {
+            // Repeat all byte values, including whole blocks and nonstandard keys.
+            b.cell = (i.wrapping_mul(71) ^ (i >> 8)) as u8;
+            b.center.x = if i % 7 == 0 { 4.0 } else { 0.0 };
+        }
+        let planes = frustum_planes(&Mat4::IDENTITY);
+        let view = View::new(&Mat4::IDENTITY, &planes, Vec3::ZERO, [100.0; 3], [1.0; 4], 1.0);
+        let empty = Run { batch: 0, level: 0, first: 0, end: 0, reach: 0 };
+        let key = |r: &Run| (r.batch, r.level, r.first, r.end, r.reach);
+        for phase in [0u8, 1, 23, 255, 0] {
+            let wanted = |id: u8| id.wrapping_add(phase) % 3 != 0;
+            let mut reference = vec![empty; cell.batches.len()];
+            let mut cached = reference.clone();
+            let n = view.plan(&cell, Pass::Objects, |b| wanted(b.cell), &mut reference);
+            let mut lookups = 0;
+            let m = view.plan(&cell, Pass::Objects, by_cell(|id| { lookups += 1; wanted(id) }), &mut cached);
+            assert_eq!(lookups, 256);
+            assert!(n > 0);
+            assert!(reference[..n].iter().map(key).eq(cached[..m].iter().map(key)));
+        }
+    }
+
+    #[test]
+    fn empty_pass_filter_keeps_source_order_and_the_first_nonempty_range() {
+        let mut a = new_cell(&CookedCell::default());
+        let mut b = new_cell(&CookedCell::default());
+        a.grid = (-4, 8);
+        b.grid = (4, 0);
+        a.passes[Pass::Objects as usize] = 0..4;
+        b.passes[Pass::Cutout as usize] = 12..13;
+        let tasks = [Task::NotReplaced(&a, Pass::Objects), Task::NotReplaced(&b, Pass::Objects),
+            Task::Horizon(&a), Task::NotNearer(&b), Task::NotNearer(&a)];
+        let actual: Vec<_> = tasks.into_iter().filter(Task::has_batches).map(|t| (t.cell().grid, t.pass())).collect();
+        assert_eq!(actual, [((-4, 8), Pass::Objects), ((4, 0), Pass::Cutout)]);
     }
 
     #[test]

@@ -156,7 +156,15 @@ pub fn out_of_memory(bytes: usize) {
     let mut buf = Buf { b: [0; 200], n: 0 };
     let _ = std::fmt::Write::write_fmt(
         &mut buf,
-        format_args!("{:9.3} [error] OUT OF MEMORY: {bytes} bytes not given (heap {:.1} MiB in use of {} MiB); the run ends\n", crate::now_us() as f64 / 1e6, heap_mib(), crate::config::NEWLIB_HEAP / crate::config::MIB),
+        format_args!(
+            "{:9.3} [error] OUT OF MEMORY: {bytes} bytes not given (heap {:.1} MiB in use of {} MiB) on {}, after the frame part {}; the run ends\n",
+            crate::now_us() as f64 / 1e6,
+            heap_mib(),
+            crate::config::NEWLIB_HEAP / crate::config::MIB,
+            if ON_MAIN.with(|m| m.get()) { "the main thread" } else { "a helper thread" },
+            // Read only on the thread that writes it: no torn pointer and length pair.
+            if ON_MAIN.with(|m| m.get()) { last_part() } else { "(not followed on helpers)" },
+        ),
     );
     if let Ok(mut g) = FILE.try_lock() {
         if let Some(f) = g.as_mut() {
@@ -164,6 +172,39 @@ pub fn out_of_memory(bytes: usize) {
             let _ = f.flush();
         }
     }
+}
+
+thread_local! {
+    /// Set on the frame's own thread: an out-of-memory line says which side asked.
+    static ON_MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread as the frame's (`main`).
+pub fn mark_main_thread() {
+    ON_MAIN.with(|m| m.set(true));
+}
+
+/// The frame part last timed (`World::note_span`), kept without allocating so the
+/// out-of-memory line can name where the frame was (the 3 MiB refused at 517.8 s after a
+/// door, codex-crash-20261218, named nothing).
+static LAST_PART: std::sync::atomic::AtomicPtr<u8> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static LAST_PART_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_last_part(name: &'static str) {
+    LAST_PART_LEN.store(0, Ordering::Relaxed);
+    LAST_PART.store(name.as_ptr() as *mut u8, Ordering::Relaxed);
+    LAST_PART_LEN.store(name.len(), Ordering::Release);
+}
+
+fn last_part() -> &'static str {
+    let n = LAST_PART_LEN.load(Ordering::Acquire);
+    let p = LAST_PART.load(Ordering::Relaxed);
+    if p.is_null() || n == 0 {
+        return "(none yet)";
+    }
+    // SAFETY: only ever set from a `&'static str`, by the main thread, and read only there
+    // (`out_of_memory` checks `ON_MAIN`), so pointer and length are always one pair.
+    std::str::from_utf8(unsafe { std::slice::from_raw_parts(p, n) }).unwrap_or("?")
 }
 
 /// A panic (the run is about to end): its line written straight into the log file, the
