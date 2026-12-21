@@ -896,7 +896,7 @@ pub struct World {
     /// data is read.
     game_choice: Option<bool>,
     quests_logged: bool,
-    /// Weapon bloom & camera recoil (`fnv_combat::spread::Kick`) and last stats sync key.
+    /// Weapon bloom (`fnv_combat::spread::Kick`) and last stats sync key.
     kick: fnv_combat::spread::Kick,
     gun_synced_for: Option<(u32, u8, bool, bool)>,
     gun_proj: Mat4,
@@ -3647,7 +3647,7 @@ impl World {
             }
             s => s,
         };
-        let mut view_up = Vec3::Z;
+        let mut first_person = false;
         let (cam, view_dir) = match shot {
             Some((t, c)) if c.angle == 0 => {
                 // Over the shoulder, both in the frame.
@@ -3680,18 +3680,12 @@ impl World {
             }
             _ => {
                 self.camera_boom = 1.0;
-                // The view turns with the arms' Camera1st node, as the original's
-                // first-person camera does (`nvv_render::firstperson::turned_view`).
-                let (d, up) = self.first_person_view_turn(dir);
-                view_up = up;
-                (eye, d)
+                first_person = true;
+                (eye, dir)
             }
         };
-        // Along the direction itself: `cam + view_dir` rounds to the f32 grid of the world's
-        // coordinates (0.008 units at Goodsprings), which turned a unit direction by up to
-        // half a degree, changing as the eye moved: the world shook against the arms.
-        let viewproj = self.proj * Mat4::look_to_rh(cam, view_dir, view_up);
-        self.last_viewproj = viewproj;
+        // Touch picking uses the last displayed projection until this frame's
+        // weapon pose and camera have both advanced.
         // Loose objects: a finger on one holds it (not in a menu, V.A.T.S., a
         // conversation, nor with "using things" turned off by a script); R throws it.
         let loose_live = self.walking && !talking && !paused && !dead && self.vats.mode == nvv_game::vats::Mode::Off && !self.controls_off[5] && self.opening_cam.is_none();
@@ -3749,6 +3743,18 @@ impl World {
         let armed = self.walking && !self.body.swimming && !talking && self.talk.is_none() && !self.holstered && !self.controls_off[2];
         self.fight(dir, armed, pull, reload && !vats_active && !restoring_sim, dt);
         self.note("fight", t);
+        // fallout/ai/playercharacter.cpp PlayerCharacter::UpdateCamera
+        // @fnv 0x0094ae40 reads the animated Camera1st transform. Sample it
+        // after Gun::update, including the frame that rewinds a round insert.
+        let hand_pose = self.prepare_gun();
+        let (view_dir, view_up) = if first_person {
+            self.first_person_view_turn(dir, hand_pose.is_some())
+        } else {
+            (view_dir, Vec3::Z)
+        };
+        // Adding a unit direction to a large world position loses precision.
+        let viewproj = self.proj * Mat4::look_to_rh(cam, view_dir, view_up);
+        self.last_viewproj = viewproj;
         for (k, name) in FIGHT_PARTS.iter().enumerate() {
             self.record(name, FIGHT_US[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
         }
@@ -4068,7 +4074,7 @@ impl World {
                 self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
                 let t_gun = crate::now_us();
                 self.note_span("in.body.fx", t_fx, t_gun);
-                self.draw_gun(dir, &al);
+                self.draw_gun(dir, &al, hand_pose);
                 let t_vats = crate::now_us();
                 self.note_span("in.body.gun", t_gun, t_vats);
                 self.draw_vats(&viewproj);
@@ -4204,7 +4210,7 @@ impl World {
         self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
         let t_gun = crate::now_us();
         self.note_span("body.fx", t_fx, t_gun);
-        self.draw_gun(dir, &light);
+        self.draw_gun(dir, &light, hand_pose);
         let t_vats = crate::now_us();
         self.note_span("body.gun", t_gun, t_vats);
         self.draw_vats(&viewproj);
@@ -13172,15 +13178,9 @@ impl World {
     /// The first-person view's direction and up: turned by the arms' Camera1st node in the
     /// clip they show (PlayerCharacter's first-person camera, decomp
     /// fallout/ai/playercharacter.cpp beside UpdateArmRotation @fnv 0x00952290), while the
-    /// arms are drawn ([`Self::draw_gun`]'s conditions); else along `dir`. Shots still go
+    /// arms are drawn ([`Self::prepare_gun`]'s conditions); else along `dir`. Shots still go
     /// along `dir`.
-    fn first_person_view_turn(&mut self, dir: Vec3) -> (Vec3, Vec3) {
-        let drawn = self.walking
-            && self.combat.dead_for.is_none()
-            && !self.inventory_hides_weapon()
-            && !self.cine
-            && self.active_scope().is_none()
-            && self.gun.shown();
+    fn first_person_view_turn(&mut self, dir: Vec3, drawn: bool) -> (Vec3, Vec3) {
         match self.hands.as_mut() {
             Some(h) if drawn => h.hold_view_turn(dir),
             Some(h) => {
@@ -13191,47 +13191,43 @@ impl World {
         }
     }
 
-    /// The weapon in hand, drawn over the world (not while dead or flying).
-    fn draw_gun(&mut self, dir: Vec3, light: &nvv_render::Lighting) {
+    fn gun_visible(&self) -> bool {
         let third = self.third_person && !self.scripted_view() && self.vats.mode != nvv_game::vats::Mode::Firing;
-        if !self.walking || self.combat.dead_for.is_some() || self.inventory_hides_weapon() || third || self.cine || self.active_scope().is_some() {
-            return;
+        self.walking && self.combat.dead_for.is_none() && !self.inventory_hides_weapon()
+            && !third && !self.cine && self.active_scope().is_none()
+    }
+
+    /// Select the arms once for both the camera and the later weapon pass.
+    fn prepare_gun(&mut self) -> Option<nvv_game::weapon::HandsPose> {
+        if !self.gun_visible() || !self.gun.shown() {
+            return None;
         }
         let allow_is = self.settings.true_iron_sights && self.game.allows_iron_sights_anim(self.gun.def.id);
+        let h = self.hands.as_mut()?;
+        use nvv_game::weapon::HandsPose;
+        use nvv_render::firstperson::Pose;
+        let sights = self.aim > 0.5 && h.has_sights() && allow_is;
+        // True iron sights: the gun up onto the eye over the second half of the aim's
+        // way (the sights' clips start at its middle), only in the sights' hold and
+        // shot when the weapon uses iron sights animations.
+        let length = h.length(if sights { Pose::AttackSights } else { Pose::Attack });
+        let pose = self.vats_throw.as_ref().map_or_else(|| self.gun.hands(length), |a| {
+            HandsPose::Shot((a.elapsed / a.duration * length).min((length - 0.001).max(0.0)))
+        });
+        let up = matches!(pose, HandsPose::Held | HandsPose::Shot(_)) && sights;
+        h.set_sights(if up { ((self.aim - 0.5) * 2.0).clamp(0.0, 1.0) } else { 0.0 });
+        let (clip, time) = self.swing.unwrap_or_else(|| pose.rig_sample(sights, self.seconds, |p| h.length(p)));
+        h.set(clip, time);
+        h.show_weapon(self.gun.in_hand() && self.vats_throw.as_ref().is_none_or(|a| a.attack.is_some()));
+        // The arms follow the view's pitch as the original's do (UpdateArmRotation
+        // @fnv 0x00952290): wholly down the sights and in a shot, else 0.85 of it.
+        h.follow_view(self.last_dt, self.aim > 0.5);
+        Some(pose)
+    }
+
+    fn draw_gun(&mut self, dir: Vec3, light: &nvv_render::Lighting, pose: Option<nvv_game::weapon::HandsPose>) {
         if let Some(h) = self.hands.as_mut() {
-            use nvv_game::weapon::HandsPose;
-            use nvv_render::firstperson::Pose;
-            if !self.gun.shown() {
-                return;
-            }
-            let sights = self.aim > 0.5 && h.has_sights() && allow_is;
-            // True iron sights: the gun up onto the eye over the second half of the aim's
-            // way (the sights' clips start at its middle), only in the sights' hold and
-            // shot when the weapon uses iron sights animations.
-            let length = h.length(if sights { Pose::AttackSights } else { Pose::Attack });
-            let pose = self.vats_throw.as_ref().map_or_else(|| self.gun.hands(length), |a| {
-                HandsPose::Shot((a.elapsed / a.duration * length).min((length - 0.001).max(0.0)))
-            });
-            let up = matches!(pose, HandsPose::Held | HandsPose::Shot(_)) && sights;
-            h.set_sights(if up { ((self.aim - 0.5) * 2.0).clamp(0.0, 1.0) } else { 0.0 });
-            match pose {
-                HandsPose::Held if sights => h.set(Pose::AimSights, self.seconds),
-                HandsPose::Held => h.set(Pose::Aim, self.seconds),
-                HandsPose::Equipping(t) => h.set(Pose::Equip, t),
-                HandsPose::Unequipping(t) => h.set(Pose::Unequip, t),
-                HandsPose::Shot(t) if sights => h.set(Pose::AttackSights, t),
-                HandsPose::Shot(t) => h.set(Pose::Attack, t),
-                HandsPose::ReloadOpen(k) => h.set(Pose::ReloadOpen, k * h.length(Pose::ReloadOpen)),
-                HandsPose::Reloading(k) => h.set(Pose::Reload, k * h.length(Pose::Reload)),
-            }
-            h.show_weapon(self.gun.in_hand() && self.vats_throw.as_ref().is_none_or(|a| a.attack.is_some()));
-            // A melee swing plays its own clip.
-            if let Some((p, t)) = self.swing {
-                h.set(p, t);
-            }
-            // The arms follow the view's pitch as the original's do (UpdateArmRotation
-            // @fnv 0x00952290): wholly down the sights and in a shot, else 0.85 of it.
-            h.follow_view(self.last_dt, self.aim > 0.5);
+            let Some(pose) = pose else { return };
             let mut sway = if self.gun.reloading() { Vec3::ZERO } else { self.gun.sway() };
             if self.block > 0.001 {
                 let b = self.block * self.block * (3.0 - 2.0 * self.block);
@@ -13246,6 +13242,7 @@ impl World {
             }
             return;
         }
+        if !self.gun_visible() { return; }
         let Some(h) = &self.in_hand else { return };
         let vp = self.gun_proj * Mat4::look_to_rh(self.eye, dir, Vec3::Z);
         h.draw(&mut self.renderer, &vp, &self.gun.held(self.eye, dir), self.eye, light);
@@ -14622,7 +14619,7 @@ impl World {
             self.swing = None;
         }
         // The shot leaves in the gun's spread cone (modded weapon + loaded ammo Spread Mod +
-        // bloom + stance + spread perks), each projectile/pellet on its own ray, plus camera recoil kick.
+        // bloom + stance + spread perks), each projectile/pellet on its own ray.
         if shot.is_some() && melee_reach.is_none() {
             let moving = self.speed > 20.0;
             let running = self.speed > 0.7 * nvv_phys::RUN_SPEED;
@@ -14641,17 +14638,8 @@ impl World {
             }
             self.since_shot = 0.0;
             if let (Some(cd), Some(w)) = (crate::gamecombat::data(), self.game.modded_weapon_stats(self.gun.def.id)) {
-                let interval = (self.gun.def.delay / self.gun.attack_rate.max(0.25)).max(0.025);
-                let (r1, r2) = (self.roll(), self.roll());
-                let mut i = 0;
-                let vk = self.kick.shot(&cd.tuning, &w, interval, &mut || {
-                    let v = if i == 0 { r1 } else { r2 };
-                    i += 1;
-                    v
-                });
-                let steady = if self.aim > 0.5 { 0.7 } else { 1.0 };
-                self.pitch = (self.pitch + vk.pitch_deg.to_radians() * steady).clamp(-PITCH_LIMIT, PITCH_LIMIT);
-                self.yaw -= vk.yaw_deg.to_radians() * steady;
+                let rolls = [self.roll(), self.roll()];
+                self.gun.record_bloom(&mut self.kick, &cd.tuning, &w, rolls);
             }
             // A shot that flies (a grenade, a missile, a plasma bolt, a spear) leaves as
             // NVForever's projectiles instead of striking at once.

@@ -434,6 +434,25 @@ pub enum HandsPose {
     Reloading(f32),
 }
 
+impl HandsPose {
+    /// One clip sample shared by the hands and Camera1st. ReloadLoop
+    /// (fallout/ai/playercharacter.cpp @fnv 0x0095d450) rewinds the insert
+    /// within Reload, independently of the opening clip.
+    pub fn rig_sample(self, sights: bool, now: f32, length: impl Fn(nvv_render::firstperson::Pose) -> f32)
+        -> (nvv_render::firstperson::Pose, f32)
+    {
+        use nvv_render::firstperson::Pose;
+        match self {
+            Self::Held => (if sights { Pose::AimSights } else { Pose::Aim }, now),
+            Self::Equipping(t) => (Pose::Equip, t),
+            Self::Unequipping(t) => (Pose::Unequip, t),
+            Self::Shot(t) => (if sights { Pose::AttackSights } else { Pose::Attack }, t),
+            Self::ReloadOpen(k) => (Pose::ReloadOpen, k * length(Pose::ReloadOpen)),
+            Self::Reloading(k) => (Pose::Reload, k * length(Pose::Reload)),
+        }
+    }
+}
+
 impl Gun {
     pub fn new(def: WeaponDef) -> Gun {
         let mag = def.clip;
@@ -515,6 +534,19 @@ impl Gun {
 
     fn shot_delay(&self) -> f32 {
         (self.def.delay / self.effective_attack_rate()).max(0.025)
+    }
+
+    /// fallout/ai/playercharacter.cpp CheckUserInputAttacks @fnv 0x00948310
+    /// and UpdateCamera @fnv 0x0094ae40. The weapon clip moves Camera1st.
+    /// Keep NVForever's spread history without adding its optional angular
+    /// kick to the player's persistent look angles.
+    pub fn record_bloom(&self, kick: &mut fnv_combat::spread::Kick, tuning: &fnv_combat::CombatTuning,
+                        stats: &fnv_combat::data::WeaponStats, rolls: [f32; 2]) {
+        let interval = (self.def.delay / self.attack_rate.max(0.25)).max(0.025);
+        // Keep the existing two rolls per shot. The port reuses the second
+        // one for the third sample, so later gameplay rolls stay in sync.
+        let mut samples = rolls.into_iter();
+        kick.shot(tuning, stats, interval, &mut || samples.next().unwrap_or(rolls[1]));
     }
 
     fn has_round(&self) -> bool {
@@ -959,6 +991,56 @@ mod tests {
         let ev = g.update(false, false, true, 0.0, 1.0);
         assert_eq!(ev, vec![GunEvent::Drawn]);
         g
+    }
+
+    #[test]
+    fn rifle_bloom_matches_the_original_burst_timing_when_kick_is_discarded() {
+        use fnv_combat::{CombatTuning, data::WeaponStats, spread::Kick};
+        let g = drawn();
+        let stats = WeaponStats { base_damage: 32, ..Default::default() };
+        let tuning = CombatTuning::default();
+        let (mut reference, mut actual) = (Kick::default(), Kick::default());
+        let mut pitch = 0.0;
+        for dt in [0.0, 0.2, 0.2, 1.5] {
+            reference.recover(&tuning, dt);
+            actual.recover(&tuning, dt);
+            let mut rolls = [0.25, 0.75, 0.75].into_iter();
+            let extra = reference.shot(&tuning, &stats, 0.2, &mut || rolls.next().unwrap());
+            pitch += extra.pitch_deg;
+            g.record_bloom(&mut actual, &tuning, &stats, [0.25, 0.75]);
+            assert_eq!(actual.bloom, reference.bloom);
+            assert_eq!(actual.burst, reference.burst);
+            assert_eq!(actual.settle_after, reference.settle_after);
+        }
+        assert!(pitch > 0.0);
+        assert_eq!(actual.burst, 1);
+    }
+
+    #[test]
+    fn camera_and_hands_sample_the_current_shot_and_insert_rewind() {
+        use nvv_render::firstperson::Pose;
+        let mut g = drawn();
+        let sample = |g: &Gun| g.hands(0.25).rig_sample(true, 12.0, |p| {
+            if p == Pose::ReloadOpen { 0.2 } else { 0.8 }
+        });
+        assert_eq!(sample(&g), (Pose::AimSights, 12.0));
+        assert_eq!(g.update(true, false, true, 0.0, 0.03), [GunEvent::Shot]);
+        assert_eq!(sample(&g), (Pose::AttackSights, 0.0));
+        g.update(false, false, true, 0.0, 0.3);
+        assert_eq!(sample(&g), (Pose::AimSights, 12.0));
+
+        g.def.clip = 6;
+        g.round_reload = Some(RoundReload { open: 0.2, round: 0.5, close: 0.3 });
+        assert_eq!(g.update(false, true, true, 0.0, 0.03), [GunEvent::ReloadStart]);
+        assert_eq!(sample(&g), (Pose::ReloadOpen, 0.0));
+        for (dt, clip, expected) in [(0.1, Pose::ReloadOpen, 0.1), (0.12, Pose::Reload, 0.02),
+                                    (0.45, Pose::Reload, 0.47), (0.05, Pose::Reload, 0.02)] {
+            g.update(false, false, true, 0.0, dt);
+            let (pose, t) = sample(&g);
+            assert_eq!(pose, clip);
+            assert!((t - expected).abs() < 1e-5, "{t} vs {expected}");
+        }
+        assert_eq!(g.mag, 2);
     }
 
     #[test]
