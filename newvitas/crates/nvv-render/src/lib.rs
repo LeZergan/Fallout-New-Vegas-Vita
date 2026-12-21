@@ -51,6 +51,7 @@ mediump float fog_share(highp float d) {
 const VS: &str = r#"
 uniform highp mat4 u_viewproj;
 uniform highp mat4 u_model;
+uniform highp vec3 u_origin;
 uniform highp vec3 u_camera;
 uniform mediump vec3 u_sun_dir;
 //FOG
@@ -73,11 +74,15 @@ varying mediump float v_light;
 varying mediump float v_point;
 varying mediump float v_fog;
 void main() {
-    highp vec4 wp = u_model * vec4(a_pos, 1.0);
+    // About the origin (`about_origin`): small numbers, so near surfaces keep their order
+    // in depth; `wp` is the world place for the light and fog.
+    highp vec4 rp = u_model * vec4(a_pos, 1.0);
+    highp vec4 wp = rp + vec4(u_origin, 0.0);
     // Distant terrain under the loaded cells sinks out of sight (u_sink is 0 for the rest).
     highp float inside = step(u_sink_rect.x, wp.x) * step(wp.x, u_sink_rect.z) * step(u_sink_rect.y, wp.y) * step(wp.y, u_sink_rect.w);
     wp.z -= u_sink * inside;
-    gl_Position = u_viewproj * wp;
+    rp.z -= u_sink * inside;
+    gl_Position = u_viewproj * rp;
 #ifdef PACKED
 #ifdef CUTOUT
     // Keep wall and floor cutouts in front of coplanar opaque backing.
@@ -302,6 +307,7 @@ struct Uniforms {
     haze: Option<glow::UniformLocation>,
     viewproj: Option<glow::UniformLocation>,
     model: Option<glow::UniformLocation>,
+    origin: Option<glow::UniformLocation>,
     camera: Option<glow::UniformLocation>,
     sun_dir: Option<glow::UniformLocation>,
     fog_near: Option<glow::UniformLocation>,
@@ -376,6 +382,8 @@ pub struct Renderer {
     pub(crate) vita: bool,
     pub textures: texture::TextureCache,
     pub stats: FrameStats,
+    /// The frame's origin for the world programs (`about_origin`): the camera.
+    origin: Vec3,
 }
 
 const ATTR_POS: u32 = 0;
@@ -400,7 +408,7 @@ impl Renderer {
                 textures.gxm_direct = true; // full DXT mip chains through gxm_tex
                 textures.budget_bytes = 38 * 1024 * 1024;
             }
-            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, shadows: None, vita, textures, stats: FrameStats::default() })
+            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, shadows: None, vita, textures, stats: FrameStats::default(), origin: Vec3::ZERO })
         }
     }
 
@@ -466,6 +474,7 @@ impl Renderer {
 
     pub fn begin(&mut self, viewproj: &Mat4, camera: Vec3, light: &Lighting, clear: [f32; 4]) {
         self.stats = FrameStats::default();
+        self.origin = camera;
         self.begin_packed(viewproj, camera, light);
         let gl = &self.gl;
         unsafe {
@@ -500,6 +509,7 @@ impl Renderer {
     /// [`Renderer::end`].
     pub fn begin_over(&mut self, viewproj: &Mat4, camera: Vec3, light: &Lighting) {
         self.begin_overlay();
+        self.origin = camera;
         let gl = &self.gl;
         unsafe {
             for (program, u) in &self.programs {
@@ -547,7 +557,7 @@ impl Renderer {
                 self.current = wanted;
             }
             let u = &self.programs[wanted].1;
-            gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &model.to_cols_array());
+            gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &model_about(model, self.origin).to_cols_array());
             gl.uniform_1_f32(u.alpha_ref.as_ref(), alpha_ref);
             gl.uniform_1_f32(u.tex_alpha.as_ref(), if terrain_layer { 0.0 } else { 1.0 });
             if blend {
@@ -779,10 +789,31 @@ pub(crate) fn index_bytes(indices: &[u16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(indices.as_ptr().cast(), std::mem::size_of_val(indices)) }
 }
 
-/// Gives a world program the frame's camera and light, and no sinking.
+/// `viewproj` for points given about `origin` (`viewproj` × a move by `origin`), worked
+/// in f64. The world is drawn about the camera: at absolute coordinates (Goodsprings
+/// lies near x = -67000, where an f32 step is 0.008 units) each vertex's product with
+/// the view-projection loses about 0.01 units of depth, and surfaces closer than about
+/// 0.05 units (a rug or paper on a floor, kit walls laid over each other) took turns in
+/// front from frame to frame (`depth_precision_tests`). The original draws each object
+/// through its world-view matrix made on the CPU, so its vertices stay small too.
+pub(crate) fn about_origin(viewproj: &Mat4, origin: Vec3) -> Mat4 {
+    (viewproj.as_dmat4() * glam::DMat4::from_translation(origin.as_dvec3())).as_mat4()
+}
+
+/// A model matrix whose result is about `origin`: its move less the origin (an f32
+/// subtraction of near numbers, so exact or close to it).
+pub(crate) fn model_about(model: &Mat4, origin: Vec3) -> Mat4 {
+    let mut m = *model;
+    m.w_axis -= origin.extend(0.0);
+    m
+}
+
+/// Gives a world program the frame's camera and light, and no sinking. The program
+/// draws about the camera ([`about_origin`]): models through [`model_about`].
 pub(crate) unsafe fn set_frame(gl: &glow::Context, program: glow::Program, u: &Uniforms, viewproj: &Mat4, camera: Vec3, light: &Lighting) {
     gl.use_program(Some(program));
-    gl.uniform_matrix_4_f32_slice(u.viewproj.as_ref(), false, &viewproj.to_cols_array());
+    gl.uniform_matrix_4_f32_slice(u.viewproj.as_ref(), false, &about_origin(viewproj, camera).to_cols_array());
+    gl.uniform_3_f32(u.origin.as_ref(), camera.x, camera.y, camera.z);
     gl.uniform_3_f32(u.camera.as_ref(), camera.x, camera.y, camera.z);
     gl.uniform_3_f32(u.sun_dir.as_ref(), light.sun_dir.x, light.sun_dir.y, light.sun_dir.z);
     gl.uniform_3_f32(u.sun_col.as_ref(), light.sun_col.x, light.sun_col.y, light.sun_col.z);
@@ -869,6 +900,7 @@ unsafe fn build_program(gl: &glow::Context, prelude: &str, vita: bool, defines: 
         haze: loc("u_haze"),
         viewproj: loc("u_viewproj"),
         model: loc("u_model"),
+        origin: loc("u_origin"),
         camera: loc("u_camera"),
         sun_dir: loc("u_sun_dir"),
         fog_near: loc("u_fog_near"),
@@ -922,4 +954,131 @@ pub fn placement_matrix(p: &nvv_esm::typed::Placement) -> Mat4 {
         r[0][2] * s, r[1][2] * s, r[2][2] * s, 0.0,
         p.pos[0], p.pos[1], p.pos[2], 1.0,
     ])
+}
+
+#[cfg(test)]
+mod depth_precision_tests {
+    use glam::{DVec3, Mat4, Vec3, Vec4};
+
+    /// The world vertex shader's arithmetic (`VS`: `wp = u_model * vec4(a_pos, 1.0)`,
+    /// `gl_Position = u_viewproj * wp`) in f32, as the GPU does it, to the 24-bit depth the
+    /// framebuffer keeps.
+    fn depth(viewproj: Mat4, model: Mat4, a_pos: Vec3) -> Option<u32> {
+        let wp = model * Vec4::new(a_pos.x, a_pos.y, a_pos.z, 1.0);
+        let c = viewproj * wp;
+        if c.w <= 0.0 {
+            return None;
+        }
+        let z = (c.z / c.w) * 0.5 + 0.5;
+        (0.0..=1.0).contains(&z).then(|| (z as f64 * ((1u32 << 24) - 1) as f64).round() as u32)
+    }
+
+    /// How many of the floor points a surface `gap` units over the floor fails to cover
+    /// (its depth not nearer: LEQUAL lets the floor through or ties), for cameras walking
+    /// through Goodsprings, with the world drawn at its absolute coordinates (as before) or
+    /// about the camera as the renderer now draws it (`about_origin`, `model_about`).
+    fn misses(gap: f32, relative: bool) -> (u32, u32) {
+        // The world's projection (World::new: 65 degrees, near 10, far FOG_FAR + 2000).
+        let proj = Mat4::perspective_rh_gl(65f32.to_radians(), 960.0 / 544.0, 10.0, 302_000.0);
+        let floor = 8302.37f64;
+        let (mut miss, mut all) = (0, 0);
+        for step in 0..64 {
+            // A walk: the eye 60 units over the floor, a third of a unit a frame.
+            let eye = DVec3::new(-67162.4 + step as f64 * 0.31, 2165.7 + step as f64 * 0.17, floor + 60.0);
+            // Looking about, 20 to 35 degrees down.
+            let (yaw, down) = (step as f64 * 0.37, 0.35 + (step % 7) as f64 * 0.04);
+            let look = DVec3::new(yaw.cos() * down.cos(), yaw.sin() * down.cos(), -down.sin()).as_vec3();
+            // The game's view-projection, made in f32 at absolute coordinates (World::frame).
+            let cam = eye.as_vec3();
+            let vp_abs = proj * Mat4::look_to_rh(cam, look, Vec3::Z);
+            let (vp, model) = if relative {
+                (super::about_origin(&vp_abs, cam), super::model_about(&Mat4::IDENTITY, cam))
+            } else {
+                (vp_abs, Mat4::IDENTITY)
+            };
+            for i in 0..24 {
+                for j in 0..24 {
+                    // Floor points 100 to 400 units ahead, the vertices as the cook stores
+                    // them (f32 world coordinates).
+                    let (ahead, across) = (100.0 + i as f64 * 12.5, -150.0 + j as f64 * 12.7);
+                    let p = DVec3::new(eye.x + ahead * yaw.cos() - across * yaw.sin(), eye.y + ahead * yaw.sin() + across * yaw.cos(), floor);
+                    let under = p.as_vec3();
+                    let over = (p + DVec3::Z * gap as f64).as_vec3();
+                    let (Some(a), Some(b)) = (depth(vp, model, under), depth(vp, model, over)) else { continue };
+                    all += 1;
+                    if b >= a {
+                        miss += 1;
+                    }
+                }
+            }
+        }
+        (miss, all)
+    }
+
+    #[test]
+    fn near_surfaces_keep_their_order_when_drawn_about_the_camera() {
+        for gap in [0.005f32, 0.01, 0.02, 0.05, 0.1, 0.5] {
+            let (ma, n) = misses(gap, false);
+            let (mr, _) = misses(gap, true);
+            eprintln!("gap {gap}: absolute {ma}/{n} misordered, about the camera {mr}/{n}");
+            assert!(n > 30_000);
+            // About the camera, a surface 0.01 units over the floor covers it everywhere
+            // (at 0.005 the 24-bit depth itself runs out at 400 units, on a few points).
+            if gap >= 0.01 {
+                assert_eq!(mr, 0, "gap {gap}");
+            } else {
+                assert!(mr * 1000 < n, "gap {gap}: {mr}/{n}");
+            }
+            // At Goodsprings' absolute coordinates, surfaces 0.02 or less apart lose often.
+            if gap <= 0.02 {
+                assert!(ma > n / 10, "gap {gap}: {ma}/{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_view_looks_along_its_direction_at_goodsprings() {
+        // A unit direction added to an eye at Goodsprings rounds to the f32 grid there
+        // (0.0078 units across x): looking at that point turns the view.
+        let worst = |to: bool| {
+            let mut worst = 0.0f32;
+            for k in 0..200 {
+                let cam = Vec3::new(-67162.4 + k as f32 * 0.137, 2165.7 + k as f32 * 0.051, 8362.4);
+                let a = k as f32 * 0.031;
+                let dir = Vec3::new(a.cos() * 0.9, a.sin() * 0.9, -0.2).normalize();
+                let m = if to { Mat4::look_to_rh(cam, dir, Vec3::Z) } else { Mat4::look_at_rh(cam, cam + dir, Vec3::Z) };
+                let forward = -Vec3::new(m.x_axis.z, m.y_axis.z, m.z_axis.z);
+                worst = worst.max(forward.angle_between(dir).to_degrees());
+            }
+            worst
+        };
+        let (at, to) = (worst(false), worst(true));
+        eprintln!("view turned by up to {at:.3} degrees looking at cam + dir, {to:.5} looking along dir");
+        assert!(at > 0.1, "{at}");
+        assert!(to < 0.001, "{to}");
+    }
+
+    #[test]
+    fn drawing_about_the_camera_puts_everything_where_it_was() {
+        let proj = Mat4::perspective_rh_gl(65f32.to_radians(), 960.0 / 544.0, 10.0, 302_000.0);
+        let cam = Vec3::new(-67162.4, 2165.7, 8362.4);
+        let look = Vec3::new(0.8, 0.3, -0.2);
+        let vp = proj * Mat4::look_to_rh(cam, look, Vec3::Z);
+        // The view as the CPU made it, worked in f64: the truth both are measured against.
+        let truth = vp.as_dmat4();
+        let model = Mat4::from_scale_rotation_translation(Vec3::splat(1.5), glam::Quat::from_rotation_z(0.7), Vec3::new(-66900.0, 2300.0, 8300.0));
+        let (rvp, rm) = (super::about_origin(&vp, cam), super::model_about(&model, cam));
+        for p in [Vec3::ZERO, Vec3::new(30.0, -12.0, 4.0), Vec3::new(-100.0, 50.0, 80.0), Vec3::new(150.0, 40.0, -5.0)] {
+            let t = truth * model.as_dmat4() * p.as_dvec3().extend(1.0);
+            let t = t.truncate() / t.w;
+            let b = rvp * (rm * p.extend(1.0));
+            let b = (b.truncate() / b.w).as_dvec3();
+            // Where it is on the screen and how deep, as the f64 view has it.
+            assert!((t.x - b.x).abs() < 1e-5 && (t.y - b.y).abs() < 1e-5, "{t} {b}");
+            assert!((t.z - b.z).abs() < 2e-7, "{t} {b}");
+            // The world place the light and fog use (`wp = rp + u_origin`).
+            let w = (rm * p.extend(1.0)).truncate() + cam;
+            assert!(w.distance((model * p.extend(1.0)).truncate()) < 0.02);
+        }
+    }
 }

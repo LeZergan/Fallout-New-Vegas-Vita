@@ -214,11 +214,8 @@ impl IdleDriver {
                 self.parts.insert(p.actor, key);
                 self.retry.remove(&p.actor);
             }
-            match self.runs.get(&i) {
-                // Another idle (a line's own, a script's) comes first; a gesture plays on
-                // within its part.
-                Some((r, why)) if !r.ended() && (*why != IdleSource::Gesture || !changed) => continue,
-                _ => {}
+            if !line_may_start_gesture(self.runs.get(&i).map(|(r, _)| r)) {
+                continue;
             }
             if self.retry.get(&p.actor).is_some_and(|&t| t > self.clock) {
                 continue;
@@ -513,5 +510,42 @@ impl IdleDriver {
         self.started += 1;
         g.set_idle_playing(actor, Some(idle));
         Some(line)
+    }
+}
+
+/// Whether a conversation's line (or a turn to listen) may start a talking gesture on an
+/// actor with `running` playing on it: only when nothing plays or what played is ending.
+/// HighProcess::StartIdleAnimation (@fnv 0x008dab40, decomp fallout/ai/highprocess.cpp),
+/// called for the speaker and the listener of every line by MobileObject::SpeakSoundFunction
+/// (@fnv 0x009344d0, decomp fallout/ai/mobileobject.cpp) with no idle of the line's own,
+/// picks from the idle tree only `if (!idle && !IsSpecialIdlePlaying())`: a gesture under
+/// way plays on through the next lines. Started over at every line and every turn, Doc
+/// Mitchell's gestures changed up to five times a second in the psych test
+/// (codex-crash-20261218/device.log 232-235 s) and the same one began again three times in
+/// 1.5 s (316.7-318.1 s).
+fn line_may_start_gesture(running: Option<&Run>) -> bool {
+    running.is_none_or(Run::ended)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(len: f32, passes: Option<u32>) -> Run {
+        let clip = nvv_game::idleplay::IdleClip { clip: "g.nvk".into(), len, loop_range: None, fade_in: 0.83, fade_out: 0.2, skeleton: "s".into() };
+        Run::new(1, clip, passes)
+    }
+
+    #[test]
+    fn a_gesture_under_way_plays_on_through_the_next_lines() {
+        assert!(line_may_start_gesture(None));
+        let mut g = run(6.7, Some(1));
+        g.advance(0.2);
+        // A new line 0.2 s in: the gesture is not started over.
+        assert!(!line_may_start_gesture(Some(&g)));
+        // Played out: the next line picks again.
+        g.advance(6.6);
+        assert!(g.ended());
+        assert!(line_may_start_gesture(Some(&g)));
     }
 }

@@ -133,7 +133,7 @@ impl Renderer {
         let program = usize::from(tested || !self.split_alpha);
         let texture = look.texture.map_or(self.textures.white(), |i| self.textures.get(i));
         let give = Given {
-            model: model.to_cols_array(),
+            model: crate::model_about(model, self.origin).to_cols_array(),
             alpha_ref: match look.alpha {
                 Alpha::Opaque => -1.0,
                 Alpha::Test(t) => t as f32 / 255.0,
@@ -245,6 +245,7 @@ impl Renderer {
 
     /// Gives both programs the frame's camera and light.
     pub(crate) fn begin_packed(&mut self, viewproj: &Mat4, camera: glam::Vec3, light: &Lighting) {
+        self.origin = camera;
         self.packed.forget();
         self.packed.light = *light;
         for given in self.packed.given.iter_mut().flatten() {

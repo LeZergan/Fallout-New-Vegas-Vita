@@ -272,6 +272,8 @@ pub struct World {
     /// a colour over the screen; the modifiers seen on screen (for the log).
     imads: crate::imods::Imads,
     blood: Option<crate::imods::ScreenBlood>,
+    /// The screen blood's atlas being read on a worker ([`crate::imods::ScreenBlood::read`]).
+    blood_read: Option<std::sync::mpsc::Receiver<crate::imods::BloodRead>>,
     blood_clears: u32,
     imod_grade: Option<[f32; 12]>,
     imod_fade: [f32; 4],
@@ -324,6 +326,9 @@ pub struct World {
     decals: Vec<nvv_game::decals::Decal>,
     decal_casts: Vec<nvv_game::decals::Cast>,
     decal_ready: Option<bool>,
+    /// The blood mark texture read on a worker (name, bytes): read on the first frame it
+    /// cost 650-950 ms on the Vita (lab runs 1 and 2, 2026-12-21).
+    decal_read: Option<std::sync::mpsc::Receiver<Option<(String, Vec<u8>)>>>,
     /// The sound of each limb explosion (`actors/limb_sounds.txt`): its reach and files.
     limb_sounds: Option<HashMap<u32, (f32, f32, Vec<String>)>>,
     /// Destructible objects (`crate::gamedestruct`): the loose objects whose base has
@@ -362,6 +367,10 @@ pub struct World {
     /// Bodies' cut files read on a worker, and the cuts waiting for them (`crate::gamegore::CutReads`).
     gore_reads: crate::gamegore::CutReads,
     gore_waiting: Vec<crate::gamegore::CutWait>,
+    /// Bodies' cuts made on a worker (`crate::gamegore::CutPlans`), and the files read for
+    /// a body whose cuts are still to make.
+    gore_plans: crate::gamegore::CutPlans,
+    gore_kept: HashMap<usize, Option<crate::gamegore::CutFileSet>>,
     /// NPCs' weapon files read ahead on a worker (`crate::gamecombat::WeaponAhead`).
     weapon_ahead: crate::gamecombat::WeaponAhead,
     /// A vendor's repair service while the player is at it (`crate::gamerepair`).
@@ -789,6 +798,10 @@ pub struct World {
     /// seconds to the next look at the inventory.
     not_cooked: std::collections::HashSet<u32>,
     carried_check: f32,
+    /// Weapon files being read on a worker for [`World::refresh_carried`] (id, name if
+    /// cooked): each read cost about 380 ms on the Vita's card, five after a load made
+    /// a 1.9 s frame (lab run 2, 2026-12-21).
+    carried_ahead: Option<std::sync::mpsc::Receiver<Vec<(u32, Option<String>)>>>,
     mags: HashMap<u32, u32>,
     /// The bodies whose gun was taken.
     loot_taken_guns: Vec<u32>,
@@ -1695,6 +1708,7 @@ pub fn load() -> Option<World> {
         last_viewproj: Mat4::IDENTITY,
         imads: crate::imods::Imads::load(Path::new(config::cooked_dir())),
         blood: None,
+        blood_read: None,
         blood_clears: 0,
         imod_grade: None,
         imod_fade: [0.0; 4],
@@ -1727,6 +1741,7 @@ pub fn load() -> Option<World> {
         decals: Vec::new(),
         decal_casts: Vec::new(),
         decal_ready: None,
+        decal_read: None,
         limb_sounds: Some(load_limb_sounds(Path::new(config::cooked_dir()))),
         dest_refs: None,
         dest_hits: Vec::new(),
@@ -1757,6 +1772,8 @@ pub fn load() -> Option<World> {
         gore_check: 0.0,
         gore_reads: crate::gamegore::CutReads::default(),
         gore_waiting: Vec::new(),
+        gore_plans: Default::default(),
+        gore_kept: HashMap::new(),
         weapon_ahead: crate::gamecombat::WeaponAhead::default(),
         repair_svc: None,
         objects: {
@@ -2059,6 +2076,7 @@ pub fn load() -> Option<World> {
         craft: None,
         not_cooked: Default::default(),
         carried_check: 0.0,
+        carried_ahead: None,
         mags: HashMap::new(),
         loot_taken_guns: Vec::new(),
         vats: nvv_game::vats::Vats::new(5, nvv_game::vats::Settings::parse(&std::fs::read_to_string(Path::new(config::cooked_dir()).join("weapon").join("vats.txt")).unwrap_or_default())),
@@ -2485,6 +2503,9 @@ impl World {
         // The carried weapons follow the game's inventory (once a second, and as the Pip-Boy
         // is up).
         self.carried_check -= dt;
+        if self.carried_ahead.is_some() && self.take_carried_ahead() {
+            self.follow_equipped();
+        }
         if self.carried_check <= 0.0 || (self.pipboy.open && self.carried_check < 0.9) {
             self.carried_check = 1.0;
             self.refresh_carried();
@@ -3663,7 +3684,10 @@ impl World {
                 (eye, d)
             }
         };
-        let viewproj = self.proj * Mat4::look_at_rh(cam, cam + view_dir, view_up);
+        // Along the direction itself: `cam + view_dir` rounds to the f32 grid of the world's
+        // coordinates (0.008 units at Goodsprings), which turned a unit direction by up to
+        // half a degree, changing as the eye moved: the world shook against the arms.
+        let viewproj = self.proj * Mat4::look_to_rh(cam, view_dir, view_up);
         self.last_viewproj = viewproj;
         // Loose objects: a finger on one holds it (not in a menu, V.A.T.S., a
         // conversation, nor with "using things" turned off by a script); R throws it.
@@ -3787,9 +3811,11 @@ impl World {
         self.part("mu.radio", t_mu);
         self.note("music", t_music);
         let t_sky = crate::now_us();
+        let mut pt_sky = t_sky;
         // TRIANGLE runs the clock while flying (on foot it opens the Pip-Boy).
         let rate = if !self.walking && pad.buttons & SCE_CTRL_TRIANGLE != 0 { config::FAST_HOURS_PER_SECOND } else { config::TIMESCALE / 3600.0 };
         self.discover(dt);
+        probe("sky.discover", &mut pt_sky);
         // The game's clock and New Vitas's are one: a script that set GameHour (the
         // opening's 23:00, VCG00 stage 0; 8:00 as Doc Mitchell says goodbye, VCG01 stage
         // 200) moves the sky's; the day passing here runs the game's calendar, so the
@@ -3832,8 +3858,26 @@ impl World {
             // The Display page's Brightness, on top of the scripts' modifiers.
             e.brightness *= self.settings.brightness_scale();
             // The blood on the screen: read at the first frame, the scripts' calls, its age.
+            // (read on a worker; the calls made before it is in pass unseen).
+            if self.blood.is_none() && self.blood_read.is_none() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.blood_read = Some(rx);
+                spawn_job(Box::new(move || {
+                    let _ = tx.send(crate::imods::ScreenBlood::read(Path::new(config::cooked_dir())));
+                }));
+            }
             if self.blood.is_none() {
-                self.blood = Some(crate::imods::ScreenBlood::load(&mut self.renderer, Path::new(config::cooked_dir())));
+                match self.blood_read.as_ref().map(|rx| rx.try_recv()) {
+                    Some(Ok(read)) => {
+                        self.blood_read = None;
+                        self.blood = Some(crate::imods::ScreenBlood::from_read(&mut self.renderer, read));
+                    }
+                    Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                        self.blood_read = None;
+                        self.blood = Some(crate::imods::ScreenBlood::load(&mut self.renderer, Path::new(config::cooked_dir())));
+                    }
+                    _ => {}
+                }
             }
             let (calls, clears) = self.game.take_splatter();
             if let Some(b) = self.blood.as_mut() {
@@ -3875,6 +3919,7 @@ impl World {
                 }
             }
         }
+        probe("sky.clock", &mut pt_sky);
         // The weather: the climate's or the region's list, a script's weather, the change
         // under way (outside; inside it waits, but scripts' requests are taken).
         let (request, release) = self.game.take_weather();
@@ -3910,6 +3955,7 @@ impl World {
         if let Some(f) = sky_frame.as_mut() {
             f.days = self.game.calendar().map_or(0.0, |c| c[4]);
         }
+        probe("sky.weather", &mut pt_sky);
         // The weather's rain and lightning (only a Rainy weather of the game's rains).
         if let Some(ws) = self.weather_sys.as_ref() {
             let (cur, prev, fade) = (ws.current, ws.previous, ws.fade);
@@ -3929,11 +3975,13 @@ impl World {
                 self.weather = Some(f.weather);
             }
         }
+        probe("sky.rain", &mut pt_sky);
         // What the glows that name a light or a region shine like now.
         if let Some(sky) = self.sky.as_ref() {
             let now = self.weather_sys.as_ref().map(|w| (w.current, w.previous.map(|p| (p, w.fade))));
             self.renderer.emittance.update(&sky.data, self.hour, now.map(|n| n.0), now.and_then(|n| n.1));
         }
+        probe("sky.glows", &mut pt_sky);
         // The hand-made green only without the game's NightScopeISFX (applied with the modifiers).
         let nv_scope = self.active_scope() == Some(true) && self.imads.effect_of(NIGHT_SCOPE_ISFX, 0.0).is_none();
         if let Some(cell) = self.inside.as_ref().map(|i| i.0) {
@@ -4061,6 +4109,11 @@ impl World {
         }
         let light = self.weather_fx.lit(self.with_pipboy_light(light));
         self.note("sky", t_sky);
+        // The sky's parts belong to this frame (the drain after the fight ran before them).
+        let probes: Vec<(&'static str, u64)> = PROBES.with(|p| p.borrow_mut().drain(..).collect());
+        for (name, us) in probes {
+            self.record(name, us as f32 / 1000.0);
+        }
         let reach = self.quality.reach();
         self.scene_detail = approach_detail(self.scene_detail, [reach.small, reach.pixels], real_dt);
         // Keep world geometry from jumping to scope-level detail in close-ups.
@@ -4342,14 +4395,22 @@ impl World {
                 if a.placed[i].place == place {
                     continue;
                 }
-                crate::info!("{} is now in {:?} at ({:.0}, {:.0}, {:.0})", a.placed[i].name, place, feet[0], feet[1], feet[2]);
                 a.placed[i].place = place;
                 a.states[i].pos = Vec3::from(feet);
                 moved = true;
-                // Its walk starts again in the area it is now in.
-                if let Some(ai) = self.gai.as_mut() {
-                    ai.drop_actor(r);
-                }
+                // Its walk goes on from where it was put, at once when the loaded area
+                // holds it (Actor::MoveActorAndFollowers @fnv 0x008ad1c0, `GameAi::rejoin`),
+                // else with the area it is in.
+                let dead = a.states[i].dead;
+                let walks = match (self.gai.as_mut(), self.game.game_mut()) {
+                    (Some(gai), Some(g)) if !dead => gai.rejoin(g, r, place, feet),
+                    (Some(gai), _) => {
+                        gai.drop_actor(r);
+                        false
+                    }
+                    _ => false,
+                };
+                crate::info!("{} is now in {:?} at ({:.0}, {:.0}, {:.0}){}", a.placed[i].name, place, feet[0], feet[1], feet[2], if walks { ", walking on at once" } else { "" });
             }
         }
         if moved {
@@ -6610,6 +6671,11 @@ impl World {
             if !a.states[i].dead || a.ragdoll.contains_key(&i) || self.ragdolled.contains(&i) {
                 continue;
             }
+            // Its skeleton read on a worker first: laid on a later look (once a second).
+            if !a.rig_ready(i, &spawn_job) {
+                self.pose_check = self.pose_check.min(0.2);
+                continue;
+            }
             if a.set_stored_pose(i, pose.0, pose.1, pose.2, &pose.3) {
                 laid += 1;
             }
@@ -6632,20 +6698,50 @@ impl World {
         let have: Vec<u32> = self.game.inventory().into_iter().filter(|r| r.tab == 0).map(|r| r.id).collect();
         let held = self.gun.def.id;
         self.carried.retain(|c| c.0 == held || have.contains(&c.0));
-        for id in have {
-            if self.carried.iter().any(|c| c.0 == id) || self.not_cooked.contains(&id) {
-                continue;
+        self.take_carried_ahead();
+        if self.carried_ahead.is_some() {
+            return;
+        }
+        let new: Vec<u32> = have.into_iter().filter(|id| !self.carried.iter().any(|c| c.0 == *id) && !self.not_cooked.contains(id)).collect();
+        if new.is_empty() {
+            return;
+        }
+        // The files are read on a worker; the names join on a later frame.
+        let dir = dir.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.carried_ahead = Some(rx);
+        spawn_job(Box::new(move || {
+            let found = new.into_iter().map(|id| (id, nvv_game::weapon::WeaponDef::load_id(&dir, id).map(|d| d.name))).collect();
+            let _ = tx.send(found);
+        }));
+    }
+
+    /// Takes the weapon names read by [`World::refresh_carried`]'s worker, if they are
+    /// in; true when some were.
+    fn take_carried_ahead(&mut self) -> bool {
+        let Some(rx) = &self.carried_ahead else { return false };
+        let found = match rx.try_recv() {
+            Ok(found) => found,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.carried_ahead = None;
+                return false;
             }
-            match nvv_game::weapon::WeaponDef::load_id(dir, id) {
-                Some(def) => {
-                    crate::info!("Carried: {} ({id:08X})", def.name);
-                    self.carried.push((id, def.name));
+        };
+        self.carried_ahead = None;
+        for (id, name) in found {
+            match name {
+                Some(name) if !self.carried.iter().any(|c| c.0 == id) => {
+                    crate::info!("Carried: {name} ({id:08X})");
+                    self.carried.push((id, name));
                 }
+                Some(_) => {}
                 None => {
                     self.not_cooked.insert(id);
                 }
             }
         }
+        true
     }
 
     /// The hand follows a script's EquipItem or UnequipItem on the player (Sunny Smiles's
@@ -13130,6 +13226,9 @@ impl World {
             if let Some((p, t)) = self.swing {
                 h.set(p, t);
             }
+            // The arms follow the view's pitch as the original's do (UpdateArmRotation
+            // @fnv 0x00952290): wholly down the sights and in a shot, else 0.85 of it.
+            h.follow_view(self.last_dt, self.aim > 0.5);
             let mut sway = if self.gun.reloading() { Vec3::ZERO } else { self.gun.sway() };
             if self.block > 0.001 {
                 let b = self.block * self.block * (3.0 - 2.0 * self.block);
@@ -13145,7 +13244,7 @@ impl World {
             return;
         }
         let Some(h) = &self.in_hand else { return };
-        let vp = self.gun_proj * Mat4::look_at_rh(self.eye, self.eye + dir, Vec3::Z);
+        let vp = self.gun_proj * Mat4::look_to_rh(self.eye, dir, Vec3::Z);
         h.draw(&mut self.renderer, &vp, &self.gun.held(self.eye, dir), self.eye, light);
     }
 
@@ -13452,12 +13551,29 @@ impl World {
         if self.actors.is_none() {
             return;
         }
+        if self.decal_ready.is_none() && self.decal_read.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.decal_read = Some(rx);
+            spawn_job(Box::new(move || {
+                let dir = Path::new(config::cooked_dir());
+                let text = std::fs::read_to_string(dir.join("actors").join("decals.txt")).unwrap_or_default();
+                let name = text.lines().find_map(|l| l.strip_prefix("blood ")).map(|n| n.trim().to_string());
+                let _ = tx.send(name.and_then(|name| nvv_cooked::read_texture(dir, &name).map(|bytes| (name, bytes))));
+            }));
+        }
         if self.decal_ready.is_none() {
-            let text = std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("decals.txt")).unwrap_or_default();
-            let name = text.lines().find_map(|l| l.strip_prefix("blood ")).map(|n| n.trim().to_string());
+            let read = match self.decal_read.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(read)) => read,
+                Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                    // Not in yet: the marks asked for wait their turn.
+                    return;
+                }
+                _ => None,
+            };
+            self.decal_read = None;
             let mut ok = false;
-            if let Some(name) = name {
-                if let Some(bytes) = nvv_cooked::read_texture(Path::new(config::cooked_dir()), &name) {
+            if let Some((name, bytes)) = read {
+                {
                     let gl = &self.renderer.gl;
                     if self.renderer.textures.load_dds(gl, &name, &bytes, 0).is_some() {
                         if let Some(actors) = self.actors.as_ref() {
@@ -19851,8 +19967,10 @@ impl World {
     }
 
     /// The cuts whose files are read: drawn, each body's in the order they came, with the
-    /// pieces thrown (as `gore_resolve` did at once before the files were read ahead).
+    /// pieces thrown (as `gore_resolve` did at once before the files were read ahead). Each
+    /// cut is made on a worker (`gore_plans`); a body's later cuts wait for its earlier.
     fn gore_cuts_frame(&mut self) {
+        let mut blocked: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut k = 0;
         while k < self.gore_waiting.len() {
             let (i, rf) = (self.gore_waiting[k].actor, self.gore_waiting[k].rf);
@@ -19860,23 +19978,38 @@ impl World {
             if !same {
                 self.gore_waiting.remove(k);
                 self.gore_reads.forget(i);
+                self.gore_plans.forget(i);
+                self.gore_kept.remove(&i);
                 continue;
             }
-            let Some(files) = self.gore_files(i) else {
+            if blocked.contains(&i) {
                 k += 1;
                 continue;
-            };
-            let mut n = k;
-            let mut mine = Vec::new();
-            while n < self.gore_waiting.len() {
-                if self.gore_waiting[n].actor == i {
-                    mine.push(self.gore_waiting.remove(n));
-                } else {
-                    n += 1;
+            }
+            // Its files: kept from its earlier cut, or read (a cut being made needs none).
+            if !self.gore_kept.contains_key(&i) && !self.gore_plans.making(i) {
+                match self.gore_files(i) {
+                    Some(files) => {
+                        self.gore_kept.insert(i, files);
+                    }
+                    None => {
+                        blocked.insert(i);
+                        k += 1;
+                        continue;
+                    }
                 }
             }
-            for w in mine {
-                self.gore_apply(w.actor, &w.data, &w.new, w.dir, true, files.as_ref());
+            let w = self.gore_waiting.remove(k);
+            let files = self.gore_kept.remove(&i).flatten();
+            let made = self.gore_apply(w.actor, &w.data, &w.new, w.dir, true, files.as_ref());
+            if made.is_none() {
+                // Being made: it keeps its place, and the body's later cuts wait.
+                self.gore_waiting.insert(k, w);
+                blocked.insert(i);
+                k += 1;
+            }
+            if self.gore_waiting.iter().any(|x| x.actor == i) {
+                self.gore_kept.insert(i, files);
             }
         }
     }
@@ -19884,21 +20017,34 @@ impl World {
     /// Parts gone from actor `i`: its models cut (the triangles of what is gone left off,
     /// the caps of it drawn), and, with `spawn`, what a body gives up: a severed limb flying
     /// off with its skin, the bits of an exploded part, the blood. False when its models are
-    /// not up yet (asked again later).
-    fn gore_apply(&mut self, i: usize, data: &fnv_combat::data::BodyPartData, new: &[(i32, bool)], dir: Vec3, spawn: bool, files: Option<&crate::gamegore::CutFileSet>) -> bool {
-        let Some(actors) = self.actors.as_ref() else { return false };
-        let Some(pose) = actors.borrow_mut().skin_pose(i) else { return false };
+    /// not up yet (asked again later); None while the cut is made on a worker.
+    fn gore_apply(&mut self, i: usize, data: &fnv_combat::data::BodyPartData, new: &[(i32, bool)], dir: Vec3, spawn: bool, files: Option<&crate::gamegore::CutFileSet>) -> Option<bool> {
+        let Some(actors) = self.actors.as_ref() else { return Some(false) };
+        let Some(pose) = actors.borrow_mut().skin_pose(i) else { return Some(false) };
         let group = nvv_game::gore::group_of(data, new, &pose.names, &pose.parents);
         let mut groups = self.gore_groups.get(&i).cloned().unwrap_or_default();
         groups.push(group);
         let gi = groups.len() - 1;
         let cooked = Path::new(config::cooked_dir());
-        let mut read = |sub: &str, name: &str| crate::gamegore::cut_file(files, cooked, sub, name);
-        let Some(pieces) = nvv_game::gore::cut_actor_with(&mut self.renderer, &mut actors.borrow_mut(), i, &groups, spawn.then_some(gi), &mut read, &mut self.gore_serial) else { return false };
+        // The cut (models parsed, triangles sorted, the piece skinned) on a worker; here only
+        // what it made goes to the GPU (`nvv_game::gore::apply_cut`, the same cut).
+        let state = {
+            let mut a = actors.borrow_mut();
+            self.gore_plans.cut(i, &groups, spawn.then_some(gi), crate::now_us(), cooked, || {
+                let (models, skin) = nvv_game::gore::cut_inputs(&mut a, i)?;
+                Some((models, skin, files.cloned()))
+            }, |job| crate::jobs::spawn(job))
+        };
+        let cuts = match state {
+            None => return Some(false),
+            Some(crate::gamegore::PlanState::Waiting) => return None,
+            Some(crate::gamegore::PlanState::Ready(c)) => c,
+        };
+        let Some(pieces) = nvv_game::gore::apply_cut(&mut self.renderer, &mut actors.borrow_mut(), i, &cuts, &mut self.gore_serial) else { return Some(false) };
         self.gore_groups.insert(i, groups);
         self.gore_cut.insert(i);
         if !spawn {
-            return true;
+            return Some(true);
         }
         let place = actors.borrow().placed[i].place;
         let mut seed = self.vats_rng ^ (i as u32).wrapping_mul(2_654_435_761) | 1;
@@ -19992,7 +20138,7 @@ impl World {
                 self.impact_queue.push((at + o, None));
             }
         }
-        true
+        Some(true)
     }
 
     /// A piece thrown: a body of its own in the gore physics, drawn where it is; the oldest
@@ -20046,13 +20192,20 @@ impl World {
             }
             let Some(base) = self.game.ref_base(rf) else { continue };
             let Some(data) = self.gore.of_base(base).cloned() else { continue };
-            // Its files read on a worker first: looked at again soon.
-            let Some(files) = self.gore_files(i) else {
-                self.gore_check = self.gore_check.min(0.1);
-                continue;
+            // Its files read on a worker first, then its cut made on one: looked at again soon.
+            let files = if self.gore_plans.making(i) {
+                None
+            } else {
+                let Some(files) = self.gore_files(i) else {
+                    self.gore_check = self.gore_check.min(0.1);
+                    continue;
+                };
+                files
             };
-            if self.gore_apply(i, &data, &gone, Vec3::Z, false, files.as_ref()) {
-                crate::info!("Dismember: a body lies with parts gone ({} of them), cut as the game has it", gone.len());
+            match self.gore_apply(i, &data, &gone, Vec3::Z, false, files.as_ref()) {
+                Some(true) => crate::info!("Dismember: a body lies with parts gone ({} of them), cut as the game has it", gone.len()),
+                Some(false) => {}
+                None => self.gore_check = self.gore_check.min(0.1),
             }
         }
     }
@@ -20202,6 +20355,8 @@ impl World {
         self.gore_cut.remove(&i);
         self.gore_waiting.retain(|w| w.actor != i);
         self.gore_reads.forget(i);
+        self.gore_plans.forget(i);
+        self.gore_kept.remove(&i);
         self.pending_rag.retain(|&k| k != i);
         self.rag_queue.push(nvv_ragdoll::Request::Retire(i as u32));
         self.ragdolled.retain(|&k| k != i);

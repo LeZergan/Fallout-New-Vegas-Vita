@@ -56,6 +56,51 @@ fn a_load_in_the_middle_of_the_den_fight_ends_as_the_straight_run() {
     assert_eq!(straight, loaded);
 }
 
+/// A follower put somewhere else at once (brought through a door with the player, a
+/// MoveTo) walks on from there at once when the loaded area holds it, and is let go
+/// otherwise (`GameAi::rejoin`, Actor::MoveActorAndFollowers @fnv 0x008ad1c0).
+#[test]
+#[ignore = "requires NVV_COOKED pointing to the cooked game and navmesh"]
+fn a_follower_moved_into_the_loaded_area_walks_on_at_once() {
+    let cooked = PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked data"));
+    let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
+        fnv_snap::from_reader(std::fs::File::open(cooked.join("game.snap")).unwrap()).unwrap();
+    let (forms, refs, data) = (Box::leak(Box::new(forms)), Box::leak(Box::new(refs)), Box::leak(Box::new(data)));
+    let world = fnv_sim::World::new(forms, refs, Default::default());
+    let cfg = fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, package_interval: Some(10.0), quest_scripts_per_frame: Some(16), ..Default::default() };
+    let mut game = fnv_game::Game::new(data, world, cfg);
+    game.new_game();
+    let sunny = refs.by_edid("SunnyRef").unwrap();
+    let marker = |edid| refs.get(refs.by_edid(edid).unwrap()).unwrap();
+    let bottles = marker("VCG02SunnyOutsideMarkerREF");
+    let worldspace = refs.cell_world[&bottles.cell.unwrap()];
+    game.set_actor_place(sunny, bottles.cell, bottles.pos, 0.0).unwrap();
+    game.set_actor_place(FormId::PLAYER_REF, bottles.cell, bottles.pos, 0.0).unwrap();
+    game.player_entered(bottles.cell);
+    let mut ai = gameai::GameAi::load(&cooked).expect("Vita navmesh");
+    let (cx, cy) = fnv_world::cell_of(bottles.pos[0], bottles.pos[1]);
+    let start = std::time::Instant::now();
+    while !ai.want(gameai::Area::Ext(worldspace.0, cx, cy)) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "Vita nav area did not load");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    ai.enter(&mut game, &[(sunny.0, bottles.pos, false)], false).unwrap();
+    assert!(ai.feet(sunny.0).is_some(), "Sunny walks in the loaded area");
+    let place = nvv_cooked::interiors::Place::Exterior(worldspace.0);
+    // Put beside the player, a few steps on: she walks on from there in the same frame.
+    let to = [bottles.pos[0] + 64.0, bottles.pos[1], bottles.pos[2]];
+    game.set_actor_place(sunny, bottles.cell, to, 0.0).unwrap();
+    assert!(ai.rejoin(&mut game, sunny.0, place, to));
+    let (feet, _) = ai.feet(sunny.0).expect("walking again");
+    assert!(fnv_ai::goal::dist(feet, to) < 64.0, "walks on from where she was put: {feet:?}");
+    ai.step(&mut game, 1.0 / 30.0);
+    assert!(ai.feet(sunny.0).is_some());
+    // Put in a space the loaded area does not hold (an interior): let go until it loads.
+    let saloon = nvv_cooked::interiors::Place::Interior(0x0010_4E80);
+    assert!(!ai.rejoin(&mut game, sunny.0, saloon, to));
+    assert!(ai.feet(sunny.0).is_none());
+}
+
 fn check_sunny_route(
     cooked: &Path,
     forms: &'static fnv_sim::FormStore,

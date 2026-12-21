@@ -61,6 +61,20 @@ fn arm_turn(pitch: f32, follow: f32) -> f32 {
     if pitch > 0.0 { -angle } else { angle }
 }
 
+/// The view's direction and up in the world when the first-person camera node is turned
+/// by `turn` in the rig's space (+x right, +y ahead, +z up) from a view along `dir`.
+/// PlayerCharacter's first-person camera (decomp fallout/ai/playercharacter.cpp, the
+/// camera update beside UpdateArmRotation @fnv 0x00952290, used when not in dialogue,
+/// MobileObject::IsInDialogueWithPlayer @fnv 0x00933840): the camera takes Camera1st's
+/// world rotate, so a clip that turns the node turns the whole view.
+pub fn turned_view(dir: Vec3, turn: Quat) -> (Vec3, Vec3) {
+    let f = dir.normalize_or(Vec3::Y);
+    let right = f.cross(Vec3::Z).normalize_or(Vec3::X);
+    let up = right.cross(f);
+    let world = |v: Vec3| right * v.x + f * v.y + up * v.z;
+    (world(turn * Vec3::Y), world(turn * Vec3::Z))
+}
+
 /// Smootherstep: no speed and no jolt at 0 and at 1.
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -148,6 +162,9 @@ pub struct FirstPersonRig {
     /// The share of the view's pitch the arms follow now ([`chase_follow`]); None before
     /// the first frame.
     follow: Option<f32>,
+    /// Camera1st's turn in the rig's space, held for the frame by [`Self::hold_view_turn`]
+    /// so the world and the arms are seen through the same view.
+    view_turn: Quat,
 }
 
 impl FirstPersonRig {
@@ -189,7 +206,7 @@ impl FirstPersonRig {
         let len = std::array::from_fn(|i| set.clip_length(i, Clip::Idle).unwrap_or(1.0).max(0.05));
         let weapon = field("weapon ");
         let defaults = std::array::from_fn(|i| set.placed[i].anim.clone().unwrap_or_else(|| aim.clone()));
-        Ok(FirstPersonRig { defaults, reverse_default: unequip_reversed, worn: None, set, len, unequip_reversed, has_reload_open: false, weapon_shown: weapon.is_some(), weapon, pose: Pose::Aim, t: 0.0, sighting: None, share: 0.0, relief: None, follow: None })
+        Ok(FirstPersonRig { defaults, reverse_default: unequip_reversed, worn: None, set, len, unequip_reversed, has_reload_open: false, weapon_shown: weapon.is_some(), weapon, pose: Pose::Aim, t: 0.0, sighting: None, share: 0.0, relief: None, follow: None, view_turn: Quat::IDENTITY })
     }
 
     /// Whether arms model `model` still has to be read (not in this rig's set yet).
@@ -319,6 +336,20 @@ impl FirstPersonRig {
         });
     }
 
+    /// Holds Camera1st's turn in the clip shown for this frame and returns the world view's
+    /// direction and up for a view along `dir` ([`turned_view`]); the arms are drawn
+    /// through the same turn.
+    pub fn hold_view_turn(&mut self, dir: Vec3) -> (Vec3, Vec3) {
+        let i = self.pose as usize;
+        self.view_turn = self.set.bone_world(i, "Camera1st").map_or(Quat::IDENTITY, |m| m.to_scale_rotation_translation().1.normalize());
+        turned_view(dir, self.view_turn)
+    }
+
+    /// No turn of the view (the arms are not drawn this frame).
+    pub fn clear_view_turn(&mut self) {
+        self.view_turn = Quat::IDENTITY;
+    }
+
     /// How far the gun is up on the eye down the sights (0 the clip's own pose, 1 the
     /// sights on the eye), eased here.
     pub fn set_sights(&mut self, share: f32) {
@@ -361,7 +392,7 @@ impl FirstPersonRig {
         if barrel == Vec3::ZERO {
             return None;
         }
-        let view = Vec3::Y;
+        let view = self.view_turn * Vec3::Y;
         // The eye relief, measured in the sights' hold (not during a shot's clip).
         if self.relief.is_none() || self.pose == Pose::AimSights {
             let grip = self.set.bone_world(i, "Bip01 R Hand").map(|h| h.transform_point3(Vec3::ZERO));
@@ -409,7 +440,8 @@ impl FirstPersonRig {
         // of the offset, which moves the arms.
         let eye = cam - Vec3::new(offset.x, offset.z, offset.y);
         let vfov = 2.0 * ((FOV_43.to_radians() * 0.5).tan() * 0.75).atan();
-        let vp = Mat4::perspective_rh_gl(vfov, width / height, 1.0, 2000.0) * Mat4::look_at_rh(eye, eye + Vec3::Y * 50.0, Vec3::Z);
+        // Seen along Camera1st's turn, as the world is (`hold_view_turn`).
+        let vp = Mat4::perspective_rh_gl(vfov, width / height, 1.0, 2000.0) * Mat4::look_at_rh(eye, eye + self.view_turn * Vec3::Y * 50.0, self.view_turn * Vec3::Z);
         // The world's sun direction in the rig's space (+x right, +y ahead, +z up).
         let f = dir.normalize_or(Vec3::Y);
         let right = f.cross(Vec3::Z).normalize_or(Vec3::X);
@@ -457,6 +489,30 @@ mod tests {
         let p = local_point([1200.0, 400.0, 700.0, 450.0], cam, eye, -Vec3::Y, Vec3::X, Vec3::Z);
         assert_eq!(p, [401.0, 302.0, 3.0, 450.0]);
         assert_eq!(local_point([900.0, 800.0, 670.0, 80.0], cam, eye, Vec3::X, Vec3::Y, Vec3::Z), [1.0, 2.0, -27.0, 80.0]);
+    }
+
+    #[test]
+    fn camera1st_turns_the_world_view_as_the_original_camera_does() {
+        let dir = Vec3::new(0.0, 1.0, 0.0);
+        assert_eq!(turned_view(dir, Quat::IDENTITY), (Vec3::Y, Vec3::Z));
+        // The Cowboy Repeater's reload (2hrreloadz.kf) holds Camera1st turned 6.62 degrees
+        // about (-0.85, 0.03, -0.52) in the rig's space: the view turns by as much, the
+        // same way in the world for any heading.
+        let q = Quat::from_axis_angle(Vec3::new(-0.85, 0.03, -0.52).normalize(), 6.62f32.to_radians());
+        for yaw in [0.0f32, 1.0, 2.5, -2.0] {
+            let d = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+            let (f, up) = turned_view(d, q);
+            assert!((f.angle_between(d).to_degrees() - (q * Vec3::Y).angle_between(Vec3::Y).to_degrees()).abs() < 1e-3);
+            assert!(f.dot(up).abs() < 1e-5);
+            // Down and to the right, as in the rig (x right, z up).
+            let right = d.cross(Vec3::Z);
+            assert!(f.z < 0.0 && f.dot(right) > 0.0, "{f}");
+        }
+        // A pitched view keeps the turn about its own axes.
+        let d = Vec3::new(0.0, 30f32.to_radians().cos(), 30f32.to_radians().sin());
+        let down = Quat::from_rotation_x(-0.1);
+        let (f, _) = turned_view(d, down);
+        assert!((f.z.asin() - (30f32.to_radians() - 0.1)).abs() < 1e-5);
     }
 
     #[test]

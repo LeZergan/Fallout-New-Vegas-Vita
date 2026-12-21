@@ -119,6 +119,9 @@ pub struct Radio {
     line: Option<(usize, u64, usize)>,
     id: Arc<Mutex<Option<u32>>>,
     generation: Arc<Mutex<u32>>,
+    /// Lines stopped, dropped on a worker at the next update (a streamed line's file
+    /// closes slowly on the Vita's card, as the music's did: `nvv_audio::Mixer::take`).
+    stopped: Vec<nvv_audio::Stopped>,
 }
 
 impl Radio {
@@ -170,7 +173,7 @@ impl Radio {
         for (k, s) in stations.iter_mut().enumerate() {
             s.offset = (k as f32 * 977.0) % s.total.max(1.0);
         }
-        Radio { stations, songs, mixer, dir: dir.to_path_buf(), clock: 0.0, tuned: None, line: None, id: Default::default(), generation: Default::default() }
+        Radio { stations, songs, mixer, dir: dir.to_path_buf(), clock: 0.0, tuned: None, line: None, id: Default::default(), generation: Default::default(), stopped: Vec::new() }
     }
 
     /// Reads `radio/stations.txt` under the cooked folder (no stations without it).
@@ -204,7 +207,10 @@ impl Radio {
     fn stop_line(&mut self) {
         *self.generation.lock().unwrap_or_else(|p| p.into_inner()) += 1;
         if let Some(id) = self.id.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            self.mixer.lock().unwrap_or_else(|p| p.into_inner()).stop(id);
+            let gone = self.mixer.lock().unwrap_or_else(|p| p.into_inner()).take(id);
+            if !gone.is_empty() {
+                self.stopped.push(gone);
+            }
         }
         self.line = None;
     }
@@ -278,6 +284,10 @@ impl Radio {
     /// when something changes.
     pub fn update(&mut self, dt: f32, pos: Vec3, outside: bool, spawn: &dyn Fn(Box<dyn FnOnce() + Send>), next: Option<NextLine>) -> Option<String> {
         self.clock += dt as f64;
+        if !self.stopped.is_empty() {
+            let gone = std::mem::take(&mut self.stopped);
+            spawn(Box::new(move || drop(gone)));
+        }
         let live = next.is_some();
         if let Some(next) = next {
             for i in 0..self.stations.len() {

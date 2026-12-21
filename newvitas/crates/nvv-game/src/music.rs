@@ -32,6 +32,14 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 /// The mixer if it is free now: the audio thread holds it while it mixes (up to ~7 ms on the
 /// Vita, observed 2026-11-28), and the main thread should not wait for it; the levels are
 /// set again the next frame.
+/// Streams taken out of the mix are dropped on a worker (their files close slowly on the
+/// Vita's card).
+fn drop_on(spawn: &dyn Fn(Box<dyn FnOnce() + Send>), gone: nvv_audio::Stopped) {
+    if !gone.is_empty() {
+        spawn(Box::new(move || drop(gone)));
+    }
+}
+
 fn try_mixer(m: &Shared) -> Option<MutexGuard<'_, nvv_audio::Mixer>> {
     match m.try_lock() {
         Ok(g) => Some(g),
@@ -246,7 +254,7 @@ impl Music {
     pub fn play_script(&mut self, id: u32, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) -> String {
         if let Some(old) = self.script_playing.lock().unwrap_or_else(|p| p.into_inner()).take() {
             if let Some(mut m) = try_mixer(&self.mixer) {
-                m.stop(old);
+                drop_on(spawn, m.take(old));
             }
         }
         let Some((db, files)) = self.scripts.get(&id).cloned() else { return format!("music type {id:08X} not cooked") };
@@ -324,7 +332,8 @@ impl Music {
                 // A battle still fading out stops; the new one starts.
                 if let Some(old) = self.battle.take() {
                     if let Some(id) = *old.id.lock().unwrap_or_else(|e| e.into_inner()) {
-                        self.mixer.lock().unwrap_or_else(|p| p.into_inner()).stop(id);
+                        let gone = self.mixer.lock().unwrap_or_else(|p| p.into_inner()).take(id);
+                        drop_on(spawn, gone);
                     }
                 }
                 self.stinger(&intro, spawn);
@@ -357,7 +366,8 @@ impl Music {
             let done = b.over && b.now <= 0.0;
             if done {
                 if let Some(id) = id {
-                    self.mixer.lock().unwrap_or_else(|p| p.into_inner()).stop(id);
+                    let gone = self.mixer.lock().unwrap_or_else(|p| p.into_inner()).take(id);
+                    drop_on(spawn, gone);
                 }
                 self.battle = None;
             } else if let (Some(id), Some(mut m)) = (id, try_mixer(&self.mixer)) {
@@ -414,6 +424,7 @@ impl Music {
         let duck = if self.hushed { 0.0 } else { self.duck };
         let mixer = self.mixer.clone();
         let Some(mut m) = try_mixer(&mixer) else { return log };
+        let mut gone = Vec::new();
         self.playing.retain_mut(|p| {
             let Some(ids) = *p.ids.lock().unwrap_or_else(|e| e.into_inner()) else { return true };
             let mut audible = false;
@@ -428,12 +439,16 @@ impl Music {
             }
             if p.leaving && !audible {
                 for id in ids.into_iter().flatten() {
-                    m.stop(id);
+                    gone.push(m.take(id));
                 }
                 return false;
             }
             true
         });
+        drop(m);
+        if !gone.is_empty() {
+            spawn(Box::new(move || drop(gone)));
+        }
         log
     }
 

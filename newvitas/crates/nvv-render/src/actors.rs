@@ -28,6 +28,7 @@ type ModelLoad = (String, Option<(ModelFile, Vec<(String, Option<Vec<u8>>)>)>);
 const VS: &str = r#"
 uniform highp mat4 u_viewproj;
 uniform highp mat4 u_model;
+uniform highp vec3 u_origin;
 uniform highp vec3 u_camera;
 uniform mediump vec3 u_sun_dir;
 //FOG
@@ -79,8 +80,10 @@ void main() {
                     + a_weights.y * vec3(dot(u_pal[i1].xyz, a_nrm), dot(u_pal[i1 + 1].xyz, a_nrm), dot(u_pal[i1 + 2].xyz, a_nrm))
                     + a_weights.z * vec3(dot(u_pal[i2].xyz, a_nrm), dot(u_pal[i2 + 1].xyz, a_nrm), dot(u_pal[i2 + 2].xyz, a_nrm))
                     + a_weights.w * vec3(dot(u_pal[i3].xyz, a_nrm), dot(u_pal[i3 + 1].xyz, a_nrm), dot(u_pal[i3 + 2].xyz, a_nrm));
-    highp vec4 wp = u_model * vec4(sp, 1.0);
-    gl_Position = u_viewproj * wp;
+    // About the origin, as the world is drawn (`crate::about_origin`).
+    highp vec4 rp = u_model * vec4(sp, 1.0);
+    highp vec4 wp = rp + vec4(u_origin, 0.0);
+    gl_Position = u_viewproj * rp;
     mediump vec3 n = normalize((u_model * vec4(sn, 0.0)).xyz);
     v_light = max(dot(n, u_sun_dir), 0.0);
     highp vec3 pd = u_point.xyz - wp.xyz;
@@ -119,6 +122,7 @@ pub const ACTOR_DISTANCE: f32 = 9000.0;
 pub(crate) struct Uniforms {
     viewproj: Option<glow::UniformLocation>,
     model: Option<glow::UniformLocation>,
+    origin: Option<glow::UniformLocation>,
     camera: Option<glow::UniformLocation>,
     sun_dir: Option<glow::UniformLocation>,
     fog_near: Option<glow::UniformLocation>,
@@ -176,7 +180,12 @@ impl RigReads {
     }
 
     fn request(&mut self, dir: &Path, name: &str, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
-        if self.pending.len() >= 2 || self.pending.contains(name) {
+        self.request_up_to(dir, name, spawn, 2);
+    }
+
+    /// As `request`, with up to `most` reads in flight.
+    fn request_up_to(&mut self, dir: &Path, name: &str, spawn: &dyn Fn(Box<dyn FnOnce() + Send>), most: usize) {
+        if self.pending.len() >= most || self.pending.contains(name) {
             return;
         }
         self.pending.insert(name.to_owned());
@@ -849,6 +858,23 @@ impl ActorSet {
         self.pose_kept.remove(&i);
         self.pal_kept.remove(&i);
         self.ragdoll.insert(i, bones);
+    }
+
+    /// Whether actor `i`'s skeleton is in memory; if not, it is read on a worker (with up
+    /// to 6 reads in flight) and this is asked again later. A corpse laid out with
+    /// [`Self::set_stored_pose`] read its skeleton on the main thread: 87 corpses after a
+    /// load made a 1.6 s frame on the Vita (lab run 3, 2026-12-21).
+    pub fn rig_ready(&mut self, i: usize, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) -> bool {
+        let Some(name) = self.placed.get(i).map(|p| p.skeleton.clone()) else { return false };
+        if self.sync || self.skeletons.contains_key(&name) {
+            return true;
+        }
+        self.rigs.collect(&mut self.skeletons);
+        if self.skeletons.contains_key(&name) {
+            return true;
+        }
+        self.rigs.request_up_to(&self.dir, &name, spawn, 6);
+        false
     }
 
     pub fn set_stored_pose(&mut self, i: usize, at: Vec3, angles: [f32; 3], scale: f32, bodies: &[([f32; 3], [f32; 3], String)]) -> bool {
@@ -2659,8 +2685,9 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             crate::set_grade(gl, &u.grade, &grade);
         }
         if given[cut as usize].replace((unlit, adds)).is_none() {
-            gl.uniform_matrix_4_f32_slice(u.viewproj.as_ref(), false, &viewproj.to_cols_array());
-            gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &world_m.to_cols_array());
+            gl.uniform_matrix_4_f32_slice(u.viewproj.as_ref(), false, &crate::about_origin(viewproj, camera).to_cols_array());
+            gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &crate::model_about(&world_m, camera).to_cols_array());
+            gl.uniform_3_f32(u.origin.as_ref(), camera.x, camera.y, camera.z);
             gl.uniform_3_f32(u.camera.as_ref(), camera.x, camera.y, camera.z);
             gl.uniform_3_f32(u.sun_dir.as_ref(), light.sun_dir.x, light.sun_dir.y, light.sun_dir.z);
             gl.uniform_1_f32(u.fog_near.as_ref(), light.fog_near);
@@ -2951,6 +2978,7 @@ unsafe fn build(r: &Renderer, defines: &str) -> Result<(glow::Program, Uniforms)
         Uniforms {
             viewproj: loc("u_viewproj"),
             model: loc("u_model"),
+            origin: loc("u_origin"),
             camera: loc("u_camera"),
             sun_dir: loc("u_sun_dir"),
             fog_near: loc("u_fog_near"),
@@ -3199,6 +3227,114 @@ mod tests {
             apply_ragdoll(&sk, &mut world, &[(0, Mat4::IDENTITY), (2, Mat4::from_translation(Vec3::X * x))], &Mat4::IDENTITY);
             let d = world[1].translation.distance(world[2].translation);
             assert!((9.19..=10.81).contains(&d));
+        }
+    }
+
+    /// Evidence, not a gate (it reads the private cooked data, `NVV_COOKED`): how the weapon
+    /// moves on screen at 30 fps through the first-person clips in `PROBE_CLIPS`, seen from
+    /// Camera1st's position only (this port's overlay) and from its position and rotation
+    /// (playercharacter.cpp, the first-person camera takes the node's world rotate).
+    #[test]
+    #[ignore]
+    fn probe_fp_screen_motion() {
+        let dir = std::path::PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked"));
+        let sk = read_rig(&dir, "b4d220a7a73e28f2.nvb").unwrap();
+        let cam = sk.names.iter().position(|n| n == "Camera1st").unwrap();
+        let wpn = sk.names.iter().position(|n| n == "Weapon").unwrap();
+        let vfov = 2.0f32 * ((55f32.to_radians() * 0.5).tan() * 0.75).atan();
+        let proj = Mat4::perspective_rh_gl(vfov, 960.0 / 544.0, 1.0, 2000.0);
+        let screen = |vp: Mat4, p: Vec3| {
+            let c = vp * p.extend(1.0);
+            glam::Vec2::new((c.x / c.w + 1.0) * 480.0, (1.0 - c.y / c.w) * 272.0)
+        };
+        for clip in std::env::var("PROBE_CLIPS").unwrap().split(',') {
+            let bytes = nvv_cooked::texpak::read_actor_file(&dir, "anims", clip).unwrap();
+            let a = AnimFile::from_bytes(&bytes).unwrap();
+            let a = AnimRt { fps: a.fps.max(1.0), bones: a.bones.iter().map(|&b| b as usize).collect(), frames: a.frames };
+            let len = (a.frames.len().max(2) - 1) as f32 / a.fps;
+            let n = (len * 30.0) as usize;
+            // [position only, position and rotation]: points per frame (weapon node, 30 units
+            // down the barrel).
+            let mut tracks: [Vec<[glam::Vec2; 2]>; 2] = [Vec::new(), Vec::new()];
+            for s in 0..=n {
+                let t = (s as f32 / 30.0).min(len - 0.001);
+                let w = compose(&sk, &pose_locals(&sk, Some(&a), t, None));
+                let (_, cr, eye) = w[cam].to_scale_rotation_translation();
+                let wp = w[wpn].transform_point3(Vec3::ZERO);
+                let muzzle = w[wpn].transform_point3(Vec3::X * 30.0);
+                let only = proj * Mat4::look_at_rh(eye, eye + Vec3::Y * 50.0, Vec3::Z);
+                let full = proj * Mat4::look_at_rh(eye, eye + cr * Vec3::Y * 50.0, cr * Vec3::Z);
+                tracks[0].push([screen(only, wp), screen(only, muzzle)]);
+                tracks[1].push([screen(full, wp), screen(full, muzzle)]);
+            }
+            if clip == std::env::var("PROBE_CLIPS").unwrap().split(',').next().unwrap() {
+                let mut c = Some(wpn);
+                let mut chain = String::new();
+                while let Some(b) = c {
+                    chain += &format!("{} <- ", sk.names[b]);
+                    c = sk.parents[b];
+                }
+                eprintln!("chain: {chain}");
+                eprintln!("keyed: {}", a.bones.iter().map(|&b| sk.names[b].as_str()).collect::<Vec<_>>().join(", "));
+            }
+            if let Ok(names) = std::env::var("PROBE_BONES") {
+                for f in 0..=n {
+                    let t = (f as f32 / 30.0).min(len - 0.001);
+                    let local = pose_locals(&sk, Some(&a), t, None);
+                    let w = compose(&sk, &local);
+                    let mut line = format!("  b {f:3}");
+                    for name in names.split(',') {
+                        let Some(b) = sk.names.iter().position(|x| x == name) else { continue };
+                        let p = w[b].translation;
+                        let (ax, ang) = glam::Quat::from_affine3(&local[b]).to_axis_angle();
+                        let lt = local[b].translation;
+                        line += &format!(" | {name}: w({:.1} {:.1} {:.1}) lt({:.2} {:.2} {:.2}) lr {:.2}@({:.2} {:.2} {:.2})", p.x, p.y, p.z, lt.x, lt.y, lt.z, ang.to_degrees(), ax.x, ax.y, ax.z);
+                    }
+                    eprintln!("{line}");
+                }
+            }
+            if std::env::var_os("PROBE_DUMP").is_some() {
+                for (f, p) in tracks[0].iter().enumerate() {
+                    eprintln!("  f {f:3} t {:.3} weapon ({:.1} {:.1}) muzzle ({:.1} {:.1})", f as f32 / 30.0, p[0].x, p[0].y, p[1].x, p[1].y);
+                }
+            }
+            for (k, name) in ["position only", "with rotation"].iter().enumerate() {
+                let tr = &tracks[k];
+                let (mut path, mut maxstep, mut jerk, mut reversals) = (0.0f32, 0.0f32, 0.0f32, 0);
+                for j in 0..2 {
+                    for f in 1..tr.len() {
+                        let d = tr[f][j] - tr[f - 1][j];
+                        path += d.length();
+                        maxstep = maxstep.max(d.length());
+                        if f >= 2 {
+                            let e = tr[f - 1][j] - tr[f - 2][j];
+                            jerk += (d - e).length();
+                            if d.length() > 0.5 && e.length() > 0.5 && d.dot(e) < 0.0 {
+                                reversals += 1;
+                            }
+                        }
+                    }
+                }
+                eprintln!("clip {clip} len {len:.2} {name}: path {path:.0} px, largest frame step {maxstep:.1} px, summed change of step {jerk:.0} px, reversals {reversals}");
+            }
+            // Where a round-by-round insert rewinds (PROBE_AT seconds back to 0): the jump.
+            if let Some(at) = std::env::var("PROBE_AT").ok().and_then(|v| v.parse::<f32>().ok()).filter(|&t| t < len) {
+                let at_pose = |t: f32| {
+                    let w = compose(&sk, &pose_locals(&sk, Some(&a), t, None));
+                    let (_, _, eye) = w[cam].to_scale_rotation_translation();
+                    let only = proj * Mat4::look_at_rh(eye, eye + Vec3::Y * 50.0, Vec3::Z);
+                    (screen(only, w[wpn].transform_point3(Vec3::ZERO)), screen(only, w[wpn].transform_point3(Vec3::X * 30.0)))
+                };
+                let (z0, z1) = at_pose(0.0);
+                for k in 0..=12 {
+                    let t = at * k as f32 / 8.0;
+                    if t >= len { break; }
+                    let (p0, p1) = at_pose(t);
+                    eprintln!("  t {t:.3}: weapon from t0 {:.1} px, muzzle {:.1} px", (p0 - z0).length(), (p1 - z1).length());
+                }
+                let (e0, e1) = at_pose(len - 0.001);
+                eprintln!("  end: weapon from t0 {:.1} px, muzzle {:.1} px", (e0 - z0).length(), (e1 - z1).length());
+            }
         }
     }
 

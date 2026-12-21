@@ -138,7 +138,7 @@ pub fn resolve(data: &BodyPartData, hit: usize, blow: &Blow, settings: &Settings
 }
 
 /// One dismemberment: the parts that went together (a head and the brain, an arm's parts).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Group {
     /// Each part's location (GetHitLocation's numbering) and whether it exploded (else it
     /// was severed).
@@ -419,41 +419,79 @@ pub fn cut_files(a: &nvv_render::actors::ActorSet, i: usize) -> Option<Vec<(&'st
 /// cut takes no card reads on the main thread (a gecko's leg held the frame 163 ms, two
 /// cut bodies 958 ms, device 2026-12-21).
 pub fn cut_actor_with(r: &mut nvv_render::Renderer, a: &mut nvv_render::actors::ActorSet, i: usize, groups: &[Group], spawn: Option<usize>, read: &mut dyn FnMut(&str, &str) -> Option<Vec<u8>>, serial: &mut u32) -> Option<Vec<PieceOut>> {
+    let (models, skin) = cut_inputs(a, i)?;
+    let cuts = plan_cut(&models, groups, spawn, &skin, read);
+    apply_cut(r, a, i, &cuts, serial)
+}
+
+/// One model's cut, made off the main thread ([`plan_cut`]): the model as read, the
+/// batches the body draws now (batch, indices), and the piece a severed part takes with
+/// it (a one-bone model skinned where it lay, and its centre).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelCut {
+    pub name: String,
+    pub file: ModelFile,
+    pub body: Vec<(usize, Vec<u16>)>,
+    pub piece: Option<(ModelFile, Vec3)>,
+}
+
+/// What [`plan_cut`] needs of actor `i` as drawn now (main thread): the models it wears
+/// (its layers, else its own) and its skinning matrices. None while it has no pose.
+pub fn cut_inputs(a: &mut nvv_render::actors::ActorSet, i: usize) -> Option<(Vec<String>, Vec<Mat4>)> {
     let pose = a.skin_pose(i)?;
     let models: Vec<String> = match a.layers.get(&i) {
         Some(l) => l.models.clone(),
         None => vec![a.placed.get(i)?.model.clone()],
     };
+    Some((models, pose.skin))
+}
+
+/// The cut of each of `models` (any thread): the model and its body part file read through
+/// `read` (folder, name) and parsed, the triangles of `groups` left off the body, and for
+/// group `spawn` its piece skinned by `skin`. A model that cannot be read is left out.
+pub fn plan_cut(models: &[String], groups: &[Group], spawn: Option<usize>, skin: &[Mat4], read: &mut dyn FnMut(&str, &str) -> Option<Vec<u8>>) -> Vec<ModelCut> {
     let mut out = Vec::new();
-    let mut cut_any = false;
-    for name in &models {
+    for name in models {
         let Some(bytes) = read("models", name) else { continue };
         let Ok(file) = ModelFile::from_bytes(&bytes) else { continue };
         let stem = name.trim_end_matches(".nvm");
         let parts = read("parts", &format!("{stem}.nvp"))
             .and_then(|b| PartsFile::from_bytes(&b).ok())
             .unwrap_or_default();
-        let plans = plan(&file, &parts, groups);
+        out.push(cut_model(name, file, &parts, groups, spawn, skin));
+    }
+    out
+}
+
+/// One model's cut from its parsed files (any thread).
+pub fn cut_model(name: &str, file: ModelFile, parts: &PartsFile, groups: &[Group], spawn: Option<usize>, skin: &[Mat4]) -> ModelCut {
+    let plans = plan(&file, parts, groups);
+    let body = plans.iter().enumerate().filter_map(|(bi, c)| c.body.clone().map(|ids| (bi, ids))).collect();
+    let piece = spawn.and_then(|g| {
+        let picks: Vec<(usize, Vec<u16>)> = plans.iter().enumerate().filter_map(|(bi, c)| c.pieces.get(g).filter(|p| !p.is_empty()).map(|p| (bi, p.clone()))).collect();
+        skin_piece(&file, &picks, skin)
+    });
+    ModelCut { name: name.to_string(), file, body, piece }
+}
+
+/// The cuts made by [`plan_cut`] drawn on actor `i` (main thread: the GPU uploads only).
+/// `serial` numbers the piece models made. None when none of its models was up.
+pub fn apply_cut(r: &mut nvv_render::Renderer, a: &mut nvv_render::actors::ActorSet, i: usize, cuts: &[ModelCut], serial: &mut u32) -> Option<Vec<PieceOut>> {
+    let mut out = Vec::new();
+    let mut cut_any = false;
+    for c in cuts {
         // The batches the body draws now.
-        let mut copies: Vec<(usize, &[u8], &[u16])> = Vec::new();
-        for (bi, c) in plans.iter().enumerate() {
-            if let Some(ids) = &c.body {
-                copies.push((bi, file.batches[bi].vertices.as_slice(), ids.as_slice()));
-            }
-        }
-        if a.cut_begin(r, i, name, &copies, &[]) {
+        let copies: Vec<(usize, &[u8], &[u16])> = c.body.iter().map(|(bi, ids)| (*bi, c.file.batches[*bi].vertices.as_slice(), ids.as_slice())).collect();
+        if a.cut_begin(r, i, &c.name, &copies, &[]) {
             cut_any = true;
         }
-        // What a severed part takes with it, skinned where it lies now.
-        if let Some(g) = spawn {
-            let picks: Vec<(usize, Vec<u16>)> = plans.iter().enumerate().filter_map(|(bi, c)| c.pieces.get(g).filter(|p| !p.is_empty()).map(|p| (bi, p.clone()))).collect();
-            if let Some((piece, centre)) = skin_piece(&file, &picks, &pose.skin) {
-                *serial += 1;
-                let model = format!("gore_piece_{serial}.nvm");
-                let half = (Vec3::from(piece.max) - Vec3::from(piece.min)) * 0.5;
-                a.add_model(r, &model, &piece);
-                out.push(PieceOut { model, centre, half: half.max(Vec3::splat(1.0)) });
-            }
+        // What a severed part takes with it, skinned where it lay.
+        if let Some((piece, centre)) = &c.piece {
+            *serial += 1;
+            let model = format!("gore_piece_{serial}.nvm");
+            let half = (Vec3::from(piece.max) - Vec3::from(piece.min)) * 0.5;
+            a.add_model(r, &model, piece);
+            out.push(PieceOut { model, centre: *centre, half: half.max(Vec3::splat(1.0)) });
         }
     }
     cut_any.then_some(out)
@@ -526,6 +564,58 @@ mod tests {
         assert_eq!(c[1].body, Some(vec![0, 1, 2]));
         assert_eq!(c[2].body, Some(vec![]));
         assert_eq!(c[2].pieces[0], vec![3, 4, 5]);
+    }
+
+    /// The cut made on a worker is the one the main thread made: the same body batches
+    /// (what `cut_begin` was given before) and the same piece, vertex for vertex.
+    #[test]
+    fn a_cut_made_on_a_worker_is_the_main_threads_cut() {
+        let (m, p) = model();
+        let groups = vec![Group { parts: vec![(7, false)], bones: vec![false, true] }];
+        let skin = vec![Mat4::from_translation(Vec3::new(100.0, -40.0, 12.0)), Mat4::from_rotation_z(0.7) * Mat4::from_translation(Vec3::Z * 30.0)];
+        let here = cut_model("leg.nvm", m.clone(), &p, &groups, Some(0), &skin);
+        let worker = {
+            let (m, p, groups, skin) = (m.clone(), p.clone(), groups.clone(), skin.clone());
+            std::thread::spawn(move || cut_model("leg.nvm", m, &p, &groups, Some(0), &skin)).join().unwrap()
+        };
+        assert_eq!(worker, here);
+        // As the main thread cut it before (`cut_actor_with` inline): plan, the batches
+        // with a body changed, the piece skinned from the group's triangles.
+        let plans = plan(&m, &p, &groups);
+        let body: Vec<(usize, Vec<u16>)> = plans.iter().enumerate().filter_map(|(bi, c)| c.body.clone().map(|b| (bi, b))).collect();
+        let picks: Vec<(usize, Vec<u16>)> = plans.iter().enumerate().filter_map(|(bi, c)| c.pieces.first().filter(|x| !x.is_empty()).map(|x| (bi, x.clone()))).collect();
+        assert_eq!(worker.body, body);
+        assert_eq!(worker.piece, skin_piece(&m, &picks, &skin));
+        assert!(worker.piece.is_some());
+        // A restored body (no piece thrown) is cut the same, with no piece.
+        let lying = cut_model("leg.nvm", m.clone(), &p, &groups, None, &skin);
+        assert_eq!((lying.body, lying.piece), (body, None));
+    }
+
+    /// The cooked gecko's cut (its own model and body part file), on a worker and here.
+    #[test]
+    fn the_cooked_geckos_cut_is_the_same_on_a_worker() {
+        let Ok(dir) = std::env::var("NVV_COOKED") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let name = "99a8bdb624b2d0d6.nvm".to_string();
+        let Some(bytes) = nvv_cooked::texpak::read_actor_file(&dir, "models", &name) else { return };
+        let m = ModelFile::from_bytes(&bytes).unwrap();
+        let bones = m.palette.iter().map(|&b| b as usize + 1).max().unwrap_or(1);
+        let mut leg = vec![false; bones];
+        for b in bones / 2..bones {
+            leg[b] = true;
+        }
+        let groups = vec![Group { parts: vec![(7, false)], bones: leg }];
+        let skin: Vec<Mat4> = (0..bones).map(|k| Mat4::from_translation(Vec3::new(k as f32, 2.0 * k as f32, 50.0))).collect();
+        let read = |d: std::path::PathBuf| move |sub: &str, n: &str| nvv_cooked::texpak::read_actor_file(&d, sub, n);
+        let here = plan_cut(std::slice::from_ref(&name), &groups, Some(0), &skin, &mut read(dir.clone()));
+        let worker = {
+            let (name, groups, skin, dir) = (name.clone(), groups.clone(), skin.clone(), dir.clone());
+            std::thread::spawn(move || plan_cut(&[name], &groups, Some(0), &skin, &mut read(dir))).join().unwrap()
+        };
+        assert_eq!(here.len(), 1);
+        assert_eq!(worker, here);
+        eprintln!("gecko cut: {} body batches, piece {:?}", here[0].body.len(), here[0].piece.as_ref().map(|p| p.0.batches.iter().map(|b| b.indices.len()).sum::<usize>()));
     }
 
     #[test]

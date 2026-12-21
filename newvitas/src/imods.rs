@@ -203,8 +203,21 @@ struct Splat {
     life: f32,
 }
 
+/// What [`ScreenBlood::read`] took off the card.
+pub struct BloodRead {
+    set: HashMap<String, f32>,
+    atlas: Option<(u32, u32, Vec<u8>)>,
+}
+
 impl ScreenBlood {
     pub fn load(r: &mut nvv_render::Renderer, cooked: &Path) -> ScreenBlood {
+        ScreenBlood::from_read(r, ScreenBlood::read(cooked))
+    }
+
+    /// The settings and the atlas (width, height, RGBA) off the card, for a worker: read
+    /// on the first frame after a load it cost 0.8-1.0 s on the Vita (lab runs 2 and 3,
+    /// 2026-12-21).
+    pub fn read(cooked: &Path) -> BloodRead {
         let ui = cooked.join("ui");
         let set: HashMap<String, f32> = std::fs::read_to_string(ui.join("screenblood.txt"))
             .unwrap_or_default()
@@ -214,11 +227,21 @@ impl ScreenBlood {
                 Some((k.to_string(), v.trim().parse().ok()?))
             })
             .collect();
-        let tex = std::fs::read(ui.join("screenblood.nvi")).ok().filter(|b| b.len() > 12 && &b[0..4] == b"NVI1").and_then(|b| {
+        let atlas = std::fs::read(ui.join("screenblood.nvi")).ok().filter(|b| b.len() > 12 && &b[0..4] == b"NVI1").map(|mut b| {
             let w = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
             let h = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+            b.drain(..12);
+            (w, h, b)
+        });
+        BloodRead { set, atlas }
+    }
+
+    /// The atlas read by [`ScreenBlood::read`] goes to the GPU (the GL thread).
+    pub fn from_read(r: &mut nvv_render::Renderer, read: BloodRead) -> ScreenBlood {
+        let BloodRead { set, atlas } = read;
+        let tex = atlas.and_then(|(w, h, px)| {
             let gl = &r.gl;
-            r.textures.load_rgba(gl, "screen_blood", w, h, &b[12..])
+            r.textures.load_rgba(gl, "screen_blood", w, h, &px)
         });
         crate::info!("Screen blood: {} settings, atlas {}", set.len(), tex.is_some());
         ScreenBlood { tex, splats: Vec::new(), set, rng: 0x9E37_79B9 }

@@ -650,4 +650,22 @@ impl GameAi {
     pub fn drop_actor(&mut self, r: u32) {
         self.ai.agents.remove(&FormId(r));
     }
+
+    /// Actor `r` was moved at once to `feet` in `place` (a follower brought through a load
+    /// door with the player, a script's MoveTo): its old walk is dropped and, when the
+    /// loaded area holds where it is now, it walks on from there at once. True when it does.
+    ///
+    /// Actor::MoveActorAndFollowers (@fnv 0x008ad1c0, decomp src/fallout/ai/actor.cpp):
+    /// each follower moved with its leader is set at its spot in the new space and then
+    /// `Actor_ForceStopMoving`, `Actor_EndInterruptPackage` and its process's reset: it
+    /// carries on with its package from there in the same frame, not once the next area
+    /// loads (New Vitas let it stand until the player's area changed again).
+    pub fn rejoin(&mut self, g: &mut fnv_game::Game<'static>, r: u32, place: nvv_cooked::interiors::Place, feet: [f32; 3]) -> bool {
+        self.held.remove(&r);
+        self.drop_actor(r);
+        if !self.loaded_holds(place, feet) || !g.present(FormId(r)) || g.is_dead(FormId(r)) {
+            return false;
+        }
+        self.add_actor(g, r)
+    }
 }

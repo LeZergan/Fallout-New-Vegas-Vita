@@ -198,6 +198,120 @@ pub fn cut_file(files: Option<&CutFileSet>, cooked: &std::path::Path, sub: &str,
     }
 }
 
+/// A body's cut being made on a worker: for these groups and this piece, from these
+/// models, skinning and files (kept to cut in place if the worker is late).
+struct CutPlan {
+    groups: Vec<nvv_game::gore::Group>,
+    spawn: Option<usize>,
+    models: Vec<String>,
+    skin: Vec<glam::Mat4>,
+    files: Option<std::sync::Arc<CutFileSet>>,
+    slot: std::sync::Arc<std::sync::Mutex<Option<Vec<nvv_game::gore::ModelCut>>>>,
+    since_us: u64,
+}
+
+/// Whether a body's cut is made.
+pub enum PlanState {
+    Ready(Vec<nvv_game::gore::ModelCut>),
+    Waiting,
+}
+
+/// Bodies' cuts made on a worker (the models parsed, the triangles sorted, a severed
+/// piece skinned): after a load two cut bodies held the frame 178.7 ms in `gore` with
+/// their files already read (device, reports/local/lead-1221/run3.txt). The main thread
+/// only uploads what the worker made (`nvv_game::gore::apply_cut`): the same cut.
+#[derive(Default)]
+pub struct CutPlans {
+    plans: std::collections::HashMap<usize, CutPlan>,
+}
+
+impl CutPlans {
+    /// How long a cut waits for its worker before it is made in place [design, as
+    /// `CutReads::WAIT_US`].
+    pub const WAIT_US: u64 = 2_000_000;
+
+    /// Body `i`'s cut of `groups` (with group `spawn`'s piece): made, or being made. `make`
+    /// gives what it is cut from (`cut_inputs` and the files read ahead), asked only when a
+    /// new cut starts; None from it: the body is not up (None back).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cut(
+        &mut self,
+        i: usize,
+        groups: &[nvv_game::gore::Group],
+        spawn: Option<usize>,
+        now_us: u64,
+        cooked: &std::path::Path,
+        make: impl FnOnce() -> Option<(Vec<String>, Vec<glam::Mat4>, Option<CutFileSet>)>,
+        run: impl FnOnce(Box<dyn FnOnce() + Send>),
+    ) -> Option<PlanState> {
+        if let Some(p) = self.plans.get(&i) {
+            if p.groups == groups && p.spawn == spawn {
+                let done = p.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(cuts) = done {
+                    self.plans.remove(&i);
+                    return Some(PlanState::Ready(cuts));
+                }
+                if now_us.saturating_sub(p.since_us) > Self::WAIT_US {
+                    let p = self.plans.remove(&i)?;
+                    let files = p.files.clone();
+                    let mut read = |sub: &str, name: &str| cut_file(files.as_deref(), cooked, sub, name);
+                    return Some(PlanState::Ready(nvv_game::gore::plan_cut(&p.models, &p.groups, p.spawn, &p.skin, &mut read)));
+                }
+                return Some(PlanState::Waiting);
+            }
+            // Another cut is asked now (more parts went): the old one is not wanted.
+            self.plans.remove(&i);
+        }
+        let (models, skin, files) = make()?;
+        let files = files.map(std::sync::Arc::new);
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (out, job_models, job_groups, job_skin, job_files, dir) = (slot.clone(), models.clone(), groups.to_vec(), skin.clone(), files.clone(), cooked.to_path_buf());
+        run(Box::new(move || {
+            let mut read = |sub: &str, name: &str| cut_file(job_files.as_deref(), &dir, sub, name);
+            let cuts = nvv_game::gore::plan_cut(&job_models, &job_groups, spawn, &job_skin, &mut read);
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(cuts);
+        }));
+        self.plans.insert(i, CutPlan { groups: groups.to_vec(), spawn, models, skin, files, slot, since_us: now_us });
+        Some(PlanState::Waiting)
+    }
+
+    /// Whether body `i` has a cut being made.
+    pub fn making(&self, i: usize) -> bool {
+        self.plans.contains_key(&i)
+    }
+
+    /// Body `i`'s cut is not wanted any more.
+    pub fn forget(&mut self, i: usize) {
+        self.plans.remove(&i);
+    }
+}
+
+#[cfg(test)]
+mod cut_plan_tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_is_made_once_on_a_worker_then_handed_over() {
+        let g = vec![nvv_game::gore::Group { parts: vec![(7, false)], bones: vec![false, true] }];
+        let dir = std::path::Path::new("no-such-cooked-folder");
+        let mut plans = CutPlans::default();
+        let mut job: Option<Box<dyn FnOnce() + Send>> = None;
+        let make = || Some((vec!["gone.nvm".to_string()], Vec::new(), Some(CutFileSet::new())));
+        assert!(matches!(plans.cut(4, &g, None, 0, dir, make, |j| job = Some(j)), Some(PlanState::Waiting)));
+        assert!(plans.making(4));
+        assert!(matches!(plans.cut(4, &g, None, 10, dir, || panic!("asked again"), |_| panic!("made twice")), Some(PlanState::Waiting)));
+        job.take().unwrap()();
+        // The model is missing from the files read: nothing to cut, as in place.
+        assert!(matches!(plans.cut(4, &g, None, 20, dir, || panic!("asked again"), |_| panic!("made twice")), Some(PlanState::Ready(c)) if c.is_empty()));
+        assert!(!plans.making(4));
+        // A worker past its time: made in place.
+        assert!(matches!(plans.cut(5, &g, Some(0), 0, dir, make, |_| {}), Some(PlanState::Waiting)));
+        assert!(matches!(plans.cut(5, &g, Some(0), CutPlans::WAIT_US + 1, dir, || panic!("asked again"), |_| panic!("made twice")), Some(PlanState::Ready(_))));
+        // No pose: nothing started.
+        assert!(plans.cut(6, &g, None, 0, dir, || None, |_| panic!("made")).is_none());
+    }
+}
+
 #[cfg(test)]
 mod cut_read_tests {
     use super::*;

@@ -375,6 +375,15 @@ impl Volume {
     pub const ALL: [Self; 6] = [Self::Master, Self::Effects, Self::Footsteps, Self::Voice, Self::Music, Self::Radio];
 }
 
+/// Streams taken out of the mix by [`Mixer::take`], to be dropped off the main thread.
+pub struct Stopped(Vec<Playing>);
+
+impl Stopped {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 struct Playing {
     id: u32,
     volume: Volume,
@@ -561,6 +570,23 @@ impl Mixer {
 
     pub fn stop(&mut self, id: u32) {
         self.playing.retain(|p| p.id != id);
+    }
+
+    /// As [`Mixer::stop`], handing the stream back instead of dropping it here: dropping a
+    /// streamed track closes its file and frees its decoder, which made 107-265 ms frames
+    /// on the Vita when the music of the place faded out (lab runs 2 and 3, 2026-12-21).
+    /// Drop the result on a worker.
+    pub fn take(&mut self, id: u32) -> Stopped {
+        let mut gone = Vec::new();
+        let mut k = 0;
+        while k < self.playing.len() {
+            if self.playing[k].id == id {
+                gone.push(self.playing.swap_remove(k));
+            } else {
+                k += 1;
+            }
+        }
+        Stopped(gone)
     }
 
     pub fn is_playing(&self, id: u32) -> bool {
@@ -764,6 +790,22 @@ mod tests {
     fn tone(rate: u32, seconds: f32) -> Sound {
         let n = (rate as f32 * seconds) as usize;
         Sound { rate, channels: 1, data: (0..n).map(|i| ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 10000.0) as i16).collect() }
+    }
+
+    #[test]
+    fn a_taken_stream_leaves_the_mix_and_comes_back_to_the_caller() {
+        let mut mixer = Mixer::new();
+        let a = mixer.play_stream(Arc::from(wav(4000)), "wav", 1.0, true).expect("plays");
+        let b = mixer.play(Arc::new(tone(RATE, 0.5)), 1.0, 0.0, true);
+        let gone = mixer.take(a);
+        assert!(!gone.is_empty());
+        assert!(!mixer.is_playing(a));
+        assert!(mixer.is_playing(b));
+        assert!(mixer.take(a).is_empty());
+        let mut buffer = [0; 512];
+        mixer.mix(&mut buffer);
+        assert!(buffer.iter().any(|&s| s != 0), "the other sound still plays");
+        std::thread::spawn(move || drop(gone)).join().expect("dropped on another thread");
     }
 
     #[test]
