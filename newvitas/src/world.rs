@@ -498,6 +498,17 @@ pub struct World {
     /// The same without the lamps and the Pip-Boy: the sun outdoors, the cell's ambient
     /// indoors (an NPC's light where it stands adds the lamps there).
     ambient_level: f64,
+    /// The test map's panel (devscript `testmap`): the references it follows, and the last
+    /// frames' lengths for its frame rate.
+    dev_panel: Option<Vec<u32>>,
+    dev_dt: std::collections::VecDeque<f32>,
+    /// The test room's scene file: its size and time when read, what was loaded, how long
+    /// ago, the next look at the file, and SELECT+R held last frame.
+    dev_scene_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    dev_scene_note: String,
+    dev_scene_age: f32,
+    dev_scene_check: f32,
+    dev_combo_was: bool,
     /// The interiors' lamps (`interiors/lights.txt`, `nvv-cook --lights`): by cell, (where,
     /// radius, brightest channel 0-1).
     lamps: HashMap<u32, Vec<(Vec3, f32, f32)>>,
@@ -1818,6 +1829,13 @@ pub fn load() -> Option<World> {
         shot_noise: 0.0,
         light_level: 100.0,
         ambient_level: 100.0,
+        dev_panel: None,
+        dev_dt: std::collections::VecDeque::with_capacity(64),
+        dev_scene_stamp: None,
+        dev_scene_note: String::new(),
+        dev_scene_age: 0.0,
+        dev_scene_check: 2.0,
+        dev_combo_was: false,
         lamps: {
             let mut m: HashMap<u32, Vec<(Vec3, f32, f32)>> = HashMap::new();
             for l in std::fs::read_to_string(Path::new(config::cooked_dir()).join("interiors").join("lights.txt")).unwrap_or_default().lines() {
@@ -2350,6 +2368,8 @@ fn stick(v: u8) -> f32 {
 
 impl World {
     pub fn frame(&mut self, pad: &sys::SceCtrlData, touch: Option<(f32, f32)>, back_tap: bool, dt: f32) -> FrameInfo {
+        #[cfg(feature = "devscript")]
+        self.dev_scene_watch(pad.buttons as u32, dt);
         // The sticks about where they rest (a worn stick off the middle turned the view by itself).
         let before = self.sticks.centres();
         let [lx, ly, rx, ry] = self.sticks.feed([pad.lx, pad.ly, pad.rx, pad.ry], dt);
@@ -3944,6 +3964,8 @@ impl World {
                 let t_hud = crate::now_us();
                 self.hud(dt);
                 self.draw_lockpick_now();
+                #[cfg(feature = "devscript")]
+                self.dev_panel_draw(dt);
                 self.note("in.hud", t_hud);
                 return FrameInfo { draws: self.renderer.stats.draws, triangles: self.renderer.stats.triangles };
             }
@@ -4073,6 +4095,8 @@ impl World {
         let t_hud = crate::now_us();
         self.hud(dt);
         self.draw_lockpick_now();
+        #[cfg(feature = "devscript")]
+        self.dev_panel_draw(dt);
         self.note("hud", t_hud);
         FrameInfo { draws: self.renderer.stats.draws, triangles: self.renderer.stats.triangles }
     }
@@ -10851,6 +10875,161 @@ impl World {
             let r = g.run_source(source, ctx);
             crate::info!("Script: {source}: {r:?}");
         }
+    }
+
+    /// Test map (devscript `testmap`): the player into the masters' combat test room
+    /// (HDCombatTest), away from the world, with the debug panel on.
+    #[cfg(feature = "devscript")]
+    pub fn dev_testmap(&mut self) {
+        let room = nvv_cooked::interiors::TEST_INTERIORS[0];
+        self.dev_go(true, room, nvv_cooked::interiors::ARENA_START, 90.0);
+        self.dev_panel = Some(Vec::new());
+        self.dev_dt.clear();
+    }
+
+    /// The test room's scene (devscript `cast`, and again on SELECT+R or whenever the file
+    /// changes): `ux0:data/newvitas/testroom.txt`, else [`DEFAULT_SCENE`]. Each `cast` is
+    /// brought in by the game's own script functions (so the game, its AI and the fight see
+    /// it moved there), calmed, enabled, alive and healed; `hour` sets the time, `run` any
+    /// line of game script on the player. Nothing is rebuilt to change a test: push the file.
+    #[cfg(feature = "devscript")]
+    pub fn dev_scene_load(&mut self) {
+        let path = format!("{}/testroom.txt", crate::config::DATA_DIR);
+        let (text, from) = match std::fs::read_to_string(&path) {
+            Ok(t) => (t, "testroom.txt"),
+            Err(_) => (DEFAULT_SCENE.to_string(), "built-in scene"),
+        };
+        self.dev_scene_stamp = dev_stamp(&path);
+        let at = nvv_cooked::interiors::ARENA_START;
+        let mut shown = Vec::new();
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let Some(&first) = words.first() else { continue };
+            let num = |k: usize, d: f32| words.get(k).and_then(|w| w.parse::<f32>().ok()).unwrap_or(d);
+            match first {
+                "cast" => {
+                    let Some(&edid) = words.get(1) else { continue };
+                    let Some(r) = self.dev_form(edid) else {
+                        crate::warn!("Test room: no {edid} in the load order");
+                        continue;
+                    };
+                    let (ahead, side) = (num(2, 300.0), num(3, 0.0));
+                    for l in [
+                        format!("{edid}.StopCombat"),
+                        format!("{edid}.Enable"),
+                        format!("{edid}.Resurrect 0"),
+                        format!("{edid}.ResetHealth"),
+                        format!("{edid}.MoveTo player"),
+                        format!("{edid}.SetPos X {:.0}", at[0] + ahead),
+                        format!("{edid}.SetPos Y {:.0}", at[1] + side),
+                        format!("{edid}.SetPos Z {:.0}", at[2] + 20.0),
+                    ] {
+                        self.dev_run(&l);
+                    }
+                    shown.push(r);
+                }
+                "hour" => self.dev_hour(num(1, 12.0)),
+                "run" => self.dev_run(line.trim_start_matches("run").trim()),
+                other => crate::warn!("Test room: unknown line '{other}'"),
+            }
+        }
+        crate::info!("Test room: {from} loaded, {} cast", shown.len());
+        self.dev_scene_note = format!("{from}, {} cast", shown.len());
+        self.dev_scene_age = 0.0;
+        self.dev_panel = Some(shown);
+    }
+
+    /// Old name of [`World::dev_scene_load`] for the scripts.
+    #[cfg(feature = "devscript")]
+    pub fn dev_cast(&mut self) {
+        self.dev_scene_load();
+    }
+
+    /// SELECT+R in the test room: the scene again, at once. And every 2 s a look at the
+    /// scene file: a new one (pushed from the PC) is loaded by itself.
+    #[cfg(feature = "devscript")]
+    fn dev_scene_watch(&mut self, buttons: u32, dt: f32) {
+        let combo = buttons & 0x201 == 0x201;
+        let pressed = combo && !self.dev_combo_was;
+        self.dev_combo_was = combo;
+        if self.dev_panel.is_none() {
+            return;
+        }
+        self.dev_scene_age += dt;
+        self.dev_scene_check -= dt;
+        let mut changed = false;
+        if self.dev_scene_check <= 0.0 {
+            self.dev_scene_check = 2.0;
+            let now = dev_stamp(&format!("{}/testroom.txt", crate::config::DATA_DIR));
+            changed = now.is_some() && now != self.dev_scene_stamp;
+        }
+        if pressed || changed {
+            crate::info!("Test room: reload ({})", if pressed { "SELECT+R" } else { "file changed" });
+            self.dev_scene_load();
+        }
+    }
+
+    /// The test map's debug panel: frame rate and cost, memory, the player, and for each of
+    /// the cast its health, what it is doing (fighting whom, fleeing how far, its
+    /// awareness), the detection light at its feet and its distance.
+    #[cfg(feature = "devscript")]
+    fn dev_panel_draw(&mut self, dt: f32) {
+        let Some(refs) = self.dev_panel.clone() else { return };
+        if self.dev_dt.len() >= 60 {
+            self.dev_dt.pop_front();
+        }
+        self.dev_dt.push_back(dt.max(1e-4));
+        let sum: f32 = self.dev_dt.iter().sum();
+        let fps = self.dev_dt.len() as f32 / sum;
+        let worst = self.dev_dt.iter().copied().fold(0.0f32, f32::max) * 1000.0;
+        let st = &self.renderer.stats;
+        let mut lines = vec![format!("TEST MAP  {fps:.1} fps  worst {worst:.0} ms  {} draws  {}k tris", st.draws, st.triangles / 1000)];
+        #[cfg(target_os = "vita")]
+        {
+            let heap = unsafe { crate::sys::mallinfo() }.uordblks as f32 / 1048576.0;
+            lines.push(format!("heap {heap:.1} of {:.0} MiB", crate::config::NEWLIB_HEAP as f32 / 1048576.0));
+        }
+        lines.push(format!("scene: {} ({:.0} s ago)  SELECT+R reloads", self.dev_scene_note, self.dev_scene_age));
+        let feet = self.body.pos;
+        lines.push(format!("player  light {:.0}  sneaking {}  fights {}  kills {}", self.light_level, self.sneaking, self.combat.engaged, self.combat.kills));
+        let (ambient, lamps) = (self.ambient_level, self.inside.as_ref().and_then(|(c, ..)| self.lamps.get(c)));
+        if let Some(actors) = self.actors.as_ref() {
+            let a = actors.borrow();
+            let name_of = |r: u32| a.placed.iter().find(|p| p.form_id == r).map_or(format!("{r:08X}"), |p| p.name.clone());
+            for &r in &refs {
+                let Some(i) = a.placed.iter().position(|p| p.form_id == r) else {
+                    lines.push(format!("{r:08X}  not drawn"));
+                    continue;
+                };
+                let (p, s) = (&a.placed[i], &a.states[i]);
+                let g = self.game.game_mut();
+                let target = g.as_ref().and_then(|g| g.combat_target_of(fnv_sim::FormId(r)));
+                let aware = g.as_ref().and_then(|g| g.awareness.get(fnv_sim::FormId(r)).map(|w| format!("{:?}", w.state))).unwrap_or_else(|| "calm".into());
+                // How well it sees the player (the detection round's band), when measured.
+                let sees = self.detect_bands.iter().find(|(id, _)| *id == r).map_or(String::new(), |(_, b)| format!("  sees you {b}"));
+                let doing = if s.dead {
+                    "dead".to_string()
+                } else if self.combat.fleeing.contains_key(&r) {
+                    format!("fleeing to {:.0}", self.combat.flee_distance.get(&r).copied().unwrap_or(nvv_game::combat::FLEE_DISTANCE))
+                } else if let Some(t) = target {
+                    format!("fights {}", if t == fnv_sim::FormId::PLAYER_REF { "player".to_string() } else { name_of(t.0) })
+                } else {
+                    aware
+                };
+                let light = (ambient + lamp_light(lamps, s.pos)).min(100.0);
+                lines.push(format!("{}  {:.0}/{:.0}  {doing}{sees}  light {light:.0}  {:.0} away", p.name, s.health, s.max_health, (s.pos - feet).length()));
+            }
+        }
+        let Some(ui) = self.ui.as_mut() else { return };
+        use nvv_render::ui::Align;
+        let (x, y, h) = (8.0, 8.0, 17.0);
+        ui.rect(x - 4.0, y - 4.0, 470.0, h * lines.len() as f32 + 8.0, [0.0, 0.0, 0.0, 0.6]);
+        for (k, l) in lines.iter().enumerate() {
+            let color = if k == 0 { [0.5, 1.0, 0.5, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
+            ui.text(7, x, y + h * k as f32, 0.55, color, Align::Left, l);
+        }
+        ui.draw(&mut self.renderer);
     }
 
     /// The form an Editor ID names, for the test scripts.
@@ -19830,4 +20009,16 @@ fn lamp_light(lamps: Option<&Vec<(Vec3, f32, f32)>>, feet: Vec3) -> f64 {
             })
             .sum()
     })
+}
+
+/// The test room's scene when `testroom.txt` is not on the memory card: Sunny Smiles and
+/// Cheyenne beside the player, the two named den geckos at the far end (the room is
+/// shorter than 1300 ahead).
+#[cfg(feature = "devscript")]
+const DEFAULT_SCENE: &str = "cast SunnyREF 250 -160\ncast CheyenneREF 250 160\ncast VCG02Gecko1REF 650 -220\ncast VCG02Gecko2REF 650 220\n";
+
+/// A file's size and modification time, to see it changed.
+#[cfg(feature = "devscript")]
+fn dev_stamp(path: &str) -> Option<(u64, Option<std::time::SystemTime>)> {
+    std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
 }

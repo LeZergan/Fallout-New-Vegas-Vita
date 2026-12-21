@@ -13,7 +13,9 @@
 //! go <world hex> x y z degrees          / in <interior hex> x y z degrees
 //! arena                   into the masters' test room HDCombatTest (no real world around)
 //! near <REF> distance    the player that far from a placed actor, facing it (hex or Editor ID)
-//! den                     quick test map: the Goodsprings gecko den, Sunny, Cheyenne, geckos
+//! den                     the Goodsprings gecko den in the world
+//! testmap                 the test room (no world) with the debug panel on
+//! cast                    Sunny, Cheyenne and two den geckos into the test room
 //! hour h                  the time of day
 //! give <item hex>         one of it for the player (the Pip-Boy: 00015038)
 //! term | lock | use <REF hex>  opens a terminal, a lock, or activates
@@ -157,6 +159,19 @@ impl Script {
                         Some(gecko) => w.dev_near(gecko, num(1, 900.0)),
                         None => warn!("Script: den: VCG02Gecko1REF not in the load order"),
                     }
+                    w.dev_free();
+                }
+                true
+            }
+            "testmap" => {
+                if let Some(w) = world {
+                    w.dev_testmap();
+                }
+                true
+            }
+            "cast" => {
+                if let Some(w) = world {
+                    w.dev_cast();
                     w.dev_free();
                 }
                 true
