@@ -85,6 +85,74 @@ fn resume_weapons(s: &mut Step, done: bool, ammo: bool, effects: bool) -> bool {
     false
 }
 
+fn full_weapons(s: &Step) -> bool {
+    s.name == "weapons" && s.tool == "nvv-actors" && s.args.iter().any(|a| a == "--weapons")
+}
+
+// Old done markers contain only elapsed time, including on cooks that
+// predate animated weapons. Check the actual indexed definitions. Stop
+// at the first moving model, without relying on any particular weapon.
+fn has_weapon_motion(out: &Path) -> bool {
+    use std::io::Read;
+    let dir = out.join("weapon");
+    let read = |file: &Path| -> Option<String> {
+        let mut text = String::new();
+        std::fs::File::open(file).ok()?.take(1024 * 1024).read_to_string(&mut text).ok()?;
+        Some(text)
+    };
+    let Some(list) = read(&dir.join("list.txt")) else { return false };
+    list.lines().take(4096).any(|line| {
+        let Some((id, _)) = line.split_once(' ') else { return false };
+        if id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { return false; }
+        read(&dir.join(format!("{id}.txt"))).is_some_and(|text| text.lines().any(|l| {
+            (l.starts_with("fp_parts_") || l.starts_with("tp_parts_")) && l.ends_with(".nvk")
+        }))
+    })
+}
+
+fn schedule(steps: &mut [Step], out: &Path, done_dir: &Path, only: Option<&str>, from: Option<&str>)
+    -> std::io::Result<(Vec<State>, bool)> {
+    let first = from.and_then(|f| steps.iter().position(|s| s.name == f)).unwrap_or(0);
+    let mut state: Vec<State> = Vec::new();
+    let count = steps.len();
+    for (k, s) in steps.iter_mut().enumerate() {
+        let marker = done_dir.join(&s.name);
+        let repair = only.is_none() && from.is_none() && full_weapons(s) && marker.is_file()
+            && (!has_weapon_motion(out) || !out.join("combat/ammo.jsonl").is_file()
+                || resume_weapons(s, true, true, out.join("combat/ammo_effects.jsonl").is_file()));
+        // `--from`: that step and those after it run again, done or not.
+        let run = match only {
+            Some(o) => s.name == o,
+            None => k >= first && (from.is_some() || !marker.exists() || repair),
+        };
+        state.push(if run { State::Waiting } else { State::Done });
+    }
+    // Packed actor files take precedence over loose files. Invalidate the
+    // old pack before the weapons worker starts, even on an interrupted cook.
+    let repack = steps.iter().zip(&state).any(|(s, st)| *st == State::Waiting && full_weapons(s));
+    let mut deferred_pack = false;
+    for (k, s) in steps.iter().enumerate() {
+        let stale_pack = repack && s.name == "texpak";
+        if stale_pack {
+            if only.is_none() {
+                state[k] = State::Waiting;
+            } else {
+                deferred_pack = true;
+            }
+        }
+        if state[k] == State::Waiting || stale_pack {
+            match std::fs::remove_file(done_dir.join(&s.name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        } else if only.is_none() && k >= first {
+            println!("[{}/{}] {}: done before", k + 1, count, s.name);
+        }
+    }
+    Ok((state, deferred_pack))
+}
+
 /// The list's steps, or what is wrong with it.
 fn parse_steps(text: &str) -> Result<Vec<Step>, String> {
     let mut steps: Vec<Step> = Vec::new();
@@ -247,29 +315,8 @@ mods {}
     };
 
     let total = Instant::now();
-    let first = from.as_ref().and_then(|f| steps.iter().position(|s| &s.name == f)).unwrap_or(0);
-    let mut state: Vec<State> = Vec::new();
-    let count = steps.len();
-    for (k, s) in steps.iter_mut().enumerate() {
-        let marker = done_dir.join(&s.name);
-        let repair = only.is_none() && from.is_none() && s.name == "weapons"
-            && resume_weapons(s, marker.is_file(), out.join("combat/ammo.jsonl").is_file(),
-                out.join("combat/ammo_effects.jsonl").is_file());
-        // `--from`: that step and those after it run again, done or not.
-        let run = match &only {
-            Some(o) => &s.name == o,
-            None => k >= first && (from.is_some() || !marker.exists() || repair),
-        };
-        if !run && only.is_none() && k >= first {
-            println!("[{}/{}] {}: done before", k + 1, count, s.name);
-        }
-        state.push(if run { State::Waiting } else { State::Done });
-    }
-    // A step run again makes what others wait for anew, so its marker goes first: a cook cut
-    // short would take it for done.
-    for (s, _) in steps.iter().zip(&state).filter(|(_, st)| **st == State::Waiting) {
-        let _ = std::fs::remove_file(done_dir.join(&s.name));
-    }
+    let (mut state, deferred_pack) = schedule(&mut steps, &out, &done_dir, only.as_deref(), from.as_deref())
+        .unwrap_or_else(|e| fail(&format!("cannot invalidate cook marker: {e}")));
     let jobs = opt("--jobs").and_then(|n| n.parse::<usize>().ok()).unwrap_or_else(default_jobs).max(1);
     let run_step = |k: usize| -> (bool, f32) {
         let s = &steps[k];
@@ -285,6 +332,13 @@ mods {}
             "@logic" => logic::write(&data, &logic_dir, &plugins).map_err(|e| format!("error: {e}")),
             tool => run_tool(&here, tool, &args, &s.name, &log).then(Vec::new).ok_or_else(String::new),
         };
+        let result = result.and_then(|lines| {
+            if full_weapons(s) && !has_weapon_motion(&out) {
+                Err("no weapon motion found in output. Check the nvv-actors build and source data.".to_string())
+            } else {
+                Ok(lines)
+            }
+        });
         let ok = result.is_ok();
         for l in result.unwrap_or_else(|e| vec![e]).iter().filter(|l| !l.is_empty()) {
             say(&s.name, l, &log);
@@ -354,6 +408,10 @@ mods {}
     println!("\nThe cook is done in {}.", duration(total.elapsed().as_secs_f32()));
     if !skipped_optional.is_empty() {
         println!("Left out: {}", skipped_optional.join(", "));
+    }
+    if deferred_pack {
+        println!("Weapons changed. Run --only texpak before copying the cooked data.");
+        return;
     }
     // Straight to the Vita when it is connected (VitaShell's USB), or the card named.
     let copied = match card_to_copy(opt("--card"), args.iter().any(|a| a == "--copy"), args.iter().any(|a| a == "--no-copy")) {
@@ -468,7 +526,10 @@ fn run_tool(here: &Path, tool: &str, args: &[String], step: &str, log: &Log) -> 
         note(log, &format!("missing tool {}", exe.display()));
         return false;
     }
-    let child = Command::new(&exe).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let mut command = Command::new(&exe);
+    // The small development fixture must never replace a complete cook.
+    if step == "weapons" { command.env_remove("NVV_WEAPONS_FEW"); }
+    let child = command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
@@ -862,6 +923,56 @@ fn free_bytes(p: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires NVV_WEAPON_FIXTURES with moving parts"]
+    fn detect_cooked_motion_from_the_weapon_index() {
+        let out = PathBuf::from(std::env::var_os("NVV_WEAPON_FIXTURES").unwrap());
+        assert!(has_weapon_motion(&out));
+    }
+
+    #[test]
+    fn old_weapon_data_rebuilds_and_invalidates_the_pack_before_dispatch() {
+        let out = std::env::temp_dir().join(format!("nvv_motion_resume_{}", std::process::id()));
+        let done = out.join("_work/done");
+        for dir in [&done, &out.join("combat"), &out.join("weapon")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let weapon = out.join("weapon/000000AB.txt");
+        std::fs::write(out.join("weapon/list.txt"), "000000AB Example\n").unwrap();
+        std::fs::write(&weapon, "fp_reload arm.nvk\n").unwrap();
+        std::fs::write(out.join("combat/ammo.jsonl"), "").unwrap();
+        let mark = || {
+            for name in ["weapons", "texpak"] {
+                std::fs::write(done.join(name), "24 s\n").unwrap();
+            }
+        };
+        let steps = "weapons nvv-actors --weapons\ntexpak[*] nvv-texpak {out}";
+        mark();
+        let mut jobs = parse_steps(steps).unwrap();
+        let (state, deferred) = schedule(&mut jobs, &out, &done, None, None).unwrap();
+        assert!(state == [State::Waiting, State::Waiting] && !deferred);
+        assert!(full_weapons(&jobs[0]));
+        assert!(!done.join("weapons").exists() && !done.join("texpak").exists());
+        assert_eq!(jobs[1].after, [0]);
+
+        // A current cook missing only ammo effects keeps the packed files.
+        mark();
+        std::fs::write(&weapon, "fp_parts_a.nvm_arm.nvk moving.nvk\n").unwrap();
+        let (state, _) = schedule(&mut jobs, &out, &done, None, None).unwrap();
+        assert!(state == [State::Waiting, State::Done]);
+        assert_eq!(jobs[0].args, ["--ammo-effects"]);
+        assert!(done.join("texpak").exists());
+
+        mark();
+        std::fs::write(out.join("combat/ammo_effects.jsonl"), "").unwrap();
+        let mut jobs = parse_steps(steps).unwrap();
+        assert!(schedule(&mut jobs, &out, &done, None, None).unwrap().0 == [State::Done, State::Done]);
+        let (state, deferred) = schedule(&mut jobs, &out, &done, Some("weapons"), None).unwrap();
+        assert!(state == [State::Waiting, State::Done] && deferred);
+        assert!(!done.join("texpak").exists());
+        std::fs::remove_dir_all(out).unwrap();
+    }
 
     #[test]
     fn only_a_completed_legacy_weapons_step_needs_the_small_repair() {
