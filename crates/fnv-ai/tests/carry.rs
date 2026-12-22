@@ -1121,6 +1121,28 @@ fn a_door_locked_and_unlocked_in_the_game_reaches_the_paths() {
     assert_eq!(s.ai.agents[&actor].walker.space, B);
 }
 
+/// A graph assembled anew knows only the authored locks: told of it, the AI brings the
+/// game's locks and absent doors into it though nothing changed in the world since.
+#[test]
+fn a_replaced_graph_learns_the_games_doors_again() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    s.game.world.lock(FormId(DOOR_A), Some(50)).unwrap();
+    assert!(s.ai.apply_door_locks(&mut s.game, &mut s.nav).is_some());
+    s.nav.door_locks.clear();
+    assert_eq!(s.ai.apply_door_locks(&mut s.game, &mut s.nav), None, "no serial moved");
+    assert!(!s.nav.door_locks.contains_key(&DOOR_A));
+    s.ai.graph_replaced();
+    assert!(s.ai.apply_door_locks(&mut s.game, &mut s.nav).is_some());
+    assert!(s.nav.door_locks.contains_key(&DOOR_A));
+    s.game.world.set_enabled(FormId(DOOR_A), false).unwrap();
+    assert!(s.ai.apply_door_presence(&mut s.game, &mut s.nav).is_some());
+    s.nav.disabled_doors.clear();
+    s.ai.graph_replaced();
+    assert!(s.ai.apply_door_presence(&mut s.game, &mut s.nav).is_some());
+    assert!(s.nav.disabled_doors.contains(&DOOR_A));
+}
+
 /// #2766: a locked door that is disabled holds no lock in the graph (it is not in the
 /// world, so it shuts no way), and its lock is back when it is enabled again; the poll
 /// follows the world's presence as well as its locks.

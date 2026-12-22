@@ -1079,6 +1079,16 @@ impl Ai {
         self.presence_index.as_ref().expect("just built")
     }
 
+    /// Another graph takes the place of the one the polls below brought in line (New Vitas
+    /// assembles one an area): its doors are looked at afresh, whatever the world's serials.
+    pub fn graph_replaced(&mut self) {
+        self.applied_locks = None;
+        self.applied_presence = None;
+        self.presence_index = None;
+        self.withheld_locks.clear();
+        self.locked_doors.clear();
+    }
+
     pub fn apply_door_locks(&mut self, game: &mut Game, nav: &mut NavGraph) -> Option<Vec<FormId>> {
         let world_epoch = game.world.presence_epoch();
         let serial = (world_epoch, game.world.lock_serial(), game.world.presence_serial());
