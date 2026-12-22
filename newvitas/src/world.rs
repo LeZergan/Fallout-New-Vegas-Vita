@@ -12502,7 +12502,8 @@ impl World {
         drawn.or_else(|| {
             let g = self.game.game_mut()?;
             let s = g.world.get(fnv_sim::FormId(r)).ok()?;
-            Some((s.cell.map_or(Place::Exterior(world), |c| Place::Interior(c.0)), Vec3::from(s.pos)))
+            let room = s.cell.map(|c| c.0).filter(|&c| self.interiors.as_ref().is_some_and(|d| d.interior(c).is_some()));
+            Some((room.map_or(Place::Exterior(world), Place::Interior), Vec3::from(s.pos)))
         })
     }
 
@@ -17234,6 +17235,11 @@ impl World {
             let seed = (crate::now_us() / 1000) as usize;
             self.loading_art.pick(&mut self.renderer, seed);
         }
+        // The travel's save on the picture's last frame: its 45 ms were a hitch a second into
+        // the new place (the user's session, 2026-12-22).
+        if !loading_now && self.loading_was && self.autosaves.arrived() {
+            self.autosave(0.0);
+        }
         self.loading_was = loading_now;
         // Presentation takes priority over HUD and Pip-Boy work. The
         // roulette still covers the scene if no picture could be uploaded.
@@ -20906,7 +20912,6 @@ impl World {
         self.fireballs.clear();
         self.still_room = false;
         let t = std::time::Instant::now();
-        let leaving_room = self.inside.is_some();
         if let Some((_, mut w, ..)) = self.inside.take() {
             w.clear(&mut self.renderer);
         }
@@ -20955,11 +20960,11 @@ impl World {
             Place::Exterior(w) => {
                 let other = w != self.world;
                 self.switch_world(w);
-                // Same-world doors skip switch_world. A large interior may
-                // have evicted both the nearby cells and distant geometry.
-                if leaving_room {
-                    self.travel_loading = Some(std::time::Instant::now());
-                }
+                // Same-world doors skip switch_world: a large interior may have evicted the
+                // cells and the distance, and a gate inside a worldspace (the Strip's) leads
+                // to cells and people not in yet. With everything in the picture goes before
+                // it is drawn once.
+                self.travel_loading = Some(std::time::Instant::now());
                 crate::info!("{} in {:.0} ms", if other { format!("Out into {}", self.world_name(w)) } else { "Back outside".to_string() }, t.elapsed().as_secs_f32() * 1000.0);
                 self.toast = Some((self.world_name(w), 2.5));
             }
@@ -20968,7 +20973,9 @@ impl World {
         self.body = nvv_phys::Character::new(pos + Vec3::new(0.0, 0.0, 4.0));
         self.entry_point = Some((to, pos));
         if let Some(actors) = &self.actors {
-            actors.borrow_mut().trim_away(&mut self.renderer, to, pos);
+            let mut actors = actors.borrow_mut();
+            actors.trim_away(&mut self.renderer, to, pos);
+            actors.moved();
         }
         self.renderer.textures.prune_all_unused(&self.renderer.gl);
         self.collision.set_space(match to {

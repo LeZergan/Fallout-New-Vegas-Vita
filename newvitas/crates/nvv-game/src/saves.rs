@@ -30,6 +30,12 @@ impl AutoSaves {
         self.event.get_or_insert(1.0);
     }
 
+    /// The place arrived at is whole: a save waiting for that is due now. False with none.
+    pub fn arrived(&mut self) -> bool {
+        self.event = self.event.map(|_| 0.0);
+        self.event.is_some()
+    }
+
     pub fn tick(&mut self, dt: f32, periodic: bool, allowed: bool) -> bool {
         if let Some(left) = &mut self.event {
             *left = (*left - dt).max(0.0);
@@ -611,6 +617,17 @@ pub fn migrate(root: &Path, data: &Path, meta: Meta) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_travels_save_is_due_when_the_place_is_whole() {
+        let mut a = super::AutoSaves::default();
+        assert!(!a.arrived() && !a.tick(0.1, false, true), "none asked for");
+        a.queue();
+        assert!(!a.tick(0.1, false, true), "not yet");
+        assert!(a.arrived() && !a.tick(0.0, false, false), "due, but not while it may not");
+        assert!(a.tick(0.0, false, true));
+        assert!(!a.arrived() && !a.tick(0.1, false, true), "once");
+    }
 
     #[test]
     fn event_waits_for_permission_and_multiple_requests_coalesce() {

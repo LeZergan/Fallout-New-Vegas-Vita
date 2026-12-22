@@ -976,6 +976,12 @@ impl ActorSet {
         self.wanting == (Some(place), 0)
     }
 
+    /// The camera went elsewhere at once, maybe in the same place: what the last draw found
+    /// in says nothing about there.
+    pub fn moved(&mut self) {
+        self.wanting = (None, 0);
+    }
+
     /// The skeleton `name` when it is in memory. In the streamed world one that is not is
     /// asked of a worker by the next draw, and what wanted it (a shadow, a hit's bones) does
     /// without this frame: read here, one held the frame for 340 to 920 ms while cells were
