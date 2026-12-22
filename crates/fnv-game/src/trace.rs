@@ -55,6 +55,9 @@ pub enum EventKind {
         icon: Option<String>,
         seconds: f32,
     },
+    /// A living actor's limb (its condition's actor value) was crippled by a hit of `by`
+    /// (Actor::ConditionModifiedCallback @fnv 0x008b9240).
+    LimbCrippled { actor: FormId, condition: u16, #[serde(skip_serializing_if = "Option::is_none")] by: Option<FormId> },
     Moved { reference: FormId, #[serde(skip_serializing_if = "Option::is_none")] cell: Option<FormId>, pos: [f32; 3] },
     Activated { reference: FormId, by: FormId, #[serde(skip_serializing_if = "Option::is_none")] outcome: Option<serde_json::Value> },
     /// An activate parent's default activation set off one of its activate children,
@@ -127,6 +130,9 @@ pub enum EventKind {
     /// An actor became addicted: the item's withdrawal effect (an Addiction spell) was
     /// added (aid-items.md §5).
     Addicted { actor: FormId, item: FormId, spell: FormId },
+    /// The last effect of an ingestible the player took ran out its time (not dispelled);
+    /// `withdrawal`: the player is addicted to it, so the withdrawal takes hold again.
+    IngestibleWoreOff { item: FormId, withdrawal: bool },
     /// Addictions taken away by a Cure Addiction effect.
     AddictionCured { actor: FormId, spell: FormId },
     /// Hours of a wait or a sleep passed for the effects and needs: the seconds of play

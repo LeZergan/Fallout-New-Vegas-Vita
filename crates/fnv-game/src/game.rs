@@ -9218,7 +9218,6 @@ impl<'a> Game<'a> {
             let e = self.effects.remove(i);
             self.instances.remove(&InstKey::Effect { id });
             self.emit(EventKind::EffectFinished { id, target: e.target, source: e.source });
-            self.drug_wore_off(e.target, e.source);
             let ingestible = self.data.sig(self.unclone(e.source)) == Some(*b"ALCH");
             if (e.permanent || e.duration > 0.0) && (!e.inactive || ingestible) {
                 self.itr_effect_event(false, e.target, e.source, e.index, e.caster);
@@ -9226,13 +9225,28 @@ impl<'a> Game<'a> {
         }
     }
 
-    /// The last effect of a chem (ALCH of equip type Chems) the player took has ended: the
-    /// default objects' Drug Wears Off Image Space plays [documented: the DOBJ entry's
-    /// name; hypothesis: when, docs/spec-notes/default-objects.md].
-    fn drug_wore_off(&mut self, target: FormId, source: FormId) {
-        let chem = self.ingestible_def(source).is_some_and(|i| i.equip_type == crate::data::IngestibleDef::CHEMS);
+    /// The last effect of an ingestible the player took has run its time: it is said
+    /// ("... has worn off", or the withdrawal when the player is addicted to it and actor
+    /// value 72 is 0), and with the message the default objects' Drug Wears Off Image Space
+    /// plays when the item can addict. MagicTarget::UpdateEffects and
+    /// MagicTarget::IsLastEffect @fnv 0x00822c30 (fallout/magic/magictarget.cpp): the usage
+    /// monitor neither says it nor keeps the others from being the last.
+    fn drug_wore_off(&mut self, target: FormId, source: FormId, effect: FormId) {
+        use crate::aid::USAGE_MONITOR;
+        if target != FormId::PLAYER_REF || effect == USAGE_MONITOR || self.data.sig(self.unclone(source)) != Some(*b"ALCH") {
+            return;
+        }
+        if self.effects.iter().any(|x| x.target == target && x.source == source && !x.inactive && x.effect != USAGE_MONITOR) {
+            return;
+        }
+        let spell = self.ingestible_def(source).and_then(|i| i.withdrawal);
+        let withdrawal = spell.is_some_and(|s| self.addictions(target).contains(&s));
+        if withdrawal && crate::functions::actor::actor_value(self, target, 72).unwrap_or(0.0) != 0.0 {
+            return;
+        }
+        self.emit(EventKind::IngestibleWoreOff { item: source, withdrawal });
         // The player's tweak can leave the effect out [design: docs/design/tweaks.md].
-        if target != FormId::PLAYER_REF || !chem || self.tweaks.no_chem_wore_off_effect || self.effects.iter().any(|x| x.target == target && x.source == source) {
+        if spell.is_none() || self.tweaks.no_chem_wore_off_effect {
             return;
         }
         if let Some(m) = self.data.default_object(crate::data::DefaultObject::DrugWearsOffImageSpace).filter(|m| self.data.image_modifiers.contains_key(m)) {
@@ -9300,7 +9314,11 @@ impl<'a> Game<'a> {
             self.tick_change_at(id, Some(i), before);
             self.effect_event_at(id, Some(i), event::SCRIPT_EFFECT_UPDATE, dt);
             if done {
+                let ended = self.effects.iter().find(|x| x.id == id).map(|e| (e.target, e.source, e.effect));
                 self.finish_effect(id, true);
+                if let Some((target, source, effect)) = ended {
+                    self.drug_wore_off(target, source, effect);
+                }
             }
         }
     }

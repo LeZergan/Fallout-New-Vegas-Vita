@@ -277,31 +277,50 @@ impl Game<'_> {
             }
         }
         self.emit(EventKind::NeedStage { actor: p, value: code, level: value, stage: want.map(|s| s.stage), spell: want.map(|s| s.spell) });
-        // The masters' words for a dehydration or sleep stage changing, in the corner
-        // [observed: FalloutNV.esm sDehydrationIncrease / Decrease / NotSick,
-        // sSleepDeprevationIncrease / Decrease / NotSick; hypothesis: which change says
-        // which, and that hunger and radiation say nothing (no such settings); observer
-        // check 194]. The player's Disable Needs Messages tweak keeps them off
-        // [design: docs/design/tweaks.md].
+        // The corner's two lines for a stage changing: up or down, then what the player is
+        // sick with now or no longer [radiation: OnActorValueStageChange @fnv 0x008c5350;
+        // dehydration @fnv 0x008c5610; hunger @fnv 0x008c5890; sleep the same by its
+        // settings' names; the settings' names from their initialisers]. The player's Disable
+        // Needs Messages tweak keeps them off [design: docs/design/tweaks.md].
         let pos = |s: Option<FormId>| s.and_then(|s| stages.iter().position(|x| x.stage == s));
-        let change = need_change(pos(held), pos(want.map(|s| s.stage)));
+        let up = match need_change(pos(held), pos(want.map(|s| s.stage))) {
+            Some(change) => change == "Increase",
+            None => return,
+        };
         let prefix = match code {
-            DEHYDRATION if !self.tweaks.no_dehydration_messages => Some("sDehydration"),
-            SLEEP_DEPRIVATION if !self.tweaks.no_sleep_messages => Some("sSleepDeprevation"),
+            RAD_LEVEL => "sRadiation",
+            HUNGER if hardcore => "sHunger",
+            DEHYDRATION if hardcore && !self.tweaks.no_dehydration_messages => "sDehydration",
+            SLEEP_DEPRIVATION if hardcore && !self.tweaks.no_sleep_messages => "sSleepDeprevation",
+            _ => return,
+        };
+        let text = |name: &str| match self.world.setting_value(name) {
+            Some(fnv_sim::settings::Setting::Str(t)) if !t.trim().is_empty() => Some(t.clone()),
             _ => None,
         };
-        if let (Some(prefix), Some(change)) = (prefix, change) {
-            let name = format!("{prefix}{change}");
-            if let Some(fnv_sim::settings::Setting::Str(text)) = self.world.setting_value(&name).cloned() {
-                if !text.trim().is_empty() {
-                    // The player's Custom Popup Icons tweak gives the line a picture.
-                    let icon = self.tweaks.need_icons.then(|| need_icon(code)).flatten().map(str::to_string);
-                    self.emit(EventKind::NoteShown { text, icon, seconds: NEED_NOTE_SECONDS });
-                }
+        let first = text(&format!("{prefix}{}", if up { "Increase" } else { "Decrease" }));
+        let second = match want {
+            Some(s) => {
+                let name = self.stage_spell(s.stage, s.spell).and_then(|e| self.world.forms.get(e)).and_then(|f| f.name.clone());
+                text("sRadiationSick").zip(name).map(|(t, n)| format!("{t} {n}"))
+            }
+            None => text(&format!("{prefix}NotSick")),
+        };
+        // The player's Custom Popup Icons tweak gives the lines a picture of their own.
+        let own = self.tweaks.need_icons.then(|| need_icon(code)).flatten();
+        for (text, worse) in [(first, up), (second, want.is_some())] {
+            if let Some(text) = text {
+                let icon = Some(own.unwrap_or(if worse { FACE_IN_PAIN } else { FACE_VERY_HAPPY }).to_string());
+                self.emit(EventKind::NoteShown { text, icon, seconds: NEED_NOTE_SECONDS });
             }
         }
     }
 }
+
+/// The corner messages' faces for a sickness come or worse, and gone or better
+/// [OnActorValueStageChange @fnv 0x008c5350].
+const FACE_IN_PAIN: &str = r"Interface\Icons\Message Icons\glow_message_vaultboy_in_pain.dds";
+const FACE_VERY_HAPPY: &str = r"Interface\Icons\Message Icons\glow_message_vaultboy_very_happy.dds";
 
 /// The picture a need's message has under the player's Custom Popup Icons tweak: the
 /// masters' water for dehydration, their Healing Rate for sleep (rest heals) [design: our
@@ -314,12 +333,12 @@ pub fn need_icon(code: u16) -> Option<&'static str> {
     }
 }
 
-/// How long a need's message shows, seconds [design].
-const NEED_NOTE_SECONDS: f32 = 3.0;
+/// How long a need's message shows, seconds [@fnv 0x008c5350].
+const NEED_NOTE_SECONDS: f32 = 2.0;
 
 /// The setting's last word for a need's stage moving from place `from` to `to` among its
 /// stages (`None`: no stage): `Increase` going up, `Decrease` going down to another stage,
-/// `NotSick` leaving the last; nothing when it stays [hypothesis, observer check 194].
+/// `NotSick` leaving the last; nothing when it stays.
 pub fn need_change(from: Option<usize>, to: Option<usize>) -> Option<&'static str> {
     match (from, to) {
         (None, Some(_)) => Some("Increase"),

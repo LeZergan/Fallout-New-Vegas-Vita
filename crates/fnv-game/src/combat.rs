@@ -1014,6 +1014,11 @@ impl Game<'_> {
             self.paralyzing_palm(target, info.weapon, roll);
             out.health = actor::actor_value(self, target, HEALTH).unwrap_or(out.health);
         }
+        // The hit's Health damage comes before its limb's (Actor::HitMe @fnv 0x0089a760): the
+        // one it killed has no limb told.
+        if let Some(l) = info.limb.filter(|_| out.crippled && !out.died) {
+            self.emit(crate::trace::EventKind::LimbCrippled { actor: target, condition: l.condition, by: info.attacker });
+        }
         // What the target says (`crate::combat_lines`): Death was said by `kill`, KOed by
         // `knock_out`; nothing more from one lying knocked out.
         if !out.died && self.knockout(target).is_none() {
@@ -1184,6 +1189,9 @@ impl Game<'_> {
             .iter()
             .map(|&l| {
                 let (after, crippled) = self.hit_limb(target, LimbHit { damage: l.damage * mult, ..l }, max_health);
+                if crippled {
+                    self.emit(crate::trace::EventKind::LimbCrippled { actor: target, condition: l.condition, by: attacker });
+                }
                 (l.condition, after, crippled)
             })
             .collect()

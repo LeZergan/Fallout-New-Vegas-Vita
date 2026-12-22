@@ -161,6 +161,10 @@ fn spel(fid: u32, edid: &str, kind: u32, effects: Vec<Vec<fnv_esm::raw::Subrecor
 }
 
 /// A float game setting.
+fn gmst_words(fid: u32, name: &str, words: &str) -> Vec<u8> {
+    record(b"GMST", 0, fid, &[sub(b"EDID", z(name)), sub(b"DATA", z(words))])
+}
+
 fn gmst(fid: u32, name: &str, v: f32) -> Vec<u8> {
     record(b"GMST", 0, fid, &[sub(b"EDID", z(name)), sub(b"DATA", f32b(v))])
 }
@@ -268,6 +272,9 @@ fn plugin_bytes() -> Vec<u8> {
     let rads =
         [(RAD1, "Rad1", 200, RADS200), (RAD2, "Rad2", 400, RADS400)].map(|(id, edid, at, spell)| record(b"RADS", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", u32s(&[at, spell]))])).concat();
     let settings = [
+        gmst_words(0x8B0, "sDehydrationIncrease", "Dehydration up."),
+        gmst_words(0x8B1, "sDehydrationDecrease", "Dehydration down."),
+        gmst_words(0x8B2, "sDehydrationNotSick", "No longer dehydrated."),
         gmst(0x8A0, "fHCStarvationRate", 25.0),
         gmst(0x8A1, "fHCSleepDeprivationRate", 50.0),
         gmst(0x8A2, "fAVDCarryWeightsBase", 150.0),
@@ -522,6 +529,30 @@ fn addiction_follows_usage_and_is_cured() {
     assert!(g.addictions(P).is_empty());
     assert_eq!(av(&mut g, STRENGTH), 5.0);
     assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::AddictionCured { .. })));
+}
+
+/// A chem's effects over are said once, though its usage monitor goes on: worn off for
+/// who is not addicted to it, the withdrawal for who is. A dispel says nothing
+/// (MagicTarget::UpdateEffects, MagicTarget::IsLastEffect @fnv 0x00822c30).
+#[test]
+fn a_chem_worn_off_is_said_once_with_its_monitor_still_on() {
+    let f = fixture();
+    let mut g = game(&f);
+    let said = |g: &Game| g.events.iter().filter_map(|e| match e.kind { EventKind::IngestibleWoreOff { item, withdrawal } => Some((item.0, withdrawal)), _ => None }).collect::<Vec<_>>();
+    g.ingest(P, FormId(BUFF));
+    g.frames(4 * 60 - 2);
+    assert_eq!(said(&g), []);
+    g.frames(4);
+    assert_eq!(said(&g), [(BUFF, false)]);
+    assert_eq!(g.spell_usage(P, FormId(BUFF)), 30.0, "its monitor is still on");
+    g.add_spell(P, FormId(WITHDRAWAL));
+    g.ingest(P, FormId(BUFF));
+    g.frames(4 * 60 + 2);
+    assert_eq!(said(&g), [(BUFF, false), (BUFF, true)]);
+    g.ingest(P, FormId(BUFF));
+    g.dispel(P, None, |e| e.source == FormId(BUFF));
+    g.frames(2);
+    assert_eq!(said(&g).len(), 2, "a dispel says nothing");
 }
 
 /// Strength and Endurance, the two values the conditional withdrawal takes.
@@ -812,6 +843,25 @@ fn need_stages_give_their_effects() {
     g.player.hardcore = Some(false);
     g.frames(1);
     assert_eq!(av(&mut g, STRENGTH), 5.0);
+}
+
+/// A sickness's stage changing says up or down, then that it is over, with the pained and
+/// the glad face (Owner5610::UpdateStageChange @fnv 0x008c5610); nothing while it stays.
+#[test]
+fn a_need_stage_changing_is_said() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.player.hardcore = Some(true);
+    let said = |g: &Game| g.events.iter().filter_map(|e| match &e.kind { EventKind::NoteShown { text, icon, .. } => Some((text.clone(), icon.as_deref().is_some_and(|i| i.contains("in_pain")))), _ => None }).collect::<Vec<_>>();
+    set_actor_value_current(&mut g, P, DEHYDRATION, 210.0).unwrap();
+    g.frames(3);
+    assert_eq!(said(&g).first(), Some(&("Dehydration up.".to_string(), true)));
+    let before = said(&g).len();
+    g.frames(120);
+    assert_eq!(said(&g).len(), before, "said once");
+    set_actor_value_current(&mut g, P, DEHYDRATION, 50.0).unwrap();
+    g.frames(3);
+    assert_eq!(said(&g)[before..], [("Dehydration down.".to_string(), false), ("No longer dehydrated.".to_string(), false)]);
 }
 
 /// Turning Hardcore off (SetHardcore 0, the settings page's switch) sets every need back

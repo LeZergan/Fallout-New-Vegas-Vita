@@ -257,6 +257,22 @@ fn custom_limb_damage_follows_player_damage() {
     assert!(!hit(0.5), "50%: 5 does not");
 }
 
+/// A limb crippled is told once with who did it; not on the dead
+/// (Actor::ConditionModifiedCallback @fnv 0x008b9240).
+#[test]
+fn a_crippled_limb_is_told_once_with_who_did_it() {
+    let f = fixture();
+    let mut g = game(&f, Difficulty::Normal);
+    let info = || HitInfo { limb: Some(LimbHit { condition: LEFT_ARM, health_percent: 10.0, damage: 60.0, points: false }), ..by(FormId::PLAYER_REF) };
+    let told = |g: &Game| g.events.iter().filter(|e| matches!(e.kind, fnv_game::trace::EventKind::LimbCrippled { actor: RAIDER_REF, condition: LEFT_ARM, by: Some(FormId::PLAYER_REF) })).count();
+    assert!(g.hit(RAIDER_REF, 1.0, info()).crippled);
+    g.hit(RAIDER_REF, 1.0, info());
+    assert_eq!(told(&g), 1);
+    let mut g = game(&f, Difficulty::Normal);
+    assert!(g.hit(RAIDER_REF, 100_000.0, info()).died);
+    assert_eq!(told(&g), 0);
+}
+
 /// The game at Custom with these multipliers.
 fn game_custom(f: &Fixture, c: CustomDifficulty) -> Game<'_> {
     let mut g = game(f, Difficulty::Custom);
