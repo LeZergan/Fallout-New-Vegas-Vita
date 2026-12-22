@@ -17,9 +17,9 @@ type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
 static STATE: std::sync::OnceLock<&'static State> = std::sync::OnceLock::new();
 
 pub enum GameLayer {
-    /// Not started yet: it reads once the boot is over (read alongside the boot, it slowed
-    /// both: the world's load nearly twice as long, the snapshot 31.7 s instead of 14.3,
-    /// observed 2026-11-28).
+    /// Not started yet: it reads beside the boot with a core of its own, else once the main
+    /// menu is up (beside the boot it slowed both, 2026-11-28; that was the heap's one lock,
+    /// which it no longer takes for its small blocks: `crate::snap_pool`).
     NotStarted,
     /// Being read on its thread.
     Loading { rx: Receiver<Result<State, String>>, since: u64 },
@@ -243,7 +243,8 @@ impl GameLayer {
             return off("no cooked/game.snap".into());
         };
         let (tx, rx) = channel();
-        let spawned = std::thread::Builder::new().name("nv_gamelayer".into()).stack_size(1024 * 1024).spawn(move || {
+        const STACK: usize = 1024 * 1024;
+        let spawned = std::thread::Builder::new().name("nv_gamelayer".into()).stack_size(STACK).spawn(move || {
             // On a core of its own: left where the kernel put it, it shared core 0 with the boot
             // and each took as long as both together (device log 2026-11-30 18:40: 45 s for 13.5).
             if !crate::cpu::pin_current_thread(3) {
@@ -252,7 +253,12 @@ impl GameLayer {
             crate::info!("Game layer: reading on core {}", crate::cpu::current_core());
             let size = file.metadata().map(|m| m.len()).unwrap_or(0);
             let reader = Progress::new(file, size);
+            let pool = crate::snap_pool::open(crate::config::SNAP_POOL, STACK, crate::snap_pool::mark());
             let r = fnv_snap::from_reader::<State>(reader).map_err(|e| e.to_string());
+            match crate::snap_pool::close() {
+                Some((used, full)) => crate::info!("Game layer: its small blocks take {:.1} MiB of their own{}", used as f32 / 1048576.0, if full { ": the pool was too small, the rest is on the heap" } else { "" }),
+                None => crate::warn!("Game layer: no pool for its small blocks (open {pool})"),
+            }
             if let Ok(state) = &r {
                 let _ = MARKERS.set(map_markers(state));
             }

@@ -371,6 +371,28 @@ impl LooseWorld {
         out.is_finite().then_some(out)
     }
 
+    /// The middle of object `id` and how far it reaches down from there, while it moves here.
+    pub fn middle(&self, id: u32) -> Option<(Vec3, f32)> {
+        let m = self.moving.get(&id)?;
+        let b = self.w.bodies.get(m.body)?;
+        let c = back(b.position().translation);
+        let low = self.w.colliders.get(*b.colliders().first()?)?.compute_aabb().mins.z / K;
+        (c.is_finite() && low.is_finite()).then_some((c, (c.z - low).max(0.0)))
+    }
+
+    /// Object `id` pressed through the land (a tumbleweed the wind holds against a rock) is
+    /// set back on it, `up` higher, and falls no more.
+    pub fn lift(&mut self, id: u32, up: f32) {
+        let Some(m) = self.moving.get(&id).filter(|m| !m.held && up.is_finite()) else { return };
+        let Some(b) = self.w.bodies.get_mut(m.body) else { return };
+        let mut at = back(b.position().translation);
+        at.z += up;
+        let mut vel = back(b.linvel());
+        vel.z = vel.z.max(0.0);
+        b.set_translation(v(at), true);
+        b.set_linvel(v(vel), true);
+    }
+
     /// Takes object `id` out of the world (its pose is the caller's to keep).
     pub fn remove(&mut self, id: u32) {
         if self.grip.as_ref().is_some_and(|g| g.id == id) {
@@ -515,6 +537,22 @@ mod tests {
         let (a, b) = (w.pose(1).unwrap().w_axis.x, w.pose(2).unwrap().w_axis.x);
         assert!(a < b, "the first stays behind the second: {a} {b}");
         assert!(b > 60.0, "the second was pushed on: {b}");
+    }
+
+    #[test]
+    fn one_through_the_land_is_set_back_on_it() {
+        let mut w = LooseWorld::new();
+        w.set_ground(&floor(), Vec3::ZERO);
+        assert!(w.wake_shape(7, Mat4::from_translation(Vec3::new(0.0, 0.0, -40.0)), Vec3::ZERO, Vec3::splat(20.0), 5.0, Some(20.0)));
+        w.step(1.0 / 30.0);
+        let (at, down) = w.middle(7).unwrap();
+        assert!(at.z < -39.0 && (down - 20.0).abs() < 1.0, "{at:?} {down}");
+        w.lift(7, down - at.z);
+        for _ in 0..30 {
+            w.step(1.0 / 30.0);
+        }
+        let z = w.pose(7).unwrap().w_axis.z;
+        assert!((z - 20.0).abs() < 2.0, "lies on the land: {z}");
     }
 
     #[test]

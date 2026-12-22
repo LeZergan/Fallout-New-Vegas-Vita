@@ -13,12 +13,16 @@ pub struct BlastFx {
 }
 
 impl BlastFx {
-    pub fn load(r: &mut Renderer, dir: &Path) -> Self {
-        let mut defs = match std::fs::File::open(dir.join(FILE)).map(Catalog::read) {
+    /// The cooked effects; no GPU work, so any thread's.
+    pub fn read(dir: &Path) -> Catalog {
+        match std::fs::File::open(dir.join(FILE)).map(Catalog::read) {
             Ok(Ok(defs)) => defs,
             Ok(Err(e)) => { crate::warn!("Explosion particles data: {e}"); Catalog::default() }
             Err(_) => Catalog::default(),
-        };
+        }
+    }
+
+    pub fn load(r: &mut Renderer, dir: &Path, mut defs: Catalog) -> Self {
         let mut textures = HashMap::new();
         let names: BTreeSet<_> = defs.models.iter().flatten().map(|s| s.texture.as_str()).collect();
         const TEXTURE_BUDGET: usize = 3 * 1024 * 1024;
@@ -97,12 +101,16 @@ impl PlacedFx {
     const FAR: f32 = 6000.0;
     const MOST: usize = 10;
 
-    pub fn load(r: &mut Renderer, dir: &Path) -> Self {
-        let set = match std::fs::File::open(dir.join(PLACED_FILE)).map(PlacedCatalog::read) {
+    /// The cooked placed systems; no GPU work, so any thread's.
+    pub fn read(dir: &Path) -> PlacedCatalog {
+        match std::fs::File::open(dir.join(PLACED_FILE)).map(PlacedCatalog::read) {
             Ok(Ok(set)) => set,
             Ok(Err(e)) => { crate::warn!("Placed particles data: {e}"); PlacedCatalog::default() }
             Err(_) => PlacedCatalog::default(),
-        };
+        }
+    }
+
+    pub fn load(r: &mut Renderer, dir: &Path, set: PlacedCatalog) -> Self {
         // The textures most used first, within the budget.
         let mut uses: HashMap<&str, usize> = HashMap::new();
         for p in &set.places {

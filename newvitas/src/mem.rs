@@ -217,6 +217,10 @@ impl Guarded {
 
 unsafe impl std::alloc::GlobalAlloc for Guarded {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let q = crate::snap_pool::take(l);
+        if !q.is_null() {
+            return q;
+        }
         if let Some((class, size)) = crate::small_cache::class_of(l) {
             let q = crate::small_cache::take(class);
             if !q.is_null() {
@@ -245,6 +249,9 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        if crate::snap_pool::holds(p) {
+            return crate::snap_pool::give(p, l);
+        }
         if let Some((class, size)) = crate::small_cache::class_of(l) {
             if !crate::small_cache::keep(p, class) {
                 unsafe { crate::small_cache::free(p, size) };
@@ -256,6 +263,17 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
         // SAFETY: the caller guarantees n and the old alignment form a valid layout.
         let new_l = unsafe { std::alloc::Layout::from_size_align_unchecked(n, l.align()) };
+        if crate::snap_pool::holds(p) {
+            if crate::snap_pool::fits(l, n) {
+                return p;
+            }
+            let q = unsafe { self.alloc(new_l) };
+            if !q.is_null() {
+                unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(n)) };
+                crate::snap_pool::give(p, l);
+            }
+            return q;
+        }
         let (old_class, new_class) = (crate::small_cache::class_of(l), crate::small_cache::class_of(new_l));
         if old_class.is_some() && old_class == new_class {
             return p;

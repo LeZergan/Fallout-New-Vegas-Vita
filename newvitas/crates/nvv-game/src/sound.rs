@@ -35,7 +35,9 @@ enum VoiceState {
 /// and those playing. Every effect decoded used to stay for the whole run: the heap climbed
 /// from 225 to 257 MiB of 292 in Goodsprings and a 3 MiB block was then refused after a door
 /// (codex-crash-20261218/device.log 517.8 s) [our budget: about 40 s of stereo].
-pub const SOUND_CACHE_BYTES: usize = 8 << 20;
+/// 20 MiB since 2026-12-23: with 8 a session of 27 minutes decoded 2,074 effects again (500 MiB),
+/// on the workers, beside the frame; the game data's pool gave the heap 24 back.
+pub const SOUND_CACHE_BYTES: usize = 20 << 20;
 
 /// An effect decoded (None: being decoded, or missing), when it was last wanted, and whether
 /// it was asked for with others at once (the player's own sounds: kept).
@@ -685,7 +687,7 @@ mod cache_tests {
     #[test]
     fn drops_the_oldest_unplayed_effect_past_the_budget() {
         let mut c = SoundCache::default();
-        let mb = 1 << 20;
+        let mb = SOUND_CACHE_BYTES / 8;
         for k in 0..8 {
             c.insert(format!("s{k}"), snd(mb));
         }
@@ -702,7 +704,7 @@ mod cache_tests {
     #[test]
     fn never_drops_kept_playing_or_decoding_effects() {
         let mut c = SoundCache::default();
-        let mb = 1 << 20;
+        let mb = SOUND_CACHE_BYTES / 8;
         c.put("player".into(), snd(4 * mb), true);
         let playing = snd(4 * mb);
         let held_by_mixer = playing.clone();

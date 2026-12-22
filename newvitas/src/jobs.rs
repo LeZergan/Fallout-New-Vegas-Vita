@@ -78,6 +78,28 @@ pub fn spawn<F: FnOnce() + Send + 'static>(f: F) {
     });
 }
 
+/// Something the boot needs later, made on a worker meanwhile ([`ahead`]).
+pub struct Ahead<T> {
+    rx: std::sync::mpsc::Receiver<T>,
+    f: fn() -> T,
+}
+
+/// Makes `f`'s value on a worker, for [`Ahead::take`] later.
+pub fn ahead<T: Send + 'static>(f: fn() -> T) -> Ahead<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn(move || {
+        let _ = tx.send(f());
+    });
+    Ahead { rx, f }
+}
+
+impl<T> Ahead<T> {
+    /// The value, waited for when it is not made yet; made here should the worker be gone.
+    pub fn take(self) -> T {
+        self.rx.recv().unwrap_or_else(|_| (self.f)())
+    }
+}
+
 /// Counts `us` of work towards the core the calling thread is on.
 pub fn add_busy(us: u64) {
     BUSY_US[cpu::current_core()].fetch_add(us, Ordering::Relaxed);

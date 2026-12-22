@@ -62,6 +62,11 @@ pub fn other_cores() -> i32 {
 /// Whether core 3 is ours (CapUnlocker), from [`probe_core3`].
 static CORE3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the fourth core is ours (CapUnlocker).
+pub fn has_core3() -> bool {
+    CORE3.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// New Vita threads inherit their parent's affinity. As in the user's
 /// vita/nvv-game/src/cpu_workers.rs (`nvv_thread_place`), keep background
 /// work like save encoding and navigation builds off the renderer's core.

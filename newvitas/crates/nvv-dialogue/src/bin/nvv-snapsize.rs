@@ -12,12 +12,42 @@ struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Live blocks by size in steps of 8 (the last: over 512 bytes), and all ever asked for.
+static BY_SIZE: [AtomicUsize; 66] = [const { AtomicUsize::new(0) }; 66];
+static EVER: AtomicUsize = AtomicUsize::new(0);
+static BIG: AtomicUsize = AtomicUsize::new(0);
+
+fn sized(l: usize, more: bool) {
+    let k = l.div_ceil(8).min(65);
+    let add = |a: &AtomicUsize, n: usize| if more { a.fetch_add(n, Ordering::Relaxed) } else { a.fetch_sub(n, Ordering::Relaxed) };
+    add(&BY_SIZE[k], 1);
+    if k == 65 {
+        add(&BIG, l);
+    }
+    if more {
+        EVER.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// What the blocks held cost on the Vita: small ones in powers of two on newlib's heap (each
+/// with its 4-byte head, in steps of 8), as `src/small_cache.rs` takes them; or in a pool
+/// with neither.
+fn costs() -> (usize, usize, usize) {
+    let (mut heap, mut pool) = (0, 0);
+    for (k, n) in BY_SIZE.iter().enumerate().take(65) {
+        let (n, size) = (n.load(Ordering::Relaxed), k * 8);
+        heap += n * (size.max(16).next_power_of_two() + 8);
+        pool += n * size.max(8);
+    }
+    (heap, pool, BIG.load(Ordering::Relaxed))
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let p = unsafe { System.alloc(l) };
         if !p.is_null() {
             COUNT.fetch_add(1, Ordering::Relaxed);
+            sized(l.size(), true);
             let now = LIVE.fetch_add(l.size(), Ordering::Relaxed) + l.size();
             PEAK.fetch_max(now, Ordering::Relaxed);
         }
@@ -27,10 +57,13 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) };
         LIVE.fetch_sub(l.size(), Ordering::Relaxed);
         COUNT.fetch_sub(1, Ordering::Relaxed);
+        sized(l.size(), false);
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         let q = unsafe { System.realloc(p, l, new) };
         if !q.is_null() {
+            sized(l.size(), false);
+            sized(new, true);
             let now = LIVE.fetch_add(new, Ordering::Relaxed) + new;
             PEAK.fetch_max(now, Ordering::Relaxed);
             LIVE.fetch_sub(l.size(), Ordering::Relaxed);
@@ -60,6 +93,8 @@ fn main() {
     let whole = LIVE.load(Ordering::Relaxed) - before;
     let peak = PEAK.load(Ordering::Relaxed) - before;
     println!("game.snap held: {:.1} MiB in {} blocks (peak while reading {:.1} MiB)", mib(whole), COUNT.load(Ordering::Relaxed), mib(peak));
+    let (heap, pool, big) = costs();
+    println!("  small blocks: {:.1} MiB as the Vita's heap keeps them, {:.1} MiB in a pool; bigger ones {:.1} MiB; {} blocks asked for in all", mib(heap), mib(pool), mib(big), EVER.load(Ordering::Relaxed));
     // With a save slot: what the running game adds on top (as `src/gamelayer.rs` restores it).
     if let Some(slot) = std::env::args().nth(2) {
         let st: &'static State = Box::leak(Box::new(s));

@@ -32,6 +32,10 @@ pub const GROW_STEPS: [u32; 9] = [125 * MIB, 64 * MIB, 32 * MIB, 16 * MIB, 8 * M
 /// what the heap leaves: with 292 the rules' thread (`crate::rulesaside`) took the last of
 /// it, and those of the save's and the navigation's did not start.
 pub const NEWLIB_HEAP: u32 = 288 * MIB;
+/// Of the heap, set aside while NVForever's game data is read for its small blocks
+/// (`crate::snap_pool`); what is not used goes back. They are 44 MiB (a 32-bit nvv-snapsize,
+/// 2026-12-23), 68 on the common way.
+pub const SNAP_POOL: usize = 54 * MIB as usize;
 /// Main-thread stack size read by `vita-elf-create` (`sceUserMainThreadStackSize`): 2 MiB
 /// instead of the Vita OS's 256 KiB default, matching Rust std's assumption for deep
 /// `world::load` and `fnv-game` call trees.

@@ -1475,10 +1475,41 @@ fn load_live(r: &mut Renderer) -> Option<Scene> {
 /// Loads the block around Goodsprings; None (reason logged) when nothing can be drawn.
 pub fn load() -> Option<World> {
     crate::log::stage("world load");
-    // (Reading it beside the boot was tried on the device, 2026-11-30: 45-55 s instead of 13.5 and
-    // a later menu, pinned to its own core or not: the card and the allocator are shared. It
-    // starts with the main menu again.)
-    let game_layer = crate::gamelayer::GameLayer::NotStarted;
+    // NVForever's data beside the boot, on a core of its own. Tried on the device 2026-11-30: 45-55 s
+    // instead of 13.5 and a later menu, for the allocator's lock; its small blocks come out of a
+    // pool now (`crate::snap_pool`). Without core 3 it starts with the main menu.
+    let game_layer = if crate::cpu::has_core3() { crate::gamelayer::GameLayer::start(Path::new(config::cooked_dir())) } else { crate::gamelayer::GameLayer::NotStarted };
+    // The slow tables on the workers while this thread brings in the world: read one after the
+    // other here, they were 9 of the 22 s to the main menu (the user's session, 2026-12-22).
+    use crate::jobs::ahead;
+    let blast_ahead = ahead(|| crate::blastfx::BlastFx::read(Path::new(config::cooked_dir())));
+    let placed_ahead = ahead(|| crate::blastfx::PlacedFx::read(Path::new(config::cooked_dir())));
+    let loose_rx = {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::jobs::spawn(move || {
+            let t = std::time::Instant::now();
+            let set = nvv_game::loose::LooseSet::read(Path::new(config::cooked_dir()));
+            crate::info!(
+                "Loose objects: {} ({} taken with CROSS, {} that a finger can hold), {} models, read in {:.0} ms on a worker",
+                set.objs.len(),
+                set.objs.iter().filter(|o| o.item).count(),
+                set.objs.iter().filter(|o| o.holdable).count(),
+                set.models.len(),
+                t.elapsed().as_secs_f32() * 1000.0
+            );
+            let _ = tx.send(set);
+        });
+        Some(rx)
+    };
+    let talkers_ahead = ahead(|| nvv_game::dialogue::scan(Path::new(config::cooked_dir())));
+    let ambient_ahead = ahead(|| std::fs::read_to_string(Path::new(config::cooked_dir()).join("sound").join("ambient.txt")).map(|t| nvv_game::ambient::Ambient::read(&t)).unwrap_or_default());
+    let ragdolls_ahead = ahead(preload_ragdolls);
+    let gore_ahead = ahead(|| nvv_game::gore::GoreData::load(Path::new(config::cooked_dir())));
+    let objects_ahead = ahead(|| crate::gameobjects::ObjectDriver::load(Path::new(config::cooked_dir())));
+    let idles_ahead = ahead(|| nvv_game::idleplay::IdleClips::load(Path::new(config::cooked_dir())));
+    let creator_ahead = ahead(|| nvv_game::creator::Creator::load(Path::new(config::cooked_dir())));
+    let outfits_ahead = ahead(|| crate::gameoutfits::Outfits::load(Path::new(config::cooked_dir())));
+    let loot_ahead = ahead(|| nvv_game::loot::Loot::load(Path::new(config::cooked_dir())));
     crate::info!("Renderer: building the shaders");
     let mut r = renderer()?;
     crate::info!("Renderer: ready");
@@ -1516,8 +1547,8 @@ pub fn load() -> Option<World> {
     loading_art.pick(&mut r, (crate::now_us() / 1000) as usize);
     loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, 0.05);
     // After the picture is up: the particles take some 5 s on the Vita.
-    let blast_fx = crate::blastfx::BlastFx::load(&mut r, Path::new(config::cooked_dir()));
-    let placed_fx = crate::blastfx::PlacedFx::load(&mut r, Path::new(config::cooked_dir()));
+    let blast_fx = crate::blastfx::BlastFx::load(&mut r, Path::new(config::cooked_dir()), blast_ahead.take());
+    let placed_fx = crate::blastfx::PlacedFx::load(&mut r, Path::new(config::cooked_dir()), placed_ahead.take());
     loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, 0.2);
     let cx = GOODSPRINGS.0 as f32 * 4096.0 + 2048.0;
     let cy = GOODSPRINGS.1 as f32 * 4096.0 + 300.0;
@@ -1764,7 +1795,7 @@ pub fn load() -> Option<World> {
         ui,
         toast: None,
         talkers: {
-            let t = nvv_game::dialogue::scan(Path::new(config::cooked_dir()));
+            let t = talkers_ahead.take();
             crate::info!("Dialogue: {} NPCs with a conversation", t.len());
             t
         },
@@ -1871,7 +1902,7 @@ pub fn load() -> Option<World> {
         respawned: std::collections::HashSet::new(),
         respawn_pending: Vec::new(),
         gore: {
-            let g = nvv_game::gore::GoreData::load(Path::new(config::cooked_dir()));
+            let g = gore_ahead.take();
             crate::info!("Gore: {} body part sets, {} actor bases, {} gore models in pieces", g.parts.len(), g.map.len(), g.pieces.len());
             if g.unreadable > 0 {
                 crate::warn!("Gore: {} cooked lines this build cannot read (cooked before it): re-cook with nvv-cooker --only gore", g.unreadable);
@@ -1893,13 +1924,13 @@ pub fn load() -> Option<World> {
         weapon_ahead: crate::gamecombat::WeaponAhead::default(),
         repair_svc: None,
         objects: {
-            let o = crate::gameobjects::ObjectDriver::load(Path::new(config::cooked_dir()));
+            let o = objects_ahead.take();
             crate::info!("Objects that move in place: {} ({} models; actors/objects.txt){}", o.objs.objs.len(), o.objs.models.len(), if o.objs.objs.is_empty() { "; run nvv-actors --objects" } else { "" });
             o
         },
         objects_listed: false,
         idles: {
-            let clips = nvv_game::idleplay::IdleClips::load(Path::new(config::cooked_dir()));
+            let clips = idles_ahead.take();
             crate::info!("Idles: {} idle tree clips cooked (actors/idles.txt){}", clips.len(), if clips.len() == 0 { "; run nvv-actors --idles" } else { "" });
             crate::gameidles::IdleDriver::new(clips)
         },
@@ -1925,7 +1956,7 @@ pub fn load() -> Option<World> {
         spawn_in: 0.0,
         spawn_unknown: std::collections::HashSet::new(),
         creator: {
-            let c = nvv_game::creator::Creator::load(Path::new(config::cooked_dir()));
+            let c = creator_ahead.take();
             crate::info!("Reflectron: {} starting faces, {} hair styles, {} beards, {} armour layers (actors/creator.txt)", c.presets.len(), c.hairs.len(), c.beards.len(), c.armour.len());
             c
         },
@@ -1984,7 +2015,7 @@ pub fn load() -> Option<World> {
         seat_feet: Vec3::ZERO,
         sight_kept: HashMap::new(),
         outfits: {
-            let o = crate::gameoutfits::Outfits::load(Path::new(config::cooked_dir()));
+            let o = outfits_ahead.take();
             crate::info!("Outfits: {} people whose clothes the game may change (actors/outfits.txt)", o.len());
             o
         },
@@ -2095,23 +2126,7 @@ pub fn load() -> Option<World> {
         sleep_fade: 0.0,
         // Read on a worker (1.1 s on the Vita, 2026-11-29): boot does not wait for it.
         loose: nvv_game::loose::LooseSet::default(),
-        loose_rx: {
-            let (tx, rx) = std::sync::mpsc::channel();
-            crate::jobs::spawn(move || {
-                let t = std::time::Instant::now();
-                let set = nvv_game::loose::LooseSet::read(Path::new(config::cooked_dir()));
-                crate::info!(
-                    "Loose objects: {} ({} taken with CROSS, {} that a finger can hold), {} models, read in {:.0} ms on a worker",
-                    set.objs.len(),
-                    set.objs.iter().filter(|o| o.item).count(),
-                    set.objs.iter().filter(|o| o.holdable).count(),
-                    set.models.len(),
-                    t.elapsed().as_secs_f32() * 1000.0
-                );
-                let _ = tx.send(set);
-            });
-            Some(rx)
-        },
+        loose_rx,
         loose_near: Vec::new(),
         loose_check: 0.0,
         wind_seen: Default::default(),
@@ -2163,7 +2178,7 @@ pub fn load() -> Option<World> {
             s
         },
         ambient: {
-            let a = std::fs::read_to_string(Path::new(config::cooked_dir()).join("sound").join("ambient.txt")).map(|t| nvv_game::ambient::Ambient::read(&t)).unwrap_or_default();
+            let a = ambient_ahead.take();
             crate::info!("Ambient: {} sound markers", a.markers.len());
             a
         },
@@ -2222,7 +2237,7 @@ pub fn load() -> Option<World> {
         rag_pushed: std::collections::HashSet::new(),
         rag_dt: 0.0,
         rag_stats: (0, 0.0),
-        ragdoll_defs: preload_ragdolls(),
+        ragdoll_defs: ragdolls_ahead.take(),
         ragdolled: Vec::new(),
         player_rag: false,
         vats_helper: None,
@@ -2322,7 +2337,7 @@ pub fn load() -> Option<World> {
             p
         },
         loot: {
-            let l = nvv_game::loot::Loot::load(Path::new(config::cooked_dir()));
+            let l = loot_ahead.take();
             crate::info!("Loot: {} bodies and containers hold something ({} containers); Stimpak heals {:.0}/s for {:.0} s; RIGHT uses one", l.body_count(), l.containers.len(), l.stimpak.heal, l.stimpak.seconds);
             l
         },
@@ -12844,8 +12859,8 @@ impl World {
         self.renderer.stats = Default::default();
         if matches!(self.game, crate::gamelayer::GameLayer::NotStarted) {
             self.game = crate::gamelayer::GameLayer::start(Path::new(config::cooked_dir()));
-            crate::gamecombat::start_loading(Path::new(config::cooked_dir()));
         }
+        crate::gamecombat::start_loading(Path::new(config::cooked_dir()));
         if let Some(l) = self.game.frame_loading_only() {
             crate::info!("{l}");
         }
@@ -14403,6 +14418,19 @@ impl World {
             let speed = self.weather_sys.as_ref().map_or(0.0, |ws|
                 self.loose.wind.speed(matches!(place, Place::Exterior(_)), ws.current, ws.previous, ws.fade));
             let (rested, dropped) = self.loose_phys.step_wind(dt, speed);
+            // One whose middle went under the land from above it is set back on it: the wind
+            // pressed tumbleweeds between Goodsprings' rocks through it, and they came back
+            // where they had lain a while later (every run since 2026-12-02).
+            if self.inside.is_none() {
+                for id in self.loose_phys.ids() {
+                    let Some((at, down)) = self.loose_phys.middle(id) else { continue };
+                    let Some(land) = self.scene.height_at(at.x, at.y).filter(|h| at.z < *h) else { continue };
+                    let from = self.loose_index(id, &self.loose_near).map(|k| self.loose.objs[k].pos);
+                    if from.is_some_and(|p| self.scene.height_at(p.x, p.y).is_some_and(|h| p.z > h - 5.0)) {
+                        self.loose_phys.lift(id, land + down - at.z);
+                    }
+                }
+            }
             if dropped.is_some() {
                 if let Some(h) = self.holding.take() {
                     let (released, _) = self.game.set_player_grab(None);
@@ -18078,8 +18106,8 @@ impl World {
         // never ran (containers emptied at once, no quests; device log 2026-12-01).
         if matches!(self.game, crate::gamelayer::GameLayer::NotStarted) {
             self.game = crate::gamelayer::GameLayer::start(Path::new(config::cooked_dir()));
-            crate::gamecombat::start_loading(Path::new(config::cooked_dir()));
         }
+        crate::gamecombat::start_loading(Path::new(config::cooked_dir()));
         self.played = s.meta.played;
         crate::info!("Load: {} ({}, level {}, {})", s.meta.kind.label(), s.meta.name, s.meta.level, s.dir.display());
         if game.is_some() {

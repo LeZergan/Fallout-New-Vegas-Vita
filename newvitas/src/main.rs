@@ -12,6 +12,7 @@ mod display_trace;
 mod stallwatch;
 #[cfg(target_os = "vita")]
 mod heap_lock;
+mod snap_pool;
 mod formats;
 mod gameachievements;
 mod gamequestevents;

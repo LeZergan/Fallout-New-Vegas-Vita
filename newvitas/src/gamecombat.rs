@@ -45,6 +45,11 @@ pub use npcsense::{FightScan, PlayerSense, Seen};
 
 /// Reads `combat/` under the cooked folder on a thread of its own.
 pub fn start_loading(cooked: &Path) {
+    // Once in a process: they are kept.
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let dir = cooked.join("combat");
     let _ = std::thread::Builder::new().name("nv_combat".into()).stack_size(512 * 1024).spawn(move || {
         crate::cpu::pin_current_thread(1);
