@@ -154,6 +154,11 @@ const ACTIONS: &[&str] = &[
 ];
 
 impl PlayerBody {
+    /// How much of it shows (a Stealth Boy's cloak): 1 draws it as it is.
+    pub fn set_opacity(&mut self, o: f32) {
+        self.set.opacity = if o < 1.0 { HashMap::from([(0, o)]) } else { HashMap::new() };
+    }
+
     /// Reads `actors/player.txt` under the cooked folder `dir`.
     pub fn load(r: &mut Renderer, dir: &Path) -> Result<PlayerBody, String> {
         let text = std::fs::read_to_string(dir.join("actors").join("player.txt")).map_err(|e| format!("actors/player.txt (nvv-actors --firstperson): {e}"))?;

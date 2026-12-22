@@ -230,6 +230,7 @@ extern "C" {
 
     // Audio
     pub fn sceAudioOutOpenPort(port_type: c_int, len: c_int, freq: c_int, mode: c_int) -> c_int;
+    pub fn sceAudioOutReleasePort(port: c_int) -> c_int;
     pub fn sceAudioOutOutput(port: c_int, buf: *const c_void) -> c_int;
 
     // Debug output (picked up by catlog / vita-agent-use)

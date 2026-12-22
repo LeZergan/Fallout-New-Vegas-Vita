@@ -215,10 +215,26 @@ impl std::io::Read for Progress {
     }
 }
 
+/// What of the last game is kept outside of it, gone before another begins in this process.
+pub fn forget() {
+    AHEAD_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *AHEAD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *ACHIEVEMENTS.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    crate::gamedisarm::forget();
+}
+
 impl GameLayer {
     /// Starts reading `cooked/game.snap` on a thread of its own (it would hold a worker for
     /// 14 s).
     pub fn start(dir: &std::path::Path) -> GameLayer {
+        // Begun again in the same process: the records are still here.
+        if let Some(&state) = STATE.get() {
+            crate::jobs::spawn(|| {
+                let awards = crate::gameachievements::Achievements::load();
+                *ACHIEVEMENTS.lock().unwrap_or_else(|p| p.into_inner()) = Some(awards);
+            });
+            return GameLayer::Ready(state, 0.0);
+        }
         let path = dir.join("game.snap");
         let Ok(file) = std::fs::File::open(&path) else {
             return off("no cooked/game.snap".into());
@@ -556,6 +572,14 @@ impl GameLayer {
         let GameLayer::Running(g, ..) = self else { return None };
         let looks = &g.script_looks;
         (looks.generation != generation).then(|| (looks.generation, looks.alpha.iter().map(|(r, &a)| (r.0, a)).collect()))
+    }
+
+    /// Which of `refs` a Stealth Boy or the like hides: their Chameleon or Invisibility is 1
+    /// or more (ChameleonEffect @fnv 0x0080b0c0, InvisibilityEffect::Start @fnv 0x0080e110).
+    pub fn cloaked(&mut self, refs: impl Iterator<Item = u32>) -> Vec<u32> {
+        use fnv_game::detection::{CHAMELEON, INVISIBILITY};
+        let GameLayer::Running(g, ..) = self else { return Vec::new() };
+        refs.filter(|&r| [CHAMELEON, INVISIBILITY].iter().any(|&v| g.actor_value_now(FormId(r), v) >= 1.0) && !g.is_dead(FormId(r))).collect()
     }
 
     /// What the face menu the game opened may change: ShowRaceMenu all, ShowBarberMenu

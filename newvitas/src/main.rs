@@ -56,8 +56,13 @@ mod imods;
 mod input;
 mod intro;
 mod ime;
+mod gameos;
 mod gfx;
+mod gltrack;
 mod hitrules;
+#[cfg(test)]
+#[path = "tests/ai_streaming.rs"]
+mod ai_streaming;
 mod jobs;
 #[macro_use]
 mod log;
@@ -151,6 +156,33 @@ impl FrameStats {
     }
 }
 
+/// Lets go of the world and all it made, and starts from the loading screen as the app does:
+/// `resume.txt` names the save to go on with, else the main menu comes. What the game only reads
+/// (its records, the combat rules, the packs' indexes) stays.
+fn begin_again(old: world::World) -> Option<world::World> {
+    let t = now_us();
+    log::stage("begin again");
+    audio::stop();
+    drop(old);
+    gamelayer::forget();
+    // The jobs under way finish first: they work on what the old world gave them.
+    rayon::broadcast(|_| ());
+    gltrack::sweep();
+    // The files kept in memory go too: a first start has all of the heap to load in.
+    nvv_cooked::keep::set_budget(0);
+    nvv_cooked::texpak::clear_prefetched();
+    // vitaGL frees what the last frames used once they are shown.
+    for _ in 0..4 {
+        gfx::draw_black();
+        gfx::present();
+    }
+    info!("Begin again: the old world gone in {} ms", (now_us() - t) / 1000);
+    let world = world::load();
+    log::booted();
+    info!("Begin again: {} ms in all", (now_us() - t) / 1000);
+    world
+}
+
 fn main() {
     log::init(config::DATA_DIR, config::LOG_FILE);
     info!("New Vitas {}, target {} FPS", env!("CARGO_PKG_VERSION"), config::TARGET_FPS);
@@ -175,6 +207,7 @@ fn main() {
         start.cdram as f32 / MIB as f32,
         start.phycont as f32 / MIB as f32
     );
+    gameos::look(start.user);
     mem::grow_budget();
 
     // 2. Clocks and cores.
@@ -182,7 +215,9 @@ fn main() {
     cpu::report_clocks();
     let core3 = cpu::probe_core3();
     #[cfg(target_os = "vita")]
-    storage::start();
+    if !gameos::on() {
+        storage::start();
+    }
 
     // 3. GPU.
     let Some(gfx) = gfx::init() else {
@@ -191,7 +226,9 @@ fn main() {
         unsafe { sys::sceKernelExitProcess(1) };
         return;
     };
-    trophies::start();
+    if !gameos::on() {
+        trophies::start();
+    }
 
     // 4. Asset arena from what is left of main RAM.
     let after_gl = mem::query_free();
@@ -318,6 +355,16 @@ fn main() {
                 break;
             }
         }
+        // Another save, or back to the main menu, in this process.
+        if let Some(w) = world.take_if(|w| w.begins_again()) {
+            world = begin_again(w);
+            if world.is_none() {
+                break;
+            }
+            mem::report("again", arena_size, gfx.ram_pool, gfx.vram_pool);
+            last_start = now_us();
+            continue;
+        }
         let quit = world.as_ref().is_some_and(|w| w.quit_requested());
         // A relaunch already drained the pending write. Saving here would
         // overwrite the autosave when loading a different slot on PC.
@@ -352,6 +399,10 @@ fn main() {
         }
         // The DualShock's R1 enters V.A.T.S. as the rear pad's tap does.
         back_tap |= extra.pressed & input::DS4_R1 != 0;
+        #[cfg(feature = "devscript")]
+        {
+            back_tap |= devscript::REAR_TAP.swap(false, std::sync::atomic::Ordering::Relaxed);
+        }
         match world.as_mut() {
             Some(w) => {
                 let dt = (interval as f32 / 1e6).min(0.1);

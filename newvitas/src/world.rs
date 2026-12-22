@@ -138,6 +138,8 @@ pub struct World {
     /// The Vita's own keyboard while it is up (the name), and whether it was offered for
     /// the name menu open now.
     ime: Option<crate::ime::Ime>,
+    /// See [`World::begins_again`].
+    again: bool,
     ime_offered: bool,
     /// Index of the weather shown last frame (logged when it changes).
     weather: Option<usize>,
@@ -511,6 +513,11 @@ pub struct World {
     radio_talks: Vec<(u32, u32, Vec<crate::gametapes::Said>, usize, f32)>,
     /// The script looks' change count last read (`script_alpha_frame`).
     looks_generation: u64,
+    /// The actors' alpha by script, and seconds to the next look for cloaked ones.
+    scripted_alpha: Vec<(u32, f32)>,
+    cloaks_in: f32,
+    /// The player is under a Stealth Boy (or Invisibility).
+    cloaked: bool,
     /// Actors lying out cold (by index), and whether each is getting up; when the near
     /// ones are next looked at.
     out_cold: HashMap<usize, bool>,
@@ -1310,7 +1317,7 @@ fn renderer() -> Option<Renderer> {
     let gl = unsafe {
         glow::Context::from_loader_function(|s| {
             let c = CString::new(s).unwrap();
-            sys::vglGetProcAddress(c.as_ptr()) as *const _
+            crate::gltrack::address(&c)
         })
     };
     match Renderer::new(gl, true) {
@@ -1453,9 +1460,7 @@ pub fn load() -> Option<World> {
     crate::info!("Renderer: building the shaders");
     let mut r = renderer()?;
     crate::info!("Renderer: ready");
-    r.textures.budget_bytes = config::TEXTURE_BUDGET_BYTES;
-    let blast_fx = crate::blastfx::BlastFx::load(&mut r, Path::new(config::cooked_dir()));
-    let placed_fx = crate::blastfx::PlacedFx::load(&mut r, Path::new(config::cooked_dir()));
+    r.textures.budget_bytes = if crate::gameos::on() { config::GAMEOS_TEXTURE_BUDGET_BYTES } else { config::TEXTURE_BUDGET_BYTES };
     // The cook's code page (a translation's: Russian 1251, Chinese 936), before any of its
     // text is read or drawn.
     let page = nvv_cooked::text::from_cooked(Path::new(config::cooked_dir()));
@@ -1487,7 +1492,11 @@ pub fn load() -> Option<World> {
     let menu_art = MenuArt::load(&mut r);
     let mut loading_art = LoadingArt::load(&mut r);
     loading_art.pick(&mut r, (crate::now_us() / 1000) as usize);
-    loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, "Loading the Mojave...", 0.05);
+    loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, 0.05);
+    // After the picture is up: the particles take some 5 s on the Vita.
+    let blast_fx = crate::blastfx::BlastFx::load(&mut r, Path::new(config::cooked_dir()));
+    let placed_fx = crate::blastfx::PlacedFx::load(&mut r, Path::new(config::cooked_dir()));
+    loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, 0.2);
     let cx = GOODSPRINGS.0 as f32 * 4096.0 + 2048.0;
     let cy = GOODSPRINGS.1 as f32 * 4096.0 + 300.0;
     // The saved game, unless L is held at boot (a new game; the save is kept until the next).
@@ -1614,7 +1623,7 @@ pub fn load() -> Option<World> {
             None
         }
     };
-    loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, "Loading the people of the Mojave...", 0.6);
+    loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, 0.6);
     let ground = scene.height_at(cx, cy).unwrap_or(8400.0);
     let light = Lighting { fog_near: config::FOG_NEAR, fog_far: config::FOG_FAR, ..Lighting::default() };
     let settings = nvv_game::settings::Settings::load(&Path::new(config::DATA_DIR).join("settings.txt"));
@@ -1712,6 +1721,7 @@ pub fn load() -> Option<World> {
         hour_written: None,
         weapon_warned: None,
         ime: None,
+        again: false,
         ime_offered: false,
         weather: None,
         water,
@@ -1956,6 +1966,9 @@ pub fn load() -> Option<World> {
         tape: None,
         radio_talks: Vec::new(),
         looks_generation: u64::MAX,
+        scripted_alpha: Vec::new(),
+        cloaks_in: 0.0,
+        cloaked: false,
         out_cold: HashMap::new(),
         out_cold_in: 0.0,
         trip: false,
@@ -2892,6 +2905,14 @@ impl World {
             let (running, shown) = self.game.quest_counts();
             crate::info!("Game layer: {running} quests running, {shown} with an objective shown (the Pip-Boy's Quests page)");
         }
+        // V.A.T.S. holds the world while its targets are marked, but it is a menu to the
+        // scripts: their `Begin MenuMode 1056` blocks run (VCGTutorialSCRIPT's says the
+        // player has used it, which ends the hint shown every 20 s).
+        if !tick && self.vats.mode == nvv_game::vats::Mode::Aiming {
+            if let Some(g) = self.game.game_mut() {
+                g.page_tick(fnv_game::game::menus::VATS);
+            }
+        }
         if self.game.take_exit_game() {
             self.sound.stop_voice();
             self.credits = self.ui.as_ref().and_then(|ui| {
@@ -3127,7 +3148,7 @@ impl World {
         }
         self.idles_frame(dt);
         self.weapon_uses_frame(dt);
-        self.script_alpha_frame();
+        self.script_alpha_frame(real_dt);
         let t = self.ai_part("ai.idles", "idles", t);
         self.spawns_frame(dt);
         let t = self.ai_part("ai.spawns", "spawns", t);
@@ -4746,7 +4767,11 @@ impl World {
         let Some(actors) = self.actors.as_ref() else { return };
         let first = !self.status_done;
         let Some(g) = self.game.game_mut() else { return };
-        let moved = g.take_teleported();
+        let mut moved = g.take_teleported();
+        // Those whose way ended out of sight (one sent home).
+        if let Some(gai) = self.gai.as_mut() {
+            moved.extend(gai.arrivals(g));
+        }
         for r in &moved {
             if !self.ai_index.contains_key(&r.0) || self.game.ref_now(r.0).is_none() {
                 crate::info!("Script move of {:08X} not followed: drawn {}, where the game has it {:?}", r.0, self.ai_index.contains_key(&r.0), self.game.ref_now(r.0).map(|(p, at, _)| (p, at.round())));
@@ -4802,18 +4827,51 @@ impl World {
 
     /// The actors' see-through look by script (`SetActorAlpha`: Dead Money's holograms,
     /// Elijah and Dean, Lonesome Road's Marked Men): read when the game's count of changes
-    /// moves, handed to the drawn actors as their opacity.
-    fn script_alpha_frame(&mut self) {
+    /// moves, handed to the drawn actors as their opacity. With them those a Stealth Boy or
+    /// the like hides, the player's body and arms too: the original bends what is behind
+    /// them (`Actor::SetRefraction`); here they are drawn faint [NVForever stealth_field.rs].
+    fn script_alpha_frame(&mut self, dt: f32) {
         let Some(actors) = self.actors.as_ref() else { return };
-        let Some((generation, alpha)) = self.game.script_alpha(self.looks_generation) else { return };
+        self.cloaks_in -= dt;
+        let scripts = self.game.script_alpha(self.looks_generation);
+        if scripts.is_none() && self.cloaks_in > 0.0 {
+            return;
+        }
+        self.cloaks_in = CLOAKS_EVERY;
+        if let Some((generation, alpha)) = scripts {
+            self.looks_generation = generation;
+            self.scripted_alpha = alpha;
+        }
+        let cloaked = {
+            let a = actors.borrow();
+            let near = self.nearby.actors.iter().filter(|&&i| i < a.placed.len() && !a.hidden.contains(&i)).map(|&i| a.placed[i].form_id);
+            self.game.cloaked(near.chain([0x14]))
+        };
+        let player = cloaked.contains(&0x14);
+        if player != self.cloaked {
+            self.cloaked = player;
+            crate::info!("Cloak: the player {}", if player { "is hidden" } else { "is seen again" });
+            let o = if player { CLOAK_OPACITY } else { 1.0 };
+            if let Some(h) = self.hands.as_mut() {
+                h.set_opacity(o);
+            }
+            if let Some(b) = self.player_body.as_mut() {
+                b.set_opacity(o);
+            }
+        }
         if self.ai_index.is_empty() {
             self.ai_index = actors.borrow().placed.iter().enumerate().map(|(i, p)| (p.form_id, i)).collect();
         }
-        self.looks_generation = generation;
-        let opacity: HashMap<usize, f32> = alpha.iter().filter_map(|(r, a)| self.ai_index.get(r).map(|&i| (i, *a))).collect();
+        let mut opacity: HashMap<usize, f32> = self.scripted_alpha.iter().filter_map(|(r, a)| self.ai_index.get(r).map(|&i| (i, *a))).collect();
+        for r in cloaked.iter().filter(|r| **r != 0x14) {
+            if let Some(&i) = self.ai_index.get(r) {
+                let o = opacity.entry(i).or_insert(1.0);
+                *o = o.min(CLOAK_OPACITY);
+            }
+        }
         let mut set = actors.borrow_mut();
         if set.opacity != opacity {
-            crate::info!("Actors see-through by script: {} ({} placed here)", alpha.len(), opacity.len());
+            crate::info!("Actors see-through: {} by script, {} cloaked ({} placed here)", self.scripted_alpha.len(), cloaked.len() - player as usize, opacity.len());
             set.opacity = opacity;
         }
     }
@@ -7837,8 +7895,18 @@ impl World {
             }
         } else {
             let (from, to) = if s.side == 0 { (s.container, me) } else { (me, s.container) };
+            if let Some(line) = self.game.companion_full(to, if r.free { 0.0 } else { r.weight }, n) {
+                // The corner messages wait for the menu to close: said on its own line too.
+                s.msg = line.clone();
+                self.notices.push_back((line, NOTICE_TIME, 0, Face::Sad));
+                self.looting = Some(s);
+                return;
+            }
             self.game.loot_move(from, to, (r.id, r.lot), n)
         };
+        if moved > 0 && r.worn && s.side == 1 {
+            self.took_off(&[r.id]);
+        }
         if moved > 0 {
             s.msg = format!("{}{} {}", r.name, if moved > 1 { format!(" ({moved})") } else { String::new() }, if s.side == 0 { "{added}" } else { "{removed}" });
             s.moved.push((r.name.clone(), if s.side == 0 { moved } else { -moved }));
@@ -8492,6 +8560,10 @@ impl World {
                 }
             }
         }
+        if b(SCE_CTRL_SQUARE) {
+            let done = self.game.repair_service_all(&mut s);
+            self.sound.player(if done { "menu_ok" } else { "menu_cancel" }, 1, 0.5);
+        }
         if b(SCE_CTRL_CROSS) || touch_pay {
             self.game.repair_service_pay(&mut s);
             self.sound.player("menu_ok", 1, 0.5);
@@ -8738,7 +8810,7 @@ impl World {
             let rows_for = |side: usize| -> Vec<nvv_game::menus::Row> {
                 v.shown(&s.offers, side, s.cat[side])
                     .into_iter()
-                    .map(|r| nvv_game::menus::Row { name: r.ware.name, count: r.ware.count, price: Some(crate::gamebarter::price_text(r.ware.price)), equipped: false, offered: r.offered, dim: false })
+                    .map(|r| nvv_game::menus::Row { equipped: r.ware.worn, name: r.ware.name, count: r.ware.count, price: Some(crate::gamebarter::price_text(r.ware.price)), offered: r.offered, dim: false })
                     .collect()
             };
             let (player, merchant) = (rows_for(1), rows_for(0));
@@ -8835,6 +8907,7 @@ impl World {
                 Ok(l) => {
                     crate::info!("Barter: {}: {l}", s.name);
                     self.sound.player("menu_ok", 1, 0.7);
+                    self.took_off(&s.offers.iter().filter(|o| o.from_player).map(|o| o.id).collect::<Vec<_>>());
                     s.offers.clear();
                     s.msg.clear();
                     self.refresh_carried();
@@ -11197,6 +11270,9 @@ impl World {
     fn vats_select(&mut self, i: usize) -> bool {
         use nvv_game::vats::{Mode, WHOLE_BODY};
         let Some((target, parts, bones)) = self.vats_body(i) else { return false };
+        if !self.vats_in_sight(i, &parts, &bones) {
+            return false;
+        }
         let aim: Vec<_> = parts.iter().map(|part| {
             let point = vats_part_point(part, &bones)?;
             let (_, exposure) = self.vats_exposure(part, point);
@@ -11224,6 +11300,28 @@ impl World {
         self.vats_hits.clear();
         self.vats.sel = best;
         true
+    }
+
+    /// Whether the player's eye has actor `i` in sight at all: its head, its torso or a
+    /// quarter of its height (three quarters and half of it on a body without them), as
+    /// VATSMenu::BuildTargetList (@fnv 0x007f52c0, decomp vatsmenu.cpp) asks of each target
+    /// before any part of it (Actor::LineOfSight @fnv 0x0088b880, actor_magic.cpp: three
+    /// points for the player). Without it every part of everyone behind a wall was looked
+    /// for at five points: 1.3 s on the Vita (2026-12-22).
+    fn vats_in_sight(&mut self, i: usize, parts: &[nvv_game::vats::Part], bones: &[Mat4]) -> bool {
+        let (feet, height) = {
+            let Some(a) = self.actors.as_ref() else { return false };
+            let a = a.borrow();
+            let feet = a.states[i].pos;
+            (feet, a.bounds(i).map_or(120.0, |(c, _)| (c.z - feet.z) * 2.0).max(20.0))
+        };
+        let point = |p: Option<&nvv_game::vats::Part>| p.and_then(|p| vats_part_point(p, bones));
+        let points = [
+            point(parts.iter().find(|p| p.head)).unwrap_or(feet + Vec3::Z * height * 0.75),
+            point(parts.iter().find(|p| p.name == "Torso")).unwrap_or(feet + Vec3::Z * height * 0.5),
+            feet + Vec3::Z * height * 0.25,
+        ];
+        points.into_iter().any(|p| self.vats_visible(p))
     }
 
     fn vats_body(&mut self, i: usize) -> Option<(u32, Vec<nvv_game::vats::Part>, Vec<Mat4>)> {
@@ -12459,6 +12557,12 @@ impl World {
     }
 
     #[cfg(feature = "devscript")]
+    pub fn dev_again(&mut self, load: bool) {
+        let slot = nvv_game::saves::list(&saves_root()).into_iter().next().filter(|_| load).map(|s| s.dir);
+        self.relaunch(slot.as_deref());
+    }
+
+    #[cfg(feature = "devscript")]
     pub fn dev_menu(&self) -> Option<u16> {
         self.game.menu_code()
     }
@@ -12466,6 +12570,12 @@ impl World {
     /// The test script's `state`: where the player is, and what the quests ask for.
     #[cfg(feature = "devscript")]
     pub fn dev_state(&mut self) {
+        if let Some(g) = self.game.game_mut() {
+            let me = fnv_sim::FormId::PLAYER_REF;
+            let who: Vec<String> = g.awareness.actors.iter().filter(|(_, a)| a.state.in_combat())
+                .map(|(&r, a)| format!("{r} {} {:?} cell {:?} here {} the player {}", g.data.name(r), a.state, g.cell_of(r), g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c)), a.targets.contains_key(&me))).collect();
+            crate::info!("Script: state: the player in combat {}, those fighting: {who:?}", g.player_in_combat());
+        }
         let p = self.body.pos;
         crate::info!("Script: state: {:?} at [{:.0}, {:.0}, {:.0}], hour {:.1}, menu {:?}, talking {}, controls off {:?}", self.here(), p.x, p.y, p.z, self.hour, self.game.menu_code(), self.live.is_some(), self.controls_off);
         for q in self.game.quests().into_iter().filter(|q| !q.completed) {
@@ -12558,6 +12668,11 @@ impl World {
     pub fn dev_go(&mut self, inside: bool, id: u32, at: [f32; 3], degrees: f32) {
         self.dev_stand();
         self.enter(if inside { Place::Interior(id) } else { Place::Exterior(id) }, Vec3::from(at), degrees.to_radians());
+    }
+
+    /// The main loop is to let this world go and make a new one (`relaunch`).
+    pub fn begins_again(&self) -> bool {
+        self.again
     }
 
     pub fn quit_requested(&self) -> bool {
@@ -12689,7 +12804,7 @@ impl World {
         m.status = if let Some(s) = &self.menu_status {
             Some(s.clone())
         } else {
-            (!game_ready).then(|| "Loading the game's quests...".to_string())
+            (!game_ready).then(|| "Loading...".to_string())
         };
         let input = Input {
             up: pressed & SCE_CTRL_UP != 0,
@@ -12816,7 +12931,7 @@ impl World {
                 match config::choose_profile(name.as_deref()) {
                     Ok(()) => {
                         crate::info!("Mods: playing {} from the next start", name.as_deref().unwrap_or("the plain game"));
-                        self.relaunch(None);
+                        self.start_again(None, true);
                     }
                     Err(e) => crate::error!("Mods: {} not kept ({e})", config::PROFILE_FILE),
                 }
@@ -14170,11 +14285,15 @@ impl World {
         /// Boxes of neighbours are kept this far from the moving ones, game units [design].
         const STATIC_GAP: f32 = 220.0;
         let near = self.loose_near.clone();
-        let mut moving: Vec<(Vec3, f32)> = Vec::new();
+        // Only one that has left where it lay knocks another along: two tumbleweeds side by
+        // side woke each other in turn for ever, and what rests was never left alone.
+        const MOVED: f32 = 2.0;
+        let mut moving: Vec<(Vec3, f32, bool)> = Vec::new();
         for &k in &near {
             let o = &self.loose.objs[k];
             if let Some(m) = self.loose_phys.pose(o.form_id) {
-                moving.push((m.w_axis.truncate(), o.radius()));
+                let at = m.w_axis.truncate();
+                moving.push((at, o.radius(), at.distance(o.pos) > MOVED));
             }
         }
         if moving.is_empty() {
@@ -14189,11 +14308,11 @@ impl World {
             if o.taken || o.disabled || self.loose_phys.has(o.form_id) || Some(k) == held {
                 continue;
             }
-            let gap = moving.iter().map(|(p, r)| o.pos.distance(*p) - o.radius() - *r).fold(f32::MAX, f32::min);
-            if gap > STATIC_GAP {
+            let reach = |knocks: bool| moving.iter().filter(|m| m.2 || !knocks).map(|(p, r, _)| o.pos.distance(*p) - o.radius() - *r).fold(f32::MAX, f32::min);
+            if reach(false) > STATIC_GAP {
                 continue;
             }
-            if gap < WAKE_GAP && !o.fixed && o.mass <= KNOCK_MAX && (o.holdable || o.item) {
+            if reach(true) < WAKE_GAP && !o.fixed && o.mass <= KNOCK_MAX && (o.holdable || o.item) {
                 wake.push(k);
             } else {
                 statics.push(Static { id: o.form_id, pose: o.pose(), centre: Vec3::from(o.centre), half: Vec3::from(o.half) });
@@ -15546,13 +15665,51 @@ impl World {
         self.nearby.place = None;
     }
 
+    /// The bodies a shot can strike and a blast can reach near the points `at`: the player,
+    /// the living actors of the place, and its destructible objects and placed mines.
+    #[allow(clippy::too_many_arguments)]
+    fn bodies_near(at: &[Vec3], place: Place, me: Vec3, a: &nvv_render::actors::ActorSet, here_list: &[usize], dest: &[usize], loose: &nvv_game::loose::LooseSet, game: &crate::gamelayer::GameLayer, map_mines: &[crate::gamemines::MapMine]) -> Vec<nvv_game::projectiles::Body> {
+        use nvv_game::projectiles::{Body, PLAYER};
+        let mut bodies = vec![Body { id: PLAYER, centre: me + Vec3::Z * 60.0, radius: 36.0 }];
+        for &i in here_list {
+            if a.placed[i].place != place || a.states[i].dead || a.hidden.contains(&i) || !at.iter().any(|p| p.distance(a.states[i].pos) < 5000.0) {
+                continue;
+            }
+            let (c, r) = a.bounds(i).unwrap_or((a.states[i].pos + Vec3::Z * 60.0, 48.0));
+            bodies.push(Body { id: i as u64 + 1, centre: c, radius: r * 0.6 });
+        }
+        // The destructible objects near a flight are bodies of their own.
+        let mut taken = 0;
+        for &k in dest {
+            let o = &loose.objs[k];
+            if o.place != place || o.taken {
+                continue;
+            }
+            let (c, r) = loose.hit_sphere(k);
+            if at.iter().any(|p| p.distance(c) < 5000.0) && game.ref_enabled(o.form_id) {
+                bodies.push(Body { id: DEST_BODY + k as u64, centre: c, radius: r });
+                taken += 1;
+                if taken >= 24 {
+                    break;
+                }
+            }
+        }
+        // The mines the plugins placed are small bodies of their own.
+        for (k, m) in map_mines.iter().enumerate() {
+            if m.live && m.place == place && at.iter().any(|p| p.distance(m.pos) < 5000.0) {
+                bodies.push(Body { id: MINE_BODY + k as u64, centre: m.pos + Vec3::Z * 8.0, radius: 14.0 });
+            }
+        }
+        bodies
+    }
+
     /// The shots in flight move on (NVForever's steps through [`nvv_game::projectiles::View`]):
     /// one that strikes an actor is the game's hit (the part it struck, queued for the
     /// fight), one that strikes the world leaves its impact, and an explosion's blast
     /// reaches who it catches (the game's blast damage through their DT and DR, the player
     /// too), with its fireball and its sound; those it kills are thrown by it.
     fn fly(&mut self, dir: Vec3, dt: f32) {
-        use nvv_game::projectiles::{actor_of, Body, Fireball, View, PLAYER};
+        use nvv_game::projectiles::{actor_of, Fireball, View};
         use fnv_combat::projectile::{Motion, ProjEvent};
         let mut pt = crate::now_us();
         self.decals_frame();
@@ -15626,53 +15783,27 @@ impl World {
         let Some(actors) = self.actors.as_ref() else { return };
         let place = self.here();
         let outside = matches!(place, Place::Exterior(_));
-        // The bodies: the player, and the living actors of the place near a flight, blast, or mine.
-        let mut bodies = vec![Body { id: PLAYER, centre: self.body.pos + Vec3::Z * 60.0, radius: 36.0 }];
-        {
-            let here_list = self.actors_here.as_ref().map_or(&[][..], |h| h.2.as_slice());
-            let a = actors.borrow();
-            let at: Vec<Vec3> = self
-                .flights
-                .iter()
-                .map(|f| Vec3::from(f.p.pos))
-                .chain(script_blasts.iter().map(|b| b.1))
-                .chain(self.mines.iter().filter(|m| m.place == place).map(|m| m.pos))
-                .collect();
-            for &i in here_list {
-                if a.placed[i].place != place || a.states[i].dead || a.hidden.contains(&i) || !at.iter().any(|p| p.distance(a.states[i].pos) < 5000.0) {
-                    continue;
-                }
-                let (c, r) = a.bounds(i).unwrap_or((a.states[i].pos + Vec3::Z * 60.0, 48.0));
-                bodies.push(Body { id: i as u64 + 1, centre: c, radius: r * 0.6 });
-            }
-            // The destructible objects near a flight are bodies of their own.
-            if let Some((_, list)) = self.dest_refs.as_ref() {
-                let mut taken = 0;
-                for &k in list {
-                    let o = &self.loose.objs[k];
-                    if o.place != place || o.taken {
-                        continue;
-                    }
-                    let (c, r) = self.loose.hit_sphere(k);
-                    if at.iter().any(|p| p.distance(c) < 5000.0) && self.game.ref_enabled(o.form_id) {
-                        bodies.push(Body { id: DEST_BODY + k as u64, centre: c, radius: r });
-                        taken += 1;
-                        if taken >= 24 {
-                            break;
-                        }
-                    }
-                }
-            }
-            // The mines the plugins placed are small bodies of their own.
-            for (k, m) in self.map_mines.iter().flatten().enumerate() {
-                if m.live && m.place == place && at.iter().any(|p| p.distance(m.pos) < 5000.0) {
-                    bodies.push(Body { id: MINE_BODY + k as u64, centre: m.pos + Vec3::Z * 8.0, radius: 14.0 });
-                }
-            }
+        // What flies, goes off or lies about here; the bodies near it are gathered only when
+        // something can strike or blast them: a mine at rest asked for them every frame
+        // (8 ms on the Vita in Goodsprings, 2026-12-22).
+        let at: Vec<Vec3> = self
+            .flights
+            .iter()
+            .map(|f| Vec3::from(f.p.pos))
+            .chain(script_blasts.iter().map(|b| b.1))
+            .chain(self.mines.iter().filter(|m| m.place == place).map(|m| m.pos))
+            .collect();
+        macro_rules! bodies {
+            () => {
+                Self::bodies_near(&at, place, self.body.pos, &actors.borrow(), self.actors_here.as_ref().map_or(&[][..], |h| h.2.as_slice()), self.dest_refs.as_ref().map_or(&[][..], |d| d.1.as_slice()), &self.loose, &self.game, self.map_mines.as_deref().unwrap_or(&[]))
+            };
         }
+        let gathered = !self.flights.is_empty() || !script_blasts.is_empty();
+        let bodies = if gathered { bodies!() } else { Vec::new() };
+        probe("fly.bodies", &mut pt);
         let scene = &self.scene;
         let land = move |x: f32, y: f32| if outside { scene.height_at(x, y) } else { None };
-        let view = View { coll: std::cell::RefCell::new(&mut self.collision), land: &land, bodies };
+        let mut view = View { coll: std::cell::RefCell::new(&mut self.collision), land: &land, bodies };
         let mut events: Vec<(usize, Vec3, ProjEvent)> = Vec::new();
         let mut bounces: Vec<Vec3> = Vec::new();
         for (k, f) in self.flights.iter_mut().enumerate() {
@@ -15712,7 +15843,16 @@ impl World {
         if !self.mines.is_empty() {
             let (foes, feet) = {
                 let a = actors.borrow();
-                let foes: Vec<Vec3> = (0..a.placed.len())
+                // Those near enough to a mine to set it off (`Mine::step`'s radius), looked up
+                // by where they are first: asking of every actor of the game what it is took
+                // 5.5 ms a frame on the Vita for one mine (2026-12-22).
+                let near: Vec<(Vec3, f32)> = self.mines.iter().filter(|m| m.place == place && m.players()).map(|m| (m.pos, m.flight.p.proximity * 1.6 + 1.0)).collect();
+                let here_list = if near.is_empty() { &[][..] } else { self.actors_here.as_ref().map_or(&[][..], |h| h.2.as_slice()) };
+                let foes: Vec<Vec3> = here_list.iter().copied()
+                    .filter(|&i| {
+                        let at = a.states[i].pos + Vec3::Z * 50.0;
+                        near.iter().any(|(p, r)| at.distance_squared(*p) < r * r)
+                    })
                     .filter(|&i| a.placed[i].place == place && !a.states[i].dead && !a.hidden.contains(&i) && !self.combat.peaceful.contains(&a.placed[i].form_id))
                     .map(|i| a.states[i].pos + Vec3::Z * 50.0)
                     .collect();
@@ -15744,11 +15884,16 @@ impl World {
                 }
             }
             self.mines = keep;
+            // A mine went off with nothing in flight: now its blast needs the bodies.
+            if !gathered && !events.is_empty() {
+                view.bodies = bodies!();
+            }
             for (w, at) in thrown_beeps {
                 let beep = Self::weapon_sounds_in(&mut self.npc_weapons, w, "countdown");
                 self.sound.effect_at(&beep, at, 150.0, 2500.0, self.eye, dir, 1.0);
             }
         }
+        probe("fly.steps", &mut pt);
         // The blasts, while the world is at hand: the flights' (by flight) and the scripts'
         // (by who set them off).
         let mut blasts: Vec<(u32, Result<usize, (u32, u32)>, Vec3, Vec<fnv_combat::projectile::BlastHit>)> = Vec::new();
@@ -16056,6 +16201,7 @@ impl World {
             let mat = self.surface_material(at);
             self.add_impact(mat, at);
         }
+        probe("fly.ends", &mut pt);
     }
 
     /// An effect's texture (an explosion's fireball), read on first use.
@@ -17887,6 +18033,12 @@ impl World {
     }
 
     fn relaunch(&mut self, slot: Option<&Path>) {
+        self.start_again(slot, false);
+    }
+
+    /// `other_data`: another mod profile, whose files need a new process. Under GameOS that
+    /// ends the run (the console goes back to its own system).
+    fn start_again(&mut self, slot: Option<&Path>, other_data: bool) {
         self.finish_save();
         let marker = Path::new(config::play_data_dir()).join("resume.txt");
         match slot.and_then(|d| d.file_name()).and_then(|f| f.to_str()) {
@@ -17901,6 +18053,10 @@ impl World {
                 let _ = std::fs::remove_file(&marker);
                 crate::info!("Main menu: starting again");
             }
+        }
+        if crate::gameos::in_place() && !other_data {
+            self.again = true;
+            return;
         }
         crate::log::shutdown();
         #[cfg(target_os = "vita")]
@@ -19394,6 +19550,15 @@ impl World {
         }
     }
 
+    /// `ids` left the player's things: the hand and the body follow, had they been on.
+    fn took_off(&mut self, ids: &[u32]) {
+        let held = self.gun.def.id;
+        if ids.contains(&held) && !self.game.is_equipped(held) {
+            self.equip_now(nvv_game::weapon::FISTS_ID);
+        }
+        self.refresh_player_layers(false);
+    }
+
     /// Drops `n` of item `id` from the Pip-Boy's page.
     fn drop_units(&mut self, id: u32, n: i32, lot: Option<(crate::gamebarter::Lot, bool)>) {
         let was_active = id == self.gun.def.id;
@@ -20857,10 +21022,10 @@ impl MenuArt {
     }
 }
 
-/// One frame of the loading screen (the art, a line, a bar at `progress` 0..1), presented
+/// One frame of the loading screen (the art, a bar at `progress` 0..1), presented
 /// at once: called between the steps of the load.
-fn loading_screen(r: &mut Renderer, ui: Option<&mut nvv_render::ui::Ui>, art: &MenuArt, la: &mut LoadingArt, text: &str, progress: f32) {
-    use nvv_render::ui::{Align, AMBER};
+fn loading_screen(r: &mut Renderer, ui: Option<&mut nvv_render::ui::Ui>, art: &MenuArt, la: &mut LoadingArt, progress: f32) {
+    use nvv_render::ui::AMBER;
     let Some(ui) = ui else { return };
     unsafe {
         sys::glClearColor(0.0, 0.0, 0.0, 1.0);
@@ -20873,8 +21038,7 @@ fn loading_screen(r: &mut Renderer, ui: Option<&mut nvv_render::ui::Ui>, art: &M
     } else {
         art.draw_back(ui);
     }
-    // Above the roulette (at 500): the stage's line and a thin bar.
-    ui.text(3, 480.0, 448.0, 0.9, [AMBER[0], AMBER[1], AMBER[2], 0.7], Align::Center, text);
+    // Above the roulette (at 500): a thin bar.
     ui.rect(330.0, 467.0, 300.0, 3.0, [AMBER[0], AMBER[1], AMBER[2], 0.25]);
     ui.rect(330.0, 467.0, 300.0 * progress.clamp(0.0, 1.0), 3.0, AMBER);
     ui.draw(r);
@@ -21447,7 +21611,7 @@ fn draw_barter(ui: &mut nvv_render::ui::Ui, art: &nvv_game::hud::HudArt, s: &cra
     let rows = |side: usize| -> Vec<Row> {
         v.shown(&s.offers, side, s.cat[side])
             .into_iter()
-            .map(|r| Row { name: r.ware.name, count: r.ware.count, price: Some(crate::gamebarter::price_text(r.ware.price)), equipped: false, offered: r.offered, dim: false })
+            .map(|r| Row { equipped: r.ware.worn, name: r.ware.name, count: r.ware.count, price: Some(crate::gamebarter::price_text(r.ware.price)), offered: r.offered, dim: false })
             .collect()
     };
     let (player, merchant) = (rows(1), rows(0));
@@ -21785,6 +21949,9 @@ struct AchievementToast {
     drawn: bool,
     logged: bool,
 }
+/// How much of a cloaked figure shows, and how often one is looked for, seconds.
+const CLOAK_OPACITY: f32 = 0.22;
+const CLOAKS_EVERY: f32 = 0.25;
 const NOTICE_FADE: f32 = 0.25;
 
 /// Seconds of real time an hour of a wait or a sleep takes [NVForever wait-menu.md §7:

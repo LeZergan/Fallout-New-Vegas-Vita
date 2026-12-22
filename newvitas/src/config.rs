@@ -43,6 +43,9 @@ pub const GL_CIRCULAR_POOL: u32 = 12 * MIB;
 /// 40 since 2026-12-01: with 36 and the 16 MiB reserve below vitaGL got only 30 MiB, and it
 /// filled (30.0/30, VRAM 95/95) walking to Primm while 27 MiB of main RAM lay unused.
 pub const GL_RAM_POOL: u32 = 40 * MIB;
+/// The same under GameOS, which has 25 MiB less of the physically continuous memory vitaGL
+/// uses beside it and 100 MiB more of the plain kind.
+pub const GAMEOS_GL_RAM_POOL: u32 = 88 * MIB;
 /// Minimum USER_RW RAM kept outside vitaGL so `sceKernelCreateThread` stacks (audio, log,
 /// workers, `nv_texread`, `nv_film`) never fail on consoles without `DMR.skprx`. 6 MiB since
 /// 2026-12-01 (16 cut vitaGL's pool to 30 MiB; the threads' stacks are well under 6 MiB).
@@ -50,6 +53,8 @@ pub const KERNEL_USER_RESERVE: u32 = 6 * MIB;
 /// Cap for streamed world/actor textures in `TextureCache` before LRU eviction of unused slots.
 /// Set to 38 MiB so textures + world/LOD/actor VBOs (~38 MiB) + FBO/display stay inside Vita's 95 MiB CDRAM pool.
 pub const TEXTURE_BUDGET_BYTES: usize = 38 * MIB as usize;
+/// Under GameOS there are 16 MiB more of video memory.
+pub const GAMEOS_TEXTURE_BUDGET_BYTES: usize = 52 * MIB as usize;
 pub const ARENA_MARGIN: u32 = 24 * MIB;
 pub const CDRAM_MARGIN: u32 = MIB;
 pub const PHYCONT_MARGIN: u32 = MIB;

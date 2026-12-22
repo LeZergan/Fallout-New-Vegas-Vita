@@ -81,6 +81,12 @@ pub fn current_core() -> usize {
 /// The highest clocks an app may set itself, unless [`config::STOCK_CLOCKS_FILE`] exists.
 /// From the user's port, vita/nvv-game/native/nvv_render.c `nvv_platform_profile`.
 pub fn set_clocks() {
+    if crate::gameos::on() {
+        // Higher already than an app may ask for: asking would lower them.
+        crate::info!("Clocks: GameOS's kept");
+        keep_awake();
+        return;
+    }
     if std::fs::metadata(config::STOCK_CLOCKS_FILE).is_ok() {
         crate::info!("Clocks: {} present, the system's clocks kept", config::STOCK_CLOCKS_FILE);
         return;

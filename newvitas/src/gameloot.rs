@@ -1,8 +1,8 @@
 //! The container menu: a container or a body opened shows what it holds beside what the
 //! player carries, and items move one way or the other in NVForever's inventories, as the
 //! game's own container menu (its two lists, take, put, take all) [documented: the
-//! original's ContainerMenu; NVForever engine/nvf-play/src/menu.rs]. Worn and held items
-//! and quest items stay with the player. Drawn as the original lays it out
+//! original's ContainerMenu; NVForever engine/nvf-play/src/menu.rs]. Quest items and
+//! keys stay with the player. Drawn as the original lays it out
 //! (`nvv_game::menus`): the player's half at the left, the container's at the right.
 
 use crate::gamelayer::GameLayer;
@@ -48,6 +48,8 @@ pub struct Row {
     pub tab: usize,
     pub weight: f32,
     pub value: i32,
+    /// One of them is worn or held.
+    pub worn: bool,
     /// Weighs nothing now (caps; ammunition outside Hardcore).
     pub free: bool,
 }
@@ -129,32 +131,40 @@ pub fn figure(w: f32) -> String {
 }
 
 impl GameLayer {
-    /// What the container holds and what the player can put in it (not worn or held, not
-    /// quest items), each by name (caps first), and the player's carried weight.
+    /// What the container holds and what the player can put in it (what is worn with its
+    /// mark; not quest items, not keys: ContainerMenu::FilterModeFunc @fnv 0x0075e650,
+    /// interface/menus/containermenu.cpp), each by name (caps first), and the player's carried weight.
     pub fn loot_view(&mut self, container: u32, steal: bool) -> LootView {
         let GameLayer::Running(g, ..) = self else { return LootView { container: Vec::new(), player: Vec::new(), carried: (0.0, 0.0) } };
         let forms = g.world.forms;
         let rule = value_rule(g);
         let hardcore = g.hardcore();
         let list = |g: &mut fnv_game::Game<'static>, from: FormId, keep_worn: bool| -> Vec<Row> {
+            let mine = from == FormId::PLAYER_REF;
+            let locked = if mine { crate::gamebarter::locked_on(g) } else { Vec::new() };
             let Ok(inv) = g.world.inventory_mut(from) else { return Vec::new() };
-            let worn = if keep_worn { inv.equipped() } else { Vec::new() };
+            let worn = inv.equipped();
             let mut rows: Vec<Row> = Vec::new();
             for (id, extra, n) in inv.groups() {
-                if n <= 0 || extra.live || (keep_worn && is_worn(&worn, forms, id, &extra)) || (keep_worn && forms.is_quest_item(id)) {
+                let on = is_worn(&worn, forms, id, &extra);
+                if n <= 0 || extra.live || (on && (keep_worn || locked.contains(&id))) || ((mine || keep_worn) && forms.is_quest_item(id)) {
                     continue;
                 }
                 let Some(item) = forms.item(id).filter(|i| !i.non_playable) else { continue };
+                if mine && item.kind == fnv_sim::forms::ItemKind::Key {
+                    continue;
+                }
                 let lot = lot_of(&extra);
                 if let Some(r) = rows.iter_mut().find(|r| r.id == id.0 && r.lot == lot) {
                     r.count += n;
+                    r.worn |= on;
                     continue;
                 }
                 let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
                 let tab = crate::gameitems::tab_of_item(item).unwrap_or(3);
                 let weight = item.weight.unwrap_or(0.0);
                 let free = id == CAPS || weight <= 0.0 || (item.kind == fnv_sim::forms::ItemKind::Ammo && !hardcore);
-                rows.push(Row { free, id: id.0, lot, name, count: n, tab, weight, value: worth(forms, id, lot, rule).round() as i32 });
+                rows.push(Row { free, worn: on, id: id.0, lot, name, count: n, tab, weight, value: worth(forms, id, lot, rule).round() as i32 });
             }
             // By name in byte order, as the original sorts [observed: NVForever
             // barter-menu.md §3], caps first.
@@ -165,7 +175,7 @@ impl GameLayer {
         // equipped items listed only with SetPlayerCanPickpocketEquippedItems].
         let worn_too = steal && g.pickpocket_worn(FormId(container));
         let container_rows = list(g, FormId(container), steal && !worn_too);
-        let player_rows = list(g, FormId::PLAYER_REF, true);
+        let player_rows = list(g, FormId::PLAYER_REF, false);
         let carried = Self::carried_of(g);
         LootView { container: container_rows, player: player_rows, carried }
     }
@@ -186,10 +196,14 @@ impl GameLayer {
 
     /// The player's carried weight and the most they can carry (Carry Weight).
     fn carried_of(g: &mut fnv_game::Game<'static>) -> (f32, f32) {
+        Self::carried_by(g, FormId::PLAYER_REF)
+    }
+
+    fn carried_by(g: &mut fnv_game::Game<'static>, who: FormId) -> (f32, f32) {
         let hardcore = g.hardcore();
         let forms = g.world.forms;
-        let weight = g.world.inventory_mut(FormId::PLAYER_REF).map(|inv| inv.totals(forms, hardcore).weight as f32).unwrap_or(0.0);
-        let most = g.actor_value_now(FormId::PLAYER_REF, fnv_game::actor_values::CARRY_WEIGHT) as f32;
+        let weight = g.world.inventory_mut(who).map(|inv| inv.totals(forms, hardcore).weight as f32).unwrap_or(0.0);
+        let most = g.actor_value_now(who, fnv_game::actor_values::CARRY_WEIGHT) as f32;
         (weight, most)
     }
 
@@ -251,6 +265,24 @@ impl GameLayer {
         true
     }
 
+    /// Why a companion takes no `n` more of an item of `weight`: what it carries and they
+    /// would reach what it can (ContainerMenu::ItemSelectCallback @fnv 0x0075dc80,
+    /// fallout/interface/menus/containermenu.cpp, the teammate's container alone). It says so.
+    pub fn companion_full(&mut self, to: u32, weight: f32, n: i32) -> Option<String> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let c = FormId(to);
+        if to == FormId::PLAYER_REF.0 || !g.is_teammate(c) || g.is_dead(c) {
+            return None;
+        }
+        let (carried, most) = Self::carried_by(g, c);
+        if carried + weight * (n as f32) < most {
+            return None;
+        }
+        let name = g.world.peek(c).and_then(|s| g.world.forms.get(s.base)).and_then(|f| f.name.clone()).unwrap_or_else(|| g.data.name(c));
+        g.combat_line(c, Some(FormId::PLAYER_REF), "FollowersOverburdened");
+        Some(format!("{name} {}", crate::gamewords::word(g, "sTeammateOverencumbered", "can't carry any more.")))
+    }
+
     /// Moves `n` of `item` from `from` to `to`; how many moved.
     pub fn loot_move(&mut self, from: u32, to: u32, (item, lot): (u32, Lot), n: i32) -> i32 {
         let GameLayer::Running(g, ..) = self else { return 0 };
@@ -301,7 +333,7 @@ fn with_menu<R>(
                     Some(c) if s.steal => format!("{} {c}%", r.name),
                     _ => r.name.clone(),
                 };
-                MRow { name, count: r.count, ..MRow::default() }
+                MRow { name, count: r.count, equipped: r.worn, ..MRow::default() }
             })
             .collect()
     };
@@ -337,7 +369,7 @@ mod tests {
 
     #[test]
     fn a_press_moves_one_asks_or_takes_what_weighs_nothing_whole() {
-        let row = |count: i32, free: bool| Row { id: 1, lot: Lot::default(), name: String::new(), count, tab: 4, weight: 0.0, value: 1, free };
+        let row = |count: i32, free: bool| Row { worn: false, id: 1, lot: Lot::default(), name: String::new(), count, tab: 4, weight: 0.0, value: 1, free };
         assert_eq!(row(5, false).at_once(true, false), Some(1));
         assert_eq!(row(6, false).at_once(true, false), None);
         assert_eq!(row(200, true).at_once(true, false), Some(200), "ammunition taken");

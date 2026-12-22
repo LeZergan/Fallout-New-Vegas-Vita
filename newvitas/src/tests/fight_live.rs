@@ -12,7 +12,7 @@
 //! `World::register_npc_weapon` and the NPC hits in `World::fight_frame` (src/world.rs):
 //! change those and this together.
 
-use super::{gameai, hitrules, npcsense};
+use crate::{gameai, gamecombat::npcsense, hitrules};
 use fnv_sim::FormId;
 use glam::Vec3;
 use nvv_game::arms::Arms;

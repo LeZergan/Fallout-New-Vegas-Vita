@@ -95,7 +95,7 @@ pub fn init() -> Option<Gfx> {
     // for thread stacks even without DMR.skprx; give vitaGL all CDRAM and phycont that sceGxm
     // leaves; no common-dialog pool.
     let free = mem::query_free();
-    let ram_threshold = free.user.saturating_sub(config::GL_RAM_POOL).max(config::KERNEL_USER_RESERVE);
+    let ram_threshold = free.user.saturating_sub(if crate::gameos::on() { config::GAMEOS_GL_RAM_POOL } else { config::GL_RAM_POOL }).max(config::KERNEL_USER_RESERVE);
     let (samples, multisample) = match std::fs::read_to_string(config::ANTIALIAS_FILE).ok().and_then(|t| t.trim().parse().ok()) {
         Some(2) => (2, sys::SCE_GXM_MULTISAMPLE_2X),
         Some(4) => (4, sys::SCE_GXM_MULTISAMPLE_4X),
@@ -153,6 +153,13 @@ pub fn init() -> Option<Gfx> {
     }
     start_shader_compiler();
     Some(Gfx { ram_pool, vram_pool, phycont_pool })
+}
+
+pub fn draw_black() {
+    unsafe {
+        sys::glClearColor(0.0, 0.0, 0.0, 1.0);
+        sys::glClear(sys::GL_COLOR_BUFFER_BIT | sys::GL_DEPTH_BUFFER_BIT);
+    }
 }
 
 /// Placeholder frame: a slow amber pulse.

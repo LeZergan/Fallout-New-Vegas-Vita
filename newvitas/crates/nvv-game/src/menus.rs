@@ -901,7 +901,7 @@ pub struct RepairRow {
 /// one's picture, its condition now and after, the price, the buttons at the right
 /// [documented: repair_services_menu.xml].
 #[allow(clippy::too_many_arguments)]
-pub fn draw_repair_service(ui: &mut Ui, rows: &[RepairRow], sel: usize, skill: &str, caps: u32, icon: Option<usize>, msg: &str) {
+pub fn draw_repair_service(ui: &mut Ui, rows: &[RepairRow], sel: usize, skill: &str, caps: u32, all: u32, icon: Option<usize>, msg: &str) {
     let v = V::new();
     let (w, h) = (1020.0, 680.0);
     let (x, y) = ((VIEW_W - w) * 0.5, (960.0 - h) * 0.5);
@@ -970,8 +970,8 @@ pub fn draw_repair_service(ui: &mut Ui, rows: &[RepairRow], sel: usize, skill: &
         }
     }
     let can = rows.get(sel).is_some_and(|r| r.quote.is_some());
-    for (k, (word, pad, on)) in [("Repair", Pad::Cross, can), ("Exit", Pad::Circle, true)].into_iter().enumerate() {
-        let word = ui.own(word);
+    for (k, (word, pad, on)) in [("Repair", Pad::Cross, can), ("Repair All", Pad::Square, all > 0 && all <= caps), ("Exit", Pad::Circle, true)].into_iter().enumerate() {
+        let word = if k == 1 { ui.phrase(&format!("{{Repair All (%d)|{all}}}")) } else { ui.own(word) };
         button(ui, v, x + w - 10.0, y + 75.0 + 47.0 * k as f32, &word, pad, amber(if on { 1.0 } else { DIM }));
     }
     v.hline(ui, x, x + w, y + h, col);

@@ -3,7 +3,9 @@
 //! itself). Pinned to core 2 at a high priority so a busy worker does not starve it.
 
 use crate::sys;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::thread::JoinHandle;
 
 /// Mixing cost since the last report: buffers mixed, total and longest microseconds, and
 /// buffers that took longer than they play (they would be heard as a gap).
@@ -54,7 +56,20 @@ const PRIORITY: i32 = 64;
 /// helpers its bursts (5 ms a packet, two for each of three music layers) stopped a piece of
 /// the frame for 20-50 ms every few seconds (Vita, 2026-12-22, run22 and run23).
 const DECODE_PRIORITY: i32 = 112;
+/// Off: the sound's threads end ([`stop`]).
+static PLAYING: AtomicBool = AtomicBool::new(false);
+static THREADS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Ends the sound's threads and gives the port back (there is only one), for a new start.
+pub fn stop() {
+    PLAYING.store(false, Ordering::Relaxed);
+    for t in std::mem::take(&mut *THREADS.lock().unwrap_or_else(|p| p.into_inner())) {
+        let _ = t.join();
+    }
+}
+
 pub fn start(mixer: nvv_audio::Shared) {
+    PLAYING.store(true, Ordering::Relaxed);
     // Music, voices and radio decoded on a thread of their own, the mix only reading them:
     // three MP3 music layers decoded in the mix took 4.7 ms of each 10.7 ms buffer, peaks at
     // the limit (device log 2026-12-16). Use the first worker lane, away from the mixer and renderer.
@@ -66,7 +81,7 @@ pub fn start(mixer: nvv_audio::Shared) {
         unsafe {
             sys::sceKernelChangeThreadPriority(0, DECODE_PRIORITY);
         }
-        loop {
+        while PLAYING.load(Ordering::Relaxed) {
             let t = crate::now_us();
             let n = ahead.work_for_playback();
             if n > 0 {
@@ -77,9 +92,13 @@ pub fn start(mixer: nvv_audio::Shared) {
             }
         }
     });
-    if let Err(e) = decoder {
-        crate::warn!("Audio: decoding thread not started ({e}): streams decode in the mix");
-        mixer.lock().unwrap_or_else(|p| p.into_inner()).decode_inline();
+    let mut threads = THREADS.lock().unwrap_or_else(|p| p.into_inner());
+    match decoder {
+        Ok(t) => threads.push(t),
+        Err(e) => {
+            crate::warn!("Audio: decoding thread not started ({e}): streams decode in the mix");
+            mixer.lock().unwrap_or_else(|p| p.into_inner()).decode_inline();
+        }
     }
     let spawned = std::thread::Builder::new().name("nv_audio".into()).stack_size(256 * 1024).spawn(move || {
         crate::cpu::pin_current_thread(2);
@@ -99,7 +118,7 @@ pub fn start(mixer: nvv_audio::Shared) {
         let mut bufs = vec![vec![0i16; GRAIN * 2]; BUFFERS];
         let mut next = 0;
         let budget_us = (GRAIN as u64 * 1_000_000 / nvv_audio::RATE as u64) as u32;
-        loop {
+        while PLAYING.load(Ordering::Relaxed) {
             let t = crate::now_us();
             let buf = &mut bufs[next];
             next = (next + 1) % BUFFERS;
@@ -123,8 +142,14 @@ pub fn start(mixer: nvv_audio::Shared) {
                 sys::sceAudioOutOutput(port, buf.as_ptr() as *const core::ffi::c_void);
             }
         }
+        // The last buffer is read until it has played.
+        unsafe {
+            sys::sceAudioOutOutput(port, core::ptr::null());
+            sys::sceAudioOutReleasePort(port);
+        }
     });
-    if let Err(e) = spawned {
-        crate::warn!("Audio: thread not started: {e}");
+    match spawned {
+        Ok(t) => threads.push(t),
+        Err(e) => crate::warn!("Audio: thread not started: {e}"),
     }
 }

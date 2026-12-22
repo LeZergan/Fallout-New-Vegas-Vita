@@ -309,7 +309,10 @@ impl GameLayer {
         // Command::Drop].
         let units = lot.map_or(fnv_sim::inventory::Pick::ANY, |l| crate::gamebarter::pick(l.0));
         match g.world.player_drop_item_at(item, n.clamp(1, count), units) {
-            Ok(made) if !made.is_empty() => Ok((if n > 1 { format!("Dropped {name} ({n})") } else { format!("Dropped {name}") }, made.iter().map(|r| r.0).collect())),
+            Ok(made) if !made.is_empty() => {
+                crate::gamecrime::dropped(g, item);
+                Ok((if n > 1 { format!("Dropped {name} ({n})") } else { format!("Dropped {name}") }, made.iter().map(|r| r.0).collect()))
+            }
             _ => Err(format!("Cannot drop {name}.")),
         }
     }
@@ -340,38 +343,6 @@ impl GameLayer {
                 let _ = g.run_source(&format!("player.EquipItem {edid}"), ctx);
             }
         }
-    }
-
-    /// Everything in a container or a body moves to the player: (name, count) of each.
-    pub fn take_all(&mut self, from: u32) -> Vec<(String, i32)> {
-        let GameLayer::Running(g, ..) = self else { return Vec::new() };
-        let from = FormId(from);
-        let items: Vec<(FormId, i32)> = match g.world.inventory_mut(from) {
-            Ok(inv) => {
-                let mut v: Vec<(FormId, i32)> = Vec::new();
-                for (id, n) in inv.iter() {
-                    match v.iter_mut().find(|x| x.0 == id) {
-                        Some(x) => x.1 += n,
-                        None => v.push((id, n)),
-                    }
-                }
-                v
-            }
-            Err(_) => return Vec::new(),
-        };
-        let forms = g.world.forms;
-        let mut got = Vec::new();
-        for (id, n) in items {
-            if n <= 0 || forms.item(id).is_none_or(|i| i.non_playable) {
-                continue;
-            }
-            let taken = g.world.remove_item(from, id, n).unwrap_or(0);
-            if taken > 0 && g.world.add_item(FormId::PLAYER_REF, id, taken).is_ok() {
-                let name = forms.get(id).and_then(|f| f.name.clone()).unwrap_or_else(|| g.data.name(id));
-                got.push((name, taken));
-            }
-        }
-        got
     }
 
     /// The player's health and its maximum.

@@ -1480,6 +1480,7 @@ dependencies = [
  "fnv-script",
  "fnv-sim",
  "fnv-snap",
+ "fnv-world",
  "glam 0.30.10",
  "glow",
  "nvv-audio",

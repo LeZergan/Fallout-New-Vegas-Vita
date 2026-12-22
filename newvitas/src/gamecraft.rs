@@ -159,6 +159,7 @@ impl GameLayer {
         for &(id, n) in &r.outputs {
             let k = (crafting::recipe_count(n) * times) as i32;
             if k > 0 && g.world.add_item(FormId::PLAYER_REF, id, k).is_ok() {
+                crate::gamecrime::gained(g, id);
                 let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
                 lines.push(if k > 1 { format!("{name} ({k}) added") } else { format!("{name} added") });
             }

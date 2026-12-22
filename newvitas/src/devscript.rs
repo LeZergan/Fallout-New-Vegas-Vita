@@ -7,6 +7,7 @@
 //! bench-saves             redirect writes to bench-saves/ for this run
 //! bench-play              the same, and the menu lists and continues those saves
 //! save                    an autosave
+//! again [menu]            the newest save loaded, or back to the main menu
 //! wait 2                  seconds
 //! wait-menu               until the main menu takes its input
 //! wait-play               until the world is shown and the controls work (300 s at most)
@@ -81,6 +82,9 @@ fn late(t: f32, most: f32, words: &[String]) -> bool {
     t > most
 }
 
+/// A `rear` line's tap on the rear pad (V.A.T.S.), for the main loop.
+pub static REAR_TAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn button(name: &str) -> u32 {
     name.split('+')
         .map(|b| match b {
@@ -131,6 +135,13 @@ impl Script {
             "save" => {
                 if let Some(w) = world {
                     w.dev_save();
+                }
+                true
+            }
+            // `again [menu]`: the newest save loaded (or the main menu) as the pause menu does.
+            "again" => {
+                if let Some(w) = world {
+                    w.dev_again(words.get(1).is_none());
                 }
                 true
             }
@@ -188,6 +199,10 @@ impl Script {
                 if let Some(w) = world {
                     w.dev_aim([num(1, 0.0), num(2, 0.0), num(3, 0.0)]);
                 }
+                true
+            }
+            "rear" => {
+                REAR_TAP.store(true, std::sync::atomic::Ordering::Relaxed);
                 true
             }
             "knock" => {

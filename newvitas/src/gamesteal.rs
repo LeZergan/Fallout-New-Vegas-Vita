@@ -51,12 +51,13 @@ impl GameLayer {
             return Steal::Caught(format!("{name} caught you{}", if turned { "" } else { " (no crime)" }));
         }
         let (from, to) = if take { (v, FormId::PLAYER_REF) } else { (FormId::PLAYER_REF, v) };
-        let moved = g.world.transfer_at(from, to, i, count, crate::gamebarter::pick(lot)).unwrap_or(0);
+        let moved = crate::gamecrime::hand_over(g, from, to, i, count, crate::gamebarter::pick(lot));
         if moved <= 0 {
             return Steal::Failed;
         }
         if take {
             g.pickpocket_took(v, i, moved);
+            crate::gamecrime::gained(g, i);
         } else if let Some((explosion, blast)) = live_explosive(i) {
             // A live explosive (a grenade, a mine) placed in a pocket goes off there after
             // its fuse [NVForever pickpocket.md: `Game::plant_explosive`, one unit each];

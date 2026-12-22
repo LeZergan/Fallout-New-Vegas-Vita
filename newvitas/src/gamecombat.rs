@@ -40,7 +40,7 @@ pub fn detect_us(k: usize, since: u64) -> u64 {
 }
 
 #[path = "npcsense.rs"]
-mod npcsense;
+pub(crate) mod npcsense;
 pub use npcsense::{FightScan, PlayerSense, Seen};
 
 /// Reads `combat/` under the cooked folder on a thread of its own.

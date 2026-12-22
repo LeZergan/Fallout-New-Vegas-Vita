@@ -57,3 +57,6 @@ lto = "thin"
 
 [workspace]
 members = [".", "crates/nvv-esm", "crates/nvv-mesh", "crates/nvv-render", "crates/nvv-cooked", "crates/nvv-cook", "crates/nvv-actors", "crates/nvv-phys", "crates/nvv-game", "crates/nvv-dialogue", "crates/nvv-audio", "crates/nvv-music", "crates/nvv-navcook", "crates/nvv-ragdoll", "crates/nvv-cooker", "crates/nvv-fos", "crates/nvv-verify"]
+
+[dev-dependencies]
+fnv-world = { path = "../nvforever/crates/fnv-world" }

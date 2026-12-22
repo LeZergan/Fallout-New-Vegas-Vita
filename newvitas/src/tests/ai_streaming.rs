@@ -1,12 +1,5 @@
 //! Exercise the Vita AI adapter on the host without linking Vita system calls.
-fn now_us() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
-}
-
-#[path = "../../../src/gameai.rs"]
-mod gameai;
-
+use crate::{gameai, gamecombat::npcsense, hitrules};
 use fnv_sim::FormId;
 use std::path::{Path, PathBuf};
 
@@ -328,11 +321,6 @@ fn check_sunny_route(
     None
 }
 
-#[path = "../../../src/npcsense.rs"]
-mod npcsense;
-#[path = "../../../src/hitrules.rs"]
-#[allow(dead_code)]
-mod hitrules;
-#[path = "fight/live.rs"]
+#[path = "fight_live.rs"]
 mod live;
 use live::live_fight;

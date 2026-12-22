@@ -3,7 +3,7 @@
 //! The names are those the game's menu files use (`menus\main\*.xml`, `menus\globals.xml`).
 
 /// (the English word, the setting).
-pub const WORDS: [(&str, &str); 196] = [
+pub const WORDS: [(&str, &str); 197] = [
     // The Pip-Boy's three headings and their sub-tabs.
     ("STATS", "sStats"),
     ("ITEMS", "sInventoryItems"),
@@ -196,6 +196,7 @@ pub const WORDS: [(&str, &str); 196] = [
     ("Cannot repair past %.0f%s", "sCantRepairPastMax"),
     ("Cost: %d caps", "sRepairCost"),
     ("Repair Skill", "sRepairSkill"),
+    ("Repair All (%d)", "sRepairAllItems"),
     ("This terminal needs %s at %d.", "sHackIneligible"),
     ("Requires a key", "sLockLevelNameImpossible"),
     ("Companion Commands", "sCWheelTitle"),

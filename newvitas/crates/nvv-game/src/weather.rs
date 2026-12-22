@@ -129,12 +129,14 @@ pub struct Weather {
     scripted: Option<(u32, bool)>,
     /// The weather is a loaded save's: it stays while the lists allow it.
     resumed: bool,
+    /// The weather changed last: it is rolled again once that change is over.
+    again: bool,
     rng: u32,
 }
 
 impl Weather {
     pub fn new(regions: Vec<Region>, seed: u32) -> Weather {
-        Weather { regions, current: 0, previous: None, fade: 1.0, rolled_for: None, scripted: None, resumed: false, rng: seed | 1 }
+        Weather { regions, current: 0, previous: None, fade: 1.0, rolled_for: None, scripted: None, resumed: false, again: false, rng: seed | 1 }
     }
 
     fn next_unit(&mut self) -> f32 {
@@ -153,6 +155,7 @@ impl Weather {
         self.rolled_for = None;
         self.scripted = None;
         self.resumed = false;
+        self.again = false;
     }
 
     /// A loaded save's weather, at once, in place of a roll [NVForever ambient.rs: the
@@ -192,6 +195,7 @@ impl Weather {
         let mut said = None;
         if let Some(r) = request {
             self.scripted = Some((r.weather, r.hold));
+            self.again = false;
             self.show(r.weather, r.instant);
             said = Some(format!("a script's weather {:08X} ({})", r.weather, if r.instant { "at once" } else { "fading" }));
         }
@@ -222,8 +226,21 @@ impl Weather {
                 if let Some(w) = roll(&open, u) {
                     // A script's SetWeather without the override gives way here.
                     self.scripted = None;
+                    self.again = w != self.current;
                     self.show(w, first);
                     said = Some(format!("{:08X} from {} {why}", w, region.as_ref().map_or("the climate".to_string(), |r| r.1.clone())));
+                }
+            } else if self.again && self.previous.is_none() {
+                // After each change another roll, until one leaves the sky as it is
+                // (Sky::UpdateWeather @fnv 0x0063d1d0, fallout_shared/sky/sky.cpp: flags & 1).
+                // Its other roll, 23 hours after a change, is left out: a day's list is
+                // the same but where two weathers share a region (the city's 85 and 15).
+                let u = self.next_unit();
+                let w = roll(&open, u).unwrap_or(self.current);
+                self.again = w != self.current;
+                if self.again {
+                    self.show(w, false);
+                    said = Some(format!("{w:08X} as the last change ended"));
                 }
             }
         }
@@ -253,6 +270,21 @@ mod tests {
 
     fn regions() -> Vec<Region> {
         vec![Region { id: 7, name: "NVSearchlightRegion".into(), priority: 100, flags: 1, areas: vec![vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]], choices: vec![Choice { weather: SEARCHLIGHT, chance: 100, global: 0 }] }]
+    }
+
+    #[test]
+    fn a_change_is_rolled_again_until_the_sky_stays() {
+        let list = [Choice { weather: 1, chance: 50, global: 0 }, Choice { weather: 2, chance: 50, global: 0 }];
+        let mut changes = 0;
+        for seed in 1..200 {
+            let mut w = Weather::new(regions(), seed);
+            w.update(500.0, 500.0, &list, &|_| None, None, false, &|_| 1.0, 0.1);
+            for _ in 0..400 {
+                changes += w.update(500.0, 500.0, &list, &|_| None, None, false, &|_| 1.0, 0.1).is_some() as i32;
+            }
+            assert!(!w.again && w.previous.is_none());
+        }
+        assert!((100..300).contains(&changes), "{changes}");
     }
 
     #[test]

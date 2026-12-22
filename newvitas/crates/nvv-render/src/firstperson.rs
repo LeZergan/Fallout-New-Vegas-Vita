@@ -168,6 +168,11 @@ pub struct FirstPersonRig {
 }
 
 impl FirstPersonRig {
+    /// How much of it shows (a Stealth Boy's cloak): 1 draws it as it is.
+    pub fn set_opacity(&mut self, o: f32) {
+        self.set.opacity = if o < 1.0 { (0..self.set.placed.len()).map(|i| (i, o)).collect() } else { Default::default() };
+    }
+
     /// Reads `actors/firstperson.txt` under the cooked folder `dir`.
     pub fn load(r: &mut Renderer, dir: &Path) -> Result<FirstPersonRig, String> {
         let text = std::fs::read_to_string(dir.join("actors").join("firstperson.txt")).map_err(|e| format!("actors/firstperson.txt (nvv-actors --firstperson): {e}"))?;

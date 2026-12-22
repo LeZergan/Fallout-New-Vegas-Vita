@@ -27,7 +27,7 @@ impl rand_core::RngCore for Xor {
 #[ignore]
 fn puzzles_from_the_game_words() {
     use fnv_game::hacking::{Difficulty, Dictionary, Outcome, Puzzle, Settings};
-    let text = std::fs::read_to_string("cooked/ui/falloutdict.txt").expect("cooked word list");
+    let text = std::fs::read_to_string(std::path::Path::new(&std::env::var("NVV_COOKED").unwrap_or_else(|_| "cooked".into())).join("ui/falloutdict.txt")).expect("cooked word list");
     let dict = Dictionary::parse(&text);
     println!("{} words", dict.len());
     let mut rng = Xor(0x1234_5678_9abc_def1);

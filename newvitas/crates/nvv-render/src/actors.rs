@@ -2119,7 +2119,7 @@ impl ActorSet {
                         for (an, local) in self.attached.get(&i).cloned().unwrap_or_default() {
                             if let Some(am) = self.model(r, &an, spawn) {
                                 let at = hand * local;
-                                self.stats.triangles += unsafe { draw_model(r, &self.programs, &am, &ONE_BONE, viewproj, &at, camera, light, None, level) };
+                                self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &am, &ONE_BONE, viewproj, &at, camera, light, None, &SkinLook { fade, ..Default::default() }, None, [None; 2], None, level) };
                             }
                         }
                     }
@@ -2128,9 +2128,9 @@ impl ActorSet {
                         let mut palette = [0.0; 32 * 12];
                         let palette = &mut palette[..rig.palette.len() * 12];
                         weapon_palette(palette, motion, time);
-                        self.stats.triangles += unsafe { draw_model(r, &self.programs, rig, palette, viewproj, &hand, camera, light, None, level) };
+                        self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, rig, palette, viewproj, &hand, camera, light, None, &SkinLook { fade, ..Default::default() }, None, [None; 2], None, level) };
                     } else {
-                        self.stats.triangles += unsafe { draw_model(r, &self.programs, &hm, &ONE_BONE, viewproj, &hand, camera, light, None, level) };
+                        self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &hm, &ONE_BONE, viewproj, &hand, camera, light, None, &SkinLook { fade, ..Default::default() }, None, [None; 2], None, level) };
                     }
                 }
             }

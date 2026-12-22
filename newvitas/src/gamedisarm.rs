@@ -21,6 +21,10 @@ use fnv_sim::FormId;
 /// out (`gamecombat::rules_hit_inner` cannot reach the world's lists).
 static DISARMS: std::sync::Mutex<Vec<(u32, &'static str)>> = std::sync::Mutex::new(Vec::new());
 
+pub fn forget() {
+    DISARMS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
 /// Called on a hit that crippled limb `code` of `target`: an arm of an actor other than
 /// the player disarms it.
 pub fn note_cripple(target: FormId, code: u16) {

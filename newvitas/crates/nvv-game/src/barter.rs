@@ -87,6 +87,8 @@ pub struct Ware {
     /// The price of one, rounded ([`round_price`]).
     pub price: f32,
     pub tab: usize,
+    /// One of them is worn or held.
+    pub worn: bool,
 }
 
 /// A row as a half shows it: the ware (its count the shown one) and whether it is an
@@ -117,7 +119,7 @@ impl BarterView {
         let mut rows: Vec<TradeRow> = offers
             .iter()
             .filter(|o| o.from_player != mine_from_player)
-            .filter_map(|o| self.ware(o.id, o.lot, o.from_player).map(|w| TradeRow { ware: Ware { count: o.count, ..w.clone() }, offered: true }))
+            .filter_map(|o| self.ware(o.id, o.lot, o.from_player).map(|w| TradeRow { ware: Ware { count: o.count, worn: false, ..w.clone() }, offered: true }))
             .collect();
         let own = if mine_from_player { &self.player } else { &self.merchant };
         for w in own {
@@ -155,7 +157,7 @@ mod tests {
     use super::*;
 
     fn view() -> BarterView {
-        let w = |id, name: &str, count, price| Ware { id, lot: Lot::default(), name: name.into(), count, price, tab: 3 };
+        let w = |id, name: &str, count, price| Ware { id, lot: Lot::default(), name: name.into(), count, price, tab: 3, worn: false };
         BarterView { merchant: vec![w(1, "Gold Bar", 1, 9492.0), w(2, "Jet", 4, 18.0)], player: vec![w(3, "Tin Can", 10, 1.0)], merchant_caps: 800, player_caps: 100 }
     }
 
@@ -208,7 +210,7 @@ mod tests {
         assert_eq!(value_at(18.0, None, rule), 18.0);
         let worn = Lot { condition: 0.5, mods: 0 };
         let mut v = view();
-        let w = |lot, price| Ware { id: 9, lot, name: "10mm Pistol".into(), count: 1, price, tab: 0 };
+        let w = |lot, price| Ware { id: 9, lot, name: "10mm Pistol".into(), count: 1, price, tab: 0, worn: false };
         v.player = vec![w(Lot::default(), 337.0), w(worn, 119.0)];
         let mut offers = Vec::new();
         offer(&mut offers, (9, worn), true, 1);

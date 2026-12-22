@@ -31,15 +31,43 @@ pub fn activate(g: &mut Game, target: FormId) -> Result<serde_json::Value, Strin
     Ok(result)
 }
 
+/// `item` reached the player outside a script (a body, a container, a pocket, a trade, a
+/// workbench): its own OnAdd block runs, once for the lot [NVForever nvf-play script.rs
+/// `observe_inventory`]. The Platinum Chip taken from Benny's body moves the story on by it.
+pub fn gained(g: &mut Game, item: FormId) -> bool {
+    g.item_event(FormId::PLAYER_REF, item, fnv_game::game::event::ON_ADD, Some(fnv_script::vm::Value::Ref(FormId::PLAYER_REF.0)))
+}
+
+/// The player dropped `item` into the world: its OnDrop block [the same].
+pub fn dropped(g: &mut Game, item: FormId) -> bool {
+    g.item_event(FormId::PLAYER_REF, item, fnv_game::game::event::ON_DROP, Some(fnv_script::vm::Value::Ref(FormId::PLAYER_REF.0)))
+}
+
+/// `count` of `item` go from `from` to `to`; what the player wore of them comes off first
+/// (its OnUnequip, its effects) [NVForever nvf-play script.rs `observe_inventory`].
+pub fn hand_over(g: &mut Game, from: FormId, to: FormId, item: FormId, count: i32, at: fnv_sim::inventory::Pick) -> i32 {
+    let me = FormId::PLAYER_REF;
+    let off = from == me && g.world.inventory_mut(me).is_ok_and(|i| i.take_would_unequip(item, count, at));
+    let moved = g.world.transfer_at(from, to, item, count, at).unwrap_or(0);
+    if off && moved > 0 {
+        g.item_event(me, item, fnv_game::game::event::ON_UNEQUIP, Some(fnv_script::vm::Value::Ref(me.0)));
+        g.sync_actor_effects(me);
+    }
+    moved
+}
+
 /// Moves `count` of the units of `item` that `at` names from `from` to `to`; they keep their condition, mods and owner.
 pub fn loot_move_at(g: &mut Game, from: FormId, to: FormId, item: FormId, count: i32, at: fnv_sim::inventory::Pick) -> i32 {
-    let moved = g.world.transfer_at(from, to, item, count, at).unwrap_or(0);
+    let moved = hand_over(g, from, to, item, count, at);
     if moved <= 0 {
         return 0;
     }
     // Corpse inventories do not inherit the cell's ownership. Pickpocketing has its own hook.
     if to == FormId::PLAYER_REF && !g.world.placed.get(from).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE")) {
         g.player_stole(None, Some(from), item, moved);
+    }
+    if to == FormId::PLAYER_REF {
+        gained(g, item);
     }
     moved
 }
@@ -132,3 +160,7 @@ impl Reputation {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/gamecrime.rs"]
+mod tests;

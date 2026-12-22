@@ -48,11 +48,52 @@ mod streaming_tests {
                 bin: PathBuf::new(), index: HashMap::new(), teleports: HashMap::new(),
                 positions: HashMap::new(), locks: Vec::new(), disabled: Vec::new(),
             }),
-            area: None, pending: None, ready: None, nav: NavGraph::default(),
+            area: None, pending: None, ready: None, nav: NavGraph::default(), away: None,
             route: BTreeSet::new(), wanted_route: BTreeSet::new(),
             linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: Vec::new(), viewer: None, level_check: 0.0,
             ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default(),
         }
+    }
+
+    /// Every actor with a way home (Rex's and Lily's "GoingHome" packages) is there once the
+    /// walk's time is over, not before it, and not in front of the player.
+    #[test]
+    #[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
+    fn one_sent_home_gets_there_out_of_sight() {
+        let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
+        type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
+        let s: State = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        let s: &'static State = Box::leak(Box::new(s));
+        let mut g = fnv_game::Game::new(&s.2, fnv_sim::World::new(&s.0, &s.1, Default::default()), Default::default());
+        g.new_game();
+        let mut seen = 0;
+        for name in ["RexREF", "LilyREF"] {
+            let r = s.1.by_edid(name).unwrap();
+            g.world.set_enabled(r, true).unwrap();
+            let base = g.world.peek(r).unwrap().base;
+            let home = s.2.actors[&base].packages.iter().copied().find(|p| g.data.name(*p).contains("GoingHome") && leads_to(&g, r, p).is_some());
+            let Some(home) = home else { continue };
+            let to = leads_to(&g, r, &home).unwrap();
+            let start = g.world.placed.world_cell_at(FormId(0x000D_A726), [-68000.0, 3000.0, 8400.0]);
+            g.set_actor_place(r, start, [-68000.0, 3000.0, 8400.0], 0.0).unwrap();
+            let e = g.extra.entry(r).or_default();
+            (e.current_package, e.package_goal_met) = (Some(home), false);
+            let mut ai = idle();
+            ai.viewer = Some((nvv_cooked::interiors::Place::Interior(1), [0.0; 3]));
+            ai.sent_off(&g, &[r], &[]);
+            assert!(ai.away.as_ref().unwrap().contains_key(&r), "{name}: present {}, with the player {}, from {:?} to {to:?}", g.present(r), g.is_teammate(r), fnv_ai::goal::place_of_ref(&g, r));
+            assert!(!ai.arrivals(&mut g).contains(&r), "{name} is home at once");
+            g.world.advance_hours(24.0).unwrap();
+            // Not where the player looks on.
+            ai.viewer = Some((match to.space { Space::Interior(c) => nvv_cooked::interiors::Place::Interior(c), Space::World(w) => nvv_cooked::interiors::Place::Exterior(w) }, to.pos));
+            assert!(!ai.arrivals(&mut g).contains(&r));
+            ai.viewer = Some((nvv_cooked::interiors::Place::Interior(1), [0.0; 3]));
+            let (due, now) = (ai.away.as_ref().unwrap().get(&r).map(|a| a.due), g.world.calendar().unwrap().days_passed);
+            assert!(ai.arrivals(&mut g).contains(&r), "{name}: due {due:?}, now {now}, to {to:?}");
+            assert_eq!(fnv_ai::goal::place_of_ref(&g, r).unwrap().pos, to.pos);
+            seen += 1;
+        }
+        assert!(seen > 0, "neither has a way home");
     }
 
     #[test]
@@ -252,6 +293,44 @@ impl fnv_ai::Mover for Standing<'_> {
     }
 }
 
+/// Within this of its package's place an actor is about it already.
+const ABOUT: f32 = 4096.0;
+
+/// One on its way out of the player's surroundings: where to, and when it is there (days
+/// of the game's calendar).
+struct Away {
+    to: fnv_nav::Place,
+    due: f64,
+}
+
+/// The days a walk from `from` to `to` takes: 86.8 units a second at TimeScale 30, the way
+/// a third longer than the straight line; an hour between places with no line between them.
+fn walk_days(from: &fnv_nav::Place, to: &fnv_nav::Place) -> f64 {
+    if from.space != to.space {
+        return 1.0 / 24.0;
+    }
+    f64::from(fnv_ai::goal::dist(from.pos, to.pos)) * 1.33 / 86.8 * 30.0 / 86400.0
+}
+
+/// The fixed place `actor`'s Travel package `package` ends at.
+fn travels_to(g: &fnv_game::Game<'static>, actor: FormId, package: &FormId) -> Option<fnv_nav::Place> {
+    g.package_def(package).filter(|d| d.ty == PackageType::Travel)?;
+    leads_to(g, actor, package)
+}
+
+/// The fixed place `actor`'s package `package` is about, whatever is done there; not
+/// beside somebody.
+fn leads_to(g: &fnv_game::Game<'static>, actor: FormId, package: &FormId) -> Option<fnv_nav::Place> {
+    let def = g.package_def(package)?;
+    let dest = match def.location.map(|l| l.kind) {
+        Some(LocationKind::NearReference(r)) => r,
+        Some(LocationKind::NearLinked) => g.world.placed.get(actor).and_then(|r| r.linked),
+        _ => None,
+    };
+    let someone = |r: FormId| r == FormId::PLAYER_REF || g.world.placed.get(r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
+    dest.filter(|&r| !someone(r)).and_then(|r| fnv_ai::goal::place_of_ref(g, r))
+}
+
 pub struct GameAi {
     pieces: std::sync::Arc<Pieces>,
     pub area: Option<Area>,
@@ -261,6 +340,8 @@ pub struct GameAi {
     /// An assembled graph waiting to go in use.
     ready: Option<(NavRequest, (NavGraph, usize, f32))>,
     nav: NavGraph,
+    /// Those let go on their way somewhere ([`GameAi::sent_off`]); none looked for yet.
+    away: Option<HashMap<FormId, Away>>,
     route: BTreeSet<Key>,
     wanted_route: BTreeSet<Key>,
     /// The places behind the area's doors (piece keys, [`Pieces::linked`]).
@@ -358,7 +439,7 @@ impl GameAi {
             locks,
             disabled,
         };
-        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), route: BTreeSet::new(), wanted_route: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default() })
+        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), away: None, route: BTreeSet::new(), wanted_route: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default() })
     }
 
     /// The graph's doors as the game has them now: a lock a script or a pick changed or one
@@ -575,6 +656,7 @@ impl GameAi {
             .map(|(r, ..)| *r)
             .collect();
         let gone: Vec<FormId> = self.ai.agents.keys().filter(|a| !here.contains(&a.0)).copied().collect();
+        self.sent_off(g, &gone, &here);
         for a in &gone {
             self.ai.agents.remove(a);
         }
@@ -649,6 +731,64 @@ impl GameAi {
         ))
     }
 
+    /// Those out of the player's surroundings with a way still to go (one sent home, a
+    /// messenger): they are at its end once a walk there would have taken them. The
+    /// original's low process walks them on [observed by NVForever, fnv-ai process.rs: a
+    /// walk's pace, 86.8 units a second at TimeScale 30]; here nobody is walked without the
+    /// navmesh under him, so only the end of the way is kept.
+    fn sent_off(&mut self, g: &fnv_game::Game<'static>, gone: &[FormId], here: &[u32]) {
+        let Ok(now) = g.world.calendar().map(|c| f64::from(c.days_passed)) else { return };
+        // A saved game says who was under way, not since when.
+        let first = self.away.is_none();
+        let away = self.away.get_or_insert_with(HashMap::new);
+        away.retain(|a, _| !here.contains(&a.0));
+        let all: Vec<FormId> = if first { g.extra.keys().copied().filter(|a| *a != FormId::PLAYER_REF && !here.contains(&a.0)).collect() } else { gone.to_vec() };
+        for a in all {
+            let Some(extra) = g.extra.get(&a).filter(|e| !e.dead && !e.package_goal_met) else { continue };
+            if !g.present(a) || g.is_teammate(a) {
+                continue;
+            }
+            let Some(package) = extra.current_package else { continue };
+            let Some(to) = leads_to(g, a, &package) else { continue };
+            let Some(from) = fnv_ai::goal::place_of_ref(g, a) else { continue };
+            // One about his place already, no traveller, stays where he is.
+            if from.space == to.space && fnv_ai::goal::dist(from.pos, to.pos) < ABOUT && travels_to(g, a, &package).is_none() {
+                continue;
+            }
+            away.insert(a, Away { to, due: now + walk_days(&from, &to) });
+        }
+    }
+
+    /// Those of [`GameAi::sent_off`] now at the end of their way, out of the player's sight:
+    /// put there in the game.
+    pub fn arrivals(&mut self, g: &mut fnv_game::Game<'static>) -> Vec<FormId> {
+        let Some(away) = self.away.as_mut().filter(|a| !a.is_empty()) else { return Vec::new() };
+        let Ok(now) = g.world.calendar().map(|c| f64::from(c.days_passed)) else { return Vec::new() };
+        let Some((place, eye)) = self.viewer else { return Vec::new() };
+        let unseen = |p: &fnv_nav::Place| match (place, p.space) {
+            (nvv_cooked::interiors::Place::Interior(c), Space::Interior(d)) => c != d,
+            (nvv_cooked::interiors::Place::Exterior(w), Space::World(v)) => w != v || fnv_ai::goal::dist(p.pos, eye) > UNSEEN,
+            _ => true,
+        };
+        let due: Vec<(FormId, fnv_nav::Place)> = away.iter().filter(|(_, a)| a.due <= now && unseen(&a.to)).map(|(r, a)| (*r, a.to)).collect();
+        let mut put = Vec::new();
+        for (r, to) in due {
+            away.remove(&r);
+            // Dead, gone or taken along meanwhile, or somewhere the player has it walking.
+            if g.is_dead(r) || !g.present(r) || g.is_teammate(r) || self.ai.agents.contains_key(&r) {
+                continue;
+            }
+            let cell = match to.space {
+                Space::Interior(c) => Some(FormId(c)),
+                Space::World(w) => g.world.placed.world_cell_at(FormId(w), to.pos),
+            };
+            if cell.is_some() && g.set_actor_place(r, cell, to.pos, 0.0).is_ok() {
+                put.push(r);
+            }
+        }
+        put
+    }
+
     /// Extend the graph towards fixed travel markers just outside the loaded grid.
     /// A missing piece would otherwise make the rules block the package for an hour.
     fn plan_travel(&mut self, g: &fnv_game::Game<'static>) {
@@ -667,13 +807,7 @@ impl GameAi {
             // Include packages left blocked by an older save with the smaller graph.
             let current = extra.current_package.filter(|_| !extra.package_goal_met);
             for package in current.iter().chain(extra.package_blocked.keys()) {
-                let Some(def) = g.package_def(package).filter(|d| d.ty == PackageType::Travel) else { continue };
-                let dest = match def.location.map(|l| l.kind) {
-                    Some(LocationKind::NearReference(r)) => r,
-                    Some(LocationKind::NearLinked) => g.world.placed.get(id).and_then(|r| r.linked),
-                    _ => None,
-                };
-                let Some(to) = dest.and_then(|r| fnv_ai::goal::place_of_ref(g, r)).filter(|p| p.space == space) else { continue };
+                let Some(to) = travels_to(g, id, package).filter(|p| p.space == space) else { continue };
                 let (tx, ty) = cell_of(to.pos);
                 let goal = (world, tx, ty, 0);
                 if in_grid(tx, ty) || self.wanted_route.contains(&goal) || !self.pieces.index.contains_key(&goal) {

@@ -101,6 +101,9 @@ impl Ime {
     /// None (logged) when the system refuses it.
     #[cfg(target_os = "vita")]
     pub fn open(title: &str, initial: &str, max: usize) -> Option<Ime> {
+        if crate::gameos::on() {
+            return None;
+        }
         let max = max.clamp(1, MAX);
         let title = utf16(title, 127);
         let mut initial = utf16(initial, max);

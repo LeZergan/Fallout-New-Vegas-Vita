@@ -122,6 +122,13 @@ pub struct RepairService {
     pub msg: String,
 }
 
+impl RepairService {
+    /// What mending everything listed costs.
+    pub fn total(&self) -> u32 {
+        self.rows.iter().filter_map(|r| r.quote.map(|q| q.1 * r.count.max(1) as u32)).sum()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ServiceRow {
     pub item: u32,
@@ -177,8 +184,10 @@ impl GameLayer {
                 _ => continue,
             };
             let condition = extra.condition_or_whole();
-            // An armour's own DT is not read here: a piece with health is listed.
-            if n <= 0 || !vendor_lists(gear, it.health, Some(1.0), condition) {
+            // Clothes with neither threshold nor resistance are not (RepairServicesMenu::
+            // FilterFunc @fnv 0x007b7b40, interface/menus/repairservicesmenu.cpp).
+            let guard = crate::gamecombat::data().map_or(Some(1.0), |d| d.forms.armor.get(&id).map(|a| a.dt.max(a.dr_raw as f32)));
+            if n <= 0 || !vendor_lists(gear, it.health, guard, condition) {
                 continue;
             }
             let quote = match vendor_quote(&settings, it.value.unwrap_or(0), condition, svc.skill) {
@@ -221,6 +230,36 @@ impl GameLayer {
         self.repair_service_rows(svc);
     }
 
+    /// The vendor mends all it can for the lot's price (RepairServicesMenu::DoClick @fnv
+    /// 0x007b7d80, button 14); refused when the player is short of it.
+    pub fn repair_service_all(&mut self, svc: &mut RepairService) -> bool {
+        let total = svc.total();
+        if total == 0 {
+            return false;
+        }
+        if self.service_caps() < total {
+            svc.msg = "You don't have enough caps.".into();
+            return false;
+        }
+        let Some(g) = self.game_mut() else { return false };
+        let _ = g.world.remove_item(FormId::PLAYER_REF, fnv_game::repair::CAPS, total as i32);
+        let _ = g.world.add_item(FormId(svc.vendor), fnv_game::repair::CAPS, total as i32);
+        let mut mended = 0;
+        if let Ok(inv) = g.world.inventory_mut(FormId::PLAYER_REF) {
+            for r in &svc.rows {
+                if let Some((to, _)) = r.quote {
+                    for _ in 0..r.count {
+                        mended += inv.set_condition_one(FormId(r.item), r.extra, to) as i32;
+                    }
+                }
+            }
+        }
+        crate::info!("Repair service: all, {mended} things for {total} caps ({})", svc.vendor_name);
+        self.repair_service_rows(svc);
+        svc.msg = format!("{{Cost: %d caps|{total}}}");
+        true
+    }
+
     /// The service screen closes: the menu is let go.
     pub fn repair_service_close(&mut self) {
         if let Some(g) = self.game_mut() {
@@ -236,5 +275,5 @@ pub fn draw_service(ui: &mut nvv_render::ui::Ui, svc: &RepairService, caps: u32,
     use nvv_game::menus::{draw_repair_service, RepairRow};
     let rows: Vec<RepairRow> = svc.rows.iter().map(|r| RepairRow { name: if r.count > 1 { format!("{} ({})", r.name, r.count) } else { r.name.clone() }, condition: r.condition, quote: r.quote }).collect();
     let skill = format!("{}: {} {:.0}", svc.vendor_name, ui.own("Repair Skill"), svc.skill);
-    draw_repair_service(ui, &rows, svc.sel, &skill, caps, icon, &svc.msg);
+    draw_repair_service(ui, &rows, svc.sel, &skill, caps, svc.total(), icon, &svc.msg);
 }

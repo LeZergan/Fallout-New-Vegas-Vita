@@ -1,8 +1,6 @@
 //! Exercise the Vita's crime hooks on a cooked snapshot without modifying it.
 
-#[path = "../../../src/gamecrime.rs"]
-mod gamecrime;
-
+use crate::gamecrime;
 use fnv_game::crime::{faction_flags, Kind, Note};
 use fnv_game::detection::{Band, Settings, Situation};
 use fnv_game::functions::{actor_value, reputation_hide, reputation_real, reputation_store};
@@ -66,6 +64,13 @@ fn ownership_witnesses_and_actual_reputation_changes() {
     assert_eq!(worn, [0.25]);
     assert_eq!(game.world.item_count(body, pistol).unwrap(), 1);
 
+    // What is in the hand can be put away: it comes out of the hand first.
+    let at = fnv_sim::Pick::row(Some(0.25), 0);
+    game.world.equip_at(player, pistol, at).unwrap();
+    assert_eq!(gamecrime::hand_over(&mut game, player, chest, pistol, 1, at), 1);
+    assert!(!game.world.inventory_mut(player).unwrap().equipped().contains(&pistol));
+    assert!(game.world.inventory_mut(chest).unwrap().groups().all(|g| !g.1.equipped));
+
     game.world.lock(chest, Some(0)).unwrap();
     let level = fnv_game::lockpick::Level::of(0);
     gamecrime::lock_opened(&mut game, chest, level, false);
@@ -95,4 +100,49 @@ fn ownership_witnesses_and_actual_reputation_changes() {
     assert_eq!(karma(&mut loaded), start_karma + theft * 3.0);
     assert_eq!(reputation_real(&loaded, rep), [0.0, 1.0]);
     gamecrime::Reputation::new(&loaded).changes(&loaded, |_, _, _| panic!("loading produced a reputation notice"));
+}
+
+/// The Platinum Chip taken from Benny's body (its OnAdd: `setstage VMQTops 80`, and Vulpes
+/// comes to the Strip), as with every scripted item from a body or a container.
+#[test]
+#[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
+fn a_cloak_spell_hides_its_target() {
+    let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
+    type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
+    let s: State = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let s: &'static State = Box::leak(Box::new(s));
+    let mut g = fnv_game::Game::new(&s.2, fnv_sim::World::new(&s.0, &s.1, Default::default()), Default::default());
+    g.new_game();
+    let boone = s.1.by_edid("CraigBooneREF").unwrap();
+    // Abilities work on those about the player only.
+    g.run_console_line("player.moveto CraigBooneREF", Default::default()).unwrap();
+    let mut chameleon = |line: &str| {
+        g.run_console_line(line, Default::default()).unwrap();
+        (0..10).for_each(|_| { g.tick(); });
+        let cell = g.cell_of(boone).unwrap();
+        g.loaded_cells.insert(cell);
+        g.actor_value_now(boone, fnv_game::detection::CHAMELEON)
+    };
+    // How every nightkin, Lily and the nightstalkers hide (CrNightkinSCRIPT).
+    assert_eq!(chameleon("CraigBooneREF.addspell StealthBoyInvisibilitySpell"), 95.0);
+    assert_eq!(chameleon("CraigBooneREF.removespell StealthBoyInvisibilitySpell"), 0.0);
+    chameleon("CraigBooneREF.additem StealthBoy 1");
+    assert_eq!(chameleon("CraigBooneREF.equipitem StealthBoy"), 75.0);
+}
+
+#[test]
+#[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
+fn the_chip_taken_from_benny_moves_the_story() {
+    let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
+    let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
+        fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let mut game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+    game.new_game();
+    let form = |e: &str| forms.by_edid(e).unwrap_or_else(|| panic!("{e}"));
+    let named = |e: &str| refs.by_edid(e).unwrap_or_else(|| panic!("{e}"));
+    let (benny, vulpes, chip) = (named("BennyREF"), named("VVulpesIncultaStripRef"), form("VPlatinumChip"));
+    assert!(!game.present(vulpes));
+    game.world.add_item(benny, chip, 1).unwrap();
+    assert_eq!(gamecrime::loot_move_at(&mut game, benny, FormId::PLAYER_REF, chip, 1, fnv_sim::Pick::ANY), 1);
+    assert!(game.present(vulpes), "the chip's OnAdd did not run");
 }
