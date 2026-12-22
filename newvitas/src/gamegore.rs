@@ -66,6 +66,12 @@ impl GameLayer {
         nvv_game::pick::Shape::placed(pos, rot, placed.and_then(|p| p.scale).unwrap_or(1.0), *g.data.object_bounds.get(&base)?)
     }
 
+    /// Whether the limb condition `av` (a body part's actor value) of `r` is at or below 0.
+    pub fn part_crippled(&mut self, r: u32, av: Option<&str>) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        av.and_then(fnv_game::combat::limb_condition).is_some_and(|c| g.actor_value_now(FormId(r), c) <= 0.0)
+    }
+
     /// The parts of `r` that are gone (location, exploded).
     pub fn limbs_gone(&self, r: u32) -> Vec<(i32, bool)> {
         let GameLayer::Running(g, ..) = self else { return Vec::new() };

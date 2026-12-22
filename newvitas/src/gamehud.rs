@@ -7,6 +7,36 @@ use fnv_game::quest_targets::{DoorGraph, Place as QuestPlace};
 use fnv_sim::FormId;
 
 impl GameLayer {
+    /// The quest the game made active since `seen` (ForceActiveQuest, a completed quest's
+    /// Next Quest), by name [NVForever pipboy/data.rs, `UiRequests::active_quest`].
+    pub fn forced_quest(&self, seen: &mut u64) -> Option<String> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        if std::mem::replace(seen, g.ui.active_quest_count) == g.ui.active_quest_count {
+            return None;
+        }
+        g.data.quests.get(&g.ui.active_quest?)?.name.clone().filter(|n| !n.trim().is_empty())
+    }
+
+    /// The player's own pick on the Pip-Boy, for the scripts that ask (GetActiveQuest).
+    pub fn picked_quest(&mut self, name: &str) {
+        let GameLayer::Running(g, ..) = self else { return };
+        let id = g.quests.iter().filter(|(_, st)| st.running && !st.completed).map(|(id, _)| *id).find(|id| g.data.quests.get(id).and_then(|q| q.name.as_deref()) == Some(name));
+        if id.is_some() {
+            g.ui.active_quest = id;
+        }
+    }
+
+    /// The player's own map marker as the game holds it: its worldspace and place there.
+    pub fn custom_marker(&self) -> Option<(u32, glam::Vec3)> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        g.custom_map_marker().map(|(w, p)| (w.0, glam::Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)))
+    }
+
+    pub fn set_custom_marker(&mut self, at: Option<(u32, glam::Vec3)>) {
+        let GameLayer::Running(g, ..) = self else { return };
+        g.other.jg8.custom_marker = at.map(|(w, p)| (FormId(w), [f64::from(p.x), f64::from(p.y), f64::from(p.z)]));
+    }
+
     /// The active quest's marked targets, as world positions in the player's place
     /// (`interior`, else the Mojave): a target here where it is, one elsewhere at the first
     /// door of the shortest way to it. The active quest is the Pip-Boy's (the first running

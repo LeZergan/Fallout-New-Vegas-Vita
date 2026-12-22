@@ -7,7 +7,7 @@ use crate::{weapon, Out};
 use fnv_esm::LoadOrder;
 use fnv_sim::{FormId, FormStore};
 use fnv_world::WorldIndex;
-use nvv_cooked::loose::{kind, Bodies, Loose};
+use nvv_cooked::loose::{kind, Bodies, ItemLook, Loose};
 use std::collections::{HashMap, HashSet};
 
 /// The model path a base form is drawn with in the world (`MODL`; an armour's `MOD2`, its
@@ -123,7 +123,28 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
         disabled += hidden as usize;
         fixed_n += fixed as usize;
     }
+    // Every item the player can carry, as it lies once dropped: many lie nowhere at the start.
+    let mut bases: Vec<FormId> = forms.bases.keys().copied().filter(|&b| forms.item(b).is_some_and(|i| !i.non_playable)).collect();
+    bases.sort();
+    let mut looks = String::new();
+    let mut unseen = 0;
+    for base in bases {
+        let Some(modl) = forms.sig(base).and_then(|sig| model_path(lo, base.0, sig)) else { continue };
+        let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
+        if path.ends_with(".spt") || nvv_cook::is_marker_model(&path) {
+            continue;
+        }
+        let (_, mass) = *counted.entry(path.clone()).or_insert_with(|| bodies(out, &path));
+        let Some((model, min, max)) = cooked.entry(path).or_insert_with(|| weapon::model_with_bounds(out, &modl, weapon::Glow::None).ok()).clone() else {
+            unseen += 1;
+            continue;
+        };
+        looks += &ItemLook { base: base.0, model, mass, centre: std::array::from_fn(|k| (min[k] + max[k]) * 0.5), half: std::array::from_fn(|k| ((max[k] - min[k]) * 0.5).max(0.5)) }.line();
+        looks.push('\n');
+    }
     std::fs::create_dir_all(out.dir.join(nvv_cooked::actors::ACTOR_DIR)).expect("actors dir");
+    std::fs::write(out.dir.join(nvv_cooked::actors::ACTOR_DIR).join(ItemLook::FILE), &looks).expect("item_looks.txt");
+    println!("item looks: {} items the player can carry and drop, {unseen} without a usable model", looks.lines().count());
     std::fs::write(out.dir.join(nvv_cooked::actors::ACTOR_DIR).join("loose.txt"), &text).expect("loose.txt");
     format!(
         "loose: {} objects ({items} taken with Activate, {held} that can be held, {fixed_n} shown and hidden by the game, {disabled} hidden at the start), {} models, {no_model} without a usable model",

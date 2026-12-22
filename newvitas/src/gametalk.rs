@@ -470,7 +470,10 @@ impl GameLayer {
             .map(|ch| {
                 let mut text = g.shown_choice_text(ch);
                 if let Some(x) = &ch.challenge {
-                    let skill = g.data.name(x.form);
+                    // The skill's or the perk's shown name, the Editor ID only without one
+                    // [NVForever dialogue.rs `challenge_name`].
+                    let shown = g.data.actor_value_infos.get(&x.form).map(|a| a.name.clone()).or_else(|| g.data.perks.get(&x.form).map(|p| p.name.clone())).filter(|n| !n.is_empty());
+                    let skill = shown.unwrap_or_else(|| g.data.name(x.form));
                     let skill = skill.strip_prefix("AV").filter(|s| s.starts_with(|c: char| c.is_ascii_uppercase())).unwrap_or(&skill).to_string();
                     match (x.needed, x.have) {
                         (Some(n), Some(h)) => text = format!("[{skill} {h:.0}/{n:.0}] {text}"),

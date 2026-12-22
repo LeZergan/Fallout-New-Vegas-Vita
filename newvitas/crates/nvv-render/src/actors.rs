@@ -478,6 +478,8 @@ pub struct ActorSet {
     pub states: Vec<ActorState>,
     skeletons: HashMap<String, Option<Rc<SkelRt>>>,
     rigs: RigReads,
+    /// Skeletons asked for and not in memory, for the workers to read ([`Self::skeleton`]).
+    rigs_wanted: Vec<String>,
     models: HashMap<String, Option<Rc<ModelRt>>>,
     anims: HashMap<String, Option<Rc<AnimRt>>>,
     programs: [(glow::Program, Uniforms); 2],
@@ -773,7 +775,7 @@ impl ActorSet {
             clip_tx,
             clip_rx,
             clips_pending: Default::default(),
-            rigs: RigReads::new(),
+            rigs: RigReads::new(), rigs_wanted: Vec::new(),
             upload_ms_max: 0.0,
         }))
     }
@@ -842,7 +844,7 @@ impl ActorSet {
             clip_tx,
             clip_rx,
             clips_pending: Default::default(),
-            rigs: RigReads::new(),
+            rigs: RigReads::new(), rigs_wanted: Vec::new(),
             upload_ms_max: 0.0,
         })
     }
@@ -852,7 +854,7 @@ impl ActorSet {
     pub fn preload(&mut self, r: &mut Renderer) {
         for i in 0..self.placed.len() {
             let p = self.placed[i].clone();
-            let _ = self.skeleton(&p.skeleton);
+            let _ = self.skeleton_now(&p.skeleton);
             let _ = self.model(r, &p.model, &|_| {});
             if let Some(a) = p.anim.as_deref() {
                 let _ = self.anim(a);
@@ -893,7 +895,7 @@ impl ActorSet {
 
     pub fn set_stored_pose(&mut self, i: usize, at: Vec3, angles: [f32; 3], scale: f32, bodies: &[([f32; 3], [f32; 3], String)]) -> bool {
         let Some(p) = self.placed.get(i).cloned() else { return false };
-        let Some(sk) = self.skeleton(&p.skeleton) else { return false };
+        let Some(sk) = self.skeleton_now(&p.skeleton) else { return false };
         let find = |n: &str| sk.names.iter().position(|m| m.eq_ignore_ascii_case(n));
         let Some((first, rest)) = bodies.split_first() else { return false };
         let Some(root) = find(&first.2) else { return false };
@@ -934,7 +936,25 @@ impl ActorSet {
         None
     }
 
+    /// The skeleton `name` when it is in memory. In the streamed world one that is not is
+    /// asked of a worker by the next draw, and what wanted it (a shadow, a hit's bones) does
+    /// without this frame: read here, one held the frame for 340 to 920 ms while cells were
+    /// streaming in (runs 29 to 33 on the Vita, 2026-12-22).
     fn skeleton(&mut self, name: &str) -> Option<Rc<SkelRt>> {
+        if let Some(s) = self.skeletons.get(name) {
+            return s.clone();
+        }
+        if self.sync {
+            return self.skeleton_now(name);
+        }
+        if !self.rigs_wanted.iter().any(|n| n == name) {
+            self.rigs_wanted.push(name.to_string());
+        }
+        None
+    }
+
+    /// As [`Self::skeleton`], read on this thread when it is not in memory.
+    fn skeleton_now(&mut self, name: &str) -> Option<Rc<SkelRt>> {
         if let Some(s) = self.skeletons.get(name) {
             return s.clone();
         }
@@ -962,7 +982,7 @@ impl ActorSet {
 
     pub fn set_bone_rest_from_clip(&mut self, actor: usize, bone_name: &str, clip_name: Option<&str>) {
         let Some(skel_name) = self.placed.get(actor).map(|p| p.skeleton.clone()) else { return };
-        let _ = self.skeleton(&skel_name);
+        let _ = self.skeleton_now(&skel_name);
         let anim = clip_name.and_then(|c| self.anim(c));
         let Some(Some(rc)) = self.skeletons.get_mut(&skel_name) else { return };
         let sk = Rc::make_mut(rc);
@@ -1846,6 +1866,12 @@ impl ActorSet {
         }
         mark(0, &mut t);
         self.collect(r);
+        // The skeletons something asked for since the last draw.
+        let mut wanted = std::mem::take(&mut self.rigs_wanted);
+        wanted.retain(|n| !self.skeletons.contains_key(n));
+        for n in &wanted {
+            self.rigs.request_up_to(&self.dir, n, spawn, 4);
+        }
         mark(1, &mut t);
         self.stats.drawn = 0;
         self.stats.triangles = 0;

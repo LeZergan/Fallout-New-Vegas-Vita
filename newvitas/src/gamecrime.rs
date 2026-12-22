@@ -26,13 +26,10 @@ pub fn activate(g: &mut Game, target: FormId) -> Result<serde_json::Value, Strin
     Ok(result)
 }
 
-pub fn loot_move(g: &mut Game, from: FormId, to: FormId, item: FormId, count: i32) -> i32 {
-    let moved = g.world.remove_item(from, item, count.max(0)).unwrap_or(0);
+/// Moves `count` of the units of `item` that `at` names from `from` to `to`; they keep their condition, mods and owner.
+pub fn loot_move_at(g: &mut Game, from: FormId, to: FormId, item: FormId, count: i32, at: fnv_sim::inventory::Pick) -> i32 {
+    let moved = g.world.transfer_at(from, to, item, count, at).unwrap_or(0);
     if moved <= 0 {
-        return 0;
-    }
-    if g.world.add_item(to, item, moved).is_err() {
-        let _ = g.world.add_item(from, item, moved);
         return 0;
     }
     // Corpse inventories do not inherit the cell's ownership. Pickpocketing has its own hook.

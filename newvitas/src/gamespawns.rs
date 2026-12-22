@@ -75,6 +75,26 @@ impl GameLayer {
         out
     }
 
+    /// The items the game made that lie in the world now (dropped, disarmed, placed by a
+    /// script; those a save brought back too), but the things of `bases` drawn otherwise.
+    pub fn created_items(&mut self, bases: &std::collections::HashMap<u32, (String, f32)>) -> Vec<(crate::gamedisarm::Dropped, Place)> {
+        let Some(g) = self.game_mut() else { return Vec::new() };
+        let mut out = Vec::new();
+        for (id, s) in g.world.created() {
+            if s.deleted() || !s.enabled() || bases.contains_key(&s.base.0) || g.world.forms.item(s.base).is_none() {
+                continue;
+            }
+            let Some(c) = s.cell else { continue };
+            let place = match g.world.placed.world_of(c) {
+                Some(w) => Place::Exterior(w.0),
+                None => Place::Interior(c.0),
+            };
+            let name = g.world.forms.get(s.base).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "-".into());
+            out.push((crate::gamedisarm::Dropped { reference: id.0, base: s.base.0, pos: s.pos, rot: s.rot, name }, place));
+        }
+        out
+    }
+
     /// The actors the game's scripts created that are in the world now (not deleted,
     /// enabled, not culled), where they are.
     pub fn created_actors(&mut self) -> Vec<Born> {

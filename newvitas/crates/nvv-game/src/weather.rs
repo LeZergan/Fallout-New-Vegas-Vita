@@ -127,12 +127,14 @@ pub struct Weather {
     rolled_for: Option<(Option<u32>, Vec<u32>)>,
     /// A script's weather and whether it holds against the climate.
     scripted: Option<(u32, bool)>,
+    /// The weather is a loaded save's: it stays while the lists allow it.
+    resumed: bool,
     rng: u32,
 }
 
 impl Weather {
     pub fn new(regions: Vec<Region>, seed: u32) -> Weather {
-        Weather { regions, current: 0, previous: None, fade: 1.0, rolled_for: None, scripted: None, rng: seed | 1 }
+        Weather { regions, current: 0, previous: None, fade: 1.0, rolled_for: None, scripted: None, resumed: false, rng: seed | 1 }
     }
 
     fn next_unit(&mut self) -> f32 {
@@ -150,6 +152,15 @@ impl Weather {
         self.fade = 1.0;
         self.rolled_for = None;
         self.scripted = None;
+        self.resumed = false;
+    }
+
+    /// A loaded save's weather, at once, in place of a roll [NVForever ambient.rs: the
+    /// save's `weather_shown`].
+    pub fn resume(&mut self, weather: u32) {
+        self.reset();
+        self.current = weather;
+        self.resumed = true;
     }
 
     /// The overriding region at (x, y): the highest priority among those containing it.
@@ -193,8 +204,11 @@ impl Weather {
             let region = self.region_at(x, y).map(|r| (r.id, r.name.clone(), r.choices.clone()));
             let list = region.as_ref().map_or(climate.to_vec(), |r| r.2.clone());
             let open = eligible(&list, global);
+            let kept = std::mem::take(&mut self.resumed) && open.iter().any(|c| c.weather == self.current);
             let key = (region.as_ref().map(|r| r.0), open.iter().map(|c| c.weather).collect::<Vec<_>>());
-            if self.rolled_for.as_ref() != Some(&key) {
+            if kept {
+                self.rolled_for = Some(key);
+            } else if self.rolled_for.as_ref() != Some(&key) {
                 let why = match &self.rolled_for {
                     None => "at the start",
                     Some((was, _)) if *was != key.0 && key.0.is_some() => "on entering the region",
@@ -239,6 +253,21 @@ mod tests {
 
     fn regions() -> Vec<Region> {
         vec![Region { id: 7, name: "NVSearchlightRegion".into(), priority: 100, flags: 1, areas: vec![vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]], choices: vec![Choice { weather: SEARCHLIGHT, chance: 100, global: 0 }] }]
+    }
+
+    #[test]
+    fn a_loaded_saves_weather_stays() {
+        let list = [Choice { weather: 1, chance: 1, global: 0 }, Choice { weather: CLEAR, chance: 99, global: 0 }];
+        let mut w = Weather::new(regions(), 5);
+        w.resume(1);
+        for _ in 0..100 {
+            w.update(500.0, 500.0, &list, &|_| None, None, false, &|_| 30.0, 0.1);
+        }
+        assert_eq!((w.current, w.previous), (1, None));
+        // One the lists do not have gives way.
+        w.resume(77);
+        w.update(500.0, 500.0, &list, &|_| None, None, false, &|_| 30.0, 0.1);
+        assert_ne!(w.current, 77);
     }
 
     #[test]

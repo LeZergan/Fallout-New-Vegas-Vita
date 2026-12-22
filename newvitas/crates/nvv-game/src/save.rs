@@ -57,6 +57,8 @@ pub struct SaveGame {
     pub radio: Option<String>,
     /// The quest the player made active in the Pip-Boy (its name), if one.
     pub active_quest: Option<String>,
+    /// The player's own map marker: the worldspace whose map it is on, and where.
+    pub marker: Option<(u32, f32, f32)>,
     /// How far the actors are in their packages (`fnv_ai::progress`, one line of JSON).
     pub ai: Option<String>,
     /// The weapon held and the weapons carried with their magazines (None in a save from
@@ -131,6 +133,9 @@ impl SaveGame {
         if let Some(q) = self.active_quest.as_deref().filter(|q| !q.trim().is_empty()) {
             t += &format!("active {}\n", q.trim());
         }
+        if let Some((w, x, y)) = self.marker {
+            t += &format!("marker {w:08X} {x:.0} {y:.0}\n");
+        }
         if let Some(p) = self.pins {
             t += &format!("pins {p}\n");
         }
@@ -185,7 +190,7 @@ impl SaveGame {
             return None;
         }
         let (mut place, mut pos) = (None, None);
-        let mut s = SaveGame { place: Place::Exterior(0), pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, outside: Vec3::ZERO, hour: 10.0, health: 100.0, mag: 0, reserve: 0, kills: 0, found: Vec::new(), items: None, xp: None, radio: None, active_quest: None, ai: None, weapons: None, pins: None, skills: None, hotkeys: [None; 8], chosen_ammo: Default::default(), sneaking: false, pipboy_light: false, third_person: false, holstered: false, ammo: Vec::new(), taken: Vec::new(), actors: Vec::new() };
+        let mut s = SaveGame { place: Place::Exterior(0), pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, outside: Vec3::ZERO, hour: 10.0, health: 100.0, mag: 0, reserve: 0, kills: 0, found: Vec::new(), items: None, xp: None, radio: None, active_quest: None, marker: None, ai: None, weapons: None, pins: None, skills: None, hotkeys: [None; 8], chosen_ammo: Default::default(), sneaking: false, pipboy_light: false, third_person: false, holstered: false, ammo: Vec::new(), taken: Vec::new(), actors: Vec::new() };
         let mut outside = None;
         for l in lines {
             let f: Vec<&str> = l.split_whitespace().collect();
@@ -216,6 +221,7 @@ impl SaveGame {
                 Some("ai") => s.ai = Some(f[1..].join(" ")).filter(|a| !a.is_empty()),
                 Some("radio") => s.radio = f.get(1).map(|x| x.to_string()),
                 Some("active") => s.active_quest = Some(f[1..].join(" ")).filter(|q| !q.is_empty()),
+                Some("marker") => s.marker = (|| Some((u32::from_str_radix(f.get(1)?, 16).ok()?, f.get(2)?.parse().ok()?, f.get(3)?.parse().ok()?)))(),
                 Some("pins") => s.pins = f.get(1).and_then(|x| x.parse().ok()),
                 Some("skills") => {
                     let v: Vec<u32> = f[1..].iter().filter_map(|x| x.parse().ok()).collect();
@@ -308,6 +314,7 @@ mod tests {
             xp: Some((350, 2)),
             radio: Some("RadioNewVegasTA".into()),
             active_quest: Some("Ain't That a Kick in the Head".into()),
+            marker: Some((0xDA726, -67000.0, 3500.0)),
             ai: Some("[{\"actor\":1,\"package\":2,\"patrol_point\":3}]".into()),
             weapons: Some((0x000E_3778, vec![(0x000E_3778, 9), (0x0008_F21A, 7)])),
             pins: Some(7),

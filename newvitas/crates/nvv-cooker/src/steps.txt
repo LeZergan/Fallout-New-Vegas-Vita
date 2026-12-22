@@ -37,6 +37,8 @@ destruct     nvv-actors   {data} {esm} {nif} {out} --destruct {plugins}
 # Strip...) and the add-ons' own; the interiors the doors of all of those reach.
 world        nvv-cook     {data} {nif} {out} --all --collision --lod --sky --water --places --ui --map --sounds --worlds --dlc --interiors 5000 {plugins}
 places       nvv-cook     {data} {nif} {out} --radius -1 --places --worlds-meta --dlc {plugins}
+# The placed waters (pools, flooded rooms): after the cells, which leave them out.
+pools        nvv-cook     {data} {nif} {out} --radius -1 --pools {plugins}
 lamps        nvv-cook     {data} {nif} {out} --radius -1 --lights {plugins}
 
 # The placed NPCs and creatures (models, clips, faces), then what goes with them.

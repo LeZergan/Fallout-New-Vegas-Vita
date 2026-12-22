@@ -8,6 +8,7 @@
 use crate::gamelayer::GameLayer;
 use fnv_sim::FormId;
 use std::cell::Cell;
+use crate::gamebarter::{is_worn, lot_of, pick, value_rule, worth, Lot};
 
 const CAPS: FormId = FormId(0x0000_000F);
 
@@ -38,6 +39,8 @@ impl LootSession {
 #[derive(Clone)]
 pub struct Row {
     pub id: u32,
+    /// Which of them: the condition and mods of these units.
+    pub lot: Lot,
     pub name: String,
     pub count: i32,
     pub tab: usize,
@@ -111,26 +114,28 @@ impl GameLayer {
     pub fn loot_view(&mut self, container: u32, steal: bool) -> LootView {
         let GameLayer::Running(g, ..) = self else { return LootView { container: Vec::new(), player: Vec::new(), carried: (0.0, 0.0) } };
         let forms = g.world.forms;
+        let rule = value_rule(g);
         let list = |g: &mut fnv_game::Game<'static>, from: FormId, keep_worn: bool| -> Vec<Row> {
             let Ok(inv) = g.world.inventory_mut(from) else { return Vec::new() };
             let worn = if keep_worn { inv.equipped() } else { Vec::new() };
             let mut rows: Vec<Row> = Vec::new();
-            for (id, n) in inv.iter() {
-                if n <= 0 || worn.contains(&id) || (keep_worn && forms.is_quest_item(id)) {
+            for (id, extra, n) in inv.groups() {
+                if n <= 0 || extra.live || (keep_worn && is_worn(&worn, forms, id, &extra)) || (keep_worn && forms.is_quest_item(id)) {
                     continue;
                 }
                 let Some(item) = forms.item(id).filter(|i| !i.non_playable) else { continue };
-                if let Some(r) = rows.iter_mut().find(|r| r.id == id.0) {
+                let lot = lot_of(&extra);
+                if let Some(r) = rows.iter_mut().find(|r| r.id == id.0 && r.lot == lot) {
                     r.count += n;
                     continue;
                 }
                 let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
                 let tab = crate::gameitems::tab_of(item.kind).unwrap_or(3);
-                rows.push(Row { id: id.0, name, count: n, tab, weight: item.weight.unwrap_or(0.0), value: item.value.unwrap_or(0) });
+                rows.push(Row { id: id.0, lot, name, count: n, tab, weight: item.weight.unwrap_or(0.0), value: worth(forms, id, lot, rule).round() as i32 });
             }
             // By name in byte order, as the original sorts [observed: NVForever
             // barter-menu.md §3], caps first.
-            rows.sort_by(|a, b| (a.id != CAPS.0).cmp(&(b.id != CAPS.0)).then_with(|| a.name.cmp(&b.name)));
+            rows.sort_by(|a, b| (a.id != CAPS.0).cmp(&(b.id != CAPS.0)).then_with(|| a.name.cmp(&b.name)).then_with(|| b.lot.condition.total_cmp(&a.lot.condition)));
             rows
         };
         // Pockets: what is worn or held stays on the victim [NVForever pickpocket.rs: the
@@ -165,15 +170,23 @@ impl GameLayer {
         (weight, most)
     }
 
-    /// The item card's facts of `item` as `owner` holds it.
+    /// The item card's facts of `item` as `owner` holds it: the one its owner would use.
     pub fn item_facts(&mut self, owner: u32, item: u32) -> Option<ItemFacts> {
+        self.item_facts_at(owner, item, None)
+    }
+
+    /// [`GameLayer::item_facts`] of the units `lot` names (a menu row's).
+    pub fn item_facts_at(&mut self, owner: u32, item: u32, lot: Option<Lot>) -> Option<ItemFacts> {
         let GameLayer::Running(g, ..) = self else { return None };
         let forms = g.world.forms;
         let it = forms.item(FormId(item))?;
         let mut f = ItemFacts { tab: crate::gameitems::tab_of(it.kind).unwrap_or(3), weight: it.weight.unwrap_or(0.0), value: it.value.unwrap_or(0), ..ItemFacts::default() };
         let rules = crate::gamecombat::data();
+        let rule = value_rule(g);
         let inv = g.world.inventory_mut(FormId(owner)).ok();
         let condition = inv.as_ref().and_then(|i| i.condition_in_use(FormId(item)));
+        let condition = lot.map(|l| l.condition).or(condition);
+        f.value = worth(forms, FormId(item), lot.unwrap_or(Lot { condition: condition.unwrap_or(1.0), mods: 0 }), rule).round() as i32;
         match it.kind {
             fnv_sim::forms::ItemKind::Weapon => {
                 f.condition = Some(condition.unwrap_or(1.0));
@@ -202,10 +215,23 @@ impl GameLayer {
         Some(f)
     }
 
+    /// The container menu of `container` closes after something moved: a living actor (a
+    /// companion) reviews what it wears and holds [NVForever menu.rs `close_menu`:
+    /// `review_after_trade`]. Whether it was one.
+    pub fn loot_reviewed(&mut self, container: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        let c = FormId(container);
+        if !g.world.placed.get(c).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE")) || g.is_dead(c) {
+            return false;
+        }
+        fnv_game::functions::review_after_trade(g, c);
+        true
+    }
+
     /// Moves `n` of `item` from `from` to `to`; how many moved.
-    pub fn loot_move(&mut self, from: u32, to: u32, item: u32, n: i32) -> i32 {
+    pub fn loot_move(&mut self, from: u32, to: u32, (item, lot): (u32, Lot), n: i32) -> i32 {
         let GameLayer::Running(g, ..) = self else { return 0 };
-        crate::gamecrime::loot_move(g, FormId(from), FormId(to), FormId(item), n)
+        crate::gamecrime::loot_move_at(g, FormId(from), FormId(to), FormId(item), n, pick(lot))
     }
 }
 

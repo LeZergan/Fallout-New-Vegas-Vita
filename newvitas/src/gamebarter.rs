@@ -20,7 +20,7 @@ use std::cell::Cell;
 
 const CAPS: FormId = FormId(0x0000_000F);
 
-pub use nvv_game::barter::{price_text, BarterView, Offer, Quantity, Ware, ASK_OVER};
+pub use nvv_game::barter::{price_text, BarterView, Lot, Offer, Quantity, Ware, ASK_OVER};
 
 /// A trade under way: the merchant, its container, the discount, which half is picked
 /// (0 the merchant's, 1 the player's), the row picked, each half's category and scroll,
@@ -46,9 +46,40 @@ impl BarterSession {
 
     /// Offers `n` more of `id` (from the player's inventory, or the merchant's), or takes
     /// `n` back when `n` is negative.
-    pub fn offer(&mut self, id: u32, from_player: bool, n: i32) {
+    pub fn offer(&mut self, id: (u32, Lot), from_player: bool, n: i32) {
         nvv_game::barter::offer(&mut self.offers, id, from_player, n);
     }
+}
+
+/// The units `lot` names, in an inventory.
+pub fn pick(lot: Lot) -> fnv_sim::inventory::Pick {
+    fnv_sim::inventory::Pick::row(Some(lot.condition), lot.mods)
+}
+
+pub fn lot_of(e: &fnv_sim::inventory::Extra) -> Lot {
+    Lot { condition: e.condition_or_whole(), mods: e.mods }
+}
+
+/// Whether these units stay with their wearer: the piece worn or the weapon held, not
+/// another of the same kind in the pack; of anything else in use (ammunition) all of it.
+pub fn is_worn(worn: &[FormId], forms: &fnv_sim::FormStore, id: FormId, e: &fnv_sim::inventory::Extra) -> bool {
+    use fnv_sim::forms::ItemKind;
+    let single = forms.item(id).is_some_and(|i| matches!(i.kind, ItemKind::Weapon | ItemKind::Armor));
+    if single { e.equipped } else { worn.contains(&id) }
+}
+
+/// The settings fItemConditionValueBase, Mult and Exp.
+pub fn value_rule(g: &fnv_game::Game<'static>) -> (f32, f32, f32) {
+    let s = |n: &str, d: f64| g.setting_number(n, d) as f32;
+    (s("fItemConditionValueBase", 0.0), s("fItemConditionValueMult", 0.0316), s("fItemConditionValueExp", 1.5))
+}
+
+/// What one unit of `id` is worth: its value at its condition, and its mods' own
+/// (ExtraDataList value, GetStackRecordValue @fnv 0x004bd400).
+pub fn worth(forms: &fnv_sim::FormStore, id: FormId, lot: Lot, rule: (f32, f32, f32)) -> f32 {
+    let Some(item) = forms.item(id) else { return 0.0 };
+    let condition = item.health.filter(|h| *h > 0).map(|_| lot.condition);
+    nvv_game::barter::value_at(item.value.unwrap_or(0) as f32, condition, rule) + forms.mods_value(id, lot.mods) as f32
 }
 
 impl GameLayer {
@@ -95,20 +126,21 @@ impl GameLayer {
         let GameLayer::Running(g, ..) = self else { return BarterView { merchant: Vec::new(), player: Vec::new(), merchant_caps: 0, player_caps: 0 } };
         let (buy, sell) = Self::barter_mults(g, s.discount);
         let forms = g.world.forms;
+        let rule = value_rule(g);
         let list = |g: &mut fnv_game::Game<'static>, from: FormId, mult: f64, skip_worn: bool| -> (Vec<Ware>, i32) {
             let Ok(inv) = g.world.inventory_mut(from) else { return (Vec::new(), 0) };
             let worn = if skip_worn { inv.equipped() } else { Vec::new() };
             let mut rows: Vec<Ware> = Vec::new();
             let mut caps = 0;
-            for (id, n) in inv.iter() {
-                if n <= 0 {
+            for (id, extra, n) in inv.groups() {
+                if n <= 0 || extra.live {
                     continue;
                 }
                 if id == CAPS {
                     caps += n;
                     continue;
                 }
-                if worn.contains(&id) || forms.is_quest_item(id) {
+                if is_worn(&worn, forms, id, &extra) || forms.is_quest_item(id) {
                     continue;
                 }
                 let Some(item) = forms.item(id).filter(|i| !i.non_playable) else { continue };
@@ -116,16 +148,17 @@ impl GameLayer {
                 if item.kind == fnv_sim::forms::ItemKind::Key {
                     continue;
                 }
-                if let Some(w) = rows.iter_mut().find(|w| w.id == id.0) {
+                let lot = lot_of(&extra);
+                if let Some(w) = rows.iter_mut().find(|w| w.id == id.0 && w.lot == lot) {
                     w.count += n;
                     continue;
                 }
                 let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
-                let price = ((item.value.unwrap_or(0) as f64) * mult).round().max(if mult > 1.0 { 1.0 } else { 0.0 }) as i32;
+                let price = nvv_game::barter::round_price(worth(forms, id, lot, rule) * mult as f32);
                 let tab = crate::gameitems::tab_of(item.kind).unwrap_or(3);
-                rows.push(Ware { id: id.0, name, count: n, price, tab });
+                rows.push(Ware { id: id.0, lot, name, count: n, price, tab });
             }
-            rows.sort_by(|a, b| a.name.cmp(&b.name));
+            rows.sort_by(|a, b| a.name.cmp(&b.name).then(b.lot.condition.total_cmp(&a.lot.condition)));
             (rows, caps)
         };
         let (merchant, merchant_caps) = list(g, FormId(s.container), buy, false);
@@ -147,10 +180,10 @@ impl GameLayer {
         let mut moved = Vec::new();
         for o in &s.offers {
             let (from, to) = if o.from_player { (me, container) } else { (container, me) };
-            let k = g.world.remove_item(from, FormId(o.id), o.count).unwrap_or(0);
+            // The very units offered: their condition, mods and owner go with them.
+            let k = g.world.transfer_at(from, to, FormId(o.id), o.count, pick(o.lot)).unwrap_or(0);
             if k > 0 {
-                let _ = g.world.add_item(to, FormId(o.id), k);
-                let name = v.ware(o.id, o.from_player).map_or_else(String::new, |w| w.name.clone());
+                let name = v.ware(o.id, o.lot, o.from_player).map_or_else(String::new, |w| w.name.clone());
                 moved.push(format!("{} {name} x{k}", if o.from_player { "sold" } else { "bought" }));
             }
         }
@@ -169,6 +202,8 @@ impl GameLayer {
         } else {
             0
         };
+        // [NVForever menu/model.rs `accept`: `out.traded`.]
+        g.count_stat(fnv_game::misc_stats::BARTER_AMOUNT_TRADED, f64::from(paid.unsigned_abs()));
         Ok(format!("{}; the player's caps {paid:+}", moved.join(", ")))
     }
 

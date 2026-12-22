@@ -97,6 +97,19 @@ impl GameLayer {
         crate::gamecrime::activate(g, FormId(r)).map(|v| v.to_string())
     }
 
+    /// The Sleep menu opened with the player on `bed`: a bed with an OnActivate block hears
+    /// of it again, so that its script sees the player asleep before its next game-mode
+    /// frame (the Well Rested beds' SCPT 000B5431) [NVForever script.rs
+    /// `bed_activated_for_sleep`]. Whether a block ran.
+    pub fn bed_told(&mut self, bed: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        let bed = FormId(bed);
+        if !g.ref_script(bed).and_then(|s| g.data.script(s)).is_some_and(|u| u.has_block(fnv_game::game::event::ON_ACTIVATE)) {
+            return false;
+        }
+        g.activate(FormId::PLAYER_REF, bed, fnv_game::game::ActMode::Hand).is_ok()
+    }
+
     /// A disabled trigger reports no leave. If its cell unloads, only the player leaves it.
     pub fn trigger_leaves(&self, trigger: u32, actor: u32) -> bool {
         let GameLayer::Running(g, ..) = self else { return false };
@@ -337,6 +350,12 @@ impl GameLayer {
     }
 
     /// The weather the sky shows, told to the game (IsRaining, GetIsCurrentWeather).
+    /// The weather the game last showed (a loaded save's).
+    pub fn shown_weather(&self) -> Option<u32> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        g.weather.shown.map(|w| w.0).filter(|&w| w != 0)
+    }
+
     pub fn report_weather(&mut self, weather: u32) {
         if let GameLayer::Running(g, ..) = self {
             g.set_shown_weather(fnv_sim::FormId(weather), false);

@@ -35,14 +35,20 @@ pub struct RepairView {
 impl GameLayer {
     /// The unit of `item` a repair goes into: the one worn or held, else the one in the
     /// worst condition.
-    fn repair_target(inv: &fnv_sim::inventory::Inventory, item: FormId) -> Option<fnv_sim::inventory::Extra> {
+    fn repair_target(inv: &fnv_sim::inventory::Inventory, item: FormId, lot: Option<(crate::gamebarter::Lot, bool)>) -> Option<fnv_sim::inventory::Extra> {
         let groups: Vec<(fnv_sim::inventory::Extra, i32)> = inv.groups().filter(|(id, _, n)| *id == item && *n > 0).map(|(_, e, n)| (e, n)).collect();
+        if let Some((l, worn)) = lot {
+            if let Some((e, _)) = groups.iter().find(|(e, _)| e.equipped == worn && crate::gamebarter::lot_of(e) == l) {
+                return Some(*e);
+            }
+        }
         groups.iter().find(|(e, _)| e.equipped).or_else(|| groups.iter().min_by(|a, b| a.0.condition_or_whole().total_cmp(&b.0.condition_or_whole()))).map(|(e, _)| *e)
     }
 
     /// What `item` (a weapon or apparel the player carries) can be repaired with, or None
     /// for an item that is neither or not carried.
-    pub fn repair_view(&mut self, item: u32) -> Option<RepairView> {
+    /// `lot`: the row's units (condition and mods, and whether they are worn).
+    pub fn repair_view(&mut self, item: u32, lot: Option<(crate::gamebarter::Lot, bool)>) -> Option<RepairView> {
         let GameLayer::Running(g, ..) = self else { return None };
         let id = FormId(item);
         let forms = g.world.forms;
@@ -52,7 +58,7 @@ impl GameLayer {
         }
         let (target, groups) = {
             let inv = g.world.inventory_mut(FormId::PLAYER_REF).ok()?;
-            (Self::repair_target(inv, id)?, inv.groups().collect::<Vec<_>>())
+            (Self::repair_target(inv, id, lot)?, inv.groups().collect::<Vec<_>>())
         };
         let carried: Vec<FormId> = groups.iter().map(|g| g.0).collect();
         let list = g.player_repair_list(id, carried);
@@ -84,12 +90,12 @@ impl GameLayer {
 
     /// Repairs `item` with one `part` at `condition`: the part is used up, the item's unit
     /// takes the merged condition. Its condition before and after.
-    pub fn repair_with(&mut self, item: u32, part: u32, condition: f32) -> Option<(f32, f32)> {
-        let view = self.repair_view(item)?;
+    pub fn repair_with(&mut self, item: u32, lot: Option<(crate::gamebarter::Lot, bool)>, part: u32, condition: f32) -> Option<(f32, f32)> {
+        let view = self.repair_view(item, lot)?;
         let p = view.parts.iter().find(|p| p.id == part && (p.condition - condition).abs() < 1e-4)?.clone();
         let GameLayer::Running(g, ..) = self else { return None };
         let inv = g.world.inventory_mut(FormId::PLAYER_REF).ok()?;
-        let target = Self::repair_target(inv, FormId(item))?;
+        let target = Self::repair_target(inv, FormId(item), lot)?;
         let taken: i32 = inv.take_at(FormId(part), 1, fnv_sim::inventory::Pick::at(Some(p.condition))).iter().map(|(_, n)| n).sum();
         if taken < 1 {
             return None;
@@ -99,6 +105,7 @@ impl GameLayer {
         if !inv.set_condition_one(FormId(item), target, p.after) {
             return None;
         }
+        g.count_stat(fnv_game::misc_stats::ITEMS_REPAIRED, 1.0);
         Some((view.condition, p.after))
     }
 }

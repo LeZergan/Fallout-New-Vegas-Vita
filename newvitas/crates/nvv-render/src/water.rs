@@ -9,6 +9,7 @@
 
 use crate::{GpuPart, Lighting, Renderer};
 use glam::{Mat4, Vec3};
+use nvv_cooked::interiors::Place;
 use nvv_cooked::water::{WaterCell, WaterData, WaterLook};
 use nvv_mesh::Part;
 use std::collections::BTreeMap;
@@ -115,6 +116,11 @@ pub struct Water {
     pub data: WaterData,
     by_cell: BTreeMap<(i32, i32), WaterCell>,
     blocks: Vec<Block>,
+    /// The placed waters' surfaces, by index into `data.pools`.
+    pool_blocks: Vec<(usize, Block)>,
+    /// The place drawn: whether the cells' water shows there, and its pools in the world.
+    cells_here: bool,
+    here: Vec<usize>,
     noise: Vec<Option<usize>>,
     program: glow::Program,
     u: Uniforms,
@@ -137,7 +143,15 @@ impl Water {
     }
 
     fn load_from(r: &mut Renderer, dir: &Path, text: &str) -> Result<Water, String> {
-        let data = WaterData::read(text).map_err(|e| e.to_string())?;
+        let mut data = WaterData::read(text).map_err(|e| e.to_string())?;
+        // The placed waters come with looks of their own.
+        if let Ok(text) = std::fs::read_to_string(dir.join("water").join("placed.txt")) {
+            let placed = WaterData::read(&text).map_err(|e| format!("placed {e}"))?;
+            let first = data.types.len() as u16;
+            data.types.extend(placed.types);
+            data.pools = placed.pools;
+            data.pools.iter_mut().for_each(|p| p.look += first);
+        }
         let mut groups: BTreeMap<(i32, i32, u16), Vec<(i32, i32, f32)>> = BTreeMap::new();
         for c in &data.cells {
             let key = (c.grid.0.div_euclid(BLOCK), c.grid.1.div_euclid(BLOCK), c.look);
@@ -166,6 +180,23 @@ impl Water {
             let gpu = r.upload_part(&part, None)?;
             blocks.push(Block { look: look as usize, origin, center: origin + (lo + hi) * 0.5, radius: (hi - lo).length() * 0.5, part: gpu });
         }
+        let mut pool_blocks = Vec::new();
+        for (k, p) in data.pools.iter().enumerate().filter(|(_, p)| !p.corners.is_empty()) {
+            let origin = Vec3::from(p.centre);
+            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            let mut part = Part::default();
+            for c in &p.corners {
+                let at = Vec3::from(*c) - origin;
+                (lo, hi) = (lo.min(at), hi.max(at));
+                part.indices.push(part.positions.len() as u32);
+                part.positions.push(at.to_array());
+                part.normals.push([0.0, 0.0, 1.0]);
+                part.uvs.push([0.0, 0.0]);
+                part.colors.push([255; 4]);
+            }
+            let gpu = r.upload_part(&part, None)?;
+            pool_blocks.push((k, Block { look: p.look as usize, origin, center: origin + (lo + hi) * 0.5, radius: (hi - lo).length() * 0.5, part: gpu }));
+        }
         let mut noise = Vec::new();
         for t in &data.types {
             noise.push(t.noise_texture.as_ref().and_then(|name| {
@@ -179,26 +210,41 @@ impl Water {
         }
         let (program, u) = unsafe { build(r)? };
         let by_cell = data.cells.iter().map(|c| (c.grid, *c)).collect();
-        Ok(Water { data, by_cell, blocks, noise, program, u })
+        Ok(Water { data, by_cell, blocks, pool_blocks, cells_here: true, here: Vec::new(), noise, program, u })
     }
 
     pub fn block_count(&self) -> usize {
         self.blocks.len()
     }
 
-    pub fn surface_at(&self, x: f32, y: f32) -> Option<f32> {
-        self.cell_at(x, y).map(|c| c.height)
+    /// Where the player is: `cells`, whether the cooked cells' water lies there; `state`,
+    /// whether a placed water is in the world now (`None`: the game does not hold it, and it
+    /// stays as it was placed).
+    pub fn set_here(&mut self, place: Place, cells: bool, state: impl Fn(u32) -> Option<bool>) {
+        self.cells_here = cells;
+        self.here.clear();
+        self.here.extend(self.data.pools.iter().enumerate().filter(|(_, p)| p.place == place && state(p.form_id).unwrap_or(!p.off)).map(|(k, _)| k));
     }
 
-    /// The editor ID of the water type at `x, y` (its WATR record), for its rads.
-    pub fn type_name_at(&self, x: f32, y: f32) -> Option<&str> {
-        let cell = self.cell_at(x, y)?;
-        self.data.types.get(cell.look as usize).map(|t| t.name.as_str())
+    /// The water `p` is in or over: its surface and look. The highest placed water, which
+    /// counts only down to its bottom, else the cell's (NVForever fnv-phys water.rs
+    /// `water_surface_with_receiver`).
+    fn over(&self, p: Vec3) -> Option<(f32, usize)> {
+        let placed = self.here.iter().map(|&k| &self.data.pools[k]).filter(|w| w.holds_below(p.to_array())).map(|w| (w.surface(), w.look as usize)).reduce(|a, b| if b.0 > a.0 { b } else { a });
+        placed.or_else(|| self.cell_at(p.x, p.y).filter(|_| self.cells_here).map(|c| (c.height, c.look as usize)))
+    }
+
+    pub fn surface_at(&self, p: Vec3) -> Option<f32> {
+        self.over(p).map(|w| w.0)
+    }
+
+    /// The editor ID of the water type at `p` (its WATR record), for its rads.
+    pub fn type_name_at(&self, p: Vec3) -> Option<&str> {
+        self.over(p).and_then(|(_, look)| self.data.types.get(look)).map(|t| t.name.as_str())
     }
 
     pub fn look_under(&self, p: Vec3) -> Option<&WaterLook> {
-        let cell = self.cell_at(p.x, p.y)?;
-        (p.z < cell.height).then(|| self.data.types.get(cell.look as usize)).flatten()
+        self.over(p).filter(|w| p.z < w.0).and_then(|(_, look)| self.data.types.get(look))
     }
 
     fn cell_at(&self, x: f32, y: f32) -> Option<&WaterCell> {
@@ -212,7 +258,11 @@ impl Water {
         let visible = |b: &Block| {
             b.center.distance(camera) - b.radius < light.fog_far && planes.iter().all(|p| p.truncate().dot(b.center) + p.w >= -b.radius * p.truncate().length())
         };
-        if !self.blocks.iter().any(visible) {
+        let shown = || {
+            let cells = self.blocks.iter().filter(|_| self.cells_here);
+            cells.chain(self.pool_blocks.iter().filter(|(k, _)| self.here.contains(k)).map(|(_, b)| b)).filter(|b| visible(b))
+        };
+        if shown().next().is_none() {
             return;
         }
         let gl = &r.gl;
@@ -234,7 +284,7 @@ impl Water {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             gl.depth_mask(false);
             let mut current_look = usize::MAX;
-            for b in self.blocks.iter().filter(|b| visible(b)) {
+            for b in shown() {
                 if b.look != current_look {
                     current_look = b.look;
                     set_look(gl, u, &self.data.types[b.look], wl);

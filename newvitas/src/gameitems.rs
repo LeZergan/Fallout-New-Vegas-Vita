@@ -27,6 +27,7 @@ pub struct InvItem {
     pub equipped: bool,
     pub weight: f32,
     pub value: i32,
+    pub lot: crate::gamebarter::Lot,
 }
 
 /// What a hit did (`Game::hit`).
@@ -64,26 +65,33 @@ impl GameLayer {
     pub fn inventory(&self) -> Vec<InvItem> {
         let GameLayer::Running(g, ..) = self else { return Vec::new() };
         let Some(inv) = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()) else { return Vec::new() };
-        let equipped = inv.equipped();
+        let worn = inv.equipped();
         let forms = g.world.forms;
+        let rule = crate::gamebarter::value_rule(g);
         let mut out: Vec<InvItem> = Vec::new();
-        for (id, n) in inv.iter() {
+        // Units of a weapon or a piece of apparel with their own condition or mods, and the
+        // one worn, are a row each [NVForever menu/model.rs, `rows_of`].
+        for (id, extra, n) in inv.groups() {
             if n <= 0 {
                 continue;
             }
-            if let Some(row) = out.iter_mut().find(|r| r.id == id.0) {
+            let Some(item) = forms.item(id) else { continue };
+            let apart = matches!(item.kind, fnv_sim::forms::ItemKind::Weapon | fnv_sim::forms::ItemKind::Armor);
+            let lot = if apart { crate::gamebarter::lot_of(&extra) } else { crate::gamebarter::Lot::default() };
+            let equipped = if apart { extra.equipped } else { worn.contains(&id) };
+            if let Some(row) = out.iter_mut().find(|r| r.id == id.0 && r.lot == lot && r.equipped == equipped) {
                 row.count += n;
                 continue;
             }
-            let Some(item) = forms.item(id) else { continue };
             if item.non_playable {
                 continue;
             }
             let Some(tab) = tab_of(item.kind) else { continue };
             let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
-            out.push(InvItem { id: id.0, name, count: n, tab, equipped: equipped.contains(&id), weight: item.weight.unwrap_or(0.0), value: item.value.unwrap_or(0) });
+            let value = crate::gamebarter::worth(forms, id, lot, rule).round() as i32;
+            out.push(InvItem { id: id.0, name, count: n, tab, equipped, weight: item.weight.unwrap_or(0.0), value, lot });
         }
-        out.sort_by(|a, b| a.tab.cmp(&b.tab).then(a.name.cmp(&b.name)));
+        out.sort_by(|a, b| a.tab.cmp(&b.tab).then(a.name.cmp(&b.name)).then(b.equipped.cmp(&a.equipped)).then(b.lot.condition.total_cmp(&a.lot.condition)));
         out
     }
 
@@ -211,6 +219,30 @@ impl GameLayer {
         }
     }
 
+    /// Puts on (or takes in hand) the units `lot` names of a weapon or a piece of apparel,
+    /// in place of others of the same item too [NVForever menu/model.rs `Command::Use`, its
+    /// events script.rs `observe_inventory`: what came off first].
+    pub fn wear_lot(&mut self, id: u32, lot: crate::gamebarter::Lot) -> Option<String> {
+        use fnv_game::game::event;
+        let GameLayer::Running(g, ..) = self else { return None };
+        let (me, item) = (FormId::PLAYER_REF, FormId(id));
+        let name = g.world.forms.get(item).and_then(|f| f.name.clone()).unwrap_or_else(|| g.data.name(item));
+        let e = match g.world.equip_at(me, item, crate::gamebarter::pick(lot)) {
+            Ok(e) => e,
+            Err(fnv_sim::world::SimError::NoPowerArmorTraining(_)) => {
+                fnv_game::functions::refuse_power_armor(g);
+                return Some(format!("{name}: refused"));
+            }
+            Err(e) => return Some(format!("{name}: {e}")),
+        };
+        for &off in &e.unequipped {
+            g.item_event(me, off, event::ON_UNEQUIP, Some(fnv_script::vm::Value::Ref(me.0)));
+        }
+        g.equip_events(me, item, e.consumed);
+        g.sync_actor_effects(me);
+        Some(format!("Equipped {name}"))
+    }
+
     /// Whether the player wears or holds an item.
     pub fn is_equipped(&self, id: u32) -> bool {
         let GameLayer::Running(g, ..) = self else { return false };
@@ -233,7 +265,7 @@ impl GameLayer {
 
     /// Drops one unit of `id` from the player's inventory (respecting quest-item / non-droppable
     /// rules in FNV), unequipping first if the last equipped copy is dropped.
-    pub fn drop_item(&mut self, id: u32) -> Result<String, String> {
+    pub fn drop_item(&mut self, id: u32, lot: Option<(crate::gamebarter::Lot, bool)>) -> Result<(String, Vec<u32>), String> {
         let GameLayer::Running(g, ..) = self else { return Err("Not in game.".into()) };
         let item = FormId(id);
         let forms = g.world.forms;
@@ -252,14 +284,17 @@ impl GameLayer {
         }
         let name = forms.get(item).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(item));
         let equipped = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.equipped().contains(&item));
-        if count == 1 && equipped {
+        if lot.map_or(count == 1 && equipped, |l| l.1) {
             if let Some(edid) = forms.get(item).and_then(|f| f.edid.clone()) {
                 let ctx = fnv_game::game::RunCtx { self_ref: Some(FormId::PLAYER_REF), action_ref: None, quest: None };
                 let _ = g.run_source(&format!("player.UnequipItem {edid}"), ctx);
             }
         }
-        match g.world.remove_item(FormId::PLAYER_REF, item, 1) {
-            Ok(n) if n > 0 => Ok(format!("Dropped {name}")),
+        // Put down beside the player, with its condition and mods [NVForever menu/model.rs,
+        // Command::Drop].
+        let units = lot.map_or(fnv_sim::inventory::Pick::ANY, |l| crate::gamebarter::pick(l.0));
+        match g.world.player_drop_item_at(item, 1, units) {
+            Ok(made) if !made.is_empty() => Ok((format!("Dropped {name}"), made.iter().map(|r| r.0).collect())),
             _ => Err(format!("Cannot drop {name}.")),
         }
     }

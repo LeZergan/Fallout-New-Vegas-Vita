@@ -656,6 +656,10 @@ impl<'a> Cooker<'a> {
                 continue;
             }
             let Some(path) = self.store.model_of(p.base).ok().flatten() else { continue };
+            // Placed water is drawn as water (`water/placed.txt`), not as its bare white square.
+            if path.contains("water_placeable") && self.is_pool(p.base) {
+                continue;
+            }
             if is_marker_model(&path) {
                 *self.stats.markers_skipped.entry(path).or_default() += 1;
                 continue;
@@ -1201,7 +1205,7 @@ impl<'a> Cooker<'a> {
     /// Writes `water/water.txt` for a worldspace: its water types and every exterior cell
     /// whose water surface lies above some of its land (`nvv_cooked::water`).
     pub fn cook_water(&mut self, world: u32) -> std::io::Result<WaterStats> {
-        use nvv_cooked::water::{WaterCell, WaterData, WaterLook};
+        use nvv_cooked::water::{WaterCell, WaterData};
         use nvv_esm::sky as esm;
         let mut stats = WaterStats::default();
         let wrld = self.store.get(world)?.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "worldspace"))?;
@@ -1228,23 +1232,8 @@ impl<'a> Cooker<'a> {
                 let look = match type_index.get(&ty) {
                     Some(known) => *known,
                     None => {
-                        let look = self.store.get(ty)?.and_then(|r| esm::water_type(&r)).map(|w| {
-                            let noise = w.noise_texture.as_deref().and_then(|p| self.texture_skip(p, 0));
-                            data.types.push(WaterLook {
-                                name: w.edid.clone().unwrap_or_else(|| format!("{ty:08X}")),
-                                shallow: w.shallow,
-                                deep: w.deep,
-                                reflection: w.reflection,
-                                reflective: w.reflective,
-                                reflectivity: w.reflectivity,
-                                fresnel: w.fresnel,
-                                fog_amount: w.fog[2],
-                                shininess: w.shininess,
-                                noise_texture: noise,
-                                noise_uv_scale: w.noise_uv_scale,
-                                wind_direction: w.wind_direction,
-                                wind_speed: w.wind_speed,
-                            });
+                        let look = self.water_look(ty)?.map(|l| {
+                            data.types.push(l);
                             (data.types.len() - 1) as u16
                         });
                         type_index.insert(ty, look);
@@ -1261,6 +1250,107 @@ impl<'a> Cooker<'a> {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("water.txt"), data.write())?;
         Ok(stats)
+    }
+
+    /// A water type (WATR) as the Vita draws it, its noise texture cooked.
+    fn water_look(&mut self, ty: u32) -> std::io::Result<Option<nvv_cooked::water::WaterLook>> {
+        let Some(w) = self.store.get(ty)?.and_then(|r| nvv_esm::sky::water_type(&r)) else { return Ok(None) };
+        let noise_texture = w.noise_texture.as_deref().and_then(|p| self.texture_skip(p, 0));
+        Ok(Some(nvv_cooked::water::WaterLook {
+            name: w.edid.clone().unwrap_or_else(|| format!("{ty:08X}")),
+            shallow: w.shallow,
+            deep: w.deep,
+            reflection: w.reflection,
+            reflective: w.reflective,
+            reflectivity: w.reflectivity,
+            fresnel: w.fresnel,
+            fog_amount: w.fog[2],
+            shininess: w.shininess,
+            noise_texture,
+            noise_uv_scale: w.noise_uv_scale,
+            wind_direction: w.wind_direction,
+            wind_speed: w.wind_speed,
+        }))
+    }
+
+    /// Whether `base` is a placeable water (PWAT).
+    pub fn is_pool(&self, base: u32) -> bool {
+        self.store.get(base).ok().flatten().is_some_and(|b| &b.header.sig == b"PWAT")
+    }
+
+    /// Writes `water/placed.txt`: every placed water of the game with its water type (PWAT
+    /// DNAM: flags, then the WATR [documented: xEdit]), its surface (the model's shapes) and
+    /// the box swum in (the model's phantoms on the Water layer, NVForever fnv-phys
+    /// water.rs). Returns the places that hold one, and how many there are.
+    pub fn cook_pools(&mut self) -> std::io::Result<(std::collections::HashSet<nvv_cooked::interiors::Place>, usize)> {
+        use nvv_cooked::interiors::Place;
+        use nvv_cooked::water::{Pool, WaterData};
+        const WATER_LAYER: u8 = 11;
+        let store = self.store;
+        let mut data = WaterData::default();
+        let mut looks: HashMap<(u32, bool), Option<u16>> = HashMap::new();
+        let mut boxes: HashMap<String, Vec<([f32; 3], [f32; 3])>> = HashMap::new();
+        for cell in &store.cells {
+            for rec in store.load_cell(cell)?.records.iter().filter(|r| &r.header.sig == b"REFR") {
+                let Some(p) = nvv_esm::typed::placement(rec, &store.remapper(rec.plugin)) else { continue };
+                if p.deleted() || !self.is_pool(p.base) {
+                    continue;
+                }
+                let Some(base) = store.get(p.base)? else { continue };
+                let Some(dnam) = base.find(b"DNAM").filter(|d| d.len() >= 8) else { continue };
+                let word = |o: usize| u32::from_le_bytes([dnam[o], dnam[o + 1], dnam[o + 2], dnam[o + 3]]);
+                let (reflects, ty) = (word(0) & 1 != 0, store.remapper(base.plugin)(word(4)));
+                let look = match looks.get(&(ty, reflects)) {
+                    Some(l) => *l,
+                    None => {
+                        let look = self.water_look(ty)?.map(|mut l| {
+                            // One that does not set "Reflects" shows only the water's body
+                            // (NVForever sky.rs `placeable_water_reflects`).
+                            if !reflects {
+                                (l.reflective, l.reflectivity, l.fresnel, l.reflection) = (false, 0.0, 0.0, l.deep);
+                            }
+                            data.types.push(l);
+                            (data.types.len() - 1) as u16
+                        });
+                        looks.insert((ty, reflects), look);
+                        look
+                    }
+                };
+                let (Some(look), Some(path)) = (look, nvv_esm::typed::model_path(&base)) else { continue };
+                let Some(model) = self.model(&path) else { continue };
+                if !boxes.contains_key(&path) {
+                    let found = self.vfs.read(&path).and_then(|bytes| {
+                        let file = fnv_nif::file::NifFile::parse(&bytes, Some(&self.schema)).ok()?;
+                        let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &self.schema);
+                        let (_, phantoms, _) = fnv_collide::nif::collision_and_phantoms(&file, &dec);
+                        Some(phantoms.iter().filter(|o| o.layer == WATER_LAYER).map(|o| o.root_bounds()).filter(|b| b.is_valid()).map(|b| (b.center(), b.extent().map(|v| v / 2.0))).collect())
+                    });
+                    boxes.insert(path.clone(), found.unwrap_or_default());
+                }
+                let xf = Xform::of(&p);
+                let corners: Vec<[f32; 3]> = model.parts.iter().flat_map(|part| part.indices.iter().map(|&i| xf.point(part.positions[i as usize]))).collect();
+                let r = p.rotation();
+                let volumes = boxes[&path].clone();
+                // Its surface goes with the first volume; more volumes only hold water.
+                for (k, (centre, half)) in volumes.iter().copied().chain(volumes.is_empty().then_some(([0.0; 3], [0.0; 3]))).enumerate() {
+                    data.pools.push(Pool {
+                        form_id: p.form_id,
+                        place: if cell.world == 0 { Place::Interior(cell.form_id) } else { Place::Exterior(cell.world) },
+                        look,
+                        off: p.initially_disabled(),
+                        centre: xf.point(centre),
+                        rotation: std::array::from_fn(|i| r[i / 3][i % 3]),
+                        half: half.map(|v| v * p.scale),
+                        corners: if k == 0 { corners.clone() } else { Vec::new() },
+                    });
+                }
+            }
+        }
+        data.pools.sort_by_key(|p| p.form_id);
+        let dir = self.out.join("water");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("placed.txt"), data.write())?;
+        Ok((data.pools.iter().map(|p| p.place).collect(), data.pools.len()))
     }
 }
 

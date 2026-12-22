@@ -952,10 +952,24 @@ impl Combat {
         self.weapon_attacks.get(&actor).filter(|a| a.elapsed >= 0.0).map(|a| a.weapon)
     }
 
-    pub fn queue_vats_hit(&mut self, actor: usize, damage: f32, part: &crate::vats::Part, source: (u32, Option<u32>), pellets: u32) {
+    /// Whether actor `i` has not noticed the player: by its detection of them, whatever it is
+    /// doing, seated and asleep too (CheckCriticalStrike @fnv 0x009b7060,
+    /// fallout/ai/combat/hitdata.cpp); without the detection rules, one that stands or walks.
+    pub fn unaware(&self, actors: &ActorSet, i: usize) -> bool {
+        let id = actors.placed[i].form_id;
+        if self.chases.contains_key(&i) || self.aim.contains_key(&i) || self.arms.hostile.contains_key(&id) {
+            return false;
+        }
+        if self.detect_live {
+            return self.detect.get(&id).copied().unwrap_or(0) < 2;
+        }
+        matches!(actors.states[i].clip, Clip::Idle | Clip::Walk)
+    }
+
+    pub fn queue_vats_hit(&mut self, actor: usize, damage: f32, part: &crate::vats::Part, source: (u32, Option<u32>), pellets: u32, unaware: bool) {
         let pellets = pellets.max(1);
         self.queued_parts.push((damage * part.mult, PartHit {
-            actor, part: part.name.clone(), mult: part.mult, sneak: false, unaware: false,
+            actor, part: part.name.clone(), mult: part.mult, sneak: self.sneaking && unaware, unaware,
             vats: true, projectiles: pellets, landed: pellets, source: Some(source),
         }));
     }
@@ -1027,10 +1041,7 @@ impl Combat {
                     Some(p) => (p.mult, p.name.clone()),
                     None => (1.0, String::new()),
                 };
-                // Crouched, at one that has not noticed: a sneak attack (with NVForever's
-                // detection: one that has not detected the player).
-                let undetected = !self.detect_live || self.detect.get(&actors.placed[i].form_id).copied().unwrap_or(0) < 2;
-                let unaware = undetected && matches!(actors.states[i].clip, Clip::Idle | Clip::Walk) && !self.chases.contains_key(&i) && !self.aim.contains_key(&i);
+                let unaware = self.unaware(actors, i);
                 let sneak = self.sneaking && unaware;
                 let mut name = part.clone();
                 if sneak {

@@ -66,3 +66,39 @@ fn hours_pass_for_the_calendar_and_the_body() {
     gamerest::pass_hour(g, true, true).unwrap();
     assert!(g.health_of(PLAYER).0 < g.health_of(PLAYER).1 && g.health_of(PLAYER).0 <= low + 1.0);
 }
+
+/// The Well Rested beds (SCPT 000B5431): the script must hear of the bed as the Sleep menu
+/// opens, see the player asleep in it, and casts the spell back in play (`GameLayer::bed_told`).
+#[test]
+#[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
+fn a_night_in_a_hotel_bed_leaves_the_player_well_rested() {
+    use fnv_game::game::{menus, ActMode};
+    const BED: FormId = FormId(0x146CB3);
+    let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
+    let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let perk = data.by_edid("WellRestedPerk").expect("the perk");
+    let night = |told: bool| {
+        let world = fnv_sim::World::new(&forms, &refs, Default::default());
+        let mut game = Game::new(&data, world, Default::default());
+        game.new_game();
+        let g = &mut game;
+        g.loaded_cells.insert(FormId(0x146BE4));
+        g.tick();
+        g.open_menu(menus::SLEEP_WAIT);
+        if told {
+            g.activate(PLAYER, BED, ActMode::Hand).unwrap();
+        }
+        g.rest.begin(true, 1);
+        g.tick();
+        gamerest::pass_hour(g, true, true).unwrap();
+        g.tick();
+        g.rest.end();
+        g.close_menu();
+        for _ in 0..30 {
+            g.tick();
+        }
+        g.player.perks.contains_key(&perk)
+    };
+    assert!(!night(false));
+    assert!(night(true));
+}

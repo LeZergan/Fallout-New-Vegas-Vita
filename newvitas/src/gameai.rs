@@ -604,12 +604,18 @@ impl GameAi {
                     }
                 }
             };
-            for id in new_ones {
+            for &id in &new_ones {
                 if self.ai.arrive(g, &self.nav, id, &near).is_some() {
                     arrived += 1;
                 }
             }
         }
+        // Their first packages and ways, the nearest first and a couple a frame.
+        if let Some((_, eye)) = self.viewer {
+            let far = |id: &FormId| actors.iter().find(|a| a.0 == id.0).map_or(f32::INFINITY, |a| (0..3).map(|k| (a.1[k] - eye[k]).powi(2)).sum());
+            new_ones.sort_by(|a, b| far(a).total_cmp(&far(b)));
+        }
+        self.ai.queue_first_steps(new_ones);
         let _ = self.levels(g);
         self.level_check = 0.5;
         Some(format!(

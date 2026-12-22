@@ -192,6 +192,18 @@ pub fn part_info(cd: &CombatData, g: &Game, target: FormId, part: &str) -> PartI
     part_info_in(data, part)
 }
 
+/// What a blast that dealt `damage` does to each limb of `target`'s body part data
+/// [NVForever nvf-play combat.rs `blast_limb_hits`].
+pub fn blast_limbs_of(cd: &CombatData, g: &Game, target: FormId, damage: f64) -> Vec<fnv_game::combat::LimbHit> {
+    let data = if target == FormId::PLAYER_REF {
+        human_parts(cd)
+    } else {
+        g.world.peek(target).and_then(|s| cd.body_map.get(&s.base.0)).and_then(|d| cd.forms.body_parts.get(&FormId(*d)))
+    };
+    let conditions: Vec<u16> = data.iter().flat_map(|d| d.parts.iter()).filter_map(|p| p.actor_value.as_deref().and_then(fnv_game::combat::limb_condition)).collect();
+    fnv_game::combat::blast_limb_shares(&conditions, damage)
+}
+
 /// The body part data the player's limbs follow, in either view: the human skeleton's
 /// (NVForever nvf-play combat.rs `player_body_part`, `body_parts_for(PLAYER_BASE,
 /// HUMAN_SKELETON)`: the first BPTD on `characters\_male\skeleton.nif` but

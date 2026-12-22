@@ -23,6 +23,24 @@ pub fn reach(g: &Game, marker: FormId) -> Option<f32> {
     Some(own.unwrap_or_else(|| g.world.forms.setting_f32("iMapMarkerRevealDistance").unwrap_or(NO_RADIUS)))
 }
 
+/// How the map shows `marker` before the player has been there: not at all, as a known
+/// place, or as one to travel to [NVForever pipboy/data.rs `known`: ShowMap, ShowAllMapMarkers,
+/// the marker's own Visible and Can Travel To flags].
+pub fn shown(g: &Game, marker: FormId) -> nvv_game::pipboy::Shown {
+    use fnv_game::nvse_lu2::{MARKER_HIDDEN, MARKER_TRAVEL, MARKER_VISIBLE};
+    use nvv_game::pipboy::Shown;
+    let Some(flags) = g.marker_flags(marker) else { return Shown::No };
+    let told = g.map_marker_shown(marker, flags & MARKER_HIDDEN != 0);
+    let visible = match g.marker_flag_override(marker, MARKER_VISIBLE) {
+        Some(false) => told,
+        _ => told || flags & MARKER_VISIBLE != 0,
+    };
+    if !visible || !g.present(marker) {
+        return Shown::No;
+    }
+    if g.marker_flag_override(marker, MARKER_TRAVEL) != Some(false) && g.marker_travel(marker) { Shown::Travel } else { Shown::Known }
+}
+
 /// The player found `marker`: remembered, told to the challenges, rewarded. The
 /// experience gained; none when it was found before.
 pub fn found(g: &mut Game, marker: FormId) -> Option<i64> {

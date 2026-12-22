@@ -139,6 +139,10 @@ pub struct LooseSet {
     pub models: Vec<String>,
     pub names: Vec<String>,
     by: HashMap<Bucket, Vec<usize>>,
+    /// How an item the game makes lies in the world, by its base (`ItemLook`).
+    looks: HashMap<u32, nvv_cooked::loose::ItemLook>,
+    /// The first object the game made during play (the ones before are cooked).
+    made_from: usize,
 }
 
 impl LooseSet {
@@ -213,7 +217,39 @@ impl LooseSet {
                 taken: false,
             });
         }
+        set.made_from = set.objs.len();
+        let looks = std::fs::read_to_string(dir.join("actors").join(nvv_cooked::loose::ItemLook::FILE)).unwrap_or_default();
+        set.looks = looks.lines().filter_map(nvv_cooked::loose::ItemLook::parse).map(|l| (l.base, l)).collect();
         set
+    }
+
+    /// The objects the game made that are drawn: every (index, reference) not taken.
+    pub fn made(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.objs.iter().enumerate().skip(self.made_from).filter(|(_, o)| !o.taken).map(|(k, o)| (k, o.form_id))
+    }
+
+    /// Puts an item the game made in play (dropped, disarmed, left by a script) among the
+    /// loose ones: with its own look (`actors/item_looks.txt`), else as a cooked one of the
+    /// same base, else as `model`. Its index; None without a model to draw.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_made(&mut self, form_id: u32, base: u32, place: Place, pos: Vec3, rot: [f32; 3], name: &str, model: Option<&str>) -> Option<usize> {
+        let known = self.made().find(|&(_, r)| r == form_id).map(|(k, _)| k);
+        if let Some(k) = known {
+            if self.objs[k].base == base && self.objs[k].place == place {
+                return Some(k);
+            }
+            // Another game's: a loaded save counts its made references anew.
+            self.objs[k].taken = true;
+        }
+        let look = self.looks.get(&base).cloned();
+        let like = if look.is_some() { None } else { self.objs.iter().position(|o| o.base == base) };
+        let model = look.as_ref().map(|l| l.model.clone()).or_else(|| like.map(|k| self.model(k).to_string())).or_else(|| model.map(str::to_string))?;
+        let k = self.add(form_id, base, place, pos, rot, &model, name, like)?;
+        if let Some(l) = look {
+            let o = &mut self.objs[k];
+            (o.mass, o.centre, o.half) = (l.mass, l.centre, l.half);
+        }
+        Some(k)
     }
 
     /// Adds an object the game made during play (a weapon fallen from a hand), drawn and

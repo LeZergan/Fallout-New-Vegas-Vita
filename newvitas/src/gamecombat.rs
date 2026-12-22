@@ -628,6 +628,19 @@ impl GameLayer {
         }
     }
 
+    /// The throw a knockdown gave the player's body, once.
+    pub fn player_shove(&mut self) -> Option<glam::Vec3> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        g.take_shove(FormId::PLAYER_REF).map(glam::Vec3::from)
+    }
+
+    /// Lays the player down as an explosion does (the checking script's `knock`).
+    #[cfg(feature = "devscript")]
+    pub fn knock_player(&mut self) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        g.knock_down(FormId::PLAYER_REF, None, [120.0, 0.0, 160.0])
+    }
+
     /// Actor `r` has got up (its get-up shown): its knockout ends.
     pub fn finish_getting_up(&mut self, r: u32) {
         if let GameLayer::Running(g, ..) = self {
@@ -865,6 +878,11 @@ impl GameLayer {
         let cd = data()?;
         let GameLayer::Running(g, ..) = self else { return None };
         let (a_id, t_id, w_id) = (FormId(attacker_ref), FormId(target), FormId(weapon));
+        // The owner's skill with the weapon that set it off, as a shot's (Explosion::GetDamage
+        // @fnv 0x009b0f80, fallout/ai/combat/explosion.cpp); none without an owner or a weapon.
+        let stats = cd.forms.weapons.get(&w_id);
+        let skill = stats.filter(|_| attacker_ref != 0).and_then(|w| w.skill.as_deref()).and_then(fnv_game::functions::av_by_name);
+        let damage = damage * skill.map_or(1.0, |c| damage::skill_bonus(&cd.rules, g.actor_value_now(a_id, c) as f32));
         let (ap, tp) = hit_perks(g, a_id, w_id, t_id);
         let (dt, dr) = target_armor(g, &cd.forms, t_id);
         let b = damage::blast_hit(&cd.rules, &cd.tuning, damage, dt, dr, &ap, &tp);
@@ -886,11 +904,23 @@ impl GameLayer {
         if let (true, false, Some((code, _))) = (r.crippled, r.died, r.limb) {
             crate::gamedisarm::note_cripple(t_id, code);
         }
+        // The blast's share on each limb its body has (the torso and legs) [NVForever
+        // nvf-play combat.rs `blast_limb_hits`, `blast_limbs`; crippled-limbs.md §5]; none
+        // when it killed, knocked out or did not touch the actor.
+        if !r.immune && !r.died && !r.knocked_out && r.dealt > 0.0 {
+            let limbs = crate::hitrules::blast_limbs_of(cd, g, t_id, r.dealt * f64::from(stats.map_or(1.0, |w| w.limb_dmg_mult.max(0.0))));
+            for (code, _, crippled) in g.blast_limbs(t_id, Some(a_id), &limbs) {
+                if crippled {
+                    crate::info!("The blast cripples limb {code} of {}", g.data.name(t_id));
+                    crate::gamedisarm::note_cripple(t_id, code);
+                }
+            }
+        }
         // Knocked down [documented: the EXPL flags "Knock Down - Always" / "By Formula",
         // the Explosion Knockdown Formula, by Agility]: the game lays the actor down
-        // (unconscious.md §5), shown as a knockout (`World::knockouts_frame`). Not the
-        // player here (New Vitas has no knocked-down player yet).
-        if let Some(x) = blast.filter(|_| t_id != FormId::PLAYER_REF && !r.died && !r.immune) {
+        // (unconscious.md §5), shown as a knockout (`World::knockouts_frame`; the player's:
+        // `World::player_down_frame`).
+        if let Some(x) = blast.filter(|_| !r.died && !r.immune) {
             let always = x.flags.iter().any(|f| f == "Knock Down - Always");
             let by_formula = x.flags.iter().any(|f| f == "Knock Down - By Formula");
             let avoid_by = if g.tweaks.knockdown_by_strength { fnv_game::actor_values::STRENGTH } else { fnv_game::actor_values::AGILITY };

@@ -19,6 +19,12 @@ const REST: f32 = 0.3;
 /// The settle must come this soon after the stick was out (seconds).
 const AFTER_RELEASE: f32 = 1.0;
 
+/// A stick that has not moved at all for this long since the game started rests where it is,
+/// however far off (up to [`START_NEAR`]): nobody holds one that still from the first
+/// frame (a right stick resting past [`NEAR`] tilted the view to the sky, device 2026-12-22).
+const START_REST: f32 = 3.0;
+const START_NEAR: f32 = 100.0;
+
 /// The four axes (left x, left y, right x, right y).
 #[derive(Clone, Copy, Debug)]
 pub struct Sticks {
@@ -28,11 +34,14 @@ pub struct Sticks {
     /// Seconds since the axis was last out ([`FAR`]); `None` once the settle after it was
     /// learned. Starts at 0: the first still reading at start-up is a rest too.
     since_out: [Option<f32>; 4],
+    /// Its first reading, while it has not left it ([`START_REST`]).
+    first: [Option<u8>; 4],
+    begun: bool,
 }
 
 impl Default for Sticks {
     fn default() -> Self {
-        Sticks { centre: [128.0; 4], last: [128; 4], still: [0.0; 4], since_out: [Some(0.0); 4] }
+        Sticks { centre: [128.0; 4], last: [128; 4], still: [0.0; 4], since_out: [Some(0.0); 4], first: [None; 4], begun: false }
     }
 }
 
@@ -41,6 +50,9 @@ impl Sticks {
     pub fn feed(&mut self, raw: [u8; 4], dt: f32) -> [u8; 4] {
         let mut out = [128u8; 4];
         let dt = dt.max(0.0);
+        if !std::mem::replace(&mut self.begun, true) {
+            self.first = raw.map(Some);
+        }
         for k in 0..4 {
             let off = (f32::from(raw[k]) - 128.0).abs();
             if off >= FAR {
@@ -58,6 +70,16 @@ impl Sticks {
             if settled && self.since_out[k].is_some_and(|t| t <= AFTER_RELEASE + REST) {
                 self.centre[k] = f32::from(self.last[k]);
                 self.since_out[k] = None;
+            }
+            if self.first[k].is_some_and(|f| (i16::from(raw[k]) - i16::from(f)).abs() > WANDER) {
+                self.first[k] = None;
+            }
+            if self.first[k].is_some() && self.still[k] >= START_REST {
+                if off > NEAR && off <= START_NEAR {
+                    self.centre[k] = f32::from(self.last[k]);
+                    self.since_out[k] = None;
+                }
+                self.first[k] = None;
             }
             out[k] = (f32::from(raw[k]) - self.centre[k] + 128.0).round().clamp(0.0, 255.0) as u8;
         }
@@ -91,6 +113,22 @@ mod tests {
     use super::*;
 
     const DT: f32 = 1.0 / 30.0;
+
+    #[test]
+    fn a_stick_that_never_moved_since_the_start_rests_where_it_is() {
+        let mut s = Sticks::default();
+        let mut out = [0; 4];
+        for f in 0..100 {
+            out = s.feed([128, 128, 128, 48 + (f % 2) as u8], DT);
+        }
+        assert!((i16::from(out[3]) - 128).abs() <= 2, "{out:?}");
+        // One that moved in that time is a push, however still it is held after.
+        let mut s = Sticks::default();
+        for f in 0..200 {
+            out = s.feed([128, 128, 128, if f < 30 { 128 } else { 48 }], DT);
+        }
+        assert_eq!(out[3], 48);
+    }
 
     #[test]
     fn a_stick_resting_off_the_middle_becomes_the_middle() {

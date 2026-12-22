@@ -13,14 +13,14 @@ pub enum Place {
 }
 
 impl Place {
-    fn write(&self) -> String {
+    pub(crate) fn write(&self) -> String {
         match self {
             Place::Exterior(w) => format!("W{w:08X}"),
             Place::Interior(c) => format!("I{c:08X}"),
         }
     }
 
-    fn read(s: &str) -> Option<Place> {
+    pub(crate) fn read(s: &str) -> Option<Place> {
         let (kind, hex) = s.split_at(1);
         let v = u32::from_str_radix(hex, 16).ok()?;
         match kind {

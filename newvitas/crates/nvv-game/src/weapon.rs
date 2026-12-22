@@ -10,6 +10,11 @@ use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::path::Path;
 
+/// The chance that a reload jams, by the weapon's condition in tenths: the game's settings
+/// fWeaponConditionReloadJam1 to 10 (FalloutNV.esm GMST). Firing never jams: its own ten,
+/// fWeaponConditionJam1 to 10, are all 0.
+const RELOAD_JAM: [f32; 10] = [1.0, 0.75, 0.5, 0.25, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0];
+
 /// Unarmed weapon FormID in FalloutNV.esm (`Fists`).
 pub const FISTS_ID: u32 = 0x0000_01F4;
 
@@ -632,8 +637,8 @@ impl Gun {
             return;
         }
         let rel_rate = self.effective_reload_rate();
-        let jam_extra = if self.condition < 0.75 && self.jam_time > 0.0 {
-            let chance = ((0.75 - self.condition) * 0.4).clamp(0.0, 0.3);
+        let chance = RELOAD_JAM[((self.condition.clamp(0.0, 1.0) * 10.0) as usize).min(9)];
+        let jam_extra = if chance > 0.0 && self.jam_time > 0.0 {
             if self.next_roll() < chance {
                 ev.push(GunEvent::Jammed);
                 self.jam_time

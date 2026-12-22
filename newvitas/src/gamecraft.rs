@@ -164,6 +164,12 @@ impl GameLayer {
             }
         }
         g.count_stat(fnv_game::misc_stats::ITEMS_CRAFTED, f64::from(times));
+        // [NVForever crafting.rs `make`.]
+        let ingredients: Vec<FormId> = r.ingredients.iter().map(|&(i, _)| i).collect();
+        g.challenge_crafted(&ingredients, times);
+        for &(id, n) in &r.outputs {
+            g.item_crafted(id, i64::from(crafting::recipe_count(n) * times));
+        }
         Ok(lines)
     }
 

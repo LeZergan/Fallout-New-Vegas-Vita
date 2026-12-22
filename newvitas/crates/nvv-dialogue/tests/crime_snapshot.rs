@@ -49,11 +49,22 @@ fn ownership_witnesses_and_actual_reputation_changes() {
     let seen = game.detect(&settings, witness, player, &Situation { line_of_sight: true, in_view: true, light: 100.0, ..Default::default() }).0;
     assert_eq!(seen.band, Band::Detected);
     assert!(game.crime_witnesses().contains(&witness));
-    assert_eq!(gamecrime::loot_move(&mut game, chest, player, item, stock), stock);
-    assert_eq!(gamecrime::loot_move(&mut game, chest, player, item, stock), 0);
+    assert_eq!(gamecrime::loot_move_at(&mut game, chest, player, item, stock, fnv_sim::Pick::ANY), stock);
+    assert_eq!(gamecrime::loot_move_at(&mut game, chest, player, item, stock, fnv_sim::Pick::ANY), 0);
     assert_eq!(karma(&mut game), start_karma + theft * 2.0);
     let infamy = reputation_real(&game, rep)[0];
     assert!(infamy > 0.0);
+
+    // A worn 10mm pistol (WeapNV10mmPistol) taken from a body keeps its condition, and only
+    // the row's units move.
+    let pistol = FormId(0x0000_434f);
+    let body = game.world.place(container, None, [0.0; 3], [0.0; 3], 1).unwrap();
+    game.world.add_item_at_condition(body, pistol, 1, Some(0.25)).unwrap();
+    game.world.add_item_at_condition(body, pistol, 1, Some(0.5)).unwrap();
+    assert_eq!(gamecrime::loot_move_at(&mut game, body, player, pistol, 5, fnv_sim::Pick::row(Some(0.25), 0)), 1);
+    let worn: Vec<f32> = game.world.inventory_mut(player).unwrap().groups().filter(|g| g.0 == pistol).map(|g| g.1.condition_or_whole()).collect();
+    assert_eq!(worn, [0.25]);
+    assert_eq!(game.world.item_count(body, pistol).unwrap(), 1);
 
     game.world.lock(chest, Some(0)).unwrap();
     let level = fnv_game::lockpick::Level::of(0);

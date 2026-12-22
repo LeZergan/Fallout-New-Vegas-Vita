@@ -372,6 +372,21 @@ impl GameLayer {
         }
     }
 
+    /// How the map shows a cooked Pip-Boy marker not found yet (`gameplaces::shown`).
+    pub fn marker_shown(&self, world: u32, pos: glam::Vec3) -> nvv_game::pipboy::Shown {
+        match (self, self.marker_at(world, pos)) {
+            (Self::Running(g, ..), Some(marker)) => crate::gameplaces::shown(g, marker),
+            _ => nvv_game::pipboy::Shown::No,
+        }
+    }
+
+    /// The saves scripts asked for since the last call: the autosave (`Autosave`) and the
+    /// story's own (`SystemSave`) [NVForever nvf-play save.rs `autosaves`].
+    pub fn script_saves(&mut self) -> (bool, bool) {
+        let Self::Running(g, ..) = self else { return (false, false) };
+        (std::mem::take(&mut g.ui.autosaves) > 0, std::mem::take(&mut g.ui.system_saves) > 0)
+    }
+
     /// The player found a cooked Pip-Boy marker (`gameplaces::found`): the experience.
     pub fn find_marker(&mut self, world: u32, pos: glam::Vec3) -> Option<i64> {
         let marker = self.marker_at(world, pos)?;
@@ -604,6 +619,23 @@ impl GameLayer {
         (line, None)
     }
 
+    /// A trip's end: the player stands at `feet` in worldspace `world`, the game counts the
+    /// travel, and the companions (all not told to wait) and followers come along [NVForever
+    /// travel.rs: `player_entered`, `note_fast_travel`, `bring_teammates`]. How many came.
+    pub fn travelled(&mut self, world: u32, feet: glam::Vec3, yaw: f32) -> usize {
+        use fnv_sim::FormId;
+        let GameLayer::Running(g, sync, _) = self else { return 0 };
+        let pos = feet.to_array();
+        let cell = g.world.placed.world_cell_at(FormId(world), pos);
+        let from = g.world.peek(FormId::PLAYER_REF).map(|p| (p.cell, p.pos));
+        let entered = cell.map(|c| c.0) != sync.cell;
+        sync.cell = cell.map(|c| c.0);
+        sync.written = Some((pos, sync.cell));
+        crate::gamequestevents::player_pose(g, pos, std::f32::consts::FRAC_PI_2 - yaw, cell, entered);
+        g.note_fast_travel();
+        g.bring_teammates(from).len()
+    }
+
     pub fn answer_script_menu(&mut self, menu: u16, button: usize) -> Result<(), String> {
         let Self::Running(g, sync, _) = self else { return Err("game layer is not running".into()) };
         sync.menu_answer = Some(crate::gamequestevents::MenuAnswer::queue(g, menu, button)?);
@@ -728,6 +760,11 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
                     sync.notices.push(format!("{}: {n}", said(g, "sQuestAddedText", "Quest added")));
                 }
                 text.map(|t| format!("> {t}"))
+            }
+            // [NVForever script_events.rs, `ObjectiveCompleted`.]
+            E::ObjectiveCompleted { quest, index, on: true, silent: false } if quest_name(g, *quest).is_some() => {
+                let text = g.data.quests.get(quest).and_then(|d| d.objectives.get(index)).and_then(|o| o.text.clone()).filter(|t| !t.trim().is_empty());
+                text.map(|t| format!("{{COMPLETED}}: {t}"))
             }
             E::ItemAdded { to, item, count, silent: false } if *to == FormId::PLAYER_REF => item_name(g, *item).map(|n| counted_item(&n, *count, &said(g, "sAddItemtoInventory", "added"))),
             E::ItemRemoved { from, item, count, silent: false } if *from == FormId::PLAYER_REF => item_name(g, *item).map(|n| counted_item(&n, *count, &said(g, "sRemoveItemfromInventory", "removed"))),

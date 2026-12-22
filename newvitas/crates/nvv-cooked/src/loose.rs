@@ -24,7 +24,7 @@ pub const ITEM_SIGS: [[u8; 4]; 12] = [*b"ALCH", *b"AMMO", *b"ARMO", *b"BOOK", *b
 
 /// Base types never loose though their model has a dynamic body: they are used in place
 /// (searched, opened, sat on, read) or are actors, light or plants.
-pub const NEVER_LOOSE: [[u8; 4]; 9] = [*b"CONT", *b"DOOR", *b"FURN", *b"TERM", *b"NPC_", *b"CREA", *b"LIGH", *b"TREE", *b"GRAS"];
+pub const NEVER_LOOSE: [[u8; 4]; 10] = [*b"PWAT", *b"CONT", *b"DOOR", *b"FURN", *b"TERM", *b"NPC_", *b"CREA", *b"LIGH", *b"TREE", *b"GRAS"];
 
 /// Whether a placed reference's being shown is the game's to decide, so it is drawn on
 /// its own rather than baked into its cell: initially disabled, or enabled with a parent
@@ -129,6 +129,32 @@ pub struct Loose {
     pub name: String,
 }
 
+/// `actors/item_looks.txt`: how an item lies in the world, for the ones the game makes in
+/// play (dropped, disarmed, left by a script): base, cooked model, mass, its box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemLook {
+    pub base: u32,
+    pub model: String,
+    pub mass: f32,
+    pub centre: [f32; 3],
+    pub half: [f32; 3],
+}
+
+impl ItemLook {
+    pub const FILE: &'static str = "item_looks.txt";
+
+    pub fn line(&self) -> String {
+        let v: Vec<String> = [self.mass].iter().chain(&self.centre).chain(&self.half).map(|v| format!("{:.2}", if v.is_finite() { *v } else { 0.0 })).collect();
+        format!("{:08X} {} {}", self.base, v.join(" "), self.model)
+    }
+
+    pub fn parse(l: &str) -> Option<ItemLook> {
+        let f: Vec<&str> = l.splitn(9, ' ').collect();
+        let n = |k: usize| f.get(k)?.parse::<f32>().ok().filter(|v| v.is_finite());
+        Some(ItemLook { base: u32::from_str_radix(f.first()?, 16).ok()?, model: f.get(8).filter(|m| !m.is_empty())?.to_string(), mass: n(1)?, centre: [n(2)?, n(3)?, n(4)?], half: [n(5)?, n(6)?, n(7)?] })
+    }
+}
+
 impl Loose {
     pub fn line(&self) -> String {
         let flags: String = [(self.item, 't'), (self.holdable, 'h'), (self.disabled, 'd'), (self.fixed, 'f')].iter().filter(|f| f.0).map(|f| f.1).collect();
@@ -188,6 +214,13 @@ impl Loose {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_item_look_reads_back() {
+        let l = ItemLook { base: 0x15169, model: "a b".into(), mass: 2.5, centre: [1.0, -2.0, 0.25], half: [3.0, 4.0, 5.0] };
+        assert_eq!(ItemLook::parse(&l.line()), Some(l));
+        assert_eq!(ItemLook::parse("00015169 1 2 3"), None);
+    }
 
     #[test]
     fn items_are_taken_and_held_with_one_dynamic_body() {

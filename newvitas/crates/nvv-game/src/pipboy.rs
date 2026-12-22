@@ -90,6 +90,15 @@ impl WorldMap {
         let v = 0.5 + F * (((self.nw.1 + 1) as f32 - p.y / 4096.0) / cy - 0.5);
         (u, v)
     }
+
+    /// The position (in the map's projection) at (`u`, `v`) of the picture: [`Self::uv`]
+    /// the other way.
+    pub fn at(&self, u: f32, v: f32) -> Vec3 {
+        const F: f32 = 51.0 / 64.0;
+        let cx = (self.se.0 - self.nw.0 + 1) as f32;
+        let cy = (self.nw.1 - self.se.1 + 1) as f32;
+        Vec3::new((((u - 0.5) / F + 0.5) * cx + self.nw.0 as f32) * 4096.0, ((self.nw.1 + 1) as f32 - ((v - 0.5) / F + 0.5) * cy) * 4096.0, 0.0)
+    }
 }
 
 /// The map pages' picture area on the canvas (x, y, width, height).
@@ -168,6 +177,10 @@ pub struct Art {
     pub map_icon_inv: [Option<usize>; 15],
     pub cursor: Option<usize>,
     pub node: Option<usize>,
+    /// The compass's objective marker and the player's own marker, on the maps too
+    /// [NVForever pipboy/data.rs `QUEST_FILE`, `PC_MARKER_FILE`].
+    pub quest: Option<usize>,
+    pub custom: Option<usize>,
 }
 
 /// The menu's own pictures under `ui/` and the game's textures they are copied from (the
@@ -223,7 +236,13 @@ impl Art {
         let map_icon = std::array::from_fn(|k| load_map(format!("icon_{k}")));
         let map_icon_inv = std::array::from_fn(|k| load_map(format!("icon_{k}_inv")));
         let (cursor, node) = (load_map("cursor".into()), load_map("node".into()));
-        Art { background, scanlines, body, body_broken, face, bars, rad, map_icon, map_icon_inv, cursor, node }
+        let mut load_hud = |name: &str| -> Option<usize> {
+            let b = std::fs::read(dir.join("ui").join("hud").join(format!("{name}.dds"))).ok()?;
+            let gl = &r.gl;
+            r.textures.load_dds(gl, &format!("map_{name}"), &b, 0)
+        };
+        let (quest, custom) = (load_hud("compass_quest"), load_hud("compass_player"));
+        Art { background, scanlines, body, body_broken, face, bars, rad, map_icon, map_icon_inv, cursor, node, quest, custom }
     }
 }
 
@@ -388,10 +407,12 @@ pub struct RepairRow {
     pub after: f32,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Action {
     None,
     Close,
+    /// The player's own map marker is set there (in the map's projection), or taken off.
+    PlaceMarker(Option<Vec3>),
     /// Fast travel to marker `i` (index into [`PipBoy::markers`]).
     Travel(usize),
     /// Tune to the radio list's entry (index into `radio`), or switch off (None).
@@ -431,6 +452,18 @@ pub struct InvRow {
     pub equipped: bool,
     pub weight: f32,
     pub value: i32,
+    /// Which units these are: a weapon's or apparel's condition and mods.
+    pub lot: crate::barter::Lot,
+}
+
+/// How the map shows a place the player has not been to: scripts and people mark places
+/// (ShowMap), some to travel to at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shown {
+    #[default]
+    No,
+    Known,
+    Travel,
 }
 
 /// What the pages show, gathered by the caller.
@@ -531,6 +564,14 @@ pub struct PipBoy {
     /// The quest the player made active (its name): its square filled, its targets on the
     /// compass; none, or one no longer running, is the first running one.
     pub active_quest: Option<String>,
+    /// The markers not found but shown (by [`PipBoy::markers`]' index).
+    pub shown: Vec<Shown>,
+    /// The active quest's targets on this map, in its projection.
+    pub targets: Vec<Vec3>,
+    /// The player's own marker on this map.
+    pub custom: Option<Vec3>,
+    /// The first line the Effects page shows.
+    effects_from: usize,
     /// The repair list while open (over the ITEMS page), and a line for the page (a
     /// repair's result, why one cannot be made).
     pub repair: Option<RepairList>,
@@ -583,7 +624,7 @@ impl PipBoy {
         }
         markers.sort_by(|a, b| a.name.cmp(&b.name));
         let found = vec![false; markers.len()];
-        PipBoy { open: false, list_text: 1.0, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), perks: Vec::new(), special_names: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, card: None, active_quest: None, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, local_view: None, world_view: None, drawn_view: [None; 2], art: Art::default(), travel_ask: None, hits: Vec::new() }
+        PipBoy { open: false, list_text: 1.0, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), perks: Vec::new(), special_names: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, card: None, active_quest: None, shown: Vec::new(), targets: Vec::new(), custom: None, effects_from: 0, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, local_view: None, world_view: None, drawn_view: [None; 2], art: Art::default(), travel_ask: None, hits: Vec::new() }
     }
 
     /// Marks the markers within [`DISCOVER`] of `pos` (horizontally) found; returns the
@@ -638,9 +679,20 @@ impl PipBoy {
         }
     }
 
-    /// The found markers' indices, in list order.
+    /// The found and shown markers' indices, in list order.
     pub fn list(&self) -> Vec<usize> {
-        (0..self.markers.len()).filter(|&i| self.found[i] && self.markers[i].root == self.family).collect()
+        (0..self.markers.len()).filter(|&i| self.shown_as(i) != Shown::No && self.markers[i].root == self.family).collect()
+    }
+
+    /// How marker `i` is on the map: one found is a place to travel to.
+    pub fn shown_as(&self, i: usize) -> Shown {
+        if self.found[i] { Shown::Travel } else { self.shown.get(i).copied().unwrap_or_default() }
+    }
+
+    /// Marker `i`'s icon: its type's, or the undiscovered one [NVForever
+    /// pipboy/data/model.rs `marker_icon`].
+    fn icon_of(&self, i: usize) -> usize {
+        if self.shown_as(i) == Shown::Travel { self.markers[i].kind as usize } else { 0 }
     }
 
     pub fn found_count(&self) -> usize {
@@ -649,7 +701,8 @@ impl PipBoy {
 
     /// The found markers as rounded positions (for the saved game).
     pub fn found_keys(&self) -> Vec<(i32, i32)> {
-        self.list().iter().map(|&i| (self.markers[i].pos.x.round() as i32, self.markers[i].pos.y.round() as i32)).collect()
+        // Every map's, not the shown one's only.
+        self.markers.iter().zip(&self.found).filter(|(_, f)| **f).map(|(m, _)| (m.pos.x.round() as i32, m.pos.y.round() as i32)).collect()
     }
 
     /// Restores the markers found in this saved game.
@@ -836,6 +889,14 @@ impl PipBoy {
         self.sel
     }
 
+    /// The picked row's units, when it is a weapon's or apparel's row of item `id`, and
+    /// whether they are the ones worn or held.
+    pub fn selected_lot(&self, id: u32) -> Option<(crate::barter::Lot, bool)> {
+        self.selected_item().filter(|&i| i == id)?;
+        let items = self.inv_rows();
+        items.get(self.sel.min(items.len().checked_sub(1)?)).filter(|r| r.tab <= 1).map(|r| (r.lot, r.equipped))
+    }
+
     pub fn selected_item(&self) -> Option<u32> {
         if !self.open || self.page().0 != Tab::Items {
             return None;
@@ -988,6 +1049,26 @@ impl PipBoy {
         // CROSS is RadAway, so Rad-X takes the SQUARE, as the Doctor's Bag does on CND.
         if b.square && self.page() == (Tab::Stats, 0) && self.sel == 1 {
             return self.hint_item(3);
+        }
+        // EFF: the next page of a list longer than one.
+        if b.square && self.page() == (Tab::Stats, 0) && self.sel == 2 {
+            let n = self.status_page.effects.len();
+            self.effects_from = if self.effects_from + EFFECT_ROWS < n { self.effects_from + EFFECT_ROWS } else { 0 };
+            return Action::None;
+        }
+        // The maps' Place Marker, at the page's middle (moved there with the fingers): sets
+        // or moves the one marker, or takes it off when it is there already [NVForever
+        // pipboy/data/marker.rs; the question left out, `quick`: design].
+        if b.square && matches!(self.page(), (Tab::Data, 0 | 1)) {
+            let local = self.page().1 == 0;
+            let (Some(m), Some(view)) = (self.map, self.drawn_view[local as usize]) else { return Action::None };
+            let near = self.custom.is_some_and(|c| {
+                let (u, v) = m.uv(c);
+                let (_, _, w, h) = MAP_RECT;
+                let (_, _, su, sv) = view.window();
+                ((u - view.cu) / su * w).hypot((v - view.cv) / sv * h) < 30.0
+            });
+            return Action::PlaceMarker((!near).then(|| m.at(view.cu, view.cv)));
         }
         if b.square && self.page() == (Tab::Stats, 4) {
             self.switch_general();
@@ -1669,7 +1750,7 @@ impl PipBoy {
         match view {
             0 => self.condition_view(ui, &sp),
             1 => radiation_view(ui, &self.art, &sp),
-            2 => effects_view(ui, &sp),
+            2 => effects_view(ui, &sp, self.effects_from),
             k => need_view(ui, &self.art, &ui.own(NEED_TITLES[k - 3]), sp.needs[k - 3], &sp.need_stages[k - 3]),
         }
         ui.text(3, 477.0, 590.0, HEAD * 0.85, AMBER, Align::Center, &format!("{} - {} {}", st.name, ui.own("Level"), st.level));
@@ -1814,7 +1895,7 @@ impl PipBoy {
                 continue;
             }
             if Some(i) != picked {
-                match self.art.map_icon[self.markers[i].kind as usize].or(self.art.map_icon[0]) {
+                match self.art.map_icon[self.icon_of(i)].or(self.art.map_icon[0]) {
                     Some(t) => ui.image(t, p.0 - icon * 0.5, p.1 - icon * 0.5, icon, icon, [0.0, 0.0, 1.0, 1.0], dim),
                     None => ui.rect(p.0 - 5.0, p.1 - 5.0, 10.0, 10.0, dim),
                 }
@@ -1822,6 +1903,40 @@ impl PipBoy {
             if !local {
                 self.hits.push(([p.0 - 22.0, p.1 - 22.0, 44.0, 44.0], Hit::Row(row)));
             }
+        }
+        // The active quest's targets, a dotted line to each from the player on the World Map,
+        // and the player's own marker [NVForever pipboy/data.rs `QUEST_MARKER`, `PathLine`].
+        let spots: Vec<(Vec3, bool)> = self.targets.iter().map(|t| (*t, false)).chain(self.custom.map(|c| (c, true))).collect();
+        let from = to(pu, pv);
+        for (at, own) in spots {
+            let (u, v) = m.uv(at);
+            let p = to(u, v);
+            if !local {
+                let (dx, dy) = (p.0 - from.0, p.1 - from.1);
+                let len = dx.hypot(dy);
+                let mut s = 12.0;
+                while s + 8.0 < len && s < 4000.0 {
+                    let d = (from.0 + dx / len * s, from.1 + dy / len * s);
+                    if inside(d) {
+                        ui.rect(d.0 - 1.5, d.1 - 1.5, 3.0, 3.0, dim);
+                    }
+                    s += 9.0;
+                }
+            }
+            if inside(p) {
+                let (qw, qh) = (56.0 * K, 70.0 * K);
+                match if own { self.art.custom } else { self.art.quest } {
+                    Some(t) => ui.image(t, p.0 - qw * 0.5 + 15.0 * K, p.1 - qh * 0.5 + 5.0 * K, qw, qh, [0.0, 0.0, 1.0, 1.0], AMBER),
+                    None => ui.rect(p.0 - 6.0, p.1 - 6.0, 12.0, 12.0, AMBER),
+                }
+            }
+        }
+        // Where SQUARE puts the player's own marker: the page's middle.
+        {
+            let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+            ui.rect(cx - 7.0, cy - 0.5, 14.0, 1.5, dim);
+            ui.rect(cx - 0.5, cy - 7.0, 1.5, 14.0, dim);
+            ui.text(3, x + w - 6.0, y + 6.0, HEAD * 0.7, AMBER, Align::Right, &ui.phrase("[]) {Place Marker}"));
         }
         // The player's arrow: the part of `glow_cursor.dds` the menu's zoom shows (1.4 times
         // its texels from its top left in a 40 × 51.2 box), turned to the heading plus the
@@ -1845,7 +1960,7 @@ impl PipBoy {
         };
         if let Some(i) = picked.filter(|_| inside((bx, by))) {
             let big = icon * 1.75;
-            match self.art.map_icon_inv[self.markers[i].kind as usize].or(self.art.map_icon_inv[0]) {
+            match self.art.map_icon_inv[self.icon_of(i)].or(self.art.map_icon_inv[0]) {
                 Some(t) => ui.image(t, bx - big * 0.5, by - big * 0.5, big, big, [0.0, 0.0, 1.0, 1.0], AMBER),
                 None => ui.rect(bx - 8.0, by - 8.0, 16.0, 16.0, AMBER),
             }
@@ -2071,15 +2186,22 @@ fn scale_view(ui: &mut Ui, art: &Art, side: Option<(String, String)>, name: &str
 
 /// EFF: one line per source, its name and its changes to the right, lines between, the
 /// list centred in the page; "No Effects" when none [NVForever pipboy.md, Status EFF].
-fn effects_view(ui: &mut Ui, sp: &StatusPage) {
+/// Lines of the Effects page at a time; SQUARE turns to the next ones.
+const EFFECT_ROWS: usize = 7;
+
+fn effects_view(ui: &mut Ui, sp: &StatusPage, from: usize) {
     let (x, w) = (170.0, 735.0);
     if sp.effects.is_empty() {
         ui.text(3, x + w * 0.5, 330.0, BODY * 0.8, AMBER, Align::Center, &ui.word("sStatsNoEffects", "No Effects"));
         return;
     }
-    let shown = sp.effects.len().min(7);
+    let from = if from < sp.effects.len() { from } else { 0 };
+    let shown = (sp.effects.len() - from).min(EFFECT_ROWS);
+    if sp.effects.len() > EFFECT_ROWS {
+        ui.text(3, 900.0, 556.0, HEAD * 0.75, AMBER, Align::Right, &format!("[]) {}/{}", from / EFFECT_ROWS + 1, sp.effects.len().div_ceil(EFFECT_ROWS)));
+    }
     let top = 350.0 - shown as f32 * 28.0;
-    for (k, (name, text)) in sp.effects.iter().take(shown).enumerate() {
+    for (k, (name, text)) in sp.effects.iter().skip(from).take(shown).enumerate() {
         let y = top + k as f32 * 56.0;
         let ns = HEAD * 0.85 * (275.0 / ui.measure(3, HEAD * 0.85, name).max(1.0)).clamp(0.62, 1.0);
         let (n, ns) = fitted(ui, name, 275.0, ns);
@@ -2386,6 +2508,29 @@ mod tests {
     }
 
     #[test]
+    fn a_place_someone_marked_is_listed_but_not_found() {
+        let mut p = PipBoy::new(&[("A".into(), Vec3::ZERO), ("B".into(), Vec3::X * 9000.0), ("C".into(), Vec3::X * 90000.0)]);
+        p.found[0] = true;
+        p.markers[0].kind = 3;
+        p.markers[1].kind = 4;
+        p.shown = vec![Shown::No, Shown::Known, Shown::No];
+        assert_eq!(p.list(), vec![0, 1]);
+        assert_eq!((p.icon_of(0), p.icon_of(1)), (3, 0));
+        assert_eq!(p.found_keys(), vec![(0, 0)]);
+        // Found places of another map are kept in the save too.
+        p.family = 1;
+        assert_eq!((p.list().len(), p.found_keys().len()), (0, 1));
+    }
+
+    #[test]
+    fn a_spot_on_the_map_reads_back_as_its_position() {
+        let m = WorldMap { texture: 0, nw: (-28, 24), se: (24, -28) };
+        let p = Vec3::new(-67_000.0, 3_500.0, 0.0);
+        let (u, v) = m.uv(p);
+        assert!(m.at(u, v).distance(p) < 1.0, "{:?}", m.at(u, v));
+    }
+
+    #[test]
     fn markers_are_found_nearby_and_listed_by_name() {
         let mut p = pip();
         assert_eq!(p.markers.len(), 3, "the bunker once");
@@ -2502,7 +2647,7 @@ mod tests {
         let mut p = pip();
         p.open = true;
         p.set_tab(Tab::Items);
-        let row = |tab: usize, id: u32| InvRow { tab, id, name: "x".into(), count: 1, equipped: false, weight: 1.0, value: 1 };
+        let row = |tab: usize, id: u32| InvRow { tab, id, name: "x".into(), count: 1, equipped: false, weight: 1.0, value: 1, lot: Default::default() };
         p.inv = vec![row(0, 0x10), row(2, 0x20)];
         assert_eq!(p.input(Buttons { square: true, ..Default::default() }), Action::Repair(0x10), "a weapon");
         p.set_sub(2);
@@ -2578,7 +2723,7 @@ mod tests {
         let mut p = pip();
         p.open = true;
         p.set_tab(Tab::Items);
-        let row = |tab: usize, id: u32| InvRow { tab, id, name: "Item".into(), count: 1, equipped: false, weight: 1.0, value: 1 };
+        let row = |tab: usize, id: u32| InvRow { tab, id, name: "Item".into(), count: 1, equipped: false, weight: 1.0, value: 1, lot: Default::default() };
         p.inv = vec![row(0, 0x10), row(3, 0x30)];
         assert_eq!(p.input(Buttons { drop_item: true, ..Default::default() }), Action::Drop(0x10));
         assert_eq!(p.input(Buttons { hotkey_bind: true, ..Default::default() }), Action::BindHotkey(0x10));

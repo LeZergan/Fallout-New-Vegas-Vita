@@ -3,6 +3,7 @@
 //! when CELL DATA bit 1 is set, at XCLW or else the worldspace's default height (WRLD DNAM),
 //! of type XCWT or else WRLD NAM2 [hypothesis: NVForever world.md §6 "Water"].
 
+use crate::interiors::Place;
 use std::io;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -35,10 +36,47 @@ pub struct WaterCell {
     pub look: u16,
 }
 
+/// A placed water (a reference to a placeable water, PWAT): its surface as drawn and the box
+/// the player swims in, whose top is the surface (NVForever fnv-phys water.rs
+/// `PlacedWater`; `TESObjectCELL::GetWaterHeight` @fnv 0x00547250 walks the same references).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pool {
+    pub form_id: u32,
+    pub place: Place,
+    /// Index into [`WaterData::types`].
+    pub look: u16,
+    /// Disabled at the start of the game.
+    pub off: bool,
+    pub centre: [f32; 3],
+    /// Column `i` is the box's axis `i` (row-major).
+    pub rotation: [f32; 9],
+    /// Half extents along the axes; zero without a volume (seen, not swum in).
+    pub half: [f32; 3],
+    /// The surface's triangles, three corners each, in the world.
+    pub corners: Vec<[f32; 3]>,
+}
+
+impl Pool {
+    /// The highest point of the box.
+    pub fn surface(&self) -> f32 {
+        self.centre[2] + (0..3).map(|i| (self.rotation[6 + i] * self.half[i]).abs()).sum::<f32>()
+    }
+
+    /// Whether the point lies over or in the box: in its footprint, not below its bottom.
+    pub fn holds_below(&self, p: [f32; 3]) -> bool {
+        let d = [p[0] - self.centre[0], p[1] - self.centre[1], p[2] - self.centre[2]];
+        let r = &self.rotation;
+        let l = [0, 1, 2].map(|i| r[i] * d[0] + r[3 + i] * d[1] + r[6 + i] * d[2]);
+        self.half[0] > 0.0 && l[0].abs() <= self.half[0] && l[1].abs() <= self.half[1] && l[2] >= -self.half[2]
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WaterData {
     pub types: Vec<WaterLook>,
     pub cells: Vec<WaterCell>,
+    /// Placed waters of every place (`water/placed.txt`, a file of its own).
+    pub pools: Vec<Pool>,
 }
 
 impl WaterData {
@@ -64,6 +102,13 @@ impl WaterData {
         }
         for c in &self.cells {
             o += &format!("cell {} {} {} {}\n", c.grid.0, c.grid.1, c.height, c.look);
+        }
+        for p in &self.pools {
+            o += &format!("pool {:08X} {} {} {}", p.form_id, p.place.write(), p.look, p.off as u8);
+            for v in p.centre.iter().chain(&p.rotation).chain(&p.half).chain(p.corners.iter().flatten()) {
+                o += &format!(" {v}");
+            }
+            o.push('\n');
         }
         o
     }
@@ -100,11 +145,27 @@ impl WaterData {
                     height: num(3)?,
                     look: num(4)? as u16,
                 }),
+                Some("pool") => {
+                    let v = (5..f.len()).map(num).collect::<io::Result<Vec<f32>>>()?;
+                    if v.len() < 15 || (v.len() - 15) % 9 != 0 {
+                        return Err(bad(line));
+                    }
+                    w.pools.push(Pool {
+                        form_id: f.get(1).and_then(|s| u32::from_str_radix(s, 16).ok()).ok_or_else(|| bad(line))?,
+                        place: f.get(2).filter(|s| s.is_ascii() && !s.is_empty()).and_then(|s| Place::read(s)).ok_or_else(|| bad(line))?,
+                        look: num(3)? as u16,
+                        off: byte(4)? != 0,
+                        centre: [v[0], v[1], v[2]],
+                        rotation: std::array::from_fn(|i| v[3 + i]),
+                        half: [v[12], v[13], v[14]],
+                        corners: v[15..].chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+                    });
+                }
                 Some(_) => return Err(bad(line)),
                 None => {}
             }
         }
-        if w.cells.iter().any(|c| c.look as usize >= w.types.len()) {
+        if w.cells.iter().map(|c| c.look).chain(w.pools.iter().map(|p| p.look)).any(|l| l as usize >= w.types.len()) {
             return Err(bad("a cell names a missing type"));
         }
         Ok(w)
@@ -134,7 +195,21 @@ mod tests {
                 wind_speed: [0.065, 0.033, 0.029],
             }],
             cells: vec![WaterCell { grid: (13, 9), height: 2600.0, look: 0 }, WaterCell { grid: (-2, 40), height: -2300.0, look: 0 }],
+            pools: vec![Pool {
+                form_id: 0x12345,
+                place: Place::Interior(0x129E5B),
+                look: 0,
+                off: true,
+                centre: [10.0, 20.0, -50.0],
+                rotation: [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+                half: [100.0, 10.0, 50.0],
+                corners: vec![[0.0, 0.0, 0.5], [1.0, 0.0, 0.5], [1.0, 1.0, 0.5]],
+            }],
         };
+        let p = &w.pools[0];
+        // Turned a quarter: long along y. Its top is the surface; under its floor is no water.
+        assert_eq!(p.surface(), 0.0);
+        assert!(p.holds_below([10.0, 110.0, 30.0]) && !p.holds_below([110.0, 20.0, 0.0]) && !p.holds_below([10.0, 20.0, -101.0]));
         assert_eq!(WaterData::read(&w.write()).unwrap(), w);
     }
 }

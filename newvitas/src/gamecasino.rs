@@ -109,6 +109,13 @@ impl GameLayer {
         g.world.peek(FormId::PLAYER_REF).and_then(|p| p.inventory.as_ref()).map_or(0, |i| i.count(FormId(s.chip)).max(0) as u32)
     }
 
+    /// One more round of a table game: its statistic, and the challenges that count it.
+    fn casino_played(&mut self, stat: u16) {
+        if let GameLayer::Running(g, ..) = self {
+            g.count_stat(stat, 1.0);
+        }
+    }
+
     /// A round's net into the player's chips and the casino's earnings; whether the casino
     /// now shows the player out (the max winnings reached).
     fn casino_settle(&mut self, s: &CasinoSession, net: i64) -> bool {
@@ -144,6 +151,7 @@ impl GameLayer {
                         s.bet = t.clamp_bet(s.bet, chips);
                         match t.deal(s.bet, chips) {
                             Ok(ev) => {
+                                self.casino_played(fnv_game::misc_stats::BLACKJACK_GAMES_PLAYED);
                                 s.msg = String::new();
                                 net = settled(&ev);
                             }
@@ -232,6 +240,7 @@ impl GameLayer {
                 if triangle && table.total() > 0 {
                     let pocket = rl::spin(&mut s.rng);
                     let (_, n) = table.settle(pocket);
+                    self.casino_played(fnv_game::misc_stats::ROULETTE_GAMES_PLAYED);
                     *last = Some(pocket);
                     let colour = rl::colour(pocket).name().to_lowercase();
                     s.msg = format!("{} {{{colour}}}: {}", rl::pocket_name(pocket), if n > 0 { format!("{{You win}} {n}") } else if n == 0 { "{You break even}".into() } else { format!("{{You lose}} {}", -n) });
@@ -250,6 +259,7 @@ impl GameLayer {
                     if bet > chips || chips == 0 {
                         s.msg = "{Chips:} 0".into();
                     } else {
+                        self.casino_played(fnv_game::misc_stats::SLOTS_GAMES_PLAYED);
                         *stops = sl::spin(&mut s.rng, reel.len().max(1));
                         let line = stops.map(|k| reel.get(k).copied().unwrap_or(0));
                         let m = sl::multiple(line);

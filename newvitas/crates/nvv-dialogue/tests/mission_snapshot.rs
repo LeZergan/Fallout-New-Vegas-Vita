@@ -203,6 +203,12 @@ fn walkthrough_detail() {
             eprintln!("event: {event}");
         }
     }
+    // What its scripts reported.
+    for event in trace["events"].as_array().unwrap() {
+        if matches!(event["kind"].as_str(), Some("script_error" | "unhandled" | "skipped")) {
+            eprintln!("script: {event}");
+        }
+    }
     for (i, step) in trace["steps"].as_array().unwrap().iter().enumerate() {
         if !step["error"].is_null() {
             eprintln!("step {i}: {}", step["error"]);

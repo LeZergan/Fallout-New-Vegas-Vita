@@ -169,6 +169,12 @@ impl Script {
                 true
             }
             // The view turned onto an actor's middle, where it is now.
+            "craftable" => {
+                if let Some(w) = world {
+                    w.dev_craftable();
+                }
+                true
+            }
             "aimat" => {
                 if let Some((w, id)) = world.and_then(|w| form(w, words.get(1)).map(|id| (w, id))) {
                     // `aimat <ref> [bone words]`: the bone's name with `_` for spaces.
@@ -181,6 +187,12 @@ impl Script {
             "aim" => {
                 if let Some(w) = world {
                     w.dev_aim([num(1, 0.0), num(2, 0.0), num(3, 0.0)]);
+                }
+                true
+            }
+            "knock" => {
+                if let Some(w) = world {
+                    crate::info!("Script: knock: {}", w.dev_knock());
                 }
                 true
             }
@@ -307,6 +319,21 @@ impl Script {
             "until-menu" => {
                 let at = world.and_then(|w| w.dev_menu()).unwrap_or(0);
                 at as f32 == num(1, 0.0) || late(t, num(2, 60.0), &words)
+            }
+            // As the Pip-Boy's Drop.
+            "drop" => {
+                if let Some(w) = world {
+                    let id = form(w, words.get(1)).unwrap_or(0);
+                    w.dev_drop(id);
+                }
+                true
+            }
+            // As a pick on the Pip-Boy's map: the marker's name, or its start.
+            "travel" => {
+                if let Some(w) = world {
+                    w.dev_travel(&words[1..].join(" "));
+                }
+                true
             }
             "run" => {
                 if let Some(w) = world {

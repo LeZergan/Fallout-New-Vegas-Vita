@@ -33,7 +33,7 @@ impl GameLayer {
     }
 
     /// One try: `take` from the victim's pockets, else place in them; `roll` in [0, 1).
-    pub fn steal(&mut self, victim: u32, item: u32, count: i32, take: bool, roll: f32) -> Steal {
+    pub fn steal(&mut self, victim: u32, (item, lot): (u32, crate::gamebarter::Lot), count: i32, take: bool, roll: f32) -> Steal {
         let chance = self.steal_chance(victim, item, count);
         let GameLayer::Running(g, ..) = self else { return Steal::Failed };
         let (v, i) = (FormId(victim), FormId(item));
@@ -43,11 +43,7 @@ impl GameLayer {
             return Steal::Caught(format!("{name} caught you{}", if turned { "" } else { " (no crime)" }));
         }
         let (from, to) = if take { (v, FormId::PLAYER_REF) } else { (FormId::PLAYER_REF, v) };
-        let moved = g.world.remove_item(from, i, count.max(0)).unwrap_or(0);
-        if moved > 0 && g.world.add_item(to, i, moved).is_err() {
-            let _ = g.world.add_item(from, i, moved);
-            return Steal::Failed;
-        }
+        let moved = g.world.transfer_at(from, to, i, count, crate::gamebarter::pick(lot)).unwrap_or(0);
         if moved <= 0 {
             return Steal::Failed;
         }

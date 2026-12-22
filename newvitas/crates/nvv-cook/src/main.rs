@@ -55,6 +55,9 @@ fn main() {
     // --animated: cook again the exterior cells and interiors that hold a reference moving in
     // place (`actors/objects.txt`, `nvv-actors --objects`: now drawn on its own).
     let animated = args.iter().position(|a| a == "--animated").map(|i| args.remove(i)).is_some();
+    // --pools: the placed waters (`water/placed.txt`), and the cells and interiors that hold
+    // one cooked again without their bare squares.
+    let pools = args.iter().position(|a| a == "--pools").map(|i| args.remove(i)).is_some();
     // --lights: the interiors' lamps for the detection light (`interiors/lights.txt`).
     let lamps = args.iter().position(|a| a == "--lights").map(|i| args.remove(i)).is_some();
     // --survey: only the lists of the worldspaces and interiors to cook (`Cooker::survey`).
@@ -238,6 +241,45 @@ fn main() {
     if lamps {
         let n = cooker.cook_interior_lamps().expect("lamps");
         println!("lamps: {n} interior lights");
+    }
+    if pools {
+        let t = Instant::now();
+        let (_, n) = cooker.cook_pools().expect("cook the placed waters");
+        let mut worlds: Vec<u32> = nvv_cooked::worlds::load(&out).iter().map(|w| w.id).collect();
+        if !worlds.contains(&world) {
+            worlds.insert(0, world);
+        }
+        let list = cooked_cells(&cooker, &out, &worlds);
+        let cells = cooker
+            .fan_out(&list, |c, &(w, (x, y))| {
+                let Some(cell) = c.store.exterior_cell(w, x, y) else { return Ok(false) };
+                let scene = c.store.load_scene_cell(cell)?;
+                let held = c.persistent_at(w, (x, y))?;
+                if !scene.placements.iter().chain(&held).any(|p| c.is_pool(p.base)) {
+                    return Ok(false);
+                }
+                c.cook_cell(w, &scene)?;
+                Ok(true)
+            })
+            .expect("cook the cells with placed water");
+        let ids: Vec<u32> = std::fs::read_to_string(out.join("interiors").join("interiors.txt"))
+            .ok()
+            .and_then(|t| nvv_cooked::interiors::InteriorData::read(&t).ok())
+            .map(|d| d.interiors.iter().map(|i| i.cell).collect())
+            .unwrap_or_default();
+        let rooms = cooker
+            .fan_out(&ids, |c, &id| {
+                let Some(cell) = c.store.cell(id) else { return Ok(false) };
+                let scene = c.store.load_scene_cell(cell)?;
+                if !scene.placements.iter().any(|p| c.is_pool(p.base)) {
+                    return Ok(false);
+                }
+                c.bake_interior(id, cell, &scene, &mut nvv_cook::InteriorStats::default())?;
+                Ok(true)
+            })
+            .expect("cook the interiors with placed water");
+        let done = |v: &[bool]| v.iter().filter(|r| **r).count();
+        println!("placed water: {n} volumes; {} exterior cells and {} interiors cooked again, in {:.1} s", done(&cells), done(&rooms), t.elapsed().as_secs_f32());
     }
     if animated {
         let t = Instant::now();

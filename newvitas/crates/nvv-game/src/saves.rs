@@ -48,6 +48,8 @@ impl AutoSaves {
 pub enum Kind {
     Auto,
     Quick,
+    /// The story's own save (`SystemSave`, before Hoover Dam): one slot, only scripts write it.
+    System,
     Manual(u32),
 }
 
@@ -57,6 +59,7 @@ impl Kind {
         match self {
             Kind::Auto => "auto".into(),
             Kind::Quick => "quick".into(),
+            Kind::System => "system".into(),
             Kind::Manual(n) => format!("save{n:04}"),
         }
     }
@@ -66,6 +69,7 @@ impl Kind {
         match self {
             Kind::Auto => "{Autosave}".into(),
             Kind::Quick => "{Quicksave}".into(),
+            Kind::System => "{System Save}".into(),
             Kind::Manual(n) => format!("{{Save}} {n}"),
         }
     }
@@ -75,6 +79,7 @@ impl Kind {
         match self {
             Kind::Auto => "Autosave".into(),
             Kind::Quick => "Quicksave".into(),
+            Kind::System => "System Save".into(),
             Kind::Manual(n) => format!("Save {n}"),
         }
     }
@@ -83,6 +88,7 @@ impl Kind {
         match self {
             Kind::Auto => "auto".into(),
             Kind::Quick => "quick".into(),
+            Kind::System => "system".into(),
             Kind::Manual(n) => format!("manual {n}"),
         }
     }
@@ -92,6 +98,7 @@ impl Kind {
         match f.next()? {
             "auto" => Some(Kind::Auto),
             "quick" => Some(Kind::Quick),
+            "system" => Some(Kind::System),
             "manual" => Some(Kind::Manual(f.next()?.parse().ok()?)),
             _ => None,
         }
@@ -276,7 +283,7 @@ pub fn now_secs() -> u64 {
 static SLOT_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn canonical(name: &str) -> bool {
-    matches!(name, "auto" | "quick") || name.strip_prefix("save")
+    matches!(name, "auto" | "quick" | "system") || name.strip_prefix("save")
         .and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| Kind::Manual(n).dir_name() == name)
 }
 
