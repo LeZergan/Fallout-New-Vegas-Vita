@@ -198,15 +198,22 @@ impl GameLayer {
             let size = file.metadata().map(|m| m.len()).unwrap_or(0);
             let reader = Progress::new(file, size);
             let r = fnv_snap::from_reader::<State>(reader).map_err(|e| e.to_string());
+            if let Ok(state) = &r {
+                let _ = MARKERS.set(map_markers(state));
+            }
             let _ = tx.send(r);
         });
         match spawned {
             Ok(_) => {
                 crate::info!("Game layer: reading game.snap on its own thread");
                 crate::jobs::spawn(|| {
+                    crate::gametalk::prepared_starts();
                     if crate::gametalk::prepared_times().is_some() {
-                        crate::info!("Voices: timing table ready on loader");
+                        let parts = crate::gametalk::parts_present().len();
+                        crate::info!("Voices: timing table and {parts} parts ready on loader");
                     }
+                    let awards = crate::gameachievements::Achievements::load();
+                    *ACHIEVEMENTS.lock().unwrap_or_else(|p| p.into_inner()) = Some(awards);
                 });
                 GameLayer::Loading { rx, since: crate::now_us() }
             }
@@ -251,36 +258,30 @@ impl GameLayer {
     /// on top of the selected slot's already restored world.
     pub fn begin(&mut self, save: Option<&nvv_game::saves::Slot>) -> Result<Option<String>, String> {
         let GameLayer::Ready(state, _) = *self else { return Ok(None) };
+        // A saved game is made on its own thread; the loading screen goes on until it is in.
+        let restored = match save {
+            Some(s) => match poll_ahead(s.game_file(), s.game_checksum()) {
+                Some(r) => Some(r?),
+                None => return Ok(None),
+            },
+            None => None,
+        };
         let t = crate::now_us();
-        // Packages chosen every 10 s for the actors around the player (phase 4: NVForever's AI
-        // carries them out, `crate::gameai`).
-        let cfg = || fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, package_interval: Some(10.0), quest_scripts_per_frame: Some(16), ..Default::default() };
         let world = || fnv_sim::World::new(&state.0, &state.1, fnv_sim::SimConfig { seed: 1, player_level: 1, ..Default::default() });
         // The lines last as long as their cooked voices (`crate::gametalk::Voices`).
         let voices = std::sync::Arc::new(crate::gametalk::Voices::new(&state.2, std::path::Path::new(crate::config::cooked_dir())));
-        let achievements = crate::gameachievements::Achievements::load();
-        let mut markers = std::collections::HashMap::<u32, Vec<_>>::new();
-        for placed in state.1.refs.values().filter(|placed| placed.map_marker.is_some()) {
-            if let Some(world) = placed.cell.and_then(|cell| state.1.world_of(cell)) {
-                markers.entry(world.0).or_default().push((glam::Vec2::new(placed.pos[0], placed.pos[1]), placed.id));
-            }
-        }
-        if let Some(snap) = save.map(|s| read_game_snapshot(&s.game_file(), s.game_checksum())).transpose()? {
-            // The world as saved (its references, inventories, globals, the player's place),
-            // then the game on it: a fresh world lost all of that on every Continue (the
-            // clock back at 12:00, the inventory as new; found 2026-11-29 by the save probe).
-            let restored = fnv_sim::World::restore(&state.0, &state.1, &snap.sim).map_err(|e| format!("{e:?}")).and_then(|w| fnv_game::Game::restore(&state.2, w, cfg(), &snap));
-            match restored {
-                Ok(mut g) => {
-                    g.voice = Some(voices.clone());
-                    let line = format!("Game layer: NVForever's saved game restored in {:.0} ms; {} quests running", (crate::now_us() - t) as f32 / 1000.0, g.quests.values().filter(|q| q.running).count());
-                    let mut sync = Sync { achievements, markers, reputation: crate::gamecrime::Reputation::new(&g), ..Sync::default() };
-                    sync.achievements.collect(&g.player.achievements, false, &mut sync.achievement_notices);
-                    *self = GameLayer::Running(Box::new(g), sync, voices);
-                    return Ok(Some(line));
-                }
-                Err(e) => return Err(format!("saved game did not restore ({e})")),
-            }
+        let t_voices = crate::now_us();
+        let ahead = ACHIEVEMENTS.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let achievements = ahead.unwrap_or_else(crate::gameachievements::Achievements::load);
+        let markers = MARKERS.get().cloned().unwrap_or_else(|| map_markers(state));
+        let t_markers = crate::now_us();
+        if let Some((mut g, times)) = restored {
+            g.voice = Some(voices.clone());
+            let line = format!("Game layer: NVForever's saved game restored on its thread ({times}); here {:.0} ms (voices {:.0}, achievements and markers {:.0}); {} quests running", (crate::now_us() - t) as f32 / 1000.0, (t_voices - t) as f32 / 1000.0, (t_markers - t_voices) as f32 / 1000.0, g.quests.values().filter(|q| q.running).count());
+            let mut sync = Sync { achievements, markers, reputation: crate::gamecrime::Reputation::new(&g), ..Sync::default() };
+            sync.achievements.collect(&g.player.achievements, false, &mut sync.achievement_notices);
+            *self = GameLayer::Running(g, sync, voices);
+            return Ok(Some(line));
         }
         {
             {
@@ -868,6 +869,113 @@ fn message_text(g: &fnv_game::Game, message: FormId, event: &str) -> String {
     }
 }
 
+type Markers = std::collections::HashMap<u32, Vec<(glam::Vec2, FormId)>>;
+
+/// The placed map markers by world, made by the thread that reads game.snap: walking every
+/// reference took part of Continue's time on the main thread (device log 2026-12-22).
+static MARKERS: std::sync::OnceLock<Markers> = std::sync::OnceLock::new();
+
+fn map_markers(state: &State) -> Markers {
+    let mut markers = Markers::new();
+    for placed in state.1.refs.values().filter(|placed| placed.map_marker.is_some()) {
+        if let Some(world) = placed.cell.and_then(|cell| state.1.world_of(cell)) {
+            markers.entry(world.0).or_default().push((glam::Vec2::new(placed.pos[0], placed.pos[1]), placed.id));
+        }
+    }
+    markers
+}
+
+/// The game's settings here. Packages are chosen every 10 s for the actors around the
+/// player (phase 4: NVForever's AI carries them out, `crate::gameai`).
+fn cfg() -> fnv_game::GameConfig {
+    fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, package_interval: Some(10.0), quest_scripts_per_frame: Some(16), ..Default::default() }
+}
+
+/// The award profile, read while the menu is up; the first game begun takes it.
+static ACHIEVEMENTS: std::sync::Mutex<Option<crate::gameachievements::Achievements>> = std::sync::Mutex::new(None);
+
+/// A saved game made again, and what its steps took.
+type Restored = Result<(Box<fnv_game::Game<'static>>, String), String>;
+struct Ahead {
+    path: std::path::PathBuf,
+    checksum: Option<u32>,
+    rx: Receiver<Restored>,
+}
+/// The slot's game being made on a thread. Another slot asked for replaces it.
+static AHEAD: std::sync::Mutex<Option<Ahead>> = std::sync::Mutex::new(None);
+/// Counts the threads started: one no longer wanted stops waiting for the game's data.
+static AHEAD_TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Starts making slot `s`'s game while the world is put back: reading and decoding it, then
+/// the world and the game as saved. On the main thread that held one frame 3.5-4.3 s of
+/// Continue on the Vita (2026-12-22). [`GameLayer::begin`] takes it.
+pub fn read_ahead(s: &nvv_game::saves::Slot) {
+    if let Err(e) = start_ahead(s.game_file(), s.game_checksum()) {
+        crate::warn!("Game layer: the save's thread did not start ({e})");
+    }
+}
+
+fn start_ahead(path: std::path::PathBuf, checksum: Option<u32>) -> std::io::Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (tx, rx) = channel();
+    let file = path.clone();
+    let turn = AHEAD_TURN.fetch_add(1, Relaxed) + 1;
+    let mut ahead = AHEAD.lock().unwrap_or_else(|p| p.into_inner());
+    *ahead = None;
+    std::thread::Builder::new().name("nv_saveread".into()).stack_size(2 * 1024 * 1024).spawn(move || {
+        let t = crate::now_us();
+        let snap = match read_game_snapshot(&file, checksum) {
+            Ok(snap) => snap,
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                return;
+            }
+        };
+        let t_read = crate::now_us();
+        // Continue can be pressed before the game's data is in.
+        let state = loop {
+            if let Some(state) = STATE.get() {
+                break *state;
+            }
+            if AHEAD_TURN.load(Relaxed) != turn {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let t_state = crate::now_us();
+        // The world as saved (its references, inventories, globals, the player's place),
+        // then the game on it: a fresh world lost all of that on every Continue (the
+        // clock back at 12:00, the inventory as new; found 2026-11-29 by the save probe).
+        let made = fnv_sim::World::restore(&state.0, &state.1, &snap.sim).and_then(|w| {
+            let t_world = crate::now_us();
+            let g = fnv_game::Game::restore(&state.2, w, cfg(), &snap)?;
+            let ms = |a: u64, b: u64| (b - a) as f32 / 1000.0;
+            Ok((Box::new(g), format!("save read {:.0} ms, waited for the data {:.0}, world {:.0}, game {:.0}", ms(t, t_read), ms(t_read, t_state), ms(t_state, t_world), ms(t_world, crate::now_us()))))
+        });
+        let _ = tx.send(made.map_err(|e| format!("saved game did not restore ({e})")));
+    })?;
+    *ahead = Some(Ahead { path, checksum, rx });
+    Ok(())
+}
+
+/// The game of this slot once made; None while its thread works (started here when it is
+/// not the slot read ahead).
+fn poll_ahead(path: std::path::PathBuf, checksum: Option<u32>) -> Option<Restored> {
+    use std::sync::mpsc::TryRecvError;
+    let mut ahead = AHEAD.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(a) = ahead.as_ref().filter(|a| a.path == path && a.checksum == checksum) {
+        let r = match a.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("the save's thread stopped".into()),
+        };
+        *ahead = None;
+        return Some(r);
+    }
+    drop(ahead);
+    start_ahead(path, checksum).err().map(|e| Err(format!("no thread for the save ({e})")))
+}
+
 fn read_game_snapshot(path: &std::path::Path, checksum: Option<u32>) -> Result<fnv_game::game::GameSnapshot, String> {
     let bytes = nvv_game::saves::read_game_bytes(path, checksum)?;
     serde_json::from_slice(&bytes).map_err(|e| format!("cannot decode {} ({e})", path.display()))
@@ -884,4 +992,30 @@ fn broken_game_snapshots_are_load_errors() {
     assert!(read_game_snapshot(&path, None).is_err());
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn a_slot_read_ahead_is_the_slot_begun() {
+    let dir = std::env::temp_dir().join(format!("nvv_ahead_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let slot = |name: &str| dir.join(name).join("nvf.json");
+    for name in ["save0001", "save0002"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        std::fs::write(slot(name), b"{}").unwrap();
+    }
+    let wait = |name: &str| loop {
+        if let Some(r) = poll_ahead(slot(name), None) {
+            break r.err().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    start_ahead(slot("save0001"), None).unwrap();
+    // Another slot never gets it, and the error names the file asked for.
+    assert!(wait("save0002").contains("save0002"));
+    start_ahead(slot("save0001"), None).unwrap();
+    assert!(wait("save0001").contains("save0001"));
+    // Taken once: a load of the same slot later reads it again.
+    assert!(AHEAD.lock().unwrap().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }

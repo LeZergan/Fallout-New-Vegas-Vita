@@ -133,8 +133,9 @@ impl CutReads {
     /// keeps the bytes held to a few MiB) [design].
     pub const MAX_READS: usize = 3;
     /// How long a cut waits for its worker before it reads in place (Vita workers starve
-    /// behind the main thread) [design].
-    pub const WAIT_US: u64 = 2_000_000;
+    /// behind the main thread) [design]. After a load they are busy past 2 s, and reading
+    /// in place held a frame 907 ms (device log 2026-12-22): this only covers a lost job.
+    pub const WAIT_US: u64 = 30_000_000;
 
     /// The files `names` of body `i`: ready, still being read, or to be read in place.
     /// `spawn` runs the read on a worker, `read` reads one file (folder, name).
@@ -228,7 +229,7 @@ pub struct CutPlans {
 impl CutPlans {
     /// How long a cut waits for its worker before it is made in place [design, as
     /// `CutReads::WAIT_US`].
-    pub const WAIT_US: u64 = 2_000_000;
+    pub const WAIT_US: u64 = CutReads::WAIT_US;
 
     /// Body `i`'s cut of `groups` (with group `spawn`'s piece): made, or being made. `make`
     /// gives what it is cut from (`cut_inputs` and the files read ahead), asked only when a

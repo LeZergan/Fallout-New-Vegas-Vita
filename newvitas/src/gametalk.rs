@@ -121,17 +121,42 @@ pub fn prepared_times() -> Option<&'static nvv_cooked::voice_times::Prepared> {
     }).as_ref()
 }
 
+/// The pack parts on the card. Listing the folder took 2.8 s of Continue on the main
+/// thread (device log 2026-12-22), so the menu's loader job asks first.
+pub fn parts_present() -> &'static [u16] {
+    static PARTS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    PARTS.get_or_init(|| {
+        let Ok(files) = std::fs::read_dir(std::path::Path::new(crate::config::cooked_dir()).join("voice")) else { return Vec::new() };
+        files.take(1024).flatten().filter_map(|entry| {
+            let name = entry.file_name();
+            let part = name.to_str()?.strip_prefix("voices.")?.parse::<u16>().ok()?;
+            (name == std::ffi::OsStr::new(&format!("voices.{part:03}"))).then_some(part)
+        }).collect()
+    })
+}
+
+/// [`pak_starts`] of the cooked folder, read once: the menu's loader job asks first (it
+/// took 280-420 ms of Continue on the main thread, device log 2026-12-22).
+pub fn prepared_starts() -> &'static Option<Vec<u32>> {
+    static STARTS: std::sync::OnceLock<Option<Vec<u32>>> = std::sync::OnceLock::new();
+    STARTS.get_or_init(|| pak_starts(std::path::Path::new(crate::config::cooked_dir())))
+}
+
+/// The voice pack index's bucket starts; None without a pack.
+fn pak_starts(cooked: &std::path::Path) -> Option<Vec<u32>> {
+    let mut f = std::fs::File::open(cooked.join("voice").join("voices.idx")).ok()?;
+    let mut head = vec![0u8; PAK_HEAD as usize];
+    f.read_exact(&mut head).ok()?;
+    if &head[0..4] != b"NVVP" || u32::from_le_bytes(head[4..8].try_into().unwrap()) != 2 {
+        return None;
+    }
+    Some(head[12..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<u32>>())
+}
+
 impl Voices {
     pub fn new(data: &'static fnv_game::GameData, cooked: &std::path::Path) -> Voices {
-        let pak = (|| {
-            let mut f = std::fs::File::open(cooked.join("voice").join("voices.idx")).ok()?;
-            let mut head = vec![0u8; PAK_HEAD as usize];
-            f.read_exact(&mut head).ok()?;
-            if &head[0..4] != b"NVVP" || u32::from_le_bytes(head[4..8].try_into().unwrap()) != 2 {
-                return None;
-            }
-            Some(head[12..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<u32>>())
-        })();
+        let ours = cooked == std::path::Path::new(crate::config::cooked_dir());
+        let pak = if ours { prepared_starts().clone() } else { pak_starts(cooked) };
         crate::info!("Voices: {}", match &pak {
             Some(b) => format!("the voice pack indexes {} files", b[256]),
             None => "no voice pack, voices.idx (loose files only)".into(),
@@ -140,15 +165,7 @@ impl Voices {
         let mut parts = HashMap::new();
         if times.is_some() {
             // One directory listing at load replaces a synchronous stat on each first use.
-            if let Ok(files) = std::fs::read_dir(cooked.join("voice")) {
-                for entry in files.take(1024).flatten() {
-                    let name = entry.file_name();
-                    let Some(part) = name.to_str().and_then(|s| s.strip_prefix("voices.")).and_then(|s| s.parse::<u16>().ok()) else { continue };
-                    if name == std::ffi::OsStr::new(&format!("voices.{part:03}")) {
-                        parts.insert(part, true);
-                    }
-                }
-            }
+            parts.extend(parts_present().iter().map(|&part| (part, true)));
             crate::info!("Voices: prepared timings, {} parts present", parts.len());
         }
         Voices { data, times, dir: cooked.to_path_buf(), lengths: Mutex::new(HashMap::new()), found: Mutex::new(HashMap::new()), pak, idx: Mutex::new(None), parts_here: Mutex::new(parts) }

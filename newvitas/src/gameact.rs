@@ -177,8 +177,10 @@ impl<K> Default for LookAhead<K> {
 }
 
 impl<K: PartialEq> LookAhead<K> {
-    /// How long a look waits for its worker before reading in place [design].
-    pub const WAIT_US: u64 = 3_000_000;
+    /// How long a look waits for its worker before reading in place [design]. After a load
+    /// the workers are busy past 3 s, and reading in place held a frame 1662 ms (device
+    /// log 2026-12-22): this only covers a job that was lost.
+    pub const WAIT_US: u64 = 30_000_000;
 
     /// The look for inputs `key` needing `needs`: go now (nothing to read, or read), or
     /// wait. `spawn` runs the reads on a worker; `dir` is the cooked folder.

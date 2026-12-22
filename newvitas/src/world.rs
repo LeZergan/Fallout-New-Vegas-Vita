@@ -251,6 +251,8 @@ pub struct World {
     flash_left: f32,
     impacts: Vec<(Vec3, usize, f32, f32, f32, [f32; 3])>,
     impact_tex: HashMap<String, Option<usize>>,
+    /// The impact pictures of the weapon in hand, read on a worker, uploaded one a frame.
+    impact_ahead: Option<std::sync::mpsc::Receiver<(String, Option<Vec<u8>>)>>,
     /// When the last impact sound played (`seconds`): a shotgun's pellets sound once.
     impact_heard: f32,
     /// Grenade marks shown last frame (logged when it changes).
@@ -1699,6 +1701,7 @@ pub fn load() -> Option<World> {
         flash_left: 0.0,
         impacts: Vec::new(),
         impact_tex: HashMap::new(),
+        impact_ahead: None,
         impact_heard: f32::NEG_INFINITY,
         grenade_marks: 0,
         footstep_heard: "",
@@ -6716,7 +6719,6 @@ impl World {
         if !self.game.running() {
             return;
         }
-        let dir = Path::new(config::cooked_dir());
         let have: Vec<u32> = self.game.inventory().into_iter().filter(|r| r.tab == 0).map(|r| r.id).collect();
         let held = self.gun.def.id;
         self.carried.retain(|c| c.0 == held || have.contains(&c.0));
@@ -6728,12 +6730,11 @@ impl World {
         if new.is_empty() {
             return;
         }
-        // The files are read on a worker; the names join on a later frame.
-        let dir = dir.to_path_buf();
+        // The list is read on a worker; the names join on a later frame.
         let (tx, rx) = std::sync::mpsc::channel();
         self.carried_ahead = Some(rx);
         spawn_job(Box::new(move || {
-            let found = new.into_iter().map(|id| (id, nvv_game::weapon::WeaponDef::load_id(&dir, id).map(|d| d.name))).collect();
+            let found = new.into_iter().map(|id| (id, cooked_weapon_names().get(&id).cloned())).collect();
             let _ = tx.send(found);
         }));
     }
@@ -7384,8 +7385,7 @@ impl World {
     /// hand starts empty and put away, not with the first cooked weapon drawn. The other
     /// carried weapons come back from the game's inventory (`refresh_carried`).
     fn held_adopt(&mut self, new_game: bool) {
-        let dir = Path::new(config::cooked_dir());
-        let equipped = self.game.inventory().into_iter().filter(|r| r.tab == 0).map(|r| r.id).find(|&id| self.game.is_equipped(id) && nvv_game::weapon::WeaponDef::load_id(dir, id).is_some());
+        let equipped = self.game.inventory().into_iter().filter(|r| r.tab == 0).map(|r| r.id).find(|&id| self.game.is_equipped(id) && cooked_weapon_names().contains_key(&id));
         // What the hand holds is always told to the game (`equip_now`: `sync_equipped_weapon`),
         // so a save with no weapon equipped had fists in hand too.
         self.equip_now(equipped.unwrap_or(nvv_game::weapon::FISTS_ID));
@@ -7459,7 +7459,7 @@ impl World {
             return Err("None left".into());
         }
         let name = self.game.item_name(id).or_else(|| self.carried.iter().find(|c| c.0 == id).map(|c| c.1.clone())).unwrap_or_default();
-        if nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), id).is_some() {
+        if cooked_weapon_names().contains_key(&id) {
             self.equip(id);
             self.holstered = false;
             self.game.set_player_weapon_out(true);
@@ -12292,6 +12292,11 @@ impl World {
                     self.gun.def.delay = (1.0 / w.attack_shots_per_sec).max(0.025);
                 }
             }
+            // `fp_attack_chain <seconds> <next>`: the attack clip's `a:` key.
+            self.gun.attack_chain = self.gun.def.clips.get("fp_attack_chain")
+                .and_then(|v| v.split_whitespace().next()?.parse::<f32>().ok())
+                .filter(|t| t.is_finite() && *t > 0.0 && self.gun.def.melee.is_none());
+            self.gun.clip_speed = w.attack_mult.max(0.01) * w.anim_mult.max(0.01);
             self.gun.automatic = w.automatic;
             self.gun.ammo_use = w.ammo_use;
             self.gun.free_fourth_shot = w.free_fourth_shot;
@@ -13172,6 +13177,8 @@ impl World {
         self.gun.round_reload = None;
         let reload_len = h.length(Pose::Reload);
         self.gun.reload_clip = (reload_len > 0.1).then_some(reload_len);
+        let attack_len = h.length(Pose::Attack);
+        self.gun.attack_clip = (attack_len > 0.02).then_some(attack_len);
         if h.has_reload_open() {
             if let Some(hit) = key("fp_reload_hit") {
                 let len = h.length(Pose::Reload);
@@ -13324,6 +13331,8 @@ impl World {
         let Some((tex, life)) = self.gun.def.impacts.get(mat).cloned().filter(|(t, _)| t != "-") else { return };
         let id = match self.impact_tex.get(&tex) {
             Some(t) => *t,
+            // Still on its way from the card: this puff goes without its picture.
+            None if self.impact_ahead.is_some() => None,
             None => {
                 let bytes = nvv_cooked::read_texture(Path::new(config::cooked_dir()), &tex);
                 let t = bytes.and_then(|b| {
@@ -14535,6 +14544,16 @@ impl World {
             *t = now;
         };
         self.flash_left = (self.flash_left - dt).max(0.0);
+        match self.impact_ahead.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok((tex, bytes))) => {
+                if !self.impact_tex.contains_key(&tex) {
+                    let id = bytes.and_then(|b| self.renderer.textures.load_dds(&self.renderer.gl, &tex, &b, 0));
+                    self.impact_tex.insert(tex, id);
+                }
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.impact_ahead = None,
+            _ => {}
+        }
         for x in self.impacts.iter_mut() {
             x.2 += dt;
         }
@@ -16102,6 +16121,9 @@ impl World {
         }
         self.played = s.meta.played;
         crate::info!("Load: {} ({}, level {}, {})", s.meta.kind.label(), s.meta.name, s.meta.level, s.dir.display());
+        if game.is_some() {
+            crate::gamelayer::read_ahead(&s);
+        }
         self.pending_game = game.map(|_| s);
         self.restore(&sv);
     }
@@ -16816,8 +16838,7 @@ impl World {
         // The weapons carried and the one held (its magazine and rounds are `mag` and
         // `reserve`; the others' rounds are among the ammunition).
         if let Some((held, carried)) = sv.weapons.clone() {
-            let dir = Path::new(config::cooked_dir());
-            self.carried = carried.iter().filter_map(|(id, _)| Some((*id, nvv_game::weapon::WeaponDef::load_id(dir, *id)?.name))).collect();
+            self.carried = carried.iter().filter_map(|(id, _)| Some((*id, cooked_weapon_names().get(id)?.clone()))).collect();
             self.mags = carried.iter().copied().collect();
             if held != self.gun.def.id && self.carried.iter().any(|c| c.0 == held) {
                 self.gun.mag = self.mags.get(&self.gun.def.id).copied().unwrap_or(0);
@@ -17460,6 +17481,25 @@ impl World {
         crate::info!("Weapon: swap took model {:.0} ms, files read {:.0} ms ({} files on workers), first-person {:.0} ms, third-person {:.0} ms", t_model as f32 / 1000.0, t_read as f32 / 1000.0, unique.len(), t_hands as f32 / 1000.0, t_body as f32 / 1000.0);
         let files: Vec<String> = g.def.sounds.values().flatten().cloned().collect();
         self.sound.preload_async(&files);
+        // Its impacts' pictures now: the first shot read one in its frame, 233 ms (device
+        // log 2026-12-22).
+        let mut wanted: Vec<String> = g.def.impacts.values().map(|(t, _)| t.clone())
+            .filter(|t| t != "-" && !self.impact_tex.contains_key(t)).collect();
+        wanted.sort();
+        wanted.dedup();
+        self.impact_ahead = None;
+        if !wanted.is_empty() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.impact_ahead = Some(rx);
+            spawn_job(Box::new(move || {
+                for t in wanted {
+                    let bytes = nvv_cooked::read_texture(Path::new(config::cooked_dir()), &t);
+                    if tx.send((t, bytes)).is_err() {
+                        return;
+                    }
+                }
+            }));
+        }
         crate::info!(
             "Weapon: {} in hand ({} damage, {}/{} rounds, {} left of {}, type {}) in {:.0} ms",
             g.def.name,
@@ -17760,7 +17800,7 @@ impl World {
                     self.toast = Some((l, 1.5));
                 }
                 // A gun New Vitas has cooked, now held in NVForever's inventory: in hand; or unequipped -> Fists.
-                if self.game.is_equipped(id) && nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), id).is_some() {
+                if self.game.is_equipped(id) && cooked_weapon_names().contains_key(&id) {
                     self.equip(id);
                 } else if was_active && !self.game.is_equipped(id) && id != nvv_game::weapon::FISTS_ID {
                     self.equip_now(nvv_game::weapon::FISTS_ID);
@@ -19691,6 +19731,19 @@ const VATS_HIT_UNDO: usize = usize::MAX - 4;
 
 /// A slide show's room, by its cell's editor ID: the endings' and the add-ons' openings
 /// [NVForever `nvf_play::hud::slideshow_room`].
+/// The cooked weapons' names (`weapon/list.txt`, one line a file), read once: a save's
+/// carried weapons opened each one's own file for its name, 1.4 s of loading on the
+/// card (device log 2026-12-22).
+fn cooked_weapon_names() -> &'static std::collections::HashMap<u32, String> {
+    static NAMES: std::sync::OnceLock<std::collections::HashMap<u32, String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut names: std::collections::HashMap<u32, String> = nvv_game::weapon::WeaponDef::list(Path::new(config::cooked_dir())).into_iter().collect();
+        // The bare hands need no file (`WeaponDef::load_id`).
+        names.entry(nvv_game::weapon::FISTS_ID).or_insert_with(|| nvv_game::weapon::WeaponDef::fists().name);
+        names
+    })
+}
+
 fn slide_room(name: &str) -> bool {
     name.eq_ignore_ascii_case("Endgame") || name.to_ascii_lowercase().contains("slideshow")
 }

@@ -383,6 +383,14 @@ pub struct Gun {
     /// Seconds of the arms' reload clip at speed 1.0 (a whole-magazine reload lasts the
     /// clip, sped up by the reload rate, as the game plays it), when the arms are loaded.
     pub reload_clip: Option<f32>,
+    /// Seconds of the arms' attack clip at speed 1.0, when the arms are loaded.
+    pub attack_clip: Option<f32>,
+    /// The attack clip's `a:` key at speed 1.0 (`fp_attack_chain`): from there the next
+    /// attack or a reload may cut in.
+    pub attack_chain: Option<f32>,
+    /// The record's attack multiplier x animation multiplier, mods in: how fast a
+    /// semi-automatic weapon plays its attack clip.
+    pub clip_speed: f32,
     cooldown: f32,
     /// Active reload phase, if any.
     reloading: Option<ReloadState>,
@@ -426,7 +434,7 @@ pub enum HandsPose {
     Equipping(f32),
     /// Putting it away: seconds into the unequip clip.
     Unequipping(f32),
-    /// Seconds since the shot.
+    /// Seconds into the attack clip.
     Shot(f32),
     /// Opening clip progress (`0..1`) of a round-by-round reload.
     ReloadOpen(f32),
@@ -473,6 +481,9 @@ impl Gun {
             silenced: false,
             round_reload: None,
             reload_clip: None,
+            attack_clip: None,
+            attack_chain: None,
+            clip_speed: 1.0,
             cooldown: 0.0,
             reloading: None,
             recoil: 0.0,
@@ -532,8 +543,47 @@ impl Gun {
         }
     }
 
-    fn shot_delay(&self) -> f32 {
-        (self.def.delay / self.effective_attack_rate()).max(0.025)
+    /// Seconds between shots: a semi-automatic weapon's next attack waits for its clip's
+    /// `a:` key (stage 3 of Start, Hit, Eject, `a:`, End), so the clip and the rate of fire
+    /// go together; an automatic one has its fire rate.
+    /// fallout/ai/playercharacter.cpp CheckUserInputAttacks @fnv 0x00948310 (`GetStage(4) > 2`),
+    /// fallout_shared/tesanimgroup.cpp SetType @fnv 0x005f2450 (the keys by stage).
+    pub fn shot_delay(&self) -> f32 {
+        let base = match self.attack_chain {
+            Some(chain) if !self.automatic && chain > 0.0 => chain / self.attack_clip_speed(),
+            _ => self.def.delay,
+        };
+        (base / self.effective_attack_rate()).max(0.025)
+    }
+
+    fn attack_clip_speed(&self) -> f32 {
+        if !self.automatic && self.clip_speed.is_finite() && self.clip_speed > 0.0 {
+            self.clip_speed.clamp(0.1, 10.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Whether the last shot's clip has played to its end.
+    fn attack_clip_done(&self) -> bool {
+        match (self.since_shot, self.attack_clip) {
+            (Some(t), Some(len)) => t * self.attack_clip_speed() * self.effective_attack_rate() >= len,
+            _ => self.cooldown <= 0.0,
+        }
+    }
+
+    /// Whether a reload may start now. The button counts only with no attack under way or
+    /// from its clip's `a:` key on, and not under a held trigger; it is dropped otherwise
+    /// (fallout/ai/playercharacter.cpp CheckUserInputAttacks @fnv 0x00948310). An emptied
+    /// magazine reloads by itself (fallout/ai/actor.cpp Actor::UseAmmo @fnv 0x008a89a0): an
+    /// automatic weapon at once, any other once its attack clip is over
+    /// (PlayerCharacter::ReloadWeapon @fnv 0x0095d850, `SetQueued`).
+    fn reload_allowed(&self, trigger_down: bool) -> bool {
+        if self.mag == 0 {
+            self.automatic || self.attack_clip_done()
+        } else {
+            !trigger_down && self.cooldown <= 0.0
+        }
     }
 
     /// fallout/ai/playercharacter.cpp CheckUserInputAttacks @fnv 0x00948310
@@ -542,7 +592,7 @@ impl Gun {
     /// kick to the player's persistent look angles.
     pub fn record_bloom(&self, kick: &mut fnv_combat::spread::Kick, tuning: &fnv_combat::CombatTuning,
                         stats: &fnv_combat::data::WeaponStats, rolls: [f32; 2]) {
-        let interval = (self.def.delay / self.attack_rate.max(0.25)).max(0.025);
+        let interval = self.shot_delay();
         // Keep the existing two rolls per shot. The port reuses the second
         // one for the third sample, so later gameplay rolls stay in sync.
         let mut samples = rolls.into_iter();
@@ -793,7 +843,7 @@ impl Gun {
             }
             return ev;
         }
-        if reload {
+        if reload && self.reload_allowed(trigger_down) {
             self.start_reload(&mut ev);
             return ev;
         }
@@ -882,8 +932,11 @@ impl Gun {
             Draw::Out => {}
         }
         match self.since_shot {
-            Some(t) if t < shot_len => HandsPose::Shot(t),
-            _ => HandsPose::Held,
+            Some(t) => {
+                let t = t * self.attack_clip_speed() * self.effective_attack_rate();
+                if t < shot_len { HandsPose::Shot(t) } else { HandsPose::Held }
+            }
+            None => HandsPose::Held,
         }
     }
 
@@ -1059,6 +1112,33 @@ mod tests {
         }
         assert_eq!(sounds, vec![GunEvent::ReloadSound(1), GunEvent::ReloadSound(2), GunEvent::ReloadDone]);
         assert_eq!((g.mag, g.reserve), (2, 1));
+    }
+
+    #[test]
+    fn a_shot_plays_at_the_weapon_speed_and_holds_the_reload_until_its_chain_key() {
+        // The varmint rifle: `a:` at 1.267 s, end 1.333 s, 1.4 x 1.1 the speed.
+        let mut g = drawn();
+        (g.def.clip, g.mag, g.reserve) = (5, 2, 10);
+        (g.attack_clip, g.attack_chain, g.clip_speed) = (Some(1.333), Some(1.267), 1.54);
+        assert!((g.shot_delay() - 0.8227).abs() < 1e-3);
+        assert_eq!(g.update(true, false, true, 0.0, 0.03), [GunEvent::Shot]);
+        g.update(false, false, true, 0.0, 0.5);
+        assert_eq!(g.hands(1.333), HandsPose::Shot(0.77));
+        // A press during the bolt's motion does nothing, then or later.
+        assert!(g.update(false, true, true, 0.0, 0.1).is_empty());
+        assert!(g.update(false, false, true, 0.0, 0.3).is_empty());
+        assert!(g.update(true, true, true, 0.0, 0.0).contains(&GunEvent::Shot), "the trigger goes first");
+        // The last round: the reload waits for the clip's end, past the chain key.
+        assert_eq!(g.mag, 0);
+        assert!(g.update(false, true, true, 0.0, 0.84).is_empty());
+        assert_eq!(g.update(false, true, true, 0.0, 0.03), [GunEvent::ReloadStart]);
+
+        // An automatic weapon's empty magazine reloads at once.
+        let mut a = drawn();
+        a.automatic = true;
+        a.mag = 1;
+        assert_eq!(a.update(true, false, true, 0.0, 0.01), [GunEvent::Shot]);
+        assert_eq!(a.update(true, true, true, 0.0, 0.01), [GunEvent::ReloadStart]);
     }
 
     #[test]
