@@ -531,3 +531,28 @@ pub fn extract_overlay(data: &[u8], schema: &Schema) -> Result<Vec<OverlayPart>,
     }
     Ok(out)
 }
+
+/// The `ProjectileNode…` nodes of a creature's body-part model: each one's name and place
+/// under the skeleton bone the part's root names (its `Prn` string), the root's own
+/// transform kept (NVForever nvf-assets actor.rs `projectile_nodes`: the protectron's
+/// `ProjectileNode_RHandLaser` in `1hprhandlaser.nif`, hung from `Bip01 R Forearm`).
+pub fn projectile_nodes(data: &[u8], schema: &Schema) -> Option<(String, Vec<(String, [f32; 3])>)> {
+    let file = NifFile::parse(data, Some(schema)).ok()?;
+    let dec = Decoded::new(&file, data, schema);
+    let bone = actor::root_prn(&dec)?;
+    let objects = scene_objects(&file, &dec);
+    let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
+    let mut found = Vec::new();
+    for o in &objects {
+        let Some(name) = o.name.as_deref().filter(|n| n.get(..14).is_some_and(|s| s.eq_ignore_ascii_case("ProjectileNode"))) else { continue };
+        let mut chain = vec![o];
+        let mut cur = o.parent;
+        while let Some(po) = cur.and_then(|p| by_block.get(&p)) {
+            chain.push(po);
+            cur = po.parent;
+        }
+        let t = chain.iter().rev().fold(Transform::IDENTITY, |t, c| compose(&t, &c.transform));
+        found.push((name.to_string(), [t.translation[0], t.translation[1], t.translation[2]]));
+    }
+    Some((bone, found))
+}

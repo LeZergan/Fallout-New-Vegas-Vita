@@ -203,7 +203,7 @@ pub fn skeleton(data: &[u8], schema: &Schema) -> Result<Skeleton, String> {
     Ok(sk)
 }
 
-fn root_prn(dec: &Decoded) -> Option<String> {
+pub(crate) fn root_prn(dec: &Decoded) -> Option<String> {
     let root = dec.get(0)?;
     for &e in root.refs("extra_data").unwrap_or(&[]) {
         let Some(x) = dec.get(e) else { continue };

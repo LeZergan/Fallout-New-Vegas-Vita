@@ -90,6 +90,7 @@ pub(crate) fn short_hash(key: &str) -> String {
 }
 
 mod creature_attacks;
+mod stances;
 
 /// `outfits.txt` with the models of `empty` as `-`, and without the people whose head is one.
 fn without_models(outfits: &str, empty: &HashSet<String>) -> String {
@@ -1567,6 +1568,9 @@ fn main() {
         let mut out = Out::new(out_dir, nvv_cook::Vfs::open(&data, &names), nif_schema);
         let (rigs, clips) = creature_attacks::cook(&mut out).expect("creature attack clips");
         println!("creature attacks: {clips} clips with a Hit key on {rigs} skeletons");
+        let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
+        let lo = LoadOrder::new(&plugins).expect("load order");
+        println!("{}", stances::cook(&lo, &schema, &mut out).expect("creature weapon stances"));
         return;
     }
     let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();

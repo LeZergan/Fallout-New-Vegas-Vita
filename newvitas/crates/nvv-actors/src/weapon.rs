@@ -254,8 +254,10 @@ pub fn cook_weapon_with(lo: &LoadOrder, forms: &fnv_combat::CombatForms, out: &m
     // as "no MODL", 2026-12-03).
     let unarmed = w.anim_type.as_deref().is_some_and(|a| a.starts_with("Hand to Hand"));
     let model_name = match modl.as_deref() {
+        // A creature's built-in weapon is a part of its body: nothing to hold.
+        Some(_) if w.embedded => None,
         Some(m) => Some(weapon_model(out, m)?),
-        None if id.0 == 0x0000_01F4 || unarmed => None,
+        None if id.0 == 0x0000_01F4 || unarmed || w.embedded => None,
         None => return Err("no MODL".into()),
     };
 
