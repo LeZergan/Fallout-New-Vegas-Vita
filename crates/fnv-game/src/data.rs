@@ -2787,7 +2787,7 @@ impl GameData {
     /// inside a quest; docs/spec-notes/dialogue.md §4].
     pub fn lines_by_priority(&self, topic: FormId) -> Vec<FormId> {
         let mut lines: Vec<FormId> = self.topics.get(&topic).cloned().unwrap_or_default();
-        lines.sort_by_key(|i| std::cmp::Reverse(self.line_priority(*i)));
+        lines.sort_by_cached_key(|i| std::cmp::Reverse(self.line_priority(*i)));
         lines
     }
 
@@ -2800,7 +2800,7 @@ impl GameData {
     pub fn lines_tried(&self, topic: FormId) -> Vec<FormId> {
         let Some(merged) = self.shared_lines.get(&topic) else { return self.lines_by_priority(topic) };
         let mut lines = merged.clone();
-        lines.sort_by_key(|i| std::cmp::Reverse(self.line_priority(*i)));
+        lines.sort_by_cached_key(|i| std::cmp::Reverse(self.line_priority(*i)));
         lines
     }
 

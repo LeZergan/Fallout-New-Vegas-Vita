@@ -402,15 +402,30 @@ impl<'a> Game<'a> {
     /// "plays with a filter effect to indicate it's not him"; observed: Black Mountain
     /// Radio's segment lines name Tabitha or Raul Tejada, radio.md §5].
     pub(crate) fn can_say_as(&mut self, speaker: FormId, listener: Option<FormId>, info: FormId, says: Says) -> bool {
-        self.line_verdict(speaker, listener, info, says).is_ok()
+        self.line_gate(speaker, listener, info, says, false).is_ok()
     }
 
     /// [`Game::can_say_as`] with the reason: the line's evaluated conditions when it can be
     /// said, else the first rule that holds it back, checked in the order the game
-    /// checks them. **The one implementation** of the rules: `can_say_as` is this
-    /// function's `is_ok`, so the editor's debugger ([`Game::explain_topic`]) can never
-    /// disagree with the game (docs/design/editor.md §14.3).
+    /// checks them.
     pub(crate) fn line_verdict(&mut self, speaker: FormId, listener: Option<FormId>, info: FormId, says: Says) -> Result<Vec<CondResult>, Blocked> {
+        self.line_gate(speaker, listener, info, says, true)
+    }
+
+    /// A condition list for [`Game::line_gate`]: whether it passes, and with `explain`
+    /// every condition's result (else none, and the evaluation stops as the original's).
+    fn gate_conditions(&mut self, conds: &[crate::cond::Condition], speaker: FormId, listener: Option<FormId>, label: &str, explain: bool) -> (bool, Vec<CondResult>) {
+        if !explain {
+            return (self.conditions_pass(conds, Some(speaker), listener, label), Vec::new());
+        }
+        let r = self.eval_conditions(conds, Some(speaker), listener, label);
+        (crate::cond::combine_results(&r), r)
+    }
+
+    /// **The one implementation** of the rules of [`Game::line_verdict`] (with `explain`)
+    /// and `can_say_as` (its `is_ok`), so the editor's debugger ([`Game::explain_topic`])
+    /// can never disagree with the game (docs/design/editor.md §14.3).
+    fn line_gate(&mut self, speaker: FormId, listener: Option<FormId>, info: FormId, says: Says, explain: bool) -> Result<Vec<CondResult>, Blocked> {
         let data = self.data;
         let dv = self.dialogue_view();
         let Some(def) = dv.info(&info) else { return Err(Blocked::NotALine) };
@@ -440,19 +455,20 @@ impl<'a> Game<'a> {
                 return Err(Blocked::QuestNotRunning(q));
             }
             if let Some(c) = data.quests.get(&q).map(|d| &d.conditions).filter(|c| !c.is_empty()) {
-                let r = match self.quest_cond_memo.as_ref().and_then(|m| m.get(&q)) {
-                    Some(r) => r.clone(),
+                let known = if explain { None } else { self.quest_cond_memo.as_ref().and_then(|m| m.get(&q)) };
+                let (pass, r) = match known {
+                    Some(&pass) => (pass, Vec::new()),
                     None => {
-                        let r = self.eval_conditions(c, Some(speaker), listener, &format!("QUST {q} dialogue"));
+                        let (pass, r) = self.gate_conditions(c, speaker, listener, &format!("QUST {q} dialogue"), explain);
                         if !c.iter().any(|x| x.function == GET_RANDOM_PERCENT) {
                             if let Some(m) = self.quest_cond_memo.as_mut() {
-                                m.insert(q, r.clone());
+                                m.insert(q, pass);
                             }
                         }
-                        r
+                        (pass, r)
                     }
                 };
-                if !crate::cond::combine_results(&r) {
+                if !pass {
                     return Err(Blocked::QuestConditions(q, r));
                 }
             }
@@ -471,8 +487,11 @@ impl<'a> Game<'a> {
                 return Err(Blocked::VoiceType);
             }
         }
-        let r = self.eval_conditions(&def.conditions, Some(speaker), listener, &format!("INFO {info}"));
-        if crate::cond::combine_results(&r) {
+        if def.conditions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (pass, r) = self.gate_conditions(&def.conditions, speaker, listener, &format!("INFO {info}"), explain);
+        if pass {
             Ok(r)
         } else {
             Err(Blocked::Conditions(r))
@@ -549,6 +568,9 @@ impl<'a> Game<'a> {
         let data = self.data;
         let dv = self.dialogue_view();
         let lines = data.lines_tried(topic);
+        if lines.is_empty() {
+            return None;
+        }
         if lines.iter().any(|i| dv.is_follow_up(i)) {
             if let Some(i) = self.select_among(speaker, listener, &lines, &keep, true, Says::Actor) {
                 return Some(i);
@@ -571,9 +593,16 @@ impl<'a> Game<'a> {
     #[allow(clippy::too_many_arguments)]
     fn select_among_but(&mut self, speaker: FormId, listener: Option<FormId>, lines: &[FormId], keep: &impl Fn(&InfoDef) -> bool, lead_only: bool, says: Says, stale: &BTreeSet<FormId>) -> Option<FormId> {
         // The quests' conditions once for the whole choice ([`Game::quest_cond_memo`]).
-        let outer = self.quest_cond_memo.replace(Default::default());
+        // In a list the player is offered, once for all its topics. It is taken out
+        // meanwhile: a choice made inside a condition has its own.
+        let offered = self.offer_cond_memo.take_if(|(s, l, _)| *s == speaker && *l == listener);
+        let shared = offered.is_some();
+        let outer = self.quest_cond_memo.replace(offered.map(|(_, _, m)| m).unwrap_or_default());
         let line = self.select_among_memo(speaker, listener, lines, keep, lead_only, says, stale);
-        self.quest_cond_memo = outer;
+        let memo = std::mem::replace(&mut self.quest_cond_memo, outer);
+        if shared {
+            self.offer_cond_memo = memo.map(|m| (speaker, listener, m));
+        }
         line
     }
 
@@ -1430,12 +1459,17 @@ impl<'a> Game<'a> {
             listed.append(&mut known);
             // Ties: known topics newest first, then the rest (the top-level topics, even
             // one the player also learned) in record order.
+            // Each key once: made in every comparison, they searched the 2281 top-level
+            // topics each time.
+            let top: std::collections::HashSet<FormId> = dv.top_level().iter().copied().collect();
             let key = |t: &FormId| ListKey {
                 priority: priority(t),
-                learned: (!dv.top_level().contains(t)).then(|| self.player.topics.iter().position(|k| k == t)).flatten(),
+                learned: (!top.contains(t)).then(|| self.player.topics.iter().position(|k| k == t)).flatten(),
                 order: dv.topic(t).map_or((usize::MAX, 0), |d| d.order),
             };
-            listed.sort_by(|a, b| key(&a.topic).list_cmp(&key(&b.topic)));
+            let mut keyed: Vec<(ListKey, Link)> = listed.into_iter().map(|l| (key(&l.topic), l)).collect();
+            keyed.sort_by(|a, b| a.0.list_cmp(&b.0));
+            listed = keyed.into_iter().map(|(_, l)| l).collect();
         }
         let mut out = self.offer(actor, &listed);
         if !out.iter().any(|c| c.goodbye && dv.info(&c.info).is_some_and(|d| d.end.is_none())) {
@@ -1483,6 +1517,7 @@ impl<'a> Game<'a> {
         // A dim player's lines read as their topics' Dumb Responses ([`Game::player_dim`]).
         let dim = self.player_dim();
         let listener = Some(FormId::PLAYER_REF);
+        let outer_memo = self.offer_cond_memo.replace((actor, listener, Default::default()));
         let mut out: Vec<Choice> = Vec::new();
         for &link in links {
             let topic = link.topic;
@@ -1526,6 +1561,7 @@ impl<'a> Game<'a> {
                 challenge,
             });
         }
+        self.offer_cond_memo = outer_memo;
         out
     }
 

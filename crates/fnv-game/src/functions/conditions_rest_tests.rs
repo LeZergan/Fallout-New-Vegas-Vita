@@ -295,3 +295,31 @@ fn a_condition_with_no_reference_to_run_on_is_false() {
     assert!(!g.events[before..].iter().any(|e| matches!(e.kind, EventKind::CallFailed { .. })), "{:?}", &g.events[before..]);
     assert!(g.conditions_pass(std::slice::from_ref(&c), Some(NPC_EVIL), None, "test"), "with a subject it reads 0");
 }
+
+/// The list's answer is the one over all its conditions, for every mix of holding, failing
+/// and OR of four; and a condition after a failed one is not asked: GetRandomPercent there
+/// takes no draw (TESCondition::IsTrue @fnv 0x00680c60 stops at the first failure).
+#[test]
+fn a_list_stops_at_its_first_failure_with_the_same_answer() {
+    let f = fixture();
+    let types = ParamTypes::from_catalogue(&f.catalogue);
+    let mut g = game(&f);
+    // IsActorEvil reads 0 or 1; compared with either by "not equal" or "equal".
+    let cond = |g: &mut Game, holds: bool, or: bool| {
+        let evil = ask(g, &types, 0x1139, 0, NPC_EVIL) as f32;
+        let v = json!({"type": u8::from(or) | if holds { 0 } else { 0x20 }, "function": 0x139, "comparison_value_raw": evil.to_bits(), "parameter1_raw": 0, "parameter2_raw": 0});
+        cond::parse(&v, &types, &|local| Some(local)).unwrap()
+    };
+    for bits in 0u32..256 {
+        let list: Vec<_> = (0..4).map(|i| cond(&mut g, bits >> i & 1 == 1, bits >> (4 + i) & 1 == 1)).collect();
+        let all = g.eval_conditions(&list, Some(NPC_EVIL), None, "test");
+        assert_eq!(all.iter().map(|r| r.passed).collect::<Vec<_>>(), (0..4).map(|i| bits >> i & 1 == 1).collect::<Vec<_>>());
+        assert_eq!(g.conditions_pass(&list, Some(NPC_EVIL), None, "test"), cond::combine_results(&all), "{bits:08b}");
+    }
+    let random = json!({"type": 0, "function": 0x4D, "comparison_value_raw": 200.0f32.to_bits(), "parameter1_raw": 0, "parameter2_raw": 0});
+    let random = cond::parse(&random, &types, &|local| Some(local)).unwrap();
+    let list = [cond(&mut g, false, false), random];
+    let before = g.rng.get_word_pos();
+    assert!(!g.conditions_pass(&list, Some(NPC_EVIL), None, "test"));
+    assert_eq!(g.rng.get_word_pos(), before, "no draw after the failure");
+}

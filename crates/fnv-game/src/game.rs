@@ -2129,7 +2129,11 @@ pub struct Game<'a> {
     /// and listener [engineering choice: 96 of a Detection topic's 133 lines asked one of
     /// 32 quests' conditions, each again, for a Gecko that says none (New Vitas on the
     /// Vita, 2026-12-02)]. Conditions with GetRandomPercent are asked each time.
-    pub(crate) quest_cond_memo: Option<std::collections::HashMap<FormId, Vec<crate::cond::CondResult>>>,
+    pub(crate) quest_cond_memo: Option<std::collections::HashMap<FormId, bool>>,
+    /// The same kept over all the topics of one list the player is offered
+    /// (`Game::offer`), with its speaker and listener: each topic asked its quests again,
+    /// and a list held the frame 228-241 ms (New Vitas on the Vita, 2026-12-22).
+    pub(crate) offer_cond_memo: Option<(FormId, Option<FormId>, std::collections::HashMap<FormId, bool>)>,
     /// Every actor's detection state (Normal, Alert, Combat, Lost), its alert and target
     /// lists, and detection events waiting to be heard (`crate::awareness`). The actors'
     /// states and lists and StartCombat's pairs are saved (a fight survives a save and
@@ -3674,6 +3678,7 @@ impl<'a> Game<'a> {
             detection_round: None,
             faction_frame: None,
             quest_cond_memo: None,
+            offer_cond_memo: None,
             awareness: Default::default(),
             provocations: Default::default(),
             nav_switches: Default::default(),
@@ -9428,40 +9433,70 @@ impl<'a> Game<'a> {
     // ---- conditions --------------------------------------------------------------
 
     /// Evaluate a condition list (`subject` and `target` for the run-on choices).
+    ///
+    /// As the original, it stops at the first condition (or OR group) that fails and asks
+    /// no more of an OR group once one of it holds (TESCondition::IsTrue @fnv 0x00680c60,
+    /// tescondition.cpp): the answer is [`cond::combine_results`]'s over them all.
     pub fn conditions_pass(&mut self, conds: &[Condition], subject: Option<FormId>, target: Option<FormId>, label: &str) -> bool {
-        conds.is_empty() || cond::combine_results(&self.eval_conditions(conds, subject, target, label))
+        if conds.is_empty() {
+            return true;
+        }
+        let label: std::sync::Arc<str> = label.into();
+        let outer = std::mem::replace(&mut self.condition_target, target);
+        let mut held = false;
+        let mut pass = true;
+        for (i, c) in conds.iter().enumerate() {
+            held = held || self.eval_condition(c, subject, target, &label).passed;
+            // The group ends here: a plain condition, or the list's last.
+            if !c.or || i + 1 == conds.len() {
+                if !held {
+                    pass = false;
+                    break;
+                }
+                held = false;
+            }
+        }
+        self.condition_target = outer;
+        pass
     }
 
-    /// Each condition of a list evaluated, in order: **the one evaluation** that
-    /// [`Game::conditions_pass`] and the editor's debugger share, so the debugger can never
-    /// disagree with the game (docs/design/editor.md §14.3).
+    /// Each condition of a list evaluated, in order, for the editor's debugger and the
+    /// speech challenges: [`Game::conditions_pass`] evaluates each the same way
+    /// ([`Game::eval_condition`]), so the debugger can never disagree with the game
+    /// (docs/design/editor.md §14.3).
     pub fn eval_conditions(&mut self, conds: &[Condition], subject: Option<FormId>, target: Option<FormId>, label: &str) -> Vec<cond::CondResult> {
         let mut results = Vec::with_capacity(conds.len());
         if conds.is_empty() {
             return results;
         }
+        let label: std::sync::Arc<str> = label.into();
         let outer = std::mem::replace(&mut self.condition_target, target);
         for c in conds {
-            let on = match c.run_on {
-                RunOn::Subject => subject,
-                RunOn::Target => target,
-                RunOn::Reference(r) => r.map(FormId),
-                RunOn::LinkedReference => subject.and_then(|s| self.world.placed.get(s)).and_then(|p| p.linked),
-                RunOn::CombatTarget => subject.and_then(|s| self.combat_target_of(s)),
-                RunOn::Other(_) => None,
-            };
-            let value = self.condition_value(c, on, label);
-            let rhs = match c.rhs {
-                Operand::Value(x) => x,
-                Operand::Global(Some(g)) => self.world.global(FormId(g)).map(|v| v as f64).unwrap_or(0.0),
-                Operand::Global(None) => 0.0,
-            };
-            let passed = !value.is_nan() && c.cmp.test(value, rhs);
-            let value = if value.is_nan() { 0.0 } else { value };
-            results.push(cond::CondResult { value, rhs, passed, or: c.or, on: on.map(|f| f.0) });
+            results.push(self.eval_condition(c, subject, target, &label));
         }
         self.condition_target = outer;
         results
+    }
+
+    /// One condition of a list evaluated: **the one evaluation**.
+    fn eval_condition(&mut self, c: &Condition, subject: Option<FormId>, target: Option<FormId>, label: &std::sync::Arc<str>) -> cond::CondResult {
+        let on = match c.run_on {
+            RunOn::Subject => subject,
+            RunOn::Target => target,
+            RunOn::Reference(r) => r.map(FormId),
+            RunOn::LinkedReference => subject.and_then(|s| self.world.placed.get(s)).and_then(|p| p.linked),
+            RunOn::CombatTarget => subject.and_then(|s| self.combat_target_of(s)),
+            RunOn::Other(_) => None,
+        };
+        let value = self.condition_value(c, on, label.clone());
+        let rhs = match c.rhs {
+            Operand::Value(x) => x,
+            Operand::Global(Some(g)) => self.world.global(FormId(g)).map(|v| v as f64).unwrap_or(0.0),
+            Operand::Global(None) => 0.0,
+        };
+        let passed = !value.is_nan() && c.cmp.test(value, rhs);
+        let value = if value.is_nan() { 0.0 } else { value };
+        cond::CondResult { value, rhs, passed, or: c.or, on: on.map(|f| f.0) }
     }
 
     /// The buttons of a message (indices in record order) whose conditions fail when it
@@ -9499,7 +9534,7 @@ impl<'a> Game<'a> {
         format!("{name}({}) = {} {:?} {}: {}{}", args.join(", "), r.value, c.cmp, r.rhs, r.passed, if c.or { " OR" } else { "" })
     }
 
-    pub(crate) fn condition_value(&mut self, c: &Condition, on: Option<FormId>, label: &str) -> f64 {
+    pub(crate) fn condition_value(&mut self, c: &Condition, on: Option<FormId>, label: impl Into<std::sync::Arc<str>>) -> f64 {
         let ctx = Ctx {
             unit: label.into(),
             opcode: c.opcode(),
