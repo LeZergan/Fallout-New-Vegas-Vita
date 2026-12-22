@@ -380,7 +380,16 @@ impl<'a> Game<'a> {
     pub fn evaluate_package(&mut self, actor: FormId) -> Option<FormId> {
         let p = self.select_package(actor);
         self.set_package(actor, p);
-        self.extra.get(&actor).and_then(|e| e.current_package)
+        let now = self.extra.get(&actor).and_then(|e| e.current_package);
+        match now {
+            Some(_) => {
+                self.no_package.remove(&actor);
+            }
+            None => {
+                self.no_package.insert(actor, self.time);
+            }
+        }
+        now
     }
 
     /// The actor's current package: the one last chosen, or chosen now when it never
@@ -397,6 +406,11 @@ impl<'a> Game<'a> {
                 self.emit(EventKind::Skipped { unit: "packages".into(), what });
                 None
             }
+            // One with no package asks again at every update of its process
+            // (LowProcess::CheckForNewPackage @fnv 0x0090a1a0). Vita adaptation: four times
+            // a second at most. One in ten has none at a time, and the choice asked at every
+            // step was 3.8 ms a frame on the Strip (its robots' lists: 3 ms each).
+            None if self.runs_packages() && self.no_package.get(&actor).is_some_and(|at| (0.0..SCAN_STEP).contains(&(self.time - at))) => None,
             None => self.evaluate_package(actor),
         }
     }

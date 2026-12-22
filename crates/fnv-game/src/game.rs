@@ -2739,6 +2739,8 @@ pub struct Game<'a> {
     /// of their packages that asks for the current package gets the one they had
     /// rather than starting the choice again (`Game::current_package`). Not saved.
     pub(crate) choosing_package: Vec<FormId>,
+    /// The actors whose last choice found no package, and when ([`Game::current_package`]).
+    pub(crate) no_package: BTreeMap<FormId, f64>,
     /// What the soft-lock watchdog reads of the events (`crate::softlock`). Not saved.
     pub softlock_seen: crate::softlock::Seen,
 }
@@ -3871,6 +3873,7 @@ impl<'a> Game<'a> {
             package_scan_due: 0.0,
             package_days: None,
             choosing_package: Vec::new(),
+            no_package: BTreeMap::new(),
             softlock_seen: Default::default(),
         };
         game.other.drivables = crate::drivables::DrivablesState::load(data);

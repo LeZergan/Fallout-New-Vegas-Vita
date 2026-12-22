@@ -235,15 +235,17 @@ model's rule (§4's "How far"): that is the maintainer's to weigh, nothing here 
   least 1 [documented: GECK wiki Armor, "In Fallout: New Vegas, the item must have at
   least 1 DT to be repaired by a vendor"]. Items without a health (DATA health 0) are
   not listed [design]; neither is non-playable armour (the Pip-Boy) [design].
-- **How far**: up to the vendor's Repair skill as a percentage of full condition
-  [hypothesis: the in-game help says vendors "require no special gear to perform the
+- **How far**: `(fRepairSkillBase + (fRepairSkillMax - fRepairSkillBase) x skill / 100) / 10`
+  of full condition, at most full: 40 % at skill 0, 52 % at 20, 100 % at 100
+  [RepairServicesMenu::RepairItem @fnv 0x007b7f70; 4.0 and 10.0, observed at run time,
+  builtin-gmst-defaults.md] (before: the skill itself as a percentage, a hypothesis from the
+  in-game help says vendors "require no special gear to perform the
   repair, they are limited by their own skill. Extremely talented repair vendors may be
   able to restore a weapon or piece of apparel to almost perfect condition" (MESG
   `HelpRepair`); at skill 100 the screenshots restore everything to full]. An item at or
   above that limit is beyond the vendor: its row is dim and the error text reads "The
   vendor's skill is too low to repair this." [design: the words; the original's are set
-  in its code]. FalloutNV.esm has `fRepairSkillMax` 10.0 [observed]; its role is not
-  documented and it is not read.
+  in its code].
 - **The cost**: the item's value × `fItemRepairCostMult` × the condition gained (a
   fraction), rounded to whole caps, halves up, at least 1 [hypothesis, fitted to the
   screenshots: Varmint Rifle (value 75) from 34 % costs 98 (75 × 2 × 0.655 = 98.3); 9mm

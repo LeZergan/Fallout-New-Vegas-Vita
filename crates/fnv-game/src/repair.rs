@@ -66,11 +66,16 @@ pub struct RepairRequest {
 pub struct RepairSettings {
     /// `fItemRepairCostMult` [observed: 2.0 in FalloutNV.esm].
     pub cost_mult: f32,
+    /// `fRepairSkillBase`: how far a vendor of Repair 0 restores an item, in tenths of its
+    /// full condition [observed: 4.0 at run time, no record sets it].
+    pub skill_base: f32,
+    /// `fRepairSkillMax`: the same at Repair 100 [observed: 10.0 in FalloutNV.esm].
+    pub skill_max: f32,
 }
 
 impl Default for RepairSettings {
     fn default() -> RepairSettings {
-        RepairSettings { cost_mult: 2.0 }
+        RepairSettings { cost_mult: 2.0, skill_base: 4.0, skill_max: 10.0 }
     }
 }
 
@@ -79,7 +84,11 @@ impl RepairSettings {
     /// defaults for those they do not.
     pub fn from_settings(setting: impl Fn(&str) -> Option<f32>) -> RepairSettings {
         let d = RepairSettings::default();
-        RepairSettings { cost_mult: setting("fItemRepairCostMult").unwrap_or(d.cost_mult) }
+        RepairSettings {
+            cost_mult: setting("fItemRepairCostMult").unwrap_or(d.cost_mult),
+            skill_base: setting("fRepairSkillBase").unwrap_or(d.skill_base),
+            skill_max: setting("fRepairSkillMax").unwrap_or(d.skill_max),
+        }
     }
 }
 
@@ -264,9 +273,11 @@ pub fn vendor_lists(gear: Gear, health: Option<i32>, dt: Option<f32>, condition:
     sound && (gear == Gear::Weapon || dt.is_some_and(|d| d >= 1.0))
 }
 
-/// The condition (a fraction) a vendor with this Repair skill restores an item to.
-pub fn vendor_limit(skill: f32) -> f32 {
-    (skill / 100.0).clamp(0.0, 1.0)
+/// The condition (a fraction) a vendor with this Repair skill restores an item to:
+/// 40 % and 0.6 % more for each point (RepairServicesMenu::RepairItem @fnv 0x007b7f70,
+/// decomp fallout/interface/menus/repairservicesmenu.cpp).
+pub fn vendor_limit(s: &RepairSettings, skill: f32) -> f32 {
+    ((s.skill_base + (s.skill_max - s.skill_base) * skill / 100.0) / 10.0).clamp(0.0, 1.0)
 }
 
 /// What a vendor would do for one item.
@@ -287,14 +298,21 @@ impl Quote {
     }
 }
 
-/// What a vendor with `skill` asks for an item of `value` caps at `condition`.
+/// What a vendor with `skill` asks for an item of `value` caps at `condition`. One that
+/// comes to half a cap or less has no price and is not repaired
+/// (GamePlayFormulas::GetRepairCost @fnv 0x00648230, decomp
+/// fallout_shared/gameplayformulas.cpp; the rows of
+/// RepairServicesMenu::InitFunc @fnv 0x007b7920 need one above 0).
 pub fn vendor_quote(s: &RepairSettings, value: i32, condition: f32, skill: f32) -> Quote {
     let from = condition.clamp(0.0, 1.0);
-    let to = vendor_limit(skill);
+    let to = vendor_limit(s, skill);
     if to <= from {
         return Quote::Beyond;
     }
     let caps = value.max(0) as f32 * s.cost_mult * (to - from);
+    if caps <= 0.5 {
+        return Quote::Beyond;
+    }
     Quote::Repair { to, cost: ((caps + 0.5).floor() as u32).max(1) }
 }
 
@@ -359,18 +377,20 @@ mod tests {
         assert_eq!(vendor_quote(&s, 35, 0.55, 100.0), Quote::Repair { to: 1.0, cost: 32 });
         // A Minigun (5500) a tenth of a percent short: 11 caps.
         assert_eq!(vendor_quote(&s, 5500, 0.999, 100.0).cost(), Some(11));
-        // Anything short of full costs at least a cap.
-        assert_eq!(vendor_quote(&s, 1, 0.999, 100.0).cost(), Some(1));
+        // What comes to half a cap or less has no price, so no repair; above, a whole cap.
+        assert_eq!(vendor_quote(&s, 1, 0.999, 100.0), Quote::Beyond);
+        assert_eq!(vendor_quote(&s, 1, 0.7, 100.0).cost(), Some(1));
     }
 
     #[test]
     fn a_vendor_goes_no_further_than_its_skill() {
         let s = RepairSettings::default();
-        assert_eq!(vendor_quote(&s, 100, 0.3, 60.0), Quote::Repair { to: 0.6, cost: 60 });
-        assert_eq!(vendor_quote(&s, 100, 0.6, 60.0), Quote::Beyond);
-        assert_eq!(vendor_quote(&s, 100, 0.7, 60.0), Quote::Beyond);
-        assert_eq!(vendor_limit(150.0), 1.0);
-        assert_eq!(vendor_limit(-5.0), 0.0);
+        // 40 % and 0.6 % for each point of its skill.
+        let limit = |skill| (vendor_limit(&s, skill) * 1000.0).round() / 1000.0;
+        assert_eq!((limit(0.0), limit(20.0), limit(60.0), limit(100.0), limit(150.0)), (0.4, 0.52, 0.76, 1.0, 1.0));
+        assert_eq!(vendor_quote(&s, 100, 0.3, 60.0), Quote::Repair { to: vendor_limit(&s, 60.0), cost: 92 });
+        assert_eq!(vendor_quote(&s, 100, 0.761, 60.0), Quote::Beyond);
+        assert_eq!(vendor_quote(&s, 100, 0.8, 60.0), Quote::Beyond);
     }
 
     #[test]
