@@ -2130,6 +2130,8 @@ pub struct Game<'a> {
     /// 32 quests' conditions, each again, for a Gecko that says none (New Vitas on the
     /// Vita, 2026-12-02)]. Conditions with GetRandomPercent are asked each time.
     pub(crate) quest_cond_memo: Option<std::collections::HashMap<FormId, bool>>,
+    /// The lines each kind of speaker may say of a topic (`crate::sayable`).
+    pub(crate) sayable_kept: crate::sayable::Kept,
     /// The same kept over all the topics of one list the player is offered
     /// (`Game::offer`), with its speaker and listener: each topic asked its quests again,
     /// and a list held the frame 228-241 ms (New Vitas on the Vita, 2026-12-22).
@@ -3678,6 +3680,7 @@ impl<'a> Game<'a> {
             detection_round: None,
             faction_frame: None,
             quest_cond_memo: None,
+            sayable_kept: Default::default(),
             offer_cond_memo: None,
             awareness: Default::default(),
             provocations: Default::default(),

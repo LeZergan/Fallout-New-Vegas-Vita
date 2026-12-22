@@ -23,6 +23,7 @@
 use crate::cond::{CondResult, Operand, RunOn};
 use crate::data::{info_flag, InfoDef};
 use crate::game::{Game, LineKind, LineLook, Speech};
+use crate::sayable::Sayable;
 use crate::trace::EventKind;
 use fnv_sim::{clock, FormId};
 use rand_core::RngCore;
@@ -50,7 +51,7 @@ pub const WALK_UP_REACH: f32 = 300.0;
 
 /// GetRandomPercent's function index (opcode 0x104D − 0x1000, `functions::mod`): a quest's
 /// conditions that ask it are not kept for a choice ([`Game::quest_cond_memo`]).
-const GET_RANDOM_PERCENT: u16 = 0x4D;
+pub(crate) const GET_RANDOM_PERCENT: u16 = 0x4D;
 
 /// The dialogue menu's code [documented: GECK wiki GetMenuTargetRef, owner export: menu
 /// 1009's target is the actor being spoken to; observed: one script of the masters
@@ -538,7 +539,7 @@ impl<'a> Game<'a> {
     pub fn has_greeting(&mut self, speaker: FormId) -> bool {
         let data = self.data;
         let Some(topic) = data.greeting else { return false };
-        data.lines_tried(topic).iter().any(|&i| self.can_say(speaker, Some(FormId::PLAYER_REF), i))
+        self.sayable(speaker, topic).lines.iter().any(|&i| self.can_say(speaker, Some(FormId::PLAYER_REF), i))
     }
 
     /// [`Game::select_line`] among the lines `keep` accepts: the others count as lines
@@ -549,8 +550,7 @@ impl<'a> Game<'a> {
 
     /// [`Game::select_line_where`] for an actor or a radio station ([`Game::can_say_as`]).
     pub(crate) fn select_line_as(&mut self, speaker: FormId, listener: Option<FormId>, topic: FormId, keep: impl Fn(&InfoDef) -> bool, says: Says) -> Option<FormId> {
-        let data = self.data;
-        let lines = data.lines_tried(topic);
+        let lines = self.sayable(speaker, topic);
         self.select_among(speaker, listener, &lines, &keep, false, says)
     }
 
@@ -565,13 +565,12 @@ impl<'a> Game<'a> {
     /// 34]. Greetings and SayTo keep the plain rule: there the stored first line is said
     /// (the Legion's and Yes Man's chains need it).
     pub(crate) fn select_choice_line(&mut self, speaker: FormId, listener: Option<FormId>, topic: FormId, keep: impl Fn(&InfoDef) -> bool) -> Option<FormId> {
-        let data = self.data;
         let dv = self.dialogue_view();
-        let lines = data.lines_tried(topic);
-        if lines.is_empty() {
+        let lines = self.sayable(speaker, topic);
+        if lines.lines.is_empty() {
             return None;
         }
-        if lines.iter().any(|i| dv.is_follow_up(i)) {
+        if lines.lines.iter().any(|i| dv.is_follow_up(i)) {
             if let Some(i) = self.select_among(speaker, listener, &lines, &keep, true, Says::Actor) {
                 return Some(i);
             }
@@ -582,7 +581,7 @@ impl<'a> Game<'a> {
     /// Steps 2 and 3 of [`Game::select_line`] over `lines` in their order; with
     /// `lead_only`, follow-up lines ([`GameData::follow_up_targets`]) count as lines the
     /// speaker cannot say.
-    fn select_among(&mut self, speaker: FormId, listener: Option<FormId>, lines: &[FormId], keep: &impl Fn(&InfoDef) -> bool, lead_only: bool, says: Says) -> Option<FormId> {
+    fn select_among(&mut self, speaker: FormId, listener: Option<FormId>, lines: &Sayable, keep: &impl Fn(&InfoDef) -> bool, lead_only: bool, says: Says) -> Option<FormId> {
         self.select_among_but(speaker, listener, lines, keep, lead_only, says, &BTreeSet::new())
     }
 
@@ -591,7 +590,7 @@ impl<'a> Game<'a> {
     /// taken does not change: a stale line still counts as one the speaker can say, so a
     /// line stored further down is not said in its place.
     #[allow(clippy::too_many_arguments)]
-    fn select_among_but(&mut self, speaker: FormId, listener: Option<FormId>, lines: &[FormId], keep: &impl Fn(&InfoDef) -> bool, lead_only: bool, says: Says, stale: &BTreeSet<FormId>) -> Option<FormId> {
+    fn select_among_but(&mut self, speaker: FormId, listener: Option<FormId>, lines: &Sayable, keep: &impl Fn(&InfoDef) -> bool, lead_only: bool, says: Says, stale: &BTreeSet<FormId>) -> Option<FormId> {
         // The quests' conditions once for the whole choice ([`Game::quest_cond_memo`]).
         // In a list the player is offered, once for all its topics. It is taken out
         // meanwhile: a choice made inside a condition has its own.
@@ -607,15 +606,16 @@ impl<'a> Game<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn select_among_memo(&mut self, speaker: FormId, listener: Option<FormId>, lines: &[FormId], keep: &impl Fn(&InfoDef) -> bool, lead_only: bool, says: Says, stale: &BTreeSet<FormId>) -> Option<FormId> {
+    fn select_among_memo(&mut self, speaker: FormId, listener: Option<FormId>, groups: &Sayable, keep: &impl Fn(&InfoDef) -> bool, lead_only: bool, says: Says, stale: &BTreeSet<FormId>) -> Option<FormId> {
         let dv = self.dialogue_view();
         // Once for all the lines: a talking activator listens as its talking actor
         // ([`Game::line_verdict`], [`Game::conditions_target`]).
         let listener = listener.map(|l| self.conditions_target(l));
         let kept = |i: &FormId| !(lead_only && dv.is_follow_up(i)) && dv.info(i).is_some_and(keep);
+        let lines = &groups.lines;
         let mut at = 0;
         while at < lines.len() {
-            let end = group_end(&dv, lines, at);
+            let end = groups.group_end(at);
             // A plain line is a group of one; a Random pool may be more.
             let sayable: Vec<FormId> = lines[at..end].iter().copied().filter(|i| kept(i) && self.can_say_as(speaker, listener, *i, says)).collect();
             let fresh: Vec<FormId> = sayable.iter().copied().filter(|i| !stale.contains(i)).collect();
@@ -2116,8 +2116,7 @@ impl<'a> Game<'a> {
         let now = self.time;
         self.idle_said.retain(|_, at| now - *at < IDLE_LINE_MEMORY);
         let stale: BTreeSet<FormId> = self.idle_said.keys().copied().collect();
-        let data = self.data;
-        let lines = data.lines_tried(topic);
+        let lines = self.sayable(actor, topic);
         let listener = Some(FormId::PLAYER_REF);
         let Some(info) = self.select_among_but(actor, listener, &lines, &keep, false, Says::Actor, &stale) else {
             if kind != LineKind::Hello {
@@ -2275,7 +2274,7 @@ impl<'a> Game<'a> {
         let Some(at) = lines.iter().position(|&i| i == said.info) else { return };
         let later: Vec<FormId> = lines[at + 1..].to_vec();
         let listener = said.target.or(Some(FormId::PLAYER_REF));
-        let Some(info) = self.select_among(speaker, listener, &later, &|_: &InfoDef| true, false, Says::Actor) else { return };
+        let Some(info) = self.select_among(speaker, listener, &Sayable::of(&self.dialogue_view(), later), &|_: &InfoDef| true, false, Says::Actor) else { return };
         let kind = if said.say_to { LineKind::SayTo } else { LineKind::Say };
         self.say_line(speaker, said.target, said.topic, info, kind);
         self.set_line_look(speaker, said.look);

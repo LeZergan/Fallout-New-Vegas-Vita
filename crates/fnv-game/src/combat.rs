@@ -863,7 +863,13 @@ impl Game<'_> {
         let damage = self.code_mod_hook(crate::code_mod::Hook::Damage { target, attacker: info.attacker, weapon: info.weapon }, damage);
         // ToggleImmortalMode [documented]: 1 keeps the player's Health at 1 or more, as an
         // essential actor's; 2 takes no Health or limb damage at all (`crate::nvse_jip9`).
-        let immortal = if target == FormId::PLAYER_REF { self.immortal_mode() } else { 0 };
+        // God mode takes none either, a fall's included (PlayerCharacter::CheckGodMode
+        // @fnv 0x00952730, playercharacter.cpp: no health or limb is lowered).
+        let immortal = match target {
+            FormId::PLAYER_REF if self.toggles.god_mode => 2,
+            FormId::PLAYER_REF => self.immortal_mode(),
+            _ => 0,
+        };
         if immortal == 2 {
             if let Some(l) = info.limb.as_mut() {
                 l.damage = 0.0;

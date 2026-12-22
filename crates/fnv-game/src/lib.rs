@@ -268,6 +268,7 @@ pub mod story_guards;
 pub mod style_weapon;
 pub mod talking_activators;
 pub mod runner;
+pub(crate) mod sayable;
 pub mod save_repairs;
 pub mod services;
 pub mod sight;

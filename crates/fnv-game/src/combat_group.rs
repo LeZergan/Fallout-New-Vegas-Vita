@@ -621,6 +621,13 @@ impl Game<'_> {
                 if self.is_dead(receiver) || !self.present(receiver) || self.awareness.state(receiver) == State::Combat || self.combat_disabled(receiver) || self.is_frenzied(receiver) {
                     continue;
                 }
+                // Heard already (looked at below for a starter other than the foe itself):
+                // asked first, as a pack in a fight calls the same comrades each round
+                // [engineering choice: nothing asked in between changes anything].
+                let heard = |g: &Self, about| g.awareness.get(receiver).is_some_and(|a| a.alarms.iter().any(|x| x.owner == about));
+                if starter == about && heard(self, about) {
+                    continue;
+                }
                 // A package that skips Fallout behaviour without Observe Combat Behavior
                 // keeps its actor out of its allies' fights: it takes no alarm (it still
                 // detects and fights for itself). [observed: HELIOS One's stasis
@@ -652,12 +659,13 @@ impl Game<'_> {
                 // "Unaggressive: will not initiate combat", Assistance "Helps Nobody";
                 // #5018: Vault 3's caged captives share FiendFriendFaction with the Fiends,
                 // took their alarms about Boone and the player and were killed by Boone].
-                let kin = self.kin(receiver, c.actor);
-                let keeps_out = assistance == 0 && actor_value(self, receiver, crate::actor_values::AGGRESSION).unwrap_or(0.0) as i64 == 0;
-                if (!kin || keeps_out) && !crate::provocation::helps(assistance, relation) {
-                    continue;
+                if !crate::provocation::helps(assistance, relation) {
+                    let keeps_out = assistance == 0 && actor_value(self, receiver, crate::actor_values::AGGRESSION).unwrap_or(0.0) as i64 == 0;
+                    if keeps_out || !self.kin(receiver, c.actor) {
+                        continue;
+                    }
                 }
-                if self.awareness.get(receiver).is_some_and(|a| a.alarms.iter().any(|x| x.owner == about)) {
+                if heard(self, about) {
                     continue;
                 }
                 // A grudge against the foe it was called about, and against the starter it
