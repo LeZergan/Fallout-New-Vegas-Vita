@@ -192,6 +192,7 @@ pub fn import(bytes: &[u8], cosave: Option<&[u8]>, state: &State, cooked: &Path,
     let pins = count(&mut g, BOBBY_PINS);
 
     let sv = nvv_game::save::SaveGame {
+        ai: None,
         place,
         pos: feet,
         yaw,

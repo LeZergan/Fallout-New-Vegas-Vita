@@ -27,7 +27,7 @@ impl TimedAttack {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NpcGun {
     /// One-bone model in `actors/models`, held at the skeleton's `Weapon` node.
     pub model: String,
@@ -59,10 +59,19 @@ pub struct NpcGun {
     pub automatic: bool,
     pub fire_rate: f32,
     pub semi_delay: [f32; 2],
+    /// Projectiles a shot (a shotgun's pellets), from the record (with `paced`).
+    pub pellets: u32,
     /// Its ranges, from the weapon's record (with `paced`).
     pub reach: crate::tactics::Reach,
     /// The weapon type's walks while it faces its target: forward, back, left, right.
     pub step_clips: [Option<String>; 4],
+    /// The weapon type (`1hp`) and its attack's group (`attackright`), which pick a
+    /// creature's own clips (`crate::stances`), and what those give: the attack clip's
+    /// length and the reload clip.
+    pub prefix: String,
+    pub stem: String,
+    pub attack_length: Option<f32>,
+    pub reload_clip: Option<String>,
 }
 
 #[derive(Default)]
@@ -87,7 +96,7 @@ impl Arms {
                     let n = |i: usize| f[i].parse::<f32>().unwrap_or(0.0);
                     if let Some(id) = hex(f[1]) {
                         let files = if f[9] == "-" { Vec::new() } else { f[9].split(',').map(|s| format!("sound/{s}")).collect() };
-                        a.guns.insert(id, NpcGun { model: f[2].to_string(), damage: n(3).max(1.0), delay: n(4).max(0.05), spread: n(5), range: n(6).max(300.0), min: n(7), max: n(8).max(1.0), files, aim_clip: None, attack_clip: None, run_clip: None, block_clip: None, aim_up_clip: None, aim_down_clip: None, paced: false, automatic: false, fire_rate: 0.0, semi_delay: [0.0; 2], reach: Default::default(), step_clips: Default::default() });
+                        a.guns.insert(id, NpcGun { model: f[2].to_string(), damage: n(3).max(1.0), delay: n(4).max(0.05), spread: n(5), range: n(6).max(300.0), min: n(7), max: n(8).max(1.0), files, aim_clip: None, attack_clip: None, run_clip: None, block_clip: None, aim_up_clip: None, aim_down_clip: None, paced: false, automatic: false, fire_rate: 0.0, semi_delay: [0.0; 2], pellets: 1, ..Default::default() });
                         last = Some(id);
                     }
                 }

@@ -50,7 +50,7 @@ mod streaming_tests {
             }),
             area: None, pending: None, ready: None, nav: NavGraph::default(),
             route: BTreeSet::new(), wanted_route: BTreeSet::new(),
-            linked: BTreeSet::new(), level_check: 0.0,
+            linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: Vec::new(), viewer: None, level_check: 0.0,
             ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), held: Default::default(),
         }
     }
@@ -216,6 +216,24 @@ impl Pieces {
     }
 }
 
+/// Seconds walked at a time of a passed hour, and how many before the clock is looked at.
+const PASS_STEP: f32 = 0.25;
+const PASS_CHUNK: f32 = 2.0;
+/// Farther than this an actor is taken to be out of the player's sight.
+const UNSEEN: f32 = 6000.0;
+
+/// The actors that stand still this step, whatever their package asks.
+struct Standing(std::collections::HashSet<FormId>);
+
+impl fnv_ai::Mover for Standing {
+    fn walk(&mut self, actor: FormId, walker: &mut fnv_nav::follow::Walker, _: &fnv_nav::NavGraph, _: f32) -> Option<fnv_nav::follow::WalkEvent> {
+        self.0.contains(&actor).then(|| {
+            walker.moving = false;
+            fnv_nav::follow::WalkEvent::Moved
+        })
+    }
+}
+
 pub struct GameAi {
     pieces: std::sync::Arc<Pieces>,
     pub area: Option<Area>,
@@ -231,6 +249,15 @@ pub struct GameAi {
     linked: BTreeSet<Key>,
     /// Seconds to the next look at who is where (process levels).
     level_check: f32,
+    /// Seconds of walking owed for hours waited or slept.
+    owed: f32,
+    /// Lines for the log, handed over by the next step.
+    notes: Vec<String>,
+    /// The cooked furniture's markers by reference, until the first area hands them to
+    /// the AI ([`Markers`]).
+    markers: Vec<(u32, u8)>,
+    /// Where the player sees from.
+    pub viewer: Option<(nvv_cooked::interiors::Place, [f32; 3])>,
     pub ai: fnv_ai::Ai,
     /// Actors with no walk or run clip (the ravens, the turrets, the spore plants, Mr.
     /// House): handed to the AI rooted, so no package, sandbox or push moves them; their
@@ -240,6 +267,60 @@ pub struct GameAi {
     /// Actors held where they are while New Vitas plays a clip that moves them (getting
     /// off furniture): their feet and heading, put back after each AI step.
     pub held: std::collections::HashMap<u32, ([f32; 3], f32)>,
+}
+
+/// The marker IDs of each furniture base, from the cooked pieces of it: nobody picks a
+/// crucifix (marker 10) for a seat of its own accord [NVForever fnv_ai::furniture].
+struct Markers(std::collections::HashMap<FormId, Vec<u8>>);
+
+impl Markers {
+    fn of(g: &fnv_game::Game, refs: Vec<(u32, u8)>) -> Markers {
+        let mut by: std::collections::HashMap<FormId, Vec<u8>> = Default::default();
+        for (r, marker) in refs {
+            let Some(p) = g.world.placed.get(FormId(r)) else { continue };
+            let list = by.entry(p.base).or_default();
+            if !list.contains(&marker) {
+                list.push(marker);
+            }
+        }
+        Markers(by)
+    }
+}
+
+impl fnv_sim::furniture_facts::FurnitureFacts for Markers {
+    fn marker_ids(&self, base: FormId) -> Option<&[u8]> {
+        self.0.get(&base).map(Vec::as_slice)
+    }
+
+    // Which skeletons have clips for which piece is not cooked: everyone stays eligible.
+    fn fit(&self, _: fnv_sim::furniture_facts::ActorKind, _: &str, _: FormId) -> fnv_sim::furniture_facts::Fit {
+        fnv_sim::furniture_facts::Fit::Unknown
+    }
+}
+
+/// The reference and marker of each cooked piece of furniture (`actors/furniture.txt`).
+fn read_markers(cooked: &Path) -> Vec<(u32, u8)> {
+    let text = std::fs::read_to_string(cooked.join("actors").join("furniture.txt")).unwrap_or_default();
+    parse_markers(&text)
+}
+
+fn parse_markers(text: &str) -> Vec<(u32, u8)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let r = u32::from_str_radix(f.next()?, 16).ok()?;
+            Some((r, f.nth(5)?.parse().ok()?))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod marker_tests {
+    #[test]
+    fn a_furniture_line_gives_its_reference_and_marker() {
+        let text = "0007F69E I0007EA61 -575 -4060 8258 4.712 12 s Chair\nbad\n0007F6A0 W000DA726 1 2 3 0.5 10 s Cross\n";
+        assert_eq!(super::parse_markers(text), vec![(0x7F69E, 12), (0x7F6A0, 10)]);
+    }
 }
 
 impl GameAi {
@@ -256,7 +337,7 @@ impl GameAi {
             locks,
             disabled,
         };
-        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), route: BTreeSet::new(), wanted_route: BTreeSet::new(), linked: BTreeSet::new(), level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), held: Default::default() })
+        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), route: BTreeSet::new(), wanted_route: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), held: Default::default() })
     }
 
     /// The graph's doors as the game has them now: a lock a script or a pick changed or one
@@ -267,7 +348,18 @@ impl GameAi {
         let there = self.ai.apply_door_presence(g, &mut self.nav);
         if let (Some(a), b) | (b, Some(a)) = (locks, there) {
             let n = a.len() + b.map_or(0, |b| b.len());
-            crate::info!("NPC AI: doors changed: {} locked, {} not there; {n} actors plan again", self.nav.door_locks.len(), self.nav.disabled_doors.len());
+            self.notes.push(format!("NPC AI: doors changed: {} locked, {} not there; {n} actors plan again", self.nav.door_locks.len(), self.nav.disabled_doors.len()));
+        }
+        // Navmeshes scripts switch, objects that bar the way and come and go, and a closed
+        // door in a refused way that has opened (NVForever residents.rs `switch_navmeshes`).
+        if let Some(a) = self.ai.apply_navmesh_switches(g, &mut self.nav) {
+            self.notes.push(format!("NPC AI: scripts switched navmeshes; {} actors plan again", a.len()));
+        }
+        if let Some(a) = self.ai.apply_doors_opened(g) {
+            self.notes.push(format!("NPC AI: a door that barred a way is open; {} actors choose again", a.len()));
+        }
+        if let Some((which, a)) = self.ai.apply_obstacles(g, &mut self.nav) {
+            self.notes.push(format!("NPC AI: {} obstacles come or gone; {} actors plan again", which.len(), a.len()));
         }
     }
 
@@ -282,7 +374,25 @@ impl GameAi {
             },
             pos,
         };
-        let path = self.nav.find_path(at(from), at(to), &fnv_nav::PathParams::default()).map_err(|e| e.to_string())?;
+        let (from, to) = (at(from), at(to));
+        let path = match self.nav.find_path(from, to, &fnv_nav::PathParams::default()) {
+            Ok(path) => path,
+            // Beyond the loaded cells: to the place nearest it that can be walked to from here;
+            // the way is asked again as the player goes, and more cells are in by then.
+            Err(e) if from.space == to.space => {
+                let start = self.nav.locate(from.space, from.pos, 200.0).ok_or_else(|| e.to_string())?;
+                let area = self.nav.area[start as usize];
+                let away = |p: [f32; 3]| (p[0] - to.pos[0]).hypot(p[1] - to.pos[1]);
+                let near = (0..self.nav.area.len() as u32)
+                    .filter(|&t| self.nav.area[t as usize] == area)
+                    .map(|t| self.nav.centre(t))
+                    .min_by(|a, b| away(*a).total_cmp(&away(*b)))
+                    .filter(|&p| away(p) + 100.0 < away(from.pos))
+                    .ok_or_else(|| e.to_string())?;
+                self.nav.find_path(from, fnv_nav::Place { space: from.space, pos: near }, &fnv_nav::PathParams::default()).map_err(|e| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         let leg = path.legs.into_iter().next().ok_or("no leg")?;
         Ok((leg.points, leg.door.map(|d| d.door)))
     }
@@ -420,6 +530,10 @@ impl GameAi {
         let (NavRequest { area, route }, (nav, pieces, ms_nav)) = self.ready.take()?;
         let tris = nav.tris.len();
         self.nav = nav;
+        if !self.markers.is_empty() {
+            let facts = Markers::of(g, std::mem::take(&mut self.markers));
+            self.ai.set_furniture_facts(std::sync::Arc::new(facts));
+        }
         self.ai.graph_replaced();
         self.doors_in_line(g);
         self.area = Some(area);
@@ -558,6 +672,51 @@ impl GameAi {
         }
     }
 
+    /// An hour of a wait or a sleep passed: everyone's walks for it are owed.
+    pub fn owe_hour(&mut self, g: &fnv_game::Game<'static>) {
+        let scale = g.world.forms.global_by_edid(fnv_sim::clock::TIME_SCALE).map(|(id, v)| g.world.global(id).unwrap_or(v)).filter(|s| *s > 0.0).unwrap_or(30.0);
+        let hour = (3600.0 / f64::from(scale)) as f32;
+        self.owed = (self.owed + hour).min(hour * 2.0);
+    }
+
+    /// Whether walks of passed hours are owed ([`GameAi::owe_hour`]).
+    pub fn owes(&self) -> bool {
+        self.owed > 0.0
+    }
+
+    /// Walks what is owed for at most `ms`; it ends when nobody is on the way (`Ai::
+    /// pass_time`; NVForever residents.rs `pass_hours`). True once nothing is owed.
+    pub fn pass_owed(&mut self, g: &mut fnv_game::Game<'static>, ms: u64) -> bool {
+        let until = crate::now_us() + ms * 1000;
+        while self.owed > 0.0 && crate::now_us() < until {
+            self.owed -= PASS_CHUNK;
+            if self.ai.pass_time(g, &self.nav, PASS_CHUNK, PASS_STEP) == 0 {
+                self.owed = 0.0;
+            }
+        }
+        self.owed <= 0.0
+    }
+
+    /// The hours owed but not walked are let go.
+    pub fn forget_owed(&mut self) {
+        self.owed = 0.0;
+    }
+
+    /// A script moved the clock by more than an hour: those the player cannot see (another
+    /// place, or [`UNSEEN`] from [`GameAi::viewer`]) go where their package has them now
+    /// (`Ai::hour_jumped`, NVForever residents.rs `after_hour_jump`).
+    fn after_hour_jump(&mut self, g: &mut fnv_game::Game<'static>) {
+        let Some(j) = g.take_hour_jump() else { return };
+        let Some(eye) = self.viewer else { return };
+        let here = match eye.0 {
+            nvv_cooked::interiors::Place::Interior(c) => Space::Interior(c),
+            nvv_cooked::interiors::Place::Exterior(w) => Space::World(w),
+        };
+        let unseen = |p: fnv_nav::Place| p.space != here || (0..3).map(|k| (p.pos[k] - eye.1[k]).powi(2)).sum::<f32>() > UNSEEN * UNSEEN;
+        let put = self.ai.hour_jumped(g, &self.nav, &unseen);
+        self.notes.push(format!("NPC AI: a script set the clock from {:.1} to {:.1}: {} of {} actors put at their package's place", j.from, j.to, put.len(), self.ai.agents.len()));
+    }
+
     /// One update of the AI (its packages carried out, the walks taken a step).
     pub fn step(&mut self, g: &mut fnv_game::Game<'static>, dt: f32) -> Vec<String> {
         let Some(area) = self.area else { return Vec::new() };
@@ -570,14 +729,24 @@ impl GameAi {
             return Vec::new();
         }
         self.level_check -= dt;
-        let lines = if self.level_check <= 0.0 {
+        let mut lines = if self.level_check <= 0.0 {
             self.level_check = 0.5;
             self.levels(g)
         } else {
             Vec::new()
         };
         self.doors_in_line(g);
-        self.ai.update(g, &self.nav, dt);
+        self.after_hour_jump(g);
+        // One talking, greeted or waiting to be talked to stands where it is (NVForever
+        // residents.rs `held_by_talk`).
+        let held = self.ai.agents.keys().copied().filter(|&id| {
+            (g.in_actor_conversation(id) && !g.conversation_moves(id)) || self.ai.holds_for_chat(id) || g.greets_player(id) || g.using_stimpak(id)
+        }).collect();
+        self.ai.update_moved(g, &self.nav, dt, &mut Standing(held));
+        // Hellos to the player, talks between actors, idle chatter, words on what the
+        // player does and on a fight near by, a script's Look (`fnv_ai::social`; the
+        // original's Actor::StartGreetingPlayer @fnv 0x008bc3d0, fallout/ai/actor.cpp).
+        self.ai.social(g, &self.nav, dt);
         for (r, (feet, heading)) in &self.held {
             if let Some(a) = self.ai.agents.get_mut(&FormId(*r)) {
                 a.walker.feet = *feet;
@@ -599,6 +768,7 @@ impl GameAi {
             }
         }
         self.ai.events.clear();
+        lines.append(&mut self.notes);
         lines
     }
 

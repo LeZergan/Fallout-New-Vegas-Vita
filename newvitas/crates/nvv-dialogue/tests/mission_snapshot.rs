@@ -34,7 +34,7 @@ fn fort_consoles_read_the_button_while_the_vita_menu_is_open() {
         assert_eq!(game.boxes.first(), Some(&front));
         assert!(!game.quest(house).objectives[&30].completed);
         let now = game.time;
-        gamequestevents::frame(&mut game, false, false, &mut pending);
+        gamequestevents::frame(&mut game, false, false, 0.0, &mut pending);
         assert_eq!(game.time, now, "only MenuMode ran for the answer");
         assert!(!game.boxes.contains(&front));
         assert!(pending.is_none());

@@ -225,7 +225,7 @@ impl GameLayer {
 
     /// Poll the snapshot reader, or advance the running game and collect its events.
     /// When paused, collect events from input and AI without advancing the clock.
-    pub fn frame(&mut self, tick: bool, loading: bool) -> Option<String> {
+    pub fn frame(&mut self, tick: bool, loading: bool, seconds: f32) -> Option<String> {
         match self {
             GameLayer::Loading { rx, since } => {
                 let r = rx.try_recv().ok()?;
@@ -245,7 +245,7 @@ impl GameLayer {
                 }
             }
             GameLayer::Running(g, sync, _) => {
-                crate::gamequestevents::frame(g, tick, loading, &mut sync.menu_answer);
+                crate::gamequestevents::frame(g, tick, loading, seconds, &mut sync.menu_answer);
                 notices_from_events(g, sync);
                 sync.achievements.collect(&g.player.achievements, true, &mut sync.achievement_notices);
                 None
@@ -548,7 +548,7 @@ impl GameLayer {
     /// frame runs.
     pub fn frame_loading_only(&mut self) -> Option<String> {
         match self {
-            GameLayer::Loading { .. } => self.frame(false, false),
+            GameLayer::Loading { .. } => self.frame(false, false, 0.0),
             _ => None,
         }
     }

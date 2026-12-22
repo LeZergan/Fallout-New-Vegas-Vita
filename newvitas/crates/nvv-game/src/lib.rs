@@ -12,6 +12,7 @@ pub mod combat;
 pub mod control_text;
 pub mod controls;
 pub mod creature_attacks;
+pub mod stances;
 pub mod dialogue;
 pub mod footsteps;
 pub mod furniture;

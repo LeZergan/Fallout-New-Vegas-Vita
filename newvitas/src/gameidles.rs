@@ -101,6 +101,10 @@ pub struct IdleDriver {
     cross_ahead: Option<std::sync::Arc<std::sync::Mutex<Option<(HashSet<FormId>, Option<FormId>)>>>>,
     /// The idle the player's own activation plays (`activation`).
     player_run: Option<Run>,
+    /// When the actors near are next looked at for a stimpak, and until when one whose clip
+    /// would not play is left out.
+    stim_in: f32,
+    no_stim: HashMap<FormId, f64>,
     /// Idles the rules asked of the player, for the player's body (`play_player`).
     pub player_asked: Vec<FormId>,
 }
@@ -119,6 +123,10 @@ const LIFE_DISTANCE: f32 = 2500.0;
 /// [design].
 const PACKAGE_IDLE_DISTANCE: f32 = 7000.0;
 const LIFE_EVERY: f32 = 1.0;
+/// Seconds between two looks at who needs a stimpak, and before one whose idle was broken
+/// off tries again [design].
+const STIMPAK_EVERY: f32 = 0.25;
+const STIMPAK_RETRY: f64 = 3.0;
 
 /// The first fidget look: a period after the actor stood still, spread over its second half
 /// by the reference for the weapon-away fidgets [NVForever engine `first_check`].
@@ -153,6 +161,8 @@ impl IdleDriver {
             cross: None,
             cross_ahead: None,
             player_run: None,
+            stim_in: 0.0,
+            no_stim: HashMap::new(),
             player_asked: Vec::new(),
         }
     }
@@ -190,6 +200,7 @@ impl IdleDriver {
     pub fn frame(&mut self, g: &mut fnv_game::Game<'static>, actors: &mut nvv_render::actors::ActorSet, index: &HashMap<u32, usize>, place: nvv_cooked::interiors::Place, eye: glam::Vec3, dt: f32) -> Vec<String> {
         let mut log = Vec::new();
         self.clock += dt as f64;
+        self.stimpaks_wanted(g, actors, dt, &mut log);
         // Asked by the rules (scripts, packages, dialogue lines). The player's own (the
         // opening) are played by the first-person rig.
         for req in std::mem::take(&mut g.idle_requests) {
@@ -265,10 +276,11 @@ impl IdleDriver {
                 }
             }
         }
+        self.stimpaks_used(g, index, &mut log);
         // Loops and fades; walking off leaves an idle.
         let mut finished = Vec::new();
         for (&i, (r, source)) in self.runs.iter_mut() {
-            let walking = actors.states.get(i).is_some_and(|s| s.dead || matches!(s.clip, nvv_render::actors::Clip::Walk | nvv_render::actors::Clip::Run | nvv_render::actors::Clip::Attack));
+            let walking = actors.states.get(i).is_some_and(|s| s.dead || (*source != IdleSource::Stimpak && matches!(s.clip, nvv_render::actors::Clip::Walk | nvv_render::actors::Clip::Run | nvv_render::actors::Clip::Attack)));
             // A fight's clip over it (aiming, a swing, a block, a hit reaction) ends it too,
             // but the stimpak, played over what it does (`npc_stimpaks`).
             let fighting = *source != IdleSource::Stimpak && (actors.whole(i) || actors.overlay.contains_key(&i));
@@ -291,6 +303,52 @@ impl IdleDriver {
             actors.idle_layer.insert(i, (r.clip.clip.clone(), r.t, r.weight()));
         }
         log
+    }
+
+    /// Those near who are hurt and carry a stimpak begin to use it (`Game::stimpak_wanted`,
+    /// NVForever engine npc_stimpaks.rs; the original's CombatProcedureUseCombatItem::Update
+    /// @fnv 0x009daab0, fallout/ai/combat/combatprocedureusecombatitem.cpp: its idle, then
+    /// the item).
+    fn stimpaks_wanted(&mut self, g: &mut fnv_game::Game<'static>, actors: &nvv_render::actors::ActorSet, dt: f32, log: &mut Vec<String>) {
+        self.stim_in -= dt;
+        if self.stim_in > 0.0 {
+            return;
+        }
+        self.stim_in = STIMPAK_EVERY;
+        for &i in &self.life_near {
+            let (Some(p), Some(s)) = (actors.placed.get(i), actors.states.get(i)) else { continue };
+            let id = FormId(p.form_id);
+            if s.dead || s.fall > 0.0 || self.no_stim.get(&id).is_some_and(|t| self.clock < *t) {
+                continue;
+            }
+            // What gives way to it.
+            let free = self.runs.get(&i).is_none_or(|(r, why)| r.ended() || matches!(why, IdleSource::Fidget | IdleSource::HolsteredFidget | IdleSource::FurnitureFidget | IdleSource::CombatIdle | IdleSource::CalmIdle | IdleSource::Gesture | IdleSource::Cower | IdleSource::PackageIdles | IdleSource::MarkerIdles));
+            let Some((item, idle)) = g.stimpak_wanted(id, free) else { continue };
+            log.push(format!("Stimpak: {} uses {}", p.name, g.data.name(item)));
+            g.begin_stimpak(id, item, idle);
+        }
+    }
+
+    /// The stimpaks being used: in at half the clip, over when it ends or something else
+    /// breaks it off (then nothing is used).
+    fn stimpaks_used(&mut self, g: &mut fnv_game::Game<'static>, index: &HashMap<u32, usize>, log: &mut Vec<String>) {
+        let using: Vec<(FormId, bool)> = g.npc_stimpaks.using.iter().map(|(a, u)| (*a, u.injected)).collect();
+        for (id, injected) in using {
+            let run = index.get(&id.0).and_then(|i| self.runs.get(i)).filter(|(r, why)| *why == IdleSource::Stimpak && !r.ended());
+            match run {
+                Some((r, _)) if !injected && r.t >= r.clip.len * 0.5 => match g.inject_stimpak(id) {
+                    Some((before, after)) => log.push(format!("Stimpak: {}'s health {before:.0} -> {after:.0}", g.data.name(id))),
+                    None => log.push(format!("Stimpak: {} could not use it", g.data.name(id))),
+                },
+                Some(_) => {}
+                None => {
+                    if !injected {
+                        self.no_stim.insert(id, self.clock + STIMPAK_RETRY);
+                    }
+                    g.end_stimpak(id);
+                }
+            }
+        }
     }
 
     /// Background life: the actors standing about near the camera play their package's idle

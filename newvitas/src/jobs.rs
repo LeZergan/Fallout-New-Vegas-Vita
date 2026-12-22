@@ -45,7 +45,9 @@ pub fn start_frame_helpers(use_core3: bool) -> usize {
     let mut started = 0;
     for (i, &core) in cores.iter().enumerate() {
         let spawned = std::thread::Builder::new().name(format!("nv_frame{core}")).stack_size(256 * 1024).spawn(move || {
-            if !cpu::pin_current_thread(i + 1) {
+            // Free to run on any of the helpers' cores, so that a busy one does not hold its
+            // piece of the frame back.
+            if !cpu::allow_cores() && !cpu::pin_current_thread(i + 1) {
                 crate::warn!("Frame helper: not pinned to core {core}");
             }
             unsafe {

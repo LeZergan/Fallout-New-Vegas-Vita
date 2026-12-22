@@ -15,6 +15,9 @@ pub struct PlayerSense {
     pub light: f64,
     /// The loudest shot since the last round, in the game's sound values.
     pub shot: f64,
+    /// Where the camera is and looks (a unit vector).
+    pub eyes: [f32; 3],
+    pub ahead: [f32; 3],
 }
 
 /// An actor that measures the player: where it stands, its eyes and the way its body faces
@@ -222,6 +225,13 @@ pub fn sense_fighters(
     }
 }
 
+/// Whether `at` is in the camera's picture (about its half-diagonal, 45 degrees).
+fn in_camera(eyes: [f32; 3], ahead: [f32; 3], at: [f32; 3]) -> bool {
+    let to = [at[0] - eyes[0], at[1] - eyes[1], at[2] - eyes[2]];
+    let len = to.iter().map(|v| v * v).sum::<f32>().sqrt();
+    to.iter().zip(ahead).map(|(a, b)| a * b).sum::<f32>() >= len * 0.7
+}
+
 /// The player's eye height above the feet (game units), for its chest in detection.
 pub const PLAYER_EYE: f32 = 118.0;
 
@@ -293,9 +303,93 @@ pub fn measure_player(g: &mut fnv_game::Game<'_>, me: &PlayerSense, people: &[Se
             ));
         }
         bands.push((p.id, band));
+        // The player measures them too, by the camera: player.GetLineOfSight and
+        // GetDetected in the scripts [NVForever engine detection.rs].
+        let motion = g.motion(id);
+        let seen = Situation {
+            distance: d as f64,
+            exterior: me.exterior,
+            line_of_sight: clear,
+            in_view: clear,
+            light: me.light,
+            moving: motion.moving,
+            running: motion.running,
+            sneaking: motion.sneaking,
+            camera_sight: Some(clear && in_camera(me.eyes, me.ahead, p.eyes)),
+            ..Default::default()
+        };
+        g.detect(&settings, player, id, &seen);
+        probe(1);
     }
     // The NPC pairs immediately following use the same faction cache.
     probe(0);
+}
+
+/// Most lines of sight cast for noises in a round.
+const HEAR_RAYS: usize = 6;
+
+/// How the people near move: what IsMoving, IsRunning and IsSneaking answer for them and
+/// what others make of them (NVForever's engine tells it each round, detection.rs); those
+/// not near are forgotten. `people`: who, moving, running.
+pub fn tell_motions(g: &mut fnv_game::Game<'_>, people: &[(u32, bool, bool)]) {
+    g.senses.motion.retain(|k, _| *k == FormId::PLAYER_REF || people.iter().any(|p| p.0 == k.0));
+    for &(id, moving, running) in people {
+        let id = FormId(id);
+        let sneaking = g.sneaks(id);
+        g.set_motion(id, fnv_game::functions::senses::Motion { moving, running, sneaking, run_mode: running, ..Default::default() });
+    }
+}
+
+/// Who of `people` hears the noises: shots striking, shots in flight, explosions, and those
+/// scripts made (CreateDetectionEvent). One that would attack who made it and is not
+/// fighting goes to look (`Game::hear_event`; NVForever engine detection.rs).
+pub fn hear(g: &mut fnv_game::Game<'_>, me: &PlayerSense, people: &[Seen], noises: Vec<fnv_game::awareness::DetectionEvent>, reach: f32, mut clear: impl FnMut([f32; 3], [f32; 3]) -> bool, log: &mut Vec<String>) {
+    use fnv_game::detection::{Settings, Situation};
+    for n in noises {
+        g.queue_detection_event(n);
+    }
+    let events = g.take_detection_events();
+    if events.is_empty() {
+        return;
+    }
+    let settings = Settings::read(g);
+    let player = FormId::PLAYER_REF;
+    let mut rays = HEAR_RAYS;
+    g.begin_detection_round();
+    for ev in events {
+        if ev.owner == player && g.toggles.detection_off {
+            continue;
+        }
+        for p in people {
+            let id = FormId(p.id);
+            let d = (0..3).map(|k| (p.feet[k] - ev.at[k]).powi(2)).sum::<f32>().sqrt();
+            if id == ev.owner || d > reach || g.is_dead(id) || g.ai_off(id) || g.awareness.state(id) == fnv_game::awareness::State::Combat || !g.would_attack(id, ev.owner) {
+                continue;
+            }
+            let sight = rays > 0 && {
+                rays -= 1;
+                clear(p.eyes, ev.at)
+            };
+            // Heard, not seen.
+            let sit = Situation {
+                distance: d as f64,
+                exterior: me.exterior,
+                line_of_sight: sight,
+                in_view: false,
+                sneaking: ev.owner == player && me.sneaking,
+                action_sound: ev.level,
+                detector_alert: g.awareness.state(id).in_combat(),
+                detector_asleep: g.asleep(id),
+                ..Default::default()
+            };
+            let pair = g.detection_pair(id, ev.owner);
+            let det = settings.evaluate(&pair, &sit);
+            if g.hear_event(id, &ev, &det) {
+                log.push(format!("Detection: {} hears {:?} {d:.0} away ({:.0})", g.data.name(id), ev.kind, det.value));
+            }
+        }
+    }
+    g.end_detection_round();
 }
 
 /// The end of a detection round: who was not measured is lost, crimes and hostility are
@@ -319,6 +413,12 @@ pub fn settle_round(
     g.lose_unmeasured(&drawn);
     probe(3);
     g.crime_tick();
+    // Who warns and then attacks one who comes inside its aggro radius, on the same clock
+    // (NVForever nvf-play crime.rs `tick`).
+    let turned = g.aggro_tick();
+    if turned > 0 {
+        log.push(format!("Aggro: {turned} attack the player who came too near"));
+    }
     g.end_detection_hostility();
     probe(4);
     for &(v, by, _) in hits {

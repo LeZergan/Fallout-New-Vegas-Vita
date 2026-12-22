@@ -18,6 +18,8 @@ mod gamecrime;
 mod gamedisarm;
 mod gametalk;
 mod gameai;
+mod npcpace;
+mod useweapon;
 mod gameitems;
 mod gamehotkeys;
 mod gameterm;

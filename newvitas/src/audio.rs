@@ -49,15 +49,20 @@ const PORT_TYPE_MAIN: i32 = 0;
 const MODE_STEREO: i32 = 1;
 /// Higher than the workers' default [documented: VitaSDK, user priorities 64 (high)..191].
 const PRIORITY: i32 = 64;
-/// The streams' decoding thread: below the mix, above the workers.
-const DECODE_PRIORITY: i32 = 80;
+/// The streams' decoding thread: below the mix and the frame's helpers (96), above the
+/// workers. It decodes 170-384 ms ahead, so it can wait for a frame's piece; ahead of the
+/// helpers its bursts (5 ms a packet, two for each of three music layers) stopped a piece of
+/// the frame for 20-50 ms every few seconds (Vita, 2026-12-22, run22 and run23).
+const DECODE_PRIORITY: i32 = 112;
 pub fn start(mixer: nvv_audio::Shared) {
     // Music, voices and radio decoded on a thread of their own, the mix only reading them:
     // three MP3 music layers decoded in the mix took 4.7 ms of each 10.7 ms buffer, peaks at
     // the limit (device log 2026-12-16). Use the first worker lane, away from the mixer and renderer.
     let ahead = mixer.lock().unwrap_or_else(|p| p.into_inner()).decode_ahead();
     let decoder = std::thread::Builder::new().name("nv_audio_decode".into()).stack_size(256 * 1024).spawn(move || {
-        crate::cpu::pin_current_thread(1);
+        if !crate::cpu::allow_cores() {
+            crate::cpu::pin_current_thread(1);
+        }
         unsafe {
             sys::sceKernelChangeThreadPriority(0, DECODE_PRIORITY);
         }

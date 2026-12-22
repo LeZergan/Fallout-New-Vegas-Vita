@@ -541,6 +541,32 @@ impl GameLayer {
         level.map_or(0.0, |l| fnv_game::detection::Settings::read(g).firing_sound(&l))
     }
 
+    /// Actor `by` attacks `on`: what it says of it, when its timer lets it.
+    pub fn attack_line(&mut self, by: u32, on: u32, weapon: Option<u32>, power: bool) {
+        let explosive = weapon.is_some_and(|w| self.flying_shot(w, None).is_some_and(|(_, chain)| chain.explosion.is_some()));
+        if let GameLayer::Running(g, ..) = self {
+            g.attack_line(FormId(by), Some(FormId(on)), power, explosive);
+        }
+    }
+
+    /// What a sound level's name is worth to detection (an explosion's).
+    pub fn noise_level(&self, level: &str) -> f64 {
+        let GameLayer::Running(g, ..) = self else { return 0.0 };
+        fnv_game::detection::Settings::read(g).firing_sound(level)
+    }
+
+    /// The noises made since the last round and those scripts made (`npcsense::hear`).
+    pub fn hear_noises(&mut self, me: &PlayerSense, people: &[Seen], noises: Vec<fnv_game::awareness::DetectionEvent>, reach: f32, clear: impl FnMut([f32; 3], [f32; 3]) -> bool, log: &mut Vec<String>) {
+        let GameLayer::Running(g, ..) = self else { return };
+        npcsense::hear(g, me, people, noises, reach, clear, log);
+    }
+
+    /// How the people near move, for IsMoving, IsRunning, IsSneaking and detection.
+    pub fn tell_motions(&mut self, people: &[(u32, bool, bool)]) {
+        let GameLayer::Running(g, ..) = self else { return };
+        npcsense::tell_motions(g, people);
+    }
+
     /// How far the game's detection reaches (fSneakMaxDistance, outdoors times
     /// fSneakExteriorDistanceMult).
     pub fn detection_reach(&self, exterior: bool) -> f32 {
@@ -656,6 +682,38 @@ impl GameLayer {
         (held.map(|w| w.0), explosive)
     }
 
+    /// The weapons built into creature `r` that it fights with: each one's limb still
+    /// whole, and how `fnv_combat::body_weapon` ranks it [NVForever body_weapons.rs
+    /// `attach`, `switch`: not "Player Only" nor "Not Used In Normal Combat", no blast for a
+    /// combat style that ignores damaging itself]; and whether its style is Ranged Only.
+    pub fn body_weapons(&mut self, r: u32, limb: impl Fn(u32) -> Option<u16>) -> (Vec<(u32, fnv_combat::body_weapon::Arm)>, bool) {
+        let (GameLayer::Running(g, ..), Some(cd)) = (self, data()) else { return Default::default() };
+        let r = FormId(r);
+        let mut arms = Vec::new();
+        let carried: Vec<FormId> = g.world.get(r).ok().and_then(|s| s.inventory.as_ref()).map(|inv| inv.iter().filter(|x| x.1 > 0).map(|x| x.0).collect()).unwrap_or_default();
+        for id in carried {
+            let Some(w) = cd.forms.weapons.get(&id).filter(|w| w.embedded && !w.has_flag("Player Only") && !w.has_flag("Not Used In Normal Combat")) else { continue };
+            let gun = fnv_combat::damage::AttackKind::of(w) == fnv_combat::damage::AttackKind::Gun && cd.forms.chain(id, None).is_some_and(|c| c.projectile.is_some());
+            let blast = if gun { crate::hitrules::weapon_reach(cd, id.0).blast } else { 0.0 };
+            arms.push((id.0, fnv_combat::body_weapon::Arm {
+                melee: !gun,
+                min_range: w.min_range,
+                max_range: w.max_range,
+                blast,
+                dps: fnv_combat::body_weapon::damage_per_second(w.base_damage, w.projectile_count, w.attack_shots_per_sec, w.fire_rate),
+                usable: limb(id.0).is_none_or(|c| !g.is_crippled(r, c)),
+            }));
+        }
+        if arms.is_empty() {
+            return (arms, false);
+        }
+        let style = g.combat_style(r);
+        if style.as_ref().is_some_and(|s| s.ignore_damaging_self) {
+            arms.iter_mut().for_each(|a| a.1.blast = 0.0);
+        }
+        (arms, style.is_some_and(|s| s.weapon_restrictions == 2))
+    }
+
     pub fn spend_npc_throw(&mut self, actor: u32, weapon: u32) -> bool {
         let GameLayer::Running(g, ..) = self else { return false };
         let actor = FormId(actor);
@@ -730,6 +788,15 @@ impl GameLayer {
             .unwrap_or_else(|| "Torso".into())
     }
 
+    /// What a hit on the player's part `part` is multiplied by (its body part data).
+    pub fn player_part_mult(&self, part: &str) -> f32 {
+        data()
+            .and_then(human_parts)
+            .and_then(|d| Some(&d.parts[nvv_game::gore::part_named(d, part)?]))
+            .map_or(1.0, |p| p.damage_mult)
+            .max(0.0)
+    }
+
     /// The limb condition a hit on `target`'s part `part` lowers (`part_info`).
     pub fn part_condition(&self, target: u32, part: &str) -> Option<u16> {
         let GameLayer::Running(g, ..) = self else { return limb_condition(part) };
@@ -769,7 +836,9 @@ impl GameLayer {
         let GameLayer::Running(g, ..) = self else { return None };
         let (dt, dr) = target_armor(g, &cd.forms, FormId::PLAYER_REF);
         let through = (raw - dt) * (1.0 - dr.clamp(0.0, cd.rules.max_armor_rating) / 100.0);
-        let dealt = through.max(raw * cd.tuning.dt_floor).max(0.0) * scale;
+        let through = through.max(raw * cd.tuning.dt_floor).max(0.0);
+        crate::hitrules::wear_player_armor(&cd.forms, g, crate::hitrules::armor_points(&cd.rules, &cd.tuning, raw, through, dt, dr, false), false);
+        let dealt = through * scale;
         let (dealt, blocked, staggered) = incoming_block_outcome(&cd.tuning, dealt, blocking, from_front, is_power);
         let info = fnv_game::combat::HitInfo { attacker: Some(FormId(attacker_ref)), location: 0, blocking: blocked, base_weapon_damage: raw as f64, ..Default::default() };
         let r = g.hit(FormId::PLAYER_REF, dealt as f64, info);
@@ -809,6 +878,9 @@ impl GameLayer {
             if g.apply_hit_effect(t_id, e, Some(a_id)).iter().any(|a| !a.extended) {
                 crate::info!("Hit effect: the blast's {} on {}", g.data.name(e), g.data.name(t_id));
             }
+        }
+        if t_id == FormId::PLAYER_REF {
+            crate::hitrules::wear_player_armor(&cd.forms, g, crate::hitrules::armor_points(&cd.rules, &cd.tuning, b.modified, b.dealt, b.dt, b.dr, false), false);
         }
         let r = g.hit(t_id, (b.dealt * scale) as f64, info);
         if let (true, false, Some((code, _))) = (r.crippled, r.died, r.limb) {

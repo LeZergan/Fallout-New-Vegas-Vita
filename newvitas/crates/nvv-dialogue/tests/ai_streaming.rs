@@ -297,6 +297,8 @@ fn check_sunny_route(
             break;
         }
         let event = nvv_game::combat::NpcHit {
+            pellets: 1,
+            echo: false,
             attacker: 1, target: 0, trace: Some((muzzle, point)), weapon: Some(weapon.0),
             shot: true, raw: gun.damage, power: false,
         };

@@ -419,6 +419,19 @@ pub struct ActorStats {
     pub triangles: u64,
 }
 
+/// How fast an actor goes, units a second over the ground (legs whole).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pace {
+    pub walk: f32,
+    pub run: f32,
+    /// What it keeps of its run clip's own speed in a fight.
+    pub fight: f32,
+    /// How much faster its walk and run clips play than they were made.
+    pub clip: f32,
+    /// Its clips' own speeds are its walk and run (a creature's), not the people's.
+    pub creature: bool,
+}
+
 pub struct ActorSet {
     /// The world's set (`load`), whose draw is timed by part; the player's rigs (`empty`) are not.
     timed: bool,
@@ -448,6 +461,9 @@ pub struct ActorSet {
     /// Actors whose legs keep them from running ([`legs_prevent_run`]): they walk where
     /// they would run ([`ActorSet::run_speed`] is their walk's).
     pub no_run: HashSet<usize>,
+    /// How fast each actor read so far goes (Speed Mult, armour, a creature's own clips);
+    /// one not here goes at its clips' own pace.
+    pub pace: HashMap<usize, Pace>,
     /// Actors not in the world now (disabled by the game's scripts): not drawn, shot or
     /// talked to.
     pub hidden: std::collections::HashSet<usize>,
@@ -711,6 +727,7 @@ impl ActorSet {
             hurt,
             limping: HashMap::new(),
             no_run: HashSet::new(),
+            pace: HashMap::new(),
             hidden,
             opacity: HashMap::new(),
             highlight: None,
@@ -779,6 +796,7 @@ impl ActorSet {
             hurt: HashMap::new(),
             limping: HashMap::new(),
             no_run: HashSet::new(),
+            pace: HashMap::new(),
             hidden: Default::default(),
             opacity: HashMap::new(),
             highlight: None,
@@ -1486,7 +1504,7 @@ impl ActorSet {
         let p = self.placed.get(i)?;
         let gait = if self.no_run.contains(&i) { Clip::Walk } else { Clip::Run };
         let name = clip_file(p, self.walk.get(i).and_then(|w| w.as_ref()), None, gait)?;
-        Some(self.speeds.get(name)? * p.scale.abs().max(0.1) * self.limping.get(&i).copied().unwrap_or(1.0))
+        Some(self.speeds.get(name)? * p.scale.abs().max(0.1) * self.limping.get(&i).copied().unwrap_or(1.0) * self.pace.get(&i).map_or(1.0, |p| p.fight))
     }
 
     /// The own speed over the ground (units a second, at its scale) of the clip actor `i`
@@ -1495,6 +1513,14 @@ impl ActorSet {
         let p = self.placed.get(i)?;
         let (walk, run) = self.moves(i);
         let name = clip_file(p, walk.as_ref(), run.as_ref(), clip)?;
+        Some(self.speeds.get(name)? * p.scale.abs().max(0.1))
+    }
+
+    /// The own speed (units a second, at its scale) of actor `i`'s usual walk or run clip,
+    /// whatever its legs.
+    pub fn own_speed(&self, i: usize, clip: Clip) -> Option<f32> {
+        let p = self.placed.get(i)?;
+        let name = clip_file(p, self.walk.get(i).and_then(|w| w.as_ref()), None, clip)?;
         Some(self.speeds.get(name)? * p.scale.abs().max(0.1))
     }
 

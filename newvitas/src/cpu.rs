@@ -43,6 +43,14 @@ fn pin_physical(core: usize) -> bool {
     unsafe { sys::sceKernelChangeThreadCpuAffinityMask(sys::sceKernelGetThreadId(), core_mask(core)) >= 0 }
 }
 
+/// Lets the calling thread run on every core but the main thread's (3 only if ours). False
+/// when the kernel refuses.
+pub fn allow_cores() -> bool {
+    let core3 = CORE3.load(std::sync::atomic::Ordering::Relaxed);
+    let mask = core_mask(physical(1)) | core_mask(2) | if core3 { core_mask(3) } else { 0 };
+    unsafe { sys::sceKernelChangeThreadCpuAffinityMask(sys::sceKernelGetThreadId(), mask) >= 0 }
+}
+
 /// Whether core 3 is ours (CapUnlocker), from [`probe_core3`].
 static CORE3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

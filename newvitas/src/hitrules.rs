@@ -335,6 +335,46 @@ pub fn target_armor(g: &mut Game, forms: &CombatForms, target: FormId) -> (f32, 
     (dt + own_dt, dr + own_dr)
 }
 
+/// Health points a hit costs the armour it struck: `fDamageToArmorPercentage` of what the
+/// armour took off it, by its resistance and by its threshold (of the threshold no more
+/// than the hit still had over its least damage); nothing on a critical hit. HitData::
+/// ReduceDamage @fnv 0x009b5a30 (staging/blk_009a0000_od.cpp) with CombatFormulas::
+/// CalcDamageToArmor @fnv 0x006462e0 (fallout_shared/combatformulas.cpp). `raw`: the
+/// projectile's damage before armour, `through`: what got past it, before the part's
+/// multiplier. [hypothesis: the threshold's share is the same setting; its symbol there
+/// has no name.]
+pub fn armor_points(rules: &Rules, tuning: &CombatTuning, raw: f32, through: f32, dt: f32, dr: f32, critical: bool) -> f32 {
+    if critical || raw <= 0.0 {
+        return 0.0;
+    }
+    let by_rating = raw * dr.clamp(0.0, rules.max_armor_rating) / 100.0;
+    let by_threshold = dt.max(0.0).min(through - raw * tuning.dt_floor);
+    ((by_rating + by_threshold) * rules.damage_to_armor_percentage).max(0.0)
+}
+
+/// The player's armour struck by a hit wears by `points` (Actor::HitMe @fnv 0x0089a760,
+/// fallout/ai/actor.cpp: the player's only, alive): one piece, on the head what is worn in
+/// the head's slot, else the hair's; anywhere else what is worn on the upper body
+/// (Actor::GetRandomWornArmor @fnv 0x0089d8b0). Its Modify Item Damage perks count
+/// (Actor::DamageEquipment @fnv 0x00891360).
+pub fn wear_player_armor(forms: &CombatForms, g: &mut Game, points: f32, head: bool) {
+    let player = FormId::PLAYER_REF;
+    if points <= 0.0 || g.is_dead(player) {
+        return;
+    }
+    let Ok(inv) = g.world.inventory_mut(player) else { return };
+    let worn = inv.equipped();
+    let slots: &[u32] = if head { &[1, 1 << 1] } else { &[1 << 2] };
+    let Some(item) = slots.iter().find_map(|bit| worn.iter().copied().find(|i| forms.armor.get(i).is_some_and(|a| a.slots & bit != 0))) else { return };
+    let mut points = f64::from(points);
+    for (_, op) in g.entry_ops(player, fnv_game::perks::MODIFY_ITEM_DAMAGE, &[Some(item)], None) {
+        points = op.apply(points);
+    }
+    let health = forms.item_health(item);
+    let Ok(inv) = g.world.inventory_mut(player) else { return };
+    fnv_combat::condition::wear_item(inv, item, points.max(0.0) as f32, health);
+}
+
 /// One weapon hit for [`weapon_hit`]: who, with what, on which part, and how.
 #[derive(Clone, Copy, Debug)]
 pub struct Hit<'a> {
@@ -422,7 +462,13 @@ pub fn weapon_hit(cd: &CombatData, g: &mut Game, h: &Hit, magic: &mut dyn FnMut(
         ..Default::default()
     };
     magic(g);
+    if t_id == FormId::PLAYER_REF {
+        let points = armor_points(&cd.rules, &cd.tuning, d.raw, d.dealt / d.part_mult.max(0.01), d.dt, d.dr, d.critical);
+        wear_player_armor(&cd.forms, g, points, pi.head);
+    }
     let r = g.hit(t_id, dealt_scaled as f64, info);
+    // Words about armour that held, or did not.
+    g.armour_lines(Some(a_id), t_id, d.raw as f64, d.dt as f64, d.dealt as f64, cd.tuning.dt_floor as f64);
     let grazed = d.dt > 0.5 && d.raw > 0.0 && d.dealt <= d.raw * (cd.tuning.dt_floor + 0.02);
     let view = HitResultView { dealt: r.dealt as f32, critical: d.critical, sneak: h.sneak, health: r.health as f32, max: r.max_health as f32, died: r.died, xp: r.xp as f32, dt: d.dt, dr: d.dr, crippled: r.crippled, grazed };
     Some(Dealt { view, blocked, staggered, immune: r.immune, crippled_arm: r.limb.filter(|_| r.crippled).map(|(code, _)| code) })
@@ -642,4 +688,24 @@ pub fn flees_now(cd: Option<&CombatData>, g: &mut Game, id: FormId, checks: &mut
         ));
     }
     check.flees
+}
+
+#[cfg(test)]
+mod armour_tests {
+    use super::*;
+
+    #[test]
+    fn armour_wears_by_what_it_took_off_the_hit() {
+        let (mut r, t) = (Rules::defaults(), CombatTuning::default());
+        r.damage_to_armor_percentage = 0.35;
+        // 40 through a threshold of 10: the armour took 10.
+        assert!((armor_points(&r, &t, 40.0, 30.0, 10.0, 0.0, false) - 3.5).abs() < 1e-4);
+        // A resistance of 25 takes a quarter.
+        assert!((armor_points(&r, &t, 40.0, 30.0, 0.0, 25.0, false) - 3.5).abs() < 1e-4);
+        // A weak hit held to its least damage costs the armour nothing by its threshold.
+        assert_eq!(armor_points(&r, &t, 10.0, 10.0 * t.dt_floor, 20.0, 0.0, false), 0.0);
+        // Nor does a critical hit, nor any on bare skin.
+        assert_eq!(armor_points(&r, &t, 40.0, 30.0, 10.0, 25.0, true), 0.0);
+        assert_eq!(armor_points(&r, &t, 40.0, 40.0, 0.0, 0.0, false), 0.0);
+    }
 }

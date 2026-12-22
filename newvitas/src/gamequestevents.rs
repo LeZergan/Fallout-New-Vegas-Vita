@@ -33,8 +33,14 @@ impl MenuAnswer {
     }
 }
 
-pub fn frame(game: &mut Game, tick: bool, loading: bool, answer: &mut Option<MenuAnswer>) {
+/// `seconds`: the frame's own time, as PlayerCharacter and the scripts are given the
+/// frame's (NVForever nvf-play script.rs sets it before every tick); one thirtieth fixed ran
+/// effects, needs, timers and speech slow whenever a frame took longer.
+pub fn frame(game: &mut Game, tick: bool, loading: bool, seconds: f32, answer: &mut Option<MenuAnswer>) {
     if tick || answer.is_some() {
+        if seconds > 0.0 {
+            game.cfg.frame_seconds = f64::from(seconds.min(MAX_FRAME));
+        }
         game.loading = loading;
         game.tick();
         game.loading = false;
@@ -47,6 +53,9 @@ pub fn frame(game: &mut Game, tick: bool, loading: bool, answer: &mut Option<Men
 pub fn take_exit_game(game: &mut Game) -> bool {
     std::mem::take(&mut game.ui.exit_game) != 0
 }
+
+/// The longest frame counted, seconds: a load or a hitch does not run a timer out.
+const MAX_FRAME: f32 = 0.1;
 
 /// OnLoad runs synchronously. A script must see the new player pose and its own
 /// changes to it must survive the return to the engine.
