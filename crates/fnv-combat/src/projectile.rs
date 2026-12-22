@@ -593,7 +593,7 @@ const BLAST_LIFT: f32 = 16.0;
 /// blast for all those behind it (the owner's playtest, a grenade into a mantis swarm)
 /// [design]. A body is seen when any of its parts is, from the centre or from just
 /// above it, and is as far as its nearest part; one whose body reaches into the radius
-/// with every part beyond it takes the edge's damage. Grenades beside a giant radscorpion
+/// with every part beyond it takes the edge's damage, which is none but for the radius tweak. Grenades beside a giant radscorpion
 /// did it no harm: the centre of its bounds lay past the radius, or out of sight under
 /// the ground the line from the blast ran along (the owner, 2026-10-27) [design].
 pub fn blast(world: &dyn CombatWorld, t: &CombatTuning, e: &ExplosionStats, center: V3, contact_normal: Option<V3>) -> Vec<BlastHit> {

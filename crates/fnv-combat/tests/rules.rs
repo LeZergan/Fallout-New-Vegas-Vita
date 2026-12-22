@@ -236,8 +236,11 @@ fn criticals() {
     let auto = WeaponStats { automatic: true, fire_rate: 8.0, ..gun(20) };
     let c = damage::crit_chance(&Rules::defaults(), &auto, &Attacker { luck: 10.0, ..Attacker::default() }, &NoPerks, &NoPerks);
     assert!(close(c, 1.25));
-    // A headshot on an unaware target always crits [design].
+    // A headshot on an unaware target is no certain critical (CheckCriticalStrike @fnv
+    // 0x009b7060): the part's x2 is on the critical bonus of a rolled one.
     let d = hit(&w, 1, &skilled(), &Target { unaware: true, ..Target::default() }, &[], HitPart { damage_mult: 2.0, head: true }, 0.99);
+    assert!(!d.critical && close(d.dealt, 40.0), "{d:?}");
+    let d = hit(&w, 1, &skilled(), &Target { unaware: true, ..Target::default() }, &[], HitPart { damage_mult: 2.0, head: true }, 0.0);
     assert!(d.critical && close(d.dealt, 60.0), "the part's x2 is on the critical bonus too: {d:?}");
     // No critical without a crit multiplier.
     let none = WeaponStats { crit_mult: 0.0, ..gun(20) };
@@ -269,9 +272,16 @@ fn limb_damage_leaves_out_the_part_multiplier() {
 fn sneak_melee_unarmed() {
     // A sneak attack: × 2 for a gun, and always a critical (+ Crit Dmg 10) [owner
     // statement 2026-10-25], but never with a crit multiplier of 0 [documented].
+    // The sneak multiplier scales what is left after armour, the critical's damage in it:
+    // (20 + 10) x 2 (HitData::DetermineOutcome @fnv 0x009b73d0).
     let sneak = Attacker { sneaking: true, ..skilled() };
     let d = hit(&gun(20), 1, &sneak, &Target::default(), &[], HitPart::default(), 0.99);
-    assert!(d.critical && close(d.dealt, 50.0), "{d:?}");
+    assert!(d.critical && close(d.dealt, 60.0), "{d:?}");
+    let armoured = hit(&gun(20), 1, &sneak, &Target { dt: 10.0, ..Target::default() }, &[], HitPart::default(), 0.99);
+    assert!(close(armoured.dealt, 40.0), "{armoured:?}");
+    // Not on a part that lessens a hit.
+    let arm = hit(&gun(20), 1, &sneak, &Target::default(), &[], HitPart { damage_mult: 0.5, head: false }, 0.99);
+    assert!(close(arm.dealt, 15.0), "{arm:?}");
     let no_crit = WeaponStats { crit_mult: 0.0, ..gun(20) };
     let d = hit(&no_crit, 1, &sneak, &Target::default(), &[], HitPart::default(), 0.99);
     assert!(!d.critical && close(d.dealt, 40.0), "{d:?}");
@@ -284,7 +294,7 @@ fn sneak_melee_unarmed() {
     assert!(close(hit(&blade, 1, &crippled, &Target::default(), &[], HitPart::default(), 0.99).dealt, 11.0));
     // Melee sneak ×5, a critical.
     let sneaky = Attacker { sneaking: true, ..strong };
-    assert!(close(hit(&blade, 1, &sneaky, &Target::default(), &[], HitPart::default(), 0.99).dealt, 85.0));
+    assert!(close(hit(&blade, 1, &sneaky, &Target::default(), &[], HitPart::default(), 0.99).dealt, 125.0));
     // Unarmed: 2 + UnarmedDamage (0.5 + 0.05 × 100), no skill bonus.
     let fists = WeaponStats { anim_type: Some("Hand to Hand".into()), ..gun(2) };
     let boxer = Attacker { unarmed_skill: 100.0, ..Attacker::default() };
@@ -324,10 +334,11 @@ fn knockdown_knockback_explosion_falloff() {
     assert_eq!(damage::knockdown_chance(&r, 80.0, 5.0, 100.0, 100.0), 1.0);
     assert!(close(damage::knockdown_chance(&r, 40.0, 5.0, 60.0, 100.0), 0.24));
     assert!(close(damage::knockback_force(&r, 10.0, 5.0), 90.0));
+    // 1 - (distance / radius)^2 (ComputeSquaredRatioComplement @fnv 0x00647920).
     let t = CombatTuning::default();
     assert!(close(damage::explosion_damage(&t, 100.0, 400.0, 0.0), 100.0));
-    assert!(close(damage::explosion_damage(&t, 100.0, 400.0, 200.0), 62.5));
-    assert!(close(damage::explosion_damage(&t, 100.0, 400.0, 400.0), 25.0));
+    assert!(close(damage::explosion_damage(&t, 100.0, 400.0, 200.0), 75.0));
+    assert!(close(damage::explosion_damage(&t, 100.0, 400.0, 400.0), 0.0));
     assert_eq!(damage::explosion_damage(&t, 100.0, 400.0, 401.0), 0.0);
 }
 
@@ -1244,8 +1255,13 @@ fn a_blast_catches_a_big_creature_by_its_body() {
     assert_eq!(b.len(), 1);
     assert!(b[0].damage > 50.0, "{b:?}");
     let edge = blast(&world(false, None), &t, &e, [40.0, 0.0, 0.0], None);
+    // At the edge nothing is left of it (ComputeSquaredRatioComplement @fnv 0x00647920)...
+    assert!(edge.is_empty(), "{edge:?}");
+    // ...but for the radius tweak, whose edge keeps its share.
+    let buff = CombatTuning { explosion_inner: 0.3, explosion_inner_edge: 0.2, ..CombatTuning::default() };
+    let edge = blast(&world(false, None), &buff, &e, [40.0, 0.0, 0.0], None);
     assert_eq!(edge.len(), 1);
-    assert!(close(edge[0].damage, 25.0), "{edge:?}");
+    assert!(close(edge[0].damage, 20.0), "{edge:?}");
     assert!(blast(&world(true, Some(80.0)), &t, &e, [40.0, 0.0, 0.0], None).is_empty());
 }
 
@@ -1381,12 +1397,12 @@ fn cleared_blasts_keep_cover_ceiling_and_radius_checks() {
     let ceiling_contact = BlastSurfaces { planes: vec![([0.0, 0.0, -1.0], 0.0)], ..ground };
     assert!(blast(&ceiling_contact, &t, &e, [0.0, 0.0, 0.01], Some([0.0, 0.0, -1.0])).is_empty(), "no visibility from above a contacted ceiling");
     // Moving the LOS origin must neither admit an actor outside the physical radius
-    // nor change the edge damage for one exactly on it.
+    // nor change the damage of one near it: 1 - (270 / 300)^2.
     let at = [0.0, 0.0, 0.01];
-    let edge = BlastSurfaces { actor: [300.0, 0.0, 0.01], ..ground.clone() };
+    let edge = BlastSurfaces { actor: [270.0, 0.0, 0.01], ..ground.clone() };
     let hits = blast(&edge, &t, &e, at, Some(up));
     assert_eq!(hits.len(), 1);
-    assert!(close(hits[0].damage, 25.0));
+    assert!(close(hits[0].damage, 19.0), "{hits:?}");
     let outside = BlastSurfaces { actor: [300.01, 0.0, 0.01], ..edge };
     assert!(blast(&outside, &t, &e, at, Some(up)).is_empty());
     for invalid in [None, Some([0.0; 3]), Some([f32::NAN, 0.0, 1.0]), Some([0.0, f32::INFINITY, 1.0]), Some([f32::MAX; 3])] {
@@ -1688,7 +1704,7 @@ fn melee_swing_and_blast() {
     let open = Toy { actors: vec![(7, [200.0, 0.0, 30.0], 30.0)], fence: false, wall: None };
     let b = blast(&open, &t, &e, [0.0, 0.0, 30.0], None);
     assert_eq!(b.len(), 1);
-    assert!(close(b[0].damage, 62.5) && close(b[0].push[0], 1.0));
+    assert!(close(b[0].damage, 75.0) && close(b[0].push[0], 1.0));
     // A wall between the blast and the actor shields it, unless the EXPL ignores LOS.
     let walled = Toy { actors: vec![(7, [200.0, 0.0, 30.0], 30.0)], fence: false, wall: Some(100.0) };
     assert!(blast(&walled, &t, &e, [0.0, 0.0, 30.0], None).is_empty());
@@ -1903,7 +1919,7 @@ fn the_radius_buff_keeps_the_inner_part_whole() {
     let t = CombatTuning { explosion_inner: 0.3, explosion_inner_edge: 0.2, ..CombatTuning::default() };
     assert_eq!(fnv_combat::damage::explosion_damage(&t, 100.0, 100.0, 20.0), 100.0);
     assert!((fnv_combat::damage::explosion_damage(&t, 100.0, 100.0, 100.0) - 20.0).abs() < 1e-3);
-    assert!((fnv_combat::damage::explosion_damage(&CombatTuning::default(), 100.0, 100.0, 100.0) - 25.0).abs() < 1e-3);
+    assert!((fnv_combat::damage::explosion_damage(&CombatTuning::default(), 100.0, 100.0, 100.0) - 0.0).abs() < 1e-3);
 }
 
 /// #3023: a weapon whose Ammo Use is 0 (the Laser Detonator: automatic, a clip of one, Fire

@@ -788,6 +788,8 @@ pub struct Ai {
     /// Doors the game has locked that are not in the world now: their locks are left out
     /// of the graph until they are enabled ([`Ai::apply_door_locks`]).
     withheld_locks: Vec<u32>,
+    /// Actors whose first step waits its turn ([`Ai::queue_first_steps`]).
+    queued: Vec<FormId>,
     /// The world's epoch, presence serial, and the graph's obstacle stamp after the
     /// obstacles were last brought into the graph ([`Ai::obstacles_in_line`]).
     applied_obstacles: Option<(u64, u64, u64)>,
@@ -850,6 +852,9 @@ struct Stall {
     share: f32,
     to: Option<Place>,
 }
+
+/// How many queued actors take their first step in one update ([`Ai::queue_first_steps`]).
+const QUEUE_TURNS: usize = 2;
 
 /// Reverse index of navmesh doors and obstacles (plus their enable-parent ancestor chains)
 /// keyed by the graph/world topology snapshot [design].
@@ -997,7 +1002,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), queued: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1079,9 +1084,18 @@ impl Ai {
         self.presence_index.as_ref().expect("just built")
     }
 
+    /// Actors just added take their first package in turn, [`QUEUE_TURNS`] an update in this
+    /// order, not all in one: 33 of them choosing a package and planning a way at once held
+    /// one frame for 190 ms on the Vita (run 27, 2026-12-22). They stand until then. A
+    /// quiet update ([`Ai::pass_time`]) ends the wait [design].
+    pub fn queue_first_steps(&mut self, actors: Vec<FormId>) {
+        self.queued = actors;
+    }
+
     /// Another graph takes the place of the one the polls below brought in line (New Vitas
     /// assembles one an area): its doors are looked at afresh, whatever the world's serials.
     pub fn graph_replaced(&mut self) {
+        self.queued.clear();
         self.applied_locks = None;
         self.applied_presence = None;
         self.presence_index = None;
@@ -1873,7 +1887,18 @@ impl Ai {
         for a in unwalked {
             game.walk_up_arrived(a);
         }
-        let actors: Vec<FormId> = self.agents.keys().copied().filter(|a| self.low.get(a).is_none_or(|owed| quiet && owed.is_some())).collect();
+        let mut actors: Vec<FormId> = self.agents.keys().copied().filter(|a| self.low.get(a).is_none_or(|owed| quiet && owed.is_some())).collect();
+        if quiet {
+            self.queued.clear();
+        } else if !self.queued.is_empty() {
+            let mut turns = QUEUE_TURNS;
+            self.queued.retain(|a| {
+                let waits = turns == 0 && actors.contains(a);
+                turns -= usize::from(turns > 0 && actors.contains(a));
+                waits
+            });
+            actors.retain(|a| !self.queued.contains(a));
+        }
         for actor in actors {
             self.step_actor(game, nav, actor, dt, open, quiet);
         }

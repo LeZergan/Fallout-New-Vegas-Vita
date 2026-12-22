@@ -380,7 +380,7 @@ pub fn hit(
     let crit_bonus = if critical { attacker_perks.crit_damage(w.crit_damage as f32) * r.crit_damage_scale } else { 0.0 };
     // The ammunition's Damage Mod scales the hit with its critical bonus in it: a
     // Hunting Rifle critical dealt (39 + 52) x 1.75 with Hollow Point [observed, §3].
-    let before_ammo = plain * sneak_mult + crit_bonus;
+    let before_ammo = plain + crit_bonus;
     let raw = apply_effects(before_ammo, h.ammo_effects, "Damage Mod").max(0.0);
 
     let ignores_armour = w.flags.iter().any(|f| f == "Ignores Normal Weapon Resistance");
@@ -415,7 +415,11 @@ pub fn hit(
     let floor = before_ammo * t.dt_floor;
     let armour_penetrated = !target.child && !miss && resist < 100.0 && through_armour > floor;
     let after_resist = through_armour.max(floor) * (1.0 - resist / 100.0);
-    let dealt = if target.child || miss { 0.0 } else { after_resist * part_mult };
+    // A sneak attack multiplies the part's multiplier, so the damage left after armour with
+    // the critical's in it, and only on a part that does not lessen a hit (HitData::
+    // DetermineOutcome @fnv 0x009b73d0, fallout/ai/combat/hitdata.cpp).
+    let sneak_mult = if part_mult >= 1.0 { sneak_mult } else { 1.0 };
+    let dealt = if target.child || miss { 0.0 } else { after_resist * part_mult * sneak_mult };
     Damage { kind, base, modified, sneak_mult, part_mult, crit_chance, critical, crit_bonus, raw, dt, dr, dealt, armour_penetrated, miss }
 }
 
@@ -516,8 +520,13 @@ pub fn knockback_force(r: &Rules, damage: f32, agility: f32) -> f32 {
     f.clamp(0.0, r.knockback_force_max)
 }
 
-/// Explosion damage at `distance` from the centre: full at the centre, falling linearly
-/// to `explosion_edge` of it at the radius, nothing beyond [design].
+/// Explosion damage at `distance` from the centre: 1 - (distance / radius)^2 of it, nothing
+/// from the radius on (Explosion::ProcessHits @fnv 0x009b00a0 with
+/// ComputeSquaredRatioComplement @fnv 0x00647920, fallout_shared/combatformulas.cpp). The
+/// measured blasts (docs/spec-notes/jip-hit-info.md, 82.03 of 100 at 160.7 of 192;
+/// crippled-limbs.md §5, 98.97 at 128) were put down with PlaceAtMe, whose place was not
+/// read back, so they do not test the distance [open]. A tweak's flat
+/// inner part (`explosion_inner`) keeps its own line.
 pub fn explosion_damage(t: &CombatTuning, damage: f32, radius: f32, distance: f32) -> f32 {
     if radius <= 0.0 || distance > radius {
         return 0.0;
@@ -527,7 +536,7 @@ pub fn explosion_damage(t: &CombatTuning, damage: f32, radius: f32, distance: f3
         let k = ((k - t.explosion_inner) / (1.0 - t.explosion_inner).max(0.01)).clamp(0.0, 1.0);
         return damage * (1.0 - k * (1.0 - t.explosion_inner_edge));
     }
-    damage * (1.0 - k * (1.0 - t.explosion_edge))
+    damage * (1.0 - k * k)
 }
 
 /// The breakdown of one blast on one actor ([`blast_hit`]).

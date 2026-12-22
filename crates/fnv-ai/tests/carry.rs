@@ -2798,6 +2798,28 @@ fn two_sandboxers_do_not_share_a_chair() {
     assert!(!doings(&s, R_SB_OBJECTS).is_empty() && !doings(&s, R_SB_OBJECTS_2).is_empty());
 }
 
+/// Actors just added take their first package in the order given, two an update; a quiet
+/// update lets everyone go.
+#[test]
+fn queued_actors_take_their_first_package_in_turn() {
+    let f = fixture();
+    let all = [R_SB_OBJECTS, R_SB_OBJECTS_2, R_SB_NOTHING];
+    let mut s = sim(&f, &all);
+    s.game.tick();
+    s.ai.queue_first_steps(vec![FormId(R_SB_NOTHING), FormId(R_SB_OBJECTS_2), FormId(R_SB_OBJECTS)]);
+    let begun = |s: &Sim| all.map(|a| !s.events(a).is_empty());
+    s.ai.update(&mut s.game, &s.nav, 0.01);
+    assert_eq!(begun(&s), [false, true, true]);
+    s.ai.update(&mut s.game, &s.nav, 0.01);
+    assert_eq!(begun(&s), [true; 3]);
+
+    let mut s = sim(&f, &all);
+    s.game.tick();
+    s.ai.queue_first_steps(all.map(FormId).to_vec());
+    s.ai.pass_time(&mut s.game, &s.nav, 0.01, 0.01);
+    assert_eq!(begun(&s), [true; 3]);
+}
+
 #[test]
 fn a_sandbox_with_everything_off_stands_still() {
     let f = fixture();

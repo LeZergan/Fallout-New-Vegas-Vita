@@ -326,7 +326,9 @@ impl Rules {
 pub struct CombatTuning {
     /// Armour never takes more than this share of a hit away (DT floor, §5.3).
     pub dt_floor: f32,
-    /// A headshot on a target that is unaware of the attacker is always a critical.
+    /// A headshot on a target that is unaware of the attacker is always a critical. Off: the
+    /// original's test has no such case (CheckCriticalStrike @fnv 0x009b7060,
+    /// fallout/ai/combat/hitdata.cpp).
     pub headshot_unaware_crit: bool,
     /// Spread added per shot (spread units): this, plus [`Self::bloom_per_min_spread`]
     /// times the weapon's Min Spread, times [`Self::bloom_auto_mult`] for automatics.
@@ -358,7 +360,8 @@ pub struct CombatTuning {
     /// Rays across a melee swing, and the swing's half-angle in degrees.
     pub melee_rays: u32,
     pub melee_arc_deg: f32,
-    /// Explosion damage at the edge of the radius as a share of the centre's.
+    /// Explosion damage at the edge of the radius as a share of the centre's; no longer
+    /// read (`damage::explosion_damage` follows the original's curve), kept for saved tunings.
     pub explosion_edge: f32,
     /// NVForever's Explosion Radius Buff tweak, set by the engine and left out of the
     /// dumps (docs/design/tweaks.md): the inner share of the radius that takes full
@@ -431,7 +434,7 @@ impl Default for CombatTuning {
     fn default() -> Self {
         CombatTuning {
             dt_floor: 0.2,
-            headshot_unaware_crit: true,
+            headshot_unaware_crit: false,
             bloom_per_shot: 0.08,
             bloom_per_min_spread: 0.04,
             bloom_auto_mult: 0.5,

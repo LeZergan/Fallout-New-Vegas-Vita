@@ -30,17 +30,19 @@ pub const DEFAULT_LEVELS_PER_PERK: i32 = 2;
 pub const PERKS_PER_LEVEL: usize = 1;
 
 /// The skill points a level brings at a permanent Intelligence:
-/// ⌊min(Intelligence, 9) × 0.5 + 10⌋ [documented: GECK wiki "Skill Rate", New Vegas;
+/// ⌊min(Intelligence, 10) × 0.5 + 10⌋ (GamePlayFormulas::GetLevelUpSkillPoints
+/// @fnv 0x00648bc0 and 0x00648c10, gameplayformulas.cpp: MinInt(Intelligence, 10); the GECK
+/// wiki's "Skill Rate" gives 9 as the cap, which the executable does not have;
 /// observed: 12 points at level 3 on the owner's screenshot, which Intelligence 4 or 5
 /// gives], and the half point an odd Intelligence leaves over paid at even levels: one
-/// more when the level is even and min(Intelligence, 9) odd [observed: the L5.ext rerun,
+/// more when the level is even and the Intelligence odd [observed: the L5.ext rerun,
 /// #2040: ShowOff's GetCalculatedSkillPoints gives 13 at even levels and 12 at odd ones on
 /// the save nvfairport, Intelligence 5; #2035]. The settings
 /// `iLevelUpSkillPointsBase` / `iLevelUpSkillPointsInterval` are Fallout 3's rule and are
 /// not read: "Unused in New Vegas" [documented: GECK wiki "Skill Rate", Individual
 /// Settings].
 pub fn skill_points(intelligence: i32, level: i32) -> i32 {
-    let int = intelligence.min(9);
+    let int = intelligence.min(10);
     let base = (int as f64 * 0.5 + 10.0).floor() as i32;
     base + i32::from(level % 2 == 0 && int % 2 != 0)
 }
@@ -409,11 +411,11 @@ mod tests {
 
     #[test]
     fn points_per_level_follow_the_skill_rate() {
-        // ⌊min(INT, 9) / 2 + 10⌋ ...
+        // ⌊min(INT, 10) / 2 + 10⌋ (@fnv 0x00648bc0) ...
         assert_eq!(skill_points(1, 3), 10);
         assert_eq!(skill_points(5, 3), 12);
         assert_eq!(skill_points(9, 3), 14);
-        assert_eq!(skill_points(10, 3), 14);
+        assert_eq!(skill_points(10, 3), 15);
         // ... and an odd Intelligence's half point paid at even levels [observed: #2040,
         // Intelligence 5 gives 13 at levels 2 and 50, 12 at 3 and 11].
         for (level, points) in [(2, 13), (3, 12), (4, 13), (11, 12), (50, 13)] {
@@ -427,9 +429,10 @@ mod tests {
         assert_eq!(skill_points(1, 2), 11);
         assert_eq!(skill_points(9, 2), 15);
         assert_eq!(skill_points(9, 3), 14);
-        // Past 9 the capped value counts, its half point too.
+        // Past 10 the capped value counts.
         assert_eq!(skill_points(10, 2), 15);
-        assert_eq!(skill_points(10, 3), 14);
+        assert_eq!(skill_points(12, 3), 15);
+        assert_eq!(skill_points(13, 2), 15);
     }
 
     /// A row capped by the Cap Skills by S.P.E.C.I.A.L. tweak stops there; Done lights
