@@ -259,6 +259,34 @@ impl GameAi {
         Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), route: BTreeSet::new(), wanted_route: BTreeSet::new(), linked: BTreeSet::new(), level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), held: Default::default() })
     }
 
+    /// The graph's doors as the game has them now: a lock a script or a pick changed or one
+    /// only the door's other half holds, a door enabled or disabled. The pieces were cooked
+    /// with the authored ones. Nothing is looked at while no such thing changed.
+    fn doors_in_line(&mut self, g: &mut fnv_game::Game<'static>) {
+        let locks = self.ai.apply_door_locks(g, &mut self.nav);
+        let there = self.ai.apply_door_presence(g, &mut self.nav);
+        if let (Some(a), b) | (b, Some(a)) = (locks, there) {
+            let n = a.len() + b.map_or(0, |b| b.len());
+            crate::info!("NPC AI: doors changed: {} locked, {} not there; {n} actors plan again", self.nav.door_locks.len(), self.nav.disabled_doors.len());
+        }
+    }
+
+    /// The way from `from` to `to` over the navmesh in use, for the test script's `walk`: the
+    /// corners to walk to in this place, and the load door that ends them.
+    #[cfg(feature = "devscript")]
+    pub fn dev_path(&self, from: (nvv_cooked::interiors::Place, [f32; 3]), to: (nvv_cooked::interiors::Place, [f32; 3])) -> Result<(Vec<[f32; 3]>, Option<u32>), String> {
+        let at = |(p, pos): (nvv_cooked::interiors::Place, [f32; 3])| fnv_nav::Place {
+            space: match p {
+                nvv_cooked::interiors::Place::Exterior(w) => Space::World(w),
+                nvv_cooked::interiors::Place::Interior(c) => Space::Interior(c),
+            },
+            pos,
+        };
+        let path = self.nav.find_path(at(from), at(to), &fnv_nav::PathParams::default()).map_err(|e| e.to_string())?;
+        let leg = path.legs.into_iter().next().ok_or("no leg")?;
+        Ok((leg.points, leg.door.map(|d| d.door)))
+    }
+
     pub fn pieces(&self) -> usize {
         self.pieces.index.len()
     }
@@ -392,6 +420,8 @@ impl GameAi {
         let (NavRequest { area, route }, (nav, pieces, ms_nav)) = self.ready.take()?;
         let tris = nav.tris.len();
         self.nav = nav;
+        self.ai.graph_replaced();
+        self.doors_in_line(g);
         self.area = Some(area);
         self.wanted_route = route.clone();
         self.route = route;
@@ -546,6 +576,7 @@ impl GameAi {
         } else {
             Vec::new()
         };
+        self.doors_in_line(g);
         self.ai.update(g, &self.nav, dt);
         for (r, (feet, heading)) in &self.held {
             if let Some(a) = self.ai.agents.get_mut(&FormId(*r)) {

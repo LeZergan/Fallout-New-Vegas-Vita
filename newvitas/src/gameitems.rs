@@ -217,6 +217,12 @@ impl GameLayer {
         g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.equipped().contains(&FormId(id)))
     }
 
+    /// Whether NVForever's player has any weapon equipped.
+    pub fn holds_weapon(&self) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.equipped_iter().any(|w| g.world.forms.item(w).is_some_and(|d| d.kind == fnv_sim::forms::ItemKind::Weapon)))
+    }
+
     /// Display name of item `id`, if known.
     pub fn item_name(&self, id: u32) -> Option<String> {
         let GameLayer::Running(g, ..) = self else { return None };

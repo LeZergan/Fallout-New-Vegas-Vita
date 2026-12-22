@@ -39,9 +39,185 @@ pub fn capsule(eye: Vec3, dir: Vec3, a: Vec3, b: Vec3, radius: f32, reach: f32) 
     (gap <= radius + PICK_RADIUS).then_some(s * reach)
 }
 
+/// A thing the pick can touch: its box in the world, from its base's bounds (OBND) and where
+/// it is placed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shape {
+    pub centre: Vec3,
+    /// The box's axes (unit) and half its size along each.
+    pub axes: [Vec3; 3],
+    pub half: Vec3,
+}
+
+impl Shape {
+    /// The box of `bounds` (min x, y, z, max x, y, z) placed at `pos` with `rot` and `scale`.
+    /// None for a base without bounds.
+    pub fn placed(pos: [f32; 3], rot: [f32; 3], scale: f32, bounds: [i16; 6]) -> Option<Shape> {
+        let (lo, hi) = (Vec3::new(bounds[0].into(), bounds[1].into(), bounds[2].into()), Vec3::new(bounds[3].into(), bounds[4].into(), bounds[5].into()));
+        if (hi - lo).max_element() < 1.0 {
+            return None;
+        }
+        let r = crate::loose::rotation(rot);
+        Some(Shape {
+            centre: Vec3::from(pos) + r * ((lo + hi) * 0.5 * scale),
+            axes: [r.x_axis, r.y_axis, r.z_axis],
+            // A flat thing (a poster, a bear trap) keeps a little depth.
+            half: ((hi - lo) * 0.5 * scale).max(Vec3::splat(1.0)),
+        })
+    }
+
+    /// An upright box `half` wide each way and `tall` high on `feet`.
+    pub fn upright(feet: Vec3, half: f32, tall: f32) -> Shape {
+        Shape { centre: feet + Vec3::Z * tall * 0.5, axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::new(half, half, tall * 0.5) }
+    }
+
+    /// A piece of furniture's box without its sitter: OBND holds the marker's figure too
+    /// (Stool01L is 125 high), some 45 above what the crosshair can touch.
+    pub fn seat(mut self) -> Shape {
+        let cut = 45.0f32.min(self.half.z);
+        self.half.z -= cut * 0.5;
+        self.centre -= self.axes[2] * (cut * 0.5);
+        self
+    }
+
+    fn local(&self, p: Vec3) -> Vec3 {
+        let d = p - self.centre;
+        Vec3::new(d.dot(self.axes[0]), d.dot(self.axes[1]), d.dot(self.axes[2]))
+    }
+
+    /// Whether `p` is in the box grown by `grow`.
+    pub fn holds(&self, p: Vec3, grow: f32) -> bool {
+        self.local(p).abs().cmple(self.half + Vec3::splat(grow)).all()
+    }
+
+    /// The point of the box closest to `p`.
+    pub fn closest(&self, p: Vec3) -> Vec3 {
+        let l = self.local(p).clamp(-self.half, self.half);
+        self.centre + self.axes[0] * l.x + self.axes[1] * l.y + self.axes[2] * l.z
+    }
+
+    /// How far along the ray it enters the box (0 from inside it).
+    pub fn entry(&self, eye: Vec3, dir: Vec3) -> Option<f32> {
+        let o = self.local(eye);
+        let d = Vec3::new(dir.dot(self.axes[0]), dir.dot(self.axes[1]), dir.dot(self.axes[2]));
+        let (mut lo, mut hi) = (0.0f32, f32::INFINITY);
+        for i in 0..3 {
+            if d[i].abs() < 1e-6 {
+                if o[i].abs() > self.half[i] {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = ((-self.half[i] - o[i]) / d[i], (self.half[i] - o[i]) / d[i]);
+            lo = lo.max(a.min(b));
+            hi = hi.min(a.max(b));
+        }
+        (lo <= hi).then_some(lo)
+    }
+}
+
+/// How far behind the first surface the view meets a thing's box may begin and still be what
+/// was hit: a thing's collision reaches a little over its bounds.
+pub const SURFACE_SLACK: f32 = 8.0;
+
+/// What the crosshair is on, as the original picks it (ViewCaster::FindActivateREFR @fnv
+/// 0x00631d60, viewcaster_o2_variant_od_oy_noo2_variant.cpp): first whatever the view ray
+/// itself meets nearest, a wall as well as a thing; when that is nothing to use, the thing in
+/// the 16 unit sphere swept along the view that lies least aside of it, unless something
+/// stands between (`clear` of a point: nothing between it and the eye).
+///
+/// `wall` is how far the ray goes before the first collision surface of any kind (which is
+/// the thing's own when it has collision). The original knows whose surface that is; here it
+/// is the smallest box the surface lies in.
+pub fn choose<K: Copy>(eye: Vec3, dir: Vec3, wall: Option<f32>, things: &[(K, Shape)], clear: &mut dyn FnMut(Vec3) -> bool) -> Option<K> {
+    if let Some(at) = wall.filter(|&w| w <= PICK_REACH).map(|w| eye + dir * w) {
+        let size = |s: &Shape| s.half.x * s.half.y * s.half.z;
+        let hit = things.iter().filter(|(_, s)| s.holds(at, SURFACE_SLACK)).min_by(|a, b| size(&a.1).total_cmp(&size(&b.1)));
+        if let Some((k, _)) = hit {
+            return Some(*k);
+        }
+    }
+    let mut near: Vec<(K, f32, f32, Vec3)> = Vec::new();
+    for (k, s) in things {
+        if let Some(t) = s.entry(eye, dir) {
+            if t <= PICK_REACH {
+                near.push((*k, 0.0, t, eye + dir * t));
+            }
+            continue;
+        }
+        // Closest points of the ray and the box, found by going from one to the other.
+        let mut t = (s.centre - eye).dot(dir).clamp(0.0, PICK_REACH);
+        let mut p = s.closest(eye + dir * t);
+        for _ in 0..12 {
+            t = (p - eye).dot(dir).clamp(0.0, PICK_REACH);
+            p = s.closest(eye + dir * t);
+        }
+        let aside = (p - (eye + dir * t)).length();
+        if t > 0.0 && aside <= PICK_RADIUS {
+            near.push((*k, aside, t, p));
+        }
+    }
+    near.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)));
+    near.into_iter().find(|n| clear(n.3)).map(|n| n.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Doc Mitchell's couch, its back to the player: the crosshair on its end, not its middle.
+    #[test]
+    fn a_couch_is_picked_by_its_shape_not_its_middle() {
+        let couch = Shape::placed([0.0, 0.0, 0.0], [0.0; 3], 1.0, [-90, -35, 0, 90, 35, 70]).unwrap();
+        let eye = Vec3::new(70.0, -100.0, 112.0);
+        let dir = (Vec3::new(70.0, -20.0, 60.0) - eye).normalize();
+        let on = couch.entry(eye, dir).unwrap();
+        assert_eq!(choose(eye, dir, Some(on + 5.0), &[(1, couch)], &mut |_| false), Some(1));
+        // The narrow post it was before misses it.
+        assert!(capsule(eye, dir, Vec3::ZERO, Vec3::Z * 90.0, 40.0, PICK_REACH).is_none());
+        // Turned a quarter, that spot is empty.
+        let turned = Shape::placed([0.0; 3], [0.0, 0.0, std::f32::consts::FRAC_PI_2], 1.0, [-90, -35, 0, 90, 35, 70]).unwrap();
+        assert_eq!(choose(eye, Vec3::new(1.0, 1.0, 0.0).normalize(), None, &[(1, turned)], &mut |_| true), None);
+    }
+
+    /// Prospector Saloon, run 19: the view passes over a stool; nothing is picked.
+    #[test]
+    fn a_stool_below_the_view_is_not_picked_by_its_sitters_room() {
+        let stool = Shape::placed([90.0, 0.0, 24.0], [0.0; 3], 1.0, [-25, -53, -24, 38, 55, 101]).unwrap();
+        let eye = Vec3::new(0.0, 0.0, 117.0);
+        let dir = Vec3::new(1.0, 0.0, -0.05).normalize();
+        assert_eq!(choose(eye, dir, None, &[(1, stool)], &mut |_| true), Some(1));
+        assert_eq!(choose(eye, dir, None, &[(1, stool.seat())], &mut |_| true), None);
+        let down = (Vec3::new(90.0, 0.0, 50.0) - eye).normalize();
+        assert_eq!(choose(eye, down, None, &[(1, stool.seat())], &mut |_| true), Some(1));
+    }
+
+    #[test]
+    fn a_wall_hides_what_is_behind_it() {
+        let safe = Shape::upright(Vec3::new(100.0, 0.0, 0.0), 20.0, 130.0);
+        let eye = Vec3::new(0.0, 0.0, 112.0);
+        assert_eq!(choose(eye, Vec3::X, Some(80.0), &[(1, safe)], &mut |_| true), Some(1));
+        assert_eq!(choose(eye, Vec3::X, Some(40.0), &[(1, safe)], &mut |_| false), None);
+    }
+
+    #[test]
+    fn the_surface_met_says_which_of_two_boxes() {
+        // A terminal on a desk whose box reaches in front of it.
+        let desk = Shape::upright(Vec3::new(100.0, 0.0, 0.0), 40.0, 120.0);
+        let terminal = Shape::upright(Vec3::new(110.0, 0.0, 90.0), 12.0, 30.0);
+        let eye = Vec3::new(0.0, 0.0, 112.0);
+        assert_eq!(choose(eye, Vec3::X, Some(99.0), &[(1, desk), (2, terminal)], &mut |_| true), Some(2));
+    }
+
+    #[test]
+    fn beside_the_view_the_least_aside_in_the_open_is_picked() {
+        let eye = Vec3::new(0.0, 0.0, 112.0);
+        let (a, b) = (Shape::upright(Vec3::new(80.0, 20.0, 100.0), 5.0, 20.0), Shape::upright(Vec3::new(120.0, -12.0, 100.0), 5.0, 20.0));
+        assert_eq!(choose(eye, Vec3::X, None, &[(1, a), (2, b)], &mut |_| true), Some(2));
+        assert_eq!(choose(eye, Vec3::X, None, &[(1, a), (2, b)], &mut |p| p.y > 0.0), Some(1));
+        let aside = Shape::upright(Vec3::new(80.0, 40.0, 100.0), 5.0, 20.0);
+        assert_eq!(choose(eye, Vec3::X, None, &[(1, aside)], &mut |_| true), None);
+    }
 
     #[test]
     fn a_person_ahead_is_picked_and_one_aside_or_far_is_not() {

@@ -5,6 +5,8 @@
 //!
 //! ```text
 //! bench-saves             redirect writes to bench-saves/ for this run
+//! bench-play              the same, and the menu lists and continues those saves
+//! save                    an autosave
 //! wait 2                  seconds
 //! wait-menu               until the main menu takes its input
 //! wait-play               until the world is shown and the controls work (300 s at most)
@@ -20,6 +22,13 @@
 //! give <item hex>         one of it for the player (the Pip-Boy: 00015038)
 //! term | lock | use <REF hex>  opens a terminal, a lock, or activates
 //! free                    the controls a quest took, given back
+//! walk <REF> [far] [secs]  to the reference on foot along the navmesh, through load doors
+//! follow <REF> <QUEST> n [secs]  keeps near the reference until the quest is at stage n
+//! talk-through [secs] [n]  the conversation gone through: every line, the first new choice
+//! fight [secs] [far]      aims and fires at what fights the player until none is left
+//! until-stage <QUEST> n [secs]   until the quest has reached stage n
+//! until-menu <code|0> [secs]     until the game has that menu open (0: none)
+//! state                   the player's place and the quests' objectives in the log
 //! shot name               ux0:data/newvitas/shots/name.tga
 //! say words               a line in the log
 //! quit
@@ -29,6 +38,12 @@ use crate::{config, info, sys, warn, world::World};
 use std::io::Write;
 
 pub static BENCH_SAVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this run reads its saves from bench-saves too (the script's first line).
+pub fn bench_play() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::fs::read_to_string(format!("{}/script.txt", config::DATA_DIR)).is_ok_and(|t| t.trim_start().starts_with("bench-play")))
+}
 
 pub struct Script {
     lines: std::collections::VecDeque<Vec<String>>,
@@ -42,6 +57,28 @@ pub struct Script {
     /// Sticks held across the lines after (`hold lx ly rx ry`; `hold` alone lets go): moving
     /// while pictures are taken.
     hold: Option<(u8, u8, u8, u8)>,
+    /// Seconds since the last press of a line that presses in turn, and since its business
+    /// was last on.
+    beat: f32,
+    quiet: f32,
+}
+
+/// A form by its ID in hex or its Editor ID.
+fn form(w: &World, name: Option<&String>) -> Option<u32> {
+    let name = name?;
+    let id = w.dev_form(name).or_else(|| u32::from_str_radix(name, 16).ok());
+    if id.is_none() {
+        warn!("Script: no form {name}");
+    }
+    id
+}
+
+/// Whether a line has run out of its time (said in the log: a test that fails there).
+fn late(t: f32, most: f32, words: &[String]) -> bool {
+    if t > most {
+        warn!("Script: TIMEOUT after {most:.0} s: {}", words.join(" "));
+    }
+    t > most
 }
 
 fn button(name: &str) -> u32 {
@@ -72,16 +109,16 @@ impl Script {
         let text = std::fs::read_to_string(format!("{}/script.txt", config::DATA_DIR)).ok()?;
         let lines: std::collections::VecDeque<_> =
             text.lines().map(|l| l.split_whitespace().map(str::to_string).collect::<Vec<_>>()).filter(|w| w.first().is_some_and(|w| !w.starts_with('#'))).collect();
-        if lines.front().is_some_and(|words| words[0] == "bench-saves") {
+        if lines.front().is_some_and(|words| words[0] == "bench-saves" || words[0] == "bench-play") {
             BENCH_SAVES.store(true, std::sync::atomic::Ordering::Relaxed);
             info!("Script: writes isolated in bench-saves");
         }
         info!("Script: {} lines", lines.len());
-        Some(Self { lines, t: 0.0, shot: None, pace: 1.0, hold: None })
+        Some(Self { lines, t: 0.0, shot: None, pace: 1.0, hold: None, beat: 0.0, quiet: 0.0 })
     }
 
     /// One frame: what the pad holds now. False: the script ends the run.
-    pub fn step(&mut self, pad: &mut sys::SceCtrlData, world: Option<&mut World>, dt: f32) -> bool {
+    pub fn step(&mut self, pad: &mut sys::SceCtrlData, mut world: Option<&mut World>, dt: f32) -> bool {
         self.t += dt;
         if let Some(h) = self.hold {
             (pad.lx, pad.ly, pad.rx, pad.ry) = h;
@@ -90,7 +127,13 @@ impl Script {
         let num = |i: usize, or: f32| words.get(i).and_then(|w| w.parse::<f32>().ok()).unwrap_or(or);
         let t = self.t;
         let done = match words[0].as_str() {
-            "bench-saves" => true,
+            "bench-saves" | "bench-play" => true,
+            "save" => {
+                if let Some(w) = world {
+                    w.dev_save();
+                }
+                true
+            }
             "wait" => t >= num(1, 1.0),
             "wait-menu" => world.is_some_and(|w| w.dev_menu_ready()) || t > 300.0,
             "wait-credits" => world.is_some_and(|w| w.dev_credits()) || t > 900.0,
@@ -121,7 +164,7 @@ impl Script {
             }
             // The view turned onto an actor's middle, where it is now.
             "aimat" => {
-                if let (Some(w), Some(id)) = (world, words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok())) {
+                if let Some((w, id)) = world.and_then(|w| form(w, words.get(1)).map(|id| (w, id))) {
                     // `aimat <ref> [bone words]`: the bone's name with `_` for spaces.
                     let bone = words.get(2).map(|b| b.replace('_', " "));
                     w.dev_aim_at(id, bone.as_deref());
@@ -181,6 +224,83 @@ impl Script {
                     w.dev_where(words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok()).unwrap_or(0));
                 }
                 true
+            }
+            "state" => {
+                if let Some(w) = world {
+                    w.dev_state();
+                }
+                true
+            }
+            // A conversation on the way is gone through first.
+            "walk" | "follow" if world.as_deref_mut().is_some_and(|w| w.dev_talk(None).is_some()) => {
+                self.beat += dt;
+                if self.beat > 1.2 {
+                    pad.buttons |= button("cross");
+                    if self.beat > 1.3 {
+                        self.beat = 0.0;
+                    }
+                }
+                late(t, num(if words[0] == "walk" { 3 } else { 4 }, 120.0) + 60.0, &words)
+            }
+            "walk" => match world {
+                Some(w) => match form(w, words.get(1)) {
+                    Some(r) => match w.dev_walk(r, num(2, 110.0), dt) {
+                        Some((buttons, lx, ly)) => {
+                            pad.buttons |= buttons;
+                            (pad.lx, pad.ly) = (lx, ly);
+                            late(t, num(3, 90.0), &words)
+                        }
+                        None => true,
+                    },
+                    None => true,
+                },
+                None => true,
+            },
+            "follow" => match world {
+                Some(w) => {
+                    if let Some((buttons, lx, ly)) = form(w, words.get(1)).and_then(|r| w.dev_walk(r, 220.0, dt)) {
+                        pad.buttons |= buttons;
+                        (pad.lx, pad.ly) = (lx, ly);
+                    }
+                    let at = form(w, words.get(2)).and_then(|q| w.dev_stage(q));
+                    at.is_some_and(|s| s as f32 >= num(3, 0.0)) || late(t, num(4, 120.0), &words)
+                }
+                None => true,
+            },
+            // Over once no conversation has been on for two seconds.
+            "talk-through" => {
+                let on = world.and_then(|w| w.dev_talk(words.get(2).and_then(|n| n.parse().ok())));
+                self.quiet = if on.is_some() { 0.0 } else { self.quiet + dt };
+                self.beat += dt;
+                // A line is left up for a second and a half, a list for one.
+                let after = if on == Some(true) { 1.0 } else { 1.5 };
+                if on.is_some() && self.beat > after {
+                    pad.buttons |= button("cross");
+                    if self.beat > after + 0.1 {
+                        self.beat = 0.0;
+                    }
+                }
+                self.quiet > 2.0 || late(t, num(1, 120.0), &words)
+            }
+            "fight" => {
+                let on = world.is_some_and(|w| w.dev_foe(num(2, 1500.0)));
+                self.quiet = if on { 0.0 } else { self.quiet + dt };
+                self.beat = if self.beat > 0.5 { 0.0 } else { self.beat + dt };
+                if on {
+                    pad.buttons |= button("l");
+                    if self.beat < 0.15 {
+                        pad.buttons |= button("r");
+                    }
+                }
+                self.quiet > 4.0 || late(t, num(1, 60.0), &words)
+            }
+            "until-stage" => {
+                let at = world.and_then(|w| form(w, words.get(1)).and_then(|q| w.dev_stage(q)));
+                at.is_some_and(|s| s as f32 >= num(2, 0.0)) || late(t, num(3, 60.0), &words)
+            }
+            "until-menu" => {
+                let at = world.and_then(|w| w.dev_menu()).unwrap_or(0);
+                at as f32 == num(1, 0.0) || late(t, num(2, 60.0), &words)
             }
             "run" => {
                 if let Some(w) = world {
@@ -275,6 +395,7 @@ impl Script {
             info!("Script: {} ({t:.1} s)", words.join(" "));
             self.lines.pop_front();
             self.t = 0.0;
+            (self.beat, self.quiet) = (0.0, 0.0);
         }
         true
     }

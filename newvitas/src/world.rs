@@ -165,6 +165,9 @@ pub struct World {
     inside: Option<(u32, CookedWorld, std::time::Instant, bool)>,
     /// Index into `interiors.doors` of the door in reach (logged when it changes).
     door: Option<usize>,
+    /// The load door the crosshair is on, and how far the view goes before a surface.
+    picked_door: Option<usize>,
+    pick_wall: Option<f32>,
     actors: Option<std::cell::RefCell<nvv_render::actors::ActorSet>>,
     /// On foot (collision, gravity) or flying (debug, SELECT).
     walking: bool,
@@ -267,7 +270,8 @@ pub struct World {
     placed_fx: crate::blastfx::PlacedFx,
     rag_blast: HashMap<usize, Vec3>,
     /// Impacts to place: an actor struck (where), or a line that missed (from, along).
-    impact_queue: Vec<(Vec3, Option<Vec3>)>,
+    /// Impacts to place: where, and for a shot that struck nobody its way and how far it goes.
+    impact_queue: Vec<(Vec3, Option<(Vec3, f32)>)>,
     last_viewproj: Mat4,
     /// The game's image space modifiers (`crate::imods`), the player's hit flash (seconds
     /// since, strength), and what they make of this frame: a grade after the world's and
@@ -743,6 +747,14 @@ pub struct World {
     talk_view: Option<bool>,
     /// Level-of-detail pixels held by a test script (`lodpx`), over the quality's.
     pub dev_lod_px: Option<f32>,
+    /// The test script's `walk`: the way being walked.
+    #[cfg(feature = "devscript")]
+    dev_way: Option<DevWay>,
+    /// The answers `talk-through` gave, and the list on the screen it has answered.
+    #[cfg(feature = "devscript")]
+    dev_asked: Vec<String>,
+    #[cfg(feature = "devscript")]
+    dev_list: Option<usize>,
     scene_detail: [f32; 2],
     /// The face the dialogue camera holds: the speaker, the point, and where the speaker
     /// stood when it was taken (taken again only when the speaker moves on).
@@ -1652,6 +1664,8 @@ pub fn load() -> Option<World> {
         worlds: nvv_cooked::worlds::load(Path::new(config::cooked_dir())),
         inside: None,
         door: None,
+        picked_door: None,
+        pick_wall: None,
         actors,
         ui,
         toast: None,
@@ -2050,6 +2064,12 @@ pub fn load() -> Option<World> {
         talk_cam: 0.0,
         talk_view: None,
         dev_lod_px: None,
+        #[cfg(feature = "devscript")]
+        dev_way: None,
+        #[cfg(feature = "devscript")]
+        dev_asked: Vec::new(),
+        #[cfg(feature = "devscript")]
+        dev_list: None,
         scene_detail: [3500.0, 2.5],
         talk_face: None,
         quest_marks: Vec::new(),
@@ -3517,6 +3537,9 @@ impl World {
         }
         let pressed = if talking { 0 } else { pressed };
         let t_find = crate::now_us();
+        // How far the view goes before a surface: what lies behind it is not picked.
+        let (eye, view) = self.view_ray();
+        self.pick_wall = if self.walking { self.collision.segment_first(eye, eye + view * PICK_REACH).map(|(k, _)| k * PICK_REACH) } else { None };
         self.find_npc();
         self.note("find.npc", t_find);
         let t_find = crate::now_us();
@@ -6784,6 +6807,9 @@ impl World {
                 crate::info!("Weapon: a script equipped {id:08X}: in hand");
                 self.equip(id);
             }
+            // Another weapon the script gave and equipped at once is not in the list of the
+            // carried yet: the hand waits for it. Empty now, it would take it off again.
+            None if self.game.holds_weapon() => {}
             None if held != nvv_game::weapon::FISTS_ID && self.game.item_count(held) > 0 => {
                 crate::info!("Weapon: a script unequipped {held:08X}: fists");
                 self.equip_now(nvv_game::weapon::FISTS_ID);
@@ -9197,7 +9223,9 @@ impl World {
                 let (c, r) = a.bounds(i).unwrap_or((feet + Vec3::Z * 64.0, 80.0));
                 let height = (2.0 * (c.z - feet.z)).clamp(50.0, 300.0);
                 let radius = (r * 0.25).clamp(16.0, 55.0);
-                pick_capsule(eye, dir, feet + Vec3::Z * 10.0, feet + Vec3::Z * (height - 10.0).max(20.0), radius, PICK_REACH).map(|t| (i, t))
+                pick_capsule(eye, dir, feet + Vec3::Z * 10.0, feet + Vec3::Z * (height - 10.0).max(20.0), radius, PICK_REACH)
+                    .filter(|t| self.pick_wall.is_none_or(|w| *t <= w + radius + nvv_game::pick::PICK_RADIUS))
+                    .map(|t| (i, t))
             })
             .min_by(|x, y| x.1.total_cmp(&y.1))
             .map(|(i, _)| i)
@@ -11457,6 +11485,166 @@ impl World {
         self.game.form_by_edid(edid)
     }
 
+    /// Where reference `r` stands: an actor as drawn, else as the game holds it.
+    #[cfg(feature = "devscript")]
+    fn dev_place_of(&mut self, r: u32) -> Option<(Place, Vec3)> {
+        let drawn = self.actors.as_ref().and_then(|a| {
+            let a = a.borrow();
+            let i = a.placed.iter().position(|p| p.form_id == r)?;
+            Some((a.placed[i].place, a.states[i].pos))
+        });
+        let world = self.world;
+        drawn.or_else(|| {
+            let g = self.game.game_mut()?;
+            let s = g.world.get(fnv_sim::FormId(r)).ok()?;
+            Some((s.cell.map_or(Place::Exterior(world), |c| Place::Interior(c.0)), Vec3::from(s.pos)))
+        })
+    }
+
+    /// The test script's `walk`: the buttons and the left stick that take the player to
+    /// within `far` of `r` along the navmesh, the view turned the way walked. Load doors on
+    /// the way are used at arm's reach. A player who gets nowhere presses CROSS at what is
+    /// ahead (a door that opens in place), then sidesteps. None: there.
+    #[cfg(feature = "devscript")]
+    pub fn dev_walk(&mut self, r: u32, far: f32, dt: f32) -> Option<(u32, u8, u8)> {
+        let Some((place, to)) = self.dev_place_of(r) else {
+            crate::warn!("Script: {r:08X} is nowhere");
+            return None;
+        };
+        let feet = self.body.pos;
+        let here = self.here();
+        if place == here && (to - feet).truncate().length() <= far && (to.z - feet.z).abs() < 160.0 {
+            self.dev_way = None;
+            return None;
+        }
+        let mut w = self.dev_way.take().unwrap_or_default();
+        w.age += dt;
+        if w.at != Some(here) || w.age > 2.0 || w.points.is_empty() {
+            w.at = Some(here);
+            w.age = 0.0;
+            match self.gai.as_ref().map(|g| g.dev_path((here, feet.to_array()), (place, to.to_array()))) {
+                Some(Ok((points, door))) => (w.points, w.door, w.next) = (points, door, 1),
+                e => {
+                    if w.door.is_some() || w.points.is_empty() {
+                        crate::info!("Script: no way over the navmesh ({e:?}); straight on");
+                    }
+                    (w.points, w.door, w.next) = (vec![feet.to_array(), to.to_array()], None, 1);
+                }
+            }
+        }
+        while w.next + 1 < w.points.len() && (Vec3::from(w.points[w.next]) - feet).truncate().length() < 24.0 {
+            w.next += 1;
+        }
+        let goal = Vec3::from(w.points[w.next.min(w.points.len() - 1)]);
+        let d = (goal - feet).truncate();
+        if let (Some(door), true) = (w.door, w.next + 1 >= w.points.len() && d.length() < 90.0) {
+            self.dev_way = None;
+            self.dev_use("use", door);
+            return Some((0, 128, 128));
+        }
+        if d.length() > 1.0 {
+            self.yaw = d.y.atan2(d.x);
+            self.pitch = -0.05;
+        }
+        w.stuck = if (feet - w.last).truncate().length() > 40.0 { w.last = feet; 0.0 } else { w.stuck + dt };
+        let out = match w.stuck {
+            t if t < 1.5 => (0, 128, 0),
+            t if t < 1.6 => (SCE_CTRL_CROSS, 128, 128),
+            t if t < 3.5 => (0, 128, 0),
+            t if t < 4.3 => (0, if w.left { 0 } else { 255 }, 90),
+            _ => {
+                crate::info!("Script: stuck at [{:.0}, {:.0}, {:.0}] on the way to [{:.0}, {:.0}, {:.0}]", feet.x, feet.y, feet.z, goal.x, goal.y, goal.z);
+                (w.stuck, w.left, w.age) = (0.0, !w.left, 9.0);
+                (0, 128, 0)
+            }
+        };
+        self.dev_way = Some(w);
+        Some(out)
+    }
+
+    /// Whether a conversation is on, and what `talk-through` presses: CROSS on a line said,
+    /// the first choice not taken before (else the last) on a list.
+    #[cfg(feature = "devscript")]
+    pub fn dev_talk(&mut self, pick: Option<usize>) -> Option<bool> {
+        use crate::gametalk::TalkView;
+        let lt = self.live.as_mut()?;
+        Some(match self.game.talk_view() {
+            Some(TalkView::Choices(cs)) if !cs.is_empty() => {
+                // A refusal stays bright (`info_refusal`): twice asked is asked enough.
+                let asked = &mut self.dev_asked;
+                let tired = |t: &str| asked.iter().filter(|a| *a == t).count() >= 2;
+                lt.sel = pick.unwrap_or_else(|| cs.iter().position(|c| !c.darkened && !tired(&c.text)).unwrap_or(cs.len() - 1)).min(cs.len() - 1);
+                if self.dev_list != Some(cs.len()) {
+                    asked.push(cs[lt.sel].text.clone());
+                }
+                self.dev_list = Some(cs.len());
+                true
+            }
+            _ => {
+                self.dev_list = None;
+                false
+            }
+        })
+    }
+
+    /// The nearest living actor in combat with the player (or hostile to the player) within
+    /// `far`, aimed at. False: none.
+    #[cfg(feature = "devscript")]
+    pub fn dev_foe(&mut self, far: f32) -> bool {
+        let (here, feet) = (self.here(), self.body.pos);
+        let near: Vec<(u32, f32)> = match self.actors.as_ref() {
+            Some(a) => {
+                let a = a.borrow();
+                (0..a.placed.len())
+                    .filter(|&i| a.placed[i].place == here && !a.states[i].dead)
+                    .map(|i| (a.placed[i].form_id, (a.states[i].pos - feet).length()))
+                    .filter(|&(_, d)| d < far)
+                    .collect()
+            }
+            None => return false,
+        };
+        let foe = near
+            .into_iter()
+            .filter(|&(r, _)| {
+                let r = fnv_sim::FormId(r);
+                self.game.game_mut().is_some_and(|g| g.present(r) && g.combat_target_of(r) == Some(fnv_sim::FormId::PLAYER_REF)) || self.combat.arms.hostile.contains_key(&r.0)
+            })
+            .min_by(|x, y| x.1.total_cmp(&y.1));
+        match foe {
+            Some((r, _)) => {
+                self.dev_aim_at(r, None);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(feature = "devscript")]
+    pub fn dev_stage(&mut self, quest: u32) -> Option<i32> {
+        self.game.game_mut()?.quests.get(&fnv_sim::FormId(quest)).map(|q| q.stages_done.iter().next_back().copied().unwrap_or(0) as i32)
+    }
+
+    /// The test script's `save`: an autosave, as on a trip.
+    #[cfg(feature = "devscript")]
+    pub fn dev_save(&mut self) {
+        self.autosaves.queue();
+    }
+
+    #[cfg(feature = "devscript")]
+    pub fn dev_menu(&self) -> Option<u16> {
+        self.game.menu_code()
+    }
+
+    /// The test script's `state`: where the player is, and what the quests ask for.
+    #[cfg(feature = "devscript")]
+    pub fn dev_state(&mut self) {
+        let p = self.body.pos;
+        crate::info!("Script: state: {:?} at [{:.0}, {:.0}, {:.0}], hour {:.1}, menu {:?}, talking {}, controls off {:?}", self.here(), p.x, p.y, p.z, self.hour, self.game.menu_code(), self.live.is_some(), self.controls_off);
+        for q in self.game.quests().into_iter().filter(|q| !q.completed) {
+            crate::info!("Script: state: {}: {:?}", q.name, q.objectives);
+        }
+    }
+
     #[cfg(feature = "devscript")]
     pub fn dev_free(&mut self) {
         if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
@@ -11484,7 +11672,15 @@ impl World {
                 crate::info!("Script: aim at {r:08X} ({:.0} away{})", (mid - self.eye).length(), if dead { ", dead" } else { "" });
                 self.dev_aim(mid.to_array());
             }
-            None => crate::warn!("Script: no actor {r:08X}"),
+            None => match self.dev_place_of(r) {
+                Some((_, at)) => {
+                    crate::info!("Script: aim at {r:08X} ({:.0} away)", (at - self.eye).length());
+                    // A small thing's middle; a tall one (a couch, a machine) where a hand goes.
+                    let small = self.game.ref_shape(r).filter(|s| s.half.max_element() < 25.0);
+                    self.dev_aim(small.map_or(at + Vec3::Z * 30.0, |s| s.centre).to_array());
+                }
+                None => crate::warn!("Script: no actor {r:08X}"),
+            },
         }
     }
 
@@ -13270,12 +13466,12 @@ impl World {
     fn ray_hit(&mut self, from: Vec3, dir: Vec3, max: f32) -> Option<Vec3> {
         let outside = self.inside.is_none();
         let step = 96.0;
-        let n = (max / step) as i32;
+        let n = (max / step).ceil() as i32;
         let mut prev = from;
         // Under the land or the water's surface (a shot into a lake splashes on it).
         let under = |w: &World, p: Vec3| outside && (w.scene.height_at(p.x, p.y).is_some_and(|h| h > p.z) || w.water_surface(p).is_some_and(|h| h > p.z));
         for k in 1..=n {
-            let p = from + dir * (k as f32 * step);
+            let p = from + dir * (k as f32 * step).min(max);
             if under(self, p) || !self.collision.sight_clear(prev, p) {
                 // Halved down to a few units.
                 let (mut a, mut b) = (prev, p);
@@ -14561,8 +14757,8 @@ impl World {
         for (at, miss) in std::mem::take(&mut self.impact_queue) {
             match miss {
                 None => self.add_impact("organic", at),
-                Some(d) => {
-                    if let Some(p) = self.ray_hit(at, d, 3000.0) {
+                Some((d, far)) => {
+                    if let Some(p) = self.ray_hit(at, d, far) {
                         let mat = self.surface_material(p);
                         self.add_impact(mat, p - d * 4.0);
                     }
@@ -14646,6 +14842,8 @@ impl World {
         } else {
             self.swing = None;
         }
+        // A blow goes no farther than its reach, whatever it meets.
+        let blow = melee_reach.and(self.combat.shot_range);
         // The shot leaves in the gun's spread cone (modded weapon + loaded ammo Spread Mod +
         // bloom + stance + spread perks), each projectile/pellet on its own ray.
         if shot.is_some() && melee_reach.is_none() {
@@ -15137,14 +15335,16 @@ impl World {
             for d in ev.misses.iter().copied() {
                 // An explosive on the line (a grenade in the air, a mine) goes off: looked
                 // at in the next step's flights (`fly`; the actors are borrowed here).
-                self.explosive_shots.push((self.eye, d));
-                let hit = self.loose.pick(&self.loose_near, self.eye, d, 6000.0, |_| true).filter(|&(_, t, _)| t < 3.0 || self.collision.sight_clear(self.eye, self.eye + d * (t - 2.0)));
+                if blow.is_none() {
+                    self.explosive_shots.push((self.eye, d));
+                }
+                let hit = self.loose.pick(&self.loose_near, self.eye, d, blow.unwrap_or(6000.0), |_| true).filter(|&(_, t, _)| t < 3.0 || self.collision.sight_clear(self.eye, self.eye + d * (t - 2.0)));
                 match hit {
                     Some((k, _, at)) => self.loose_shots.push((k, d, at)),
                     None => world_misses.push(d),
                 }
             }
-            self.impact_queue.extend(world_misses.into_iter().map(|d| (self.eye, Some(d))));
+            self.impact_queue.extend(world_misses.into_iter().map(|d| (self.eye, Some((d, blow.unwrap_or(3000.0))))));
         }
         // A game without the damage rules still reports the final death flag here.
         if !self.game.running() || crate::gamecombat::data().is_none() {
@@ -17061,6 +17261,7 @@ impl World {
 
     /// The dead actor in reach to search (logged when it changes).
     fn find_corpse(&mut self) {
+        self.picked_door = None;
         // Nothing is used while the opening's camera plays either, as for people and loose objects.
         if self.controls_off[5] || self.opening_cam.is_some() {
             self.corpse = None;
@@ -17076,6 +17277,7 @@ impl World {
         // of 16 swept 150 along the view].
         let (eye, view) = self.view_ray();
         let here = self.here();
+        let wall = self.pick_wall;
         let near = match (&self.actors, self.walking && self.combat.dead_for.is_none() && self.talk.is_none()) {
             (Some(a), true) => {
                 let a = a.borrow();
@@ -17087,7 +17289,7 @@ impl World {
                     .filter_map(|i| {
                         let (c, r) = a.bounds(i)?;
                         let r = (r * 0.45).clamp(20.0, 70.0);
-                        pick_capsule(eye, view, c, c, r, PICK_REACH).map(|t| (i, t))
+                        pick_capsule(eye, view, c, c, r, PICK_REACH).filter(|t| wall.is_none_or(|w| *t <= w + r + nvv_game::pick::PICK_RADIUS)).map(|t| (i, t))
                     })
                     .min_by(|x, y| x.1.total_cmp(&y.1))
                     .map(|(i, _)| i)
@@ -17112,96 +17314,89 @@ impl World {
                 .min_by(|x, y| x.1.total_cmp(&y.1))
                 .map(|(o, _)| o)
         });
-        let dir = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
-        let _ = dir;
-        let chest = if near.is_none() && self.walking && self.talk.is_none() {
-            self.nearby
-                .containers
-                .iter()
-                .copied()
-                .filter_map(|k| self.loot.containers.get(k).map(|c| (k, c)))
-                .filter(|(_, c)| c.place == here && self.loot.has(c.id))
-                .filter_map(|(k, c)| pick_capsule(eye, view, c.pos, c.pos + Vec3::Z * 70.0, 40.0, PICK_REACH).map(|t| (k, t)))
-                .min_by(|x, y| x.1.total_cmp(&y.1))
-                .map(|(k, _)| k)
-        } else {
+        // The containers, terminals, activators, seats and load doors, one pick for all.
+        #[derive(Clone, Copy)]
+        enum Thing {
+            Chest(usize),
+            Terminal(usize),
+            Activator(usize),
+            Seat(usize),
+            Door(usize),
+        }
+        let running = self.game.running();
+        let mut things: Vec<(Thing, nvv_game::pick::Shape)> = Vec::new();
+        if near.is_none() && self.walking && self.talk.is_none() {
+            // The box of the reference, else an upright one about where it was placed.
+            let shape = |r: u32, at: Vec3, half: f32, tall: f32| self.game.ref_shape(r).unwrap_or_else(|| nvv_game::pick::Shape::upright(at, half, tall));
+            let close = |p: Vec3| p.distance_squared(eye) < 700.0 * 700.0;
+            for &k in &self.nearby.containers {
+                if let Some(c) = self.loot.containers.get(k).filter(|c| c.place == here && close(c.pos) && self.loot.has(c.id)) {
+                    things.push((Thing::Chest(k), shape(c.id, c.pos, 30.0, 70.0)));
+                }
+            }
+            if running {
+                for &k in &self.nearby.terminals {
+                    let t = &self.terminals[k];
+                    if t.1 == here && close(t.2) {
+                        things.push((Thing::Terminal(k), shape(t.0, t.2, 25.0, 110.0)));
+                    }
+                }
+                for &k in &self.nearby.activators {
+                    let t = &self.activators[k];
+                    if t.1 == here && close(t.2) && self.game.ref_enabled(t.0) {
+                        let small = self.mine_ids.contains(&t.0) || self.game.ref_base(t.0).is_some_and(|b| self.mine_items.contains(&b));
+                        let (half, tall) = if small { (18.0, 16.0) } else { (35.0, 90.0) };
+                        things.push((Thing::Activator(k), shape(t.0, t.2, half, tall)));
+                    }
+                }
+                if self.seated.is_none() {
+                    for &k in &self.nearby.seats {
+                        let t = &self.seats[k];
+                        if t.1 == here && close(t.2) && self.game.ref_enabled(t.0) && !self.npc_seats.values().any(|n| n.k == k) && !self.game.seat_taken(t.0) {
+                            things.push((Thing::Seat(k), shape(t.0, t.2, 30.0, 125.0).seat()));
+                        }
+                    }
+                }
+            }
+            if let Some(data) = &self.interiors {
+                for (k, d) in data.doors.iter().enumerate() {
+                    if d.at == here && close(Vec3::from(d.pos)) && !self.game.ref_destroyed(d.form_id) {
+                        things.push((Thing::Door(k), shape(d.form_id, d.pos.into(), 45.0, 180.0)));
+                    }
+                }
+            }
+        }
+        let picked = if things.is_empty() {
             None
-        };
-        // A terminal in reach (NVForever runs it): the nearest within 150 units ahead.
-        let terminal = if near.is_none() && chest.is_none() && self.walking && self.game.running() {
-            let (here, feet) = (self.here(), self.body.pos);
-            let flat = Vec3::new(dir.x, dir.y, 0.0).normalize_or_zero();
-            self.nearby
-                .terminals
-                .iter()
-                .map(|&k| (k, &self.terminals[k]))
-                .filter(|(_, t)| t.1 == here)
-                .filter_map(|(k, t)| {
-                    let _ = (feet, flat);
-                    pick_capsule(eye, view, t.2, t.2 + Vec3::Z * 110.0, 35.0, PICK_REACH).map(|d| (k, d))
-                })
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(k, _)| k)
         } else {
-            None
+            let wall = self.pick_wall;
+            let collision = &mut self.collision;
+            nvv_game::pick::choose(eye, view, wall, &things, &mut |p| {
+                let d = p - eye;
+                collision.segment_first(eye, p).is_none_or(|(k, _)| d.length() * (1.0 - k) <= nvv_game::pick::SURFACE_SLACK)
+            })
         };
+        let (mut chest, mut terminal, mut activator, mut seat) = (None, None, None, None);
+        match picked {
+            Some(Thing::Chest(k)) => chest = Some(k),
+            Some(Thing::Terminal(k)) => terminal = Some(k),
+            Some(Thing::Activator(k)) => activator = Some(k),
+            Some(Thing::Seat(k)) => seat = Some(k),
+            Some(Thing::Door(k)) => self.picked_door = Some(k),
+            None => {}
+        }
         if terminal != self.terminal {
             if let Some(k) = terminal {
                 crate::info!("In reach: terminal {} (CROSS)", self.terminals[k].3);
             }
             self.terminal = terminal;
         }
-        // An activator in reach (NVForever runs its script): the nearest within 170 units
-        // ahead that the game has in the world.
-        let activator = if near.is_none() && chest.is_none() && terminal.is_none() && self.walking && self.game.running() {
-            let (here, feet) = (self.here(), self.body.pos);
-            let flat = Vec3::new(dir.x, dir.y, 0.0).normalize_or_zero();
-            self.nearby
-                .activators
-                .iter()
-                .map(|&k| (k, &self.activators[k]))
-                .filter(|(_, t)| t.1 == here)
-                .filter_map(|(k, t)| {
-                    let _ = (feet, flat);
-                    let small = self.mine_ids.contains(&t.0) || self.game.ref_base(t.0).is_some_and(|b| self.mine_items.contains(&b));
-                    if small {
-                        pick_capsule(eye, view, t.2, t.2 + Vec3::Z * 16.0, 22.0, PICK_REACH).map(|d| (k, d))
-                    } else {
-                        pick_capsule(eye, view, t.2, t.2 + Vec3::Z * 90.0, 45.0, PICK_REACH).map(|d| (k, d))
-                    }
-                })
-                .filter(|(k, _)| self.game.ref_enabled(self.activators[*k].0))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(k, _)| k)
-        } else {
-            None
-        };
         if activator != self.activator {
             if let Some(k) = activator {
                 crate::info!("In reach: {} (CROSS)", self.activators[k].3);
             }
             self.activator = activator;
         }
-        // A seat in reach: the nearest entry point within 110 units, ahead or underfoot.
-        let seat = if near.is_none() && chest.is_none() && terminal.is_none() && activator.is_none() && self.walking && self.seated.is_none() && self.game.running() {
-            let (here, feet) = (self.here(), self.body.pos);
-            let flat = Vec3::new(dir.x, dir.y, 0.0).normalize_or_zero();
-            self.nearby
-                .seats
-                .iter()
-                .map(|&k| (k, &self.seats[k]))
-                .filter(|(_, t)| t.1 == here)
-                .filter_map(|(k, t)| {
-                    let _ = (feet, flat);
-                    pick_capsule(eye, view, t.2, t.2 + Vec3::Z * 90.0, 40.0, PICK_REACH).map(|d| (k, d))
-                })
-                .filter(|(k, _)| self.game.ref_enabled(self.seats[*k].0) && !self.npc_seats.values().any(|n| n.k == *k)
-                    && !self.game.seat_taken(self.seats[*k].0))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(k, _)| k)
-        } else {
-            None
-        };
         if seat != self.seat {
             if let Some(k) = seat {
                 crate::info!("In reach: {} to sit on (CROSS)", self.seats[k].5);
@@ -18575,23 +18770,8 @@ impl World {
             self.door = None;
             return;
         }
-        let here = self.here();
-        let feet = self.eye - Vec3::new(0.0, 0.0, EYE_HEIGHT);
-        // The door the activation pick touches (a capsule from its reference up a door's
-        // height), as the original's crosshair; not the nearest one behind or aside.
-        let (eye, view) = self.view_ray();
-        let _ = feet;
-        let near = data
-            .doors
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.at == here && Vec3::from(d.pos).distance(eye) < DOOR_REACH + 200.0 && !self.game.ref_destroyed(d.form_id))
-            .filter_map(|(i, d)| {
-                let p = Vec3::from(d.pos);
-                pick_capsule(eye, view, p, p + Vec3::Z * 180.0, 55.0, PICK_REACH).map(|t| (i, t))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| i);
+        // The one the crosshair is on (`find_corpse`).
+        let near = self.picked_door;
         if near != self.door {
             if let Some(i) = near {
                 let to = data.doors[i].to;
@@ -19217,6 +19397,20 @@ impl LoadingArt {
 }
 
 /// A conversation run by NVForever (phase 3).
+/// A way walked by the test script (`World::dev_walk`).
+#[cfg(feature = "devscript")]
+#[derive(Default)]
+struct DevWay {
+    at: Option<Place>,
+    points: Vec<[f32; 3]>,
+    next: usize,
+    door: Option<u32>,
+    age: f32,
+    stuck: f32,
+    last: Vec3,
+    left: bool,
+}
+
 pub struct LiveTalk {
     actor: usize,
     npc: u32,
@@ -19749,6 +19943,11 @@ fn slide_room(name: &str) -> bool {
 }
 
 fn saves_root() -> PathBuf {
+    // A test run that starts with `bench-play` has saves of its own, read as well as written.
+    #[cfg(feature = "devscript")]
+    if crate::devscript::bench_play() {
+        return Path::new(config::play_data_dir()).join("bench-saves");
+    }
     Path::new(config::play_data_dir()).join("saves")
 }
 

@@ -54,6 +54,18 @@ impl GameLayer {
         g.world.peek(FormId(r)).map(|s| s.base.0)
     }
 
+    /// The box reference `r` fills in the world: its base's bounds where the game has it.
+    pub fn ref_shape(&self, r: u32) -> Option<nvv_game::pick::Shape> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let id = FormId(r);
+        let placed = g.world.placed.get(id);
+        let (base, pos, rot) = match g.world.peek(id) {
+            Some(s) => (s.base, s.pos, s.rot),
+            None => placed.map(|p| (p.base, p.pos, p.rot))?,
+        };
+        nvv_game::pick::Shape::placed(pos, rot, placed.and_then(|p| p.scale).unwrap_or(1.0), *g.data.object_bounds.get(&base)?)
+    }
+
     /// The parts of `r` that are gone (location, exploded).
     pub fn limbs_gone(&self, r: u32) -> Vec<(i32, bool)> {
         let GameLayer::Running(g, ..) = self else { return Vec::new() };
