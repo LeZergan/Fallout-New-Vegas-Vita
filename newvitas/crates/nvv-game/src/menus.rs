@@ -536,11 +536,14 @@ struct MessageLayout {
 
 /// The message's scale and layout: the menus' scale, smaller where a long text would run off
 /// the view (the original scrolls it instead) [design].
-fn message_layout(ui: &Ui, title: &str, text: &str, buttons: &[&str]) -> (V, MessageLayout) {
+/// The room a message box's picture takes at its left, units.
+const MESSAGE_ICON: f32 = 120.0;
+
+fn message_layout(ui: &Ui, title: &str, text: &str, buttons: &[&str], icon: bool) -> (V, MessageLayout) {
     let mut scale = MENU_SCALE;
     loop {
         let v = V { k: UNIT * scale, ..V::new() };
-        let m = message_layout_at(ui, v, title, text, buttons);
+        let m = message_layout_at(ui, v, title, text, buttons, if icon { MESSAGE_ICON } else { 0.0 });
         let bottom = m.list_y + m.list_h + 20.0;
         if scale <= 0.75 || (v.y(m.y - 24.0) >= 0.0 && v.y(bottom + 4.0) <= 544.0 && m.shown >= m.lines.len()) {
             return (v, m);
@@ -549,8 +552,8 @@ fn message_layout(ui: &Ui, title: &str, text: &str, buttons: &[&str]) -> (V, Mes
     }
 }
 
-fn message_layout_at(ui: &Ui, v: V, title: &str, text: &str, buttons: &[&str]) -> MessageLayout {
-    let wrap_at = 620.0;
+fn message_layout_at(ui: &Ui, v: V, title: &str, text: &str, buttons: &[&str], left: f32) -> MessageLayout {
+    let wrap_at = 620.0 - left;
     let mut lines: Vec<String> = Vec::new();
     for para in text.split('\n') {
         if para.trim().is_empty() {
@@ -566,8 +569,9 @@ fn message_layout_at(ui: &Ui, v: V, title: &str, text: &str, buttons: &[&str]) -
     let widest_button = buttons.iter().map(|b| v.measure(ui, 2, b)).fold(0.0, f32::max);
     let tw = if title.is_empty() { 0.0 } else { v.measure(ui, 6, title) };
     let list_w = widest_button + 80.0;
-    let w = (widest_line + 80.0).max(60.0 + tw + 10.0 + 60.0).max(list_w + 80.0).clamp(200.0, 700.0);
+    let w = (widest_line + left + 80.0).max(60.0 + tw + 10.0 + 60.0).max(list_w + 80.0).clamp(200.0, 700.0);
     let text_h = if lines.is_empty() { 0.0 } else { LINE_H + PITCH * (lines.len() - 1) as f32 };
+    let text_h = text_h.max(left);
     let row_h = LINE_H + ROW_PAD;
     let list_h = row_h * buttons.len() as f32;
     let mut h = 43.0 + text_h + 20.0 + list_h + 20.0;
@@ -579,14 +583,14 @@ fn message_layout_at(ui: &Ui, v: V, title: &str, text: &str, buttons: &[&str]) -
         h -= PITCH;
     }
     let (x, y) = ((VIEW_W - w) * 0.5, (960.0 - h) * 0.5);
-    let shown_h = if shown == 0 { 0.0 } else { LINE_H + PITCH * (shown - 1) as f32 };
+    let shown_h = if shown == 0 { 0.0 } else { LINE_H + PITCH * (shown - 1) as f32 }.max(left);
     let list_y = y + 43.0 + shown_h + 20.0;
     MessageLayout { lines, shown, x, y, w, h, tw, list_w, list_y, row_h, list_h }
 }
 
 /// Hit-tests a front screen tap `(px, py)` against [`draw_message`]'s button rows.
-pub fn message_touch(ui: &Ui, title: &str, text: &str, buttons: &[&str], px: f32, py: f32) -> Option<usize> {
-    let (v, m) = message_layout(ui, title, text, buttons);
+pub fn message_touch(ui: &Ui, title: &str, text: &str, buttons: &[&str], icon: bool, px: f32, py: f32) -> Option<usize> {
+    let (v, m) = message_layout(ui, title, text, buttons, icon);
     let (ux, uy) = (v.inv_x(px), v.inv_y(py));
     let mid = m.x + m.w * 0.5 + 3.5;
     let fw = m.list_w.max(180.0);
@@ -843,9 +847,9 @@ pub fn draw_recipe_menu(ui: &mut Ui, art: &HudArt, m: &RecipeMenu) {
 }
 
 /// The message box: `title` (none for an empty one), the text, the buttons one under
-/// the other, `sel` framed (none before a choice).
-pub fn draw_message(ui: &mut Ui, title: &str, text: &str, buttons: &[&str], sel: Option<usize>) {
-    let (v, m) = message_layout(ui, title, text, buttons);
+/// the other, `sel` framed (none before a choice), a picture at the text's left if it has one.
+pub fn draw_message(ui: &mut Ui, title: &str, text: &str, buttons: &[&str], sel: Option<usize>, icon: Option<usize>) {
+    let (v, m) = message_layout(ui, title, text, buttons, icon.is_some());
     let (x, y, w, h, tw) = (m.x, m.y, m.w, m.h, m.tw);
     // The backing: a tenth wider and three tenths taller, soft above and below.
     v.backing(ui, x - w * 0.05, y - h * 0.15, w * 1.1, h * 1.3, 0.9, 30.0);
@@ -861,8 +865,12 @@ pub fn draw_message(ui: &mut Ui, title: &str, text: &str, buttons: &[&str], sel:
     }
     v.fade(ui, x + LINE * 0.5, y, 40.0, col);
     v.fade(ui, x + w - LINE * 0.5, y, 40.0, col);
+    let left = if icon.is_some() { MESSAGE_ICON } else { 0.0 };
+    if let Some(t) = icon {
+        ui.image(t, v.x(x + 15.0), v.y(y + 25.0), v.l(150.0), v.l(150.0), [0.0, 0.0, 1.0, 1.0], col);
+    }
     for (k, l) in m.lines.iter().take(m.shown).enumerate() {
-        v.text(ui, 2, x + 40.0, y + 43.0 + PITCH * k as f32, col, Align::Left, l);
+        v.text(ui, 2, x + left + 40.0, y + 43.0 + PITCH * k as f32, col, Align::Left, l);
     }
     // The list centred with room for a scroll bar at its left; the frame the list less 37
     // wide, 3.5 right of the box's middle [hypothesis: NVForever message-menu.md §5a].

@@ -91,6 +91,11 @@ pub struct HudArt {
     /// The corner messages' bracket and default icon (the shared atlas's pieces).
     message_bracket: Option<usize>,
     message_icon: Option<usize>,
+    /// The reputation box's faces: glad, sad (a mixed name gets `message_icon`).
+    message_glad: Option<usize>,
+    message_sad: Option<usize>,
+    /// The corner messages' other pictures ([`Face`]).
+    faces: [Option<usize>; 6],
     achievement_icon: Option<usize>,
     /// The compass's marks (an actor's tick, a place not found and found, the quest target,
     /// the player's marker) and the enemy's health bracket.
@@ -166,9 +171,38 @@ impl HudArt {
             info_divider: load_piece(r, &dir, "info_divider"),
             message_bracket: load_piece(r, &dir, "message_bracket"),
             message_icon: load_piece(r, &dir, "message_icon"),
+            message_glad: load_piece(r, &dir, "message_glad"),
+            message_sad: load_piece(r, &dir, "message_sad"),
+            faces: ["message_pain", "karma_saintly", "karma_good", "karma_bad", "karma_evil", "message_radio"].map(|n| load_piece(r, &dir, n)),
             achievement_icon: load_achievement_icon(r),
             scope_mask: load_scope_mask(r),
         }
+    }
+
+    /// A corner message's picture, the neutral Vault Boy without its own.
+    fn face(&self, face: Face) -> Option<usize> {
+        match face {
+            Face::Neutral => None,
+            Face::Glad => self.message_glad,
+            Face::Sad => self.message_sad,
+            Face::Pain => self.faces[0],
+            Face::KarmaSaintly => self.faces[1],
+            Face::KarmaGood => self.faces[2],
+            Face::KarmaBad => self.faces[3],
+            Face::KarmaEvil => self.faces[4],
+            Face::Radio => self.faces[5],
+        }
+        .or(self.message_icon)
+    }
+
+    /// The reputation box's face: more fame than infamy, less, or as much.
+    pub fn reputation_face(&self, standing: std::cmp::Ordering) -> Option<usize> {
+        match standing {
+            std::cmp::Ordering::Greater => self.message_glad,
+            std::cmp::Ordering::Less => self.message_sad,
+            std::cmp::Ordering::Equal => None,
+        }
+        .or(self.message_icon)
     }
 
     /// How many of the twenty-two pictures are in.
@@ -291,17 +325,51 @@ pub fn draw_scope(ui: &mut Ui, art: &HudArt, night_vision: bool) {
     }
 }
 
+/// A corner message's picture (HUDMainMenu::ShowMessage @fnv 0x00775380: its emotion's Vault
+/// Boy, or the icon the message names).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Face {
+    #[default]
+    Neutral,
+    Glad,
+    Sad,
+    Pain,
+    KarmaSaintly,
+    KarmaGood,
+    KarmaBad,
+    KarmaEvil,
+    Radio,
+}
+
+impl Face {
+    /// The picture an icon's path names, the neutral one for any not kept.
+    pub fn of_icon(path: &str) -> Self {
+        let file = path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+        match file.as_str() {
+            "glow_message_vaultboy_very_happy.dds" => Self::Glad,
+            "glow_message_vaultboy_sad.dds" => Self::Sad,
+            "glow_message_vaultboy_in_pain.dds" => Self::Pain,
+            "glow_karma_saintly.dds" => Self::KarmaSaintly,
+            "glow_karma_good.dds" => Self::KarmaGood,
+            "glow_karma_bad.dds" => Self::KarmaBad,
+            "glow_karma_evil.dds" => Self::KarmaEvil,
+            "glow_message_radio_tower.dds" => Self::Radio,
+            _ => Self::Neutral,
+        }
+    }
+}
+
 /// One corner message at `alpha` (it fades in and out over a quarter second).
-pub fn draw_notice(ui: &mut Ui, art: &HudArt, text: &str, alpha: f32) {
-    draw_corner_notice(ui, art, text, alpha, false);
+pub fn draw_notice(ui: &mut Ui, art: &HudArt, text: &str, face: Face, alpha: f32) {
+    draw_corner_notice(ui, art, text, face, alpha, false);
 }
 
 /// Draws the achievement in the same corner with its own icon.
 pub fn draw_achievement_notice(ui: &mut Ui, art: &HudArt, text: &str, alpha: f32) -> bool {
-    draw_corner_notice(ui, art, text, alpha, true)
+    draw_corner_notice(ui, art, text, Face::Neutral, alpha, true)
 }
 
-fn draw_corner_notice(ui: &mut Ui, art: &HudArt, text: &str, alpha: f32, achievement: bool) -> bool {
+fn draw_corner_notice(ui: &mut Ui, art: &HudArt, text: &str, face: Face, alpha: f32, achievement: bool) -> bool {
     let a = alpha.clamp(0.0, 1.0);
     if a <= 0.0 {
         return false;
@@ -313,7 +381,7 @@ fn draw_corner_notice(ui: &mut Ui, art: &HudArt, text: &str, alpha: f32, achieve
     let trophy = if achievement { art.achievement_icon } else { None };
     if let Some(t) = trophy {
         ui.image(t, px(MESSAGE_X + 23.0), px(MESSAGE_Y + 4.0), px(86.0), px(86.0), [0.0, 0.0, 1.0, 1.0], [AMBER[0], AMBER[1], AMBER[2], a]);
-    } else if let Some(t) = art.message_icon {
+    } else if let Some(t) = art.face(face) {
         ui.image(t, px(MESSAGE_X), px(MESSAGE_Y - 25.0), px(160.0), px(160.0), [0.0, 0.0, 1.0, 1.0], [AMBER[0], AMBER[1], AMBER[2], a]);
     }
     let lines = crate::dialogue::wrap(ui, FONT, UNIT, px(330.0), text);
@@ -451,6 +519,8 @@ pub struct EnemyBar {
     pub health: f32,
     pub hostile: bool,
     pub dt_shield: Option<bool>,
+    /// Living Anatomy's figures: its health and damage threshold.
+    pub anatomy: Option<(f32, f32)>,
     /// In V.A.T.S.: the share of the bar (0..health) the queued attacks would take if they
     /// all hit, flashing at the bar's lit end [the original's damage preview].
     pub preview: f32,
@@ -703,6 +773,10 @@ fn draw_enemy(ui: &mut Ui, art: &HudArt, e: &EnemyBar, a: f32) {
     }
     let mid = x0 + (inner.0 + inner.1) * 0.5;
     ui.text(FONT, px(mid), px(y0 + 53.0) - ui.baseline(FONT, UNIT), UNIT, c(1.0), Align::Center, &e.name);
+    if let Some((health, dt)) = e.anatomy {
+        let line = format!("{} {:.0}  {} {dt:.1}", ui.string("sHealth"), health.max(0.0), ui.string("sInventoryDamageThreshold"));
+        ui.text(FONT, px(mid), px(y0 + 90.0) - ui.baseline(FONT, UNIT), UNIT, c(1.0), Align::Center, &line);
+    }
 }
 
 /// The prompt under the crosshair: what the player can do with the thing there.
@@ -888,6 +962,13 @@ pub fn draw_wait(ui: &mut Ui, art: &HudArt, question: &str, shown: u32, hours_li
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_icons_path_names_its_face() {
+        assert_eq!(Face::of_icon(r"Interface\Icons\Message Icons\glow_message_vaultboy_in_pain.dds"), Face::Pain);
+        assert_eq!(Face::of_icon("interface/icons/Glow_Karma_Evil.DDS"), Face::KarmaEvil);
+        assert_eq!(Face::of_icon("something_else.dds"), Face::Neutral);
+    }
 
     #[test]
     fn bearings_stand_on_the_compass_by_its_scale() {

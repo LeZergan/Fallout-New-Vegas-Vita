@@ -19,6 +19,7 @@
 
 use glam::Vec3;
 use nvv_audio::Shared;
+use nvv_cooked::interiors::Place;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -62,6 +63,8 @@ pub struct Station {
     pub radius: f32,
     /// The station's placed reference (0: unknown, the cooked loop plays).
     pub reference: u32,
+    /// Not on the Pip-Boy: only the world's radios play it.
+    pub hidden: bool,
     lines: Vec<(String, f32, f32)>,
     /// Start of each line within the loop (seconds).
     starts: Vec<f32>,
@@ -103,11 +106,31 @@ impl Station {
     }
 }
 
+/// A radio, jukebox or loudspeaker placed in the world (radio.md §6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Receiver {
+    pub reference: u32,
+    pub place: Place,
+    pub pos: Vec3,
+    pub station: usize,
+    pub min: f32,
+    pub max: f32,
+    /// On until it is switched; the others are off until then (radio.md §4).
+    pub starts_on: bool,
+    pub disabled: bool,
+}
+
+/// A playing receiver is let go a little farther off than it is taken up [NVForever `LEAVE`].
+const LEAVE: f32 = 1.1;
+
 /// Asks the game for a station's next line: (its placed reference, the line it said last).
 pub type NextLine<'a> = &'a mut dyn FnMut(u32, Option<u32>) -> Option<LiveLine>;
 
 pub struct Radio {
     pub stations: Vec<Station>,
+    pub receivers: Vec<Receiver>,
+    /// The placed receiver heard now and how loud it is, from which side.
+    placed: Option<(usize, f32, f32)>,
     /// The songs a live station may play, by line: (file, seconds, gain).
     songs: HashMap<u32, (String, f32, f32)>,
     mixer: Shared,
@@ -128,6 +151,7 @@ impl Radio {
     pub fn parse(text: &str, dir: &Path, mixer: Shared) -> Radio {
         let mut stations: Vec<Station> = Vec::new();
         let mut songs = HashMap::new();
+        let mut receivers = Vec::new();
         for l in text.lines() {
             let f: Vec<&str> = l.split_whitespace().collect();
             match f.first().copied() {
@@ -139,6 +163,7 @@ impl Radio {
                         pos: Vec3::new(n(3), n(4), n(5)),
                         radius: n(6),
                         reference: 0,
+                        hidden: false,
                         lines: Vec::new(),
                         starts: Vec::new(),
                         total: 0.0,
@@ -161,6 +186,26 @@ impl Radio {
                         s.reference = r;
                     }
                 }
+                Some("hidden") if f.len() >= 2 => {
+                    if let Some(s) = f[1].parse::<usize>().ok().and_then(|n| stations.get_mut(n)) {
+                        s.hidden = true;
+                    }
+                }
+                // `receiver <reference> <place> <x> <y> <z> <station's reference> <min> <max>
+                // <starts on> <starts disabled>`.
+                Some("receiver") if f.len() >= 11 && f[2].is_char_boundary(1) => {
+                    let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+                    let n = |i: usize| f[i].parse::<f32>().unwrap_or(0.0);
+                    let place = match f[2].split_at(1) {
+                        ("W", id) => hex(id).map(Place::Exterior),
+                        ("I", id) => hex(id).map(Place::Interior),
+                        _ => None,
+                    };
+                    let station = hex(f[6]).and_then(|r| stations.iter().position(|s| s.reference == r));
+                    if let (Some(reference), Some(place), Some(station)) = (hex(f[1]), place, station) {
+                        receivers.push(Receiver { reference, place, pos: Vec3::new(n(3), n(4), n(5)), station, min: n(7), max: n(8), starts_on: f[9] == "1", disabled: f[10] == "1" });
+                    }
+                }
                 // `song <line, hex> <file> <seconds> <gain>`.
                 Some("song") if f.len() >= 5 => {
                     if let (Ok(info), Ok(secs)) = (u32::from_str_radix(f[1], 16), f[3].parse::<f32>()) {
@@ -173,7 +218,7 @@ impl Radio {
         for (k, s) in stations.iter_mut().enumerate() {
             s.offset = (k as f32 * 977.0) % s.total.max(1.0);
         }
-        Radio { stations, songs, mixer, dir: dir.to_path_buf(), clock: 0.0, tuned: None, line: None, id: Default::default(), generation: Default::default(), stopped: Vec::new() }
+        Radio { stations, receivers, placed: None, songs, mixer, dir: dir.to_path_buf(), clock: 0.0, tuned: None, line: None, id: Default::default(), generation: Default::default(), stopped: Vec::new() }
     }
 
     /// Reads `radio/stations.txt` under the cooked folder (no stations without it).
@@ -185,7 +230,7 @@ impl Radio {
     /// The stations heard at `pos` (`outside`: in the worldspace; ranged stations only reach
     /// there).
     pub fn audible(&self, pos: Vec3, outside: bool) -> Vec<usize> {
-        (0..self.stations.len()).filter(|&i| self.heard(i, pos, outside)).collect()
+        (0..self.stations.len()).filter(|&i| !self.stations[i].hidden && self.heard(i, pos, outside)).collect()
     }
 
     fn heard(&self, i: usize, pos: Vec3, outside: bool) -> bool {
@@ -202,6 +247,39 @@ impl Radio {
     /// Whether the radio is playing (for the place's music).
     pub fn on(&self) -> bool {
         self.tuned.is_some()
+    }
+
+    /// The placed radio heard at `ear` in `place`: the loudest that is `on` (its reference and
+    /// whether it starts on and enabled given; None: off, disabled or destroyed). One at a
+    /// time, and none while the Pip-Boy's radio plays [design: one stream of the card].
+    pub fn listen(&mut self, place: Place, ear: Vec3, forward: Vec3, on: impl Fn(&Receiver) -> bool) {
+        let was = self.placed.take();
+        let mut best: Option<(usize, f32, f32)> = None;
+        if self.tuned.is_none() {
+            for (k, r) in self.receivers.iter().enumerate().filter(|(_, r)| r.place == place) {
+                let reach = r.max * if was.is_some_and(|w| w.0 == k) { LEAVE } else { 1.0 };
+                if r.pos.distance_squared(ear) >= reach * reach || !on(r) {
+                    continue;
+                }
+                let (gain, pan) = nvv_audio::spatial(ear, forward, r.pos, r.min, r.max.max(r.min + 1.0));
+                if best.is_none_or(|b| gain > b.1) {
+                    best = Some((k, gain, pan));
+                }
+            }
+        }
+        let station = |p: Option<(usize, f32, f32)>| p.map(|p| self.receivers[p.0].station);
+        if self.tuned.is_none() && station(was) != station(best) {
+            self.stop_line();
+        }
+        self.placed = best;
+        if let (Some((_, gain, pan)), Some(id)) = (best, *self.id.lock().unwrap_or_else(|p| p.into_inner())) {
+            self.mixer.lock().unwrap_or_else(|p| p.into_inner()).set(id, gain * RADIO_GAIN, pan);
+        }
+    }
+
+    /// The reference of the placed radio heard now.
+    pub fn placed_heard(&self) -> Option<u32> {
+        self.placed.map(|p| self.receivers[p.0].reference)
     }
 
     fn stop_line(&mut self) {
@@ -237,10 +315,15 @@ impl Radio {
                 s.retry = 0.0;
             }
             s.held = held;
-            if starts && self.tuned == Some(i) {
+            if starts && self.playing() == Some(i) {
                 self.stop_line();
             }
         }
+    }
+
+    /// The station heard now: the Pip-Boy's, else the placed radio's.
+    fn playing(&self) -> Option<usize> {
+        self.tuned.or(self.placed.map(|p| self.receivers[p.0].station))
     }
 
     /// The station whose placed reference is `reference`.
@@ -294,13 +377,14 @@ impl Radio {
                 // A ranged station runs its lines (and their scripts) only within its range:
                 // Camp Guardian's lines ShowMessage their words ("Bravo, come in, Bravo"),
                 // which filled the corner far from it (2026-12-02).
-                if self.stations[i].reference != 0 && !self.stations[i].held && self.heard(i, pos, outside) {
+                if self.stations[i].reference != 0 && !self.stations[i].held && (self.playing() == Some(i) || !self.stations[i].hidden && self.heard(i, pos, outside)) {
                     self.advance(i, next);
                 }
             }
         }
-        let i = self.tuned?;
-        if !self.heard(i, pos, outside) {
+        let i = self.playing()?;
+        // A placed radio's station needs no range of its own (radio.md §6).
+        if self.tuned.is_some() && !self.heard(i, pos, outside) {
             let name = self.stations[i].name.clone();
             self.tune(None);
             return Some(format!("radio: {name} lost (out of range)"));
@@ -339,6 +423,8 @@ impl Radio {
             Some((part, ..)) => (self.dir.join("voice").join(format!("voices.{part:03}")), "ogg".to_string()),
             None => (self.dir.join(&file), file.rsplit('.').next().unwrap_or("ogg").to_string()),
         };
+        let (loud, pan) = if self.tuned.is_some() { (1.0, 0.0) } else { self.placed.map_or((1.0, 0.0), |p| (p.1, p.2)) };
+        let gain = if self.tuned.is_some() { gain } else { 1.0 } * loud;
         let (slot, mixer, gen_now, gens) = (self.id.clone(), self.mixer.clone(), *self.generation.lock().unwrap_or_else(|p| p.into_inner()), self.generation.clone());
         spawn(Box::new(move || {
             let prep = match slice {
@@ -352,6 +438,7 @@ impl Radio {
                 return; // another line by now
             }
             let id = m.add_prepared(prep, gain * RADIO_GAIN, false, nvv_audio::Volume::Radio);
+            m.set(id, gain * RADIO_GAIN, pan);
             *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
         }));
         let what = if live && self.stations[i].reference != 0 {
@@ -368,6 +455,24 @@ mod tests {
     use super::*;
 
     const TEXT: &str = "station 0 RadioNewVegasTA 2073 3707 7403 0 0 Radio New Vegas\nline 0 radio/a.ogg 10.0 1.0\nline 0 radio/b.ogg 20.0 1.0\nstation 1 RadioBlackMountainTA 1422 5301 8765 50000 5 Black Mountain Radio\nline 1 radio/c.ogg 5.0 1.0\n";
+
+    #[test]
+    fn a_placed_radio_plays_its_station_where_it_stands() {
+        let text = format!("{TEXT}ref 0 000000AA\nstation 2 Speakers 0 0 0 0 0 Speakers\nref 2 000000CC\nhidden 2\nreceiver 00000111 I00001234 100 0 0 000000AA 50 1000 0 0\nreceiver 00000222 I00001234 900 0 0 000000CC 50 1000 1 0\n");
+        let mut r = Radio::parse(&text, Path::new("."), nvv_audio::Mixer::shared());
+        assert_eq!(r.receivers.len(), 2);
+        assert!(!r.audible(Vec3::ZERO, true).contains(&2), "not on the Pip-Boy");
+        let here = Place::Interior(0x1234);
+        r.listen(here, Vec3::ZERO, Vec3::X, |_| true);
+        assert_eq!((r.placed_heard(), r.playing()), (Some(0x111), Some(0)), "the nearer one");
+        r.listen(here, Vec3::ZERO, Vec3::X, |x| x.starts_on);
+        assert_eq!((r.placed_heard(), r.playing()), (Some(0x222), Some(2)));
+        r.listen(Place::Interior(1), Vec3::ZERO, Vec3::X, |_| true);
+        assert_eq!(r.placed_heard(), None);
+        r.tune(Some(1));
+        r.listen(here, Vec3::ZERO, Vec3::X, |_| true);
+        assert_eq!((r.placed_heard(), r.playing()), (None, Some(1)), "the Pip-Boy goes first");
+    }
 
     #[test]
     fn stations_loop_their_lines_and_have_ranges() {

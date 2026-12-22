@@ -395,13 +395,13 @@ fn fireball_texture(bytes: &[u8]) -> Option<String> {
 ///   view) and its PROJ type (Missile, Lobber, Flame);
 /// - `explosion <EXPL id> <texture|-> <radius>` and `sound explode <files>`: what it sets
 ///   off, the texture of the EXPL's model (its fireball's particles) and its sound (SNAM);
-/// - `thrown`: a weapon thrown from the hand (grenades, dynamite, spears), its own
+/// - `thrown`: a weapon thrown or laid from the hand (grenades, dynamite, spears, mines), its own
 ///   ammunition (`ammo_ids` itself), each throw from the next in the hand.
 #[allow(clippy::too_many_arguments)]
 pub fn weapon_fx(lo: &LoadOrder, combat: &fnv_combat::CombatForms, fx: &fnv_combat::fx::FxForms, out: &mut Out, id: fnv_sim::FormId, w: &fnv_combat::data::WeaponStats, modl: &str, listing: &[String]) -> String {
     let mut text = String::new();
     let chain = combat.chain_with(id, w, None);
-    let thrown = w.anim_type.as_deref().is_some_and(|a| a.contains("Thrown") || a.contains("Grenade Throw"));
+    let thrown = w.anim_type.as_deref().is_some_and(|a| fnv_sim::forms::THROWN_ANIM_TYPES.contains(&a));
     if thrown {
         text += &format!("thrown\nammo_ids {:08X}\nclip 1\nreload 0.30\n", id.0);
     }

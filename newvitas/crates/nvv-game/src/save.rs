@@ -28,6 +28,20 @@ use std::path::Path;
 
 const HEADER: &str = "newvitas save 1";
 
+/// A mine or charge that lies, or a shot in the air (grenade, rocket).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShotSave {
+    pub laid: bool,
+    pub weapon: u32,
+    /// Who threw it (none: the player).
+    pub shooter: Option<u32>,
+    pub place: Place,
+    pub pos: Vec3,
+    /// Its speed, or for one that lies what it lies against.
+    pub way: Vec3,
+    pub age: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActorSave {
     pub form_id: u32,
@@ -59,6 +73,9 @@ pub struct SaveGame {
     pub active_quest: Option<String>,
     /// The player's own map marker: the worldspace whose map it is on, and where.
     pub marker: Option<(u32, f32, f32)>,
+    /// Mines and charges laid and what is in the air (Projectile::SaveGame @fnv 0x009c4ff0,
+    /// decomp src/fallout/ai/combat/projectile.cpp).
+    pub shots: Vec<ShotSave>,
     /// How far the actors are in their packages (`fnv_ai::progress`, one line of JSON).
     pub ai: Option<String>,
     /// The weapon held and the weapons carried with their magazines (None in a save from
@@ -136,6 +153,10 @@ impl SaveGame {
         if let Some((w, x, y)) = self.marker {
             t += &format!("marker {w:08X} {x:.0} {y:.0}\n");
         }
+        for s in &self.shots {
+            let (p, d) = (s.pos, s.way);
+            t += &format!("shot {} {:08X} {:08X} {} {} {} {} {} {} {} {}\n", if s.laid { "laid" } else { "flies" }, s.weapon, s.shooter.unwrap_or(0), place_text(s.place), p.x, p.y, p.z, d.x, d.y, d.z, s.age);
+        }
         if let Some(p) = self.pins {
             t += &format!("pins {p}\n");
         }
@@ -190,7 +211,7 @@ impl SaveGame {
             return None;
         }
         let (mut place, mut pos) = (None, None);
-        let mut s = SaveGame { place: Place::Exterior(0), pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, outside: Vec3::ZERO, hour: 10.0, health: 100.0, mag: 0, reserve: 0, kills: 0, found: Vec::new(), items: None, xp: None, radio: None, active_quest: None, marker: None, ai: None, weapons: None, pins: None, skills: None, hotkeys: [None; 8], chosen_ammo: Default::default(), sneaking: false, pipboy_light: false, third_person: false, holstered: false, ammo: Vec::new(), taken: Vec::new(), actors: Vec::new() };
+        let mut s = SaveGame { place: Place::Exterior(0), pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, outside: Vec3::ZERO, hour: 10.0, health: 100.0, mag: 0, reserve: 0, kills: 0, found: Vec::new(), items: None, xp: None, radio: None, active_quest: None, marker: None, shots: Vec::new(), ai: None, weapons: None, pins: None, skills: None, hotkeys: [None; 8], chosen_ammo: Default::default(), sneaking: false, pipboy_light: false, third_person: false, holstered: false, ammo: Vec::new(), taken: Vec::new(), actors: Vec::new() };
         let mut outside = None;
         for l in lines {
             let f: Vec<&str> = l.split_whitespace().collect();
@@ -222,6 +243,18 @@ impl SaveGame {
                 Some("radio") => s.radio = f.get(1).map(|x| x.to_string()),
                 Some("active") => s.active_quest = Some(f[1..].join(" ")).filter(|q| !q.is_empty()),
                 Some("marker") => s.marker = (|| Some((u32::from_str_radix(f.get(1)?, 16).ok()?, f.get(2)?.parse().ok()?, f.get(3)?.parse().ok()?)))(),
+                Some("shot") => s.shots.extend((|| {
+                    let hex = |i: usize| f.get(i).and_then(|x| u32::from_str_radix(x, 16).ok());
+                    Some(ShotSave {
+                        laid: *f.get(1)? == "laid",
+                        weapon: hex(2)?,
+                        shooter: Some(hex(3)?).filter(|&r| r != 0),
+                        place: place_of(f.get(4)?)?,
+                        pos: v3(5)?,
+                        way: v3(8)?,
+                        age: n(11)?,
+                    })
+                })()),
                 Some("pins") => s.pins = f.get(1).and_then(|x| x.parse().ok()),
                 Some("skills") => {
                     let v: Vec<u32> = f[1..].iter().filter_map(|x| x.parse().ok()).collect();
@@ -315,6 +348,10 @@ mod tests {
             radio: Some("RadioNewVegasTA".into()),
             active_quest: Some("Ain't That a Kick in the Head".into()),
             marker: Some((0xDA726, -67000.0, 3500.0)),
+            shots: vec![
+                ShotSave { laid: true, weapon: 0x000E_3778, shooter: None, place: Place::Interior(0x0010_4E5C), pos: Vec3::new(1.5, -2.25, 3.0), way: Vec3::Z, age: 1.5 },
+                ShotSave { laid: false, weapon: 0x0000_4330, shooter: Some(0x0010_A0B1), place: Place::Exterior(0xDA726), pos: Vec3::new(10.0, 20.0, 30.0), way: Vec3::new(400.0, 0.5, -90.0), age: 0.75 },
+            ],
             ai: Some("[{\"actor\":1,\"package\":2,\"patrol_point\":3}]".into()),
             weapons: Some((0x000E_3778, vec![(0x000E_3778, 9), (0x0008_F21A, 7)])),
             pins: Some(7),

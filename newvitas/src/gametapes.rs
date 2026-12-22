@@ -143,6 +143,15 @@ impl GameLayer {
         Some((info.0, song, said))
     }
 
+    /// Whether the placed radio `r` plays: switched on (an odd number of activations, the
+    /// other way for one that starts on), enabled and not destroyed [NVForever nvf-play
+    /// radio.rs, radio.md §4].
+    pub fn receiver_plays(&self, r: u32, starts_on: bool, disabled: bool) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        let id = FormId(r);
+        g.radio_on(id) != starts_on && g.world.is_enabled(id).unwrap_or(!disabled) && !g.extra.get(&id).is_some_and(|e| e.destroyed)
+    }
+
     /// The player tuned the Pip-Boy to `station` (None: off): the game's Pip-Boy radio
     /// follows (the conversations scripts start on the station are heard on it). The
     /// station is kept while off, as the game does.

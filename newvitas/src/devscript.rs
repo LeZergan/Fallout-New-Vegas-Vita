@@ -141,7 +141,7 @@ impl Script {
                 true
             }
             "wait" => t >= num(1, 1.0),
-            "wait-menu" => world.is_some_and(|w| w.dev_menu_ready()) || t > 300.0,
+            "wait-menu" => world.is_some_and(|w| w.dev_menu_ready() || w.playing()) || t > 300.0,
             "wait-credits" => world.is_some_and(|w| w.dev_credits()) || t > 900.0,
             "wait-play" => world.is_some_and(|w| w.playing()) || t > 300.0,
             "press" => {

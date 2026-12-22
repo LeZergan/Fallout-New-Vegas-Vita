@@ -83,6 +83,17 @@ impl ObjectDriver {
             .collect()
     }
 
+    /// The doors played now: (reference, the leaf's middle, whether it stands fully open).
+    /// Ones the game hides are no door in anybody's way.
+    pub fn leaves(&self) -> impl Iterator<Item = (u32, Vec3, bool)> + '_ {
+        self.here.iter().filter(|&&i| self.objs.objs[i].kind == Kind::Door && !self.hidden[i]).map(|&i| {
+            let o = &self.objs.objs[i];
+            let m = &self.objs.models[o.model];
+            let c = Vec3::new((m.min[0] + m.max[0]) * 0.5, (m.min[1] + m.max[1]) * 0.5, m.min[2] + 40.0);
+            (o.form_id, self.worlds[i].transform_point3(c), self.anims.door_open(i))
+        })
+    }
+
     /// One frame: the game's requests, the doors' states, the clocks, the sounds, and what
     /// the renderer draws in `place`. Returns lines for the log.
     pub fn frame(&mut self, game: &mut GameLayer, place: Place, dt: f32, actors: &mut ActorSet, sound: &mut nvv_game::sound::GameSound, ear: Vec3, forward: Vec3) -> Vec<String> {

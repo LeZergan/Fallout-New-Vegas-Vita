@@ -373,6 +373,8 @@ pub struct Gun {
     pub reload_rate: f32,
     /// Attack rate multiplier (`MODIFY_ATTACK_SPEED` perks).
     pub attack_rate: f32,
+    /// Draw and holster speed multiplier (`EQUIP_SPEED` perks: Quick Draw).
+    pub equip_rate: f32,
     /// Rotary spin-up seconds before first shot on spin weapons (`Minigun`, `Gatling Laser`).
     pub spin_up: f32,
     /// Jam duration added on low condition reloads (`WEAP DNAM jam_time`).
@@ -478,6 +480,7 @@ impl Gun {
             free_fourth_shot: false,
             regen_rate: 0.0,
             reload_rate: 1.0,
+            equip_rate: 1.0,
             attack_rate: 1.0,
             spin_up: 0.0,
             jam_time: 0.0,
@@ -735,11 +738,12 @@ impl Gun {
             }
             _ => {}
         }
+        let draw_dt = dt * self.equip_rate;
         self.draw = match self.draw {
-            Draw::Equipping(t) if t + dt >= self.clips.equip => Draw::Out,
-            Draw::Equipping(t) => Draw::Equipping(t + dt),
-            Draw::Unequipping(t) if t + dt >= self.clips.unequip => Draw::Away,
-            Draw::Unequipping(t) => Draw::Unequipping(t + dt),
+            Draw::Equipping(t) if t + draw_dt >= self.clips.equip => Draw::Out,
+            Draw::Equipping(t) => Draw::Equipping(t + draw_dt),
+            Draw::Unequipping(t) if t + draw_dt >= self.clips.unequip => Draw::Away,
+            Draw::Unequipping(t) => Draw::Unequipping(t + draw_dt),
             d => d,
         };
         self.since_shot = self.since_shot.map(|t| t + dt);

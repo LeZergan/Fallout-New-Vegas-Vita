@@ -25,6 +25,14 @@ impl GameLayer {
         g.pickpocket_refusal(FormId(r)).is_none()
     }
 
+    /// What is said on trying the pockets of one who caught the player before
+    /// (sNoPickPocketAgain) [NVForever pickpocket.rs `caught_before_line`].
+    pub fn caught_before(&mut self, r: u32) -> Option<String> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        (g.pickpocket_refusal(FormId(r)) == Some(fnv_game::pickpocket::Refusal::CaughtBefore))
+            .then(|| format!("{} {}", g.data.name(FormId(r)), crate::gamewords::said(g, "sNoPickPocketAgain", "has already caught you.")))
+    }
+
     /// The chance (percent) of taking or placing `count` of `item` on `victim`.
     pub fn steal_chance(&mut self, victim: u32, item: u32, count: i32) -> i32 {
         let GameLayer::Running(g, ..) = self else { return 0 };

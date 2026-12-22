@@ -139,6 +139,10 @@ pub struct GameSound {
     /// (`sound/item_sounds.txt`, `nvv-actors --soun`).
     items: HashMap<u32, (Option<u32>, Option<u32>)>,
     item_generic: (Option<u32>, Option<u32>),
+    /// The doors' open SOUNs by base form (the same file).
+    doors: HashMap<u32, u32>,
+    /// The explosions' SOUNs by EXPL (`sound/script_sounds.txt`).
+    blasts: HashMap<u32, Vec<u32>>,
     voice: Arc<Mutex<VoiceState>>,
     generation: u32,
     rng: u32,
@@ -173,6 +177,8 @@ impl GameSound {
         let mut scripted = HashMap::new();
         // The scripts' sounds, and the doors' and moving objects' (`nvv-actors --objects`).
         let (mut items, mut item_generic) = (HashMap::new(), (None, None));
+        let mut doors = HashMap::new();
+        let mut blasts = HashMap::new();
         let soun = |w: Option<&&str>| w.and_then(|w| u32::from_str_radix(w, 16).ok());
         for file in ["script_sounds.txt", "object_sounds.txt", "weather_sounds.txt", "item_sounds.txt", "ambient.txt"] {
             let Ok(t) = std::fs::read_to_string(dir.join("sound").join(file)) else { continue };
@@ -182,6 +188,18 @@ impl GameSound {
                     Some(&"item") => {
                         if let Some(base) = soun(f.get(1)) {
                             items.insert(base, (soun(f.get(2)), soun(f.get(3))));
+                        }
+                        continue;
+                    }
+                    Some(&"blast") => {
+                        if let Some(expl) = soun(f.get(1)) {
+                            blasts.insert(expl, f[2..].iter().filter_map(|s| soun(Some(s))).collect());
+                        }
+                        continue;
+                    }
+                    Some(&"door") => {
+                        if let (Some(base), Some(s)) = (soun(f.get(1)), soun(f.get(2))) {
+                            doors.insert(base, s);
                         }
                         continue;
                     }
@@ -195,7 +213,7 @@ impl GameSound {
                 scripted.insert(id, Kind { min, max, files: files.split(',').map(|s| format!("sound/{s}")).collect() });
             }
         }
-        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, note: None, creatures, footsteps, scripted, items, item_generic, voice: Arc::new(Mutex::new(VoiceState::None)), generation: 0, rng: 0x1234_5678 }
+        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, note: None, creatures, footsteps, scripted, items, item_generic, doors, blasts, voice: Arc::new(Mutex::new(VoiceState::None)), generation: 0, rng: 0x1234_5678 }
     }
 
     /// Gives reference `new` the creature sounds cooked for `like` (a spawn template: the
@@ -211,6 +229,16 @@ impl GameSound {
     /// when none was cooked.
     pub fn item(&mut self, base: u32, up: bool, at: Option<Vec3>, ear: Vec3, forward: Vec3) -> bool {
         self.item_sound_of(base, up).is_some_and(|s| self.scripted(s, at, ear, forward))
+    }
+
+    /// The SOUNs explosion `expl` goes off with, when cooked.
+    pub fn blast(&self, expl: u32) -> Vec<u32> {
+        self.blasts.get(&expl).cloned().unwrap_or_default()
+    }
+
+    /// The SOUN door `base` opens with, when cooked.
+    pub fn door_open(&self, base: u32) -> Option<u32> {
+        self.doors.get(&base).copied()
     }
 
     /// The SOUN [`Self::item`] plays for `base`, and whether it is the item's own.
@@ -325,6 +353,11 @@ impl GameSound {
 
     pub fn footstep_count(&self) -> usize {
         self.footsteps.len()
+    }
+
+    /// The files of the SOUNs `ids` cooked for scripts and the interface (to preload).
+    pub fn script_files(&self, ids: &[u32]) -> Vec<String> {
+        ids.iter().filter_map(|id| self.scripted.get(id)).flat_map(|k| k.files.iter().cloned()).collect()
     }
 
     /// The footstep takes of `materials` (to preload).

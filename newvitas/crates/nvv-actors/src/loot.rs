@@ -132,13 +132,14 @@ pub fn cook_containers(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &fnv_world:
             continue;
         }
         seen += 1;
-        if p.flags & (fnv_world::placed::ref_flags::DELETED | fnv_world::placed::ref_flags::INITIALLY_DISABLED) != 0 {
+        // One disabled at the start stays: a script may enable it, and the game asks then.
+        if p.flags & fnv_world::placed::ref_flags::DELETED != 0 {
             continue;
         }
         let lock = fnv_world::fields::winner(lo, r).and_then(|(_, rec)| rec.subrecords().ok()?.iter().find(|s| &s.sig == b"XLOC").map(|s| s.data.first().copied().unwrap_or(0)));
+        // Level 255 needs its key, which the game asks for (it was left out before).
         if lock == Some(255) {
             locked += 1;
-            continue;
         }
         let mut items: BTreeMap<u32, i32> = BTreeMap::new();
         let mut rng = Rng(r ^ 0x51ed_270b);
@@ -235,7 +236,7 @@ pub fn cook_terminals(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &fnv_world::
         if forms.sig(FormId(base)) != Some(*b"TERM") {
             continue;
         }
-        if p.flags & (fnv_world::placed::ref_flags::DELETED | fnv_world::placed::ref_flags::INITIALLY_DISABLED) != 0 {
+        if p.flags & fnv_world::placed::ref_flags::DELETED != 0 {
             continue;
         }
         let name = forms.get(FormId(base)).and_then(|b| b.name.clone()).unwrap_or_else(|| "Terminal".into()).trim().replace(' ', "_");
@@ -247,13 +248,24 @@ pub fn cook_terminals(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &fnv_world::
     format!("terminals: {n} placed")
 }
 
-/// Cooks `actors/activators.txt`: every placed activator (ACTI) with a name in the Mojave
+/// Cooks `actors/activators.txt`: every placed activator (ACTI), talking activator (TACT)
+/// and door that is neither a load door nor one of `actors/objects.txt` (Lucky 38's
+/// elevators, whose scripts move the player), with a name or, as NVForever's
+/// nvf-play/src/activate.rs `describe` offers them, an Activation Prompt (the nameless
+/// control panel of Hoover Dam; BGSTalkingActivator::Activate @fnv 0x004feeb0), in the Mojave
 /// and the cooked interiors, as `<REF> <W|I><space> <x> <y> <z> <name>` a line: what the
 /// player can activate (the Vit-o-matic Vigor Tester of the opening, switches, radios),
 /// through NVForever's `Game::activate` on the Vita.
 pub fn cook_activators(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &fnv_world::WorldIndex, forms: &FormStore, interiors: &std::collections::HashSet<u32>, worlds: &[u32], out: &Out) -> String {
     let mut text = String::new();
     let mut n = 0;
+    let actors = out.dir.join(nvv_cooked::actors::ACTOR_DIR);
+    // Those that move are offered from their own list.
+    let objects: std::collections::HashSet<u32> = std::fs::read_to_string(actors.join("objects.txt"))
+        .expect("objects.txt (cooked before the activators)")
+        .lines()
+        .filter_map(|l| u32::from_str_radix(l.strip_prefix("obj ")?.split(' ').next()?, 16).ok())
+        .collect();
     let mut refs: Vec<(u32, u32)> = ix.refs.iter().filter(|(_, e)| &e.sig == b"REFR").map(|(&r, e)| (r, e.cell)).collect();
     refs.sort();
     for (r, cell) in refs {
@@ -265,8 +277,11 @@ pub fn cook_activators(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &fnv_world:
         };
         let Some(p) = fnv_world::placed::placement(lo, schema, r) else { continue };
         let Some(base) = p.base else { continue };
-        if forms.sig(FormId(base)) != Some(*b"ACTI") {
-            continue;
+        match forms.sig(FormId(base)) {
+            Some(s) if &s == b"ACTI" || &s == b"TACT" => {}
+            // Header bit 8: an inaccessible door leads nowhere the player may go.
+            Some(s) if &s == b"DOOR" && !p.teleport && p.flags & 0x100 == 0 && !objects.contains(&r) => {}
+            _ => continue,
         }
         if p.flags & fnv_world::placed::ref_flags::DELETED != 0 {
             continue;
@@ -279,7 +294,12 @@ pub fn cook_activators(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &fnv_world:
         if primitive {
             continue;
         }
-        let Some(name) = forms.get(FormId(base)).and_then(|b| b.name.clone()).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) else { continue };
+        let prompted = |id: u32| fnv_world::fields::winner(lo, id).and_then(|(_, rec)| rec.subrecords().ok()).is_some_and(|subs| subs.iter().any(|s| &s.sig == b"XATO" && s.data.iter().any(|b| *b != 0 && !b.is_ascii_whitespace())));
+        let name = match forms.get(FormId(base)).and_then(|b| b.name.clone()).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
+            Some(n) => n,
+            None if prompted(r) || prompted(base) => "_".into(),
+            None => continue,
+        };
         text += &format!("{r:08X} {place} {:.0} {:.0} {:.0} {}
 ", p.position[0], p.position[1], p.position[2], name.replace(' ', "_"));
         n += 1;
@@ -341,6 +361,49 @@ pub fn cook_furniture(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &fnv_world::
         }
     }
     (text, format!("furniture: {n} placed, {lines} entry points"))
+}
+
+/// The invisible walls (`world/walls.txt`): the placed boxes of the base CollisionMarker,
+/// `<ref> <W or I><place> <x> <y> <z> <rx> <ry> <rz> <half x> <half y> <half z> <disabled>`
+/// (angles in radians, the half sizes at the reference's scale) [NVForever fnv-phys placed.rs
+/// `COLLISION_MARKER`, primitive.rs `primitive_object`: XPRM bounds are half extents, and one
+/// without an XTRI layer stops characters and lets shots pass].
+pub fn cook_walls(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &fnv_world::WorldIndex, interiors: &std::collections::HashSet<u32>, worlds: &[u32], out: &mut Out) -> String {
+    const COLLISION_MARKER: u32 = 0x21;
+    /// Invisible Wall and Transparent, the layers that only stop characters.
+    const WALLS: [u32; 2] = [27, 3];
+    let mut text = String::new();
+    let (mut n, mut other) = (0, 0);
+    let mut refs: Vec<(u32, u32)> = ix.refs.iter().filter(|(_, e)| &e.sig == b"REFR").map(|(&r, e)| (r, e.cell)).collect();
+    refs.sort();
+    for (r, cell) in refs {
+        let Some(c) = ix.cells.get(&cell) else { continue };
+        let place = match c.world {
+            Some(w) if worlds.contains(&w) => format!("W{w:08X}"),
+            None if interiors.contains(&cell) => format!("I{cell:08X}"),
+            _ => continue,
+        };
+        let Some((_, rec)) = fnv_world::fields::winner(lo, r) else { continue };
+        let Ok(subs) = rec.subrecords() else { continue };
+        let Some(prim) = subs.iter().find(|s| &s.sig == b"XPRM" && s.data.len() >= 32) else { continue };
+        let Some(p) = fnv_world::placed::placement(lo, schema, r).filter(|p| p.base == Some(COLLISION_MARKER) && p.flags & fnv_world::placed::ref_flags::DELETED == 0) else { continue };
+        let word = |d: &[u8], o: usize| u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
+        let layer = subs.iter().find(|s| &s.sig == b"XTRI" && s.data.len() >= 4).map(|s| word(&s.data, 0));
+        // XPRM: bounds, colour, unknown, type (1 box, 2 sphere, 3 portal box) [documented: xEdit].
+        let kind = word(&prim.data, 28);
+        if !matches!(kind, 1 | 3) || layer.is_some_and(|l| !WALLS.contains(&l)) {
+            other += 1;
+            continue;
+        }
+        let scale = if p.scale > 0.0 { p.scale } else { 1.0 };
+        let half = [0, 1, 2].map(|k| f32::from_bits(word(&prim.data, 4 * k)).abs() * scale);
+        let ([x, y, z], [rx, ry, rz]) = (p.position, p.rotation);
+        text += &format!("{r:08X} {place} {x:.1} {y:.1} {z:.1} {rx:.4} {ry:.4} {rz:.4} {:.1} {:.1} {:.1} {}\n", half[0], half[1], half[2], u8::from(p.initially_disabled()));
+        n += 1;
+    }
+    std::fs::create_dir_all(out.dir.join("world")).expect("world folder");
+    std::fs::write(out.dir.join("world").join("walls.txt"), &text).expect("walls.txt");
+    format!("walls: {n} invisible walls, {other} markers of another shape or layer left out")
 }
 
 /// Cooks `actors/triggers.txt`: every trigger volume of the Mojave and the cooked

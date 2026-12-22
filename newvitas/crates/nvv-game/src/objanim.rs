@@ -348,6 +348,11 @@ impl ObjAnims {
         matches!(self.states[i].door, Some(Door { phase: Phase::Open | Phase::Opening, .. }))
     }
 
+    /// Whether door `i` stands fully open (its swing is over).
+    pub fn door_open(&self, i: usize) -> bool {
+        matches!(self.states[i].door, Some(Door { phase: Phase::Open, .. }))
+    }
+
     /// Forget what object `r` shows (`Reset3DState`).
     pub fn reset(&mut self, r: u32) {
         if let Some(i) = self.index(r) {

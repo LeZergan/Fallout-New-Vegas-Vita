@@ -1,4 +1,4 @@
-//! New Vitas boot test (Rust): memory budget (DMR), cores (CapUnlocker), vitaGL at a locked
+//! New Vitas: memory budget (DMR), cores (CapUnlocker), vitaGL at a locked
 //! 30 FPS, structured logs, and a first run of NVForever's BSA reader on the Vita.
 
 mod audio;
@@ -153,7 +153,7 @@ impl FrameStats {
 
 fn main() {
     log::init(config::DATA_DIR, config::LOG_FILE);
-    info!("New Vitas boot test (Rust), target {} FPS", config::TARGET_FPS);
+    info!("New Vitas {}, target {} FPS", env!("CARGO_PKG_VERSION"), config::TARGET_FPS);
     // Why a run ends, kept: a panic's message and place (with its thread) in the log.
     std::panic::set_hook(Box::new(|p| {
         let at = p.location().map_or(String::new(), |l| format!(" at {}:{}", l.file(), l.line()));
@@ -217,6 +217,13 @@ fn main() {
         None => info!("Textures: no pack, textures.idx (loose files only)"),
     }
     let mut world = world::load();
+    if world.is_none() {
+        log::booted();
+        gfx::notice_no_data();
+        log::shutdown();
+        unsafe { sys::sceKernelExitProcess(1) };
+        return;
+    }
     mem::report("boot", arena_size, gfx.ram_pool, gfx.vram_pool);
 
     // Booted: the log's lines go to its writer thread again, its boot watch stops.

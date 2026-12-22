@@ -427,8 +427,28 @@ impl GameLayer {
         if g.is_talking(FormId(actor)) {
             return Err(format!("{} is saying a line", g.data.name(FormId(actor))));
         }
+        // Asleep in its bed: it wakes and gets up first; the talk starts once it is up
+        // (`woke_to_talk`) [NVForever nvf-play script.rs, `Game::wake`].
+        if g.asleep(FormId(actor)) && g.wake_talk.is_none() {
+            g.wake(FormId(actor));
+            g.wake_talk = Some((FormId(actor), g.time));
+            return Err(format!("{} is asleep: it wakes and gets up first", g.data.name(FormId(actor))));
+        }
         g.start_dialogue(FormId(actor), None)?;
         Ok(g.dialogue.is_some())
+    }
+
+    /// The sleeper the player spoke to, once: up from its bed, or 8 seconds on whatever it
+    /// did [NVForever nvf-play script.rs `talk_when_awake`, `WAKE_TALK_SECONDS`].
+    pub fn woke_to_talk(&mut self) -> Option<u32> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let (actor, since) = g.wake_talk?;
+        if g.dialogue.is_some() || (g.furniture_use(actor).is_some() && g.time - since < 8.0) {
+            return None;
+        }
+        // Kept while the talk opens, which ends it: spoken to again it does not lie down.
+        g.wake_talk = None;
+        (!g.is_dead(actor)).then_some(actor.0)
     }
 
     /// The actor of the conversation running (one NVForever started itself: a force

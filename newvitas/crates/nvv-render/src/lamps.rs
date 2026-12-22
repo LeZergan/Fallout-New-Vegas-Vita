@@ -47,6 +47,61 @@ fn parse(text: &str) -> HashMap<u32, Vec<Lamp>> {
     out
 }
 
+/// A lamp outdoors: whose reference it is and whether that starts disabled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Outdoor {
+    pub lamp: Lamp,
+    pub reference: u32,
+    pub disabled: bool,
+}
+
+/// The worldspaces' lamps, from the cook's `world/lights.txt`
+/// (`<world> <x> <y> <z> <radius> <r> <g> <b> <reference> <starts disabled>`).
+pub fn read_outdoor(text: &str) -> HashMap<u32, Vec<Outdoor>> {
+    let mut out: HashMap<u32, Vec<Outdoor>> = HashMap::new();
+    for l in text.lines() {
+        let w: Vec<&str> = l.split(' ').collect();
+        let id = |i: usize| w.get(i).and_then(|v| u32::from_str_radix(v, 16).ok());
+        let num = |i: usize| w.get(i).and_then(|v| v.parse::<f32>().ok());
+        let at = |i: usize| Some(Vec3::new(num(i)?, num(i + 1)?, num(i + 2)?));
+        if let (Some(world), Some(place), Some(radius), Some(colour), Some(reference)) = (id(0), at(1), num(4).filter(|r| *r > 0.0), at(5), id(8)) {
+            out.entry(world).or_default().push(Outdoor { lamp: Lamp { at: place, radius, colour }, reference, disabled: w.get(9) == Some(&"1") });
+        }
+    }
+    out
+}
+
+/// No lamp of the list.
+pub const NONE: u8 = u8::MAX;
+/// How many lamps outdoors light the world at once, the nearest [design].
+pub const MOST_OUTDOORS: usize = 16;
+
+/// Which of `lamps` (a bit each) reach the sphere `at`, `size`.
+pub(crate) fn reaching(lamps: &[Lamp], at: Vec3, size: f32) -> u32 {
+    lamps.iter().take(MOST_OUTDOORS).enumerate().filter(|(_, l)| l.at.distance_squared(at) < (l.radius + size).powi(2)).fold(0, |m, (i, _)| m | 1 << i)
+}
+
+/// The one of `lamps` in `mask` that lights the sphere `at`, `size` most ([`NONE`]: none
+/// reaches it). One draw has one point light, so where two lamps' pools meet the piece
+/// takes the one that is nearer to its middle for its strength.
+pub(crate) fn strongest(lamps: &[Lamp], mask: u32, at: Vec3, size: f32) -> u8 {
+    let mut best = (0.0f32, NONE);
+    let mut left = mask;
+    while left != 0 {
+        let i = left.trailing_zeros() as usize;
+        left &= left - 1;
+        let l = &lamps[i];
+        let d = l.at.distance(at);
+        if d < l.radius + size {
+            let power = l.colour.max_element() * l.reach((d - size).max(0.0)) * l.radius / (l.radius + d);
+            if power > best.0 {
+                best = (power, i as u8);
+            }
+        }
+    }
+    best.1
+}
+
 /// `light` with the lamps that reach `at`. The strongest comes from its side by as much as
 /// it is stronger than the next one, so that walking from one lamp to another never jumps.
 /// A point light already on (the Pip-Boy's, a blast's) keeps its place.
@@ -96,6 +151,17 @@ mod tests {
         let l = &m[&0xF3DD3];
         assert_eq!((l[0].at, l[0].radius, l[0].colour), (Vec3::new(196.0, 44.0, 48.0), 87.0, Vec3::new(0.9, 0.5, 0.1)));
         assert_eq!(l[1].colour, Vec3::splat(0.5));
+    }
+
+    #[test]
+    fn the_outdoor_lamps_read_and_the_nearest_lights_a_piece() {
+        let m = read_outdoor("000DA726 100 200 300 512 0.9 0.8 0.7 0010ABCD 1\n000DA726 1 2 3 0 1 1 1 00000001 0\nnonsense\n");
+        assert_eq!(m[&0xDA726], [Outdoor { lamp: Lamp { at: Vec3::new(100.0, 200.0, 300.0), radius: 512.0, colour: Vec3::new(0.9, 0.8, 0.7) }, reference: 0x10ABCD, disabled: true }]);
+        let two = [lamp(0.0, 1.0), lamp(300.0, 1.0)];
+        assert_eq!(reaching(&two, Vec3::new(120.0, 0.0, 0.0), 30.0), 1);
+        let of = |x: f32, size: f32| strongest(&two, 3, Vec3::new(x, 0.0, 0.0), size);
+        assert_eq!((of(40.0, 10.0), of(280.0, 10.0), of(150.0, 10.0)), (0, 1, NONE));
+        assert_eq!((of(140.0, 100.0), of(160.0, 100.0)), (0, 1), "between them: the nearer one");
     }
 
     #[test]

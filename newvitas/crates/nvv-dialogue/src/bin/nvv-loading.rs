@@ -521,8 +521,8 @@ fn main() {
     // The corner messages' bracket and default icon, pieces of the interface's shared atlas
     // (NVForever corner-messages.md §2.1, §2.2, §5), cut out as `<name>.rgba` (width and
     // height, little-endian u32s, then the RGBA texels).
-    let cut = cut_atlas_pieces(&vfs, &hud, &[("glow_messages_seperator_left.dds", "message_bracket"), ("glow_message_vaultboy_neutral.dds", "message_icon")]);
-    println!("corner message pictures: {cut} of 2");
+    let cut = cut_atlas_pieces(&vfs, &hud, &[("glow_messages_seperator_left.dds", "message_bracket"), ("glow_message_vaultboy_neutral.dds", "message_icon"), ("glow_message_vaultboy_very_happy.dds", "message_glad"), ("glow_message_vaultboy_sad.dds", "message_sad"), ("glow_message_vaultboy_in_pain.dds", "message_pain"), ("glow_message_radio_tower.dds", "message_radio"), ("glow_karma_saintly.dds", "karma_saintly"), ("glow_karma_good.dds", "karma_good"), ("glow_karma_bad.dds", "karma_bad"), ("glow_karma_evil.dds", "karma_evil")]);
+    println!("corner message pictures: {cut} of 10");
     // The crosshair over something to use: the same arrows in a box open at the top and
     // bottom, `[> <]` (NVForever reticle.md §2-§3), a piece of the same atlas.
     let cut = cut_atlas_pieces(&vfs, &hud, &[("glow_crosshair_filled.dds", "crosshair_filled")]);

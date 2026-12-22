@@ -28,6 +28,7 @@ pub struct InvItem {
     pub weight: f32,
     pub value: i32,
     pub lot: crate::gamebarter::Lot,
+    pub key: bool,
 }
 
 /// What a hit did (`Game::hit`).
@@ -60,6 +61,15 @@ pub(crate) fn tab_of(kind: fnv_sim::forms::ItemKind) -> Option<usize> {
     })
 }
 
+/// [`tab_of`] of an item: a book that teaches a skill is with the aid items [NVForever
+/// menu/model.rs `Category::of`, observed in the original].
+pub(crate) fn tab_of_item(item: &fnv_sim::forms::Item) -> Option<usize> {
+    if item.kind == fnv_sim::forms::ItemKind::Book && item.teaches.is_some() {
+        return Some(2);
+    }
+    tab_of(item.kind)
+}
+
 impl GameLayer {
     /// The player's inventory, as the Pip-Boy lists it (playable items, by tab and name).
     pub fn inventory(&self) -> Vec<InvItem> {
@@ -86,10 +96,10 @@ impl GameLayer {
             if item.non_playable {
                 continue;
             }
-            let Some(tab) = tab_of(item.kind) else { continue };
+            let Some(tab) = tab_of_item(item) else { continue };
             let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
             let value = crate::gamebarter::worth(forms, id, lot, rule).round() as i32;
-            out.push(InvItem { id: id.0, name, count: n, tab, equipped, weight: item.weight.unwrap_or(0.0), value, lot });
+            out.push(InvItem { id: id.0, name, count: n, tab, equipped, weight: item.weight.unwrap_or(0.0), value, lot, key: item.kind == fnv_sim::forms::ItemKind::Key });
         }
         out.sort_by(|a, b| a.tab.cmp(&b.tab).then(a.name.cmp(&b.name)).then(b.equipped.cmp(&a.equipped)).then(b.lot.condition.total_cmp(&a.lot.condition)));
         out
@@ -207,6 +217,10 @@ impl GameLayer {
             Weapon | Armor => {
                 let on = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.equipped().contains(&item));
                 let edid = forms.get(item).and_then(|f| f.edid.clone())?;
+                // Every one carried broken (`World::equip_at`'s own refusal, in the game's words).
+                if !on && kind == Weapon && g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).is_some_and(|i| !i.has_sound_at(item, fnv_sim::inventory::Pick::ANY)) {
+                    return Some(crate::gamewords::said(g, "sCantEquipBrokenItem", "Broken equipment cannot be used."));
+                }
                 let verb = if on { "UnequipItem" } else { "EquipItem" };
                 // The script functions, with their events (OnEquip, the slots, worn enchantments).
                 let ctx = fnv_game::game::RunCtx { self_ref: Some(FormId::PLAYER_REF), action_ref: None, quest: None };
@@ -233,6 +247,7 @@ impl GameLayer {
                 fnv_game::functions::refuse_power_armor(g);
                 return Some(format!("{name}: refused"));
             }
+            Err(fnv_sim::world::SimError::Broken(_)) => return Some(crate::gamewords::said(g, "sCantEquipBrokenItem", "Broken equipment cannot be used.")),
             Err(e) => return Some(format!("{name}: {e}")),
         };
         for &off in &e.unequipped {
@@ -263,9 +278,9 @@ impl GameLayer {
         (!name.trim().is_empty()).then_some(name)
     }
 
-    /// Drops one unit of `id` from the player's inventory (respecting quest-item / non-droppable
+    /// Drops `n` units of `id` from the player's inventory (respecting quest-item / non-droppable
     /// rules in FNV), unequipping first if the last equipped copy is dropped.
-    pub fn drop_item(&mut self, id: u32, lot: Option<(crate::gamebarter::Lot, bool)>) -> Result<(String, Vec<u32>), String> {
+    pub fn drop_item(&mut self, id: u32, n: i32, lot: Option<(crate::gamebarter::Lot, bool)>) -> Result<(String, Vec<u32>), String> {
         let GameLayer::Running(g, ..) = self else { return Err("Not in game.".into()) };
         let item = FormId(id);
         let forms = g.world.forms;
@@ -284,7 +299,7 @@ impl GameLayer {
         }
         let name = forms.get(item).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(item));
         let equipped = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.equipped().contains(&item));
-        if lot.map_or(count == 1 && equipped, |l| l.1) {
+        if lot.map_or(count <= n && equipped, |l| l.1) {
             if let Some(edid) = forms.get(item).and_then(|f| f.edid.clone()) {
                 let ctx = fnv_game::game::RunCtx { self_ref: Some(FormId::PLAYER_REF), action_ref: None, quest: None };
                 let _ = g.run_source(&format!("player.UnequipItem {edid}"), ctx);
@@ -293,8 +308,8 @@ impl GameLayer {
         // Put down beside the player, with its condition and mods [NVForever menu/model.rs,
         // Command::Drop].
         let units = lot.map_or(fnv_sim::inventory::Pick::ANY, |l| crate::gamebarter::pick(l.0));
-        match g.world.player_drop_item_at(item, 1, units) {
-            Ok(made) if !made.is_empty() => Ok((format!("Dropped {name}"), made.iter().map(|r| r.0).collect())),
+        match g.world.player_drop_item_at(item, n.clamp(1, count), units) {
+            Ok(made) if !made.is_empty() => Ok((if n > 1 { format!("Dropped {name} ({n})") } else { format!("Dropped {name}") }, made.iter().map(|r| r.0).collect())),
             _ => Err(format!("Cannot drop {name}.")),
         }
     }
@@ -435,6 +450,8 @@ pub struct MenuView {
     pub title: String,
     pub text: String,
     pub buttons: Vec<(usize, String)>,
+    /// A reputation's box: fame against infamy, for its face.
+    pub standing: Option<std::cmp::Ordering>,
 }
 
 impl GameLayer {
@@ -467,6 +484,9 @@ impl GameLayer {
             // else it shows OK (2026-11-28: answering the waiting box behind an OK box left
             // the OK box up for ever: Old World Blues' second message, 76 times).
             if let Some(&front) = g.boxes.first() {
+                if let Some((title, text, standing)) = crate::gamecrime::reputation_box(g, front) {
+                    return Some(MenuView { code, title, text, buttons: vec![(0, "OK".to_string())], standing: Some(standing) });
+                }
                 let (title, text, labels) = shown(front);
                 let mut buttons: Vec<(usize, String)> = match &g.message_box {
                     Some(mb) if mb.message == front => labels.into_iter().enumerate().filter(|(i, _)| !mb.hidden.contains(i)).map(|(i, l)| (i, g.expand_codes(&l))).collect(),
@@ -475,16 +495,16 @@ impl GameLayer {
                 if buttons.is_empty() {
                     buttons.push((0, "OK".to_string()));
                 }
-                return Some(MenuView { code, title, text, buttons });
+                return Some(MenuView { code, title, text, buttons, standing: None });
             }
         }
         if code == fnv_game::game::menus::TUTORIAL {
             if let Some(&m) = g.tutorial.first() {
                 let (title, text, _) = shown(m);
-                return Some(MenuView { code, title, text, buttons: vec![(0, "OK".to_string())] });
+                return Some(MenuView { code, title, text, buttons: vec![(0, "OK".to_string())], standing: None });
             }
         }
-        Some(MenuView { code, title: String::new(), text: format!("(menu {code})"), buttons: vec![(0, "Close".to_string())] })
+        Some(MenuView { code, title: String::new(), text: format!("(menu {code})"), buttons: vec![(0, "Close".to_string())], standing: None })
     }
 
     /// A button of NVForever's open menu. Its script reads the answer before the menu closes.

@@ -30,8 +30,13 @@ pub const NEVER_LOOSE: [[u8; 4]; 10] = [*b"PWAT", *b"CONT", *b"DOOR", *b"FURN", 
 /// its own rather than baked into its cell: initially disabled, or enabled with a parent
 /// (XESP) [documented: GECK wiki "Enable Parent": the reference follows its parent's state,
 /// or the opposite of it]. Not the base types used in place or drawn otherwise
-/// ([`NEVER_LOOSE`]), which stay as they were (baked, or left out when disabled).
+/// ([`NEVER_LOOSE`]), which stay as they were (baked, or left out when disabled), but a
+/// door hidden at the start: the barge at Cottonwood Cove a script puts in the place of
+/// the still one (VMQ02).
 pub fn toggled(sig: [u8; 4], initially_disabled: bool, has_enable_parent: bool) -> bool {
+    if &sig == b"DOOR" {
+        return initially_disabled;
+    }
     !NEVER_LOOSE.contains(&sig) && (initially_disabled || has_enable_parent)
 }
 
@@ -264,5 +269,6 @@ mod tests {
         assert!(toggled(*b"SCOL", false, true));
         assert!(!toggled(*b"STAT", false, false));
         assert!(!toggled(*b"DOOR", false, true), "doors stay as they are");
+        assert!(toggled(*b"DOOR", true, false), "but one hidden at the start");
     }
 }

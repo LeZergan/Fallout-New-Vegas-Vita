@@ -101,13 +101,22 @@ fn main() {
     // The Pip-Boy's stations that are placed in the Mojave or an interior (not in an add-on's
     // own worldspace).
     let ix = fnv_world::WorldIndex::build(&lo, &schema);
+    let radio_forms = fnv_world::radio::RadioForms::build(&lo, &schema);
+    // The stations a placed radio or speaker plays; those not on the Pip-Boy are cooked too,
+    // `hidden` from its list.
+    let speaks: std::collections::HashSet<u32> = radio_forms.receivers.values().map(|r| r.station).collect();
+    let mut hidden: std::collections::HashSet<FormId> = Default::default();
     let mut stations: Vec<(FormId, FormId, String, String, [f32; 3], f32, f32)> = Vec::new();
     for (&r, p) in &refs.refs {
         let Some((_, rec)) = fnv_world::fields::winner(&lo, p.base.0) else { continue };
-        if &rec.header.sig != b"TACT" || rec.header.flags & 0x0002_0000 == 0 || rec.header.flags & 0x1000_0000 != 0 || p.flags & 0x20 != 0 {
+        if &rec.header.sig != b"TACT" || p.flags & 0x20 != 0 {
             continue;
         }
-        if p.cell.and_then(|c| ix.cells.get(&c.0)).is_some_and(|c| c.world.is_some_and(|w| w != 0x000D_A726)) {
+        let on_pipboy = rec.header.flags & 0x0002_0000 != 0 && rec.header.flags & 0x1000_0000 == 0;
+        if !on_pipboy && !speaks.contains(&p.base.0) {
+            continue;
+        }
+        if on_pipboy && p.cell.and_then(|c| ix.cells.get(&c.0)).is_some_and(|c| c.world.is_some_and(|w| w != 0x000D_A726)) {
             continue;
         }
         let Some((_, rrec)) = fnv_world::fields::winner(&lo, r.0) else { continue };
@@ -123,6 +132,9 @@ fn main() {
         });
         if stations.iter().any(|s| s.1 == p.base) {
             continue;
+        }
+        if !on_pipboy {
+            hidden.insert(p.base);
         }
         stations.push((r, p.base, edid, name, p.pos, radius, static_pct));
     }
@@ -179,10 +191,39 @@ fn main() {
         }
         text += &format!("station {cooked} {edid} {:.0} {:.0} {:.0} {radius:.0} {static_pct:.0} {name}\n", pos[0], pos[1], pos[2]);
         text += &format!("ref {cooked} {:08X}\n", r.0);
+        if hidden.contains(base) {
+            text += &format!("hidden {cooked}\n");
+        }
         text += &lines;
         println!("{edid} ({name}): {} lines ({songs} songs), {:.0} min, {missing} without a file; range {}", lines.lines().count(), secs / 60.0, if *radius > 0.0 { format!("{radius:.0}") } else { "everywhere".into() });
         cooked += 1;
     }
+    // The placed radios and speakers: `receiver <reference> <W or I><place> <x> <y> <z>
+    // <station's reference> <min> <max> <1: starts on> <1: starts disabled>`. One with neither
+    // a script nor a name starts on (radio.md §4); its reach is the station's radio template's
+    // (TACT, else ACTI `INAM`), else AMLRadio's 150 / 1800 units (radio.md §6).
+    let mut placed = 0;
+    for r in fnv_world::radio::placed(&lo, &schema, &ix, &radio_forms, ix.cells.keys().copied()).1 {
+        let Some(base) = radio_forms.receivers.get(&r.base) else { continue };
+        let Some(station) = stations.iter().find(|s| s.1 .0 == r.station) else { continue };
+        let Some(cell) = ix.cells.get(&r.cell) else { continue };
+        let place = cell.world.map_or_else(|| format!("I{:08X}", r.cell), |w| format!("W{w:08X}"));
+        let template = radio_forms.stations.get(&r.station).and_then(|s| s.template).or(base.template);
+        let (min, max) = template
+            .and_then(|t| fnv_world::fields::winner(&lo, t))
+            .and_then(|(_, rec)| {
+                let subs = rec.subrecords().ok()?;
+                let s = subs.iter().find(|s| &s.sig == b"SNDD" || &s.sig == b"SNDX")?;
+                Some((*s.data.first()? as f32 * 5.0, *s.data.get(1)? as f32 * 100.0))
+            })
+            .filter(|m| m.1 > 0.0)
+            .unwrap_or((150.0, 1800.0));
+        let starts_on = base.script.is_none() && base.name.is_none();
+        let [x, y, z] = r.position;
+        text += &format!("receiver {:08X} {place} {x:.0} {y:.0} {z:.0} {:08X} {min:.0} {max:.0} {} {}\n", r.ref_id, station.0 .0, u8::from(starts_on), u8::from(r.initially_disabled));
+        placed += 1;
+    }
+    println!("radio: {placed} placed radios and speakers, {} stations not on the Pip-Boy", hidden.len());
     // Every song a line can play: a station live on the Vita says what the game picks as the
     // story goes on, past the programme cooked from a new game.
     let mut song_lines: Vec<(FormId, FormId)> = gd.infos.iter().filter_map(|(&i, d)| Some((i, d.responses.first()?.sound?))).collect();

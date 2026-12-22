@@ -51,7 +51,7 @@ mod streaming_tests {
             area: None, pending: None, ready: None, nav: NavGraph::default(),
             route: BTreeSet::new(), wanted_route: BTreeSet::new(),
             linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: Vec::new(), viewer: None, level_check: 0.0,
-            ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), held: Default::default(),
+            ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default(),
         }
     }
 
@@ -222,12 +222,30 @@ const PASS_CHUNK: f32 = 2.0;
 /// Farther than this an actor is taken to be out of the player's sight.
 const UNSEEN: f32 = 6000.0;
 
-/// The actors that stand still this step, whatever their package asks.
-struct Standing(std::collections::HashSet<FormId>);
+/// The actors that stand still this step, whatever their package asks, and the doors
+/// that open in place where the player is: by reference, whether each stands fully open.
+struct Standing<'a> {
+    held: std::collections::HashSet<FormId>,
+    leaves: &'a HashMap<u32, bool>,
+    /// The closed ones walked up to, to be opened after the step.
+    asked: Vec<u32>,
+}
 
-impl fnv_ai::Mover for Standing {
+impl fnv_ai::Mover for Standing<'_> {
+    /// A walker opens the door in its way and waits until it stands open, as NVForever's
+    /// engine has it (residents.rs `open_door`). One not drawn is gone through as before.
+    fn open(&mut self, _: FormId, door: u32) -> bool {
+        match self.leaves.get(&door) {
+            Some(false) => {
+                self.asked.push(door);
+                false
+            }
+            _ => true,
+        }
+    }
+
     fn walk(&mut self, actor: FormId, walker: &mut fnv_nav::follow::Walker, _: &fnv_nav::NavGraph, _: f32) -> Option<fnv_nav::follow::WalkEvent> {
-        self.0.contains(&actor).then(|| {
+        self.held.contains(&actor).then(|| {
             walker.moving = false;
             fnv_nav::follow::WalkEvent::Moved
         })
@@ -264,6 +282,9 @@ pub struct GameAi {
     /// scripts still run [NVForever actor-behaviour.md: the ravens slid about their sandbox
     /// in the idle pose; the owner saw them sit still in the game, `Ai::root`].
     pub cannot_walk: std::collections::HashSet<u32>,
+    /// The doors that open in place near the player, by reference: whether each stands
+    /// fully open (`crate::gameobjects::ObjectDriver::leaves`).
+    pub leaves: HashMap<u32, bool>,
     /// Actors held where they are while New Vitas plays a clip that moves them (getting
     /// off furniture): their feet and heading, put back after each AI step.
     pub held: std::collections::HashMap<u32, ([f32; 3], f32)>,
@@ -337,7 +358,7 @@ impl GameAi {
             locks,
             disabled,
         };
-        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), route: BTreeSet::new(), wanted_route: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), held: Default::default() })
+        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), route: BTreeSet::new(), wanted_route: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default() })
     }
 
     /// The graph's doors as the game has them now: a lock a script or a pick changed or one
@@ -363,10 +384,9 @@ impl GameAi {
         }
     }
 
-    /// The way from `from` to `to` over the navmesh in use, for the test script's `walk`: the
+    /// The way from `from` to `to` over the navmesh in use, for a chase through a load door (and the test script's `walk`): the
     /// corners to walk to in this place, and the load door that ends them.
-    #[cfg(feature = "devscript")]
-    pub fn dev_path(&self, from: (nvv_cooked::interiors::Place, [f32; 3]), to: (nvv_cooked::interiors::Place, [f32; 3])) -> Result<(Vec<[f32; 3]>, Option<u32>), String> {
+    pub fn way_between(&self, from: (nvv_cooked::interiors::Place, [f32; 3]), to: (nvv_cooked::interiors::Place, [f32; 3])) -> Result<(Vec<[f32; 3]>, Option<u32>), String> {
         let at = |(p, pos): (nvv_cooked::interiors::Place, [f32; 3])| fnv_nav::Place {
             space: match p {
                 nvv_cooked::interiors::Place::Exterior(w) => Space::World(w),
@@ -748,7 +768,13 @@ impl GameAi {
         let held = self.ai.agents.keys().copied().filter(|&id| {
             (g.in_actor_conversation(id) && !g.conversation_moves(id)) || self.ai.holds_for_chat(id) || g.greets_player(id) || g.using_stimpak(id)
         }).collect();
-        self.ai.update_moved(g, &self.nav, dt, &mut Standing(held));
+        let mut mover = Standing { held, leaves: &self.leaves, asked: Vec::new() };
+        self.ai.update_moved(g, &self.nav, dt, &mut mover);
+        for d in mover.asked {
+            if g.set_ref_open(FormId(d), true) == Ok(true) {
+                lines.push(format!("A walker opens door {d:08X}"));
+            }
+        }
         // Hellos to the player, talks between actors, idle chatter, words on what the
         // player does and on a fight near by, a script's Look (`fnv_ai::social`; the
         // original's Actor::StartGreetingPlayer @fnv 0x008bc3d0, fallout/ai/actor.cpp).

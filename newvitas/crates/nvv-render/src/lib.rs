@@ -365,6 +365,8 @@ pub struct Renderer {
     packed: packed::State,
     /// How far off cooked geometry may be drawn from afar, in pixels (`cooked::LOD_PIXELS`).
     pub lod_pixels: f32,
+    /// The lamps that light the world outdoors this frame, at most [`lamps::MOST_OUTDOORS`].
+    pub lamps: Vec<lamps::Lamp>,
     /// Index into `programs` of the program in use this frame.
     current: usize,
     /// false sends every part through the cutout program (the old single shader), to compare.
@@ -408,7 +410,7 @@ impl Renderer {
                 textures.gxm_direct = true; // full DXT mip chains through gxm_tex
                 textures.budget_bytes = 38 * 1024 * 1024;
             }
-            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, shadows: None, vita, textures, stats: FrameStats::default(), origin: Vec3::ZERO })
+            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, lamps: Vec::new(), split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, shadows: None, vita, textures, stats: FrameStats::default(), origin: Vec3::ZERO })
         }
     }
 

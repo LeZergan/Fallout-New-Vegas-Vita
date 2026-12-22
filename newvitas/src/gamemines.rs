@@ -10,8 +10,8 @@
 //! references; they are drawn where the game has them, set off by whoever comes near (a live
 //! actor within the trigger radius, the fuse its Explosives skill gives), by a shot or a
 //! blast, and the player's activation disarms them (the game makes them a loose item).
-//! A C-4 charge waits for the detonator (`DetonatePlacedExplosives`). Thrown mines are not
-//! kept in saves.
+//! A C-4 charge waits for the detonator (`DetonatePlacedExplosives`). Those laid are
+//! kept in saves (`World::shots_saved`).
 
 use fnv_combat::mine::{is_mine, Fuse, FuseStep, FUSE_BASE};
 use glam::{Mat4, Vec3};

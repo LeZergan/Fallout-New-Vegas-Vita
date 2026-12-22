@@ -1223,7 +1223,7 @@ fn main() {
                             alpha: 1.0,
                             marks,
                             sneak: Some(SneakWord::Caution),
-                            enemy: Some(EnemyBar { name: "Bark Scorpion".into(), health: 0.62, hostile: true, dt_shield: Some(false), preview: 0.0, time: 0.0 }),
+                            enemy: Some(EnemyBar { name: "Bark Scorpion".into(), health: 0.62, hostile: true, dt_shield: Some(false), anatomy: None, preview: 0.0, time: 0.0 }),
                             // Hardcore's words: thirsty (Minor), hungry (Advanced), RAD red, one limb.
                             needs: {
                                 use nvv_game::hud::NeedLook;
@@ -1233,7 +1233,7 @@ fn main() {
                             radiation: Some(("+9".into(), 240.0)),
                         };
                         nvv_game::hud::draw_hud(u, &art, &v);
-                        nvv_game::hud::draw_notice(u, &art, "You are now Well Rested!", 1.0);
+                        nvv_game::hud::draw_notice(u, &art, "You are now Well Rested!", nvv_game::hud::Face::Neutral, 1.0);
                         nvv_game::menus::draw_subtitle(u, "{angry}You'd better watch yourself around here, stranger. Powder Gangers don't take kindly to folks poking around.", 1.0);
                     }
                     "pipitems" => {
@@ -1243,7 +1243,7 @@ fn main() {
                         pip.open = true;
                         pip.set_tab(Tab::Items);
                         pip.art = nvv_game::pipboy::Art::load(&mut r, &dir);
-                        let row = |id: u32, name: &str, count: i32, equipped: bool| InvRow { tab: 0, id, name: name.into(), count, equipped, weight: 2.0, value: 250, lot: Default::default() };
+                        let row = |id: u32, name: &str, count: i32, equipped: bool| InvRow { tab: 0, id, name: name.into(), count, equipped, weight: 2.0, value: 250, lot: Default::default(), key: false };
                         pip.inv = vec![row(0x000E3778, "9mm Pistol", 1, true), row(1, "Varmint Rifle", 1, false), row(2, "Single Shotgun", 1, false), row(3, "Hunting Rifle, Extended Magazines", 1, false)];
                         let mut icons = nvv_game::menus::ItemIcons::load(&dir);
                         let icon = icons.show(&mut r, 0x000E3778);
@@ -1396,7 +1396,7 @@ Stimpak 4")),
                     }
                     "message" => {
                         let text = "Welcome to the Mojave Wasteland.\n\nPress X) to wake up, then look around: the doctor's house is safe, and the town outside is waiting for you. This line runs long to show how the box wraps its text at the original's width.";
-                        nvv_game::menus::draw_message(u, "Vance's Gun", text, &["OK", "Not now"], Some(0));
+                        nvv_game::menus::draw_message(u, "Vance's Gun", text, &["OK", "Not now"], Some(0), None);
                     }
                     _ => {
                         let v = nvv_game::hud::HudView { health: 0.8, ap: 0.6, heading: (90.0 - heading.to_degrees()).rem_euclid(360.0), condition: Some(0.7), ammo: Some((13, 120)), ammo_label: Some("JHP".into()), alpha: 1.0, ..Default::default() };

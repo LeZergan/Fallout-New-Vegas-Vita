@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 
+VERSION = "01.00"
 TARGET = "armv7-sony-vita-newlibeabihf"
 TITLE_ID, TITLE = "NVTS00001", "New Vitas"
 
@@ -26,6 +27,7 @@ def main() -> int:
     ap.add_argument("--sdk", default=os.environ.get("VITASDK"))
     ap.add_argument("--vitagl", help="folder of the libvitaGL.a to link (build_vitagl.sh) instead of the SDK's")
     ap.add_argument("--thin", action="store_true")
+    ap.add_argument("--local-art", action="store_true", help="pack the pictures lying in static/sce_sys (for your own use) instead of art/")
     ap.add_argument("--features", default="", help="cargo features (devscript: scripted test runs)")
     ap.add_argument("--jobs", type=int, default=0)
     ap.add_argument("--cargo-prefix", default="", help="words put before `cargo` (a build lock)")
@@ -62,6 +64,7 @@ def main() -> int:
     for f in (here.parent / "nvforever" / "schemas" / "nif").glob("*.json"):
         shutil.copy2(f, schemas / f.name)
     run(sys.executable, "tools/build_livearea.py", "static")
+    run(sys.executable, "tools/third_party.py", out / "THIRD-PARTY.txt")
 
     cargo = [*shlex.split(a.cargo_prefix), "cargo", "+nightly", "build", "--release", "-p", "newvitas",
              "--manifest-path", here / "Cargo.toml", "--target", TARGET, "-Z", "build-std=std,panic_unwind"]
@@ -80,11 +83,18 @@ def main() -> int:
     run(tool("vita-elf-create"), elf, velf)
     run(tool("vita-make-fself"), velf, eboot)
     # ATTRIBUTE2=12: the extended memory mode, as cargo-vita sets it.
-    run(tool("vita-mksfoex"), "-d", "ATTRIBUTE2=12", "-s", f"TITLE_ID={TITLE_ID}", TITLE, sfo)
+    run(tool("vita-mksfoex"), "-d", "ATTRIBUTE2=12", "-s", f"TITLE_ID={TITLE_ID}", "-s", f"APP_VER={VERSION}", "-s", f"VERSION={VERSION}", TITLE, sfo)
     pack = [tool("vita-pack-vpk"), "-s", sfo, "-b", eboot]
     static = here / "static"
     for f in sorted(p for p in static.rglob("*") if p.is_file()):
-        pack += ["--add", f"{f.relative_to(here).as_posix()}={f.relative_to(static).as_posix()}"]
+        name = f.relative_to(static)
+        if name.parts[0] == "sce_sys" and f.suffix == ".png" and not a.local_art:
+            # Only the package's own drawings, not pictures somebody put there.
+            f = here / "art" / name.relative_to("sce_sys")
+            if not f.is_file():
+                continue
+        pack += ["--add", f"{f.relative_to(here).as_posix()}={name.as_posix()}"]
+    pack += ["--add", "../LICENSE=LICENSE.txt", "--add", "out/THIRD-PARTY.txt=THIRD-PARTY.txt"]
     if a.storage_source:
         run(sys.executable, here / "tools/storage/build.py", pathlib.Path(a.storage_source).resolve(), out / "storage")
         pack += ["--add", "out/storage/nvv_storage.skprx=module/nvv_storage.skprx"]

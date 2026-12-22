@@ -26,11 +26,13 @@ pub struct LootSession {
     pub moved: Vec<(String, i32)>,
     /// Pickpocketing: the container is an actor's pockets, every take or placement a try.
     pub steal: bool,
+    /// The "How many?" prompt over the picked row: how many of how many.
+    pub quantity: Option<(Row, i32, i32)>,
 }
 
 impl LootSession {
     pub fn new(container: u32, name: &str) -> LootSession {
-        LootSession { container, name: name.to_string(), side: 0, sel: 0, cat: [0; 2], scroll: Default::default(), msg: String::new(), moved: Vec::new(), steal: false }
+        LootSession { container, name: name.to_string(), side: 0, sel: 0, cat: [0; 2], scroll: Default::default(), msg: String::new(), moved: Vec::new(), steal: false, quantity: None }
     }
 }
 
@@ -46,6 +48,24 @@ pub struct Row {
     pub tab: usize,
     pub weight: f32,
     pub value: i32,
+    /// Weighs nothing now (caps; ammunition outside Hardcore).
+    pub free: bool,
+}
+
+impl Row {
+    /// How many one press moves out of the container (`taking`) or into it; none: the
+    /// player is asked (ContainerMenu::HandleSelection @fnv 0x0075be80,
+    /// interface/menus/containermenu.cpp: a stack over iInventoryAskQuantityAt asks, what
+    /// weighs nothing is taken whole, not from pockets; else one).
+    pub fn at_once(&self, taking: bool, pockets: bool) -> Option<i32> {
+        if taking && !pockets && self.free {
+            Some(self.count)
+        } else if self.count > crate::gamebarter::ASK_OVER {
+            None
+        } else {
+            Some(1)
+        }
+    }
 }
 
 /// Both lists, and the player's carried weight and the most they can carry.
@@ -115,6 +135,7 @@ impl GameLayer {
         let GameLayer::Running(g, ..) = self else { return LootView { container: Vec::new(), player: Vec::new(), carried: (0.0, 0.0) } };
         let forms = g.world.forms;
         let rule = value_rule(g);
+        let hardcore = g.hardcore();
         let list = |g: &mut fnv_game::Game<'static>, from: FormId, keep_worn: bool| -> Vec<Row> {
             let Ok(inv) = g.world.inventory_mut(from) else { return Vec::new() };
             let worn = if keep_worn { inv.equipped() } else { Vec::new() };
@@ -130,8 +151,10 @@ impl GameLayer {
                     continue;
                 }
                 let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
-                let tab = crate::gameitems::tab_of(item.kind).unwrap_or(3);
-                rows.push(Row { id: id.0, lot, name, count: n, tab, weight: item.weight.unwrap_or(0.0), value: worth(forms, id, lot, rule).round() as i32 });
+                let tab = crate::gameitems::tab_of_item(item).unwrap_or(3);
+                let weight = item.weight.unwrap_or(0.0);
+                let free = id == CAPS || weight <= 0.0 || (item.kind == fnv_sim::forms::ItemKind::Ammo && !hardcore);
+                rows.push(Row { free, id: id.0, lot, name, count: n, tab, weight, value: worth(forms, id, lot, rule).round() as i32 });
             }
             // By name in byte order, as the original sorts [observed: NVForever
             // barter-menu.md §3], caps first.
@@ -240,6 +263,19 @@ impl GameLayer {
 /// where it would go, the buttons, the last message under the menu.
 pub fn draw(ui: &mut nvv_render::ui::Ui, art: &nvv_game::hud::HudArt, s: &LootSession, v: &LootView, card: Option<&nvv_game::menus::Card>, chances: &std::collections::HashMap<(usize, u32), i32>) {
     with_menu(ui, s, v, card, chances, |ui, m| nvv_game::menus::draw_item_menu(ui, art, m));
+    if let Some((_, amount, most)) = &s.quantity {
+        draw_how_many(ui, art, *amount, *most);
+    }
+}
+
+/// The "How many?" prompt in the game's words.
+pub fn draw_how_many(ui: &mut nvv_render::ui::Ui, art: &nvv_game::hud::HudArt, amount: i32, most: i32) {
+    let word = |ui: &nvv_render::ui::Ui, key: &str, default: &str| -> String {
+        let w = ui.string(key).trim().to_string();
+        if w.is_empty() || w == key { default.to_string() } else { w }
+    };
+    let (how, ok, cancel) = (word(ui, "sHowMany", "How many?"), word(ui, "sOk", "OK"), word(ui, "sCancel", "Cancel"));
+    nvv_game::menus::draw_quantity(ui, art, &how, &ok, &cancel, amount, most);
 }
 
 /// Hit-tests a front touch `(px, py)` against [`draw`]'s layout.
@@ -293,4 +329,19 @@ fn with_menu<R>(
         subtitle: &s.msg,
     };
     f(ui, &m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_press_moves_one_asks_or_takes_what_weighs_nothing_whole() {
+        let row = |count: i32, free: bool| Row { id: 1, lot: Lot::default(), name: String::new(), count, tab: 4, weight: 0.0, value: 1, free };
+        assert_eq!(row(5, false).at_once(true, false), Some(1));
+        assert_eq!(row(6, false).at_once(true, false), None);
+        assert_eq!(row(200, true).at_once(true, false), Some(200), "ammunition taken");
+        assert_eq!(row(200, true).at_once(false, false), None, "and put back: asked");
+        assert_eq!(row(200, true).at_once(true, true), None, "out of a pocket: asked");
+    }
 }

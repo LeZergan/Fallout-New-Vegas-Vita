@@ -1,4 +1,5 @@
-//! Thread-safe log: sceClibPrintf (for vita-agent-use / catlog) and ux0:data/newvitas/log.txt.
+//! Thread-safe log: ux0:data/newvitas/log.txt, and the debug console (sceClibPrintf) when
+//! `ux0:data/newvitas/tty.on` is on the card.
 //! Performance and error lines carry a bottleneck tag.
 //!
 //! File writes go through a writer thread while the game runs: a memory-card write from the
@@ -242,8 +243,16 @@ pub fn shutdown() {
     }
 }
 
+/// The console's copy only where it is asked for: with USB debug services loaded the kernel's
+/// own partition (ScePhyMemPartKD) has 1-2 MiB free, and bursts of lines sent there came
+/// just before "Cannot allocate physical memory from [ScePhyMemPartKD]" and the whole
+/// console restarting (2026-12-22, twice).
 #[cfg(target_os = "vita")]
 fn platform_print(line: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::path::Path::new("ux0:data/newvitas/tty.on").exists()) {
+        return;
+    }
     if let Ok(c) = CString::new(line) {
         unsafe { crate::sys::sceClibPrintf(c"%s".as_ptr(), c.as_ptr()) };
     }

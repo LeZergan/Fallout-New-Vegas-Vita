@@ -880,6 +880,11 @@ impl Combat {
         self.player_fights.contains(&id) || self.rivals.contains_key(&id) || self.fleeing.contains_key(&id)
     }
 
+    /// Where each chaser's way leads next: (actor's index, the next point of its way).
+    pub fn next_steps(&self) -> impl Iterator<Item = (usize, Vec3)> + '_ {
+        self.chases.iter().filter_map(|(&i, c)| Some((i, *c.way.first()?)))
+    }
+
     /// Actor::ShouldTalkTo @fnv 0x00893190, fallout/ai/actor.cpp.
     pub fn may_greet(&self, id: u32, vertical: f32, interior: bool) -> bool {
         !self.fighting(id) && (!interior || vertical.abs() <= 90.0)
@@ -894,6 +899,11 @@ impl Combat {
             return self.player_fights.contains(&id) && !self.fleeing.contains_key(&id);
         }
         !self.peaceful.contains(&id) && (natural_hostile || self.arms.hostile.contains_key(&id))
+    }
+
+    /// Whether `id` is after the player now (not running away, not after someone else).
+    pub fn chases_player(&self, id: u32) -> bool {
+        self.player_fights.contains(&id) && !self.fleeing.contains_key(&id) && !self.rivals.contains_key(&id)
     }
 
     pub fn track_player_fight(&mut self, r: u32) {

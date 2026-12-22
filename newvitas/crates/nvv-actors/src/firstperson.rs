@@ -418,6 +418,9 @@ pub fn weapon_clips_with_reload(out: &mut Out, w: &fnv_combat::data::WeaponStats
                     }
                 }
                 if tag == "fp" && kind == "attack" {
+                    if let Some(t) = out.release_key(&c) {
+                        text += &format!("fp_attack_release {t:.3}\n");
+                    }
                     if let Some(spin) = out.spin_up_key(&c) {
                         text += &format!("fp_spin_up {spin:.3}\n");
                     }

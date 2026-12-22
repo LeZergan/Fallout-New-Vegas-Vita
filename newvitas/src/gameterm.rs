@@ -315,10 +315,23 @@ impl GameLayer {
         g.world.peek(FormId::PLAYER_REF).and_then(|p| p.inventory.as_ref()).is_some_and(|inv| inv.iter().any(|(i, n)| i.0 == item && n > 0))
     }
 
+    /// The cell the game has the player in.
+    pub fn player_cell(&self) -> Option<u32> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        g.world.peek(FormId::PLAYER_REF).and_then(|p| p.cell).map(|c| c.0)
+    }
+
     /// The player's heading in the game (its z rotation, clockwise from north).
     pub fn player_rot_z(&self) -> Option<f32> {
         let GameLayer::Running(g, ..) = self else { return None };
         g.world.peek(FormId::PLAYER_REF).map(|p| p.rot[2])
+    }
+
+    /// The faces scripts put on Securitrons' screens (SetSecuritronExpression; NVForever
+    /// `TextureSwaps::securitron`), by reference.
+    pub fn screen_faces(&self) -> Vec<(u32, String)> {
+        let GameLayer::Running(g, ..) = self else { return Vec::new() };
+        g.texture_swaps.securitron.iter().map(|(r, t)| (r.0, t.clone())).collect()
     }
 
     /// The texture a script swapped onto reference `r` (SwapTexture), the last one, as a

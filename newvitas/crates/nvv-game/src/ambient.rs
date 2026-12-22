@@ -25,6 +25,10 @@ pub const LOOP: u32 = 1 << 4;
 pub const TWO_D: u32 = 1 << 6;
 /// Placed loops heard at once [design: the Vita's mixer].
 pub const MOST_LOOPS: usize = 8;
+/// … of the single calls (creaks, drips, flies) …
+pub const MOST_RANDOM: usize = 6;
+/// … and of the creatures' own.
+pub const MOST_LIVING: usize = 6;
 /// Seconds a background loop takes to give way [design, NVForever `BED_FADE`].
 pub const BED_FADE: f32 = 2.0;
 /// The background loop's loudness [hypothesis: to taste].
@@ -33,6 +37,9 @@ pub const BED_GAIN: f32 = 0.5;
 pub const MARKER_GAIN: f32 = 0.8;
 /// Exterior cell size, game units.
 const CELL: f32 = 4096.0;
+
+/// Seconds between two tries of the regions' sounds [NVForever, design].
+pub const REGION_ROLL: f32 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SoundData {
@@ -81,10 +88,33 @@ pub fn loop_at(loops: &[Option<u32>; 4], hour: f32) -> Option<u32> {
 #[derive(Default)]
 pub struct Ambient {
     pub markers: Vec<Marker>,
+    /// The markers by place and square of [`CELL`] units (tens of thousands of trees, signs
+    /// and fences sound; about a hundred stand round the listener).
+    squares: HashMap<(Place, i32, i32), Vec<u32>>,
+    /// How far the farthest heard of them reaches (once, as the first look finds it).
+    farthest: Option<f32>,
     pub data: HashMap<u32, SoundData>,
     spaces: HashMap<u32, [Option<u32>; 4]>,
     icells: HashMap<u32, u32>,
     xcells: HashMap<(u32, i32, i32), u32>,
+    /// The regions' sounds (SOUN, the weathers it plays in, its chance in percent), the
+    /// cells' regions with sounds, and the weathers' classifications.
+    regions: HashMap<u32, Vec<(u32, u8, f32)>>,
+    iregs: HashMap<u32, Vec<u32>>,
+    xregs: HashMap<(u32, i32, i32), Vec<u32>>,
+    weathers: HashMap<u32, u8>,
+    region_in: f32,
+    /// The waters' sounds: a worldspace's, a cell's own, an interior's.
+    seas: HashMap<u32, u32>,
+    xwaters: HashMap<(u32, i32, i32), u32>,
+    iwaters: HashMap<u32, u32>,
+    /// The water heard: (SOUN, mixer id, the nearest of it).
+    water: Option<(u32, u32, Vec3)>,
+    water_in: f32,
+    /// The creatures' loops, awake and moving (SOUN), by reference; those sounding, by
+    /// reference and which of the two: (mixer id, where, seconds since it was wanted).
+    creatures: HashMap<u32, [Option<u32>; 2]>,
+    living: HashMap<(u32, usize), (u32, Vec3, f32)>,
     /// Placed loops sounding: marker index -> mixer id.
     loops: HashMap<usize, u32>,
     /// Random markers sounding: marker index -> mixer id.
@@ -95,6 +125,10 @@ pub struct Ambient {
     look_in: f32,
     rng: u32,
     pub heard: usize,
+}
+
+fn square(at: Vec3) -> (i32, i32) {
+    ((at.x / CELL).floor() as i32, (at.y / CELL).floor() as i32)
 }
 
 fn hex(w: Option<&&str>) -> Option<u32> {
@@ -138,10 +172,200 @@ impl Ambient {
                         a.xcells.insert((w, x, y), s);
                     }
                 }
+                Some(&"region") => {
+                    if let (Some(r), Some(s), Some(w), Some(chance)) = (hex(f.get(1)), hex(f.get(2)), num(3), num(4)) {
+                        a.regions.entry(r).or_default().push((s, w as u8, chance));
+                    }
+                }
+                Some(&"wwater") => {
+                    if let (Some(w), Some(s)) = (hex(f.get(1)), hex(f.get(2))) {
+                        a.seas.insert(w, s);
+                    }
+                }
+                Some(&"iwater") => {
+                    if let (Some(c), Some(s)) = (hex(f.get(1)), hex(f.get(2))) {
+                        a.iwaters.insert(c, s);
+                    }
+                }
+                Some(&"xwater") => {
+                    if let (Some(w), Some(x), Some(y), Some(s)) = (hex(f.get(1)), f.get(2).and_then(|v| v.parse().ok()), f.get(3).and_then(|v| v.parse().ok()), hex(f.get(4))) {
+                        a.xwaters.insert((w, x, y), s);
+                    }
+                }
+                Some(&"creature") => {
+                    if let Some(r) = hex(f.get(1)) {
+                        a.creatures.insert(r, [hex(f.get(2)), hex(f.get(3))]);
+                    }
+                }
+                Some(&"iregs") => {
+                    if let Some(c) = hex(f.get(1)) {
+                        a.iregs.insert(c, f[2..].iter().filter_map(|r| hex(Some(r))).collect());
+                    }
+                }
+                Some(&"xregs") => {
+                    if let (Some(w), Some(x), Some(y)) = (hex(f.get(1)), f.get(2).and_then(|v| v.parse().ok()), f.get(3).and_then(|v| v.parse().ok())) {
+                        a.xregs.insert((w, x, y), f[4..].iter().filter_map(|r| hex(Some(r))).collect());
+                    }
+                }
+                Some(&"wclass") => {
+                    if let (Some(w), Some(c)) = (hex(f.get(1)), num(2)) {
+                        a.weathers.insert(w, c as u8);
+                    }
+                }
                 _ => {}
             }
         }
+        for (k, m) in a.markers.iter().enumerate() {
+            let (x, y) = square(m.pos);
+            a.squares.entry((m.place, x, y)).or_default().push(k as u32);
+        }
         a
+    }
+
+    /// The sound a region of the cell at `ear` plays now, if any: tried every
+    /// [`REGION_ROLL`] seconds, the regions' sounds of the `weather` shown in a random order,
+    /// each by its chance, the first that comes up played [NVForever nvf-play ambient.rs
+    /// `region_sounds`; docs/spec-notes/audio.md §6]. With where it is heard from (None: at
+    /// the listener), `range` giving a sound's distances.
+    pub fn region_sound(&mut self, place: Place, ear: Vec3, weather: Option<u32>, dt: f32, range: impl Fn(u32) -> Option<(f32, f32)>) -> Option<(u32, Option<Vec3>)> {
+        self.region_in -= dt;
+        if self.region_in > 0.0 {
+            return None;
+        }
+        self.region_in = REGION_ROLL;
+        let regions = match place {
+            Place::Interior(c) => self.iregs.get(&c),
+            Place::Exterior(w) => self.xregs.get(&(w, (ear.x / CELL).floor() as i32, (ear.y / CELL).floor() as i32)),
+        }?;
+        let class = weather.and_then(|w| self.weathers.get(&w)).copied().unwrap_or(0xF);
+        let mut tries: Vec<(u32, f32)> = regions.iter().filter_map(|r| self.regions.get(r)).flatten().filter(|s| s.1 == 0 || s.1 & class != 0).map(|s| (s.0, s.2)).collect();
+        for i in (1..tries.len()).rev() {
+            let j = ((self.roll() * (i + 1) as f32) as usize).min(i);
+            tries.swap(i, j);
+        }
+        let (sound, _) = tries.into_iter().find(|t| self.roll() * 100.0 < t.1)?;
+        if self.data.get(&sound).is_some_and(|d| d.flags & TWO_D != 0) {
+            return Some((sound, None));
+        }
+        let (min, max) = range(sound)?;
+        let (turn, far) = (self.roll() * std::f32::consts::TAU, self.roll());
+        let away = min.max(100.0) + far * (max * 0.5 - min).max(0.0);
+        Some((sound, Some(ear + Vec3::new(turn.cos(), turn.sin(), 0.0) * away)))
+    }
+
+    /// Gives reference `new` the loops cooked for `like` (a spawn's template).
+    pub fn alias_creature(&mut self, new: u32, like: u32) {
+        if let Some(l) = self.creatures.get(&like).copied() {
+            self.creatures.insert(new, l);
+        }
+    }
+
+    pub fn has_loop(&self, r: u32) -> bool {
+        self.creatures.contains_key(&r)
+    }
+
+    /// The loops creatures `near` (reference, where, whether it moves; alive and awake only)
+    /// sound, the nearest [`MOST_LIVING`] of them [NVForever nvforever anim_sounds.rs: the
+    /// Conscious Loop while it lives and is awake, the Movement Loop while it moves].
+    pub fn creature_loops(&mut self, snd: &mut GameSound, ear: Vec3, forward: Vec3, near: &[(u32, Vec3, bool)], dt: f32) {
+        let mut want: Vec<(f32, (u32, usize), u32, Vec3)> = Vec::new();
+        for &(r, at, moves) in near {
+            let Some(l) = self.creatures.get(&r) else { continue };
+            for (k, s) in l.iter().enumerate().filter(|(k, _)| *k == 0 || moves) {
+                let Some(s) = *s else { continue };
+                // Only the looping ones: the others are single calls.
+                let reach = snd.sound_range(s).map_or(0.0, |x| x.1);
+                let d = at.distance(ear);
+                if d < reach && self.data.get(&s).is_some_and(|x| x.flags & LOOP != 0) {
+                    want.push((d, (r, k), s, at));
+                }
+            }
+        }
+        want.sort_by(|a, b| a.0.total_cmp(&b.0));
+        want.truncate(MOST_LIVING);
+        for (_, key, s, at) in &want {
+            match self.living.get_mut(key) {
+                Some(l) => (l.1, l.2) = (*at, 0.0),
+                None => {
+                    if let Some(id) = snd.loop_handle(*s, 0.0, 0.0) {
+                        self.living.insert(*key, (id, *at, 0.0));
+                    }
+                }
+            }
+        }
+        let creatures = &self.creatures;
+        self.living.retain(|(r, k), (id, at, unwanted)| {
+            // A step's pause does not cut the movement's loop.
+            *unwanted += dt;
+            let range = creatures.get(r).and_then(|l| l[*k]).and_then(|s| snd.sound_range(s));
+            let (Some((min, max)), true) = (range, *unwanted < 0.35) else {
+                snd.stop_handle(*id);
+                return false;
+            };
+            let (g, pan) = nvv_audio::spatial(ear, forward, *at, min, max.max(min + 1.0));
+            snd.set_handle(*id, g * MARKER_GAIN, pan);
+            true
+        });
+    }
+
+    /// The sound of the water at `at` in `place`.
+    fn water_of(&self, place: Place, at: Vec3) -> Option<u32> {
+        match place {
+            Place::Interior(c) => self.iwaters.get(&c).copied(),
+            Place::Exterior(w) => {
+                let (x, y) = square(at);
+                self.xwaters.get(&(w, x, y)).or_else(|| self.seas.get(&w)).copied()
+            }
+        }
+    }
+
+    /// The water nearest the listener sounds from where it is [NVForever nvf-play
+    /// world_sounds.rs]. `surface` gives the open water's height at a point (None: none there,
+    /// or land over it), asked round the listener twice a second [design].
+    pub fn water(&mut self, snd: &mut GameSound, place: Place, ear: Vec3, forward: Vec3, dt: f32, surface: impl Fn(Vec3) -> Option<f32>) {
+        self.water_in -= dt;
+        if self.water_in <= 0.0 {
+            self.water_in = 0.5;
+            let mut best: Option<(f32, Vec3)> = None;
+            for far in [0.0f32, 150.0, 400.0, 800.0, 1500.0] {
+                for k in 0..if far == 0.0 { 1 } else { 8 } {
+                    let turn = k as f32 * std::f32::consts::FRAC_PI_4;
+                    let p = ear + Vec3::new(turn.cos(), turn.sin(), 0.0) * far;
+                    let Some(z) = surface(p) else { continue };
+                    let at = Vec3::new(p.x, p.y, z);
+                    let d = at.distance(ear);
+                    if best.is_none_or(|b| d < b.0) {
+                        best = Some((d, at));
+                    }
+                }
+                // Farther rings are farther water.
+                if best.is_some_and(|b| b.0 < far + 150.0) {
+                    break;
+                }
+            }
+            let want = best.and_then(|(d, at)| {
+                let s = self.water_of(place, at)?;
+                (d < snd.sound_range(s)?.1).then_some((s, at))
+            });
+            if self.water.map(|w| w.0) != want.map(|w| w.0) {
+                if let Some((_, id, _)) = self.water.take() {
+                    snd.stop_handle(id);
+                }
+                if let Some((s, at)) = want {
+                    if let Some(id) = snd.loop_handle(s, 0.0, 0.0) {
+                        self.water = Some((s, id, at));
+                    }
+                }
+            } else if let (Some(w), Some((_, at))) = (self.water.as_mut(), want) {
+                w.2 = at;
+            }
+        }
+        if let Some((s, id, at)) = self.water {
+            let (min, max) = snd.sound_range(s).unwrap_or((100.0, 2000.0));
+            let (g, pan) = nvv_audio::spatial(ear, forward, at, min, max.max(min + 1.0));
+            let two_d = self.data.get(&s).is_some_and(|d| d.flags & TWO_D != 0);
+            snd.set_handle(id, g * MARKER_GAIN, if two_d { 0.0 } else { pan });
+        }
     }
 
     /// The acoustic space at `at` in `place`.
@@ -167,6 +391,12 @@ impl Ambient {
     /// Stops everything (a menu that holds the world, a new game).
     pub fn stop(&mut self, snd: &mut GameSound) {
         for (_, id) in self.loops.drain().chain(self.random.drain()) {
+            snd.stop_handle(id);
+        }
+        if let Some((_, id, _)) = self.water.take() {
+            snd.stop_handle(id);
+        }
+        for (_, (id, ..)) in self.living.drain() {
             snd.stop_handle(id);
         }
         if let Some((_, id, _)) = self.bed.take() {
@@ -223,10 +453,13 @@ impl Ambient {
         self.look_in = 1.0;
         // Which markers sound now: in this place, within reach, in their hours, enabled.
         let mut near: Vec<(f32, usize)> = Vec::new();
-        for (k, m) in self.markers.iter().enumerate() {
-            if m.place != place {
-                continue;
-            }
+        let farthest = *self.farthest.get_or_insert_with(|| self.data.keys().filter_map(|&s| snd.sound_range(s)).fold(2000.0, |f, r| f.max(r.1)));
+        // Most sounds end within a square: the wide search is for the few that go on.
+        let reach = (farthest / CELL).ceil().clamp(1.0, 7.0) as i32;
+        let (sx, sy) = square(ear);
+        let squares = (-reach..=reach).flat_map(|y| (-reach..=reach).map(move |x| (place, sx + x, sy + y)));
+        for k in squares.filter_map(|s| self.squares.get(&s)).flatten().map(|&k| k as usize) {
+            let m = &self.markers[k];
             let Some(d) = self.data.get(&m.sound) else { continue };
             let (_, max) = snd.sound_range(m.sound).unwrap_or((100.0, 2000.0));
             let dist = m.pos.distance(ear);
@@ -255,6 +488,9 @@ impl Ambient {
             let d = self.data[&m.sound];
             if d.flags & LOOP != 0 || d.flags & PLAY_AT_RANDOM == 0 || self.random.contains_key(&k) {
                 continue;
+            }
+            if self.random.len() >= MOST_RANDOM {
+                break;
             }
             if self.roll() * 100.0 < d.chance {
                 let (min, max) = snd.sound_range(m.sound).unwrap_or((100.0, 2000.0));
@@ -294,6 +530,20 @@ mod tests {
         assert_eq!(a.space_at(Place::Exterior(0x3C), Vec3::new(10.0, 8200.0, 0.0)), None);
         assert_eq!(a.bed_at(Place::Interior(0x1234), Vec3::ZERO, 12.0), Some(0xB01), "no afternoon loop: the first");
         assert_eq!(a.bed_at(Place::Interior(0x1234), Vec3::ZERO, 23.0), Some(0xB04));
+    }
+
+    #[test]
+    fn a_region_plays_only_in_its_weather_and_now_and_then() {
+        let text = format!("{TEXT}region 00007000 00000A01 4 100\niregs 00001234 00007000\nwclass 00008001 1\nwclass 00008004 4\n");
+        let mut a = Ambient::read(&text);
+        let mut at = |place, weather, dt| a.region_sound(place, Vec3::ZERO, weather, dt, |_| Some((100.0, 2000.0)));
+        let here = Place::Interior(0x1234);
+        assert!(at(here, Some(0x8001), 1.0).is_none(), "a rainy sound in the sun");
+        assert!(at(here, Some(0x8004), 9.0).is_none(), "too soon");
+        let (sound, from) = at(here, Some(0x8004), 1.0).expect("its weather, its chance certain");
+        assert_eq!(sound, 0xA01);
+        assert!((100.0..=1050.0).contains(&from.unwrap().length()));
+        assert!(at(Place::Interior(1), Some(0x8004), 10.0).is_none());
     }
 
     #[test]

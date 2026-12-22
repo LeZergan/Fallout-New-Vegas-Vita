@@ -78,6 +78,12 @@ fn notice(bits: &[u8]) {
     }
 }
 
+/// No game data on the card: says so until CROSS (an endless empty screen before).
+pub fn notice_no_data() {
+    crate::error!("World: no cooked game data in {}", crate::config::cooked_dir());
+    notice(include_bytes!("notice_data.bits"));
+}
+
 pub fn init() -> Option<Gfx> {
     // vitaGL's garbage collector runs on core 2, away from the main thread.
     unsafe {

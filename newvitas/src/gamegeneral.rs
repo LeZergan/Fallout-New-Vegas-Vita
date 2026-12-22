@@ -17,6 +17,16 @@ const TITLES: [[&str; 4]; 4] = [
     ["Celebrated", "Cheerful Scoundrel", "Grim Champion", "Enigma"],
 ];
 
+/// A standing's title and what people think, by the levels of fame and infamy: the game's
+/// settings `sRepTitlePos<fame>Neg<infamy>` and `...Desc` where the load order has them
+/// [observed: all 32 in the Russian FalloutNV_lang.esp], else NVForever's words.
+pub fn reputation_title(g: &fnv_game::Game, fame: usize, infamy: usize) -> (String, String) {
+    const NUMBERS: [&str; 4] = ["None", "One", "Two", "Three"];
+    let (f, i) = (fame.min(3), infamy.min(3));
+    let key = format!("sRepTitlePos{}Neg{}", NUMBERS[f], NUMBERS[i]);
+    (crate::gamewords::word(g, &key, TITLES[f][i]), crate::gamewords::word(g, &format!("{key}Desc"), ""))
+}
+
 /// The karma's picture by its alignment [NVForever `karma_titles::karma_alignment`].
 fn karma_picture(word: &str) -> &'static str {
     match word {
@@ -52,7 +62,7 @@ impl GameLayer {
             let scale = g.data.reputations.get(&rep).copied().unwrap_or(0.0) as f64;
             let (f, i) = (gf::reputation_level(fame, scale).min(3), gf::reputation_level(infamy, scale).min(3));
             let name = g.data.reputation_names.get(&rep).cloned().unwrap_or_else(|| g.data.name(rep));
-            reputations.push(Reputation { name, title: TITLES[f][i].to_string(), fame: fame.round() as i32, infamy: infamy.round() as i32 });
+            reputations.push(Reputation { name, title: reputation_title(g, f, i).0, fame: fame.round() as i32, infamy: infamy.round() as i32 });
         }
         reputations.sort_by(|a, b| a.name.cmp(&b.name));
         GeneralPage { stats, karma, reputations }

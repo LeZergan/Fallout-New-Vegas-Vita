@@ -715,6 +715,6 @@ pub fn draw(ui: &mut Ui, art: &TableArt, s: &CaravanSession, caps: u32) {
     // A help message, once, over the screen it explains.
     if let Some((title, text)) = s.help.as_ref() {
         let close = ui.phrase("{Close}  X)");
-        nvv_game::menus::draw_message(ui, title, text, &[&close], Some(0));
+        nvv_game::menus::draw_message(ui, title, text, &[&close], Some(0), None);
     }
 }

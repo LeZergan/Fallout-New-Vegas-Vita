@@ -6,6 +6,7 @@
 //! What the game layer decides is brought into New Vitas a system at a time; the quests
 //! (the Pip-Boy's Quests page) first.
 
+use nvv_game::hud::Face;
 use fnv_sim::FormId;
 use std::sync::mpsc::{channel, Receiver};
 
@@ -41,7 +42,14 @@ pub struct Sync {
     follow: bool,
     /// What the HUD shows in its corner (phase 8): quests added and completed, new
     /// objectives, items added or removed, XP, reputation, a script's notification.
-    pub notices: Vec<String>,
+    /// With each its sound (`nvv_game::uisounds`; 0 none) and its picture.
+    pub notices: Vec<(String, u32, Face)>,
+    /// What the player's activations open ([`Open`]), a script's `Activate` among them.
+    opens: Vec<Open>,
+    /// The Meltdown perk's blasts to set off (explosion, where, killer, weapon), and the
+    /// bodies that gave one off.
+    pub meltdowns: Vec<(u32, [f32; 3], u32, u32)>,
+    melted: std::collections::HashSet<u32>,
     achievements: crate::gameachievements::Achievements,
     menu_answer: Option<crate::gamequestevents::MenuAnswer>,
     achievement_notices: Vec<crate::gameachievements::UnlockNotice>,
@@ -51,6 +59,34 @@ pub struct Sync {
     /// Quests announced (their first objective shown).
     announced: std::collections::HashSet<u32>,
     script_issues: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+/// The default action of an activation by the player that the front end carries out: the
+/// rules only report it [NVForever nvf-play script_events.rs `effects`, script.rs
+/// `player_talks`; TESObjectREFR::Activate @fnv 0x00573170].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Open {
+    Talk(u32),
+    Container(u32),
+    Terminal(u32),
+    Furniture(u32),
+    Lock(u32),
+}
+
+/// What the player's activation of a reference whose base is a `sig` opens, by its outcome.
+fn opened(reference: FormId, sig: Option<[u8; 4]>, outcome: &serde_json::Value) -> Option<Open> {
+    let id = |k: &str| outcome[k].as_str().and_then(|s| s.parse::<FormId>().ok()).map(|f| f.0);
+    match outcome["result"].as_str()? {
+        "talk" => id("actor").map(Open::Talk),
+        "opened_container" => id("container").map(Open::Container),
+        "locked" => Some(Open::Lock(reference.0)),
+        "activated" => match &sig? {
+            b"TERM" => Some(Open::Terminal(reference.0)),
+            b"FURN" => Some(Open::Furniture(reference.0)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Why the game layer is off, said on screen (2026-12-03: with game.snap unread nothing
@@ -490,6 +526,29 @@ impl GameLayer {
         g.world.peek(FormId(r)).map_or(default, |s| s.open)
     }
 
+    /// Whether reference `r` is a door.
+    pub fn is_door(&self, r: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        self.ref_base(r).and_then(|b| g.data.sig(FormId(b))).as_ref() == Some(b"DOOR")
+    }
+
+    /// An actor opens door `r`, unless it is locked. Whether it was closed.
+    pub fn actor_opens(&mut self, r: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        let r = FormId(r);
+        !g.world.peek(r).is_some_and(|s| s.lock.is_some_and(|l| l.locked)) && g.set_ref_open(r, true) == Ok(true)
+    }
+
+    /// What the player's body does, for GetAnimAction, IsMoving, IsPlayerActionActive and
+    /// what onlookers say of a shot, a throw or a mine (NVForever nvf-play combat.rs
+    /// `bridge_player_anim_state`; PlayerCharacter::UpdatePlayerActions @fnv 0x00963bf0,
+    /// fallout/ai/playercharacter.cpp).
+    pub fn tell_player_body(&mut self, s: fnv_game::anim_state::AnimState) {
+        if let GameLayer::Running(g, ..) = self {
+            g.set_anim_state(FormId::PLAYER_REF, s);
+        }
+    }
+
     /// The actors' alpha set by their scripts (`SetActorAlpha`, below 1 only) when it has
     /// changed since `generation` (NVForever counts the changes): the new count and the
     /// (reference, alpha) pairs.
@@ -694,6 +753,7 @@ impl GameLayer {
 /// The frame's events (`Game::events`, cleared here: nothing else reads them, and they
 /// grew for the whole session before) turned into the HUD's notices.
 fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
+    use nvv_game::uisounds;
     use fnv_game::trace::EventKind as E;
     use crate::gamewords::{counted_item, said};
     use fnv_sim::FormId;
@@ -703,6 +763,10 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
     // The player's last item notice: added or not, the item, the count so far, its line.
     let mut run: Option<(bool, FormId, i32, usize)> = None;
     for e in &events {
+        if let E::Activated { reference, by: FormId::PLAYER_REF, outcome: Some(o) } = &e.kind {
+            let sig = g.world.peek(*reference).and_then(|s| g.data.sig(s.base));
+            sync.opens.extend(opened(*reference, sig, o));
+        }
         // One script line that adds a leveled list N times (Doc Mitchell's `player.additem
         // Ammo9mm75 24`) gives N events of one each: one line with the sum, not N lines.
         let item_event = match &e.kind {
@@ -715,7 +779,7 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
                 *total += count;
                 let what = if added { said(g, "sAddItemtoInventory", "added") } else { said(g, "sRemoveItemfromInventory", "removed") };
                 if let Some(n) = item_name(g, item) {
-                    sync.notices[*at] = counted_item(&n, *total, &what);
+                    sync.notices[*at].0 = counted_item(&n, *total, &what);
                 }
                 continue;
             }
@@ -757,7 +821,7 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
                 // game's quests: the set starts empty, and VCG02 was "added" again on Continue).
                 let shown_before = g.quests.get(quest).is_some_and(|q| q.objectives.iter().any(|(k, o)| k != index && o.displayed));
                 if let (true, false, Some(n)) = (sync.announced.insert(quest.0), shown_before, quest_name(g, *quest)) {
-                    sync.notices.push(format!("{}: {n}", said(g, "sQuestAddedText", "Quest added")));
+                    sync.notices.push((format!("{}: {n}", said(g, "sQuestAddedText", "Quest added")), uisounds::QUEST_NEW, Face::Neutral));
                 }
                 text.map(|t| format!("> {t}"))
             }
@@ -768,12 +832,49 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
             }
             E::ItemAdded { to, item, count, silent: false } if *to == FormId::PLAYER_REF => item_name(g, *item).map(|n| counted_item(&n, *count, &said(g, "sAddItemtoInventory", "added"))),
             E::ItemRemoved { from, item, count, silent: false } if *from == FormId::PLAYER_REF => item_name(g, *item).map(|n| counted_item(&n, *count, &said(g, "sRemoveItemfromInventory", "removed"))),
+            // An ingestible's effects over, its withdrawal back, a new addiction: the item's
+            // name in the setting's words (magic/magictarget.cpp, MagicTarget's update and
+            // CheckAddiction; the settings' names observed in FalloutNV_lang.esp).
+            E::IngestibleWoreOff { item, withdrawal } => item_name(g, *item).map(|n| {
+                let words = if *withdrawal { crate::gamewords::word(g, "sChemsWithdrawal", "You are suffering from %s withdrawal.") } else { crate::gamewords::word(g, "sChemsWornOff", "%s has worn off.") };
+                words.replacen("%s", &n, 1)
+            }),
+            E::Addicted { actor, item, .. } if *actor == FormId::PLAYER_REF => item_name(g, *item).map(|n| crate::gamewords::word(g, "sChemsAddicted", "You have become addicted to %s.").replacen("%s", &n, 1)),
+            // The player cripples another's limb: its name and the part's
+            // (Actor::ConditionModifiedCallback @fnv 0x008b9240, MenuGameSettings::
+            // GetDamagedByPlayerBodyPartMessage @fnv 0x006495d0).
+            E::LimbCrippled { actor, condition, by: Some(FormId::PLAYER_REF) } if *actor != FormId::PLAYER_REF => {
+                let what = if *condition == fnv_game::actor_values::BRAIN_CONDITION {
+                    crate::gamewords::word(g, "sFrenziedByPlayerMessage", "frenzied")
+                } else {
+                    let crippled = crate::gamewords::word(g, "sPartCrippledByPlayerMessage", "crippled");
+                    crate::hitrules::limb_name(g, *actor, *condition).map_or(crippled.clone(), |n| format!("{n} {crippled}"))
+                };
+                Some(format!("{} {what}", g.data.name(*actor)))
+            }
+            // [NVForever nvf-play script_events.rs; docs/spec-notes/unconscious.md §4.]
+            E::KnockedOut { actor, cause: "essential" } | E::TalkedToUnconscious { actor } => Some(format!("{} {}", g.data.name(*actor), crate::gamewords::word(g, "sNoTalkUnConscious", "is unconscious.").trim())),
+            E::NoteShown { text, .. } if !text.trim().is_empty() => Some(text.clone()),
             E::MessageShown { message, text: Some(t), buttons, .. } if buttons.is_empty() && !g.data.messages.get(message).is_some_and(|d| d.message_box) && !t.trim().is_empty() => Some(message_text(g, *message, t)),
             _ => None,
         };
         let pushed = line.is_some();
         if let Some(l) = line {
-            sync.notices.push(l);
+            let sound = match &e.kind {
+                E::QuestCompleted { .. } | E::QuestFailed { .. } => uisounds::QUEST_COMPLETE,
+                E::ObjectiveDisplayed { .. } | E::ObjectiveCompleted { .. } => uisounds::QUEST_UPDATE,
+                E::IngestibleWoreOff { .. } => uisounds::CHEMS_WORE_OFF,
+                E::Addicted { .. } => uisounds::CHEMS_ADDICTED,
+                E::LimbCrippled { .. } => uisounds::MESSAGE_GENERAL,
+                E::NoteShown { icon: Some(i), .. } if i == crate::gamecombat::GEAR_ICON => uisounds::MESSAGE_GENERAL,
+                _ => 0,
+            };
+            let face = match &e.kind {
+                E::Addicted { .. } | E::LimbCrippled { .. } => Face::Glad,
+                E::NoteShown { icon: Some(i), .. } => Face::of_icon(i),
+                _ => Face::Neutral,
+            };
+            sync.notices.push((l, sound, face));
         }
         run = item_event.filter(|_| pushed).map(|(added, item, count)| (added, item, count, sync.notices.len() - 1));
     }
@@ -789,13 +890,18 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
             Notice::Completed { challenge } => format!("{}: {}", said(g, "sChallengeComplete", "Challenge completed"), title(challenge)),
         };
         crate::info!("Challenge: {text}");
-        sync.notices.push(text);
+        sync.notices.push((text, 0, Face::Neutral));
     }
     sync.reputation.changes(g, |id, axis, delta| {
         let name = &g.data.reputation_names[&id];
-        let direction = if delta > 0.0 { "gained" } else { "lost" };
+        let said = match (axis, delta > 0.0) {
+            ("fame", true) => crate::gamewords::word(g, "sRepPositiveGain", "Fame Gained!"),
+            ("fame", false) => crate::gamewords::word(g, "sRepPositiveLoss", "Fame Reduced"),
+            (_, true) => crate::gamewords::word(g, "sRepNegativeGain", "Infamy Gained!"),
+            (_, false) => crate::gamewords::word(g, "sRepNegativeLoss", "Infamy Reduced"),
+        };
         crate::info!("Reputation: {name} {axis} {delta:+}");
-        sync.notices.push(format!("{name}: {axis} {direction}"));
+        sync.notices.push((format!("{name}: {said}"), 0, Face::Neutral));
     });
 }
 
@@ -807,8 +913,9 @@ fn script_issue(sync: &mut Sync, unit: &str, detail: String) {
     }
 }
 
-fn crime_notices(g: &mut fnv_game::Game, notices: &mut Vec<String>) {
+fn crime_notices(g: &mut fnv_game::Game, notices: &mut Vec<(String, u32, Face)>) {
     use fnv_game::crime::Note;
+    use nvv_game::uisounds;
     for note in g.crimes.take_notes() {
         match note {
             Note::Karma { change, now, why } if change != 0.0 => {
@@ -824,7 +931,14 @@ fn crime_notices(g: &mut fnv_game::Game, notices: &mut Vec<String>) {
                     Some(fnv_sim::settings::Setting::Str(text)) if !text.trim().is_empty() => text.as_str(),
                     _ => fallback,
                 };
-                notices.push(text.to_string());
+                // PlayerCharacter::RewardKarma @fnv 0x0094fd30: the sKarma…Image settings.
+                let face = match (change > 0.0, major) {
+                    (true, true) => Face::KarmaSaintly,
+                    (true, false) => Face::KarmaGood,
+                    (false, true) => Face::KarmaEvil,
+                    (false, false) => Face::KarmaBad,
+                };
+                notices.push((text.to_string(), if change > 0.0 { uisounds::KARMA_UP } else { uisounds::KARMA_DOWN }, face));
             }
             Note::Karma { .. } | Note::Infamy { .. } => {}
             Note::Crime { kind, victim, seen_by, hostile } => {
@@ -833,7 +947,7 @@ fn crime_notices(g: &mut fnv_game::Game, notices: &mut Vec<String>) {
             Note::Warned { actor, level } => {
                 let name = g.data.name(actor);
                 crate::info!("Crime: {name} warned the player about trespassing ({level})");
-                notices.push(format!("{name} warns you to leave"));
+                notices.push((format!("{name} warns you to leave"), 0, Face::Neutral));
             }
             note => crate::info!("Crime: {note:?}"),
         }
@@ -842,11 +956,63 @@ fn crime_notices(g: &mut fnv_game::Game, notices: &mut Vec<String>) {
 
 impl GameLayer {
     /// The notices gathered since the last call.
-    pub fn take_notices(&mut self) -> Vec<String> {
+    pub fn take_notices(&mut self) -> Vec<(String, u32, Face)> {
         match self {
             GameLayer::Running(_, sync, _) => std::mem::take(&mut sync.notices),
             _ => Vec::new(),
         }
+    }
+
+    /// A kill of `victim` by `by` with `weapon` (an `energy` one): with Meltdown the body
+    /// gives off the default objects' Meltdown Explosion as the killer's blast with the same
+    /// weapon, once [NVForever nvf-play combat.rs `meltdown`; perk-entry-points.md §9].
+    pub(crate) fn meltdown(&mut self, by: u32, weapon: u32, victim: u32, energy: bool) {
+        let GameLayer::Running(g, sync, _) = self else { return };
+        let by_id = FormId(by);
+        if !energy || (by_id != FormId::PLAYER_REF && !g.is_teammate(by_id)) || g.entry_point(by_id, fnv_game::perks::HAS_MELTDOWN, 0.0).0 == 0.0 {
+            return;
+        }
+        let Some(explosion) = g.data.default_object(fnv_game::data::DefaultObject::MeltdownExplosion) else { return };
+        let Some(at) = g.world.peek(FormId(victim)).map(|s| [s.pos[0], s.pos[1], s.pos[2] + 60.0]) else { return };
+        if sync.melted.insert(victim) {
+            crate::info!("Meltdown: {} gives off {}", g.data.name(FormId(victim)), g.data.name(explosion));
+            sync.meltdowns.push((explosion.0, at, by, weapon));
+        }
+    }
+
+    pub fn take_meltdowns(&mut self) -> Vec<(u32, [f32; 3], u32, u32)> {
+        match self {
+            GameLayer::Running(_, sync, _) => std::mem::take(&mut sync.meltdowns),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Living Anatomy's figures of `r`: its health and damage threshold, with the perk
+    /// [NVForever nvf-play hud_target.rs `anatomy_line`].
+    pub fn anatomy(&mut self, r: u32) -> Option<(f32, f32)> {
+        let cd = crate::gamecombat::data()?;
+        let GameLayer::Running(g, ..) = self else { return None };
+        if !g.player_has_entry(fnv_game::perks::SEE_ENEMY_HEALTH) {
+            return None;
+        }
+        let (dt, _) = crate::hitrules::target_armor(g, &cd.forms, FormId(r));
+        Some((g.health_now_and_full(FormId(r)).0 as f32, dt))
+    }
+
+    /// What the player's activations opened since the last call.
+    pub fn take_opens(&mut self) -> Vec<Open> {
+        let GameLayer::Running(g, sync, _) = self else { return Vec::new() };
+        // The co-op story gate's list: this game has no gate.
+        g.script_talks.clear();
+        std::mem::take(&mut sync.opens)
+    }
+
+    /// Whether `r`'s script takes the player's activation (an OnActivate block): the default
+    /// action then happens only when the block asks for it [`fnv_game::Game::activate`;
+    /// TESObjectREFR::Activate @fnv 0x00573170, for every kind of reference].
+    pub fn script_takes(&self, r: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        g.ref_script(FormId(r)).and_then(|s| g.data.script(s)).is_some_and(|u| u.has_block(fnv_game::game::event::ON_ACTIVATE))
     }
 
     pub fn take_achievement_notices(&mut self) -> Vec<crate::gameachievements::UnlockNotice> {
@@ -959,38 +1125,22 @@ fn start_ahead(path: std::path::PathBuf, checksum: Option<u32>) -> std::io::Resu
     let turn = AHEAD_TURN.fetch_add(1, Relaxed) + 1;
     let mut ahead = AHEAD.lock().unwrap_or_else(|p| p.into_inner());
     *ahead = None;
-    std::thread::Builder::new().name("nv_saveread".into()).stack_size(2 * 1024 * 1024).spawn(move || {
-        let t = crate::now_us();
-        let snap = match read_game_snapshot(&file, checksum) {
-            Ok(snap) => snap,
-            Err(e) => {
-                let _ = tx.send(Err(e));
-                return;
+    // A smaller stack when 2 MiB are not to be had (seen on the Vita after a restart: the
+    // save's thread did not start, "Cannot allocate physical memory from
+    // [ScePhyMemPartGame]"); the game's snapshot is decoded on 1 MiB.
+    let mut started = Err(std::io::Error::other("not tried"));
+    for stack in [2, 1] {
+        let (tx, file) = (tx.clone(), file.clone());
+        started = std::thread::Builder::new().name("nv_saveread".into()).stack_size(stack * 1024 * 1024).spawn(move || {
+            if let Some(made) = make_saved(&file, checksum, || AHEAD_TURN.load(Relaxed) == turn) {
+                let _ = tx.send(made);
             }
-        };
-        let t_read = crate::now_us();
-        // Continue can be pressed before the game's data is in.
-        let state = loop {
-            if let Some(state) = STATE.get() {
-                break *state;
-            }
-            if AHEAD_TURN.load(Relaxed) != turn {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
-        let t_state = crate::now_us();
-        // The world as saved (its references, inventories, globals, the player's place),
-        // then the game on it: a fresh world lost all of that on every Continue (the
-        // clock back at 12:00, the inventory as new; found 2026-11-29 by the save probe).
-        let made = fnv_sim::World::restore(&state.0, &state.1, &snap.sim).and_then(|w| {
-            let t_world = crate::now_us();
-            let g = fnv_game::Game::restore(&state.2, w, cfg(), &snap)?;
-            let ms = |a: u64, b: u64| (b - a) as f32 / 1000.0;
-            Ok((Box::new(g), format!("save read {:.0} ms, waited for the data {:.0}, world {:.0}, game {:.0}", ms(t, t_read), ms(t_read, t_state), ms(t_state, t_world), ms(t_world, crate::now_us()))))
         });
-        let _ = tx.send(made.map_err(|e| format!("saved game did not restore ({e})")));
-    })?;
+        if started.is_ok() {
+            break;
+        }
+    }
+    started?;
     *ahead = Some(Ahead { path, checksum, rx });
     Ok(())
 }
@@ -1010,7 +1160,46 @@ fn poll_ahead(path: std::path::PathBuf, checksum: Option<u32>) -> Option<Restore
         return Some(r);
     }
     drop(ahead);
-    start_ahead(path, checksum).err().map(|e| Err(format!("no thread for the save ({e})")))
+    match start_ahead(path.clone(), checksum) {
+        Ok(()) => None,
+        // No thread to be had: made here, with a pause, rather than the load refused.
+        Err(e) => {
+            crate::warn!("Game layer: no thread for the save ({e}), made on this one");
+            make_saved(&path, checksum, || false)
+        }
+    }
+}
+
+/// The game saved at `file`: read, decoded, its world and the game on it. None when the
+/// game's data is not in and `wanted` says to stop waiting.
+fn make_saved(file: &std::path::Path, checksum: Option<u32>, wanted: impl Fn() -> bool) -> Option<Restored> {
+    let t = crate::now_us();
+    let snap = match read_game_snapshot(file, checksum) {
+        Ok(snap) => snap,
+        Err(e) => return Some(Err(e)),
+    };
+    let t_read = crate::now_us();
+    // Continue can be pressed before the game's data is in.
+    let state = loop {
+        if let Some(state) = STATE.get() {
+            break *state;
+        }
+        if !wanted() {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let t_state = crate::now_us();
+    // The world as saved (its references, inventories, globals, the player's place),
+    // then the game on it: a fresh world lost all of that on every Continue (the
+    // clock back at 12:00, the inventory as new; found 2026-11-29 by the save probe).
+    let made = fnv_sim::World::restore(&state.0, &state.1, &snap.sim).and_then(|w| {
+        let t_world = crate::now_us();
+        let g = fnv_game::Game::restore(&state.2, w, cfg(), &snap)?;
+        let ms = |a: u64, b: u64| (b - a) as f32 / 1000.0;
+        Ok((Box::new(g), format!("save read {:.0} ms, waited for the data {:.0}, world {:.0}, game {:.0}", ms(t, t_read), ms(t_read, t_state), ms(t_state, t_world), ms(t_world, crate::now_us()))))
+    });
+    Some(made.map_err(|e| format!("saved game did not restore ({e})")))
 }
 
 fn read_game_snapshot(path: &std::path::Path, checksum: Option<u32>) -> Result<fnv_game::game::GameSnapshot, String> {
@@ -1055,4 +1244,23 @@ fn a_slot_read_ahead_is_the_slot_begun() {
     // Taken once: a load of the same slot later reads it again.
     assert!(AHEAD.lock().unwrap().is_none());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+
+    #[test]
+    fn the_players_activations_open_what_the_rules_report() {
+        let r = FormId(0x0012_910E);
+        let j = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(opened(r, Some(*b"TERM"), &j(r#"{"result":"activated"}"#)), Some(Open::Terminal(r.0)));
+        assert_eq!(opened(r, Some(*b"ACTI"), &j(r#"{"result":"activated"}"#)), None);
+        assert_eq!(opened(r, None, &j(r#"{"result":"locked","level":50}"#)), Some(Open::Lock(r.0)));
+        // As the rules write them.
+        let talk = serde_json::to_value(fnv_sim::world::Outcome::Talk { actor: r }).unwrap();
+        assert_eq!(opened(r, Some(*b"TACT"), &talk), Some(Open::Talk(r.0)));
+        let body = serde_json::to_value(fnv_sim::world::Outcome::OpenedContainer { container: r }).unwrap();
+        assert_eq!(opened(FormId(1), None, &body), Some(Open::Container(r.0)));
+    }
 }

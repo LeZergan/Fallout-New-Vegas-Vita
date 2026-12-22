@@ -1067,7 +1067,9 @@ pub fn draw_world(
     env: &Environment,
 ) {
     let planes = frustum_planes(viewproj);
-    let view = View::new(viewproj, &planes, camera, [object_far, MEDIUM_DISTANCE.min(object_far), small_distance], nvv_cooked::LOD_ERRORS, r.lod_pixels);
+    let lamps = r.lamps.clone();
+    let own = Some((Vec3::new(light.point[0], light.point[1], light.point[2]), light.point[3])).filter(|p| p.1 >= 1.0);
+    let view = View { lamps: &lamps, own, ..View::new(viewproj, &planes, camera, [object_far, MEDIUM_DISTANCE.min(object_far), small_distance], nvv_cooked::LOD_ERRORS, r.lod_pixels) };
     // Not by `Renderer::lod_pixels`: the ground under the loaded cells must be at a whole level.
     let far_view = View::new(viewproj, &planes, camera, [light.fog_far; 3], nvv_cooked::DISTANT_LOD_ERRORS, LOD_PIXELS);
     // Nearest first: an alpha-tested surface hides nothing behind it, but is hidden itself.
@@ -1154,7 +1156,7 @@ pub fn draw_world(
         let mut buf = buf.borrow_mut();
         let total = starts.last().copied().unwrap_or(0);
         if buf.len() < total {
-            buf.resize(total, Run { batch: 0, level: 0, first: 0, end: 0, reach: 0 });
+            buf.resize(total, Run { batch: 0, level: 0, first: 0, end: 0, reach: 0, lamp: crate::lamps::NONE });
         }
         let plan = |k: usize, out: &mut [Run]| match tasks[k] {
             Task::All(v, cell, pass) => v.plan(cell, pass, |_| true, out),
@@ -1338,6 +1340,10 @@ struct View<'a> {
     reach: [f32; 3],
     /// From how far on each level of a batch stays within [`LOD_PIXELS`].
     levels: [f32; 4],
+    /// The lamps that light what is seen ([`Renderer::lamps`]; none far off), and the
+    /// frame's own point light (the Pip-Boy's, a blast's: where, how far), which goes first.
+    lamps: &'a [crate::lamps::Lamp],
+    own: Option<(Vec3, f32)>,
 }
 
 /// How far off a level may look, in pixels of the Vita's screen (`Renderer::lod_pixels`):
@@ -1377,6 +1383,8 @@ struct Run {
     /// Where what is seen ends, and the batches out of view after it.
     end: u32,
     reach: u32,
+    /// The lamp that lights it (`crate::lamps`).
+    lamp: u8,
 }
 
 impl<'a> View<'a> {
@@ -1384,7 +1392,23 @@ impl<'a> View<'a> {
         // Pixels a unit takes up at distance 1: the projection's vertical scale.
         let up = Vec3::new(viewproj.x_axis.y, viewproj.y_axis.y, viewproj.z_axis.y).length() * SCREEN_HALF;
         let lens = planes.map(|p| p.truncate().length());
-        View { planes, lens, camera, reach, levels: errors.map(|e| e * up / pixels) }
+        View { planes, lens, camera, reach, levels: errors.map(|e| e * up / pixels), lamps: &[], own: None }
+    }
+
+    /// The lamps that reach any of `cell`'s `pass`, and then the one for one of its batches.
+    fn lamps_in(&self, cell: &Cell, pass: Pass) -> u32 {
+        if self.lamps.is_empty() {
+            return 0;
+        }
+        let (c, r) = cell.bounds[pass as usize];
+        crate::lamps::reaching(self.lamps, c, r.max(0.0))
+    }
+
+    fn lamp_of(&self, mask: u32, b: &Batch) -> u8 {
+        if mask == 0 || self.own.is_some_and(|(at, reach)| at.distance_squared(b.center) < (reach + b.radius).powi(2)) {
+            return crate::lamps::NONE;
+        }
+        crate::lamps::strongest(self.lamps, mask, b.center, b.radius)
     }
 
     /// Whether any batch of `cell`'s `pass` may be drawn: false only when the sphere round
@@ -1443,7 +1467,8 @@ impl<'a> View<'a> {
         }
         let mut n = 0;
         let seen = |b: &Batch| if wanted(b) { self.sees(b) } else { Seen::Never };
-        runs(&cell.batches, cell.passes[pass as usize].clone(), seen, &mut |run| {
+        let mask = self.lamps_in(cell, pass);
+        runs(&cell.batches, cell.passes[pass as usize].clone(), seen, |b| self.lamp_of(mask, b), &mut |run| {
             if let Some(run) = run {
                 out[n] = run;
                 n += 1;
@@ -1460,12 +1485,15 @@ impl<'a> View<'a> {
             if let Some(run) = run {
                 let b = &cell.batches[run.batch];
                 if let Some(page) = cell.pages.get(b.page as usize) {
+                    r.packed.lamp = run.lamp;
                     r.draw_packed(page, &b.look, &cell.matrix, run.first, run.end - run.first);
                 }
             }
         };
         let seen = |b: &Batch| if wanted(b) { self.sees(b) } else { Seen::Never };
-        runs(&cell.batches, cell.passes[pass as usize].clone(), seen, &mut flush);
+        let mask = self.lamps_in(cell, pass);
+        runs(&cell.batches, cell.passes[pass as usize].clone(), seen, |b| self.lamp_of(mask, b), &mut flush);
+        r.packed.lamp = crate::lamps::NONE;
     }
 }
 
@@ -1475,9 +1503,11 @@ impl Cell {
         for run in runs {
             let b = &self.batches[run.batch];
             if let Some(page) = self.pages.get(b.page as usize) {
+                r.packed.lamp = run.lamp;
                 r.draw_packed(page, &b.look, &self.matrix, run.first, run.end - run.first);
             }
         }
+        r.packed.lamp = crate::lamps::NONE;
     }
 }
 
@@ -1490,7 +1520,7 @@ fn by_cell(mut lookup: impl FnMut(u8) -> bool) -> impl FnMut(&Batch) -> bool {
 }
 
 /// Goes through `range` of a cell's batches and gives each run of indices to draw to `flush`.
-fn runs(batches: &[Batch], range: std::ops::Range<usize>, mut seen: impl FnMut(&Batch) -> Seen, flush: &mut dyn FnMut(Option<Run>)) {
+fn runs(batches: &[Batch], range: std::ops::Range<usize>, mut seen: impl FnMut(&Batch) -> Seen, lamp: impl Fn(&Batch) -> u8, flush: &mut dyn FnMut(Option<Run>)) {
     let mut run: Option<Run> = None;
     for i in range {
         let b = &batches[i];
@@ -1502,9 +1532,10 @@ fn runs(batches: &[Batch], range: std::ops::Range<usize>, mut seen: impl FnMut(&
             Seen::At(level) => {
                 let span = b.lods[level];
                 let end = span.first + span.count;
-                match run.as_mut().filter(|r| joins(r) && span.first == r.reach) {
+                let lamp = lamp(b);
+                match run.as_mut().filter(|r| joins(r) && span.first == r.reach && r.lamp == lamp) {
                     Some(r) => (r.level, r.end, r.reach) = (level, end, end),
-                    None => flush(run.replace(Run { batch: i, level, first: span.first, end, reach: end })),
+                    None => flush(run.replace(Run { batch: i, level, first: span.first, end, reach: end, lamp })),
                 }
             }
             Seen::Beside => {
@@ -1608,7 +1639,7 @@ mod streaming_tests {
 
     fn drawn(batches: &[Batch], seen: &[Seen]) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
-        runs(batches, 0..batches.len(), |b| seen[b.cell as usize], &mut |r| out.extend(r.map(|r| (r.first, r.end))));
+        runs(batches, 0..batches.len(), |b| seen[b.cell as usize], |_| crate::lamps::NONE, &mut |r| out.extend(r.map(|r| (r.first, r.end))));
         out
     }
 
@@ -1626,7 +1657,7 @@ mod streaming_tests {
         }
         let planes = frustum_planes(&Mat4::IDENTITY);
         let view = View::new(&Mat4::IDENTITY, &planes, Vec3::ZERO, [100.0; 3], [1.0; 4], 1.0);
-        let empty = Run { batch: 0, level: 0, first: 0, end: 0, reach: 0 };
+        let empty = Run { batch: 0, level: 0, first: 0, end: 0, reach: 0, lamp: crate::lamps::NONE };
         let key = |r: &Run| (r.batch, r.level, r.first, r.end, r.reach);
         for phase in [0u8, 1, 23, 255, 0] {
             let wanted = |id: u8| id.wrapping_add(phase) % 3 != 0;

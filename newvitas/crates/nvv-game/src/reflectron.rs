@@ -489,7 +489,7 @@ pub fn draw(r: &mut Renderer, ui: &mut Ui, machine: Option<&Reflectron>, c: &Cre
     }
     if m.confirm {
         let (q, yes, no) = question(ui, m.limit);
-        crate::menus::draw_message(ui, "", &q, &[&yes, &no], Some(usize::from(!m.yes)));
+        crate::menus::draw_message(ui, "", &q, &[&yes, &no], Some(usize::from(!m.yes)), None);
     }
     ui.draw(r);
 }

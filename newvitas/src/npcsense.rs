@@ -478,7 +478,7 @@ pub fn settle_round(
             if f.from != player {
                 continue;
             }
-            true
+            player_at.is_none_or(|at| crate::hitrules::still_flees(g, id, at, checks, log))
         } else if crate::hitrules::flees_now(cd, g, id, checks, log) {
             let Some(at) = player_at else { continue };
             g.start_flight(id, player, at);

@@ -474,6 +474,10 @@ pub struct ActorSet {
     /// V.A.T.S.'s highlight: the actor, the skeleton bone of the part picked, its strength
     /// (0 to 1, pulsing) and its colour (New Vegas's HUD amber).
     pub highlight: Option<(usize, Option<usize>, f32, [f32; 3])>,
+    /// The enemies a companion's Spotter perk marks while the player aims, and the glow's
+    /// strength now and colour.
+    pub spotted: std::collections::HashSet<usize>,
+    pub spot_glow: (f32, [f32; 3]),
     pub placed: Vec<Placed>,
     pub states: Vec<ActorState>,
     skeletons: HashMap<String, Option<Rc<SkelRt>>>,
@@ -499,6 +503,11 @@ pub struct ActorSet {
     pub attached_on: bool,
     /// A texture drawn on an actor instead of its own (the Pip-Boy's glass shows the menu).
     pub texture_override: HashMap<usize, glow::Texture>,
+    /// The face a script put on an actor's screen (SetSecuritronExpression): this texture
+    /// where its model draws one of `screen_faces`.
+    pub screen_face: HashMap<usize, usize>,
+    /// Every face a Securitron's screen can show (texture indices).
+    pub screen_faces: Vec<usize>,
     /// A clip laid over an actor's upper body and its time (the player aiming while walking).
     pub overlay: HashMap<usize, (String, f32)>,
     pub(crate) overlay_whole: HashSet<usize>,
@@ -733,6 +742,8 @@ impl ActorSet {
             hidden,
             opacity: HashMap::new(),
             highlight: None,
+            spotted: Default::default(),
+            spot_glow: (0.0, [0.0; 3]),
             states,
             skeletons: HashMap::new(),
             models: HashMap::new(),
@@ -746,6 +757,8 @@ impl ActorSet {
             attached: HashMap::new(),
             attached_on: false,
             texture_override: HashMap::new(),
+            screen_face: HashMap::new(),
+            screen_faces: Vec::new(),
             overlay: HashMap::new(),
             overlay_whole: HashSet::new(),
             idle_layer: HashMap::new(),
@@ -802,6 +815,8 @@ impl ActorSet {
             hidden: Default::default(),
             opacity: HashMap::new(),
             highlight: None,
+            spotted: Default::default(),
+            spot_glow: (0.0, [0.0; 3]),
             states: Vec::new(),
             skeletons: HashMap::new(),
             models: HashMap::new(),
@@ -815,6 +830,8 @@ impl ActorSet {
             attached: HashMap::new(),
             attached_on: false,
             texture_override: HashMap::new(),
+            screen_face: HashMap::new(),
+            screen_faces: Vec::new(),
             overlay: HashMap::new(),
             overlay_whole: HashSet::new(),
             idle_layer: HashMap::new(),
@@ -1884,7 +1901,7 @@ impl ActorSet {
         let mut drew_any = false;
         let lamps = match place {
             Place::Interior(cell) => self.lamps.remove(&cell).unwrap_or_default(),
-            _ => Vec::new(),
+            _ => r.lamps.clone(),
         };
         let room_light = light;
         mark(3, &mut t);
@@ -2067,13 +2084,14 @@ impl ActorSet {
                 drew_any = true;
             }
             let over = self.texture_override.get(&i).copied();
-            let highlight = self.highlight.filter(|h| h.0 == i);
+            let highlight = self.highlight.filter(|h| h.0 == i).or_else(|| self.spotted.contains(&i).then_some((i, Some(0), self.spot_glow.0, self.spot_glow.1)));
             let fade = 1.0 - self.opacity.get(&i).copied().unwrap_or(1.0);
+            let screen = self.screen_face.get(&i).map(|&to| (self.screen_faces.as_slice(), to));
             let look = |model: &ModelRt, tint: Option<[f32; 3]>| {
                 let glow = highlight.map(|(_, part, strength, colour)| {
                     (pack_part_mask(&model.palette, &sk.parents, part), [colour[0], colour[1], colour[2], strength])
                 });
-                SkinLook { tint, glow, fade, foliage: false }
+                SkinLook { tint, glow, fade, foliage: false, screen }
             };
             let face = self.face.get(&i).map(Vec::as_slice);
             let cuts = self.cut.get(&i);
@@ -2735,12 +2753,14 @@ unsafe fn shadow_model(r: &mut Renderer, sh: &crate::shadows::Shadows, m: &Model
 }
 
 #[derive(Default)]
-struct SkinLook {
+struct SkinLook<'a> {
     foliage: bool,
     tint: Option<[f32; 3]>,
     glow: Option<([f32; 4], [f32; 4])>,
     /// How see-through (1 - the script's actor alpha): 0 draws it as it is.
     fade: f32,
+    /// The faces of a Securitron's screen and the one drawn instead of them.
+    screen: Option<(&'a [usize], usize)>,
 }
 
 /// [`draw_model`] with the wearer's skins (body, hands: texture ids) on a worn model's skin
@@ -2907,7 +2927,7 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             2 => skins[1].or(skins[0]),
             _ => None,
         };
-        let tex = tex_override.unwrap_or_else(|| own.or(part.texture).map_or(r.textures.white(), |i| r.textures.get(i)));
+        let tex = tex_override.unwrap_or_else(|| own.or(part.texture).map(|t| look.screen.filter(|(from, _)| from.contains(&t)).map_or(t, |s| s.1)).map_or(r.textures.white(), |i| r.textures.get(i)));
         if given_tex != Some(tex) {
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             given_tex = Some(tex);

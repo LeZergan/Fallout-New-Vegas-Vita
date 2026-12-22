@@ -1757,6 +1757,30 @@ impl<'a> Cooker<'a> {
         Ok(n)
     }
 
+    /// The lamps outdoors, not baked into the ground they light (`world/lights.txt`:
+    /// `<world> <x> <y> <z> <radius> <r> <g> <b> <reference> <1 when it starts disabled>`):
+    /// `nvv_render::lamps` lights the nearest at run time. Returns how many.
+    pub fn cook_outdoor_lamps(&mut self) -> std::io::Result<usize> {
+        let mut text = String::new();
+        let mut n = 0;
+        let store = self.store;
+        for cell in store.cells.iter().filter(|c| c.world != 0) {
+            for p in store.load_scene_cell(cell)?.placements.iter().filter(|p| !p.deleted()) {
+                let Some(li) = store.get(p.base)?.and_then(|r| nvv_esm::typed::light(&r)) else { continue };
+                let radius = li.placed_radius(p.radius);
+                if !li.shines() || radius <= 0.0 || li.fade <= 0.0 {
+                    continue;
+                }
+                let [r, g, b] = [0, 1, 2].map(|i| li.color[i] as f32 * li.fade / 255.0);
+                text += &format!("{:08X} {:.0} {:.0} {:.0} {radius:.0} {r:.3} {g:.3} {b:.3} {:08X} {}\n", cell.world, p.pos[0], p.pos[1], p.pos[2], p.form_id, u8::from(p.initially_disabled()));
+                n += 1;
+            }
+        }
+        std::fs::create_dir_all(self.out.join("world"))?;
+        std::fs::write(self.out.join("world").join("lights.txt"), text)?;
+        Ok(n)
+    }
+
     /// Bakes interior `id` (its geometry with its lights baked in, `interiors/<id>.nvc`)
     /// and returns its entry for `interiors.txt`.
     pub fn bake_interior(&mut self, id: u32, cell: &nvv_esm::Cell, scene: &nvv_esm::SceneCell, stats: &mut InteriorStats) -> std::io::Result<nvv_cooked::interiors::Interior> {

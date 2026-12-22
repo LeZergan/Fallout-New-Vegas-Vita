@@ -18,8 +18,31 @@ pub const GEIGER: [&str; 3] = ["UIPipBoyRadiationA", "UIPipBoyRadiationB", "UIPi
 /// sting (MUSDeath, `fx\mus\mus_death.wav`, the SOUN the default objects' death music
 /// falls back to: NVForever default-objects.md, the DOBJ's file is not shipped); the hard
 /// landing of a damaging fall (Actor::Move @fnv 0x008a62b0); the heartbeats at low health
-/// (PlayerCharacter::DamageModActorValue @fnv 0x0093b7a0).
-pub const OWN: [&str; 20] = [
+/// (PlayerCharacter::DamageModActorValue @fnv 0x0093b7a0); the interface's own
+/// (`nvv_game::uisounds`, which cites who plays each).
+pub const OWN: [&str; 42] = [
+    "UIPopUpMessageGeneral",
+    "UIPopUpQuestNew",
+    "UIPopUpQuestComplete",
+    "UIQuestUpdate",
+    "UIKarmaUp",
+    "UIKarmaDown",
+    "UIPipBoyAccessUp",
+    "UIPipBoyAccessDown",
+    "UIPipBoyHumLP",
+    "UIPipBoyStatic",
+    "UIPipBoyMode",
+    "UIPipBoyTab",
+    "UIPipBoyScroll",
+    "UIPipBoyLightOn",
+    "UIPipBoyLightOff",
+    "UIItemTakeAll",
+    "UIPopUpMessageWindow",
+    "UIRadioSignalFound",
+    "UIHealthChemsWearOff",
+    "UIHealthChemsAddicted",
+    "UIRepGood",
+    "UIRepBad",
     "MUSDeath",
     "UIPopUpExperienceUp",
     "UILevelUpText",
@@ -72,6 +95,28 @@ pub fn cook(lo: &LoadOrder, out: &mut Out) -> String {
             }
         }
     }
+    let mut blasts: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+    // The explosions' two sounds (EXPL DATA bytes 16-19 and 32-35 [documented: xEdit]), for
+    // those a script, a trap or a perk sets off: a weapon's are cooked with it.
+    for (pi, recs) in lo.records.iter().enumerate() {
+        for r in recs.iter().filter(|r| &r.header.sig == b"EXPL") {
+            let Ok(subs) = r.subrecords() else { continue };
+            let Some(d) = subs.iter().find(|s| &s.sig == b"DATA" && s.data.len() >= 36) else { continue };
+            let own = lo.to_global(pi, r.header.form_id).map(|g| {
+                blasts.insert(g, Vec::new());
+                g
+            });
+            for at in [16, 32] {
+                let local = u32::from_le_bytes([d.data[at], d.data[at + 1], d.data[at + 2], d.data[at + 3]]);
+                if let Some(g) = lo.to_global(pi, local).filter(|&g| lo.winner(g).is_some_and(|(_, w)| &w.header.sig == b"SOUN")) {
+                    named.insert(g);
+                    if let Some(list) = own.and_then(|e| blasts.get_mut(&e)) {
+                        list.push(g);
+                    }
+                }
+            }
+        }
+    }
     // The Geiger counter's three bursts (NVForever radiation.md §5): played by New Vitas
     // itself while the player takes radiation, not by a script.
     for (pi, recs) in lo.records.iter().enumerate() {
@@ -94,6 +139,9 @@ pub fn cook(lo: &LoadOrder, out: &mut Out) -> String {
             Some(line) => text.push_str(&format!("{s:08X} {line}\n")),
             None => missing += 1,
         }
+    }
+    for (e, list) in blasts.iter().filter(|(_, l)| !l.is_empty()) {
+        text.push_str(&format!("blast {e:08X}{}\n", list.iter().map(|s| format!(" {s:08X}")).collect::<String>()));
     }
     let dir = out.dir.join("sound");
     std::fs::create_dir_all(&dir).expect("sound folder");
@@ -122,6 +170,9 @@ pub fn cook_items(lo: &LoadOrder, out: &mut Out) -> String {
     // The aid items' consume sounds: ALCH `ENIT` bytes 16-19 [documented: xEdit ALCH ENIT
     // `sound_consume`; NVForever nvf-play ui_sounds.rs `consume_sounds`].
     let mut consume: std::collections::BTreeMap<u32, u32> = Default::default();
+    // The doors' open sounds (DOOR SNAM), for the load doors, which have no swing to cook
+    // [NVForever nvf-play world_sounds.rs `door_open`].
+    let mut doors: std::collections::BTreeMap<u32, u32> = Default::default();
     for (pi, recs) in lo.records.iter().enumerate() {
         for r in recs {
             let sig = &r.header.sig;
@@ -131,6 +182,14 @@ pub fn cook_items(lo: &LoadOrder, out: &mut Out) -> String {
                 if let Some(i) = edid.and_then(|e| ITEM_GENERIC.iter().position(|g| g.eq_ignore_ascii_case(&e))) {
                     generic[i] = lo.to_global(pi, r.header.form_id);
                 }
+                continue;
+            }
+            if sig == b"DOOR" {
+                let (Ok(subs), Some(g)) = (r.subrecords(), lo.to_global(pi, r.header.form_id)) else { continue };
+                match subs.iter().find(|s| &s.sig == b"SNAM").and_then(|s| soun(pi, &s.data)) {
+                    Some(s) => doors.insert(g, s),
+                    None => doors.remove(&g),
+                };
                 continue;
             }
             if !ITEM_RECORDS.iter().any(|s| *s == sig) {
@@ -153,7 +212,7 @@ pub fn cook_items(lo: &LoadOrder, out: &mut Out) -> String {
             }
         }
     }
-    let named: BTreeSet<u32> = items.values().flat_map(|&(u, d)| [u, d]).chain(generic).flatten().chain(consume.values().copied()).collect();
+    let named: BTreeSet<u32> = items.values().flat_map(|&(u, d)| [u, d]).chain(generic).flatten().chain(consume.values().copied()).chain(doors.values().copied()).collect();
     let listing = out.vfs.list("sound\\");
     let mut cache: HashMap<u32, Option<String>> = HashMap::new();
     let mut text = String::new();
@@ -168,10 +227,13 @@ pub fn cook_items(lo: &LoadOrder, out: &mut Out) -> String {
     for (&item, &(u, d)) in &items {
         text.push_str(&format!("item {item:08X} {} {}\n", id(u), id(d)));
     }
+    for (&door, &s) in doors.iter().filter(|(_, s)| cooked.contains(s)) {
+        text.push_str(&format!("door {door:08X} {s:08X}\n"));
+    }
     text.push_str(&format!("generic {} {}\n", id(generic[0]), id(generic[1])));
     let eaten = consume.values().filter(|s| cooked.contains(s)).count();
     let dir = out.dir.join("sound");
     std::fs::create_dir_all(&dir).expect("sound folder");
     std::fs::write(dir.join("item_sounds.txt"), &text).expect("item_sounds.txt");
-    format!("item sounds: {} items name a sound, {} aid items a consume sound ({eaten} cooked), {} sounds, {} cooked; generic {}", items.len(), consume.len(), named.len(), cooked.len(), if generic.iter().all(Option::is_some) { "found" } else { "missing" })
+    format!("item sounds: {} items name a sound, {} aid items a consume sound ({eaten} cooked), {} doors an open sound, {} sounds, {} cooked; generic {}", items.len(), consume.len(), doors.len(), named.len(), cooked.len(), if generic.iter().all(Option::is_some) { "found" } else { "missing" })
 }

@@ -43,9 +43,12 @@ struct Given {
     alpha_ref: f32,
     tex_alpha: f32,
     uv_scale: f32,
-    /// Unlit, added to the picture, and its emittance source.
-    mood: (bool, bool, u16),
+    /// Unlit, added to the picture, its emittance source, and the lamp that lights it.
+    mood: (bool, bool, u16, u8),
 }
+
+/// The mood [`Renderer::begin_packed`] leaves the programs in.
+const FRAMES_OWN: (bool, bool, u16, u8) = (false, false, 0, crate::lamps::NONE);
 
 /// What is set while packed batches are drawn one after the other.
 #[derive(Clone, Copy)]
@@ -58,12 +61,20 @@ struct Set {
     blend: Option<bool>,
 }
 
-#[derive(Default)]
 pub(crate) struct State {
     given: [Option<Given>; 2],
     set: Option<Set>,
     /// The frame's.
     light: Lighting,
+    /// Which of [`Renderer::lamps`] lights what is drawn next ([`crate::lamps::NONE`]: the
+    /// frame's own point light).
+    pub(crate) lamp: u8,
+}
+
+impl Default for State {
+    fn default() -> State {
+        State { given: Default::default(), set: None, light: Default::default(), lamp: crate::lamps::NONE }
+    }
 }
 
 impl State {
@@ -141,7 +152,7 @@ impl Renderer {
             },
             tex_alpha: if look.layer { 0.0 } else { 1.0 },
             uv_scale: look.uv_scale,
-            mood: (look.unlit, look.alpha == Alpha::Add, look.emit),
+            mood: (look.unlit, look.alpha == Alpha::Add, look.emit, if look.unlit { crate::lamps::NONE } else { self.packed.lamp }),
         };
         let t_gl = std::time::Instant::now();
         let gl = &self.gl;
@@ -167,13 +178,23 @@ impl Renderer {
                 gl.uniform_1_f32(u.uv_scale.as_ref(), give.uv_scale);
             }
             // The last given, so the frame's own light where none was yet (`begin_packed`).
-            if had.map_or((false, false, 0), |g| g.mood) != give.mood {
-                let (light, (unlit, adds, _)) = (&self.packed.light, give.mood);
+            if had.map_or(FRAMES_OWN, |g| g.mood) != give.mood {
+                let (light, (unlit, adds, _, lamp)) = (&self.packed.light, give.mood);
                 let three = |at: &Option<glow::UniformLocation>, v: glam::Vec3| gl.uniform_3_f32(at.as_ref(), v.x, v.y, v.z);
                 let lit = |v: glam::Vec3, without: f32| if unlit { glam::Vec3::splat(without) } else { v };
                 three(&u.ambient, shines.filter(|_| unlit).unwrap_or(lit(light.ambient, 1.0)));
                 three(&u.sun_col, lit(light.sun_col, 0.0));
-                three(&u.point_col, lit(light.point_col, 0.0));
+                match self.lamps.get(lamp as usize) {
+                    Some(l) => {
+                        gl.uniform_4_f32(u.point.as_ref(), l.at.x, l.at.y, l.at.z, l.radius);
+                        three(&u.point_col, l.colour);
+                    }
+                    None => {
+                        let p = light.point;
+                        gl.uniform_4_f32(u.point.as_ref(), p[0], p[1], p[2], p[3]);
+                        three(&u.point_col, lit(light.point_col, 0.0));
+                    }
+                }
                 // What is added fades to nothing in the fog, and the picture under it has the
                 // grade's offset already.
                 three(&u.fog_col, if adds { glam::Vec3::ZERO } else { light.fog_col });
@@ -249,7 +270,7 @@ impl Renderer {
         self.packed.forget();
         self.packed.light = *light;
         for given in self.packed.given.iter_mut().flatten() {
-            given.mood = (false, false, 0);
+            given.mood = FRAMES_OWN;
         }
         for (program, u) in &self.packed_programs {
             unsafe { crate::set_frame(&self.gl, *program, u, viewproj, camera, light) };

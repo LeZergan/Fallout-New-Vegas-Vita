@@ -646,6 +646,11 @@ impl Character {
         let depth = surface.map_or(f32::NEG_INFINITY, |z| z - self.pos.z);
         let swim_here = if self.on_ground { depth >= WADE_DEPTH } else { self.swimming || depth >= SWIM_DEPTH };
         self.swimming = surface.is_some() && swim_here;
+        // Shallower than it floats (sinking back, or lifted by the bank), a jump leaves the
+        // water at twice the land jump's height; at its floating height it does nothing
+        // [NVForever fnv-phys character.rs `plan_sweeps`; physics.md §6.6, observed].
+        let leaps = self.swimming && jump && surface.is_some_and(|z| self.pos.z > z - FLOAT_DEPTH + 0.01);
+        self.swimming &= !leaps;
         if let Some(surface) = surface.filter(|_| self.swimming) {
             let to_float = surface - FLOAT_DEPTH - self.pos.z;
             self.vel = swim.velocity;
@@ -661,8 +666,8 @@ impl Character {
         } else {
             self.vel.x = want.x;
             self.vel.y = want.y;
-            if self.on_ground && jump {
-                self.vel.z = JUMP_SPEED;
+            if leaps || self.on_ground && jump {
+                self.vel.z = JUMP_SPEED * if leaps { std::f32::consts::SQRT_2 } else { 1.0 };
                 self.on_ground = false;
             }
             self.vel.z -= GRAVITY * dt;
@@ -957,6 +962,26 @@ mod tests {
         }
         assert!(c.swimming && c.eye().z > 120.0);
         assert!((c.pos.z - (120.0 - FLOAT_DEPTH)).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_swimmer_leaps_out_only_above_its_floating_height() {
+        let terrain = |_: f32, _: f32| Some(-400.0);
+        let water = |_: f32, _: f32| Some(120.0);
+        let highest = |start: f32| {
+            let mut w = CollisionWorld::new(Path::new("."), Space::Exterior(1));
+            w.cells.insert((0, 0), None);
+            let mut c = Character::new(Vec3::new(100.0, 100.0, start));
+            c.swimming = true;
+            (0..60).fold(f32::MIN, |top, i| {
+                c.step_with_water(&mut w, &[], &terrain, &water, Vec2::ZERO, i == 0, SwimInput::default(), 1.0 / 30.0);
+                top.max(c.pos.z)
+            })
+        };
+        let float = 120.0 - FLOAT_DEPTH;
+        assert!((highest(float) - float).abs() < 1.0);
+        let up = highest(float + 40.0) - (float + 40.0);
+        assert!((110.0..135.0).contains(&up), "{up}");
     }
 
     #[test]

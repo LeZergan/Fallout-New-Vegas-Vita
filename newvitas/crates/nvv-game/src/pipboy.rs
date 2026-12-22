@@ -454,6 +454,15 @@ pub struct InvRow {
     pub value: i32,
     /// Which units these are: a weapon's or apparel's condition and mods.
     pub lot: crate::barter::Lot,
+    /// A key: listed under the MISC page's Keyring.
+    pub key: bool,
+}
+
+impl InvRow {
+    /// A row that is no item: the Keyring's (opens it), "Back" (closes it).
+    fn folder(name: &str, count: i32) -> InvRow {
+        InvRow { tab: 3, id: 0, name: name.into(), count, equipped: false, weight: 0.0, value: 0, lot: Default::default(), key: false }
+    }
 }
 
 /// How the map shows a place the player has not been to: scripts and people mark places
@@ -548,6 +557,10 @@ pub struct PipBoy {
     /// NVForever's inventory, set by the caller each frame while open (empty without the
     /// game layer: the pages then show New Vitas's own counts).
     pub inv: Vec<InvRow>,
+    /// The Keyring's row and the one that leaves it, and whether it is open
+    /// (InventoryMenu::Select @fnv 0x00780140, its tiles 30 and 10; sKeyring).
+    folders: [InvRow; 2],
+    pub keyring_open: bool,
     /// NVForever's perks of the player and notes (name, text), set by the caller each frame
     /// while open.
     pub perks: Vec<String>,
@@ -624,7 +637,7 @@ impl PipBoy {
         }
         markers.sort_by(|a, b| a.name.cmp(&b.name));
         let found = vec![false; markers.len()];
-        PipBoy { open: false, list_text: 1.0, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), perks: Vec::new(), special_names: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, card: None, active_quest: None, shown: Vec::new(), targets: Vec::new(), custom: None, effects_from: 0, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, local_view: None, world_view: None, drawn_view: [None; 2], art: Art::default(), travel_ask: None, hits: Vec::new() }
+        PipBoy { open: false, list_text: 1.0, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), folders: [InvRow::folder("Keyring", 0), InvRow::folder("Back", 0)], keyring_open: false, perks: Vec::new(), special_names: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, card: None, active_quest: None, shown: Vec::new(), targets: Vec::new(), custom: None, effects_from: 0, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, local_view: None, world_view: None, drawn_view: [None; 2], art: Art::default(), travel_ask: None, hits: Vec::new() }
     }
 
     /// Marks the markers within [`DISCOVER`] of `pos` (horizontally) found; returns the
@@ -773,6 +786,7 @@ impl PipBoy {
         if self.tab != t {
             self.tab = t;
             self.sel = 0;
+            self.keyring_open = false;
         }
     }
 
@@ -792,6 +806,7 @@ impl PipBoy {
         if self.sub[i] != k {
             self.sub[i] = k.min(4);
             self.sel = 0;
+            self.keyring_open = false;
         }
     }
 
@@ -801,7 +816,31 @@ impl PipBoy {
         if t != Tab::Items {
             return Vec::new();
         }
-        self.inv.iter().filter(|r| r.tab == k).collect()
+        let keys = self.inv.iter().filter(|r| r.key);
+        if k == 3 && self.keyring_open {
+            return std::iter::once(&self.folders[1]).chain(keys).collect();
+        }
+        let ring = (k == 3 && self.folders[0].count > 0).then_some(&self.folders[0]);
+        ring.into_iter().chain(self.inv.iter().filter(|r| r.tab == k && !r.key)).collect()
+    }
+
+    /// The items the ITEMS pages list, and the words of the Keyring's row and "Back".
+    pub fn set_inventory(&mut self, inv: Vec<InvRow>, keyring: &str, back: &str) {
+        let keys = inv.iter().filter(|r| r.key).map(|r| r.count).sum();
+        self.folders = [InvRow::folder(keyring, keys), InvRow::folder(back, 0)];
+        self.keyring_open &= keys > 0;
+        self.inv = inv;
+    }
+
+    /// Opens the Keyring, or leaves it.
+    fn turn_keyring(&mut self) {
+        self.keyring_open = !self.keyring_open;
+        self.sel = 0;
+    }
+
+    /// How many the picked row holds, when it is item `id`'s.
+    pub fn selected_count(&self, id: u32) -> i32 {
+        self.selected_item().filter(|&i| i == id).and_then(|_| self.inv_rows().get(self.sel).map(|r| r.count)).unwrap_or(1)
     }
 
     /// Rows of the page's list (for picking).
@@ -902,7 +941,7 @@ impl PipBoy {
             return None;
         }
         let items = self.inv_rows();
-        items.get(self.sel.min(items.len().checked_sub(1)?)).map(|r| r.id)
+        items.get(self.sel.min(items.len().checked_sub(1)?)).map(|r| r.id).filter(|&id| id != 0)
     }
 
     fn rows(&self) -> usize {
@@ -928,7 +967,12 @@ impl PipBoy {
     /// What the picked row does.
     fn accept(&mut self) -> Action {
         if self.page().0 == Tab::Items && !self.inv.is_empty() {
-            return self.inv_rows().get(self.sel).map_or(Action::None, |r| Action::Item(r.id));
+            let id = self.inv_rows().get(self.sel).map(|r| r.id);
+            if id == Some(0) {
+                self.turn_keyring();
+                return Action::None;
+            }
+            return id.map_or(Action::None, Action::Item);
         }
         match self.page() {
             (Tab::Data, 1) => {
@@ -1012,7 +1056,7 @@ impl PipBoy {
             }
         }
         if self.page().0 == Tab::Items && self.repair.is_none() && self.mods.is_none() && !self.inv.is_empty() {
-            if let Some(r) = self.inv_rows().get(self.sel).copied() {
+            if let Some(r) = self.inv_rows().get(self.sel).copied().filter(|r| r.id != 0) {
                 if b.drop_item {
                     return Action::Drop(r.id);
                 }
@@ -1080,6 +1124,10 @@ impl PipBoy {
                     return Action::Repair(r.id);
                 }
             }
+        }
+        if b.close && self.keyring_open {
+            self.turn_keyring();
+            return Action::None;
         }
         if b.close {
             self.open = false;
@@ -1247,13 +1295,17 @@ impl PipBoy {
                         (None, None) => {
                             self.item_list(ui, &rows);
                             match &self.card {
+                                _ if it_id == 0 => {}
                                 Some(c) => self.item_card(ui, c),
                                 None => self.detail(ui, &fallback),
                             }
                             // The buttons down the page's right edge, the word before its key
                             // [documented: inventory_menu.xml, `IM_ButtonRect`].
                             let scale = HEAD * 0.72;
-                            let mut hints: Vec<(&str, &str, Option<Hit>)> = vec![("Drop", "/\\)", Some(Hit::Drop(it_id)))];
+                            let mut hints: Vec<(&str, &str, Option<Hit>)> = Vec::new();
+                            if it_id != 0 {
+                                hints.push(("Drop", "/\\)", Some(Hit::Drop(it_id))));
+                            }
                             if it_tab <= 1 && self.card.as_ref().is_some_and(|c| c.condition.is_some()) {
                                 hints.push(("Repair", "[])", None));
                             }
@@ -2643,11 +2695,32 @@ mod tests {
     }
 
     #[test]
+    fn keys_hang_on_the_keyring() {
+        let mut p = pip();
+        p.open = true;
+        p.set_tab(Tab::Items);
+        p.set_sub(3);
+        let row = |id: u32, key: bool| InvRow { tab: 3, id, name: "x".into(), count: 1, equipped: false, weight: 0.0, value: 0, lot: Default::default(), key };
+        let ids = |p: &PipBoy| p.inv_rows().iter().map(|r| r.id).collect::<Vec<_>>();
+        p.set_inventory(vec![row(0x10, false), row(0x20, true), row(0x30, true)], "Ring", "Back");
+        assert_eq!(ids(&p), [0, 0x10]);
+        assert_eq!((p.inv_rows()[0].name.as_str(), p.inv_rows()[0].count), ("Ring", 2));
+        assert_eq!(p.selected_item(), None);
+        assert_eq!(p.input(Buttons { drop_item: true, ..Default::default() }), Action::None, "the ring is not dropped");
+        assert_eq!(p.input(Buttons { accept: true, ..Default::default() }), Action::None);
+        assert_eq!(ids(&p), [0, 0x20, 0x30], "open: its keys");
+        assert_eq!(p.input(Buttons { close: true, ..Default::default() }), Action::None);
+        assert_eq!((ids(&p).len(), p.open), (2, true), "closed first, the Pip-Boy still up");
+        p.set_inventory(vec![row(0x10, false)], "Ring", "Back");
+        assert_eq!(ids(&p), [0x10], "no keys, no ring");
+    }
+
+    #[test]
     fn square_opens_the_repair_list_which_takes_the_buttons() {
         let mut p = pip();
         p.open = true;
         p.set_tab(Tab::Items);
-        let row = |tab: usize, id: u32| InvRow { tab, id, name: "x".into(), count: 1, equipped: false, weight: 1.0, value: 1, lot: Default::default() };
+        let row = |tab: usize, id: u32| InvRow { tab, id, name: "x".into(), count: 1, equipped: false, weight: 1.0, value: 1, lot: Default::default(), key: false };
         p.inv = vec![row(0, 0x10), row(2, 0x20)];
         assert_eq!(p.input(Buttons { square: true, ..Default::default() }), Action::Repair(0x10), "a weapon");
         p.set_sub(2);
@@ -2723,7 +2796,7 @@ mod tests {
         let mut p = pip();
         p.open = true;
         p.set_tab(Tab::Items);
-        let row = |tab: usize, id: u32| InvRow { tab, id, name: "Item".into(), count: 1, equipped: false, weight: 1.0, value: 1, lot: Default::default() };
+        let row = |tab: usize, id: u32| InvRow { tab, id, name: "Item".into(), count: 1, equipped: false, weight: 1.0, value: 1, lot: Default::default(), key: false };
         p.inv = vec![row(0, 0x10), row(3, 0x30)];
         assert_eq!(p.input(Buttons { drop_item: true, ..Default::default() }), Action::Drop(0x10));
         assert_eq!(p.input(Buttons { hotkey_bind: true, ..Default::default() }), Action::BindHotkey(0x10));

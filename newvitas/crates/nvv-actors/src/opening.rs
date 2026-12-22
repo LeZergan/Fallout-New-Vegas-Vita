@@ -191,6 +191,15 @@ pub fn cook(out: &mut Out, lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &fnv_wo
     }
     let slides = END_SLIDES.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| format!("textures\\{l}.dds"));
     let mut missing = 0;
+    // The Securitrons' screens: the face each model shows and those SetSecuritronExpression
+    // puts there (`<face>_<expression>.dds`); one that is not in the game is no loss.
+    for face in ["blacktron", "infantry_neutral", "infantry_alert", "police_neutral", "police_alert", "victor_neutral", "victor_alert",
+        "yesman_neutral", "yesman_alert", "mrhouse_neutral", "mrhouse_alert", "jane_neutral", "jane_alert", "marilyn_neutral", "marilyn_alert"] {
+        let t = format!("textures\\creatures\\securitron\\{face}.dds");
+        if let Some(name) = out.texture(&t) {
+            swaps += &format!("tex {t} {name}\n");
+        }
+    }
     for t in SWAP_TEXTURES.iter().map(|t| t.to_string()).chain(slides) {
         match out.texture(&t) {
             Some(name) => swaps += &format!("tex {t} {name}\n"),

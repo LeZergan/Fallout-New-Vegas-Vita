@@ -241,6 +241,7 @@ fn main() {
     if lamps {
         let n = cooker.cook_interior_lamps().expect("lamps");
         println!("lamps: {n} interior lights");
+        println!("lamps: {} outdoors", cooker.cook_outdoor_lamps().expect("outdoor lamps"));
     }
     if pools {
         let t = Instant::now();

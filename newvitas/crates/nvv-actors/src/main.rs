@@ -356,6 +356,11 @@ impl Out {
         (hit, chain)
     }
 
+    /// When a throw's clip lets go of what is thrown (its `Release` key).
+    fn release_key(&self, clip: &str) -> Option<f32> {
+        self.clip_keys.get(clip)?.1.iter().find(|(_, k)| k.lines().any(|s| s.trim().eq_ignore_ascii_case("release"))).map(|(t, _)| *t)
+    }
+
     fn spin_up_key(&self, clip: &str) -> Option<f32> {
         let (_, keys) = self.clip_keys.get(clip)?;
         let has_loop = keys.iter().any(|(_, k)| k.trim().eq_ignore_ascii_case("loop"));
@@ -1315,6 +1320,11 @@ const SOUND_TYPES: [(u32, &str); 3] = [(6, "attack"), (7, "hit"), (8, "death")];
 /// A creature's sounds of [`SOUND_TYPES`]: (type, SOUN) from its CSDT/CSDI pairs, or those of
 /// the creature its CSCR names (and so on, a few steps).
 fn creature_sounds(lo: &LoadOrder, base: u32) -> Vec<(u32, u32)> {
+    creature_sounds_of(lo, base, &SOUND_TYPES.map(|t| t.0))
+}
+
+/// A creature's sounds of the CSDT types `kinds`.
+pub(crate) fn creature_sounds_of(lo: &LoadOrder, base: u32, kinds: &[u32]) -> Vec<(u32, u32)> {
     let mut id = base;
     for _ in 0..4 {
         let Some((pi, rec)) = fnv_world::fields::winner(lo, id) else { break };
@@ -1339,7 +1349,7 @@ fn creature_sounds(lo: &LoadOrder, base: u32) -> Vec<(u32, u32)> {
                         eprintln!("CREA {id:08X} kind {k} -> {fnam:?}");
                     }
                     if let (Some(k), Some(f)) = (kind, u32_of(&s.data)) {
-                        if SOUND_TYPES.iter().any(|t| t.0 == k) {
+                        if kinds.contains(&k) {
                             if let Some(g) = fnv_world::fields::global(lo, pi, f) {
                                 out.push((k, g));
                             }
@@ -1903,7 +1913,7 @@ fn main() {
                         reload_sounds = weapon::cook_reload_sounds_fallback(&lo, &mut out, edid_str, &soun_edids, &listing);
                     }
                     // A thrown weapon with no shot sound of its own: its attack clip's.
-                    let thrown = w.anim_type.as_deref().is_some_and(|a| a.contains("Thrown") || a.contains("Grenade Throw"));
+                    let thrown = w.anim_type.as_deref().is_some_and(|a| fnv_sim::forms::THROWN_ANIM_TYPES.contains(&a));
                     if thrown && !t.lines().any(|l| l.starts_with("sound fire ")) {
                         let attack: Vec<&str> = clips_text.lines().filter_map(|l| l.strip_prefix("fp_attack ").or_else(|| l.strip_prefix("tp_attack "))).collect();
                         reload_sounds += &weapon::cook_throw_sound(&lo, &mut out, &attack, &soun_edids, &listing);
@@ -2041,7 +2051,7 @@ fn main() {
     if ambient_only {
         // The sound markers and the cells' background loops: `sound/ambient.txt`.
         let t = Instant::now();
-        println!("{} in {:.1} s", ambient::cook(&lo, &schema, &ix, &interiors, &worlds, &mut out), t.elapsed().as_secs_f32());
+        println!("{} in {:.1} s", ambient::cook(&lo, &schema, &ix, &interiors, &worlds, &resolver, &mut out), t.elapsed().as_secs_f32());
         return;
     }
     if objects_only {
@@ -2092,6 +2102,7 @@ fn main() {
         println!("{}", loot::cook_vendors(&lo, &ix, &out));
         println!("{}", loot::cook_activators(&lo, &schema, &ix, &forms, &interiors, &worlds, &out));
         println!("{}", loot::cook_triggers(&lo, &schema, &ix, &interiors, &worlds, &mut out));
+        println!("{}", loot::cook_walls(&lo, &schema, &ix, &interiors, &worlds, &mut out));
         let (furniture, summary) = loot::cook_furniture(&lo, &schema, &ix, &interiors, &worlds, &mut out.vfs, &out.schema);
         std::fs::write(out.dir.join(fmt::ACTOR_DIR).join("furniture.txt"), furniture).expect("furniture.txt");
         println!("{summary}");

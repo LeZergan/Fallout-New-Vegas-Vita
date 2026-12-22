@@ -95,6 +95,11 @@ impl GameLayer {
         out
     }
 
+    /// Whether the game has actor `r` dead.
+    pub fn ref_dead(&self, r: u32) -> bool {
+        matches!(self, GameLayer::Running(g, ..) if g.is_dead(fnv_sim::FormId(r)))
+    }
+
     /// The actors the game's scripts created that are in the world now (not deleted,
     /// enabled, not culled), where they are.
     pub fn created_actors(&mut self) -> Vec<Born> {

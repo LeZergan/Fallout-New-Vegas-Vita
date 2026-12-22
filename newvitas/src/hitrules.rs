@@ -192,6 +192,15 @@ pub fn part_info(cd: &CombatData, g: &Game, target: FormId, part: &str) -> PartI
     part_info_in(data, part)
 }
 
+/// The name of the part of `target`'s body whose condition is `condition`, from its body
+/// part data.
+pub fn limb_name(g: &Game, target: FormId, condition: u16) -> Option<String> {
+    let cd = crate::gamecombat::data()?;
+    let data = g.world.peek(target).and_then(|s| cd.body_map.get(&s.base.0)).and_then(|d| cd.forms.body_parts.get(&FormId(*d)))?;
+    let part = data.parts.iter().find(|p| p.actor_value.as_deref().and_then(fnv_game::combat::limb_condition) == Some(condition))?;
+    part.name.clone().filter(|n| !n.trim().is_empty())
+}
+
 /// What a blast that dealt `damage` does to each limb of `target`'s body part data
 /// [NVForever nvf-play combat.rs `blast_limb_hits`].
 pub fn blast_limbs_of(cd: &CombatData, g: &Game, target: FormId, damage: f64) -> Vec<fnv_game::combat::LimbHit> {
@@ -317,6 +326,8 @@ pub fn attacker(g: &mut Game, rules: &Rules, who: FormId, w: &WeaponStats, sneak
         arm_condition: damage::arm_condition(w, left, right),
         sneaking,
         in_vats,
+        // Companion Nerve [NVForever nvf-play combat.rs `companion_nerve`].
+        nerve: g.companion_nerve(who) as f32,
         ..d
     }
 }
@@ -384,7 +395,9 @@ pub fn wear_player_armor(forms: &CombatForms, g: &mut Game, points: f32, head: b
     }
     let health = forms.item_health(item);
     let Ok(inv) = g.world.inventory_mut(player) else { return };
-    fnv_combat::condition::wear_item(inv, item, points.max(0.0) as f32, health);
+    if let Some(wear) = fnv_combat::condition::wear_item(inv, item, points.max(0.0) as f32, health) {
+        crate::gamecombat::gear_note(g, &wear, false);
+    }
 }
 
 /// One weapon hit for [`weapon_hit`]: who, with what, on which part, and how.
@@ -458,9 +471,13 @@ pub fn weapon_hit(cd: &CombatData, g: &mut Game, h: &Hit, magic: &mut dyn FnMut(
     let (dt, dr) = target_armor(g, &cd.forms, t_id);
     let pi = part_info(cd, g, t_id, h.part);
     let input = HitInput { weapon: w, projectiles: h.projectiles.max(1), condition: item_condition(g, a_id, w_id), ammo_effects: &effects, part: HitPart { damage_mult: h.part_mult.max(0.0), head: pi.head }, power: 1.0 };
-    let tg = Target { dt, dr, unaware: h.unaware, ..Target::default() };
+    let resist = damage::resistance_of(w).and_then(fnv_game::functions::av_by_name).map_or(0.0, |code| g.actor_value_now(t_id, code) as f32);
+    let tg = Target { dt, dr, resist, nerve: g.companion_nerve(t_id) as f32, unaware: h.unaware, ..Target::default() };
     let d = damage::hit(&cd.rules, &cd.tuning, &input, &att, &tg, &ap, &tp, h.roll);
     let (dealt_scaled, blocked, staggered) = incoming_block_outcome(&cd.tuning, d.dealt * h.scale, h.blocking, h.from_front, h.is_power);
+    // The ammunition's Fatigue Mod (the bean bag's 250) [NVForever nvf-play combat.rs,
+    // docs/spec-notes/logic-fields.md §3].
+    let fatigue = damage::apply_effects(0.0, &effects, "Fatigue Mod").max(0.0);
     let limb = pi.condition.map(|code| fnv_game::combat::LimbHit { condition: code, health_percent: pi.health_percent, damage: d.limb_damage(w.limb_dmg_mult) as f64, points: false });
     let info = fnv_game::combat::HitInfo {
         attacker: Some(a_id),
@@ -470,6 +487,7 @@ pub fn weapon_hit(cd: &CombatData, g: &mut Game, h: &Hit, magic: &mut dyn FnMut(
         blocking: blocked,
         sneak_attack: h.sneak,
         base_weapon_damage: (d.base + d.crit_bonus) as f64,
+        fatigue_damage: fatigue as f64,
         limb,
         ..Default::default()
     };
@@ -479,6 +497,9 @@ pub fn weapon_hit(cd: &CombatData, g: &mut Game, h: &Hit, magic: &mut dyn FnMut(
         wear_player_armor(&cd.forms, g, points, pi.head);
     }
     let r = g.hit(t_id, dealt_scaled as f64, info);
+    if fatigue > 0.0 && !r.immune && !r.died {
+        g.damage_fatigue(t_id, fatigue as f64);
+    }
     // Words about armour that held, or did not.
     g.armour_lines(Some(a_id), t_id, d.raw as f64, d.dt as f64, d.dealt as f64, cd.tuning.dt_floor as f64);
     let grazed = d.dt > 0.5 && d.raw > 0.0 && d.dealt <= d.raw * (cd.tuning.dt_floor + 0.02);
@@ -615,8 +636,47 @@ pub fn natural_attack(g: &Game, r: u32, folder: Option<&str>, scale: f32, forwar
 
 /// Fighters' flee checks (NVForever engine `npc_combat`, `flee_check_in` and
 /// `confidence_mod`): when each checks next (game seconds) and its fight's confidence
-/// modifier.
-pub type FleeChecks = std::collections::HashMap<u32, (f64, f64)>;
+/// modifier; and its health as it reached its flee spot.
+pub type FleeChecks = std::collections::HashMap<u32, (f64, f64, Option<f64>)>;
+
+/// Whether `id`, fleeing the player and at its flee spot, still flees: attacked there, or
+/// cornered (the player seen within fCombatFleeBoostConfidenceTargetRadius), its confidence
+/// goes up a level for this fight; then, or once it has waited fCombatFleeWaitTime there, it
+/// checks again and may turn to fight [NVForever engine/nvforever/src/npc_combat.rs, "At its
+/// flee spot"; the original's flee procedure @fnv 0x0097cdb0].
+pub fn still_flees(g: &mut Game, id: FormId, at: [f32; 3], checks: &mut FleeChecks, log: &mut Vec<String>) -> bool {
+    let Some(arrived) = g.awareness.tactics.flights.get(&id).and_then(|f| f.arrived) else { return true };
+    let (health, _) = g.health_now_and_full(id);
+    let Some(feet) = g.world.peek(id).map(|s| s.pos) else { return true };
+    let away = (feet[0] - at[0]).hypot(feet[1] - at[1]);
+    let sees = g.detection.get(id, FormId::PLAYER_REF).is_some_and(|d| d.band == fnv_game::detection::Band::Detected && d.seen);
+    let gs = g.group_settings();
+    let now = g.time;
+    let entry = checks.entry(id.0).or_insert((now, 0.0, None));
+    let hurt = health < *entry.2.get_or_insert(health) - 0.5;
+    let cornered = sees && away <= gs.flee_boost_radius;
+    if !hurt && !cornered && now - arrived < gs.flee_wait {
+        return true;
+    }
+    entry.2 = Some(health);
+    let modifier = entry.1;
+    if hurt || cornered {
+        g.boost_confidence(id);
+    }
+    let check = g.flee_check(id, modifier);
+    if !check.flees {
+        g.end_flight(id);
+        let why = if hurt { "hurt" } else if cornered { "cornered" } else { "waited" };
+        log.push(format!("NPCs: {} turns to fight again ({why} at its flee spot; confidence rating now {})", g.data.name(id), check.rating));
+        return false;
+    }
+    if hurt || cornered {
+        g.start_flight(id, FormId::PLAYER_REF, at);
+    } else if let Some(f) = g.awareness.tactics.flights.get_mut(&id) {
+        f.arrived = Some(now);
+    }
+    true
+}
 
 /// Seconds between two blows at attack speed 1 (NVForever engine `npc_combat::STRIKE_SECONDS`).
 const STRIKE_SECONDS: f64 = 1.2;
@@ -670,7 +730,7 @@ pub fn flees_now(cd: Option<&CombatData>, g: &mut Game, id: FormId, checks: &mut
             let threshold = g.confidence_threshold(id);
             let (lo, hi) = g.confidence_modifier_range();
             let modifier = if threshold > 0.0 { lo + (hi - lo) * unit_of(id.0, 1) } else { 0.0 };
-            let e = (now + update * unit_of(id.0, 2), modifier);
+            let e = (now + update * unit_of(id.0, 2), modifier, None);
             checks.insert(id.0, e);
             e
         }
@@ -678,7 +738,7 @@ pub fn flees_now(cd: Option<&CombatData>, g: &mut Game, id: FormId, checks: &mut
     if now < entry.0 {
         return false;
     }
-    checks.insert(id.0, (now + update * unit_of(id.0, now.to_bits()), entry.1));
+    checks.insert(id.0, (now + update * unit_of(id.0, now.to_bits()), entry.1, None));
     let (health, full) = g.health_now_and_full(id);
     if health >= full {
         return false;

@@ -183,6 +183,30 @@ pub struct SpecialMove {
 /// is the counter [NVForever COUNTER_WINDOW, design: "quick counter-attack after Block"].
 pub const COUNTER_WINDOW: f32 = 1.0;
 
+/// The picture of the corner's lines on worn gear (emotion 2, sad).
+pub const GEAR_ICON: &str = r"Interface\Icons\Message Icons\glow_message_vaultboy_sad.dds";
+
+/// The player's gear says so as its condition falls under a quarter, and the weapon as it
+/// breaks (Actor::DamageEquipment @fnv 0x00891360, fallout/ai/actor.cpp).
+pub fn gear_note(g: &mut fnv_game::Game, wear: &fnv_combat::condition::Wear, weapon: bool) {
+    use crate::gamewords::word;
+    let mut lines = Vec::new();
+    if wear.before >= 0.25 && wear.after < 0.25 {
+        lines.push(if weapon { word(g, "sWeaponLowCond", "Your weapon is in very poor condition.") } else { word(g, "sArmorLowCond", "Your armor is in very poor condition.") });
+    }
+    if weapon && wear.broke {
+        lines.push(word(g, "sWeaponBreak", "Your weapon has broken."));
+    }
+    for text in lines {
+        g.emit(fnv_game::trace::EventKind::NoteShown { text, icon: Some(GEAR_ICON.into()), seconds: 4.0 });
+    }
+}
+
+/// Whether `weapon` is fired with the Energy Weapons skill.
+fn energy(cd: &CombatData, weapon: u32) -> bool {
+    cd.forms.weapons.get(&FormId(weapon)).and_then(|w| w.skill.as_deref()).is_some_and(|s| s.eq_ignore_ascii_case("Energy Weapons") || s.eq_ignore_ascii_case("EnergyWeapons"))
+}
+
 impl GameLayer {
     /// The player fired `weapon` (loaded with `loaded`, spending ammo when `spent_ammo`):
     /// its OnFire script runs, any spent casing / drained cell rolls (`ammo.consumed`), and
@@ -216,6 +240,7 @@ impl GameLayer {
         let health = w.health.max(0);
         let inv = g.world.inventory_mut(FormId::PLAYER_REF).ok()?;
         let wear = fnv_combat::condition::wear_item(inv, id, points.max(0.0) as f32, health)?;
+        gear_note(g, &wear, true);
         Some((wear.after, wear.broke))
     }
 
@@ -387,6 +412,23 @@ impl GameLayer {
         if rate.is_finite() && rate > 0.0 { rate.clamp(0.25, 4.0) } else { 1.0 }
     }
 
+    /// How much faster the player draws and holsters `weapon` (`EQUIP_SPEED` perks, Quick
+    /// Draw) [NVForever nvf-play combat.rs; perk-entry-points.md §10].
+    pub fn player_equip_rate(&mut self, weapon: u32) -> f32 {
+        let GameLayer::Running(g, ..) = self else { return 1.0 };
+        let (rate, _) = g.entry_point_with(FormId::PLAYER_REF, fnv_game::perks::EQUIP_SPEED, &[Some(FormId(weapon))], 1.0);
+        let rate = rate as f32;
+        if rate.is_finite() && rate > 0.0 { rate.clamp(0.25, 4.0) } else { 1.0 }
+    }
+
+    /// Explosion radius `radius` as `by`'s perks make it (`ADJUST_EXPLOSION_RADIUS`: Splash
+    /// Damage) for its `weapon`'s blast [NVForever nvf-play combat.rs; perk-entry-points.md §8].
+    pub fn blast_radius(&mut self, by: u32, weapon: u32, radius: f32) -> f32 {
+        let GameLayer::Running(g, ..) = self else { return radius };
+        let (r, _) = g.entry_point_with(FormId(by), fnv_game::perks::ADJUST_EXPLOSION_RADIUS, &[Some(FormId(weapon))], radius as f64);
+        (r as f32).max(0.0)
+    }
+
     /// The player's attack speed multiplier from `MODIFY_ATTACK_SPEED` perks (`Fast Shot`, `Slayer`, etc.).
     pub fn player_attack_rate(&mut self, weapon: u32) -> f32 {
         let GameLayer::Running(g, ..) = self else { return 1.0 };
@@ -464,6 +506,9 @@ impl GameLayer {
         if d.view.critical && !d.immune {
             crit_magic(g, cd.forms.weapons.get(&FormId(weapon))?, FormId(attacker_ref), FormId(target), d.view.died);
         }
+        if d.view.died {
+            self.meltdown(attacker_ref, weapon, target, energy(cd, weapon));
+        }
         Some((d.view, d.blocked, d.staggered))
     }
 
@@ -513,7 +558,8 @@ impl GameLayer {
         let mut out = Vec::new();
         for &(r, _) in near {
             let id = FormId(r);
-            if g.is_dead(id) {
+            // One a script holds in place (SetRestrained) fights no more [NVForever fnv-game awareness.rs].
+            if g.is_dead(id) || g.extra.get(&id).is_some_and(|e| e.restrained) {
                 continue;
             }
             let fights = g.awareness.actors.get(&id).is_some_and(|w| w.state.in_combat() && w.targets.contains_key(&FormId::PLAYER_REF));
@@ -937,6 +983,9 @@ impl GameLayer {
             }
         }
         let grazed = b.dt > 0.5 && b.modified > 0.0 && b.dealt <= b.modified * (cd.tuning.dt_floor + 0.02);
+        if r.died {
+            self.meltdown(attacker_ref, weapon, target, energy(cd, weapon));
+        }
         Some(HitResultView { dealt: r.dealt as f32, critical: false, sneak: false, health: r.health as f32, max: r.max_health as f32, died: r.died, xp: r.xp as f32, dt: b.dt, dr: b.dr, crippled: r.crippled, grazed })
     }
 
@@ -954,6 +1003,13 @@ impl GameLayer {
     /// weapon-scopes.md §5].
     pub fn player_psp(&mut self, weapon: u32, moving: bool, running: bool, sneaking: bool, airborne: bool) -> Option<f32> {
         self.player_spreads(weapon, true, moving, running, sneaking, airborne, 0.0, None).map(|s| s.0)
+    }
+
+    /// What the player's perks make of a throw's speed (Heave Ho!; entry point 59).
+    pub fn throw_perks(&mut self, weapon: u32) -> f32 {
+        let GameLayer::Running(g, ..) = self else { return 1.0 };
+        let (m, _) = g.entry_point_with(FormId::PLAYER_REF, fnv_game::perks::MODIFY_THROWING_VELOCITY, &[Some(FormId(weapon))], 1.0);
+        if m.is_finite() && m > 0.0 { m as f32 } else { 1.0 }
     }
 
     /// (PSp, the cone) of [`Self::player_spread`].
@@ -1092,7 +1148,9 @@ impl GameLayer {
         let GameLayer::Running(g, ..) = self else { return PlayerMobility::default() };
         let p = FormId::PLAYER_REF;
         let overencumbered = g.world.encumbrance(p).is_ok_and(|e| e.over);
-        let move_mult = (g.move_speed_mult(p) * g.leg_speed_mult(p)).clamp(0.25, 3.0) as f32;
+        // The Modify Run Speed perks (Travel Light) [NVForever nvf-play combat.rs].
+        let run = g.entry_point(p, fnv_game::perks::MODIFY_RUN_SPEED, 1.0).0.clamp(0.1, 5.0);
+        let move_mult = (g.move_speed_mult(p) * g.leg_speed_mult(p) * run).clamp(0.25, 3.0) as f32;
         let left_arm_crippled = g.is_crippled(p, fnv_game::combat::LEFT_ARM);
         let right_arm_crippled = g.is_crippled(p, fnv_game::combat::RIGHT_ARM);
         let head_crippled = g.is_crippled(p, fnv_game::combat::HEAD);
@@ -1113,6 +1171,14 @@ impl GameLayer {
         let p = FormId::PLAYER_REF;
         if g.player.fast_travel.travel_disabled {
             return Some(said(g, "sNoFastTravelScriptBlock", "Fast travel is currently unavailable from this location."));
+        }
+        // Losing health: an effect at work that takes it (PlayerCharacter::CanFastTravel
+        // @fnv 0x0093d660).
+        let hurting = g.effects.iter().any(|e| {
+            e.target == p && !e.inactive && e.change.is_some_and(|c| c.code == fnv_game::combat::HEALTH && c.kind == fnv_game::aid::ChangeKind::PerSecond && c.amount < 0.0 && !c.suspended)
+        });
+        if hurting {
+            return Some(said(g, "sFastTravelNoTravelHealthDamage", "You cannot fast travel while taking health damage."));
         }
         let cell = g.world.peek(p).and_then(|s| s.cell);
         if !g.tweaks.unsafe_fast_travel {

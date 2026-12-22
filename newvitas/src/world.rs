@@ -11,6 +11,7 @@
 //! Prefers cooked cells (`ux0:data/newvitas/cooked`, made on the PC by `nvv-cook`): no NIF
 //! decoding and a few draws per cell. Falls back to decoding the game's files on the Vita.
 
+use nvv_game::hud::Face;
 use crate::config::{self, MIB};
 use crate::sys;
 use glam::{Mat4, Vec3};
@@ -549,6 +550,11 @@ pub struct World {
     /// The interiors' lamps (`interiors/lights.txt`, `nvv-cook --lights`): by cell, (where,
     /// radius, brightest channel 0-1).
     lamps: HashMap<u32, Vec<(Vec3, f32, f32)>>,
+    /// The worldspaces' lamps (`world/lights.txt`), and seconds until the nearest are picked.
+    outdoor_lamps: HashMap<u32, Vec<nvv_render::lamps::Outdoor>>,
+    outdoor_lamps_in: f32,
+    /// The invisible walls (`world/walls.txt`).
+    unseen_walls: nvv_game::unseen::Walls,
     /// The player's shots that struck a loose object this frame (object, the shot's way,
     /// where): `World::shoot_loose`, from `World::hit_reactions`.
     loose_shots: Vec<(usize, Vec3, Vec3)>,
@@ -558,7 +564,8 @@ pub struct World {
     /// Explosions scripts set off, waiting for the next flights' step (explosion, where,
     /// who set it off), and what scripts asked for that New Vitas does not show yet (by
     /// kind, logged as it grows).
-    script_blasts: Vec<(u32, Vec3, u32)>,
+    /// Explosion, where, who set it off, and with which weapon (0 none).
+    script_blasts: Vec<(u32, Vec3, u32, u32)>,
     unseen: std::collections::BTreeMap<&'static str, usize>,
     unseen_told: usize,
     /// The face of whoever says a line, moving with its voice (`gamelips`).
@@ -713,12 +720,24 @@ pub struct World {
     /// burnt when thrown (the projectile starts that old).
     cook: Option<f32>,
     throw_cooked: Option<f32>,
+    /// What is thrown or laid still in the hand: the weapon and the seconds to its clip's
+    /// `Release` key.
+    throwing: Option<(u32, f32)>,
+    /// The seat a script's Activate puts the player on.
+    seat_asked: Option<usize>,
+    /// The last held weapon the game itself had equipped.
+    held_known: u32,
+    /// Seconds since the last throw began, and whether it lays a mine.
+    throw_began: Option<(f32, bool)>,
+    /// How long R was held for the throw, seconds: its strength.
+    throw_hold: f32,
     /// R was down last frame (a thrown weapon's fresh press).
     throw_r_was: bool,
     vats_damage: Option<f32>,
     /// The HUD's corner notices (NVForever's: quests, objectives, items, XP, reputation),
     /// each with its seconds left.
-    notices: std::collections::VecDeque<(String, f32)>,
+    /// each with its time left and the sound it comes up with (0 none, or played) and its picture.
+    notices: std::collections::VecDeque<(String, f32, u32, Face)>,
     achievement_notices: std::collections::VecDeque<AchievementToast>,
     /// A menu NVForever has open (a script's message box, a tutorial), with the button
     /// picked.
@@ -776,6 +795,19 @@ pub struct World {
     /// The game's active quests taken so far (`GameLayer::forced_quest`).
     quest_forced: u64,
     mag_saved: Option<u32>,
+    /// The reputations' titles as last shown, and seconds of play since the last fight.
+    standings: crate::gamecrime::Standings,
+    quiet: f32,
+    /// Those fighting the player when they went through a load door, on their way after
+    /// them (`World::chase_through`).
+    chasers: Vec<Chaser>,
+    /// When the Securitrons' screens were last looked over.
+    screens_at: f32,
+    /// When the Spotter perk's marks were last worked out (`spotter_frame`).
+    spotter_at: f32,
+    /// The Pip-Boy's "How many?" on dropping a stack: the item, which units, how many of
+    /// how many (InventoryMenu::Select @fnv 0x00780140, its tile 7).
+    drop_ask: Option<(u32, Option<(crate::gamebarter::Lot, bool)>, i32, i32)>,
     map_check: std::time::Instant,
     /// The player knocked down.
     player_down: Option<PlayerDown>,
@@ -1049,6 +1081,12 @@ pub struct World {
     xp_meter: nvv_game::xpmeter::Meter,
     /// The heartbeat at low health.
     heartbeat: nvv_game::heartbeat::Heartbeat,
+    /// What the Pip-Boy showed when its sounds were last looked at, and its hum's loop.
+    pipboy_heard: nvv_game::uisounds::Shown,
+    pipboy_hum: Option<u32>,
+    /// The radio stations heard so far (None: not looked yet), and the time to the next look.
+    radio_known: Option<std::collections::BTreeSet<usize>>,
+    radio_look: f32,
     was_overencumbered: bool,
     concussion_in: f32,
     concussion_pulse: f32,
@@ -1937,6 +1975,13 @@ pub fn load() -> Option<World> {
         dev_combo_was: false,
         dev_god: false,
         dev_later: Vec::new(),
+        outdoor_lamps: nvv_render::lamps::read_outdoor(&std::fs::read_to_string(Path::new(config::cooked_dir()).join("world").join("lights.txt")).unwrap_or_default()),
+        outdoor_lamps_in: 0.0,
+        unseen_walls: {
+            let w = nvv_game::unseen::Walls::read(&std::fs::read_to_string(Path::new(config::cooked_dir()).join("world").join("walls.txt")).unwrap_or_default());
+            crate::info!("Invisible walls: {}", w.len());
+            w
+        },
         lamps: {
             let mut m: HashMap<u32, Vec<(Vec3, f32, f32)>> = HashMap::new();
             for l in std::fs::read_to_string(Path::new(config::cooked_dir()).join("interiors").join("lights.txt")).unwrap_or_default().lines() {
@@ -2059,6 +2104,11 @@ pub fn load() -> Option<World> {
         pending_equip: None,
         cook: None,
         throw_cooked: None,
+        throwing: None,
+        throw_began: None,
+        held_known: 0,
+        seat_asked: None,
+        throw_hold: 0.0,
         throw_r_was: false,
         vats_damage: None,
         notices: Default::default(),
@@ -2104,6 +2154,12 @@ pub fn load() -> Option<World> {
         quest_marks: Vec::new(),
         quest_forced: 0,
         mag_saved: None,
+        standings: Default::default(),
+        quiet: f32::INFINITY,
+        chasers: Vec::new(),
+        screens_at: 0.0,
+        spotter_at: 0.0,
+        drop_ask: None,
         map_check: std::time::Instant::now(),
         player_down: None,
         view_last: (Vec3::ZERO, Vec3::X),
@@ -2366,6 +2422,10 @@ pub fn load() -> Option<World> {
         limb_flash: Default::default(),
         xp_meter: Default::default(),
         heartbeat: Default::default(),
+        pipboy_heard: None,
+        pipboy_hum: None,
+        radio_known: None,
+        radio_look: 0.0,
         was_overencumbered: false,
         concussion_in: 16.0,
         concussion_pulse: 0.0,
@@ -2568,6 +2628,7 @@ impl World {
             if self.game.running() {
                 self.gun.reload_rate = self.game.player_reload_rate(id);
                 self.gun.attack_rate = self.game.player_attack_rate(id);
+                self.gun.equip_rate = self.game.player_equip_rate(id);
                 if let Some(cond) = self.hud_condition {
                     self.gun.condition = cond;
                     self.gun.broken = cond <= 0.0001;
@@ -2665,6 +2726,10 @@ impl World {
             self.ready_button.swallow();
         }
         let paused = self.hotkey_wheel.is_some() || self.wheel.is_some() || self.casino.is_some() || self.caravan.is_some() || self.repair_svc.is_some() || self.act_menu.is_some() || self.wait.is_some() || self.pause.is_some() || self.barter.is_some() || self.looting.is_some() || self.craft.is_some() || self.term.is_some() || self.pipboy.open || self.rig.as_ref().is_some_and(|r| r.visible()) || self.vats.mode == nvv_game::vats::Mode::Aiming || self.picking.is_some() || self.level_up.is_some() || self.nv_menu.is_some() || self.game.script_answer_pending() || self.chargen.is_some() || self.race_menu.is_some();
+        self.pipboy_sounds();
+        if !restoring_sim {
+            self.radio_found(dt);
+        }
         let paused = paused || restoring_sim;
         self.in_menu = paused || crate::ime::dialog_up();
         // R held in a menu (the Pip-Boy's next tab, a page turn) does not fire: the trigger
@@ -2890,12 +2955,15 @@ impl World {
         let mut detonators = Vec::new();
         for (x, at, by) in self.game.take_explosions(&mut self.unseen, &mut fires, &mut dismembers, &mut detonators) {
             crate::info!("Script explosion {x:08X} at ({:.0}, {:.0}, {:.0}){}", at[0], at[1], at[2], by.map_or(String::new(), |b| format!(" set off by {b:08X}")));
-            self.script_blasts.push((x, Vec3::from(at), by.unwrap_or(0)));
+            self.script_blasts.push((x, Vec3::from(at), by.unwrap_or(0), 0));
+        }
+        for (x, at, by, weapon) in self.game.take_meltdowns() {
+            self.script_blasts.push((x, Vec3::from(at), by, weapon));
         }
         // Explosives the player planted in pockets, going off where their victims stand.
         for (x, at, line) in self.game.planted_blasts() {
             crate::info!("{line}");
-            self.script_blasts.push((x, Vec3::from(at) + Vec3::Z * 60.0, 0x14));
+            self.script_blasts.push((x, Vec3::from(at) + Vec3::Z * 60.0, 0x14, 0));
         }
         for (from, weapon, muzzle) in fires {
             self.script_fire(from, weapon, muzzle);
@@ -2919,7 +2987,7 @@ impl World {
             self.appearance_changed(actor, reset);
         }
         for line in self.game.take_note_notices() {
-            self.notices.push_back((line, NOTICE_TIME));
+            self.notices.push_back((line, NOTICE_TIME, 0, Face::Neutral));
         }
         for l in self.game.take_world_news() {
             crate::info!("{l}");
@@ -2986,14 +3054,22 @@ impl World {
                 crate::info!("Script sound {soun:08X}{}{}", at.map_or(String::new(), |p| format!(" at ({:.0}, {:.0}, {:.0})", p[0], p[1], p[2])), if played { "" } else { ": not cooked (nvv-actors --soun)" });
             }
         }
-        for n in self.game.take_notices() {
+        self.carry_out();
+        self.talk_when_awake();
+        for (n, mut sound, face) in self.game.take_notices() {
             crate::info!("Notice: {n}");
             // One the same as the last waiting is left out; at most 64 wait [NVForever
             // corner-messages.md §5].
             if self.notices.back().is_some_and(|b| b.0 == n) || self.notices.len() >= 64 {
                 continue;
             }
-            self.notices.push_back((n, NOTICE_TIME));
+            // Karma's sounds at once, the others as their line comes up
+            // (PlayerCharacter::RewardKarma @fnv 0x0094fd30; HUDMainMenu).
+            if matches!(sound, nvv_game::uisounds::KARMA_UP | nvv_game::uisounds::KARMA_DOWN) {
+                self.ui_sound(sound);
+                sound = 0;
+            }
+            self.notices.push_back((n, NOTICE_TIME, sound, face));
         }
         for notice in self.game.take_achievement_notices() {
             self.achievement_notices.push_back(AchievementToast {
@@ -3012,9 +3088,11 @@ impl World {
                 self.achievement_notices.pop_front();
             }
         } else if !hud_hidden {
-            if let Some(n) = self.notices.front_mut() {
+            let sound = self.notices.front_mut().map_or(0, |n| {
                 n.1 -= real_dt;
-            }
+                std::mem::take(&mut n.2)
+            });
+            self.ui_sound(sound);
         }
         if self.notices.front().is_some_and(|n| n.1 <= 0.0) {
             self.notices.pop_front();
@@ -3142,7 +3220,8 @@ impl World {
             let mob = self.game.player_mobility();
             if mob.overencumbered && !self.was_overencumbered && self.opening_wait.is_none() {
                 crate::info!("Encumbrance: over-encumbered (walk only, no jump/fast travel)");
-                self.notices.push_back(("You are over-encumbered and cannot run!".to_string(), NOTICE_TIME));
+                let line = self.game.said("sOverEncumbered", "You are over-encumbered and cannot run!");
+                self.notices.push_back((line, NOTICE_TIME, 0, Face::Sad));
             }
             self.was_overencumbered = mob.overencumbered;
             self.limb_flash.read(mob.limbs);
@@ -3434,6 +3513,16 @@ impl World {
             if let Some(a) = self.actors.as_ref() {
                 self.objects.walls(&mut a.borrow_mut(), self.body.pos, &mut walls);
             }
+            // The invisible walls stop the player only: they go again before shots and looks
+            // are tried against `walls`.
+            let seen_walls = walls.len();
+            let middle = self.body.pos + Vec3::Z * nvv_phys::HEIGHT * 0.5;
+            for w in self.unseen_walls.near(self.here(), middle) {
+                let shown = if self.game.running() { self.game.ref_shown(w.reference) } else { None };
+                if shown.unwrap_or(!w.disabled) {
+                    nvv_phys::box_triangles(w.centre, w.axes, &mut walls);
+                }
+            }
             walk_mark!(1);
             let scene = &self.scene;
             let before = self.body.pos;
@@ -3491,6 +3580,7 @@ impl World {
             }
             self.step_fall(before, forward);
             self.loose_solids = solids;
+            walls.truncate(seen_walls);
             self.loose_walls = walls;
             // A guard: fallen far below where the player came in (through a gap in an
             // interior's collision), back to the door.
@@ -3634,6 +3724,7 @@ impl World {
             // key the player carries opens it at once).
             let c = self.loot.containers[k].clone();
             match self.game.lock_opening(c.id) {
+                _ if self.by_script(c.id) => {}
                 Ok(Some((level, pins))) => {
                     self.start_lockpick(Pick::Container(k), level, pins);
                 }
@@ -3675,7 +3766,10 @@ impl World {
         self.note("doors", t_doors);
         if let (Some(i), true) = (self.npc, cross) {
             let t_talk = crate::now_us();
-            self.start_talk(i);
+            let r = self.actors.as_ref().map(|a| a.borrow().placed[i].form_id);
+            if !r.is_some_and(|r| self.by_script(r)) {
+                self.start_talk(i);
+            }
             self.note("talk.start", t_talk);
         }
         // The debug jump between map markers: only while flying (on foot there is fast travel,
@@ -3917,6 +4011,17 @@ impl World {
         // With the game running each station's next line is the game's pick as the last one
         // ends: the news follows the story (2026-12-02).
         let running = self.game.running();
+        // The radios standing about: on, enabled and whole (radio.md §4).
+        if running {
+            let was = self.radio.placed_heard();
+            let forward = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
+            let layer = &self.game;
+            self.radio.listen(place, self.eye, forward, |r| layer.receiver_plays(r.reference, r.starts_on, r.disabled));
+            let now = self.radio.placed_heard();
+            if was != now {
+                crate::info!("Radio: the radio heard in the world is {}", now.map_or("none".to_string(), |r| format!("{r:08X}")));
+            }
+        }
         let game = &mut self.game;
         let mut next = |station: u32, after: Option<u32>| {
             let (info, song, said) = game.radio_live_next(station, after)?;
@@ -4293,6 +4398,7 @@ impl World {
         let t_shadow = crate::now_us();
         self.cast_shadows(&viewproj, cam, &light, None, dt);
         self.note("shadow", t_shadow);
+        self.pick_outdoor_lamps(dt);
         let t_draw = crate::now_us();
         match &self.scene {
             Loaded::Streamed(w, lod) => draw_world(
@@ -4321,7 +4427,8 @@ impl World {
         // The player's body, effects, gun and V.A.T.S. overlay, each its own part of the frame
         // (late-frame lines and the stats line); "body" stays their sum, recorded only.
         let t_body = crate::now_us();
-        self.draw_body(&viewproj, cam, &light, dt);
+        let lit = nvv_render::lamps::lit(&light, &self.renderer.lamps, self.eye);
+        self.draw_body(&viewproj, cam, &lit, dt);
         let t_fx = crate::now_us();
         self.note_span("body.player", t_body, t_fx);
         self.placed_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, cam, &light);
@@ -4545,6 +4652,89 @@ impl World {
         }
     }
 
+    /// Whoever is fighting the player as they go through a load door comes after them: the
+    /// search checks the door the target left by (`CombatProcedureSearch`, its `pSearchDoor`,
+    /// decomp src/fallout/ai/combat/combatproceduresearch.cpp; the group's reservations,
+    /// combatgroup.cpp @fnv 0x0098c780). [observed: a Fiend was in the saloon 1.7 s after the
+    /// player and went on fighting, NVForever npc-behaviour-compare.md §17.1.] It arrives when
+    /// it has run the way to the door; one still on its way after `fCombatTargetLostRemoveTime`
+    /// (30 s) has lost the player [design: the run itself is not drawn, that place is left].
+    fn chase_through(&mut self, d: &nvv_cooked::interiors::Door) {
+        const LOST: f32 = 30.0;
+        // Back where they come from: they are met there.
+        self.chasers.retain(|c| c.from != d.to);
+        let Some(actors) = self.actors.as_ref() else { return };
+        let Some(cell) = self.game.player_cell() else { return };
+        let a = actors.borrow();
+        for (&r, &i) in &self.ai_index {
+            if !self.combat.chases_player(r) || self.combat.fixed.contains(&r) || self.chasers.iter().any(|c| c.r == r) {
+                continue;
+            }
+            let (Some(p), Some(s)) = (a.placed.get(i), a.states.get(i)) else { continue };
+            if p.place != d.at || s.dead || s.fall > 0.0 || a.hidden.contains(&i) {
+                continue;
+            }
+            let Some(speed) = a.run_speed(i).filter(|v| *v > 1.0) else { continue };
+            let way = self.gai.as_ref().and_then(|g| g.way_between((d.at, s.pos.to_array()), (d.at, d.pos)).ok()).map(|(points, _)| {
+                let mut at = s.pos;
+                points.iter().map(|q| { let q = Vec3::from(*q); let l = at.distance(q); at = q; l }).sum::<f32>()
+            });
+            let after = way.unwrap_or(0.0).max(s.pos.distance(Vec3::from(d.pos))) / speed;
+            if after > LOST {
+                continue;
+            }
+            crate::info!("{} comes after the player through the door, there in {after:.1} s", p.name);
+            self.chasers.push(Chaser { r, from: d.at, to: d.to, cell, pos: Vec3::from(d.dest_pos), rot: d.dest_rot_z, left: after });
+        }
+    }
+
+    /// Load door `door`, standing at `at`, is gone through: its open sound there, or, for the
+    /// player's own (None), at the listener [NVForever nvf-play world_sounds.rs `DoorPassed`].
+    fn load_door_sound(&mut self, door: u32, at: Option<Vec3>) {
+        let Some(s) = self.game.ref_base(door).and_then(|b| self.sound.door_open(b)) else { return };
+        let (ear, fwd) = self.view_ray();
+        self.sound.scripted(s, at, ear, fwd);
+    }
+
+    /// Those who came after the player through a door step out of it, one at a time and not
+    /// into the player, and fight on.
+    fn chasers_arrive(&mut self, dt: f32, paused: bool) {
+        if self.chasers.is_empty() || self.trip || self.travel_loading.is_some() || !self.game.running() {
+            return;
+        }
+        let dt = if paused { 0.0 } else { dt };
+        for c in &mut self.chasers {
+            c.left -= dt;
+        }
+        let feet = self.body.pos;
+        let here = self.here();
+        let Some(k) = self.chasers.iter().position(|c| c.left <= 0.0 && (c.to != here || c.left < -2.0 || feet.distance(c.pos) > 60.0)) else { return };
+        let c = self.chasers.remove(k);
+        let Some(&i) = self.ai_index.get(&c.r) else { return };
+        let Some(actors) = self.actors.as_ref() else { return };
+        {
+            let mut a = actors.borrow_mut();
+            if a.placed[i].place != c.from || a.states[i].dead || !self.combat.chases_player(c.r) {
+                crate::info!("{} gave up the chase before the door", a.placed[i].name);
+                return;
+            }
+            a.placed[i].place = c.to;
+            a.states[i].pos = c.pos;
+            a.states[i].rot_z = c.rot;
+            crate::info!("{} is through the door after the player, at ({:.0}, {:.0}, {:.0})", a.placed[i].name, c.pos.x, c.pos.y, c.pos.z);
+        }
+        if let (Some(gai), Some(g)) = (self.gai.as_mut(), self.game.game_mut()) {
+            let _ = g.set_actor_place(fnv_sim::FormId(c.r), Some(fnv_sim::FormId(c.cell)), c.pos.to_array(), c.rot);
+            gai.rejoin(g, c.r, c.to, c.pos.to_array());
+        }
+        // The next steps a moment after it.
+        for o in &mut self.chasers {
+            o.left = o.left.max(0.7);
+        }
+        self.actors_here = None;
+        self.nearby.age = NEAR_ACTORS_EVERY;
+    }
+
     /// Actors a script put somewhere else (MoveTo, MoveToMarkerWithFade, a door a script
     /// opened for them) are drawn there and walk on from there: `Game::teleported`, which
     /// nothing read, so whoever was not walking with the AI at that moment stayed drawn at
@@ -4731,7 +4921,7 @@ impl World {
             }
             if let (Some((x, y)), Some(ui)) = (fresh_touch, self.ui.as_ref()) {
                 let (q, yes, no) = menu::question(ui, m.limit);
-                answer = nvv_game::menus::message_touch(ui, "", &q, &[&yes, &no], x, y).map(|k| k == 0).or(answer);
+                answer = nvv_game::menus::message_touch(ui, "", &q, &[&yes, &no], false, x, y).map(|k| k == 0).or(answer);
             }
             self.last_touch = touch;
             match answer {
@@ -5551,7 +5741,18 @@ impl World {
             }
             crate::info!("Spawns: {} actor bases the game's scripts create are cooked as templates", self.spawn_templates.len());
         }
-        let born = self.game.created_actors();
+        let mut born = self.game.created_actors();
+        if born.len() > MAX_BORN {
+            // Too many to draw: those here, alive and near keep their places (the Dam's waves
+            // leave corpses all over, and a trooper past the cap never fought nor fell).
+            let (here, feet) = (self.here(), self.body.pos);
+            let far = |b: &crate::gamespawns::Born| (b.place != here, self.game.ref_dead(b.r), (Vec3::from(b.pos) - feet).length_squared());
+            born.sort_by_cached_key(|b| {
+                let (away, dead, d) = far(b);
+                (away, dead, d as u64)
+            });
+            born.truncate(MAX_BORN);
+        }
         if born.is_empty() && self.spawn_slots.is_empty() {
             return;
         }
@@ -5648,6 +5849,7 @@ impl World {
                 self.everyone.insert(b.r);
             }
             self.sound.alias_creature(b.r, b.base);
+            self.ambient.alias_creature(b.r, b.base);
             // As the game has it with the player: a friend stays peaceful, a foe fights.
             if self.game.would_attack_player(b.r) {
                 self.combat.peaceful.remove(&b.r);
@@ -6106,12 +6308,72 @@ impl World {
             crate::info!("Doors that open in place: {}", doors.len());
             self.activators.extend(doors);
         }
+        self.tell_player_body(dt);
         let Some(actors) = self.actors.as_ref() else { return };
         let place = self.here();
+        // Who chases somebody opens the door its way goes through.
+        let shut: Vec<(u32, Vec3)> = self.objects.leaves().filter(|l| !l.2).map(|l| (l.0, l.1)).collect();
+        if !shut.is_empty() {
+            let a = actors.borrow();
+            let steps: Vec<(Vec3, Vec3)> = self.combat.next_steps()
+                .filter(|(i, _)| a.states.get(*i).is_some_and(|s| !s.dead) && a.placed[*i].place == place && self.combat.fighting(a.placed[*i].form_id))
+                .map(|(i, to)| (a.states[i].pos, to)).collect();
+            drop(a);
+            for (r, at) in shut {
+                if steps.iter().any(|(from, to)| door_in_way(*from, *to, at)) {
+                    self.game.actor_opens(r);
+                }
+            }
+        }
         let (ear, fwd) = self.view_ray();
         for l in self.objects.frame(&mut self.game, place, dt, &mut actors.borrow_mut(), &mut self.sound, ear, fwd) {
             crate::info!("{l}");
         }
+        if let Some(gai) = self.gai.as_mut() {
+            gai.leaves.clear();
+            gai.leaves.extend(self.objects.leaves().map(|(r, _, open)| (r, open)));
+        }
+    }
+
+    /// Tell the rules what the player's body does this frame.
+    fn tell_player_body(&mut self, dt: f32) {
+        use fnv_game::anim_state::{self, AnimAction, AnimState, MoveDir};
+        use nvv_game::weapon::HandsPose;
+        let key = |k| self.gun.def.clips.get(k).and_then(|t: &String| t.parse::<f32>().ok()).filter(|t| t.is_finite() && *t > 0.0);
+        let len = self.player_body.as_ref().map_or(0.5, |b| b.attack_duration());
+        if let Some((t, _)) = self.throw_began.as_mut() {
+            *t += dt;
+        }
+        let action = if let Some((t, _)) = self.throw_began.filter(|_| self.gun.def.thrown) {
+            let release = key("fp_attack_release").or_else(|| key("tp_attack_hit")).unwrap_or(0.0);
+            anim_state::throw_action(t, release, None, len, dt)
+        } else if let Some((_, t)) = self.swing {
+            anim_state::swing_action(t, key("tp_attack_hit").unwrap_or(0.0), f32::MAX)
+        } else {
+            match self.gun.hands(len) {
+                HandsPose::Held => None,
+                HandsPose::Equipping(_) => Some(AnimAction::Equip),
+                HandsPose::Unequipping(_) if self.gun.changing() => Some(AnimAction::Unequip),
+                HandsPose::Unequipping(_) => None,
+                HandsPose::Shot(t) => anim_state::shot_action(t, 0.0, len, dt, self.gun.automatic && self.gun.was_trigger_down()),
+                HandsPose::ReloadOpen(_) => Some(AnimAction::ReloadOpen),
+                HandsPose::Reloading(_) => Some(AnimAction::Reload),
+            }
+        };
+        let (forward, right) = self.stick_move;
+        let moving = if self.combat.dead_for.is_some() { MoveDir::None } else { MoveDir::of(right, forward, 0.01) };
+        let thrown = self.throw_began.filter(|(t, _)| *t < anim_state::THROW_ACTION_SECONDS);
+        if thrown.is_none() {
+            self.throw_began = None;
+        }
+        self.game.tell_player_body(AnimState {
+            action,
+            moving,
+            iron_sights: self.aim > 0.5 && !self.holstered,
+            throwing: thrown.is_some(),
+            mine: thrown.is_some_and(|(_, mine)| mine),
+            ..Default::default()
+        });
     }
 
     /// The face of whoever says a line now (`crate::gamelips`), by the voice's time.
@@ -6167,6 +6429,7 @@ impl World {
             }
         }
         self.follow_teammates();
+        self.chasers_arrive(dt, paused);
         self.follow_script_moves();
         ai_mark(0, &mut ai_t);
         let Some(actors) = self.actors.as_ref() else { return };
@@ -6198,6 +6461,7 @@ impl World {
             let count = if first { n } else { STATUS_BATCH.min(n) };
             let feet = self.body.pos;
             let (mut shown, mut gone, mut died) = (Vec::new(), Vec::new(), Vec::new());
+            let mut enabled: Vec<usize> = Vec::new();
             let mut raised: Vec<(usize, String)> = Vec::new();
             let mut turned: Vec<(usize, u32)> = Vec::new();
             let mut lying = 0;
@@ -6212,6 +6476,7 @@ impl World {
                 let was = !a.hidden.contains(&i);
                 if present && !was {
                     a.hidden.remove(&i);
+                    enabled.push(i);
                     shown.push(a.placed[i].name.clone());
                 } else if !present && was {
                     a.hidden.insert(i);
@@ -6329,7 +6594,7 @@ impl World {
                     if j >= a.placed.len() || a.states[j].dead || a.placed[j].place != here {
                         continue;
                     }
-                    if a.hidden.contains(&j) || g.ai_off(id) || g.is_dead(t) { continue; }
+                    if a.hidden.contains(&j) || g.ai_off(id) || g.is_dead(t) || g.extra.get(&id).is_some_and(|e| e.restrained) { continue; }
                     // fallout/ai/combatcontroller.cpp UpdateCurrentWeapon @fnv
                     // 0x0097f390: use the committed switch, else the active weapon.
                     // world.peek() misses equipment on unmodified references.
@@ -6429,6 +6694,20 @@ impl World {
             }
             if !shown.is_empty() || !gone.is_empty() {
                 crate::info!("NPCs: {} enabled by the game {:?}, {} disabled {:?}", shown.len(), shown.iter().take(6).collect::<Vec<_>>(), gone.len(), gone.iter().take(6).collect::<Vec<_>>());
+            }
+            // Enabled while the player is here: the AI moves it from now on. It took none that
+            // came after the area was entered, so the Strip's police and the Dam's fighters a
+            // script enables stood where they were placed, and no Dialogue package ran.
+            if let (Some(gai), Some(g)) = (self.gai.as_mut(), self.game.game_mut()) {
+                for i in enabled {
+                    let (id, place, at, dead) = {
+                        let a = actors.borrow();
+                        (a.placed[i].form_id, a.placed[i].place, a.states[i].pos, a.states[i].dead)
+                    };
+                    if !dead && gai.loaded_holds(place, at.to_array()) && gai.add_actor(g, id) {
+                        crate::info!("NPC AI: {id:08X} walks (enabled by the game)");
+                    }
+                }
             }
             for (i, name) in raised {
                 let id = actors.borrow().placed[i].form_id;
@@ -6564,7 +6843,7 @@ impl World {
                         // Actor::EvaluatePackage @fnv 0x008a6ce0, fallout/ai/actor.cpp.
                         // Guards and followers also run packages. Actual fighting
                         // temporarily takes over movement in the walker loop below.
-                        let ok = (a.placed[i].place == here || behind) && !a.states[i].dead && !a.hidden.contains(&i);
+                        let ok = (a.placed[i].place == here || behind) && !a.states[i].dead; // (`GameAi::enter` leaves out the disabled)
                         ok.then_some((a.placed[i].form_id, pos, behind))
                     })
                     .collect()
@@ -6597,6 +6876,7 @@ impl World {
         // The player stands in a walker's way as the walker in the player's
         // (`World::actor_push`): one walking into the player stays at its edge, sliding round.
         let mut npc_sounds: Vec<(String, Vec3)> = Vec::new();
+        let mut passed_doors: Vec<(Place, Vec3, Place, Vec3)> = Vec::new();
         self.npc_tick = self.npc_tick.wrapping_add(1);
         for r in walkers {
             let Some(&i) = self.ai_index.get(&r) else { continue };
@@ -6616,6 +6896,7 @@ impl World {
             // it is now in.
             if let Some(p) = gai.place_of(r).filter(|p| *p != a.placed[i].place) {
                 crate::info!("{} goes through a door into {:?} at ({:.0}, {:.0}, {:.0})", a.placed[i].name, p, feet[0], feet[1], feet[2]);
+                passed_doors.push((a.placed[i].place, a.states[i].pos, p, Vec3::from(feet)));
                 a.placed[i].place = p;
                 a.states[i].pos = Vec3::from(feet);
                 self.actors_here = None;
@@ -6907,6 +7188,20 @@ impl World {
             gai.held.remove(&a.placed[i].form_id);
         }
         drop(a);
+        // The load doors walkers used, on the side the player is.
+        for (from, was, to, now) in passed_doors {
+            let here = self.here();
+            let (side, at) = if from == here { (to, was) } else { (from, now) };
+            if from != here && to != here {
+                continue;
+            }
+            let near = self.interiors.as_ref().and_then(|d| {
+                d.doors.iter().filter(|d| d.at == here && d.to == side).map(|d| (d.form_id, Vec3::from(d.pos))).min_by(|a, b| a.1.distance(at).total_cmp(&b.1.distance(at)))
+            });
+            if let Some((door, pos)) = near {
+                self.load_door_sound(door, Some(pos));
+            }
+        }
         // The furniture clips' sounds, where the body is.
         for (name, at) in npc_sounds {
             if let Some(id) = self.game.form_by_edid(&name) {
@@ -7030,6 +7325,7 @@ impl World {
         }
         let held = self.gun.def.id;
         if held != nvv_game::weapon::FISTS_ID && self.game.is_equipped(held) {
+            self.held_known = held;
             return;
         }
         match self.carried.iter().map(|c| c.0).find(|&id| id != held && id != nvv_game::weapon::FISTS_ID && self.game.is_equipped(id)) {
@@ -7040,7 +7336,9 @@ impl World {
             // Another weapon the script gave and equipped at once is not in the list of the
             // carried yet: the hand waits for it. Empty now, it would take it off again.
             None if self.game.holds_weapon() => {}
-            None if held != nvv_game::weapon::FISTS_ID && self.game.item_count(held) > 0 => {
+            // One the game had and has no more (a casino's guards took it, a script's
+            // RemoveAllItems) leaves the hand too.
+            None if held != nvv_game::weapon::FISTS_ID && self.throwing.is_none() && (self.game.item_count(held) > 0 || self.held_known == held) => {
                 crate::info!("Weapon: a script unequipped {held:08X}: fists");
                 self.equip_now(nvv_game::weapon::FISTS_ID);
             }
@@ -7080,7 +7378,7 @@ impl World {
         self.ammo_sel.insert(self.gun.def.id, next);
         let name = crate::gamecombat::ammo_name(next).unwrap_or_else(|| format!("{next:08X}"));
         crate::info!("Ammo Swap: {} now fires {name}", self.gun.def.name);
-        self.notices.push_back((name, NOTICE_TIME));
+        self.notices.push_back((name, NOTICE_TIME, 0, Face::Neutral));
         // PlayerCharacter::AmmoSwapHelper @fnv 0x009462c0 and ReloadLoop
         // @fnv 0x0095d450, fallout/ai/playercharacter.cpp. The new stack
         // starts empty. Mark it as the same weapon so equip cannot fill it.
@@ -7120,7 +7418,7 @@ impl World {
                 self.ammo_seen = (id, 0);
             }
         }
-        if self.gun.def.thrown && self.game.running() && self.ammo_seen.0 == id && self.game.item_count(id) <= 0 && self.gun.mag == 0 {
+        if self.throwing.is_none() && self.gun.def.thrown && self.game.running() && self.ammo_seen.0 == id && self.game.item_count(id) <= 0 && self.gun.mag == 0 {
             // The last one thrown: another carried weapon comes to hand.
             crate::info!("No more {}", self.gun.def.name);
             self.toast = Some(("No ammunition left".to_string(), 2.0));
@@ -7132,6 +7430,10 @@ impl World {
             return;
         }
         if !self.game.running() || ids.is_empty() || self.game.item_count(id) <= 0 {
+            // The last one still leaving the hand: counted out once it has (above).
+            if self.throwing.is_some() && self.ammo_seen.0 == id {
+                return;
+            }
             self.ammo_seen = (u32::MAX, 0);
             return;
         }
@@ -7176,6 +7478,18 @@ impl World {
         };
         let hud_up = self.walking && !self.pipboy.open && self.live.is_none() && self.talk.is_none() && self.level_up.is_none() && self.nv_menu.is_none() && self.chargen.is_none() && self.combat.dead_for.is_none();
         let heard = self.xp_meter.step(&now, dt, hud_up);
+        // A reputation's new title, two seconds after the last fight
+        // [NVForever after_combat.rs `AFTER_COMBAT_DELAY`].
+        if self.combat.engaged > 0 {
+            self.quiet = 0.0;
+        } else if hud_up {
+            self.quiet += dt;
+        }
+        if let Some(good) = self.game.standings_changed(&mut self.standings, hud_up && self.quiet >= 2.0) {
+            if let Some(s) = self.game.form_by_edid(if good { "UIRepGood" } else { "UIRepBad" }) {
+                self.sound.scripted(s, None, self.eye, Vec3::X);
+            }
+        }
         if heard.gain {
             crate::info!("XP meter: {:.0} XP, level {}, {:.0}% to {}", now.xp, now.level, now.fraction() * 100.0, now.level + 1);
             self.sound.scripted(GAIN_SOUND, None, self.eye, Vec3::X);
@@ -7277,6 +7591,88 @@ impl World {
     /// merchant's wares or the player's), UP/DOWN the ware, CROSS buys or sells one, CIRCLE
     /// ends it. Returns the buttons left.
     /// Opens the container menu on `container` (a container or a body).
+    /// The player's activation of `r` goes to its script, when that has an OnActivate block:
+    /// what it opens comes back through [`Self::carry_out`]. Containers, bodies, people,
+    /// terminals and furniture went past their scripts before (El Dorado's reactor terminal,
+    /// the way to two endings, did nothing).
+    fn by_script(&mut self, r: u32) -> bool {
+        if !self.game.script_takes(r) {
+            return false;
+        }
+        let done = self.game.activate_ref(r);
+        crate::info!("Activated {} ({r:08X}): its script takes it: {}", self.game.ref_name(r), done.unwrap_or_else(|e| e));
+        true
+    }
+
+    fn open_terminal(&mut self, id: u32, name: &str) {
+        match self.game.term_open(id, name) {
+            Ok(s) => {
+                crate::info!("Terminal: {name} open");
+                self.term = Some(s);
+            }
+            Err(e) => {
+                crate::info!("Terminal: {name}: {e}");
+                self.toast = Some((e, 3.0));
+            }
+        }
+    }
+
+    /// Opens what the player's activations ask for (`gamelayer::Open`), unless something is
+    /// open already: a hand activation without a script opened it itself.
+    fn carry_out(&mut self) {
+        use crate::gamelayer::Open;
+        for o in self.game.take_opens() {
+            if self.live.is_some() || self.looting.is_some() || self.term.is_some() || self.picking.is_some() || self.barter.is_some() || self.wait.is_some() || self.wheel.is_some() || self.game.talking() {
+                continue;
+            }
+            crate::info!("Activation opens {o:08X?}");
+            match o {
+                Open::Talk(r) => match self.ai_index.get(&r).copied() {
+                    Some(i) => self.start_talk(i),
+                    // A talking activator: its box comes up by itself once it runs.
+                    None => {
+                        if let Err(e) = self.game.talk_start(r) {
+                            crate::info!("Dialogue: none with {r:08X} ({e})");
+                        }
+                    }
+                },
+                Open::Container(r) => {
+                    let name = self.game.ref_name(r);
+                    self.open_loot(r, &name);
+                }
+                Open::Terminal(r) => {
+                    let name = self.game.ref_name(r);
+                    self.open_terminal(r, &name);
+                }
+                Open::Furniture(r) if self.seated.is_none() => self.seat_asked = self.seats.iter().position(|s| s.0 == r),
+                Open::Furniture(_) => {}
+                Open::Lock(r) => match self.game.lock_opening(r) {
+                    Ok(Some((level, pins))) => {
+                        let what = match self.loot.containers.iter().position(|c| c.id == r) {
+                            Some(k) => Pick::Container(k),
+                            None => Pick::Ref(r, self.game.ref_name(r)),
+                        };
+                        self.start_lockpick(what, level, pins);
+                    }
+                    Ok(None) => {}
+                    Err(why) => self.toast = Some((why, 2.5)),
+                },
+            }
+        }
+    }
+
+    /// The sleeper the player spoke to is up: the talk starts (`GameLayer::woke_to_talk`).
+    fn talk_when_awake(&mut self) {
+        if self.live.is_some() || self.looting.is_some() || self.term.is_some() || self.picking.is_some() || self.barter.is_some() || self.wait.is_some() || self.wheel.is_some() || self.pipboy.open || self.game.talking() {
+            return;
+        }
+        let Some(r) = self.game.woke_to_talk() else { return };
+        crate::info!("Dialogue: {r:08X} is up from its bed: the talk starts");
+        if let Some(i) = self.ai_index.get(&r).copied() {
+            self.start_talk(i);
+        }
+    }
+
     fn open_loot(&mut self, container: u32, name: &str) {
         crate::info!("Container menu: {name} ({container:08X})");
         self.sound.player("menu_ok", 1, 0.6);
@@ -7290,6 +7686,18 @@ impl World {
     fn loot_frame(&mut self, pressed: u32, touch: Option<(f32, f32)>) -> u32 {
         use nvv_game::menus::ItemTouch;
         let Some(mut s) = self.looting.take() else { return pressed };
+        // The quantity prompt takes every key while it is up.
+        if let Some((row, mut amount, most)) = s.quantity.take() {
+            match self.how_many(pressed, touch, &mut amount, most) {
+                Some(true) => self.loot_row(s, &row, amount),
+                Some(false) => self.looting = Some(s),
+                None => {
+                    s.quantity = Some((row, amount, most));
+                    self.looting = Some(s);
+                }
+            }
+            return 0;
+        }
         let close = |w: &mut Self, s: crate::gameloot::LootSession| {
             if !s.moved.is_empty() {
                 let what: Vec<String> = s.moved.iter().map(|(n, k)| if *k > 1 { format!("{n} ({k})") } else { n.clone() }).collect();
@@ -7367,31 +7775,6 @@ impl World {
         }
         s.sel = s.sel.min(n - 1);
         let me = 0x14;
-        if s.steal && (pressed & SCE_CTRL_CROSS != 0 || touch_cross) {
-            // A pickpocket try: taken (or placed) at its chance, else caught and the menu
-            // closes [NVForever pickpocket.md].
-            if let Some(r) = rows.get(s.sel).cloned() {
-                let roll = self.roll();
-                match self.game.steal(s.container, (r.id, r.lot), r.count, s.side == 0, roll) {
-                    crate::gamesteal::Steal::Done(k) => {
-                        s.msg = format!("{}{} {}", r.name, if k > 1 { format!(" ({k})") } else { String::new() }, if s.side == 0 { "{added}" } else { "{removed}" });
-                        s.moved.push((r.name.clone(), if s.side == 0 { k } else { -k }));
-                        self.mobility_in = 0.0;
-                        self.sound.player("menu_ok", 1, 0.5);
-                    }
-                    crate::gamesteal::Steal::Caught(line) => {
-                        crate::info!("Pickpocket: {line} ({})", r.name);
-                        self.sound.player("menu_cancel", 1, 0.7);
-                        self.notices.push_back((line, NOTICE_TIME));
-                        close(self, s);
-                        return 0;
-                    }
-                    crate::gamesteal::Steal::Failed => s.msg = format!("{} cannot be moved", r.name),
-                }
-            }
-            self.looting = Some(s);
-            return 0;
-        }
         if s.steal && (pressed & SCE_CTRL_SQUARE != 0 || touch_square) {
             self.looting = Some(s);
             return 0;
@@ -7399,40 +7782,106 @@ impl World {
         if pressed & SCE_CTRL_SQUARE != 0 || touch_square {
             // Take All: everything, and the menu closes [NVForever barter-menu.md §8].
             let mut got = 0;
-            let mut first = None;
             for r in &v.container {
                 let k = self.game.loot_move(s.container, me, (r.id, r.lot), r.count);
                 if k > 0 {
                     got += 1;
-                    first = first.or(Some(r.id));
                     s.moved.push((r.name.clone(), k));
                 }
             }
-            // The first item's pick-up sound [NVForever world_sounds.rs: an item taken
-            // from an open container plays its pick-up sound at the listener].
-            if got > 0 && !first.is_some_and(|id| self.sound.item(id, true, None, self.eye, Vec3::X)) {
-                self.sound.player("menu_ok", 1, 0.6);
+            // Its own sound (ContainerMenu, interface/menus/containermenu.cpp, "UIItemTakeAll").
+            if got > 0 {
+                self.ui_sound(nvv_game::uisounds::TAKE_ALL);
             }
             close(self, s);
             return 0;
         }
         if pressed & SCE_CTRL_CROSS != 0 || touch_cross {
             if let Some(r) = rows.get(s.sel).cloned() {
-                let (from, to) = if s.side == 0 { (s.container, me) } else { (me, s.container) };
-                let k = self.game.loot_move(from, to, (r.id, r.lot), r.count);
-                if k > 0 {
-                    s.msg = format!("{}{} {}", r.name, if k > 1 { format!(" ({k})") } else { String::new() }, if s.side == 0 { "{added}" } else { "{removed}" });
-                    s.moved.push((r.name.clone(), if s.side == 0 { k } else { -k }));
-                    self.mobility_in = 0.0;
-                    // Taken: its pick-up sound; put in: its drop sound [NVForever world_sounds.rs].
-                    if !self.sound.item(r.id, s.side == 0, None, self.eye, Vec3::X) {
+                match r.at_once(s.side == 0, s.steal) {
+                    Some(n) => self.loot_row(s, &r, n),
+                    None => {
                         self.sound.player("menu_ok", 1, 0.5);
+                        s.quantity = Some((r.clone(), r.count, r.count));
+                        self.looting = Some(s);
                     }
                 }
+                return 0;
             }
         }
         self.looting = Some(s);
         0
+    }
+
+    /// `n` of a container menu's row moved to the other side; out of or into a pocket a
+    /// try, taken (or placed) at its chance, else caught and the menu closes [NVForever
+    /// pickpocket.md].
+    fn loot_row(&mut self, mut s: crate::gameloot::LootSession, r: &crate::gameloot::Row, n: i32) {
+        let me = 0x14;
+        let moved = if s.steal {
+            let roll = self.roll();
+            match self.game.steal(s.container, (r.id, r.lot), n, s.side == 0, roll) {
+                crate::gamesteal::Steal::Done(k) => k,
+                crate::gamesteal::Steal::Caught(line) => {
+                    crate::info!("Pickpocket: {line} ({})", r.name);
+                    self.sound.player("menu_cancel", 1, 0.7);
+                    self.notices.push_back((line, NOTICE_TIME, 0, Face::Neutral));
+                    self.refresh_carried();
+                    self.mobility_in = 0.0;
+                    return;
+                }
+                crate::gamesteal::Steal::Failed => {
+                    s.msg = format!("{} cannot be moved", r.name);
+                    0
+                }
+            }
+        } else {
+            let (from, to) = if s.side == 0 { (s.container, me) } else { (me, s.container) };
+            self.game.loot_move(from, to, (r.id, r.lot), n)
+        };
+        if moved > 0 {
+            s.msg = format!("{}{} {}", r.name, if moved > 1 { format!(" ({moved})") } else { String::new() }, if s.side == 0 { "{added}" } else { "{removed}" });
+            s.moved.push((r.name.clone(), if s.side == 0 { moved } else { -moved }));
+            self.mobility_in = 0.0;
+            // Taken: its pick-up sound; put in: its drop sound [NVForever world_sounds.rs].
+            if !self.sound.item(r.id, s.side == 0, None, self.eye, Vec3::X) {
+                self.sound.player("menu_ok", 1, 0.5);
+            }
+        }
+        self.looting = Some(s);
+    }
+
+    /// The "How many?" prompt's keys: LEFT/RIGHT one, L/R ten, the meter by touch; CROSS
+    /// answers true, CIRCLE false.
+    fn how_many(&mut self, pressed: u32, touch: Option<(f32, f32)>, amount: &mut i32, most: i32) -> Option<bool> {
+        use nvv_game::menus::QuantityTouch as Q;
+        let most = most.max(1);
+        let before = *amount;
+        let (mut ok, mut cancel) = (pressed & SCE_CTRL_CROSS != 0, pressed & SCE_CTRL_CIRCLE != 0);
+        for (key, d) in [(SCE_CTRL_LEFT, -1), (SCE_CTRL_RIGHT, 1), (SCE_CTRL_LTRIGGER, -10), (SCE_CTRL_RTRIGGER, 10)] {
+            if pressed & key != 0 {
+                *amount += d;
+            }
+        }
+        match touch.and_then(|(x, y)| nvv_game::menus::quantity_touch(x, y)) {
+            Some(Q::Fraction(f)) => *amount = (f * most as f32).round() as i32,
+            Some(Q::Step(d)) => *amount += d,
+            Some(Q::Ok) => ok = true,
+            Some(Q::Cancel) => cancel = true,
+            None => {}
+        }
+        *amount = (*amount).clamp(1, most);
+        if *amount != before {
+            self.sound.player("menu_focus", 1, 0.4);
+        }
+        if ok {
+            return Some(true);
+        }
+        if cancel {
+            self.sound.player("menu_cancel", 1, 0.6);
+            return Some(false);
+        }
+        None
     }
 
     /// The recipe menu (ShowRecipeMenu from a workbench, a campfire, a reloading bench):
@@ -7907,7 +8356,7 @@ impl World {
                 }
                 Some(Err(line)) => {
                     crate::info!("Casino: {line}");
-                    self.notices.push_back((line, NOTICE_TIME));
+                    self.notices.push_back((line, NOTICE_TIME, 0, Face::Neutral));
                 }
                 None => {}
             }
@@ -7945,7 +8394,7 @@ impl World {
                 crate::info!("Casino: left {line}");
                 self.sound.player("menu_cancel", 1, 0.6);
                 if !line.is_empty() {
-                    self.notices.push_back((line, NOTICE_TIME));
+                    self.notices.push_back((line, NOTICE_TIME, 0, Face::Neutral));
                 }
                 self.refresh_carried();
             }
@@ -7969,7 +8418,7 @@ impl World {
                 }
                 Some(Err(line)) => {
                     crate::info!("Caravan: {line}");
-                    self.notices.push_back((line, NOTICE_TIME));
+                    self.notices.push_back((line, NOTICE_TIME, 0, Face::Neutral));
                 }
                 None => {}
             }
@@ -8080,7 +8529,7 @@ impl World {
                 crate::info!("Crafting: made {form:08X} x{times}: {}", lines.join(", "));
                 w.sound.player("menu_ok", 1, 0.7);
                 for l in lines {
-                    w.notices.push_back((l, NOTICE_TIME));
+                    w.notices.push_back((l, NOTICE_TIME, 0, Face::Neutral));
                 }
                 s.msg.clear();
                 s.view = w.game.craft_view(s.category);
@@ -8555,6 +9004,8 @@ impl World {
     fn swap_objects_frame(&mut self) {
         self.swap_objects_ready(false);
         self.swap_objects_draw();
+        self.screen_faces_frame();
+        self.spotter_frame();
     }
 
     /// The slide boards' list (`actors/swaps.txt`) parsed once; `wait`: read in place (a
@@ -8596,6 +9047,86 @@ impl World {
             }
         }
         true
+    }
+
+    /// Boone's Spotter: while the player aims, those who would attack it glow red
+    /// (PlayerCharacter::SpotterEffectNearbyEnemies @fnv 0x0093dd80, the DOBJ's Spotter
+    /// Effect 0015FF60: edge (200, 55, 77), its pulse 0.5 at 1 a second) [NVForever
+    /// docs/spec-notes/perk-entry-points.md §13]. Drawn with V.A.T.S.'s own glow, over the
+    /// whole body, weaker [design: that shader's plain rim is too faint to see far off].
+    fn spotter_frame(&mut self) {
+        let aiming = self.aim > 0.3 && self.walking && self.vats.mode == nvv_game::vats::Mode::Off && self.live.is_none();
+        let Some(actors) = self.actors.as_ref() else { return };
+        let mut a = actors.borrow_mut();
+        if !aiming {
+            a.spotted.clear();
+            return;
+        }
+        a.spot_glow = (0.3 + 0.2 * (self.seconds * std::f32::consts::TAU).sin(), [200.0 / 255.0, 55.0 / 255.0, 77.0 / 255.0]);
+        if (self.seconds - self.spotter_at).abs() < 0.25 {
+            return;
+        }
+        self.spotter_at = self.seconds;
+        if !self.game.game_mut().is_some_and(|g| g.player_has_entry(fnv_game::perks::HAS_IMPROVED_SPOTTING)) {
+            a.spotted.clear();
+            return;
+        }
+        let (here, feet) = (self.here(), self.body.pos);
+        // Whether one would attack is known within 8000 units (`Combat::peaceful`).
+        let marked: std::collections::HashSet<usize> = (0..a.placed.len())
+            .filter(|&i| {
+                let (p, s) = (&a.placed[i], &a.states[i]);
+                p.place == here && !s.dead && !a.hidden.contains(&i) && s.pos.distance(feet) < 8000.0 && (self.combat.fighting(p.form_id) || !self.combat.peaceful.contains(&p.form_id))
+            })
+            .collect();
+        if marked.len() != a.spotted.len() {
+            crate::info!("Spotter: {} enemies marked while the player aims", marked.len());
+        }
+        a.spotted = marked;
+    }
+
+    /// The faces scripts put on Securitrons' screens (SetSecuritronExpression), on those
+    /// of them that are here: the shape `Screen01:0` draws that face instead of its own
+    /// [NVForever docs/spec-notes/effect-shaders.md §5].
+    fn screen_faces_frame(&mut self) {
+        const DIR: &str = r"textures\creatures\securitron\";
+        if (self.seconds - self.screens_at).abs() < 0.25 {
+            return;
+        }
+        self.screens_at = self.seconds;
+        let faces = self.game.screen_faces();
+        let here = self.here();
+        let Some(actors) = self.actors.as_ref() else { return };
+        let mut a = actors.borrow_mut();
+        let mut shown = HashMap::new();
+        for (r, t) in faces {
+            let Some(&i) = self.ai_index.get(&r) else { continue };
+            if a.placed.get(i).is_none_or(|p| p.place != here) {
+                continue;
+            }
+            let Some(name) = self.swap_textures.get(&t.to_ascii_lowercase()).cloned() else { continue };
+            let id = match self.renderer.textures.lookup(&name) {
+                Some(id) => id,
+                None => {
+                    let n = name.clone();
+                    let Some(bytes) = self.files_ahead.get(&name, |job| crate::jobs::spawn(job), move || nvv_cooked::read_texture(Path::new(config::cooked_dir()), &n)) else { continue };
+                    let gl = &self.renderer.gl;
+                    bytes.and_then(|b| self.renderer.textures.load_dds(gl, &name, &b, 0))
+                }
+            };
+            if let Some(id) = id {
+                shown.insert(i, id);
+            }
+        }
+        if shown.len() != a.screen_face.len() {
+            crate::info!("Screens: {} Securitrons here show a script's face", shown.len());
+        }
+        a.screen_faces.clear();
+        if !shown.is_empty() {
+            let own: Vec<usize> = self.swap_textures.iter().filter(|(k, _)| k.starts_with(DIR)).filter_map(|(_, n)| self.renderer.textures.lookup_shared(n).flatten()).collect();
+            a.screen_faces = own;
+        }
+        a.screen_face = shown;
     }
 
     fn swap_objects_draw(&mut self) {
@@ -8882,8 +9413,12 @@ impl World {
             }
             return if self.live.is_none() { pressed & !SCE_CTRL_CROSS } else { pressed };
         }
-        if let Some(k) = self.seat.filter(|&k| free && self.activator.is_none() && pressed & SCE_CTRL_CROSS != 0
-            && !self.npc_seats.values().any(|n| n.k == k)) {
+        let asked = self.seat_asked.take();
+        let picked = self.seat.filter(|_| self.activator.is_none() && pressed & SCE_CTRL_CROSS != 0);
+        if let Some(k) = asked.or(picked).filter(|&k| free && !self.npc_seats.values().any(|n| n.k == k)) {
+            if asked.is_none() && self.by_script(self.seats[k].0) {
+                return pressed & !SCE_CTRL_CROSS;
+            }
             let (r, entry, heading, marker, name) = (self.seats[k].0, self.seats[k].2, self.seats[k].3, self.seats[k].4, self.seats[k].5.clone());
             self.seated = Some((k, self.body.pos));
             // Where getting on leaves the body and how it turns (the player's own clips,
@@ -8970,15 +9505,8 @@ impl World {
             let free = self.walking && !self.pipboy.open && self.live.is_none() && self.npc.is_none() && self.corpse.is_none() && self.chest.is_none();
             if let (Some(k), true, true) = (self.terminal, free, pressed & SCE_CTRL_CROSS != 0) {
                 let (id, name) = (self.terminals[k].0, self.terminals[k].3.clone());
-                match self.game.term_open(id, &name) {
-                    Ok(s) => {
-                        crate::info!("Terminal: {name} open");
-                        self.term = Some(s);
-                    }
-                    Err(e) => {
-                        crate::info!("Terminal: {name}: {e}");
-                        self.toast = Some((e, 3.0));
-                    }
+                if !self.by_script(id) {
+                    self.open_terminal(id, &name);
                 }
                 return pressed & !SCE_CTRL_CROSS;
             }
@@ -9279,6 +9807,7 @@ impl World {
             }
             if let Some(m) = self.game.open_menu() {
                 crate::info!("Game layer: menu {} open: {} {:?} buttons {:?}", m.code, m.title, m.text.chars().take(120).collect::<String>(), m.buttons.iter().map(|b| b.1.as_str()).collect::<Vec<_>>());
+                self.ui_sound(nvv_game::uisounds::MESSAGE_WINDOW);
                 self.nv_menu = Some((m, 0));
             }
             return pressed;
@@ -9287,7 +9816,7 @@ impl World {
             let ui = self.ui.as_ref()?;
             let (m, _) = self.nv_menu.as_ref()?;
             let labels: Vec<&str> = m.buttons.iter().map(|b| b.1.as_str()).collect();
-            nvv_game::menus::message_touch(ui, &m.title, &m.text, &labels, tx, ty)
+            nvv_game::menus::message_touch(ui, &m.title, &m.text, &labels, m.standing.is_some(), tx, ty)
         });
         let Some((m, sel)) = self.nv_menu.as_mut() else { return pressed };
         let n = m.buttons.len().max(1);
@@ -9351,6 +9880,9 @@ impl World {
         };
         let mut out = Vec::new();
         let perception = self.xp_rules.special.get(1).copied().unwrap_or(5).max(1) as f32;
+        // Enhanced Sensors (entry point 69, Has Improved Detection): as Perception 10
+        // [NVForever nvf-play compass.rs `actor_range`; perk-entry-points.md §13].
+        let perception = if self.game.player_has_entry(fnv_game::perks::HAS_IMPROVED_DETECTION) { 10.0 } else { perception };
         let range = perception * 300.0;
         if let Some(a) = &self.actors {
             let a = a.borrow();
@@ -9423,7 +9955,7 @@ impl World {
                 .map(|m| self.gun.def.damage * parts.and_then(|ps| ps.get(m.part)).map_or(1.0, |pt| pt.mult) * self.vats.style.shots_per_mark() as f32)
                 .sum();
             let preview = (queued / s.max_health.max(1.0)).max(0.0);
-            return Some(nvv_game::hud::EnemyBar { name: p.name.clone(), health: (s.health / s.max_health.max(1.0)).clamp(0.0, 1.0), hostile, dt_shield: None, preview, time: self.played });
+            return Some(nvv_game::hud::EnemyBar { name: p.name.clone(), health: (s.health / s.max_health.max(1.0)).clamp(0.0, 1.0), hostile, dt_shield: None, anatomy: self.game.anatomy(p.form_id), preview, time: self.played });
         }
         let (eye, dir) = self.view_ray();
         let here = self.here();
@@ -9464,7 +9996,7 @@ impl World {
         let (p, s) = (&a.placed[i], &a.states[i]);
         let hostile = self.combat.arms.hostile.contains_key(&p.form_id) && !self.combat.peaceful.contains(&p.form_id);
         let dt_shield = self.last_enemy_dt.and_then(|(idx, grazed, _)| (idx == i).then_some(grazed));
-        Some(nvv_game::hud::EnemyBar { name: p.name.clone(), health: (s.health / s.max_health.max(1.0)).clamp(0.0, 1.0), hostile, dt_shield, preview: 0.0, time: self.played })
+        Some(nvv_game::hud::EnemyBar { name: p.name.clone(), health: (s.health / s.max_health.max(1.0)).clamp(0.0, 1.0), hostile, dt_shield, anatomy: self.game.anatomy(p.form_id), preview: 0.0, time: self.played })
     }
 
     /// The view's ray: the eye and where the crosshair points.
@@ -9577,6 +10109,13 @@ impl World {
     fn start_talk(&mut self, i: usize) {
         let Some(actors) = &self.actors else { return };
         let npc = actors.borrow().placed[i].form_id;
+        if self.game.running() && self.sneaking {
+            if let Some(line) = self.game.caught_before(npc) {
+                crate::info!("Pickpocket: {line}");
+                self.notices.push_back((line, NOTICE_TIME, 0, Face::Neutral));
+                return;
+            }
+        }
         if self.game.running() && self.sneaking && self.game.can_pickpocket(npc) {
             let name = actors.borrow().placed[i].name.clone();
             crate::info!("Pickpocket: {name}'s pockets");
@@ -11047,7 +11586,10 @@ impl World {
                 point + side * if self.roll() < 0.5 { -70.0 } else { 70.0 } - Vec3::Z * 20.0
             };
             let gravity = p.fall() * nvv_game::projectiles::GRAVITY;
-            let dir = lob_direction(self.eye, aim, p.speed, gravity);
+            // At its whole strength, whatever R did.
+            self.throw_hold = 1.0;
+            let speed = p.speed * if self.gun.def.thrown { self.game.throw_perks(self.gun.def.id) } else { 1.0 };
+            let dir = lob_direction(self.eye, aim, speed, gravity);
             crate::info!("V.A.T.S. throw at the {}: {:.0} %, {} (it flies)", part.name, chance, if hit { "on target" } else { "off target" });
             self.launch(dir, Vec::new(), loaded);
         } else {
@@ -11496,9 +12038,10 @@ impl World {
                 crate::info!("Script: use {id:08X}: {r:?}");
                 // A door taken by the script counts as the player's own (`check_doors`): the
                 // trip and the travel autosave follow, so a door soak loads and saves as play does.
-                let door = self.interiors.as_ref().is_some_and(|d| d.doors.iter().any(|d| d.form_id == id));
-                if door && self.game.player_place() != before {
+                let door = self.interiors.as_ref().and_then(|d| d.doors.iter().find(|d| d.form_id == id).cloned());
+                if let Some(d) = door.filter(|_| self.game.player_place() != before) {
                     self.trip = true;
+                    self.chase_through(&d);
                     crate::info!("Door {id:08X}: through (script)");
                     if self.settings.save_on_travel {
                         self.autosaves.queue();
@@ -11801,7 +12344,7 @@ impl World {
         if w.at != Some(here) || w.age > 2.0 || w.points.is_empty() {
             w.at = Some(here);
             w.age = 0.0;
-            match self.gai.as_ref().map(|g| g.dev_path((here, feet.to_array()), (place, to.to_array()))) {
+            match self.gai.as_ref().map(|g| g.way_between((here, feet.to_array()), (place, to.to_array()))) {
                 Some(Ok((points, door))) => (w.points, w.door, w.next) = (points, door, 1),
                 e => {
                     if w.door.is_some() || w.points.is_empty() {
@@ -12663,6 +13206,29 @@ impl World {
         let game = &self.game;
         let before = (self.ambient.bed_sound(), self.ambient.loops_playing());
         self.ambient.update(&mut self.sound, place, eye, forward, hour, dt, |r| if running { game.ref_shown(r) } else { None });
+        let (water, scene, outside) = (self.water.as_ref(), &self.scene, self.inside.is_none());
+        self.ambient.water(&mut self.sound, place, eye, forward, dt, |p| {
+            let z = water.and_then(|w| w.surface_at(p))?;
+            (!(outside && scene.height_at(p.x, p.y).is_some_and(|h| h > z))).then_some(z)
+        });
+        // The creatures' loops, of those alive, awake and shown.
+        let mut near: Vec<(u32, Vec3, bool)> = Vec::new();
+        if let Some(a) = self.actors.as_ref().map(|a| a.borrow()) {
+            use nvv_render::actors::Clip;
+            for &i in &self.nearby.actors {
+                let (Some(p), Some(s)) = (a.placed.get(i), a.states.get(i)) else { continue };
+                if p.place == place && !s.dead && self.ambient.has_loop(p.form_id) && !a.hidden.contains(&i) && !self.game.out_cold(p.form_id).0 {
+                    near.push((p.form_id, s.pos, matches!(s.clip, Clip::Walk | Clip::Run)));
+                }
+            }
+        }
+        self.ambient.creature_loops(&mut self.sound, eye, forward, &near, dt);
+        let weather = self.game.game_mut().and_then(|g| g.weather.shown).map(|w| w.0);
+        let sound = &self.sound;
+        if let Some((s, at)) = self.ambient.region_sound(place, eye, weather, dt, |s| sound.sound_range(s)) {
+            crate::info!("Ambient: a region's sound {s:08X}{}", at.map_or(String::new(), |p| format!(" {:.0} units away", p.distance(eye))));
+            self.sound.scripted(s, at, eye, forward);
+        }
         let after = (self.ambient.bed_sound(), self.ambient.loops_playing());
         if before != after {
             crate::info!("Ambient: background loop {}, {} placed loops sounding", after.0.map_or("none".to_string(), |s| format!("{s:08X}")), after.1);
@@ -12675,6 +13241,87 @@ impl World {
                 let shown = if running { self.game.ref_shown(m.reference) } else { None };
                 crate::info!("Ambient: nearest marker {:08X} ({:08X}) {:.0} units away, enabled {shown:?}, range {:?}", m.reference, m.sound, m.pos.distance(eye), self.sound.sound_range(m.sound));
             }
+        }
+    }
+
+    /// The lamps that light the world outdoors now: the nearest of this worldspace's that
+    /// the game has enabled, looked at a few times a second.
+    fn pick_outdoor_lamps(&mut self, dt: f32) {
+        self.outdoor_lamps_in -= dt;
+        if self.outdoor_lamps_in > 0.0 {
+            return;
+        }
+        self.outdoor_lamps_in = 0.4;
+        const FAR: f32 = 9000.0;
+        let eye = self.eye;
+        let running = self.game.running();
+        let mut near: Vec<(f32, nvv_render::lamps::Lamp)> = self
+            .outdoor_lamps
+            .get(&self.world)
+            .into_iter()
+            .flatten()
+            .map(|o| (o.lamp.at.distance(eye) - o.lamp.radius, o))
+            .filter(|(d, o)| *d < FAR && (if running { self.game.ref_shown(o.reference) } else { None }).unwrap_or(!o.disabled))
+            .map(|(d, o)| (d, o.lamp))
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.renderer.lamps = near.into_iter().take(nvv_render::lamps::MOST_OUTDOORS).map(|n| n.1).collect();
+    }
+
+    /// One of the interface's sounds (`nvv_game::uisounds`), not placed; 0 is none.
+    fn ui_sound(&mut self, soun: u32) {
+        if soun != 0 && !self.sound.scripted(soun, None, self.eye, Vec3::X) {
+            crate::warn!("Interface sound {soun:08X} is not cooked (nvv-actors --soun)");
+        }
+    }
+
+    /// The Pip-Boy's own sounds: raised and lowered, its pages and lists, its hum while up
+    /// (FORenderedMenu's opening and closing, fallout/interface/forenderedmenu.cpp).
+    fn pipboy_sounds(&mut self) {
+        use nvv_game::uisounds::{pipboy, PIPBOY_HUM, PIPBOY_STATIC, STATIC_CHANCE};
+        let now = self.pipboy.open.then(|| {
+            let (tab, sub) = self.pipboy.page();
+            (tab as usize, sub, self.pipboy.selection())
+        });
+        if let Some((sound, crackle)) = pipboy(self.pipboy_heard, now) {
+            self.ui_sound(sound);
+            if crackle && self.roll() < STATIC_CHANCE {
+                self.ui_sound(PIPBOY_STATIC);
+            }
+        }
+        self.pipboy_heard = now;
+        match (now.is_some(), self.pipboy_hum) {
+            (true, None) => self.pipboy_hum = self.sound.scripted_loop(PIPBOY_HUM, nvv_game::sound::CREATURE_GAIN),
+            (false, Some(p)) => {
+                self.sound.stop_playing(p);
+                self.pipboy_hum = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// A station heard for the first time is said, once a second; those heard at the first
+    /// look are only noted (FalloutRadio::UpdateStations @fnv 0x00833d00,
+    /// fallout/audio/falloutradio.cpp: its list and its first-time flag).
+    fn radio_found(&mut self, dt: f32) {
+        self.radio_look -= dt;
+        if self.radio_look > 0.0 || !self.game.running() || !self.walking {
+            return;
+        }
+        self.radio_look = 1.0;
+        let heard = self.radio_listed();
+        let first = self.radio_known.is_none();
+        let known = self.radio_known.get_or_insert_default();
+        let new: Vec<usize> = heard.into_iter().filter(|&i| known.insert(i)).collect();
+        if first {
+            return;
+        }
+        for i in new {
+            let name = self.radio.stations[i].name.clone();
+            let line = self.game.said("sRadioStationDiscovered", "%s radio signal found").replacen("%s", &name, 1);
+            crate::info!("Radio: {line}");
+            self.ui_sound(nvv_game::uisounds::RADIO_FOUND);
+            self.notices.push_back((line, NOTICE_TIME, 0, Face::Radio));
         }
     }
 
@@ -12828,6 +13475,7 @@ impl World {
         if self.game.running() {
             self.gun.reload_rate = self.game.player_reload_rate(id);
             self.gun.attack_rate = self.game.player_attack_rate(id);
+            self.gun.equip_rate = self.game.player_equip_rate(id);
             if let Some(cond) = self.game.player_weapon_condition(id) {
                 self.gun.condition = cond;
                 self.gun.broken = cond <= 0.0001;
@@ -12853,7 +13501,6 @@ impl World {
         self.hud_condition = Some(condition);
         if broke {
             crate::info!("Weapon broke: {}", self.gun.def.name);
-            self.toast = Some(("Your weapon has broken.".to_string(), 3.0));
             self.gun.broken = true;
             if self.game.is_equipped(id) {
                 let _ = self.game.use_item(id);
@@ -12952,7 +13599,6 @@ impl World {
             broke
         }) && self.gun.def.id != nvv_game::weapon::FISTS_ID {
             crate::info!("Weapon broke: {}", self.gun.def.name);
-            self.toast = Some(("Your weapon has broken.".to_string(), 3.0));
             self.equip_now(nvv_game::weapon::FISTS_ID);
         }
         crate::info!("Melee: strike within {range:.0} units (damage x{:.2})", self.strike_scale);
@@ -14052,7 +14698,7 @@ impl World {
             self.sound.effect_at(&files, origin, 400.0, 6000.0, ear, fwd, nvv_game::sound::GUN_GAIN);
         }
         // A flying projectile goes off along the line.
-        if self.launch_for(from, weapon, origin, dir) {
+        if self.launch_for(Some(from), weapon, origin, dir) {
             crate::info!("FireWeapon: {from:08X} fires {} (a projectile)", def.as_ref().map_or(format!("{weapon:08X}"), |d| d.name.clone()));
             return;
         }
@@ -14091,12 +14737,47 @@ impl World {
         }
     }
 
-    /// Reference `from`'s shot with `weapon` leaves flying from `origin` along `dir`; false
-    /// for a weapon that strikes at once.
-    fn launch_for(&mut self, from: u32, weapon: u32, origin: Vec3, dir: Vec3) -> bool {
+    /// The mines and charges laid and the shots in the air, for a save.
+    fn shots_saved(&self) -> Vec<nvv_game::save::ShotSave> {
+        let here = self.here();
+        let laid = self.mines.iter().map(|m| (true, &m.flight, m.place, m.pos, m.normal));
+        let flying = self.flights.iter().filter(|f| f.p.alive).map(|f| (false, f, here, Vec3::from(f.p.pos), Vec3::from(f.p.vel)));
+        laid.chain(flying).map(|(laid, f, place, pos, way)| nvv_game::save::ShotSave { laid, weapon: f.weapon, shooter: f.shooter, place, pos, way, age: f.p.age }).collect()
+    }
+
+    /// The save's mines lie again and its shots fly on (Projectile::LoadGame, decomp
+    /// src/fallout/ai/combat/projectile.cpp; saved by SaveGame @fnv 0x009c4ff0).
+    fn shots_back(&mut self, shots: &[nvv_game::save::ShotSave]) {
+        self.mines.clear();
+        self.flights.clear();
+        for s in shots {
+            if !self.launch_for(s.shooter, s.weapon, s.pos, if s.laid { Vec3::Y } else { s.way }) {
+                crate::warn!("Save: a shot of {:08X} is not flown again", s.weapon);
+                continue;
+            }
+            let Some(mut f) = self.flights.pop() else { continue };
+            f.p.age = s.age;
+            if s.laid {
+                self.mines.push(crate::gamemines::Mine::new(f, s.place, s.pos, s.way));
+            } else {
+                f.p.vel = s.way.into();
+                self.flights.push(f);
+            }
+        }
+        if !shots.is_empty() {
+            crate::info!("Save: {} mines lie, {} shots fly", self.mines.len(), self.flights.len());
+        }
+    }
+
+    /// Reference `from`'s shot (none: the player's) with `weapon` leaves flying from `origin`
+    /// along `dir`; false for a weapon that strikes at once.
+    fn launch_for(&mut self, from: Option<u32>, weapon: u32, origin: Vec3, dir: Vec3) -> bool {
         let (Some((p, chain)), Some(cd)) = (self.game.flying_shot(weapon, None), crate::gamecombat::data()) else { return false };
-        let actor = self.ai_index.get(&from).copied();
-        let pr = fnv_combat::projectile::Projectile::spawn(p, chain.explosion, origin.into(), dir.into(), actor.map(|i| i as u64 + 1), nvv_game::projectiles::GRAVITY, &cd.tuning);
+        let shooter = match from {
+            Some(r) => self.ai_index.get(&r).map(|&i| i as u64 + 1),
+            None => Some(nvv_game::projectiles::PLAYER),
+        };
+        let pr = fnv_combat::projectile::Projectile::spawn(p, chain.explosion, origin.into(), dir.into(), shooter, nvv_game::projectiles::GRAVITY, &cd.tuning);
         if self.flights.len() >= nvv_game::projectiles::MAX_FLYING {
             self.flights.remove(0);
         }
@@ -14105,7 +14786,7 @@ impl World {
             Some(w) => (w.projectile.as_ref().and_then(|x| x.model.clone()), w.projectile.as_ref().is_some_and(|x| x.billboard), w.explosion.clone(), w.sounds.get("explode").cloned().unwrap_or_default()),
             None => (None, false, None, Vec::new()),
         };
-        self.flights.push(nvv_game::projectiles::Flight { p: pr, weapon, model, blast, explode_sound: sound, spin: 0.0, share: 1, billboard, shooter: Some(from) });
+        self.flights.push(nvv_game::projectiles::Flight { p: pr, weapon, model, blast, explode_sound: sound, spin: 0.0, share: 1, billboard, shooter: from });
         true
     }
 
@@ -14257,7 +14938,7 @@ impl World {
         let one = NpcHit { trace: None, pellets: 1, echo: false, attacker: i, target: i, weapon: Some(weapon), raw: 0.0, shot: true, power: false };
         let straight = (at.aim - at.eyes).normalize_or(Vec3::Y);
         let cone = if w.always_hit { 0.0 } else { self.game.npc_cone(me.0, weapon).unwrap_or(1.0) };
-        if !w.no_damage && self.launch_for(me.0, weapon, at.eyes + straight * 30.0, straight) {
+        if !w.no_damage && self.launch_for(Some(me.0), weapon, at.eyes + straight * 30.0, straight) {
             self.use_hits.push(one);
             return;
         }
@@ -14356,7 +15037,17 @@ impl World {
         let origin = if self.collision.segment_clear(self.eye, hand) { hand } else { self.eye };
         let lines = if lines.is_empty() { vec![f] } else { lines };
         let n = chain.projectiles_per_shot.max(1) as usize;
-        let speed_mult = self.game.modded_weapon_stats(id).and_then(|w| w.projectile_speed_mult);
+        let mut speed_mult = self.game.modded_weapon_stats(id).and_then(|w| w.projectile_speed_mult);
+        if self.gun.def.thrown {
+            // Projectile::Launch (decomp src/fallout/ai/combat/projectile.cpp): the player's
+            // throw has the strength min(1, 0.5 + 0.5 x the seconds held) [the numbers:
+            // NVForever combat-rules.md §5 "Throw speed", observed], times the perks' entry
+            // 59 (Heave Ho!). A mine is laid with no hold counted.
+            let held = if fnv_combat::mine::is_mine(p) { 0.0 } else { self.throw_hold };
+            let power = (0.5 + 0.5 * held).min(1.0) * self.game.throw_perks(id);
+            crate::info!("{}: thrown at x{power:.2}", self.gun.def.name);
+            speed_mult = Some(speed_mult.unwrap_or(1.0) * power);
+        }
         let model = p.model.as_deref()
             .filter(|m| !m.is_empty())
             .and_then(|_| self.gun.def.projectile.as_ref().and_then(|x| x.model.clone()));
@@ -14609,7 +15300,7 @@ impl World {
             if d.explosions.is_empty() { String::new() } else { format!(", {} explosion(s)", d.explosions.len()) }
         );
         for e in d.explosions {
-            self.script_blasts.push((e, pos + Vec3::Z * 40.0, by.unwrap_or(0)));
+            self.script_blasts.push((e, pos + Vec3::Z * 40.0, by.unwrap_or(0), 0));
         }
         true
     }
@@ -14721,7 +15412,7 @@ impl World {
                     match p.explodes().or(p.explosion) {
                         Some(e) => {
                             crate::info!("A placed mine {:08X} ({}) goes off at ({:.0}, {:.0}, {:.0}){}", m.r, m.name, m.pos.x, m.pos.y, m.pos.z, m.by.map_or(String::new(), |b| format!(", set off by {b:08X}")));
-                            self.script_blasts.push((e.0, m.pos + Vec3::Z * 40.0, 0));
+                            self.script_blasts.push((e.0, m.pos + Vec3::Z * 40.0, 0, 0));
                         }
                         None => crate::warn!("Placed mine {:08X} has no explosion", m.r),
                     }
@@ -15060,7 +15751,7 @@ impl World {
         }
         // The blasts, while the world is at hand: the flights' (by flight) and the scripts'
         // (by who set them off).
-        let mut blasts: Vec<(u32, Result<usize, u32>, Vec3, Vec<fnv_combat::projectile::BlastHit>)> = Vec::new();
+        let mut blasts: Vec<(u32, Result<usize, (u32, u32)>, Vec3, Vec<fnv_combat::projectile::BlastHit>)> = Vec::new();
         // The blasts' image space modifiers the eye is within the IS radius of.
         let mut blast_imods: Vec<u32> = Vec::new();
         let eye = self.eye;
@@ -15072,18 +15763,22 @@ impl World {
         for (k, _, e) in &events {
             if let ProjEvent::Explode { explosion, point, normal } = e {
                 if let Some(x) = cd.forms.explosions.get(explosion) {
+                    let fl = &self.flights[*k];
+                    let mut x = x.clone();
+                    x.radius = self.game.blast_radius(fl.shooter.unwrap_or(0x14), fl.weapon, x.radius);
+                    let x = &x;
                     seen_by_eye(x, Vec3::from(*point));
                     self.blast_points.push((Vec3::from(*point), x.radius, x.damage));
                     blasts.push((explosion.0, Ok(*k), Vec3::from(*point), fnv_combat::projectile::blast(&view, &cd.tuning, x, *point, *normal)));
                 }
             }
         }
-        for &(x, at, by) in &script_blasts {
+        for &(x, at, by, weapon) in &script_blasts {
             match cd.forms.explosions.get(&fnv_sim::FormId(x)) {
                 Some(e) => {
                     seen_by_eye(e, at);
                     self.blast_points.push((at, e.radius, e.damage));
-                    blasts.push((x, Err(by), at, fnv_combat::projectile::blast(&view, &cd.tuning, e, at.into(), None)));
+                    blasts.push((x, Err((by, weapon)), at, fnv_combat::projectile::blast(&view, &cd.tuning, e, at.into(), None)));
                 }
                 None => crate::warn!("Script explosion {x:08X}: not among the cooked explosions"),
             }
@@ -15200,7 +15895,14 @@ impl World {
                     let fl = &self.flights[k];
                     (fl.weapon, fl.explode_sound.clone(), fl.blast.clone(), fl.shooter.unwrap_or(0x14))
                 }
-                Err(by) => (0, Vec::new(), None, by),
+                Err((by, weapon)) => {
+                    // No weapon's cooked files: the explosion's own SOUNs.
+                    let (ear, fwd) = self.view_ray();
+                    for s in self.sound.blast(explosion) {
+                        self.sound.scripted(s, Some(at), ear, fwd);
+                    }
+                    (weapon, Vec::new(), None, by)
+                }
             };
             self.sound.effect_at(&sound, at, 900.0, 14000.0, self.eye, dir, 1.0);
             let loud = cd.forms.explosions.get(&fnv_sim::FormId(explosion)).and_then(|x| x.sound_level.as_deref()).map_or(0.0, |l| self.game.noise_level(l));
@@ -15209,6 +15911,10 @@ impl World {
             }
             // Its flash (the scene's one point light, a moment, twice the blast's reach)
             // and the view's shake by how near it went off [design].
+            // The radiation it leaves [NVForever nvf-play combat.rs; docs/spec-notes/radiation.md §2.1].
+            if let Some(z) = self.game.game_mut().and_then(|g| g.add_explosion_radiation_zone(fnv_sim::FormId(explosion), at.to_array())) {
+                crate::info!("Explosion {explosion:08X} leaves radiation: {z:?}");
+            }
             let reach = cd.forms.explosions.get(&fnv_sim::FormId(explosion)).map_or(400.0, |x| x.radius.max(100.0));
             self.blast_light = Some((at + Vec3::Z * 40.0, (reach * 2.0).clamp(400.0, 3000.0), BLAST_FLASH));
             let near = (1.0 - self.eye.distance(at) / (reach * 4.0)).clamp(0.0, 1.0);
@@ -15429,7 +16135,7 @@ impl World {
         let pull = if self.gun.def.thrown && melee_reach.is_none() {
             // Only what explodes has a fuse: a throwing knife's or spear's timer is not one
             // (it was lit and held like dynamite, 2026-12-16).
-            let fuse = self.game.flying_shot(self.gun.def.id, loaded).filter(|(_, c)| c.explosion.is_some()).map_or(0.0, |(p, _)| p.alt_trigger_timer);
+            let fuse = self.game.flying_shot(self.gun.def.id, loaded).filter(|(p, c)| c.explosion.is_some() && !fnv_combat::mine::is_mine(p)).map_or(0.0, |(p, _)| p.alt_trigger_timer);
             let held = self.trigger_held && armed && self.combat.dead_for.is_none();
             // A fresh press of R itself: the gun sees only the throws let go, so its own
             // edge flickered while R stayed down and a held R threw every knife in turn.
@@ -15481,6 +16187,32 @@ impl World {
                 nvv_game::weapon::GunEvent::Jammed => crate::info!("Weapon jammed ({})", self.gun.def.name),
                 nvv_game::weapon::GunEvent::Dry => crate::info!("Out of ammunition"),
                 _ => {}
+            }
+        }
+        // What is thrown or laid leaves at its clip's `Release` key, not as R is let go
+        // [as NVForever's `Phase::WindUp`]; one that goes off in the hand does so at once.
+        if let Some((id, left)) = self.throwing.take() {
+            if id == self.gun.def.id && self.combat.dead_for.is_none() {
+                // A knife or spear gathers strength while R stays down (PlayerCharacter::
+                // CheckUserInputAttacks @fnv 0x00948310).
+                if self.trigger_held && self.throw_cooked.is_none() {
+                    self.throw_hold += dt / self.turbo;
+                }
+                match left - dt / self.turbo {
+                    left if left > 0.0 => self.throwing = Some((id, left)),
+                    _ => shot = Some(self.gun.def.damage),
+                }
+            }
+        } else if shot.is_some() && self.gun.def.thrown && melee_reach.is_none() {
+            let mine = self.game.flying_shot(self.gun.def.id, loaded).is_some_and(|(p, _)| fnv_combat::mine::is_mine(&p));
+            self.throw_began = Some((0.0, mine));
+            self.throw_hold = self.throw_cooked.unwrap_or(0.0);
+            let fuse = self.game.flying_shot(self.gun.def.id, loaded).map_or(0.0, |(p, _)| p.alt_trigger_timer);
+            let key = |k| self.gun.def.clips.get(k).and_then(|t: &String| t.parse::<f32>().ok()).filter(|t| t.is_finite() && *t > 0.0);
+            let in_hand = self.throw_cooked.is_some_and(|t| t >= fuse);
+            if let Some(t) = key("fp_attack_release").or_else(|| key("tp_attack_hit")).filter(|_| !in_hand) {
+                self.throwing = Some((self.gun.def.id, t.min(3.0)));
+                shot = None;
             }
         }
         // A melee weapon swings (R: a swing, held: a power attack; a press during a swing
@@ -15729,14 +16461,15 @@ impl World {
                         if h.critical || h.sneak || h.crippled {
                             crate::info!("Hit {} ({}): {:.1} damage{}{}{} (DT {:.0}, DR {:.0})", a.placed[ph.actor].name, if ph.part.is_empty() { "body" } else { &ph.part }, h.dealt, if h.critical { ", critical" } else { "" }, if h.sneak { ", sneak attack" } else { "" }, if h.crippled { ", crippled" } else { "" }, h.dt, h.dr);
                         }
-                        // The player's critical says so in the corner (NVForever's words,
-                        // as its `critical_hit_note`; the original's are not in the data).
+                        // The player's critical says so in the corner, in the game's own words
+                        // (Actor::HitMe @fnv 0x0089a760: sCriticalStrike, or
+                        // sSneakAttackCriticalStrike, and the name, the glad Vault Boy).
                         if h.critical && pellet == 0 {
                             let name = &a.placed[ph.actor].name;
-                            let words = self.phrase(if h.sneak { "Sneak attack critical on" } else { "Critical hit on" });
+                            let words = if h.sneak { self.game.said("sSneakAttackCriticalStrike", "Sneak attack critical on") } else { self.game.said("sCriticalStrike", "Critical hit on") };
                             let line = format!("{words} {name}");
                             if !self.notices.iter().any(|n| n.0 == line) && self.notices.len() < 4 {
-                                self.notices.push_back((line, NOTICE_TIME));
+                                self.notices.push_back((line, NOTICE_TIME, 0, Face::Glad));
                             }
                         }
                         let died = h.died;
@@ -16261,6 +16994,9 @@ impl World {
         // Tent") in place of its action word; not over a lock (NVForever nvf-play
         // reticle.rs `Prompt::of`, docs/spec-notes/cells-refs.md §3).
         let door_xato = door_id.filter(|_| door_lock.is_none()).and_then(|id| self.game.activation_prompt(id));
+        let activator_door = self.activator.and_then(|k| self.activators.get(k)).map(|t| t.0).filter(|&r| self.game.is_door(r));
+        let activator_lock = activator_door.and_then(|r| self.hover_owner_lock(r).1);
+        let activator_open = activator_door.is_some_and(|r| self.game.ref_open(r, false));
         let activator_xato = self.activator.and_then(|k| self.activators.get(k)).and_then(|t| self.game.activation_prompt(t.0));
         let bed_owned = bed_id.is_some_and(|id| self.hover_bed_owned(id));
         // The loose object the crosshair is on (an item: CROSS takes it), and where the
@@ -16381,10 +17117,12 @@ impl World {
                 self.pipboy.general = self.game.general_page();
             }
             self.pipboy.notes = self.game.notes();
-            self.pipboy.inv = inv
+            let rows = inv
                 .into_iter()
-                .map(|r| nvv_game::pipboy::InvRow { tab: r.tab, id: r.id, name: r.name, count: r.count, equipped: r.equipped, weight: r.weight, value: r.value, lot: r.lot })
+                .map(|r| nvv_game::pipboy::InvRow { tab: r.tab, id: r.id, name: r.name, count: r.count, equipped: r.equipped, weight: r.weight, value: r.value, lot: r.lot, key: r.key })
                 .collect();
+            let words = (self.game.said("sKeyring", "Keyring"), self.game.said("sBack", "Back"));
+            self.pipboy.set_inventory(rows, &words.0, &words.1);
             // ITEMS: whether the selected item takes mods (the "Mod" hint).
             let picked = self.pipboy.selected_item();
             if picked != self.moddable_for.0 {
@@ -16488,6 +17226,10 @@ impl World {
                     ui.draw_to(&mut self.renderer, 1024.0, 768.0, false);
                 }
             }
+            if let Some((_, _, amount, most)) = self.drop_ask {
+                crate::gameloot::draw_how_many(ui, &self.hud_art, amount, most);
+                ui.draw(&mut self.renderer);
+            }
             return;
         }
         if let Some(lu) = &self.level_up {
@@ -16513,7 +17255,7 @@ impl World {
                 w => w.to_string(),
             };
             let labels: Vec<&str> = if m.buttons.is_empty() { vec![ok.as_str()] } else { m.buttons.iter().map(|b| b.1.as_str()).collect() };
-            nvv_game::menus::draw_message(ui, &m.title, &m.text, &labels, Some(*sel));
+            nvv_game::menus::draw_message(ui, &m.title, &m.text, &labels, Some(*sel), m.standing.and_then(|s| self.hud_art.reputation_face(s)));
             ui.draw(&mut self.renderer);
             return;
         }
@@ -16617,7 +17359,7 @@ impl World {
             if s.steal {
                 for side in 0..2 {
                     for r in v.rows(side, s.cat[side]) {
-                        let c = self.game.steal_chance(s.container, r.id, r.count);
+                        let c = self.game.steal_chance(s.container, r.id, r.at_once(side == 0, true).unwrap_or(r.count));
                         chances.insert((side, r.id), c);
                     }
                 }
@@ -16675,9 +17417,9 @@ impl World {
                 crate::info!("HUD: achievement A{:02} presented (trophy icon: {icon})", achievement.notice.id);
                 achievement.logged = true;
             }
-        } else if let Some((text, left)) = self.notices.front() {
+        } else if let Some((text, left, _, face)) = self.notices.front() {
             let alpha = ((NOTICE_TIME - left) / NOTICE_FADE).min(left / NOTICE_FADE).clamp(0.0, 1.0);
-            nvv_game::hud::draw_notice(ui, &self.hud_art, text, alpha);
+            nvv_game::hud::draw_notice(ui, &self.hud_art, text, *face, alpha);
         }
         // Scoped weapon lens overlay (under HUD brackets, hiding crosshair and 1st-person gun).
         // The weapon's own picture (MOD3) when it was cooked, else the plain lens.
@@ -16839,7 +17581,9 @@ impl World {
             Some(Prompt { verb: ui.string("sTargetTypeActivate").into(), name, figures: None, crime: false })
         } else if let Some((name, mine)) = self.activator.and_then(|k| self.activators.get(k)).map(|t| (t.3.clone(), self.mine_ids.contains(&t.0))) {
             let verb = match activator_xato.filter(|_| !mine) {
+                _ if activator_lock.is_some() => locked(ui, activator_lock.unwrap_or(0) as u8),
                 Some(p) => p,
+                None if activator_door.is_some() && !activator_open => ui.string("sTargetTypeOpenDoor").to_string(),
                 None => ui.string(if mine { "sDisarmMine" } else { "sTargetTypeActivate" }).into(),
             };
             Some(Prompt { verb, name, figures: None, crime: false })
@@ -16934,6 +17678,7 @@ impl World {
             radio: self.radio.tuned.map(|i| self.radio.stations[i].edid.clone()),
             active_quest: self.pipboy.active_quest.clone(),
             marker: self.game.custom_marker().map(|(w, p)| (w, p.x, p.y)),
+            shots: self.shots_saved(),
             ai: self.gai.as_ref().map(|g| g.ai.progress()).filter(|p| !p.is_empty()).and_then(|p| serde_json::to_string(&p).ok()),
             weapons: (self.gun.def.id != 0).then(|| (self.gun.def.id, self.carried.iter().map(|(id, _)| (*id, if *id == self.gun.def.id { self.gun.mag } else { self.mags.get(id).copied().unwrap_or(0) })).collect())),
             ammo: self.items.ammo.iter().map(|(k, n)| (k.clone(), *n)).collect(),
@@ -17713,6 +18458,7 @@ impl World {
         self.pipboy.set_found(&sv.found);
         self.pipboy.active_quest = sv.active_quest.clone();
         self.game.set_custom_marker(sv.marker.map(|(w, x, y)| (w, Vec3::new(x, y, 0.0))));
+        self.shots_back(&sv.shots);
         if let (Some(ws), Some(w)) = (self.weather_sys.as_mut(), self.game.shown_weather()) {
             crate::info!("Weather: the save's {w:08X} goes on");
             ws.resume(w);
@@ -17822,6 +18568,7 @@ impl World {
         let mut files: Vec<String> = self.gun.def.sounds.values().flatten().cloned().collect();
         files.extend((1..=4).map(|k| format!("sound/gun_fire_{k}.wav")));
         files.extend((1..=3).map(|k| format!("sound/impact_flesh_{k}.wav")));
+        files.extend(self.sound.script_files(&[0x0001_D2C5, 0x0001_D2C6, 0x0001_8E9C]));
         files.extend(["menu_focus", "menu_ok", "menu_cancel"].map(|s| format!("sound/{s}_1.wav")));
         files.extend(self.sound.footstep_files(&["Dirt", "ConcSolid", "Wood", "MetalSolid", "MetalSheet"]));
         files.extend(self.loot.stimpak.sound.clone());
@@ -18135,14 +18882,14 @@ impl World {
             let shape = |r: u32, at: Vec3, half: f32, tall: f32| self.game.ref_shape(r).unwrap_or_else(|| nvv_game::pick::Shape::upright(at, half, tall));
             let close = |p: Vec3| p.distance_squared(eye) < 700.0 * 700.0;
             for &k in &self.nearby.containers {
-                if let Some(c) = self.loot.containers.get(k).filter(|c| c.place == here && close(c.pos) && self.loot.has(c.id)) {
+                if let Some(c) = self.loot.containers.get(k).filter(|c| c.place == here && close(c.pos) && self.loot.has(c.id) && (!running || self.game.ref_enabled(c.id))) {
                     things.push((Thing::Chest(k), shape(c.id, c.pos, 30.0, 70.0)));
                 }
             }
             if running {
                 for &k in &self.nearby.terminals {
                     let t = &self.terminals[k];
-                    if t.1 == here && close(t.2) {
+                    if t.1 == here && close(t.2) && self.game.ref_enabled(t.0) {
                         things.push((Thing::Terminal(k), shape(t.0, t.2, 25.0, 110.0)));
                     }
                 }
@@ -18165,7 +18912,7 @@ impl World {
             }
             if let Some(data) = &self.interiors {
                 for (k, d) in data.doors.iter().enumerate() {
-                    if d.at == here && close(Vec3::from(d.pos)) && !self.game.ref_destroyed(d.form_id) {
+                    if d.at == here && close(Vec3::from(d.pos)) && (!running || self.game.ref_enabled(d.form_id)) && !self.game.ref_destroyed(d.form_id) {
                         things.push((Thing::Door(k), shape(d.form_id, d.pos.into(), 45.0, 180.0)));
                     }
                 }
@@ -18232,7 +18979,9 @@ impl World {
             (a.placed[i].form_id, a.placed[i].name.clone())
         };
         if self.game.running() {
-            self.open_loot(id, &name);
+            if !self.by_script(id) {
+                self.open_loot(id, &name);
+            }
             return;
         }
         let got = self.loot.take(id, &self.gun.def.ammo, &mut self.gun.reserve, &mut self.items);
@@ -18613,7 +19362,7 @@ impl World {
                 let t2 = t + dt.min(0.1);
                 if t < PIPBOY_LIGHT_HOLD && t2 >= PIPBOY_LIGHT_HOLD && self.game.player_has(0x0001_5038) {
                     self.pipboy_light = !self.pipboy_light;
-                    self.sound.player("menu_ok", 1, 0.5);
+                    self.ui_sound(if self.pipboy_light { nvv_game::uisounds::LIGHT_ON } else { nvv_game::uisounds::LIGHT_OFF });
                     crate::info!("Pip-Boy light {}", if self.pipboy_light { "on" } else { "off" });
                 }
                 self.circle_held = Some(t2);
@@ -18633,6 +19382,43 @@ impl World {
     /// The Pip-Boy's light on `l` while it is on: around the player's eye.
     fn with_pipboy_light(&self, l: nvv_render::Lighting) -> nvv_render::Lighting {
         pipboy_lit(self.pipboy_light, self.eye, self.blast_light, l)
+    }
+
+    /// The Pip-Boy's "How many?" while up.
+    fn drop_ask_frame(&mut self, pressed: u32, touch: Option<(f32, f32)>) {
+        let Some((id, lot, mut amount, most)) = self.drop_ask.take() else { return };
+        match self.how_many(pressed, touch, &mut amount, most) {
+            Some(true) => self.drop_units(id, amount, lot),
+            Some(false) => {}
+            None => self.drop_ask = Some((id, lot, amount, most)),
+        }
+    }
+
+    /// Drops `n` of item `id` from the Pip-Boy's page.
+    fn drop_units(&mut self, id: u32, n: i32, lot: Option<(crate::gamebarter::Lot, bool)>) {
+        let was_active = id == self.gun.def.id;
+        match self.game.drop_item(id, n, lot) {
+            Ok((msg, made)) => {
+                crate::info!("Pip-Boy: {msg}");
+                self.pipboy.msg = msg.clone();
+                self.toast = Some((msg, 1.5));
+                self.made_items(&made);
+                // Its drop sound [NVForever world_sounds.rs: a reference a drop creates].
+                if !self.sound.item(id, false, None, self.eye, Vec3::X) {
+                    self.sound.player("menu_ok", 1, 0.6);
+                }
+                if was_active && self.game.item_count(id) <= 0 {
+                    self.equip_now(nvv_game::weapon::FISTS_ID);
+                }
+                self.refresh_carried();
+                self.refresh_player_layers(false);
+                self.mobility_in = 0.0;
+            }
+            Err(why) => {
+                self.pipboy.msg = why;
+                self.sound.player("menu_cancel", 1, 0.6);
+            }
+        }
     }
 
     fn pipboy_input(&mut self, pressed: u32) -> u32 {
@@ -18660,6 +19446,10 @@ impl World {
         }
         if moving {
             return 0; // being raised
+        }
+        if self.drop_ask.is_some() {
+            self.drop_ask_frame(pressed, None);
+            return 0;
         }
         let items_main = self.pipboy.tab == nvv_game::pipboy::Tab::Items && self.pipboy.mods.is_none() && self.pipboy.repair.is_none();
         let b = Buttons {
@@ -18829,29 +19619,12 @@ impl World {
                 self.mobility_in = 0.0;
             }
             Action::Drop(id) => {
-                let was_active = id == self.gun.def.id;
-                let lot = self.pipboy.selected_lot(id);
-                match self.game.drop_item(id, lot) {
-                    Ok((msg, made)) => {
-                        crate::info!("Pip-Boy: {msg}");
-                        self.pipboy.msg = msg.clone();
-                        self.toast = Some((msg, 1.5));
-                        self.made_items(&made);
-                        // Its drop sound [NVForever world_sounds.rs: a reference a drop creates].
-                        if !self.sound.item(id, false, None, self.eye, Vec3::X) {
-                            self.sound.player("menu_ok", 1, 0.6);
-                        }
-                        if was_active && self.game.item_count(id) <= 0 {
-                            self.equip_now(nvv_game::weapon::FISTS_ID);
-                        }
-                        self.refresh_carried();
-                        self.refresh_player_layers(false);
-                        self.mobility_in = 0.0;
-                    }
-                    Err(why) => {
-                        self.pipboy.msg = why;
-                        self.sound.player("menu_cancel", 1, 0.6);
-                    }
+                let (lot, most) = (self.pipboy.selected_lot(id), self.pipboy.selected_count(id));
+                if most > crate::gamebarter::ASK_OVER {
+                    self.sound.player("menu_ok", 1, 0.5);
+                    self.drop_ask = Some((id, lot, most, most));
+                } else {
+                    self.drop_units(id, 1, lot);
                 }
             }
             Action::BindHotkey(id) => {
@@ -18945,6 +19718,15 @@ impl World {
             self.hear_noises();
         }
         let mut hits = std::mem::take(&mut self.hits_to_react);
+        // Those that reached their flee spot, for `hitrules::still_flees`.
+        if let Some(g) = self.game.game_mut() {
+            let now = g.time;
+            for (r, _) in self.combat.fleeing.iter().filter(|(_, spot)| **spot) {
+                if let Some(f) = g.awareness.tactics.flights.get_mut(&fnv_sim::FormId(*r)) {
+                    f.arrived.get_or_insert(now);
+                }
+            }
+        }
         let fighting = self.game.detection_settle(&self.detect_people, &hits, &mut self.flee_checks, &mut self.detect_log);
         // The engine clears a flight on calm, death and script cancellation.
         if let Some(g) = self.game.game_mut() {
@@ -19307,6 +20089,10 @@ impl World {
     fn pipboy_touch(&mut self, x: f32, y: f32) {
         let Some(r) = self.rig.as_ref().filter(|r| r.up() && self.pipboy.open) else { return };
         let layout = r.layout;
+        if self.drop_ask.is_some() {
+            self.drop_ask_frame(0, Some((x, y)));
+            return;
+        }
         if let Some(k) = layout.button_at(x, y) {
             self.pipboy.set_tab(nvv_game::pipboy::TABS[k].0);
             crate::info!("Pip-Boy: {} (touch)", nvv_game::pipboy::TABS[k].1);
@@ -19393,12 +20179,17 @@ impl World {
         self.discover_in = 0.5;
         let game = &self.game;
         let reach = |m: &nvv_game::pipboy::MapMarker| game.marker_reach(m.world, m.pos, nvv_game::pipboy::DISCOVER);
+        let mut found = false;
         for index in self.pipboy.discover_markers(self.world, self.body.pos, &reach) {
             let marker = &self.pipboy.markers[index];
             let xp = self.game.find_marker(marker.world, marker.pos);
             let name = &marker.name;
             crate::info!("Location found: {name}, {} XP", xp.unwrap_or(0));
             self.toast = Some((format!("{} {name}", self.game.said("sDiscoveredText", "You have discovered")), 3.0));
+            found = true;
+        }
+        if found {
+            self.ui_sound(nvv_game::uisounds::QUEST_NEW);
         }
     }
 
@@ -19676,7 +20467,9 @@ impl World {
                     Ok(r) => {
                         if self.game.player_place() != before {
                             self.trip = true;
+                            self.load_door_sound(d.form_id, None);
                             crate::info!("Door {:08X}: through to {}", d.form_id, self.place_name(d.to));
+                            self.chase_through(&d);
                             if self.settings.save_on_travel {
                                 self.autosaves.queue();
                             }
@@ -19816,6 +20609,19 @@ impl World {
         self.pitch = 0.0;
         self.door = None;
     }
+}
+
+/// One on the way after the player through a load door (`World::chase_through`).
+struct Chaser {
+    r: u32,
+    from: Place,
+    to: Place,
+    /// The cell the player arrived in.
+    cell: u32,
+    pos: Vec3,
+    rot: f32,
+    /// Seconds until it is at the door.
+    left: f32,
 }
 
 /// Reads `actors/limb_sounds.txt` (`<EXPL id> <near> <far> <files>`).
@@ -20420,6 +21226,30 @@ fn draw_level_up(ui: &mut nvv_render::ui::Ui, lu: &crate::gamelevelup::LevelUp, 
     if lu.on_perks {
         button(at::BACK, true, &format!("O) {}", lu.words.back));
     }
+}
+
+/// Whether a door whose leaf's middle is `at` stands in the way of one going from `from`
+/// to `to` (its next waypoint), near enough to put a hand to it.
+fn door_in_way(from: Vec3, to: Vec3, at: Vec3) -> bool {
+    let (a, b, d) = (from.truncate(), to.truncate(), at.truncate());
+    if (at.z - from.z - 40.0).abs() > 80.0 || a.distance(d) > 130.0 {
+        return false;
+    }
+    let way = b - a;
+    let k = ((d - a).dot(way) / way.length_squared().max(1.0)).clamp(0.0, 1.0);
+    k > 0.0 && (a + way * k).distance(d) < 60.0
+}
+
+#[cfg(test)]
+#[test]
+fn a_chaser_opens_the_door_ahead_and_no_other() {
+    let me = Vec3::ZERO;
+    let door = |x: f32, y: f32, z: f32| Vec3::new(x, y, z + 40.0);
+    assert!(door_in_way(me, Vec3::new(400.0, 0.0, 0.0), door(100.0, 20.0, 0.0)));
+    assert!(!door_in_way(me, Vec3::new(400.0, 0.0, 0.0), door(-100.0, 0.0, 0.0)), "behind");
+    assert!(!door_in_way(me, Vec3::new(400.0, 0.0, 0.0), door(300.0, 0.0, 0.0)), "far off");
+    assert!(!door_in_way(me, Vec3::new(400.0, 0.0, 0.0), door(50.0, 110.0, 0.0)), "beside the way");
+    assert!(!door_in_way(me, Vec3::new(400.0, 0.0, 0.0), door(100.0, 0.0, 200.0)), "the floor above");
 }
 
 /// A menu NVForever opened (a script's message box, a tutorial): its title, text and

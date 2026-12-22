@@ -64,7 +64,8 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
             continue;
         }
         let Some(sig) = forms.sig(FormId(base)) else { continue };
-        if nvv_cooked::loose::NEVER_LOOSE.contains(&sig) {
+        let hidden_door = &sig == b"DOOR" && p.initially_disabled();
+        if nvv_cooked::loose::NEVER_LOOSE.contains(&sig) && !hidden_door {
             continue;
         }
         let Some(modl) = model_path(lo, base, sig) else { continue };
