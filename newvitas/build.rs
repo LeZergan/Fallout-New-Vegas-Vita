@@ -31,6 +31,10 @@ fn main() {
     let gap = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("vita-gap.ld");
     println!("cargo:rerun-if-changed={}", gap.display());
     println!("cargo:rustc-link-arg=-Wl,-T,{}", gap.display());
+    // The heap's lock (src/heap_lock.rs).
+    for f in ["_init_vita_malloc", "__malloc_lock", "__malloc_unlock"] {
+        println!("cargo:rustc-link-arg=-Wl,--wrap={f}");
+    }
     if std::env::var_os("CARGO_FEATURE_DEVSCRIPT").is_some() {
         println!("cargo:rustc-link-arg=-Wl,--wrap=sceGxmDisplayQueueAddEntry");
         println!("cargo:rustc-link-arg=-Wl,--wrap=sceGxmEndScene");

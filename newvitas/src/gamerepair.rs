@@ -81,7 +81,7 @@ impl GameLayer {
             }
             let name = forms.get(*pid).and_then(|f| f.name.clone()).filter(|x| !x.trim().is_empty()).unwrap_or_else(|| g.data.name(*pid));
             let after = fnv_game::repair::merged_condition(&settings, condition, c, skill);
-            parts.push(Part { id: pid.0, name, condition: c, count: n, after });
+            parts.push(Part { id: pid.0, name: crate::gameitems::marked(name, extra.mods), condition: c, count: n, after });
         }
         parts.sort_by(|a, b| a.name.cmp(&b.name).then(b.condition.total_cmp(&a.condition)));
         let name = forms.get(id).and_then(|f| f.name.clone()).unwrap_or_else(|| g.data.name(id));
@@ -195,7 +195,7 @@ impl GameLayer {
                 Quote::Beyond => None,
             };
             let name = forms.get(id).and_then(|f| f.name.clone()).filter(|x| !x.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
-            rows.push(ServiceRow { item: id.0, extra, name, count: n, condition, quote });
+            rows.push(ServiceRow { item: id.0, name: crate::gameitems::marked(name, extra.mods), extra, count: n, condition, quote });
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name).then(a.condition.total_cmp(&b.condition)));
         svc.sel = svc.sel.min(rows.len().saturating_sub(1));

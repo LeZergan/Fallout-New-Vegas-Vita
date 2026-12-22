@@ -8,6 +8,10 @@ mod cpu;
 mod devscript;
 #[cfg(feature = "devscript")]
 mod display_trace;
+#[cfg(feature = "devscript")]
+mod stallwatch;
+#[cfg(target_os = "vita")]
+mod heap_lock;
 mod formats;
 mod gameachievements;
 mod gamequestevents;
@@ -70,6 +74,7 @@ mod mem;
 mod small_cache;
 #[cfg(target_os = "vita")]
 mod storage;
+mod rulesaside;
 mod sys;
 mod world;
 
@@ -243,6 +248,7 @@ fn main() {
     // 5. Workers, then the first real work: NVForever's BSA reader on the game's archives.
     jobs::init(core3);
     jobs::start_frame_helpers(core3);
+    jobs::start_first();
     if config::BOOT_SELFTESTS {
         jobs::check_spread();
         formats::check_archives();
@@ -300,7 +306,11 @@ fn main() {
     let mut spikes_named = 0u32;
     let mut memory_due = false;
     log::mark_main_thread();
+    #[cfg(feature = "devscript")]
+    stallwatch::start(main_tid);
     loop {
+        #[cfg(feature = "devscript")]
+        stallwatch::beat();
         let early = if gfx::timer_pacing() { next_start.saturating_sub(now_us()) } else { 0 };
         let waited_us = early;
         if early > 0 {
@@ -451,9 +461,16 @@ fn main() {
         }
         #[cfg(feature = "devscript")]
         display_trace::reset();
+        // The people's next step on another core while this one waits for the screen.
+        if let Some(w) = world.as_mut() {
+            w.people_step_ahead();
+        }
         let t_present = now_us();
         gfx::present();
         present_us = now_us() - t_present;
+        if let Some(w) = world.as_mut() {
+            w.people_back();
+        }
 
         if frame % config::STATS_EVERY_FRAMES == 0 {
             stats.flush();

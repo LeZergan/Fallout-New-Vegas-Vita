@@ -139,7 +139,8 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
         mib(gl_ram_pool as u64),
         mib(arena_size as u64),
         mib(granted as u64),
-        mib(f.user as u64),
+        // Below zero when the app is over its share: then no thread gets a stack.
+        f.user as i32 as f32 / MIB as f32,
         mib(gl_vram as u64),
         mib(p.gl_vram as u64),
         mib(config::VMEM_CEILING as u64),
@@ -147,6 +148,13 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
         mib(f.cdram as u64),
         mib(f.phycont as u64),
     );
+    #[cfg(target_os = "vita")]
+    {
+        let (waits, lifts, worst) = crate::heap_lock::take_waits();
+        if waits > 0 {
+            crate::info!("Heap lock: {waits} waits of over 1 ms since the last report, the holder lifted {lifts} times, {worst:.1} ms the longest");
+        }
+    }
     if ram_peak > config::RAM_CEILING as u64 {
         crate::perf!(RamBound, "RAM peak {:.1} MiB is over the {:.0} MiB ceiling", mib(ram_peak), mib(config::RAM_CEILING as u64));
     }

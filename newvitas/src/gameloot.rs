@@ -164,7 +164,7 @@ impl GameLayer {
                 let tab = crate::gameitems::tab_of_item(item).unwrap_or(3);
                 let weight = item.weight.unwrap_or(0.0);
                 let free = id == CAPS || weight <= 0.0 || (item.kind == fnv_sim::forms::ItemKind::Ammo && !hardcore);
-                rows.push(Row { free, worn: on, id: id.0, lot, name, count: n, tab, weight, value: worth(forms, id, lot, rule).round() as i32 });
+                rows.push(Row { free, worn: on, id: id.0, lot, name: crate::gameitems::marked(name, lot.mods), count: n, tab, weight, value: worth(forms, id, lot, rule).round() as i32 });
             }
             // By name in byte order, as the original sorts [observed: NVForever
             // barter-menu.md §3], caps first.

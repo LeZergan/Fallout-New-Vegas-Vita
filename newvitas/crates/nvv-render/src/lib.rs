@@ -73,6 +73,12 @@ varying lowp vec4 v_col;
 varying mediump float v_light;
 varying mediump float v_point;
 varying mediump float v_fog;
+#ifdef FADE
+// What comes or goes: (how far it is drawn, 1 / the band it fades over, the share of a
+// cell just loaded that shows, the depth taken off a cutout as below).
+uniform highp vec4 u_fade;
+varying mediump float v_keep;
+#endif
 void main() {
     // About the origin (`about_origin`): small numbers, so near surfaces keep their order
     // in depth; `wp` is the world place for the light and fog.
@@ -83,6 +89,9 @@ void main() {
     wp.z -= u_sink * inside;
     rp.z -= u_sink * inside;
     gl_Position = u_viewproj * rp;
+#ifdef FADE
+    gl_Position.z -= u_fade.w;
+#endif
 #ifdef PACKED
 #ifdef CUTOUT
     // Keep wall and floor cutouts in front of coplanar opaque backing.
@@ -109,7 +118,11 @@ void main() {
     v_uv = a_uv;
 #endif
     v_col = a_col;
-    v_fog = fog_share(length(wp.xyz - u_camera));
+    highp float away = length(wp.xyz - u_camera);
+    v_fog = fog_share(away);
+#ifdef FADE
+    v_keep = clamp((u_fade.x - away) * u_fade.y, 0.0, u_fade.z);
+#endif
 }
 "#;
 
@@ -138,11 +151,20 @@ varying mediump vec3 v_nrm;
 varying mediump vec3 v_half;
 varying mediump float v_rim;
 #endif
+#ifdef FADE
+varying mediump float v_keep;
+#endif
 void main() {
     lowp vec4 t = texture2D(u_tex, v_uv);
     mediump float a = mix(v_col.a, t.a * v_col.a, u_tex_alpha);
 #ifdef CUTOUT
     if (a < u_alpha_ref) discard;
+#endif
+#ifdef FADE
+    // Dissolved over the screen's pixels, as no order of drawing is needed so (the
+    // original's BSFadeNode fades objects in and out by their distance).
+    highp float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    if (a < u_alpha_ref || v_keep <= grain) discard;
 #endif
     // The point light is added after the vertex colour (baked interiors keep their light
     // there, dark where the Pip-Boy's is wanted).
@@ -319,6 +341,8 @@ struct Uniforms {
     tex_alpha: Option<glow::UniformLocation>,
     /// Packed vertices only.
     uv_scale: Option<glow::UniformLocation>,
+    /// The fading program only.
+    fade: Option<glow::UniformLocation>,
     ambient: Option<glow::UniformLocation>,
     sun_col: Option<glow::UniformLocation>,
     fog_col: Option<glow::UniformLocation>,
@@ -360,8 +384,8 @@ pub struct Renderer {
     pub gl: glow::Context,
     /// [plain, cutout]: without and with `discard`.
     programs: [(glow::Program, Uniforms); 2],
-    /// The same two for cooked pages ([`packed`]).
-    packed_programs: [(glow::Program, Uniforms); 2],
+    /// The same two for cooked pages ([`packed`]), and one for what fades in or out.
+    packed_programs: [(glow::Program, Uniforms); 3],
     packed: packed::State,
     /// How far off cooked geometry may be drawn from afar, in pixels (`cooked::LOD_PIXELS`).
     pub lod_pixels: f32,
@@ -402,7 +426,7 @@ impl Renderer {
             let prelude = if vita { PRELUDE_VITA } else { PRELUDE_DESKTOP };
             let plain = build_program(&gl, prelude, vita, "")?;
             let cutout = build_program(&gl, prelude, vita, "#define CUTOUT\n")?;
-            let packed_programs = [build_program(&gl, prelude, vita, "#define PACKED\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n")?];
+            let packed_programs = [build_program(&gl, prelude, vita, "#define PACKED\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FADE\n")?];
             let sky = build_sky_program(&gl, prelude, vita)?;
             let mut textures = texture::TextureCache::new(&gl);
             if vita {
@@ -913,6 +937,7 @@ unsafe fn build_program(gl: &glow::Context, prelude: &str, vita: bool, defines: 
         alpha_ref: loc("u_alpha_ref"),
         tex_alpha: loc("u_tex_alpha"),
         uv_scale: loc("u_uv_scale"),
+        fade: loc("u_fade"),
         ambient: loc("u_ambient"),
         sun_col: loc("u_sun_col"),
         fog_col: loc("u_fog_col"),

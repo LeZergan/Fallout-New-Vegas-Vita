@@ -85,9 +85,13 @@ pub fn notice_no_data() {
 }
 
 pub fn init() -> Option<Gfx> {
-    // vitaGL's garbage collector runs on core 2, away from the main thread.
+    // vitaGL's garbage collector: the main thread waits for it at each frame's end and when a
+    // GPU allocation finds no room (gxm.c `vglSwapBuffers`, gpu_utils.c). On core 2 alone and
+    // one behind the loading worker there, it did not run while that worker decoded a sound
+    // or a texture: frames of 100-690 ms, the main thread asleep (the user's session,
+    // 2026-12-22). Ahead of all but the sound's mix, on any core but the main thread's.
     unsafe {
-        sys::vglSetupGarbageCollector(0x1000_0101, cpu::core_mask(2));
+        sys::vglSetupGarbageCollector(90, cpu::other_cores());
         sys::vglSetCircularPoolSize(config::GL_CIRCULAR_POOL);
     }
 

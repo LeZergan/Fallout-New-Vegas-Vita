@@ -53,6 +53,8 @@ pub struct Script {
     /// The picture wanted, and the frames still to read before the one kept: Vita3K copies
     /// a surface back to the Vita's memory only once a program has been seen reading it.
     shot: Option<(String, u32)>,
+    /// Reads of this shot that came back all black so far.
+    black: u32,
     /// The game's time against the clock's (`pace 8`), for what is long to wait for.
     pub pace: f32,
     /// Sticks held across the lines after (`hold lx ly rx ry`; `hold` alone lets go): moving
@@ -118,7 +120,7 @@ impl Script {
             info!("Script: writes isolated in bench-saves");
         }
         info!("Script: {} lines", lines.len());
-        Some(Self { lines, t: 0.0, shot: None, pace: 1.0, hold: None, beat: 0.0, quiet: 0.0 })
+        Some(Self { lines, t: 0.0, shot: None, black: 0, pace: 1.0, hold: None, beat: 0.0, quiet: 0.0 })
     }
 
     /// One frame: what the pad holds now. False: the script ends the run.
@@ -201,6 +203,10 @@ impl Script {
                 }
                 true
             }
+            "stalls" => {
+                crate::stallwatch::turn_on();
+                true
+            }
             "rear" => {
                 REAR_TAP.store(true, std::sync::atomic::Ordering::Relaxed);
                 true
@@ -254,7 +260,8 @@ impl Script {
             }
             "where" => {
                 if let Some(w) = world {
-                    w.dev_where(words.get(1).and_then(|w| u32::from_str_radix(w, 16).ok()).unwrap_or(0));
+                    let id = form(w, words.get(1)).unwrap_or(0);
+                    w.dev_where(id);
                 }
                 true
             }
@@ -382,6 +389,7 @@ impl Script {
             "shot" => {
                 if t <= dt {
                     self.shot = words.get(1).map(|n| (n.clone(), 8));
+                    self.black = 0;
                 }
                 self.shot.is_none()
             }
@@ -463,6 +471,16 @@ impl Script {
             fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, out: *mut u8);
         }
         unsafe { glReadPixels(0, 0, w as i32, h as i32, 0x1908, 0x1401, px.as_mut_ptr()) }; // GL_RGBA, GL_UNSIGNED_BYTE
+        // The emulator's read of a frame can come back empty: read again, and say so, for a
+        // screen that is black in earnest stays so.
+        if px.chunks_exact(4).all(|p| p[0] | p[1] | p[2] == 0) && self.black < 30 {
+            self.black += 1;
+            self.shot = Some((name, 2));
+            return;
+        }
+        if self.black > 0 {
+            info!("Script: {name} was read black {} times{}", self.black, if self.black >= 30 { ": the screen is black" } else { ", then as drawn" });
+        }
         let mut head = [0u8; 18];
         head[2] = 2;
         head[12..14].copy_from_slice(&w.to_le_bytes());

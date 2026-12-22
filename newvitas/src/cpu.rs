@@ -40,15 +40,23 @@ pub fn pin_current_thread(lane: usize) -> bool {
 }
 
 fn pin_physical(core: usize) -> bool {
+    #[cfg(feature = "devscript")]
+    crate::stallwatch::join();
     unsafe { sys::sceKernelChangeThreadCpuAffinityMask(sys::sceKernelGetThreadId(), core_mask(core)) >= 0 }
 }
 
 /// Lets the calling thread run on every core but the main thread's (3 only if ours). False
 /// when the kernel refuses.
 pub fn allow_cores() -> bool {
+    #[cfg(feature = "devscript")]
+    crate::stallwatch::join();
+    unsafe { sys::sceKernelChangeThreadCpuAffinityMask(sys::sceKernelGetThreadId(), other_cores()) >= 0 }
+}
+
+/// Every core but the main thread's (3 only if ours).
+pub fn other_cores() -> i32 {
     let core3 = CORE3.load(std::sync::atomic::Ordering::Relaxed);
-    let mask = core_mask(physical(1)) | core_mask(2) | if core3 { core_mask(3) } else { 0 };
-    unsafe { sys::sceKernelChangeThreadCpuAffinityMask(sys::sceKernelGetThreadId(), mask) >= 0 }
+    core_mask(physical(1)) | core_mask(2) | if core3 { core_mask(3) } else { 0 }
 }
 
 /// Whether core 3 is ours (CapUnlocker), from [`probe_core3`].
@@ -59,6 +67,8 @@ static CORE3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// work like save encoding and navigation builds off the renderer's core.
 /// The actual mask depends on the placement and the core 3 probe.
 pub fn background() {
+    #[cfg(feature = "devscript")]
+    crate::stallwatch::join();
     let mut mask = core_mask(physical(1)) | sys::SCE_KERNEL_CPU_MASK_USER_2;
     if CORE3.load(std::sync::atomic::Ordering::Relaxed) {
         mask |= sys::SCE_KERNEL_CPU_MASK_USER_3;
@@ -188,6 +198,18 @@ impl RunSample {
         sample.header[0] = 0x80;
         let rc = unsafe { sys::sceKernelGetThreadInfo(tid, std::ptr::addr_of_mut!(sample).cast()) };
         (rc >= 0).then_some(sample)
+    }
+
+    /// The thread's name, state, priority, core and what it waits for (`stallwatch`):
+    /// status 1 runs, 2 is ready to, 8 waits [VitaSDK SceThreadStatus].
+    pub fn describe(&self, id: i32, out: &mut String) {
+        use std::fmt::Write as _;
+        let h = &self.header;
+        out.push_str(" [");
+        for b in h[2..10].iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0) {
+            out.push(b as char);
+        }
+        let _ = write!(out, " {id:x} s{} p{} c{}/{:x} w{:x}:{:x} run {}]", h[11], h[16], h[20], h[18] >> 16, h[21], h[22], self.clocks / 1000);
     }
 
     pub fn report(self, before: Self) -> String {

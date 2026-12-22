@@ -30,6 +30,9 @@ pub enum GameLayer {
     Off,
 }
 
+/// What stays here of a game lent to its thread ([`GameLayer::lend`]).
+pub struct Lent(Sync, std::sync::Arc<crate::gametalk::Voices>);
+
 /// What the game layer was last told of the player.
 #[derive(Default)]
 pub struct Sync {
@@ -614,6 +617,31 @@ impl GameLayer {
         let marker = placed.by_cell.get(&cell)?.iter().filter_map(|r| placed.get(*r)).filter(|r| r.map_marker.is_some() && near(r.pos) < 64.0).min_by(|a, b| near(a.pos).total_cmp(&near(b.pos)))?;
         let to = placed.get(marker.linked?)?;
         Some((to.pos, to.rot[2]))
+    }
+
+    /// Lends the running game to its thread for one step (`crate::rulesaside`); until
+    /// [`Self::take_back`] there is no game here. What stays of it, or the step when none
+    /// may run ahead: no game, a menu of the game's open or its answer due.
+    pub fn lend(&mut self, aside: &crate::rulesaside::RulesAside, step: crate::rulesaside::Step) -> Result<Lent, crate::rulesaside::Step> {
+        match self {
+            GameLayer::Running(g, sync, _) if sync.menu_answer.is_none() && g.top_menu().is_none() && !g.paused() => {}
+            _ => return Err(step),
+        }
+        let GameLayer::Running(g, sync, voices) = std::mem::replace(self, GameLayer::Off) else { unreachable!() };
+        match aside.lend(g, step) {
+            Ok(()) => Ok(Lent(sync, voices)),
+            Err((g, step)) => {
+                *self = GameLayer::Running(g, sync, voices);
+                Err(step)
+            }
+        }
+    }
+
+    /// The game back from its step: the people lent with it, and how long it took (µs).
+    pub fn take_back(&mut self, aside: &crate::rulesaside::RulesAside, lent: Lent) -> (Option<(Box<crate::gameai::GameAi>, Vec<String>)>, u64) {
+        let done = aside.take_back();
+        *self = GameLayer::Running(done.game, lent.0, lent.1);
+        (done.people, done.us)
     }
 
     pub fn game_mut(&mut self) -> Option<&mut fnv_game::Game<'static>> {

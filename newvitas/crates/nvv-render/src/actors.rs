@@ -18,6 +18,9 @@ use std::time::Instant;
 
 /// Model files read at once on the workers, at most.
 const MAX_MODEL_READS: usize = 2;
+/// As many at once, and that long on uploads a frame, behind a loading picture.
+const LOADING_MODEL_READS: usize = 6;
+const LOADING_UPLOAD_MS: f32 = 16.0;
 /// Main-thread time per frame for uploading read models.
 const UPLOAD_BUDGET_MS: f32 = 4.0;
 
@@ -328,11 +331,15 @@ pub fn legs_prevent_run(crippled_legs: usize, ignore_crippled: bool) -> bool {
 /// game crosses between clips; the length is a guess].
 const BLEND: f32 = 0.25;
 /// The Rust port's body LOD (`vita/nvv-game/src/actor_anim.rs`): farther, the last pose kept.
-const ANIMATE_WITHIN: f32 = 3000.0;
+/// Its distances (3000, 1200, 2200) are widened: people 17 m off moved their legs every
+/// second frame while they walked on every frame, and past 43 m slid without moving them
+/// (the user's Vita session, 2026-12-22: "stuttery"); 4.6 people are drawn on average there
+/// and 12 at most, 0.5 ms of poses.
+const ANIMATE_WITHIN: f32 = ACTOR_DISTANCE;
 /// Within this, posed every frame (the Rust port: Vita only; this renderer is the Vita's).
-const SKIN_EVERY_FRAME_WITHIN: f32 = 1200.0;
+const SKIN_EVERY_FRAME_WITHIN: f32 = 3000.0;
 /// Beyond this (and within `ANIMATE_WITHIN`) posed every third frame, else every second.
-const SKIN_EVERY_THIRD_BEYOND: f32 = 2200.0;
+const SKIN_EVERY_THIRD_BEYOND: f32 = 5000.0;
 /// The furthest a head turns to look at something, radians (neck and head together)
 /// [design].
 const LOOK_LIMIT: f32 = 1.05;
@@ -481,6 +488,11 @@ pub struct ActorSet {
     pub placed: Vec<Placed>,
     pub states: Vec<ActorState>,
     skeletons: HashMap<String, Option<Rc<SkelRt>>>,
+    /// A loading picture is up: more is read at once.
+    pub loading: bool,
+    /// The last [`Self::draw`]: where, and how many models, skeletons and people's clips it
+    /// wanted that were not in yet.
+    wanting: (Option<Place>, usize),
     rigs: RigReads,
     /// Skeletons asked for and not in memory, for the workers to read ([`Self::skeleton`]).
     rigs_wanted: Vec<String>,
@@ -726,6 +738,8 @@ impl ActorSet {
             })
             .collect();
         Some(Ok(ActorSet {
+            loading: false,
+            wanting: (None, 0),
             timed: true,
             near_buf: Vec::new(),
             pose_kept: HashMap::new(),
@@ -823,6 +837,8 @@ impl ActorSet {
             anims: HashMap::new(),
             programs,
             stats: ActorStats::default(),
+            loading: false,
+            wanting: (None, 0),
             sync: true,
             held: HashMap::new(),
             weapon_motion: HashMap::new(),
@@ -949,8 +965,15 @@ impl ActorSet {
         if let Some(rig) = self.skeletons.get(name) {
             return rig.clone();
         }
-        self.rigs.request(&self.dir, name, spawn);
+        self.wanting.1 += 1;
+        self.rigs.request_up_to(&self.dir, name, spawn, if self.loading { 4 } else { 2 });
         None
+    }
+
+    /// Whether everything the last draw of `place` wanted was in (people, loose and moving
+    /// objects: they came in one by one after the loading picture had gone).
+    pub fn all_in(&self, place: Place) -> bool {
+        self.wanting == (Some(place), 0)
     }
 
     /// The skeleton `name` when it is in memory. In the streamed world one that is not is
@@ -1746,7 +1769,8 @@ impl ActorSet {
             SYNC_LOAD_US[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return out;
         }
-        if !self.pending.contains(name) && self.pending.len() < MAX_MODEL_READS {
+        self.wanting.1 += 1;
+        if !self.pending.contains(name) && self.pending.len() < if self.loading { LOADING_MODEL_READS } else { MAX_MODEL_READS } {
             self.pending.insert(name.to_string());
             let (dir, n, tx) = (self.dir.clone(), name.to_string(), self.tx.clone());
             spawn(Box::new(move || {
@@ -1785,7 +1809,7 @@ impl ActorSet {
             self.anims.insert(name, a);
         }
         let t = Instant::now();
-        while t.elapsed().as_secs_f32() * 1000.0 < UPLOAD_BUDGET_MS {
+        while t.elapsed().as_secs_f32() * 1000.0 < if self.loading { LOADING_UPLOAD_MS } else { UPLOAD_BUDGET_MS } {
             let Ok((name, load)) = self.rx.try_recv() else { break };
             self.pending.remove(&name);
             self.upload(r, &name, load);
@@ -1892,6 +1916,7 @@ impl ActorSet {
         mark(1, &mut t);
         self.stats.drawn = 0;
         self.stats.triangles = 0;
+        self.wanting = (Some(place), 0);
         let dt = (seconds - self.last_seconds).clamp(0.0, 0.1);
         self.last_seconds = seconds;
         let objects: Vec<SwapObject> = self.objects.iter().filter(|o| o.shown && o.place == place && o.world.w_axis.truncate().distance(camera) < ACTOR_DISTANCE).cloned().collect();
@@ -1947,6 +1972,7 @@ impl ActorSet {
             // Not drawn until a clip is in: in its bind pose it stood a frame or more with
             // its arms out (a T-pose) as it came into view.
             if anim.is_none() && p.anim.is_some() && !self.ragdoll.contains_key(&i) {
+                self.wanting.1 += usize::from(clip_name.or(p.anim.as_deref()).is_some_and(|c| !self.anims.contains_key(c)));
                 continue;
             }
             let drawn_clip = if anim.is_some() { clip_name.map(str::to_string) } else { None };
@@ -1991,9 +2017,9 @@ impl ActorSet {
             let changed = self.shown.get(&i).is_some_and(|(c, _)| *c != drawn_clip);
             // The Rust port's visual LOD for bodies (`vita/nvv-game/src/actor_anim.rs`:
             // ANIMATE_WITHIN, SKIN_EVERY_FRAME_WITHIN, SKIN_EVERY_THIRD_BEYOND; the user
-            // allowed reduced visual fidelity, 2026-11-12): beyond 1200 units a body keeps
-            // its last pose every other frame, beyond 2200 two frames of three (staggered by
-            // actor), beyond 3000 always; never while its clip or idle changes, a blend
+            // allowed reduced visual fidelity, 2026-11-12): beyond 3000 units a body keeps
+            // its last pose every other frame, beyond 5000 two frames of three (staggered by
+            // actor); never while its clip or idle changes, a blend
             // runs, an arms' clip plays, or it falls, dies or lies in a ragdoll. Clocks run
             // on; where it stands follows it every frame.
             let away = st.pos.distance(camera);

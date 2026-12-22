@@ -124,6 +124,11 @@ fn crit_magic(g: &mut Game, weapon: &WeaponStats, attacker: FormId, target: Form
     }
 }
 
+/// Whether they have been read, or found missing: nothing more comes.
+pub fn data_settled() -> bool {
+    DATA.get().is_some()
+}
+
 pub fn data() -> Option<&'static CombatData> {
     DATA.get()?.as_ref()
 }
@@ -657,6 +662,12 @@ impl GameLayer {
         let GameLayer::Running(g, ..) = self else { return Vec::new() };
         let mut t = crate::now_us();
         npcsense::settle_round(data(), g, people, hits, checks, log, &mut |k| t = detect_us(k, t))
+    }
+
+    /// Why `r` would attack the player now, for the log.
+    pub fn why_hostile(&mut self, r: u32) -> String {
+        let GameLayer::Running(g, ..) = self else { return String::new() };
+        g.hostility_text(FormId(r), FormId::PLAYER_REF).unwrap_or_else(|| "called by an ally or alarmed".into())
     }
 
     /// Whether actor `r` is out cold (knocked out, or SetUnconscious), and whether it is
@@ -1248,6 +1259,10 @@ impl WeaponAhead {
             let _ = tx.send((id, load(id)));
         }));
         true
+    }
+
+    pub fn asked(&self, id: u32) -> bool {
+        self.asked.contains(&id)
     }
 
     /// The files read since: kept in `into` unless read there meanwhile (that one stays).

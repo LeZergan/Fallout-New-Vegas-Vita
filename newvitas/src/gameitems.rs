@@ -70,6 +70,16 @@ pub(crate) fn tab_of_item(item: &fnv_sim::forms::Item) -> Option<usize> {
     tab_of(item.kind)
 }
 
+/// A list's name of an item: a weapon with a mod on has a "+" after its own
+/// (InventoryListBox::PopulateInventoryList, decomp fallout/interface/listbox.cpp:3257;
+/// InventoryMenu::InitFunc @fnv 0x00782850).
+pub(crate) fn marked(mut name: String, mods: u8) -> String {
+    if mods != 0 {
+        name.push('+');
+    }
+    name
+}
+
 impl GameLayer {
     /// The player's inventory, as the Pip-Boy lists it (playable items, by tab and name).
     pub fn inventory(&self) -> Vec<InvItem> {
@@ -99,7 +109,7 @@ impl GameLayer {
             let Some(tab) = tab_of_item(item) else { continue };
             let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
             let value = crate::gamebarter::worth(forms, id, lot, rule).round() as i32;
-            out.push(InvItem { id: id.0, name, count: n, tab, equipped, weight: item.weight.unwrap_or(0.0), value, lot, key: item.kind == fnv_sim::forms::ItemKind::Key });
+            out.push(InvItem { id: id.0, name: marked(name, lot.mods), count: n, tab, equipped, weight: item.weight.unwrap_or(0.0), value, lot, key: item.kind == fnv_sim::forms::ItemKind::Key });
         }
         out.sort_by(|a, b| a.tab.cmp(&b.tab).then(a.name.cmp(&b.name)).then(b.equipped.cmp(&a.equipped)).then(b.lot.condition.total_cmp(&a.lot.condition)));
         out
@@ -268,6 +278,14 @@ impl GameLayer {
     pub fn holds_weapon(&self) -> bool {
         let GameLayer::Running(g, ..) = self else { return false };
         g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.equipped_iter().any(|w| g.world.forms.item(w).is_some_and(|d| d.kind == fnv_sim::forms::ItemKind::Weapon)))
+    }
+
+    /// The weapon NVForever's player has equipped.
+    pub fn equipped_weapon(&self) -> Option<u32> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let inv = g.world.peek(FormId::PLAYER_REF)?.inventory.as_ref()?;
+        let held = inv.equipped_iter().find(|w| g.world.forms.item(*w).is_some_and(|d| d.kind == fnv_sim::forms::ItemKind::Weapon)).map(|w| w.0);
+        held
     }
 
     /// Display name of item `id`, if known.

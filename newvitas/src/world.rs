@@ -100,6 +100,11 @@ impl Loaded {
     }
 }
 
+/// The loading picture waits this long at most for a place, and for its people and things
+/// after it, seconds.
+const PLACE_WAIT: f32 = 45.0;
+const PEOPLE_WAIT: f32 = 6.0;
+
 fn spawn_job(job: Box<dyn FnOnce() + Send>) {
     crate::jobs::spawn(job);
 }
@@ -202,7 +207,13 @@ pub struct World {
     subtitle: Option<(String, String, u64)>,
     /// NVForever's AI walking the actors of the loaded area (phase 4), each actor's index
     /// by reference, each walker's smoothed speed, and seconds to the next presence check.
-    gai: Option<crate::gameai::GameAi>,
+    gai: Option<Box<crate::gameai::GameAi>>,
+    /// The seconds of the people's step this frame took on the main thread or had taken
+    /// for it, while nothing stops them: what the next step may be begun with.
+    people_dt: Option<f32>,
+    /// The people's step of this frame was done while the last one waited for the screen:
+    /// its lines for the log.
+    people_ahead: Option<Vec<String>>,
     ai_index: std::collections::HashMap<u32, usize>,
     /// The poses designers left corpses in (`actors/poses.txt`, by reference), the ones
     /// laid out so far, and seconds to the next look.
@@ -499,6 +510,8 @@ pub struct World {
     npc_seen: HashMap<usize, u32>,
     /// Counts the AI's drawing rounds (for `npc_seen`).
     npc_tick: u32,
+    /// The actor turning to the player who spoke to it ([`World::turn_to_me`]).
+    turning_to_me: Option<usize>,
     /// Where the third-person body's feet are drawn while on furniture.
     seat_feet: Vec3,
     /// Each actor's last line of sight to the player: from where, to where, clear, and the
@@ -712,6 +725,8 @@ pub struct World {
     /// The game's loading screens, and a fast travel's loading under way (since when).
     loading_art: LoadingArt,
     travel_loading: Option<std::time::Instant>,
+    /// Since when the place behind the loading picture is in, its people still coming.
+    shown_after: Option<std::time::Instant>,
     loading_was: bool,
     /// Down the sights: 0 at the hip, 1 aiming (held L, eased).
     aim: f32,
@@ -723,6 +738,8 @@ pub struct World {
     /// A weapon asked for, its files being read on a worker: its id, the worker's answer
     /// (files read, microseconds), when it was asked.
     pending_equip: Option<(u32, std::sync::mpsc::Receiver<(usize, u64)>, u64)>,
+    /// A save's mines and shots that wait for the combat rules to be read.
+    shots_waiting: Vec<nvv_game::save::ShotSave>,
     /// A thrown explosive lit in the hand: seconds its fuse has burnt; then what it had
     /// burnt when thrown (the projectile starts that old).
     cook: Option<f32>,
@@ -941,6 +958,11 @@ pub struct World {
     /// NVForever's game layer (read on its own thread while the world loads, then run each
     /// frame).
     game: crate::gamelayer::GameLayer,
+    /// The rules' own thread, what stays here of the game while it is lent to it, and
+    /// whether the coming frame's step is already done (`crate::rulesaside`).
+    rules_aside: Option<crate::rulesaside::RulesAside>,
+    rules_lent: Option<crate::gamelayer::Lent>,
+    rules_ahead: bool,
     /// The main menu while it is up (at boot), the save its Continue restores, its art, and
     /// whether Quit was chosen.
     menu: Option<nvv_game::mainmenu::MainMenu>,
@@ -1759,8 +1781,10 @@ pub fn load() -> Option<World> {
                 Some(g) => crate::info!("NPC AI: {} navmesh pieces (nvv-navpieces)", g.pieces()),
                 None => crate::warn!("NPC AI: no cooked/nav/nvf.idx (nvv-navpieces): actors stand"),
             }
-            g
+            g.map(Box::new)
         },
+        people_dt: None,
+        people_ahead: None,
         ai_index: std::collections::HashMap::new(),
         corpse_poses: read_corpse_poses(),
         corpses_laid: 0,
@@ -1956,6 +1980,7 @@ pub fn load() -> Option<World> {
         npc_seats: HashMap::new(),
         npc_seen: HashMap::new(),
         npc_tick: 0,
+        turning_to_me: None,
         seat_feet: Vec3::ZERO,
         sight_kept: HashMap::new(),
         outfits: {
@@ -2110,11 +2135,13 @@ pub fn load() -> Option<World> {
         ground_marks: [None, None],
         loading_art: LoadingArt::default(),
         travel_loading: None,
+        shown_after: None,
         loading_was: false,
         aim: 0.0,
         cine: false,
         vats_cam: None,
         pending_equip: None,
+        shots_waiting: Vec::new(),
         cook: None,
         throw_cooked: None,
         throwing: None,
@@ -2219,6 +2246,9 @@ pub fn load() -> Option<World> {
         vats_aim: Vec::new(),
         vats_whole_targets: Vec::new(),
         game: game_layer,
+        rules_aside: crate::rulesaside::RulesAside::start(),
+        rules_lent: None,
+        rules_ahead: false,
         menu: None,
         import_files: Vec::new(),
         import_job: None,
@@ -2900,7 +2930,10 @@ impl World {
         let tick = hold || !paused || self.wait.is_some() || self.race_menu.is_some();
         // The world's own time (V.A.T.S., Turbo, the death's shot slow it); a menu's scripts
         // go by the clock on the wall.
-        if let Some(l) = self.game.frame(tick, hold, if dt > 0.0 { dt } else { frame_dt }) {
+        // This frame's step may have run beside the last one's drawing already.
+        let ahead = std::mem::take(&mut self.rules_ahead);
+        let step_ahead = !paused && !hold;
+        if let Some(l) = self.game.frame(tick && !ahead, hold, if dt > 0.0 { dt } else { frame_dt }) {
             crate::info!("{l}");
             let (running, shown) = self.game.quest_counts();
             crate::info!("Game layer: {running} quests running, {shown} with an objective shown (the Pip-Boy's Quests page)");
@@ -3126,11 +3159,9 @@ impl World {
                 let i = self.ai_index.get(&r).copied();
                 let name = i.and_then(|i| Some(self.actors.as_ref()?.borrow().placed[i].name.clone())).filter(|n| !n.is_empty()).unwrap_or(nv_name);
                 crate::info!("{name} talks to the player (NVForever started it)");
-                if let (Some(i), Some(a)) = (i, &self.actors) {
-                    let mut a = a.borrow_mut();
-                    let to = self.body.pos - a.states[i].pos;
+                if let Some(i) = i.filter(|_| self.actors.is_some()) {
                     if !self.npc_seats.contains_key(&i) {
-                        a.states[i].rot_z = to.x.atan2(to.y);
+                        self.turning_to_me = Some(i);
                     }
                 }
                 self.live = Some(LiveTalk { actor: i.unwrap_or(usize::MAX), npc: r, name, sel: 0, said: String::new(), hits: Vec::new(), offered: 0 });
@@ -3141,6 +3172,7 @@ impl World {
         self.note("nearby", t_near);
         let t_ai = crate::now_us();
         let t = crate::now_us();
+        self.turn_to_me(dt);
         self.npc_ai(dt, paused);
         let t = self.ai_part("ai.npcs", "npc AI", t);
         for (k, name) in AI_NPC_PARTS.iter().enumerate() {
@@ -3508,7 +3540,7 @@ impl World {
                     walk_t = now;
                 }};
             }
-            self.collision.update(self.body.pos, &spawn_job);
+            self.collision.update(self.body.pos, &crate::jobs::spawn_first);
             walk_mark!(0);
             if self.land_on_ground {
                 if let Some(g) = self.scene.height_at(self.body.pos.x, self.body.pos.y) {
@@ -3969,7 +4001,9 @@ impl World {
         }
         // The draw cycle's clips are this weapon's (lengths, Attach and Detach keys).
         self.sync_draw_clips();
-        let armed = self.walking && !self.body.swimming && !talking && self.talk.is_none() && !self.holstered && !self.controls_off[2];
+        // With another weapon asked for, the held one is put away and strikes no more: it
+        // was thrown or fired once again while the new one's files were read.
+        let armed = self.walking && !self.body.swimming && !talking && self.talk.is_none() && !self.holstered && !self.controls_off[2] && self.pending_equip.is_none();
         self.fight(dir, armed, pull, reload && !vats_active && !restoring_sim, dt);
         self.note("fight", t);
         // fallout/ai/playercharacter.cpp PlayerCharacter::UpdateCamera
@@ -4241,14 +4275,23 @@ impl World {
             self.note("in.shadow", t_shadow);
         }
         self.doors_ahead(real_dt);
+        if self.inside.is_some() && step_ahead {
+            self.rules_step_ahead(dt);
+        }
         if let Some((cell, w, since, logged)) = &mut self.inside {
             // The room's parts, noted once the room's borrow ends.
             let t_update = crate::now_us();
             w.set_upload_budget(if *logged { config::UPLOAD_BUDGET_MS } else { config::LOADING_UPLOAD_BUDGET_MS });
-            w.update(&mut self.renderer, self.eye, &spawn_job);
+            w.update(&mut self.renderer, self.eye, &crate::jobs::spawn_first);
             let t_update_end = crate::now_us();
+            // The room is shown with its people and things in it.
             if !*logged && w.settled(self.eye) {
+                self.shown_after.get_or_insert_with(std::time::Instant::now);
+            }
+            let people = self.actors.as_ref().is_none_or(|a| a.borrow().all_in(Place::Interior(*cell)));
+            if !*logged && self.shown_after.is_some_and(|t| people || t.elapsed().as_secs_f32() > PEOPLE_WAIT) {
                 *logged = true;
+                crate::info!("Loading: the people and things here {} {:.0} ms after the place", if people { "in" } else { "not all in" }, self.shown_after.take().map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0));
                 let s = &w.stats;
                 let name = self.interiors.as_ref().and_then(|d| d.interior(*cell)).map_or(String::new(), |i| i.name.clone());
                 crate::info!(
@@ -4315,6 +4358,7 @@ impl World {
                 self.note_span("in.room", t_room, t_actors);
                 self.note_span("in.actors", t_actors, t_drawn);
                 self.take_draw_parts();
+                self.rules_back();
                 let t_body = crate::now_us();
                 self.draw_body(&viewproj, cam, &al, dt);
                 let t_fx = crate::now_us();
@@ -4371,14 +4415,19 @@ impl World {
         self.scene_detail = approach_detail(self.scene_detail, [reach.small, reach.pixels], real_dt);
         // Keep world geometry from jumping to scope-level detail in close-ups.
         self.renderer.lod_pixels = self.dev_lod_px.unwrap_or(self.scene_detail[1] * (1.0 + self.talk_cam * 0.45));
+        self.pick_outdoor_lamps(dt);
+        self.rules_back();
+        if step_ahead {
+            self.rules_step_ahead(dt);
+        }
         let t_stream = crate::now_us();
         let mut cells_freed = false;
         if let Loaded::Streamed(w, lod) = &mut self.scene {
             let uploading = self.travel_loading.is_some() || self.loading_was;
             w.set_upload_budget(if uploading { config::LOADING_UPLOAD_BUDGET_MS } else { config::UPLOAD_BUDGET_MS });
-            w.update(&mut self.renderer, self.eye, &spawn_job);
+            w.update(&mut self.renderer, self.eye, &crate::jobs::spawn_first);
             if let Some(l) = lod {
-                l.update(&mut self.renderer, self.eye, &spawn_job);
+                l.update(&mut self.renderer, self.eye, &crate::jobs::spawn_first);
             }
             if w.stats.unloaded > self.scene_unloaded_seen {
                 self.scene_unloaded_seen = w.stats.unloaded;
@@ -4419,7 +4468,6 @@ impl World {
         let t_shadow = crate::now_us();
         self.cast_shadows(&viewproj, cam, &light, None, dt);
         self.note("shadow", t_shadow);
-        self.pick_outdoor_lamps(dt);
         let t_draw = crate::now_us();
         match &self.scene {
             Loaded::Streamed(w, lod) => draw_world(
@@ -4445,6 +4493,7 @@ impl World {
         self.note("draw", t_draw);
         self.take_draw_parts();
         self.record("draw.plan", nvv_render::cooked::PLAN_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
+        self.rules_back();
         // The player's body, effects, gun and V.A.T.S. overlay, each its own part of the frame
         // (late-frame lines and the stats line); "body" stays their sum, recorded only.
         let t_body = crate::now_us();
@@ -6629,6 +6678,17 @@ impl World {
                             self.weapon_ahead.ask(w.0, false, |j| crate::jobs::spawn(j), move |w| nvv_game::weapon::WeaponDef::load_id(&dir, w));
                         }
                     }
+                    // And those built into it: a Securitron's were read on the frame a fight
+                    // with them began (66 of its 146 ms, the user's session, 2026-12-22).
+                    if self.combat.stances.rigs.contains_key(&a.placed[i].skeleton) {
+                        let built_in = g.world.peek(id).and_then(|s| s.inventory.as_ref()).and_then(|inv| {
+                            inv.iter().filter(|x| x.1 > 0).map(|x| x.0 .0).find(|w| self.combat.stances.embedded.contains_key(w) && !self.npc_weapons.contains_key(w) && !self.weapon_ahead.asked(*w))
+                        });
+                        if let Some(w) = built_in {
+                            let dir = std::path::PathBuf::from(config::cooked_dir());
+                            self.weapon_ahead.ask(w, false, |j| crate::jobs::spawn(j), move |w| nvv_game::weapon::WeaponDef::load_id(&dir, w));
+                        }
+                    }
                 }
             }
             // Who fights whom among the actors near, as NVForever's combat AI has it (not the
@@ -6743,7 +6803,7 @@ impl World {
                 self.combat.track_player_fight(r);
                 self.combat.arms.hostile.insert(r, gun);
                 self.combat.peaceful.remove(&r);
-                crate::info!("NPCs: {} fights the player (NVForever), {}", a.placed[i].name, if gun.is_some() { "with a gun" } else { "up close" });
+                crate::info!("NPCs: {} fights the player (NVForever), {}: {}", a.placed[i].name, if gun.is_some() { "with a gun" } else { "up close" }, g.hostility_text(fnv_sim::FormId(r), fnv_sim::FormId::PLAYER_REF).unwrap_or_default());
             }
             drop(a);
             if first {
@@ -6912,6 +6972,8 @@ impl World {
             }
         }
         ai_mark(1, &mut ai_t);
+        let ahead = self.people_ahead.take();
+        self.people_dt = None;
         // The hours of a wait or a sleep: everyone goes where it would have gone.
         let rested = gai.owes();
         if rested {
@@ -6923,7 +6985,12 @@ impl World {
         if !paused && g.dialogue.is_none() && talking_to.is_none() {
             g.player.live_capsule = Some([nvv_phys::RADIUS, nvv_phys::HEIGHT]);
             gai.viewer = Some((here, self.eye.to_array()));
-            for l in gai.step(g, dt) {
+            for l in ahead.unwrap_or_else(|| gai.step(g, dt)) {
+                crate::info!("{l}");
+            }
+            self.people_dt = Some(dt);
+        } else {
+            for l in ahead.into_iter().flatten() {
                 crate::info!("{l}");
             }
         }
@@ -7392,8 +7459,18 @@ impl World {
                 self.equip(id);
             }
             // Another weapon the script gave and equipped at once is not in the list of the
-            // carried yet: the hand waits for it. Empty now, it would take it off again.
-            None if self.game.holds_weapon() => {}
+            // carried yet (its names are read on a worker, 7 s behind a load's reads on the
+            // device, 2026-12-22): it comes to the hand all the same. One without a cooked
+            // file does not, and the hand is left as it is.
+            None if self.game.holds_weapon() => {
+                if let Some(id) = self.game.equipped_weapon().filter(|&id| id != held && !self.not_cooked.contains(&id)) {
+                    crate::info!("Weapon: a script gave and equipped {id:08X}: in hand");
+                    self.equip(id);
+                    if self.pending_equip.is_none() {
+                        self.not_cooked.insert(id);
+                    }
+                }
+            }
             // One the game had and has no more (a casino's guards took it, a script's
             // RemoveAllItems) leaves the hand too.
             None if held != nvv_game::weapon::FISTS_ID && self.throwing.is_none() && (self.game.item_count(held) > 0 || self.held_known == held) => {
@@ -7844,7 +7921,7 @@ impl World {
                 let k = self.game.loot_move(s.container, me, (r.id, r.lot), r.count);
                 if k > 0 {
                     got += 1;
-                    s.moved.push((r.name.clone(), k));
+                    s.moved.push((r.name.trim_end_matches('+').to_string(), k));
                 }
             }
             // Its own sound (ContainerMenu, interface/menus/containermenu.cpp, "UIItemTakeAll").
@@ -7908,8 +7985,8 @@ impl World {
             self.took_off(&[r.id]);
         }
         if moved > 0 {
-            s.msg = format!("{}{} {}", r.name, if moved > 1 { format!(" ({moved})") } else { String::new() }, if s.side == 0 { "{added}" } else { "{removed}" });
-            s.moved.push((r.name.clone(), if s.side == 0 { moved } else { -moved }));
+            s.msg = format!("{}{} {}", r.name.trim_end_matches('+'), if moved > 1 { format!(" ({moved})") } else { String::new() }, if s.side == 0 { "{added}" } else { "{removed}" });
+            s.moved.push((r.name.trim_end_matches('+').to_string(), if s.side == 0 { moved } else { -moved }));
             self.mobility_in = 0.0;
             // Taken: its pick-up sound; put in: its drop sound [NVForever world_sounds.rs].
             if !self.sound.item(r.id, s.side == 0, None, self.eye, Vec3::X) {
@@ -9027,6 +9104,16 @@ impl World {
             n.seats = self.seats.iter().enumerate().filter(|(_, t)| t.1 == here && near(t.2)).map(|(i, _)| i).collect();
             n.terminals = self.terminals.iter().enumerate().filter(|(_, t)| t.1 == here && near(t.2)).map(|(i, _)| i).collect();
             n.at = feet;
+        }
+        // The load doors by where their models stand: the Lucky 38's lies 1,000 units from
+        // the point it is placed by.
+        let running = self.game.running();
+        if changed || n.doors_running != running {
+            n.doors_running = running;
+            n.doors = self.interiors.as_ref().map_or(Vec::new(), |data| {
+                let shaped = data.doors.iter().enumerate().filter(|(_, d)| d.at == here).map(|(k, d)| (k, self.game.ref_shape(d.form_id).unwrap_or_else(|| nvv_game::pick::Shape::upright(d.pos.into(), 45.0, 180.0))));
+                shaped.filter(|(_, s)| (s.closest(feet) - feet).truncate().length() < NEAR_OBJECTS).collect()
+            });
         }
         if need_actors {
             n.age = 0.0;
@@ -10204,9 +10291,8 @@ impl World {
             let name = actors.borrow().placed[i].name.clone();
             if self.game.open_wheel(npc) {
                 let mut a = actors.borrow_mut();
-                let to = self.body.pos - a.states[i].pos;
                 if !self.npc_seats.contains_key(&i) {
-                    a.states[i].rot_z = to.x.atan2(to.y);
+                    self.turning_to_me = Some(i);
                 }
                 drop(a);
                 let buttons = self.game.wheel_view();
@@ -10221,9 +10307,8 @@ impl World {
             match self.game.talk_start(npc) {
                 Ok(open) => {
                     let mut a = actors.borrow_mut();
-                    let to = self.body.pos - a.states[i].pos;
                     if !self.npc_seats.contains_key(&i) {
-                        a.states[i].rot_z = to.x.atan2(to.y);
+                        self.turning_to_me = Some(i);
                     }
                     drop(a);
                     self.talk_ok.clear();
@@ -10249,9 +10334,8 @@ impl World {
             return;
         };
         let mut a = actors.borrow_mut();
-        let to = self.body.pos - a.states[i].pos;
         if !self.npc_seats.contains_key(&i) {
-            a.states[i].rot_z = to.x.atan2(to.y);
+            self.turning_to_me = Some(i);
         }
         crate::info!("Talking to {} ({} topics cooked)", conv.name, conv.nodes.len());
         drop(a);
@@ -12095,8 +12179,8 @@ impl World {
             let a = a.borrow();
             let i = a.placed.iter().position(|p| p.form_id == r)?;
             Some((a.placed[i].place, a.states[i].pos))
-        }) else {
-            crate::warn!("Script: no actor {r:08X}");
+        }).or_else(|| self.dev_place_of(r)) else {
+            crate::warn!("Script: no actor or thing {r:08X}");
             return;
         };
         // South of it, facing north.
@@ -12291,6 +12375,7 @@ impl World {
         if self.dev_god && self.dev_scene_check <= 0.0 {
             // Quietly (not through dev_run's log line every time).
             if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
+                g.toggles.god_mode = true;
                 let ctx = fnv_game::game::RunCtx { self_ref: Some(fnv_sim::FormId::PLAYER_REF), action_ref: None, quest: None };
                 let _ = g.run_source("player.RestoreAV Health 9999", ctx);
             }
@@ -12630,9 +12715,10 @@ impl World {
 
     #[cfg(feature = "devscript")]
     pub fn dev_travel(&mut self, name: &str) {
-        match self.pipboy.markers.iter().position(|m| m.name.starts_with(name)) {
+        let name = name.to_lowercase();
+        match self.pipboy.markers.iter().position(|m| m.name.to_lowercase().starts_with(&name)) {
             Some(i) => self.fast_travel(i),
-            None => crate::warn!("Script: no marker {name}"),
+            None => crate::warn!("Script: no marker {name}; {:?}", self.pipboy.markers.iter().map(|m| m.name.as_str()).take(30).collect::<Vec<_>>()),
         }
     }
 
@@ -13357,6 +13443,74 @@ impl World {
                 crate::info!("Ambient: nearest marker {:08X} ({:08X}) {:.0} units away, enabled {shown:?}, range {:?}", m.reference, m.sound, m.pos.distance(eye), self.sound.sound_range(m.sound));
             }
         }
+    }
+
+    /// The coming frame's step of the game's rules, begun on their own thread while this one
+    /// is drawn: nothing may ask the game until [`Self::rules_back`].
+    fn rules_step_ahead(&mut self, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
+        if let Some(aside) = self.rules_aside.as_ref() {
+            self.rules_lent = self.game.lend(aside, crate::rulesaside::Step::Rules(dt)).ok();
+        }
+    }
+
+    /// The people's next step, begun on the rules' thread while this frame waits for the
+    /// screen. Nothing of the world may be asked until [`Self::people_back`].
+    pub fn people_step_ahead(&mut self) {
+        let Some(dt) = self.people_dt.take() else { return };
+        let (Some(aside), Some(people)) = (self.rules_aside.as_ref(), self.gai.take()) else { return };
+        match self.game.lend(aside, crate::rulesaside::Step::People(people, dt)) {
+            Ok(lent) => self.rules_lent = Some(lent),
+            Err(crate::rulesaside::Step::People(people, _)) => self.gai = Some(people),
+            Err(_) => {}
+        }
+    }
+
+    /// The one the player speaks to turns to the player on the spot, at a walker's standing
+    /// turn rate (NVForever `fnv_nav::follow::SPOT_TURN_RATE`), and stays that way for its
+    /// own walk after. It faced the player from one frame to the next before, and back again
+    /// at the end of the talk.
+    fn turn_to_me(&mut self, dt: f32) {
+        let (Some(i), Some(actors)) = (self.turning_to_me, self.actors.as_ref()) else { return };
+        let mut a = actors.borrow_mut();
+        let r = a.placed[i].form_id;
+        let s = &mut a.states[i];
+        let off = nvv_game::combat::heading_off(s.rot_z, (self.body.pos - s.pos).truncate());
+        let most = fnv_nav::follow::SPOT_TURN_RATE * dt;
+        s.rot_z += off.clamp(-most, most);
+        if let Some(p) = self.gai.as_mut().and_then(|g| g.ai.agents.get_mut(&fnv_sim::FormId(r))) {
+            p.walker.heading = s.rot_z;
+        }
+        if off.abs() <= most || s.dead || self.combat.fighting(r) || self.npc_seats.contains_key(&i) {
+            self.turning_to_me = None;
+        }
+    }
+
+    /// The people and the game back, once their step is done.
+    pub fn people_back(&mut self) {
+        let Some(lent) = self.rules_lent.take() else { return };
+        let Some(aside) = self.rules_aside.as_ref() else { return };
+        let t = crate::now_us();
+        let (people, us) = self.game.take_back(aside, lent);
+        if let Some((people, lines)) = people {
+            self.gai = Some(people);
+            self.people_ahead = Some(lines);
+        }
+        self.record("npc.aside", us as f32 / 1000.0);
+        self.record("npc.wait", crate::now_us().saturating_sub(t) as f32 / 1000.0);
+    }
+
+    /// The game back from its thread, once its step is done.
+    fn rules_back(&mut self) {
+        let Some(lent) = self.rules_lent.take() else { return };
+        let Some(aside) = self.rules_aside.as_ref() else { return };
+        let t = crate::now_us();
+        let (_, us) = self.game.take_back(aside, lent);
+        self.rules_ahead = true;
+        self.record("rules.aside", us as f32 / 1000.0);
+        self.note("rules.wait", t);
     }
 
     /// The lamps that light the world outdoors now: the nearest of this worldspace's that
@@ -14861,7 +15015,9 @@ impl World {
         let here = self.here();
         let laid = self.mines.iter().map(|m| (true, &m.flight, m.place, m.pos, m.normal));
         let flying = self.flights.iter().filter(|f| f.p.alive).map(|f| (false, f, here, Vec3::from(f.p.pos), Vec3::from(f.p.vel)));
-        laid.chain(flying).map(|(laid, f, place, pos, way)| nvv_game::save::ShotSave { laid, weapon: f.weapon, shooter: f.shooter, place, pos, way, age: f.p.age }).collect()
+        let mut all: Vec<_> = laid.chain(flying).map(|(laid, f, place, pos, way)| nvv_game::save::ShotSave { laid, weapon: f.weapon, shooter: f.shooter, place, pos, way, age: f.p.age }).collect();
+        all.extend(self.shots_waiting.iter().cloned());
+        all
     }
 
     /// The save's mines lie again and its shots fly on (Projectile::LoadGame, decomp
@@ -14869,6 +15025,13 @@ impl World {
     fn shots_back(&mut self, shots: &[nvv_game::save::ShotSave]) {
         self.mines.clear();
         self.flights.clear();
+        self.shots_waiting.clear();
+        if !crate::gamecombat::data_settled() {
+            // The rules are read on a thread of their own and took 10 s beside a load: the
+            // save's mines were dropped (device log 2026-12-22).
+            self.shots_waiting.extend_from_slice(shots);
+            return;
+        }
         for s in shots {
             if !self.launch_for(s.shooter, s.weapon, s.pos, if s.laid { Vec3::Y } else { s.way }) {
                 crate::warn!("Save: a shot of {:08X} is not flown again", s.weapon);
@@ -16281,7 +16444,10 @@ impl World {
         let pull = if self.gun.def.thrown && melee_reach.is_none() {
             // Only what explodes has a fuse: a throwing knife's or spear's timer is not one
             // (it was lit and held like dynamite, 2026-12-16).
-            let fuse = self.game.flying_shot(self.gun.def.id, loaded).filter(|(p, c)| c.explosion.is_some() && !fnv_combat::mine::is_mine(p)).map_or(0.0, |(p, _)| p.alt_trigger_timer);
+            // What waits for its detonator (C-4: no Alt. Trigger) has none either.
+            let fuse = self.game.flying_shot(self.gun.def.id, loaded)
+                .filter(|(p, c)| c.explosion.is_some() && p.has("Alt. Trigger") && !p.has("Detonates") && !fnv_combat::mine::is_mine(p))
+                .map_or(0.0, |(p, _)| p.alt_trigger_timer);
             let held = self.trigger_held && armed && self.combat.dead_for.is_none();
             // A fresh press of R itself: the gun sees only the throws let go, so its own
             // edge flickered while R stayed down and a held R threw every knife in turn.
@@ -17037,7 +17203,17 @@ impl World {
                     && lod.as_ref().is_none_or(|l| l.settled(self.body.pos)),
                 _ => true,
             };
-            if settled || t.elapsed().as_secs_f32() > 12.0 {
+            if settled {
+                self.shown_after.get_or_insert_with(std::time::Instant::now);
+            }
+            // The picture stays until the place is whole, with its floor, its people and its
+            // things: it went after 12 s before, 3 of the Strip's 9 cells in, and the rest
+            // came up before the player's eyes.
+            let here = self.here();
+            let people = self.collision.ready(self.body.pos) && self.actors.as_ref().is_none_or(|a| a.borrow().all_in(here));
+            let whole = self.shown_after.is_some_and(|t| people || t.elapsed().as_secs_f32() > PEOPLE_WAIT);
+            if whole || t.elapsed().as_secs_f32() > PLACE_WAIT {
+                crate::info!("Loading: the people and things here {} {:.0} ms after the place", if people { "in" } else { "not all in" }, self.shown_after.take().map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0));
                 crate::info!("Exterior load: {:.0} ms, settled {settled}", t.elapsed().as_secs_f32() * 1000.0);
                 self.travel_loading = None;
             }
@@ -17048,6 +17224,12 @@ impl World {
             self.opening_wait = None;
         }
         let loading_now = interior_loading || self.travel_loading.is_some() || self.opening_wait.is_some() || self.waiting_for_saved_game();
+        if let Some(a) = &self.actors {
+            a.borrow_mut().loading = loading_now;
+        }
+        if !loading_now || !self.loading_was {
+            self.shown_after = None;
+        }
         if loading_now && !self.loading_was {
             let seed = (crate::now_us() / 1000) as usize;
             self.loading_art.pick(&mut self.renderer, seed);
@@ -19052,6 +19234,12 @@ impl World {
                 for &k in &self.nearby.activators {
                     let t = &self.activators[k];
                     if t.1 == here && close(t.2) && self.game.ref_enabled(t.0) {
+                        if self.objects.has(t.0) {
+                            if let Some(leaves) = self.actors.as_ref().and_then(|a| self.objects.leaf_shapes(&mut a.borrow_mut(), t.0)) {
+                                things.extend(leaves.into_iter().map(|s| (Thing::Activator(k), s)));
+                                continue;
+                            }
+                        }
                         let small = self.mine_ids.contains(&t.0) || self.game.ref_base(t.0).is_some_and(|b| self.mine_items.contains(&b));
                         let (half, tall) = if small { (18.0, 16.0) } else { (35.0, 90.0) };
                         things.push((Thing::Activator(k), shape(t.0, t.2, half, tall)));
@@ -19067,9 +19255,10 @@ impl World {
                 }
             }
             if let Some(data) = &self.interiors {
-                for (k, d) in data.doors.iter().enumerate() {
-                    if d.at == here && close(Vec3::from(d.pos)) && (!running || self.game.ref_enabled(d.form_id)) && !self.game.ref_destroyed(d.form_id) {
-                        things.push((Thing::Door(k), shape(d.form_id, d.pos.into(), 45.0, 180.0)));
+                for &(k, s) in &self.nearby.doors {
+                    let d = &data.doors[k];
+                    if s.closest(eye).distance_squared(eye) < 700.0 * 700.0 && (!running || self.game.ref_enabled(d.form_id)) && !self.game.ref_destroyed(d.form_id) {
+                        things.push((Thing::Door(k), s));
                     }
                 }
             }
@@ -19273,6 +19462,24 @@ impl World {
 
     /// A weapon asked for whose files are read: in hand now.
     fn equip_frame(&mut self) {
+        if !self.shots_waiting.is_empty() && crate::gamecombat::data_settled() {
+            let shots = std::mem::take(&mut self.shots_waiting);
+            self.shots_back(&shots);
+        }
+        // In play the held one is put away first, its clip to the end; with the Pip-Boy up
+        // the change is at once, and it never waits for a clip that does not run.
+        if let Some((_, _, since)) = &self.pending_equip {
+            use nvv_game::weapon::Draw;
+            let waited = crate::now_us().saturating_sub(*since);
+            let leaving = match self.gun.draw_state() {
+                Draw::Away => false,
+                Draw::Unequipping(_) => waited < 4_000_000,
+                Draw::Out | Draw::Equipping(_) => waited < 1_500_000,
+            };
+            if leaving && !self.pipboy.open && !self.in_menu {
+                return;
+            }
+        }
         let Some((id, rx, since)) = self.pending_equip.take() else { return };
         match rx.try_recv() {
             Ok((files, read_us)) => {
@@ -20182,7 +20389,7 @@ impl World {
             if was != Some(gun) {
                 self.combat.arms.hostile.insert(r, gun);
                 let attack = gun.map_or_else(|| "unarmed or natural attack".into(), |w| format!("weapon {w:08X}"));
-                crate::info!("NPCs: {name} fights the player with {attack}");
+                crate::info!("NPCs: {name} fights the player with {attack}: {}", self.game.why_hostile(r));
             }
         }
     }
@@ -20570,9 +20777,8 @@ impl World {
         }
         let Some(data) = &self.interiors else { return };
         let (here, eye) = (self.here(), self.eye);
-        let away = |d: &nvv_cooked::interiors::Door| Vec3::from(d.pos).distance(eye);
-        let near = data.doors.iter().filter(|d| d.at == here && away(d) < config::DOOR_AHEAD).min_by(|a, b| away(a).total_cmp(&away(b)));
-        let Some(d) = near else {
+        let near = self.nearby.doors.iter().filter_map(|(k, s)| Some((data.doors.get(*k)?, s.closest(eye).distance(eye)))).filter(|(d, away)| d.at == here && *away < config::DOOR_AHEAD);
+        let Some((d, _)) = near.min_by(|a, b| a.1.total_cmp(&b.1)) else {
             self.door_ahead.0 = 0;
             return;
         };
@@ -21936,6 +22142,9 @@ struct Nearby {
     activators: Vec<usize>,
     seats: Vec<usize>,
     terminals: Vec<usize>,
+    /// The doors to other places, with the box each is picked by.
+    doors: Vec<(usize, nvv_game::pick::Shape)>,
+    doors_running: bool,
 }
 
 /// A corner message's time on screen, its fades included: the commonest Display Time of
@@ -22028,8 +22237,8 @@ static FIGHT_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic:
 
 /// The NPC AI's parts on the stats line (the rest of `ai.npcs` is the walkers drawn where
 /// the AI has them): teammates and scripts' moves, the status scan and the area, the AI's step.
-const AI_NPC_PARTS: [&str; 3] = ["npc.moves", "npc.status", "npc.step"];
-static AI_NPC_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+const AI_NPC_PARTS: [&str; 7] = ["npc.moves", "npc.status", "npc.step", "step.plan", "step.walk", "step.social", "step.seats"];
+pub(crate) static AI_NPC_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// The walk's parts on the stats line: the collision cells about the player, the walls and
 /// boxes near, the step itself, the pushes, the legs.

@@ -210,6 +210,41 @@ impl ObjectDriver {
         }
     }
 
+    /// The boxes of the solid parts of the door `r` as they stand now, for the activation
+    /// pick: the original's looks for the collision, which goes along with the leaves
+    /// (ViewCaster::FindActivateREFR @fnv 0x00631d60), so an open door is not in the way of
+    /// what stands behind it (the Lucky 38's two doors). None when it is not read in yet.
+    pub fn leaf_shapes(&self, actors: &mut ActorSet, r: u32) -> Option<Vec<nvv_game::pick::Shape>> {
+        let k = self.here.iter().position(|&i| self.objs.objs[i].form_id == r)?;
+        let m = &self.objs.models[self.objs.objs[self.here[k]].model];
+        if m.colls.is_empty() {
+            return None;
+        }
+        let bones = actors.object_bones(k)?;
+        let boxes: Vec<_> = m
+            .colls
+            .iter()
+            .filter_map(|(b, tris)| {
+                let w = bones.get(*b as usize)?;
+                let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+                for v in tris.iter().flatten() {
+                    (lo, hi) = (lo.min(Vec3::from(*v)), hi.max(Vec3::from(*v)));
+                }
+                if lo.x > hi.x {
+                    return None;
+                }
+                let axes = [w.x_axis.truncate(), w.y_axis.truncate(), w.z_axis.truncate()];
+                let long = Vec3::new(axes[0].length(), axes[1].length(), axes[2].length());
+                Some(nvv_game::pick::Shape {
+                    centre: w.transform_point3((lo + hi) * 0.5),
+                    axes: axes.map(|a| a.normalize_or_zero()),
+                    half: ((hi - lo) * 0.5 * long).max(Vec3::splat(1.0)),
+                })
+            })
+            .collect();
+        (!boxes.is_empty()).then_some(boxes)
+    }
+
     /// The collision triangles of the objects near `feet` as they stand now (a swinging
     /// door's leaf left out), added to `out`.
     pub fn walls(&self, actors: &mut ActorSet, feet: Vec3, out: &mut Vec<[Vec3; 3]>) {

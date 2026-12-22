@@ -635,6 +635,11 @@ impl Gun {
     }
 
     /// Starts a reload if the magazine is not full and there are rounds to put in.
+    ///
+    /// PlayerCharacter::ReloadWeapon (@fnv 0x0095d850, decomp fallout/ai/playercharacter.cpp)
+    /// adds the rounds in the call that begins the clip: the count is full from the first
+    /// frame, and stays so when the clip is broken off. Only a weapon loaded round by round
+    /// adds each one as its clip comes round (ReloadLoop @fnv 0x0095d450, mode 0).
     fn start_reload(&mut self, ev: &mut Vec<GunEvent>) {
         if self.reloading.is_some() || !self.can_manual_reload() {
             return;
@@ -663,6 +668,9 @@ impl Gun {
             let base = self.reload_clip.filter(|l| *l > 0.1).unwrap_or(self.def.reload);
             let total = (base / rel_rate + jam_extra).max(0.05);
             self.reloading = Some(ReloadState::Whole { elapsed: 0.0, total });
+            let put = (self.def.clip - self.mag).min(self.reserve);
+            self.mag += put;
+            self.reserve -= put;
         }
         self.spun = false;
         self.spin_left = self.spin_up;
@@ -764,9 +772,6 @@ impl Gun {
                         }
                     }
                     if after >= *total {
-                        let put = (self.def.clip - self.mag).min(self.reserve);
-                        self.mag += put;
-                        self.reserve -= put;
                         ev.push(GunEvent::ReloadDone);
                     } else {
                         self.reloading = Some(state);
@@ -1213,14 +1218,17 @@ mod tests {
     }
 
     #[test]
-    fn changed_ammo_waits_for_reload_and_keeps_total() {
+    fn changed_ammo_loads_as_the_reload_begins_and_keeps_total() {
         let mut g = drawn();
         g.mag = 0;
         g.reconcile_rounds(7, false);
         assert_eq!((g.mag, g.reserve), (0, 7));
         assert!(g.update(false, true, true, 0.0, 0.01).contains(&GunEvent::ReloadStart));
         g.reconcile_rounds(7, false);
-        assert_eq!(g.mag, 0);
+        // In from the reload's first frame (ReloadWeapon @fnv 0x0095d850), no shot before
+        // its end.
+        assert_eq!((g.mag, g.reserve), (2, 5));
+        assert!(!g.update(true, false, true, 0.0, 0.01).contains(&GunEvent::Shot));
         for _ in 0..40 {
             g.update(false, false, true, 0.0, 1.0 / 30.0);
             g.reconcile_rounds(7, false);
@@ -1231,6 +1239,19 @@ mod tests {
         g.mag = 0;
         g.reconcile_rounds(4, true);
         assert_eq!((g.mag, g.reserve), (2, 2));
+    }
+
+    /// The gun put away in the middle of its reload has the rounds already.
+    #[test]
+    fn a_reload_broken_off_keeps_its_rounds() {
+        let mut g = drawn();
+        g.mag = 0;
+        g.reserve = 7;
+        g.update(false, true, true, 0.0, 0.01);
+        assert!(g.reloading());
+        g.update(false, false, false, 0.0, 0.01);
+        assert!(!g.reloading());
+        assert_eq!((g.mag, g.reserve), (2, 5));
     }
 
     #[test]

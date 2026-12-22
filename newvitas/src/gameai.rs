@@ -49,7 +49,7 @@ mod streaming_tests {
                 positions: HashMap::new(), locks: Vec::new(), disabled: Vec::new(),
             }),
             area: None, pending: None, ready: None, nav: NavGraph::default(), away: None,
-            route: BTreeSet::new(), wanted_route: BTreeSet::new(),
+            route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(),
             linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: Vec::new(), viewer: None, level_check: 0.0,
             ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default(),
         }
@@ -344,6 +344,9 @@ pub struct GameAi {
     away: Option<HashMap<FormId, Away>>,
     route: BTreeSet<Key>,
     wanted_route: BTreeSet<Key>,
+    /// Whose ways are among what is wanted and not in the graph yet: they alone wait for it
+    /// (everyone in the area stood still for the seconds the graph takes).
+    waiting: BTreeSet<FormId>,
     /// The places behind the area's doors (piece keys, [`Pieces::linked`]).
     linked: BTreeSet<Key>,
     /// Seconds to the next look at who is where (process levels).
@@ -439,7 +442,7 @@ impl GameAi {
             locks,
             disabled,
         };
-        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), away: None, route: BTreeSet::new(), wanted_route: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default() })
+        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), away: None, route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default() })
     }
 
     /// The graph's doors as the game has them now: a lock a script or a pick changed or one
@@ -793,7 +796,7 @@ impl GameAi {
     /// A missing piece would otherwise make the rules block the package for an hour.
     fn plan_travel(&mut self, g: &fnv_game::Game<'static>) {
         let Some(Area::Ext(world, cx, cy)) = self.area else { return };
-        if self.wanted_route.len() == ROUTE_PIECES {
+        if self.wanted_route.len() == ROUTE_PIECES && self.wanted_route == self.route {
             return;
         }
         let space = Space::World(world);
@@ -810,6 +813,9 @@ impl GameAi {
                 let Some(to) = travels_to(g, id, package).filter(|p| p.space == space) else { continue };
                 let (tx, ty) = cell_of(to.pos);
                 let goal = (world, tx, ty, 0);
+                if self.wanted_route.contains(&goal) && !self.route.contains(&goal) {
+                    self.waiting.insert(id);
+                }
                 if in_grid(tx, ty) || self.wanted_route.contains(&goal) || !self.pieces.index.contains_key(&goal) {
                     continue;
                 }
@@ -827,6 +833,7 @@ impl GameAi {
                 }
                 if self.wanted_route.len() + added.len() <= ROUTE_PIECES {
                     self.wanted_route.extend(added);
+                    self.waiting.insert(id);
                 }
             }
         }
@@ -880,14 +887,32 @@ impl GameAi {
     /// One update of the AI (its packages carried out, the walks taken a step).
     pub fn step(&mut self, g: &mut fnv_game::Game<'static>, dt: f32) -> Vec<String> {
         let Some(area) = self.area else { return Vec::new() };
+        // Where the step's time goes (`World::npc_ai`, the frame's parts 3 on).
+        let t = crate::now_us();
         self.plan_travel(g);
         if self.wanted_route != self.route && self.pending.is_none() && self.ready.is_none() {
             self.want(area);
         }
+        // Let the worker finish before asking the AI to run a package outside the graph: those
+        // whose way it is sit this step out.
+        let mut out = Vec::new();
         if self.wanted_route != self.route {
-            // Let the worker finish before asking the AI to run a package outside the graph.
-            return Vec::new();
+            out.extend(self.waiting.iter().filter_map(|id| self.ai.agents.remove_entry(id)));
+        } else {
+            self.waiting.clear();
         }
+        let lines = self.step_ready(g, dt, t);
+        self.ai.agents.extend(out);
+        lines
+    }
+
+    /// [`GameAi::step`] for everyone whose way is in the graph.
+    fn step_ready(&mut self, g: &mut fnv_game::Game<'static>, dt: f32, mut t: u64) -> Vec<String> {
+        let mut mark = |k: usize| {
+            let now = crate::now_us();
+            crate::world::AI_NPC_US[k].fetch_add(now.saturating_sub(t), std::sync::atomic::Ordering::Relaxed);
+            t = now;
+        };
         self.level_check -= dt;
         let mut lines = if self.level_check <= 0.0 {
             self.level_check = 0.5;
@@ -903,7 +928,9 @@ impl GameAi {
             (g.in_actor_conversation(id) && !g.conversation_moves(id)) || self.ai.holds_for_chat(id) || g.greets_player(id) || g.using_stimpak(id)
         }).collect();
         let mut mover = Standing { held, leaves: &self.leaves, asked: Vec::new() };
+        mark(3);
         self.ai.update_moved(g, &self.nav, dt, &mut mover);
+        mark(4);
         for d in mover.asked {
             if g.set_ref_open(FormId(d), true) == Ok(true) {
                 lines.push(format!("A walker opens door {d:08X}"));
@@ -913,6 +940,7 @@ impl GameAi {
         // player does and on a fight near by, a script's Look (`fnv_ai::social`; the
         // original's Actor::StartGreetingPlayer @fnv 0x008bc3d0, fallout/ai/actor.cpp).
         self.ai.social(g, &self.nav, dt);
+        mark(5);
         for (r, (feet, heading)) in &self.held {
             if let Some(a) = self.ai.agents.get_mut(&FormId(*r)) {
                 a.walker.feet = *feet;
@@ -935,6 +963,7 @@ impl GameAi {
         }
         self.ai.events.clear();
         lines.append(&mut self.notes);
+        mark(6);
         lines
     }
 

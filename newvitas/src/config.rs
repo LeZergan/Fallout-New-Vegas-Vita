@@ -28,7 +28,10 @@ pub const GROW_STEPS: [u32; 9] = [125 * MIB, 64 * MIB, 32 * MIB, 16 * MIB, 8 * M
 /// beside it, about 15 left now). 2026-12-02: a new game ran out at 281 of 292 MiB walking
 /// in Goodsprings again; the game data was cut instead (NVForever's maps read in bulk, the
 /// scripts' source and bytes left out of game.snap: 248 -> 209 MiB on the PC, nvv-snapsize).
-pub const NEWLIB_HEAP: u32 = 292 * MIB;
+/// 288 MiB since 2026-12-22: the most seen in use is 262, and the threads' stacks come out of
+/// what the heap leaves: with 292 the rules' thread (`crate::rulesaside`) took the last of
+/// it, and those of the save's and the navigation's did not start.
+pub const NEWLIB_HEAP: u32 = 288 * MIB;
 /// Main-thread stack size read by `vita-elf-create` (`sceUserMainThreadStackSize`): 2 MiB
 /// instead of the Vita OS's 256 KiB default, matching Rust std's assumption for deep
 /// `world::load` and `fnv-game` call trees.
@@ -49,7 +52,8 @@ pub const GAMEOS_GL_RAM_POOL: u32 = 88 * MIB;
 /// Minimum USER_RW RAM kept outside vitaGL so `sceKernelCreateThread` stacks (audio, log,
 /// workers, `nv_texread`, `nv_film`) never fail on consoles without `DMR.skprx`. 6 MiB since
 /// 2026-12-01 (16 cut vitaGL's pool to 30 MiB; the threads' stacks are well under 6 MiB).
-pub const KERNEL_USER_RESERVE: u32 = 6 * MIB;
+/// 9 MiB since 2026-12-22, with the rules' thread: 6 left the save's thread without a stack.
+pub const KERNEL_USER_RESERVE: u32 = 9 * MIB;
 /// Cap for streamed world/actor textures in `TextureCache` before LRU eviction of unused slots.
 /// Set to 38 MiB so textures + world/LOD/actor VBOs (~38 MiB) + FBO/display stay inside Vita's 95 MiB CDRAM pool.
 pub const TEXTURE_BUDGET_BYTES: usize = 38 * MIB as usize;

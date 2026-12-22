@@ -43,6 +43,7 @@ struct Given {
     alpha_ref: f32,
     tex_alpha: f32,
     uv_scale: f32,
+    fade: [f32; 4],
     /// Unlit, added to the picture, its emittance source, and the lamp that lights it.
     mood: (bool, bool, u16, u8),
 }
@@ -62,18 +63,23 @@ struct Set {
 }
 
 pub(crate) struct State {
-    given: [Option<Given>; 2],
+    given: [Option<Given>; 3],
     set: Option<Set>,
     /// The frame's.
     light: Lighting,
     /// Which of [`Renderer::lamps`] lights what is drawn next ([`crate::lamps::NONE`]: the
     /// frame's own point light).
     pub(crate) lamp: u8,
+    /// What is drawn next fades: how far it is drawn, and the share of it that shows.
+    pub(crate) fade: Option<(f32, f32)>,
 }
+
+/// What is drawn this near the end of its reach fades, units.
+pub(crate) const FADE_BAND: f32 = 500.0;
 
 impl Default for State {
     fn default() -> State {
-        State { given: Default::default(), set: None, light: Default::default(), lamp: crate::lamps::NONE }
+        State { given: Default::default(), set: None, light: Default::default(), lamp: crate::lamps::NONE, fade: None }
     }
 }
 
@@ -141,7 +147,8 @@ impl Renderer {
             return;
         }
         let blend = look.alpha.blended().then_some(look.alpha == Alpha::Add);
-        let program = usize::from(tested || !self.split_alpha);
+        let fade = self.packed.fade.filter(|_| blend.is_none());
+        let program = if fade.is_some() { 2 } else { usize::from(tested || !self.split_alpha) };
         let texture = look.texture.map_or(self.textures.white(), |i| self.textures.get(i));
         let give = Given {
             model: crate::model_about(model, self.origin).to_cols_array(),
@@ -152,6 +159,7 @@ impl Renderer {
             },
             tex_alpha: if look.layer { 0.0 } else { 1.0 },
             uv_scale: look.uv_scale,
+            fade: fade.map_or([0.0; 4], |(reach, share)| [reach, 1.0 / FADE_BAND, share, if tested { 0.001 } else { 0.0 }]),
             mood: (look.unlit, look.alpha == Alpha::Add, look.emit, if look.unlit { crate::lamps::NONE } else { self.packed.lamp }),
         };
         let t_gl = std::time::Instant::now();
@@ -168,7 +176,11 @@ impl Renderer {
             if differs(&|g| g.model != give.model) {
                 gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &give.model);
             }
-            if tested && differs(&|g| g.alpha_ref != give.alpha_ref) {
+            let cuts = tested || fade.is_some();
+            if fade.is_some() && differs(&|g| g.fade != give.fade) {
+                gl.uniform_4_f32(u.fade.as_ref(), give.fade[0], give.fade[1], give.fade[2], give.fade[3]);
+            }
+            if cuts && differs(&|g| g.alpha_ref != give.alpha_ref) {
                 gl.uniform_1_f32(u.alpha_ref.as_ref(), give.alpha_ref);
             }
             if differs(&|g| g.tex_alpha != give.tex_alpha) {
@@ -201,7 +213,7 @@ impl Renderer {
                 crate::set_grade(gl, &u.grade, &if adds { crate::grade_of_added(&light.grade) } else { light.grade });
             }
             // The reference is only set where it is read.
-            let alpha_ref = if tested { give.alpha_ref } else { had.map_or(f32::NAN, |g| g.alpha_ref) };
+            let alpha_ref = if cuts { give.alpha_ref } else { had.map_or(f32::NAN, |g| g.alpha_ref) };
             self.packed.given[program] = Some(Given { alpha_ref, ..give });
 
             if !same(&|s| s.blend == blend) {

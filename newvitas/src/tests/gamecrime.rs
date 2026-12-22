@@ -146,3 +146,49 @@ fn the_chip_taken_from_benny_moves_the_story() {
     assert_eq!(gamecrime::loot_move_at(&mut game, benny, FormId::PLAYER_REF, chip, 1, fnv_sim::Pick::ANY), 1);
     assert!(game.present(vulpes), "the chip's OnAdd did not run");
 }
+
+/// The lines a sample of the game's actors say about the player for the topics a fight and
+/// a meeting ask, with the random picks among them: which they are, and how long the choice
+/// takes. The digest is of the picks, so a faster choice must give the same one.
+#[test]
+#[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
+fn the_lines_actors_choose() {
+    let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
+    type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
+    let s: State = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let s: &'static State = Box::leak(Box::new(s));
+    let mut g = fnv_game::Game::new(&s.2, fnv_sim::World::new(&s.0, &s.1, Default::default()), Default::default());
+    g.new_game();
+    let topics: Vec<_> = ["NormalToAlert", "NormalToCombat", "AlertToCombat", "CombatToNormal", "Attack", "Hit", "Death", "AlertIdle", "HELLO", "GREETING", "GOODBYE", "Assault"]
+        .iter()
+        .filter_map(|t| g.data.by_edid(t))
+        .collect();
+    let mut actors: Vec<_> = s.1.refs.iter().filter(|(_, p)| g.data.actors.contains_key(&p.base)).map(|(r, _)| *r).collect();
+    actors.sort();
+    let actors: Vec<_> = actors.into_iter().step_by(23).collect();
+    let (mut digest, mut said, mut silent, mut silent_us) = (0xcbf29ce484222325u64, 0, 0, 0u128);
+    let start = std::time::Instant::now();
+    for &a in &actors {
+        for &t in &topics {
+            let at = std::time::Instant::now();
+            let line = g.select_line(a, Some(fnv_sim::FormId::PLAYER_REF), t);
+            match line {
+                Some(_) => said += 1,
+                None => {
+                    silent += 1;
+                    silent_us += at.elapsed().as_micros();
+                }
+            }
+            digest = (digest ^ u64::from(line.map_or(0, |l| l.0))).wrapping_mul(0x100000001b3);
+        }
+    }
+    println!("{} actors, {} topics: {said} lines, {silent} without; digest {digest:016x}; {:?} in all, {silent_us} us on the silent", actors.len(), topics.len(), start.elapsed());
+    let again = std::time::Instant::now();
+    for &a in &actors[..40] {
+        for &t in &topics {
+            g.select_line(a, Some(fnv_sim::FormId::PLAYER_REF), t);
+        }
+    }
+    println!("40 actors asked again: {:?}", again.elapsed());
+    assert!(said > 100 && silent > 100);
+}

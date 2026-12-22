@@ -198,7 +198,7 @@ impl GameLayer {
                 let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
                 let price = nvv_game::barter::round_price(worth(forms, id, lot, rule) * mult as f32);
                 let tab = crate::gameitems::tab_of(item.kind).unwrap_or(3);
-                rows.push(Ware { id: id.0, lot, name, count: n, price, tab, worn: on });
+                rows.push(Ware { id: id.0, lot, name: crate::gameitems::marked(name, lot.mods), count: n, price, tab, worn: on });
             }
             rows.sort_by(|a, b| a.name.cmp(&b.name).then(b.lot.condition.total_cmp(&a.lot.condition)));
             (rows, caps)

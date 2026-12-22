@@ -17,7 +17,9 @@ pub fn init(use_core3: bool) -> usize {
         .thread_name(|i| format!("nv_worker{}", i + 1))
         .start_handler(|i| {
             let core = cpu::physical(i + 1);
-            if cpu::pin_current_thread(i + 1) {
+            // On any of the workers' cores: one pinned stood still, with whatever lock it
+            // held, while a thread ahead of it had that core, the others idle.
+            if cpu::allow_cores() || cpu::pin_current_thread(i + 1) {
                 WORKER_CORES.fetch_or(1 << core, Ordering::Relaxed);
             } else {
                 crate::warn!("Jobs: worker {i} could not be pinned to core {core}");
@@ -76,6 +78,11 @@ pub fn spawn<F: FnOnce() + Send + 'static>(f: F) {
     });
 }
 
+/// Counts `us` of work towards the core the calling thread is on.
+pub fn add_busy(us: u64) {
+    BUSY_US[cpu::current_core()].fetch_add(us, Ordering::Relaxed);
+}
+
 pub fn add_main_busy(us: u64) {
     BUSY_US[cpu::physical(0)].fetch_add(us, Ordering::Relaxed);
 }
@@ -118,4 +125,51 @@ pub fn check_spread() {
     }
     let h: Vec<u32> = hits.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     crate::info!("Jobs check: 24 jobs ran on core0={} core1={} core2={} core3={}", h[0], h[1], h[2], h[3]);
+}
+
+/// Jobs that go ahead of the workers' own: the places around the player and their collision.
+/// In the workers' queue they stood behind whatever had been asked before: the Strip's first
+/// cell came 7 s after the door, 2 s of it its own reading (the user's session, 2026-12-22).
+static FIRST: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
+/// Behind the frame's helpers, the sound and the rules, ahead of the workers.
+const FIRST_PRIORITY: i32 = 150;
+const FIRST_THREADS: usize = 2;
+
+pub fn start_first() {
+    let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    let mut started = 0;
+    for k in 0..FIRST_THREADS {
+        let rx = rx.clone();
+        let spawned = std::thread::Builder::new().name(format!("nv_first{k}")).stack_size(1024 * 1024).spawn(move || {
+            cpu::allow_cores();
+            unsafe {
+                crate::sys::sceKernelChangeThreadPriority(0, FIRST_PRIORITY);
+            }
+            loop {
+                let job = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+                let Ok(job) = job else { return };
+                let t0 = crate::now_us();
+                // As rayon's own workers: a job that panics does not end the thread.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                add_busy(crate::now_us() - t0);
+            }
+        });
+        started += usize::from(spawned.is_ok());
+    }
+    if started > 0 {
+        let _ = FIRST.set(std::sync::Mutex::new(tx));
+    }
+    crate::info!("Jobs: {started} threads for the places around the player");
+}
+
+/// Runs `job` ahead of the workers' queue ([`start_first`]; on a worker without it).
+pub fn spawn_first(job: Box<dyn FnOnce() + Send>) {
+    let left = match FIRST.get() {
+        Some(tx) => tx.lock().unwrap_or_else(|p| p.into_inner()).send(job).err().map(|e| e.0),
+        None => Some(job),
+    };
+    if let Some(job) = left {
+        spawn(job);
+    }
 }

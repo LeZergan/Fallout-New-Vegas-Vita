@@ -117,6 +117,11 @@ pub fn size(cooked: &Path, path: &Path) -> Option<u64> {
     packed.map(|e| e.len as u64).or_else(|| std::fs::metadata(path).ok().map(|m| m.len()))
 }
 
+/// Whether the world pack is there and lacks `path`: known from its index, without a read.
+pub fn lacks(cooked: &Path, path: &Path) -> bool {
+    pack(cooked).zip(relative(cooked, path)).is_some_and(|(p, rel)| p.find(key(&rel)).is_none())
+}
+
 /// Whether the cooked folder has files of `sub` (`exterior`, `nav`...), packed or loose.
 pub fn has(cooked: &Path, sub: &str) -> bool {
     // The folders' own order is the packing order, so each is there if the pack is: an empty

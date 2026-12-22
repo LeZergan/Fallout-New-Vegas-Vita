@@ -20,14 +20,25 @@ pub struct Mesh {
     solid: u32,
     /// Each triangle's Havok material code (`CollisionFile::materials`), or none.
     mats: Vec<u8>,
-    buckets: HashMap<(i32, i32), Vec<u32>>,
+    /// The buckets that hold triangles, in order, where each one's begin in `items`
+    /// (one more entry: the end), and the triangles, ascending in each bucket.
+    keys: Vec<(i32, i32)>,
+    starts: Vec<u32>,
+    items: Vec<u32>,
+    /// The lowest and highest bucket along each axis.
+    span: ((i32, i32), (i32, i32)),
+}
+
+/// The bucket a coordinate is in.
+fn bucket_of(v: f32) -> i32 {
+    (v / BUCKET).floor() as i32
 }
 
 impl Mesh {
     pub fn from_file(f: &CollisionFile) -> Mesh {
         let o = Vec3::from(f.origin);
         let tris: Vec<[Vec3; 3]> = f.triangles.iter().map(|t| t.map(|p| Vec3::from(p) + o)).collect();
-        let mut buckets: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        let mut filed: Vec<((i32, i32), u32)> = Vec::with_capacity(tris.len() * 2);
         for (i, t) in tris.iter().enumerate() {
             let lo = t[0].min(t[1]).min(t[2]);
             let hi = t[0].max(t[1]).max(t[2]);
@@ -38,13 +49,35 @@ impl Mesh {
             }
             for x in x0..=x1 {
                 for y in y0..=y1 {
-                    buckets.entry((x, y)).or_default().push(i as u32);
+                    filed.push(((x, y), i as u32));
                 }
             }
         }
         let solid = tris.len().saturating_sub(f.see_through as usize) as u32;
         let mats = if f.materials.len() == tris.len() { f.materials.clone() } else { Vec::new() };
-        Mesh { tris, solid, mats, buckets }
+        filed.sort_unstable();
+        let (mut keys, mut starts, mut items) = (Vec::new(), Vec::new(), Vec::with_capacity(filed.len()));
+        let mut span = ((i32::MAX, i32::MAX), (i32::MIN, i32::MIN));
+        for (key, i) in filed {
+            if keys.last() != Some(&key) {
+                keys.push(key);
+                starts.push(items.len() as u32);
+                span = ((span.0 .0.min(key.0), span.0 .1.min(key.1)), (span.1 .0.max(key.0), span.1 .1.max(key.1)));
+            }
+            items.push(i);
+        }
+        starts.push(items.len() as u32);
+        keys.shrink_to_fit();
+        starts.shrink_to_fit();
+        Mesh { tris, solid, mats, keys, starts, items, span }
+    }
+
+    /// The triangles of a bucket.
+    fn bucket(&self, x: i32, y: i32) -> &[u32] {
+        match self.keys.binary_search(&(x, y)) {
+            Ok(k) => &self.items[self.starts[k] as usize..self.starts[k + 1] as usize],
+            Err(_) => &[],
+        }
     }
 
     /// The material code and distance of the solid triangle nearest `p`, within `reach`.
@@ -52,7 +85,7 @@ impl Mesh {
         if self.mats.is_empty() {
             return None;
         }
-        let b = self.buckets.get(&((p.x / BUCKET).floor() as i32, (p.y / BUCKET).floor() as i32))?;
+        let b = self.bucket(bucket_of(p.x), bucket_of(p.y));
         let mut best: Option<(f32, u8)> = None;
         for &i in b.iter().filter(|&&i| i < self.solid) {
             let t = self.tris[i as usize];
@@ -68,25 +101,41 @@ impl Mesh {
         self.tris.len()
     }
 
-    /// Triangles whose buckets overlap the box (each at most once); for `sight`, not the
-    /// see-through ones.
-    fn near(&self, lo: Vec3, hi: Vec3, sight: bool, out: &mut Vec<[Vec3; 3]>, seen: &mut HashSet<u32>) {
-        seen.clear();
-        for x in (lo.x / BUCKET).floor() as i32..=(hi.x / BUCKET).floor() as i32 {
-            for y in (lo.y / BUCKET).floor() as i32..=(hi.y / BUCKET).floor() as i32 {
-                let Some(b) = self.buckets.get(&(x, y)) else { continue };
-                for &i in b {
-                    if !(sight && i >= self.solid) && seen.insert(i) {
-                        let t = self.tris[i as usize];
-                        let tlo = t[0].min(t[1]).min(t[2]);
-                        let thi = t[0].max(t[1]).max(t[2]);
-                        if tlo.cmple(hi).all() && thi.cmpge(lo).all() {
-                            out.push(t);
-                        }
+    /// Each triangle whose buckets and box overlap the box, once, in the order of its first
+    /// bucket; for `sight`, not the see-through ones. Stops when `found` says so (back: it
+    /// did).
+    ///
+    /// The box is asked first and nothing is remembered of the ones seen: a set of them all
+    /// was most of a sight line's 2.7 ms among the Strip's buildings (the Vita's log,
+    /// 2026-12-22).
+    fn any_near(&self, lo: Vec3, hi: Vec3, sight: bool, found: &mut impl FnMut(&[Vec3; 3]) -> bool) -> bool {
+        let from = (bucket_of(lo.x), bucket_of(lo.y));
+        let to = (bucket_of(hi.x).min(self.span.1 .0), bucket_of(hi.y).min(self.span.1 .1));
+        for x in from.0.max(self.span.0 .0)..=to.0 {
+            for y in from.1.max(self.span.0 .1)..=to.1 {
+                for &i in self.bucket(x, y) {
+                    if sight && i >= self.solid {
+                        break; // the see-through ones are the last
+                    }
+                    let t = &self.tris[i as usize];
+                    if t[0].z.min(t[1].z).min(t[2].z) > hi.z || t[0].z.max(t[1].z).max(t[2].z) < lo.z {
+                        continue;
+                    }
+                    let (tx, ty) = (t[0].x.min(t[1].x).min(t[2].x), t[0].y.min(t[1].y).min(t[2].y));
+                    if tx > hi.x || ty > hi.y || t[0].x.max(t[1].x).max(t[2].x) < lo.x || t[0].y.max(t[1].y).max(t[2].y) < lo.y {
+                        continue;
+                    }
+                    // Met in an earlier bucket of the box already.
+                    if (x > from.0 && bucket_of(tx) < x) || (y > from.1 && bucket_of(ty) < y) {
+                        continue;
+                    }
+                    if found(t) {
+                        return true;
                     }
                 }
             }
         }
+        false
     }
 }
 
@@ -110,13 +159,12 @@ pub struct CollisionWorld {
     /// Bumped on every space change: loads for an old space are dropped.
     epoch: u64,
     scratch: Vec<[Vec3; 3]>,
-    seen: HashSet<u32>,
 }
 
 impl CollisionWorld {
     pub fn new(dir: &Path, space: Space) -> CollisionWorld {
         let (tx, rx) = channel();
-        CollisionWorld { dir: dir.to_path_buf(), space, cells: HashMap::new(), pending: HashSet::new(), tx, rx, epoch: 0, scratch: Vec::new(), seen: HashSet::new() }
+        CollisionWorld { dir: dir.to_path_buf(), space, cells: HashMap::new(), pending: HashSet::new(), tx, rx, epoch: 0, scratch: Vec::new() }
     }
 
     pub fn space(&self) -> Space {
@@ -212,17 +260,11 @@ impl CollisionWorld {
     fn clear_of(&mut self, a: Vec3, b: Vec3, sight: bool) -> bool {
         let d = b - a;
         let steps = (d.length() / BUCKET).ceil().max(1.0) as usize;
-        let mut blocked = false;
-        for k in 0..steps {
+        !(0..steps).any(|k| {
             let (p, q) = (a + d * (k as f32 / steps as f32), a + d * ((k + 1) as f32 / steps as f32));
-            let tris = self.gather_for(p.min(q) - Vec3::splat(1.0), p.max(q) + Vec3::splat(1.0), sight);
-            blocked = tris.iter().any(|t| segment_hits(a, d, t));
-            self.scratch = tris;
-            if blocked {
-                break;
-            }
-        }
-        !blocked
+            let (lo, hi) = (p.min(q) - Vec3::splat(1.0), p.max(q) + Vec3::splat(1.0));
+            self.cells.values().flatten().any(|m| m.any_near(lo, hi, sight, &mut |t| segment_hits(a, d, t)))
+        })
     }
 
     /// Where the segment from `a` to `b` first crosses a loaded collision triangle: the
@@ -256,21 +298,39 @@ impl CollisionWorld {
 
     fn fraction_of(&mut self, a: Vec3, b: Vec3, radius: f32, extra: &[[Vec3; 3]], sight: bool) -> f32 {
         let pad = Vec3::splat(radius.max(1.0));
-        let tris = self.gather_for(a.min(b) - pad, a.max(b) + pad, sight);
         let d = b - a;
         let side = d.cross(Vec3::Z).normalize_or(Vec3::X);
         let up = side.cross(d).normalize_or(Vec3::Z);
         let offsets = [Vec3::ZERO, side * radius, -side * radius, up * radius, -up * radius];
         let rays = if radius > 0.0 { &offsets[..] } else { &offsets[..1] };
         let mut first = 1.0f32;
-        for t in tris.iter().chain(extra) {
+        let mut meet = |t: &[Vec3; 3]| {
             for &offset in rays {
                 if let Some(at) = segment_at(a, d + offset, t) {
                     first = first.min(at);
                 }
             }
+            first
+        };
+        for t in extra {
+            meet(t);
         }
-        self.scratch = tris;
+        // In pieces of a bucket's length, as `clear_of`, up to the one it is stopped in.
+        let steps = (d.length() / BUCKET).ceil().max(1.0) as usize;
+        let mut stop = 1.0;
+        for k in 0..steps {
+            let (from, to) = (k as f32 / steps as f32, (k + 1) as f32 / steps as f32);
+            if stop < from {
+                break;
+            }
+            let (p, q) = (a + d * from, a + d * to);
+            for m in self.cells.values().flatten() {
+                m.any_near(p.min(q) - pad, p.max(q) + pad, sight, &mut |t| {
+                    stop = meet(t);
+                    false
+                });
+            }
+        }
         first
     }
 
@@ -298,7 +358,10 @@ impl CollisionWorld {
         let mut out = std::mem::take(&mut self.scratch);
         out.clear();
         for m in self.cells.values().flatten() {
-            m.near(lo, hi, sight, &mut out, &mut self.seen);
+            m.any_near(lo, hi, sight, &mut |t| {
+                out.push(*t);
+                false
+            });
         }
         out
     }
@@ -764,6 +827,70 @@ mod tests {
         assert!(!through(Vec3::new(0.0, -50.0, 300.0), Vec3::new(0.0, 50.0, 300.0)), "over it");
         assert!(!through(Vec3::new(0.0, -50.0, 100.0), Vec3::new(0.0, -10.0, 100.0)), "short of it");
         assert!(!through(Vec3::new(200.0, -50.0, 100.0), Vec3::new(200.0, 50.0, 100.0)), "beside it");
+    }
+
+    /// What `any_near` finds and its order, against a set of the triangles met (the way it
+    /// was found before), and the sight lines against every triangle asked.
+    #[test]
+    fn the_buckets_find_what_all_the_triangles_say() {
+        let mut seed = 7u32;
+        let mut r = |k: f32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / 16777216.0 - 0.5) * 2.0 * k
+        };
+        let triangles: Vec<[[f32; 3]; 3]> = (0..1500)
+            .map(|n| {
+                let c = [r(1500.0), r(1500.0), r(400.0)];
+                let size = if n % 10 == 0 { 700.0 } else { 90.0 };
+                [0, 1, 2].map(|_| [c[0] + r(size), c[1] + r(size), c[2] + r(size)])
+            })
+            .collect();
+        let f = CollisionFile { origin: [10.0, -20.0, 5.0], triangles, see_through: 200, materials: Vec::new() };
+        let m = Mesh::from_file(&f);
+        let mut w = CollisionWorld::new(Path::new("."), Space::Interior(1));
+        w.cells.insert((0, 0), Some(Arc::new(Mesh::from_file(&f))));
+        let mut found = 0;
+        for n in 0..300 {
+            let (a, b) = (Vec3::new(r(1800.0), r(1800.0), r(500.0)), Vec3::new(r(1800.0), r(1800.0), r(500.0)));
+            let b = if n % 2 == 0 { a + (b - a) * 0.1 } else { b };
+            for sight in [false, true] {
+                let (lo, hi) = (a.min(b), a.max(b));
+                let mut seen = HashSet::new();
+                let mut before = Vec::new();
+                for x in bucket_of(lo.x)..=bucket_of(hi.x) {
+                    for y in bucket_of(lo.y)..=bucket_of(hi.y) {
+                        for &i in m.bucket(x, y) {
+                            if !(sight && i >= m.solid) && seen.insert(i) {
+                                let t = m.tris[i as usize];
+                                if t[0].min(t[1]).min(t[2]).cmple(hi).all() && t[0].max(t[1]).max(t[2]).cmpge(lo).all() {
+                                    before.push(t);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut now = Vec::new();
+                m.any_near(lo, hi, sight, &mut |t| {
+                    now.push(*t);
+                    false
+                });
+                assert_eq!(before, now);
+                found += now.len();
+                let all = if sight { &m.tris[..m.solid as usize] } else { &m.tris[..] };
+                assert_eq!(w.clear_of(a, b, sight), !all.iter().any(|t| segment_hits(a, b - a, t)));
+                let d = b - a;
+                let side = d.cross(Vec3::Z).normalize_or(Vec3::X);
+                let up = side.cross(d).normalize_or(Vec3::Z);
+                let mut first = 1.0f32;
+                for t in all {
+                    for o in [Vec3::ZERO, side * 12.0, -side * 12.0, up * 12.0, -up * 12.0] {
+                        first = first.min(segment_at(a, d + o, t).unwrap_or(1.0));
+                    }
+                }
+                assert_eq!(w.fraction_of(a, b, 12.0, &[], sight), first);
+            }
+        }
+        assert!(found > 1000, "{found}");
     }
 
     #[test]

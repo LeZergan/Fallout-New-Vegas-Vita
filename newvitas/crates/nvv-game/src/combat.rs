@@ -315,7 +315,7 @@ pub fn shot_point(muzzle: Vec3, body: ShotBody, cone_deg: f32, u1: f32, u2: f32,
         && sight(muzzle, p)).then_some(p)
 }
 
-fn walk_around(state: &mut ActorState, way: Vec2, dt: f32, speed: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, solid_clear: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
+fn walk_around(state: &mut ActorState, creature: bool, way: Vec2, dt: f32, speed: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, solid_clear: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
     let from = state.pos;
     let step = way.normalize_or_zero() * (speed * dt).min(way.length());
     let body = bodies[slot];
@@ -349,7 +349,7 @@ fn walk_around(state: &mut ActorState, way: Vec2, dt: f32, speed: f32, slot: usi
     }
     let moved = (to - from).truncate();
     if moved.length_squared() > 0.01 {
-        state.rot_z = moved.x.atan2(moved.y);
+        turn_to(state, moved, creature, dt);
     }
     moved.length()
 }
@@ -436,6 +436,42 @@ const CREATURE_SPEED: f32 = 300.0;
 const COMBAT_TURN_NEAR: f32 = 225.0 * std::f32::consts::PI / 180.0;
 const COMBAT_TURN_WIDE: f32 = 275.0 * std::f32::consts::PI / 180.0;
 const COMBAT_TURN_CREATURE: f32 = 480.0 * std::f32::consts::PI / 180.0;
+/// The combat turn rate with `off` radians still to turn.
+fn combat_turn_rate(off: f32, creature: bool) -> f32 {
+    if creature {
+        COMBAT_TURN_CREATURE
+    } else if off.abs() <= std::f32::consts::FRAC_PI_2 {
+        COMBAT_TURN_NEAR
+    } else {
+        COMBAT_TURN_WIDE
+    }
+}
+
+/// From heading `from` to the way `to` lies, the shorter way round (radians).
+pub fn heading_off(from: f32, to: Vec2) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (to.x.atan2(to.y) - from + PI).rem_euclid(TAU) - PI
+}
+
+/// Turns a fighter towards `to` at the combat turn rate, however it moves: walking round a
+/// corner, starting a blow or going for a weapon it was turned in one frame, which looked
+/// like jumping about (the user's Vita session, 2026-12-22). What is left to turn.
+fn turn_to(s: &mut ActorState, to: Vec2, creature: bool, dt: f32) -> f32 {
+    let off = heading_off(s.rot_z, to);
+    let most = combat_turn_rate(off, creature) * dt;
+    s.rot_z += off.clamp(-most, most);
+    off - off.clamp(-most, most)
+}
+
+/// Whether a blow may begin with its target `off` radians from the heading at `dist`:
+/// CombatUtilities::IsTargetWithinStrikeAngle @fnv 0x009a6ae0 (combatutilities.cpp): the
+/// hit cone (fCombatHitConeAngle, 35 degrees), three times as wide within 128 units.
+fn within_strike_angle(off: f32, dist: f32) -> bool {
+    let cone = STRIKE_CONE * if dist < 128.0 { 3.0 } else { 1.0 };
+    off.abs().to_degrees() <= cone
+}
+const STRIKE_CONE: f32 = 35.0;
+
 /// How far off its target a gunman may face and fire (3 degrees, the former port's
 /// FIRE_FACING for weapons without an aim arc).
 const FIRE_FACING: f32 = 3.0 * std::f32::consts::PI / 180.0;
@@ -1172,6 +1208,7 @@ impl Combat {
                 s.anim_t += dt;
                 continue;
             }
+            let creature = actors.placed[i].attack.is_some();
             // A fleeing one runs from the player along the navmesh, and cowers once far off.
             if let Some(&cowering) = self.fleeing.get(&actors.placed[i].form_id) {
                 actors.full_attack(i, None);
@@ -1222,7 +1259,7 @@ impl Combat {
                     }
                 }
                 let way = (target - s.pos).truncate();
-                let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
+                let moved = walk_around(s, creature, way, dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
                 let elapsed = gait_time(s, gait, moved, speed, dt);
                 s.anim_t += elapsed;
                 continue;
@@ -1240,7 +1277,7 @@ impl Combat {
                 let s = &mut actors.states[i];
                 let to = (goal - s.pos).truncate();
                 if to.length() > 1.0 {
-                    s.rot_z = to.x.atan2(to.y);
+                    turn_to(s, to, creature, dt);
                 }
                 if to.length() <= FETCH_REACH {
                     self.chases.remove(&i);
@@ -1270,7 +1307,7 @@ impl Combat {
                     }
                 }
                 let way = (target - s.pos).truncate();
-                let moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
+                let moved = walk_around(s, creature, way, dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
                 let elapsed = gait_time(s, gait, moved, speed, dt);
                 s.anim_t += elapsed;
                 continue;
@@ -1414,20 +1451,25 @@ impl Combat {
                     s.anim_t += dt;
                     let to = (feet - s.pos).truncate();
                     if to.length_squared() > 1.0 {
-                        s.rot_z = to.x.atan2(to.y);
+                        turn_to(s, to, creature, dt);
                     }
                     actors.full_attack(i, None);
                     continue;
                 }
-                if swing.active.is_none() && in_range && dt > 0.0 && sight(from, feet + Vec3::Z * 48.0) {
+                // Its body turns after its target first (within the strike cone a blow begins).
+                let to = (feet - s.pos).truncate();
+                let turns = swing.active.is_none() && in_range && dt > 0.0 && !within_strike_angle(heading_off(s.rot_z, to), dist);
+                if turns {
+                    turn_to(s, to, creature, dt);
+                }
+                if swing.active.is_none() && in_range && !turns && dt > 0.0 && sight(from, feet + Vec3::Z * 48.0) {
                     self.rng ^= self.rng << 13;
                     self.rng ^= self.rng >> 17;
                     self.rng ^= self.rng << 5;
                     swing.begin(strikes, ((self.rng % 1000) as f32) < natural.power_chance * 1000.0);
-                    let to = (feet - st.pos).truncate();
-                    if to.length_squared() > 1.0 {
-                        s.rot_z = to.x.atan2(to.y);
-                    }
+                }
+                if swing.active.is_some() && to.length_squared() > 1.0 && lost_for.is_none() {
+                    turn_to(s, to, creature, dt);
                 }
                 if let Some((index, time, contact)) = swing.step(strikes, dt) {
                     let strike = &strikes[index];
@@ -1438,7 +1480,7 @@ impl Combat {
                     // reach for the moment of contact meant no creature ever hit a moving
                     // player (2026-12-02).
                     if dist > reach * 0.6 {
-                        walk_around(s, (feet - s.pos).truncate(), dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
+                        walk_around(s, creature, (feet - s.pos).truncate(), dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
                     }
                     let dist = (s.pos - feet).truncate().length();
                     let in_range = lost_for.is_none() && dist <= reach * MOVING_LEEWAY && (feet.z - s.pos.z).abs() <= until;
@@ -1495,7 +1537,7 @@ impl Combat {
                     s.anim_t += dt;
                     let to = (feet - s.pos).truncate();
                     if to.length_squared() > 1.0 {
-                        s.rot_z = to.x.atan2(to.y);
+                        turn_to(s, to, creature, dt);
                     }
                     let t = s.anim_t;
                     let hold = if guards { gun.block_clip.as_deref().or(gun.aim_clip.as_deref()) } else { gun.aim_clip.as_deref() };
@@ -1523,7 +1565,7 @@ impl Combat {
                     s.clip = Clip::Attack;
                     let to = (feet - s.pos).truncate();
                     if to.length_squared() > 1.0 {
-                        s.rot_z = to.x.atan2(to.y);
+                        turn_to(s, to, creature, dt);
                     }
                     s.anim_t = elapsed.max(0.0);
                     if elapsed >= attack.duration {
@@ -1626,7 +1668,6 @@ impl Combat {
             if let Some(t) = self.since_shot.get_mut(&i) {
                 *t += dt;
             }
-            let creature = actors.placed[i].attack.is_some();
             let s = &mut actors.states[i];
             // Face the player: z rotation clockwise from north, turning at the combat turn
             // rate (NVForever fnv_ai::alert, measured on the original: a person 225 degrees
@@ -1637,13 +1678,11 @@ impl Combat {
             let to = (feet - s.pos).truncate();
             let mut facing = true;
             let mut turned = 0.0;
+            let before_turn = s.rot_z;
             if to.length() > 1.0 {
-                let off = (to.x.atan2(to.y) - s.rot_z + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-                let rate = if creature { COMBAT_TURN_CREATURE } else if off.abs() <= std::f32::consts::FRAC_PI_2 { COMBAT_TURN_NEAR } else { COMBAT_TURN_WIDE };
-                let turn = off.clamp(-rate * dt, rate * dt);
-                s.rot_z += turn;
-                turned = turn;
-                facing = (off - turn).abs() <= FIRE_FACING;
+                let left = turn_to(s, to, creature, dt);
+                turned = heading_off(before_turn, to) - left;
+                facing = left.abs() <= FIRE_FACING;
             }
             // A person turning on the spot steps round in the turn clip (its legs; the aim
             // stays on its arms) instead of spinning in its idle [fnv_actor
@@ -1670,7 +1709,7 @@ impl Combat {
                 }
                 if let Some(w) = c.way.first() {
                     let (facing, way) = (s.rot_z, (*w - s.pos).truncate());
-                    let moved = walk_around(s, way, dt, STEP_SPEED, slot, &mut bodies, Some(nav), &ground_at, solid_clear);
+                    let moved = walk_around(s, creature, way, dt, STEP_SPEED, slot, &mut bodies, Some(nav), &ground_at, solid_clear);
                     s.rot_z = facing;
                     let forward = Vec2::new(facing.sin(), facing.cos());
                     let (ahead, right) = (way.dot(forward), way.dot(Vec2::new(forward.y, -forward.x)));
@@ -1831,7 +1870,10 @@ impl Combat {
                     }
                 }
                 let way = (target - s.pos).truncate();
-                let mut moved = walk_around(s, way, dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
+                // It turns to the way it runs, not to its target as well: turned to both in
+                // one frame, its body swung back and forth between them.
+                s.rot_z = before_turn;
+                let mut moved = walk_around(s, creature, way, dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
                 if moved < 0.01 && dt > 0.0 && way.length_squared() > 1.0 {
                     // A nav edge can cross a small solid. Slide to one side on
                     // checked footing, keeping the side stable across frames.
@@ -1844,7 +1886,7 @@ impl Combat {
                                 let delta = (next - s.pos).truncate();
                                 moved = delta.length();
                                 if moved > 0.01 {
-                                    s.rot_z = delta.x.atan2(delta.y);
+                                    turn_to(s, delta, creature, dt);
                                     s.pos = next;
                                     bodies[slot].as_mut().unwrap().feet = next;
                                     break;
@@ -1870,7 +1912,7 @@ impl Combat {
                 }
                 // Still after the player while it attacks (see the swing's above).
                 if dist > reach * 0.6 {
-                    walk_around(s, (feet - s.pos).truncate(), dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
+                    walk_around(s, creature, (feet - s.pos).truncate(), dt, speed, slot, &mut bodies, nav, &ground_at, solid_clear);
                 }
                 let dist = (s.pos - feet).truncate().length();
                 // One bite per attack cycle, halfway through it, if the player is in reach then.
@@ -2158,12 +2200,32 @@ mod attack_tests {
     }
 
     #[test]
+    fn a_fighter_turns_at_the_combat_rate_and_the_short_way_round() {
+        let fresh = |rot_z| ActorState { pos: Vec3::ZERO, rot_z, health: 20.0, max_health: 20.0, clip: Clip::Run, anim_t: 0.0, dead: false, fall: 0.0 };
+        let dt = 1.0 / 30.0;
+        // Running east while it faces north: its body follows, it does not jump round.
+        let mut s = fresh(0.0);
+        walk_around(&mut s, false, Vec2::X * 100.0, dt, CREATURE_SPEED, 0, &mut [None], None, &|_| Some(0.0), &mut |_, _| true);
+        assert!((s.rot_z - COMBAT_TURN_NEAR * dt).abs() < 1e-4, "{}", s.rot_z);
+        for _ in 0..30 {
+            walk_around(&mut s, false, Vec2::X * 100.0, dt, CREATURE_SPEED, 0, &mut [None], None, &|_| Some(0.0), &mut |_, _| true);
+        }
+        assert!(heading_off(s.rot_z, Vec2::X).abs() < 1e-3);
+        // From just west of north to just east of it: over north, not all the way round.
+        let mut s = fresh(-0.1);
+        assert_eq!(turn_to(&mut s, Vec2::new(0.1f32.sin(), 0.1f32.cos()), false, 1.0), 0.0);
+        assert!((s.rot_z - 0.1).abs() < 1e-4);
+        // A blow begins inside the strike cone, three times as wide close by.
+        assert!(within_strike_angle(1.0, 100.0) && !within_strike_angle(1.0, 200.0) && within_strike_angle(0.6, 200.0));
+    }
+
+    #[test]
     fn a_pursuer_goes_around_a_blocker_on_the_side_the_wall_leaves_open() {
         let mut state = ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 20.0, max_health: 20.0, clip: Clip::Run, anim_t: 0.0, dead: false, fall: 0.0 };
         let mover = Body { id: 2, feet: state.pos, radius: 20.0, height: 128.0, movable: true };
         let blocker = Body { id: 4, feet: Vec3::X * 40.0, movable: false, ..mover };
         let mut bodies = [Some(mover), Some(blocker)];
-        let moved = walk_around(&mut state, Vec2::X * 100.0, 1.0 / 30.0, CREATURE_SPEED, 0, &mut bodies, None, &|_| Some(0.0), &mut |_, to| to.y <= 0.0);
+        let moved = walk_around(&mut state, false, Vec2::X * 100.0, 1.0 / 30.0, CREATURE_SPEED, 0, &mut bodies, None, &|_| Some(0.0), &mut |_, to| to.y <= 0.0);
         assert!(moved > 5.0 && state.pos.y < 0.0);
         assert!(state.pos.distance(blocker.feet) >= 40.0);
         assert_eq!(bodies[0].unwrap().feet, state.pos);
@@ -2316,7 +2378,7 @@ mod attack_tests {
             let mut s = ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 20.0, max_health: 20.0, clip: Clip::Run, anim_t: 0.0, dead: false, fall: 0.0 };
             let mut bodies = [tracked.then_some(Body { id: 2, feet: s.pos, radius: 20.0, height: 128.0, movable: true })];
             let mut step = |actor: &mut ActorState, open: bool| {
-                walk_around(actor, Vec2::X * 100.0, 0.1, 200.0, 0, &mut bodies, None, &|_| Some(0.0),
+                walk_around(actor, false, Vec2::X * 100.0, 0.1, 200.0, 0, &mut bodies, None, &|_| Some(0.0),
                     &mut |a, b| open || !(a.x < 10.0 && b.x >= 10.0 && a.z > 0.0))
             };
             assert_eq!(step(&mut s, false), 0.0);
