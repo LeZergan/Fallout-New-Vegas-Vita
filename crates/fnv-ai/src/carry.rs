@@ -1085,6 +1085,8 @@ impl Ai {
         self.applied_locks = None;
         self.applied_presence = None;
         self.presence_index = None;
+        self.applied_switches = None;
+        self.applied_obstacles = None;
         self.withheld_locks.clear();
         self.locked_doors.clear();
     }
