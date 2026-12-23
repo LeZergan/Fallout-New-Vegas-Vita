@@ -49,7 +49,7 @@ pub fn left_hand_parts(actors: &ActorForms, resolver: &Resolver, out: &mut Out) 
     fp.parts
         .iter()
         .filter(|pt| pt.role == "body:left_hand" || pt.model.to_ascii_lowercase().contains("lefthand"))
-        .map(|pt| PartSpec { model: pt.model.clone(), texture: pt.texture.clone(), tint: None, skin_mul: skin.hand_mul, filter: Some(whole_shape) })
+        .map(|pt| PartSpec { model: pt.model.clone(), texture: pt.texture.clone(), tint: None, skin_mul: skin.hand_mul, filter: Some(whole_shape), swaps: Vec::new() })
         .collect()
 }
 
@@ -80,6 +80,7 @@ pub fn arm_parts(actors: &ActorForms, resolver: &Resolver, out: &mut Out) -> Vec
                 _ => None,
             },
             filter: Some(if *show == Show::Arms { arms_shape } else { whole_shape }),
+            swaps: crate::swaps_of(resolver.actors, pt, a.female),
         })
         .collect()
 }
@@ -107,6 +108,7 @@ pub fn arms_model(actors: &ActorForms, resolver: &Resolver, out: &mut Out, look:
                 _ => None,
             },
             filter: Some(if *show == Show::Arms { arms_shape } else { whole_shape }),
+            swaps: crate::swaps_of(resolver.actors, pt, a.female),
         })
         .collect();
     if parts.is_empty() {
@@ -140,7 +142,7 @@ pub fn weapon_addon_layer(actors: &ActorForms, resolver: &Resolver, out: &mut Ou
         .parts
         .iter()
         .filter(|pt| pt.role == "armor" && w.addons.contains(&pt.form))
-        .map(|pt| PartSpec { model: pt.model.clone(), texture: pt.texture.clone(), tint: None, skin_mul: None, filter: None })
+        .map(|pt| PartSpec { model: pt.model.clone(), texture: pt.texture.clone(), tint: None, skin_mul: None, filter: None, swaps: crate::swaps_of(actors, pt, a.female) })
         .collect();
     if parts.is_empty() {
         return None;
@@ -179,10 +181,11 @@ pub fn cook(lo: &LoadOrder, schema: &Schema, actors: &ActorForms, resolver: &Res
                 _ => None,
             },
             filter: Some(if *show == Show::Arms { arms_shape } else { whole_shape }),
+            swaps: crate::swaps_of(resolver.actors, pt, a.female),
         });
     }
     let (skel_name, sk) = out.skeleton(first_person::SKELETON).ok_or("no first-person skeleton")?;
-    let key = format!("firstperson|{}", parts.iter().map(|p| p.model.as_str()).collect::<Vec<_>>().join("|"));
+    let key = format!("firstperson|{}", parts.iter().map(|p| format!("{}{}", p.model, nvv_mesh::swaps::key(&p.swaps))).collect::<Vec<_>>().join("|"));
     let model = out.model(&key, &sk, &parts, false, Some(&skin)).ok_or("no shapes for the arms")?;
 
     // The weapon at the `Weapon` node.
@@ -255,6 +258,7 @@ pub fn cook_body(lo: &LoadOrder, schema: &Schema, resolver: &Resolver, out: &mut
                 _ => None,
             },
             filter: Some(whole_shape),
+            swaps: crate::swaps_of(resolver.actors, pt, a.female),
         })
         .collect();
     for p in &a.parts {

@@ -126,7 +126,7 @@ pub fn cook(lo: &LoadOrder, schema: &Schema, out: &mut Out) -> Result<String, St
             .and_then(|s| crate::sound_files(lo, out, s, &mut sounds, &listing))
             .unwrap_or_else(|| "200 4000 -".into());
         text += &format!("embedded {:08X} {} {limb} {shot}\n", id.0, w.embedded_node.as_deref().unwrap_or("-").replace(' ', "_"));
-        match weapon::cook_weapon_with(lo, &combat, out, *id, &listing, &soun) {
+        match weapon::cook_weapon_with(lo, schema, &combat, out, *id, &listing, &soun) {
             Ok(t) => {
                 let prefix = w.anim_type.as_deref().and_then(AnimType::from_name).map_or("1hp", |a| a.prefix());
                 let melee = if matches!(prefix, "1hm" | "2hm" | "h2h") { format!("melee {:.3}\n", if w.reach > 0.0 { w.reach } else { 1.0 }) } else { String::new() };

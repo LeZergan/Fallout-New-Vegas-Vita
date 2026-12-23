@@ -260,14 +260,15 @@ fn near(a: &[f32; 9], b: &[f32; 9]) -> bool {
 /// texture (race parts, hair). Shapes whose bones the skeleton lacks are left out (counted in
 /// the second value).
 pub fn part_shapes(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool, texture: Option<&str>) -> Result<(Vec<ActorShape>, usize), String> {
-    part_shapes_morphed(data, schema, sk, hat, texture, &mut |_, _, _| {})
+    part_shapes_morphed(data, schema, sk, hat, texture, &[], &mut |_, _, _| {})
 }
 
 /// [`part_shapes`], each shape's vertices first given to `morph` (the shape's name, how
 /// many shapes the file has, its vertex positions in its own space, the file's order):
-/// an NPC's FaceGen shape on its head and the parts fitted to it.
-pub fn part_shapes_morphed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool, texture: Option<&str>, morph: &mut dyn FnMut(&str, usize, &mut [[f32; 3]])) -> Result<(Vec<ActorShape>, usize), String> {
-    part_shapes_framed(data, schema, sk, hat, texture, false, morph)
+/// an NPC's FaceGen shape on its head and the parts fitted to it. `swaps`: the record's
+/// texture swaps ([`crate::swaps`]).
+pub fn part_shapes_morphed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool, texture: Option<&str>, swaps: &[crate::swaps::Swap], morph: &mut dyn FnMut(&str, usize, &mut [[f32; 3]])) -> Result<(Vec<ActorShape>, usize), String> {
+    part_shapes_framed(data, schema, sk, hat, texture, swaps, false, morph)
 }
 
 /// [`part_shapes_morphed`] for an NPC's parts (`creature` false) or a creature's (true).
@@ -277,7 +278,8 @@ pub fn part_shapes_morphed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: boo
 /// dog's eye sets (`creatures\dog\eyesset*.nif`, root turned into the head bone's frame)
 /// then sit under the eyelids, side by side. The skeleton-axes rule below stays for an NPC's
 /// head parts (hair, observed in skeleton axes).
-pub fn part_shapes_framed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool, texture: Option<&str>, creature: bool, morph: &mut dyn FnMut(&str, usize, &mut [[f32; 3]])) -> Result<(Vec<ActorShape>, usize), String> {
+#[allow(clippy::too_many_arguments)]
+pub fn part_shapes_framed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool, texture: Option<&str>, swaps: &[crate::swaps::Swap], creature: bool, morph: &mut dyn FnMut(&str, usize, &mut [[f32; 3]])) -> Result<(Vec<ActorShape>, usize), String> {
     let (file, bytes) = parse(data, schema)?;
     let dec = Decoded::new(&file, &bytes, schema);
     let objects = scene_objects(&file, &dec);
@@ -287,6 +289,7 @@ pub fn part_shapes_framed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool
     let mut out = Vec::new();
     let mut skins: Vec<bool> = Vec::new();
     let mut dropped = 0;
+    let swapped = crate::swaps::by_block(swaps, &objects);
     for o in objects.iter().filter(|o| !o.is_node) {
         let Some(shape) = dec.get(o.block as i32) else { continue };
         let name = o.name.clone().unwrap_or_default();
@@ -316,7 +319,11 @@ pub fn part_shapes_framed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool
         if texture.is_none() && (crate::helper_shape(&dec, shape) || crate::transparent_unlit(&dec, shape)) {
             continue;
         }
-        let (tex, alpha, unlit) = crate::material_lit(&dec, shape);
+        let (mut tex, alpha, unlit) = crate::material_lit(&dec, shape);
+        let mut glow = crate::glow(&dec, shape);
+        if !crate::swaps::apply(swapped.get(&o.block), &dec, shape, &mut tex, &mut glow) {
+            continue;
+        }
         // The part's texture is laid on after the loop (skin shapes only, when it has any).
         let tex = if texture.is_some() { tex.or_else(|| texture.and_then(normalize_texture)) } else { tex };
         let skin_shader = crate::skin_shader(&dec, shape);
@@ -332,7 +339,7 @@ pub fn part_shapes_framed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool
             vec![[255; 4]; n]
         };
         let normals_in = if mesh.normals.len() == n { mesh.normals.clone() } else { vec![[0.0, 0.0, 1.0]; n] };
-        let mut s = ActorShape { name, uvs, colors, indices, texture: tex, alpha, hair, unlit, glow: crate::glow(&dec, shape), skin_shader, ..Default::default() };
+        let mut s = ActorShape { name, uvs, colors, indices, texture: tex, alpha, hair, unlit, glow, skin_shader, ..Default::default() };
 
         let skin = shape.block_ref("skin_instance").filter(|&r| r >= 0).and_then(|r| dec.get(r));
         // Dismemberment caps: a shape all of whose partitions clear part-flag bit 0 is a cap,
@@ -544,7 +551,7 @@ pub fn part_shapes_framed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool
 /// each rigid shape hanging from the node above it (the root included), each skinned one
 /// from the nodes its skin names. Also the bone of each node block (for the collision
 /// bodies attached to nodes).
-pub fn object_parts(data: &[u8], schema: &Schema) -> Result<(Skeleton, Vec<ActorShape>, HashMap<usize, usize>), String> {
+pub fn object_parts(data: &[u8], schema: &Schema, swaps: &[crate::swaps::Swap]) -> Result<(Skeleton, Vec<ActorShape>, HashMap<usize, usize>), String> {
     let (file, bytes) = parse(data, schema)?;
     let dec = Decoded::new(&file, &bytes, schema);
     let objects = scene_objects(&file, &dec);
@@ -574,6 +581,7 @@ pub fn object_parts(data: &[u8], schema: &Schema) -> Result<(Skeleton, Vec<Actor
         return Err("model without nodes".into());
     }
     let mut out = Vec::new();
+    let swapped = crate::swaps::by_block(swaps, &objects);
     for o in objects.iter().filter(|o| !o.is_node) {
         let Some(shape) = dec.get(o.block as i32) else { continue };
         let name = o.name.clone().unwrap_or_default();
@@ -597,7 +605,11 @@ pub fn object_parts(data: &[u8], schema: &Schema) -> Result<(Skeleton, Vec<Actor
         if n == 0 || mesh.triangles.is_empty() || (crate::helper_shape(&dec, shape) || crate::transparent_unlit(&dec, shape)) {
             continue;
         }
-        let (tex, alpha, unlit) = crate::material_lit(&dec, shape);
+        let (mut tex, alpha, unlit) = crate::material_lit(&dec, shape);
+        let mut glow = crate::glow(&dec, shape);
+        if !crate::swaps::apply(swapped.get(&o.block), &dec, shape, &mut tex, &mut glow) {
+            continue;
+        }
         let indices: Vec<u32> = mesh.triangles.iter().filter(|t| t.iter().all(|&i| (i as usize) < n)).flatten().copied().collect();
         let uvs = mesh.uv_sets.first().cloned().filter(|u| u.len() == n).unwrap_or_else(|| vec![[0.0; 2]; n]);
         let colors: Vec<[u8; 4]> = if mesh.colors.len() == n {
@@ -606,7 +618,7 @@ pub fn object_parts(data: &[u8], schema: &Schema) -> Result<(Skeleton, Vec<Actor
             vec![[255; 4]; n]
         };
         let normals_in = if mesh.normals.len() == n { mesh.normals.clone() } else { vec![[0.0, 0.0, 1.0]; n] };
-        let mut s = ActorShape { name, uvs, colors, indices, texture: tex, alpha, unlit, glow: crate::glow(&dec, shape), ..Default::default() };
+        let mut s = ActorShape { name, uvs, colors, indices, texture: tex, alpha, unlit, glow, ..Default::default() };
         let skin = shape.block_ref("skin_instance").filter(|&r| r >= 0).and_then(|r| dec.get(r));
         if let Some(si) = skin {
             let Some(sd) = si.block_ref("data").and_then(|r| dec.get(r)) else { continue };

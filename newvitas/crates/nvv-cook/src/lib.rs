@@ -525,6 +525,31 @@ impl<'a> Cooker<'a> {
         nvv_mesh::extract_posed(&bytes, &self.schema, &pose).ok().map(Arc::new)
     }
 
+    /// The texture swaps of a base form's model.
+    pub fn swaps_of(&self, base: u32) -> Vec<nvv_mesh::swaps::Swap> {
+        let Some(r) = self.store.get(base).ok().flatten() else { return Vec::new() };
+        nvv_esm::typed::texture_swaps(&r, &self.store.remapper(r.plugin))
+            .into_iter()
+            .filter_map(|(index, set)| {
+                let set = self.store.get(set).ok().flatten().filter(|s| &s.header.sig == b"TXST")?;
+                let file = |sub| nvv_esm::typed::texture_set_file(&set, sub);
+                Some(nvv_mesh::swaps::Swap::new(index, file(b"TX00").as_deref(), file(b"TX03").as_deref()))
+            })
+            .collect()
+    }
+
+    /// [`Self::model`] of a base form, with its record's texture swaps.
+    fn model_of(&mut self, base: u32, path: &str) -> Option<Arc<Model>> {
+        let swaps = self.swaps_of(base);
+        if swaps.is_empty() {
+            return self.model(path);
+        }
+        let common = self.common.clone();
+        common.models.get(format!("{path}{}", nvv_mesh::swaps::key(&swaps)), || {
+            self.vfs.read(path).and_then(|b| nvv_mesh::extract_swapped(&b, &self.schema, &HashMap::new(), &swaps).ok()).map(Arc::new)
+        })
+    }
+
     fn model(&mut self, path: &str) -> Option<Arc<Model>> {
         let common = self.common.clone();
         common.models.get(path.to_string(), || {
@@ -737,7 +762,7 @@ impl<'a> Cooker<'a> {
                 self.stats.posed_clutter += 1;
                 m
             } else {
-                let Some(model) = self.model(&path) else { continue };
+                let Some(model) = self.model_of(p.base, &path) else { continue };
                 model
             };
             if model.parts.is_empty() {

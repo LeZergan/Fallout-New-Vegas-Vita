@@ -5,6 +5,7 @@
 //! scale, counter-clockwise front faces) and §3–4 (texture slots, alpha flags, editor markers).
 
 pub mod actor;
+pub mod swaps;
 pub mod terrain;
 
 use fnv_nif::file::NifFile;
@@ -307,11 +308,16 @@ pub fn node_names(data: &[u8], schema: &Schema) -> Result<Vec<String>, MeshError
 /// the pose its reference stores (`XRGD`: the cave's skeletons lying where the original
 /// has them, not standing in the file's pose with their arms out).
 pub fn extract_posed(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [f32; 9])>) -> Result<Model, MeshError> {
-    extract_parts(data, schema, pose, |_, _| {})
+    extract_parts(data, schema, pose, &[], |_, _| {})
+}
+
+/// [`extract_posed`] with the textures of the record's swap list ([`swaps`]).
+pub fn extract_swapped(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [f32; 9])>, swaps: &[swaps::Swap]) -> Result<Model, MeshError> {
+    extract_parts(data, schema, pose, swaps, |_, _| {})
 }
 
 /// Report each emitted shape and its ancestry in exactly the mesh's part order.
-pub fn extract_parts(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [f32; 9])>,
+pub fn extract_parts(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [f32; 9])>, swaps: &[swaps::Swap],
     mut visit: impl FnMut(&SceneObject, &HashMap<usize, &SceneObject>)) -> Result<Model, MeshError> {
     let file = NifFile::parse(data, Some(schema)).map_err(|e| MeshError::Parse(e.to_string()))?;
     let dec = Decoded::new(&file, data, schema);
@@ -357,6 +363,7 @@ pub fn extract_parts(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
         false
     };
 
+    let swapped = swaps::by_block(swaps, &objects);
     let mut model = Model { parts: Vec::new(), min: [f32::MAX; 3], max: [f32::MIN; 3] };
     for o in objects.iter().filter(|o| !o.is_node) {
         if hidden_or_marker(o) {
@@ -375,7 +382,11 @@ pub fn extract_parts(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
             continue;
         }
         let Some(t) = world_of(o.block, &by_block, &mut world, &dec, pose) else { continue };
-        let (texture, alpha, unlit) = material_lit(&dec, shape);
+        let (mut texture, alpha, unlit) = material_lit(&dec, shape);
+        let mut glow = if unlit { None } else { glow(&dec, shape) };
+        if !swaps::apply(swapped.get(&o.block), &dec, shape, &mut texture, &mut glow) {
+            continue;
+        }
         let positions: Vec<[f32; 3]> = mesh.positions.iter().map(|&v| apply(&t, v)).collect();
         for p in &positions {
             for k in 0..3 {
@@ -411,7 +422,7 @@ pub fn extract_parts(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
             None
         };
         visit(o, &by_block);
-        model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, two_sided: two_sided(&dec, shape), unlit, external_emittance: shader_flag(&dec, shape, 29), glow: if unlit { None } else { glow(&dec, shape) }, segments });
+        model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, two_sided: two_sided(&dec, shape), unlit, external_emittance: shader_flag(&dec, shape, 29), glow, segments });
     }
     if model.parts.is_empty() {
         model.min = [0.0; 3];

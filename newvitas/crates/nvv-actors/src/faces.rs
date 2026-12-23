@@ -88,7 +88,7 @@ fn cook_set(out: &mut Out, model: &str, shape: &str, n: usize, sk: &Skeleton) ->
                 }
             }
         };
-        let (shapes, _) = part_shapes_morphed(&bytes, &out.schema, sk, false, None, &mut nudge).ok()?;
+        let (shapes, _) = part_shapes_morphed(&bytes, &out.schema, sk, false, None, &[], &mut nudge).ok()?;
         shapes.into_iter().find(|s| s.name == shape && s.positions.len() == n).map(|s| s.positions)
     };
     let base = placed(None)?;

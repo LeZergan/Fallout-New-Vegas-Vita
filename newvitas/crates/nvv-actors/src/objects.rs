@@ -207,14 +207,14 @@ fn pose_of(t: &fnv_nif::scene::Transform) -> Pose {
 /// Cooks one model: its skeleton, model, clips and collision (None when it gives nothing
 /// to draw).
 fn cook_model(out: &mut Out, path: &str, edids: &HashMap<String, u32>, sounds: &mut BTreeSet<u32>) -> Option<ObjModel> {
-    cook_model_with(out, path, edids, sounds, false)
+    cook_model_with(out, path, &[], edids, sounds, false)
 }
 
 /// [`cook_model`]; `root_tracks`: a sequence's track on the root node is kept (a model shown
 /// on its own, not placed: the lockpicking screen's bobby pin, whose root is the pin).
-fn cook_model_with(out: &mut Out, path: &str, edids: &HashMap<String, u32>, sounds: &mut BTreeSet<u32>, root_tracks: bool) -> Option<ObjModel> {
+fn cook_model_with(out: &mut Out, path: &str, swaps: &[nvv_mesh::swaps::Swap], edids: &HashMap<String, u32>, sounds: &mut BTreeSet<u32>, root_tracks: bool) -> Option<ObjModel> {
     let bytes = out.vfs.read(path)?;
-    let (sk, shapes, bone_of) = nvv_mesh::actor::object_parts(&bytes, &out.schema).ok()?;
+    let (sk, shapes, bone_of) = nvv_mesh::actor::object_parts(&bytes, &out.schema, swaps).ok()?;
     if shapes.is_empty() {
         return None;
     }
@@ -222,7 +222,7 @@ fn cook_model_with(out: &mut Out, path: &str, edids: &HashMap<String, u32>, soun
     let skeleton = format!("{key}.nvb");
     let file = SkeletonFile { bones: sk.bones.iter().map(|b| SkeletonBone { name: b.name.clone(), parent: b.parent.map(|p| p as u16), bind: pose_of(&b.local) }).collect() };
     out.write("skeletons", &skeleton, &file.to_packed());
-    let model = out.write_model(&format!("obj|{path}"), &sk, &shapes)?;
+    let model = out.write_model(&format!("obj|{path}{}", nvv_mesh::swaps::key(swaps)), &sk, &shapes)?;
     let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
     for s in &shapes {
         for p in &s.positions {
@@ -405,14 +405,17 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
             _ if targeted && !l.moving.is_empty() => Kind::Group,
             _ => continue,
         };
-        let m = match models.get(&path) {
+        // The same door with another sign on it is another model.
+        let swaps = crate::to_swaps(&fnv_world::alt_textures::alt_textures_of(lo, schema, base, b"MODL"));
+        let model_key = format!("{path}{}", nvv_mesh::swaps::key(&swaps));
+        let m = match models.get(&model_key) {
             Some(m) => *m,
             None => {
-                let m = cook_model(out, &path, &edids, &mut sounds).map(|m| {
+                let m = cook_model_with(out, &path, &swaps, &edids, &mut sounds, false).map(|m| {
                     set.models.push(m);
                     set.models.len() - 1
                 });
-                models.insert(path.clone(), m);
+                models.insert(model_key, m);
                 m
             }
         };
@@ -497,7 +500,7 @@ pub fn cook_lockpick(out: &mut Out) -> String {
     let none = HashMap::new();
     let mut set = Objects::default();
     for path in [LOCK_MODEL, PIN_MODEL] {
-        match cook_model_with(out, path, &none, &mut sounds, true) {
+        match cook_model_with(out, path, &[], &none, &mut sounds, true) {
             Some(m) => set.models.push(m),
             None => return format!("lockpick: {path} gave nothing to draw"),
         }

@@ -317,6 +317,28 @@ pub fn model_path(r: &RecordData) -> Option<String> {
     archive_path(&raw)
 }
 
+/// The texture swaps of the model [`model_path`] gives (MODS beside MODL, MO2S beside an
+/// armour's MOD2), as (3D index, TXST in the load order) [documented: xEdit wbMODS: a count,
+/// then for each the 3D name, the texture set and the 3D index].
+pub fn texture_swaps(r: &RecordData, remap: &dyn Fn(u32) -> u32) -> Vec<(i32, u32)> {
+    let sub = if &r.header.sig == b"ARMO" && r.find(b"MOD2").is_some() { b"MO2S" } else { b"MODS" };
+    r.find(sub).map(|d| read_swaps(&d, remap)).unwrap_or_default()
+}
+
+fn read_swaps(d: &[u8], remap: &dyn Fn(u32) -> u32) -> Vec<(i32, u32)> {
+    let word = |at: usize| d.get(at..at.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let mut out = Vec::new();
+    let mut at = 4;
+    for _ in 0..word(0).unwrap_or(0) {
+        let Some(name) = word(at).map(|n| n as usize) else { break };
+        let Some(next) = at.checked_add(4).and_then(|a| a.checked_add(name)) else { break };
+        let (Some(set), Some(index)) = (word(next), word(next + 4)) else { break };
+        out.push((index as i32, remap(set)));
+        at = next + 8;
+    }
+    out
+}
+
 /// Authored model file name (zstring bytes) to its archive path.
 pub fn archive_path(raw: &[u8]) -> Option<String> {
     let text: String = raw.split(|&b| b == 0).next()?.iter().map(|&b| (b as char).to_ascii_lowercase()).collect();
@@ -415,7 +437,12 @@ pub fn ltex_texture_set(r: &RecordData, remap: &dyn Fn(u32) -> u32) -> Option<u3
 
 /// TXST → its base (diffuse) texture path, as an archive path (`textures\...`).
 pub fn texture_set_diffuse(r: &RecordData) -> Option<String> {
-    let raw = r.find(b"TX00")?;
+    texture_set_file(r, b"TX00")
+}
+
+/// One of a TXST's files (TX00 diffuse, TX03 glow), as [`texture_set_diffuse`].
+pub fn texture_set_file(r: &RecordData, sub: &[u8; 4]) -> Option<String> {
+    let raw = r.find(sub).filter(|d| d.first().is_some_and(|&b| b != 0))?;
     let text: String = raw.split(|&b| b == 0).next()?.iter().map(|&b| (b as char).to_ascii_lowercase()).collect();
     let text = text.replace('/', "\\");
     let text = text.trim_start_matches('\\');

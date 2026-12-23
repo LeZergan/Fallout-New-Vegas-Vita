@@ -36,7 +36,7 @@ fn csv(v: &[f64]) -> String {
     v.iter().map(|x| format!("{x:.4}")).collect::<Vec<_>>().join(",")
 }
 
-fn spec(pt: &fnv_actor::resolve::Part, skin: &Skin, face: &Option<String>, tint: Option<[u8; 3]>) -> PartSpec {
+fn spec(forms: &ActorForms, female: bool, pt: &fnv_actor::resolve::Part, skin: &Skin, face: &Option<String>, tint: Option<[u8; 3]>) -> PartSpec {
     PartSpec {
         model: pt.model.clone(),
         texture: if pt.role == "head:head" && face.is_some() { face.clone() } else { pt.texture.clone() },
@@ -48,6 +48,7 @@ fn spec(pt: &fnv_actor::resolve::Part, skin: &Skin, face: &Option<String>, tint:
             _ => None,
         },
         filter: None,
+        swaps: crate::swaps_of(forms, pt, female),
     }
 }
 
@@ -191,7 +192,7 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
                 if face.is_some() {
                     skin.head_mul = None;
                 }
-                let pick = |f: &dyn Fn(&str) -> bool| -> Vec<PartSpec> { a.parts.iter().filter(|q| f(&q.role)).map(|q| spec(q, &skin, &face, a.hair_color)).collect() };
+                let pick = |f: &dyn Fn(&str) -> bool| -> Vec<PartSpec> { a.parts.iter().filter(|q| f(&q.role)).map(|q| spec(actors, female, q, &skin, &face, a.hair_color)).collect() };
                 let key = |what: &str| format!("creator|{:08X}|{what}|{skel}", p.npc.0);
                 let face_parts = pick(&|r: &str| (r.starts_with("head:") && !r.contains("eye")) || r == "head_part");
                 let Some(face_model) = out.model(&key("face"), &sk, &face_parts, false, Some(&skin)) else { continue };
@@ -211,7 +212,7 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
                     if let Some(e) = race.eyes[sex].first() {
                         let l2 = Look { eyes: Some(e.id), ..look.clone() };
                         if let Ok(a2) = resolver.resolve_as(PLAYER, PLAYER_REF, Some(&[]), Some(&l2)) {
-                            let parts: Vec<PartSpec> = a2.parts.iter().filter(|q| q.role.contains("eye")).map(|q| spec(q, &skin, &None, None)).collect();
+                            let parts: Vec<PartSpec> = a2.parts.iter().filter(|q| q.role.contains("eye")).map(|q| spec(actors, female, q, &skin, &None, None)).collect();
                             if let Some(m) = out.model(&key(&format!("eyes{:08X}", e.id.0)), &sk, &parts, false, Some(&skin)) {
                                 if let Some(base_pos) = positions(out, &m) {
                                     if let Some(file) = mode_deltas(out, &sk, &parts, false, &skin, &total, &base_pos) {
@@ -239,7 +240,7 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
                 for e in &race.eyes[sex] {
                     let l2 = Look { eyes: Some(e.id), ..look.clone() };
                     let Ok(a2) = resolver.resolve_as(PLAYER, PLAYER_REF, Some(&[]), Some(&l2)) else { continue };
-                    let parts: Vec<PartSpec> = a2.parts.iter().filter(|q| q.role.contains("eye")).map(|q| spec(q, &skin, &None, None)).collect();
+                    let parts: Vec<PartSpec> = a2.parts.iter().filter(|q| q.role.contains("eye")).map(|q| spec(actors, female, q, &skin, &None, None)).collect();
                     if let Some(m) = out.model(&key(&format!("eyes{:08X}", e.id.0)), &sk, &parts, false, Some(&skin)) {
                         text += &format!("eyes {:08X} {:08X} {m} {}\n", p.npc.0, e.id.0, e.name.replace(' ', "_"));
                         eyes_n += 1;
@@ -270,7 +271,7 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
                                 if face.is_some() {
                                     skin_j.head_mul = None;
                                 }
-                                let parts_j: Vec<PartSpec> = aj.parts.iter().filter(|q| (q.role.starts_with("head:") && !q.role.contains("eye")) || q.role == "head_part").map(|q| spec(q, &skin_j, &face, aj.hair_color)).collect();
+                                let parts_j: Vec<PartSpec> = aj.parts.iter().filter(|q| (q.role.starts_with("head:") && !q.role.contains("eye")) || q.role == "head_part").map(|q| spec(actors, female, q, &skin_j, &face, aj.hair_color)).collect();
                                 Some((parts_j, skin_j))
                             })
                             .collect();
@@ -314,7 +315,7 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
                 }
                 let look = Look { race: race.id, female, hair: Some(h.id), hair_color: None, eyes: None, head_parts: Vec::new(), facegen: Default::default() };
                 let Ok(a) = resolver.resolve_as(PLAYER, PLAYER_REF, Some(&[]), Some(&look)) else { continue };
-                let parts: Vec<PartSpec> = a.parts.iter().filter(|q| q.role == "hair").map(|q| PartSpec { model: q.model.clone(), texture: q.texture.clone(), tint: None, skin_mul: None, filter: None }).collect();
+                let parts: Vec<PartSpec> = a.parts.iter().filter(|q| q.role == "hair").map(|q| PartSpec { model: q.model.clone(), texture: q.texture.clone(), tint: None, skin_mul: None, filter: None, swaps: Vec::new() }).collect();
                 if parts.is_empty() {
                     continue;
                 }
@@ -349,7 +350,7 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
     for b in &cat.facial_hair {
         let look = Look { race: first_race, female: false, hair: None, hair_color: None, eyes: None, head_parts: vec![b.id], facegen: Default::default() };
         let Ok(a) = resolver.resolve_as(PLAYER, PLAYER_REF, Some(&[]), Some(&look)) else { continue };
-        let parts: Vec<PartSpec> = a.parts.iter().filter(|q| q.role == "head_part").map(|q| PartSpec { model: q.model.clone(), texture: q.texture.clone(), tint: None, skin_mul: None, filter: None }).collect();
+        let parts: Vec<PartSpec> = a.parts.iter().filter(|q| q.role == "head_part").map(|q| PartSpec { model: q.model.clone(), texture: q.texture.clone(), tint: None, skin_mul: None, filter: None, swaps: crate::swaps_of(actors, q, false) }).collect();
         if parts.is_empty() {
             continue;
         }
@@ -380,7 +381,7 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
         let skin = Skin { body_texture: bare.body_texture.clone(), hand_texture: bare.hand_texture.clone(), ..Default::default() };
         for &a in &playable {
             let Ok(ap) = resolver.resolve_as(PLAYER, PLAYER_REF, Some(&[FormId(a)]), Some(&look)) else { continue };
-            let parts: Vec<PartSpec> = ap.parts.iter().filter(|p| p.role == "armor").map(|p| spec(p, &skin, &None, None)).collect();
+            let parts: Vec<PartSpec> = ap.parts.iter().filter(|p| p.role == "armor").map(|p| spec(actors, female, p, &skin, &None, None)).collect();
             if parts.is_empty() {
                 continue;
             }

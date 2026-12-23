@@ -92,11 +92,23 @@ pub fn model_file(model: &str) -> String {
 
 pub fn cook(out: &mut Out, models: &str, clips: &str) -> String {
     let mut text = String::new();
-    for model in models.lines().filter(|l| l.starts_with("model ") || l.starts_with("model_mod "))
-        .filter_map(|l| l.split_whitespace().last()).take(8) {
+    // Those of the player's own view move there, the others on the body; a weapon without
+    // models for the view shows the others in it too.
+    let own = models.lines().any(|l| l.starts_with("fp_model "));
+    let mut seen: Vec<(&str, bool, bool)> = Vec::new();
+    for l in models.lines() {
+        let Some((key, rest)) = l.split_once(' ').filter(|(k, _)| ["model", "model_mod", "fp_model", "fp_model_mod"].contains(k)) else { continue };
+        let Some(model) = rest.split_whitespace().last() else { continue };
+        let (fp, tp) = (key.starts_with("fp_") || !own, !key.starts_with("fp_"));
+        match seen.iter_mut().find(|s| s.0 == model) {
+            Some(s) => (s.1, s.2) = (s.1 || fp, s.2 || tp),
+            None => seen.push((model, fp, tp)),
+        }
+    }
+    for (model, fp, tp) in seen {
         let Some(rig) = out.weapon_rigs.get(model) else { continue };
         text += &format!("fp_rig_{model} {}\n", model_file(model));
-        for (key, clip) in clips.lines().filter_map(|l| l.split_once(' ')).filter(|(k, _)| k.ends_with("reload") || k.ends_with("reloadstart")).take(8) {
+        for (key, clip) in clips.lines().filter_map(|l| l.split_once(' ')).filter(|(k, _)| (k.ends_with("reload") || k.ends_with("reloadstart")) && if k.starts_with("fp_") { fp } else { tp }).take(8) {
             let Some(path) = out.reload_paths.get(clip) else { continue };
             let Some(bytes) = out.vfs.read(path) else { continue };
             let Some(anim) = bake(rig, &bytes, &out.schema) else { continue };

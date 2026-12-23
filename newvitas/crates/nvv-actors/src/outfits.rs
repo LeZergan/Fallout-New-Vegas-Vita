@@ -107,7 +107,7 @@ impl Dressers {
 
 /// The part spec of an appearance part, as the whole model takes it (the face texture on
 /// the head, the hair colour, the skin tone).
-fn spec(pt: &fnv_actor::resolve::Part, hair: Option<[u8; 3]>, skin: &Skin, face: &Option<String>) -> PartSpec {
+fn spec(forms: &fnv_actor::ActorForms, female: bool, pt: &fnv_actor::resolve::Part, hair: Option<[u8; 3]>, skin: &Skin, face: &Option<String>) -> PartSpec {
     PartSpec {
         model: pt.model.clone(),
         texture: if pt.role == "head:head" && face.is_some() { face.clone() } else { pt.texture.clone() },
@@ -119,6 +119,7 @@ fn spec(pt: &fnv_actor::resolve::Part, hair: Option<[u8; 3]>, skin: &Skin, face:
             _ => None,
         },
         filter: None,
+        swaps: crate::swaps_of(forms, pt, female),
     }
 }
 
@@ -136,7 +137,7 @@ pub fn layers(out: &mut crate::Out, resolver: &Resolver, base: u32, r: u32, sk: 
     if face.is_some() {
         skin.head_mul = None;
     }
-    let pick = |roles: &dyn Fn(&str) -> bool| -> Vec<PartSpec> { bare.parts.iter().filter(|p| roles(&p.role)).map(|p| spec(p, bare.hair_color, &skin, &face)).collect() };
+    let pick = |roles: &dyn Fn(&str) -> bool| -> Vec<PartSpec> { bare.parts.iter().filter(|p| roles(&p.role)).map(|p| spec(resolver.actors, bare.female, p, bare.hair_color, &skin, &face)).collect() };
     let is_head = |r: &str| r.starts_with("head:") || r == "hair" || r == "head_part";
     let head_parts = pick(&is_head);
     let bald_parts = pick(&|r: &str| r.starts_with("head:") || r == "head_part");
@@ -157,7 +158,7 @@ pub fn layers(out: &mut crate::Out, resolver: &Resolver, base: u32, r: u32, sk: 
     let shared = Skin { head_mul: None, body_mul: None, hand_mul: None, shape: None, ..skin.clone() };
     for &a in candidates.iter().chain(worn.iter().map(|w| &w.0)) {
         let Ok(ap) = resolver.resolve_wearing(FormId(base), FormId(r), Some(&[FormId(a)])) else { continue };
-        let parts: Vec<PartSpec> = ap.parts.iter().filter(|p| p.role == "armor").map(|p| spec(p, ap.hair_color, &shared, &None)).collect();
+        let parts: Vec<PartSpec> = ap.parts.iter().filter(|p| p.role == "armor").map(|p| spec(resolver.actors, bare.female, p, ap.hair_color, &shared, &None)).collect();
         if parts.is_empty() {
             continue;
         }

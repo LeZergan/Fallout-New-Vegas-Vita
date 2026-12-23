@@ -117,6 +117,10 @@ pub struct WeaponDef {
     /// 2, 1+2, 3, 1+3, 2+3, all; NVForever `Weapon::modded_model`) and their sights.
     pub mod_models: [Option<String>; 7],
     pub mod_sightings: [Option<[f32; 3]>; 7],
+    /// The models of the player's own view (`fp_model <file>`, `fp_model_mod <1-7> <file>`:
+    /// the WEAP's WNAM and WNM1…WNM7, with the sharper textures); none: those everyone sees.
+    pub fp_model: Option<String>,
+    pub fp_mod_models: [Option<String>; 7],
 }
 
 /// `projectile <PROJ id> <model|-> <kind> [billboard]`.
@@ -154,12 +158,12 @@ pub fn select_ammo(ids: &[u32], current: Option<u32>, manual: bool, mut carried:
 impl WeaponDef {
     /// Without a cooked weapon: about a 9mm pistol's numbers, no model or sounds of its own.
     pub fn fallback() -> WeaponDef {
-        WeaponDef { name: "Pistol".into(), model: None, damage: 16.0, clip: 13, delay: 0.32, reload: 1.67, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: 0, clips: HashMap::new(), prefix: "1hp".into(), vats_ap: 20.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), impact_sounds: HashMap::new(), projectile: None, explosion: None, thrown: false, melee: None, mod_models: Default::default(), mod_sightings: [None; 7] }
+        WeaponDef { name: "Pistol".into(), model: None, damage: 16.0, clip: 13, delay: 0.32, reload: 1.67, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: 0, clips: HashMap::new(), prefix: "1hp".into(), vats_ap: 20.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), impact_sounds: HashMap::new(), projectile: None, explosion: None, thrown: false, melee: None, mod_models: Default::default(), mod_sightings: [None; 7], fp_model: None, fp_mod_models: Default::default() }
     }
 
     /// Unarmed (`Fists`, FormID `0x000001F4`): used when no weapon is equipped or a held weapon breaks.
     pub fn fists() -> WeaponDef {
-        WeaponDef { name: "Fists".into(), model: None, damage: 6.0, clip: 0, delay: 0.63, reload: 0.0, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: FISTS_ID, clips: HashMap::new(), prefix: "h2h".into(), vats_ap: 18.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), impact_sounds: HashMap::new(), projectile: None, explosion: None, thrown: false, melee: Some(0.55), mod_models: Default::default(), mod_sightings: [None; 7] }
+        WeaponDef { name: "Fists".into(), model: None, damage: 6.0, clip: 0, delay: 0.63, reload: 0.0, ammo: String::new(), ammo_ids: Vec::new(), sight_fov: 0.0, sounds: HashMap::new(), id: FISTS_ID, clips: HashMap::new(), prefix: "h2h".into(), vats_ap: 18.0, vats_cone: 1.0, sighting: None, muzzle: None, impacts: HashMap::new(), impact_sounds: HashMap::new(), projectile: None, explosion: None, thrown: false, melee: Some(0.55), mod_models: Default::default(), mod_sightings: [None; 7], fp_model: None, fp_mod_models: Default::default() }
     }
 
     /// Its model and sights with the mods `flags` on (bits 1, 2, 4): the combination's
@@ -171,6 +175,21 @@ impl WeaponDef {
             Some(m) => (Some(m), self.mod_sightings[i - 1]),
             None => (self.model.clone(), self.sighting),
         }
+    }
+
+    /// Its model in the player's own view with the mods `flags` on: that combination's own,
+    /// else the view's plain one, else what everyone sees (NVForever `Weapon::model_for`).
+    pub fn in_view(&self, flags: u8) -> Option<String> {
+        let own = self.fp_mod_models.get(usize::from(flags & 7).wrapping_sub(1)).cloned().flatten();
+        own.or_else(|| self.fp_model.clone()).or_else(|| self.with_mods(flags).0)
+    }
+
+    /// A fresh manifest as it is held with the mods `flags` on: its models for both views,
+    /// its sights and its reload.
+    pub fn fit(&mut self, flags: u8) {
+        self.fp_model = self.in_view(flags);
+        (self.model, self.sighting) = self.with_mods(flags);
+        self.select_reload(flags);
     }
 
     /// Apply to a fresh manifest. GetReloadAnim @fnv 0x0051e2a0
@@ -251,6 +270,14 @@ impl WeaponDef {
                     if let Some((k, m)) = v.split_once(' ') {
                         if let Some(k) = k.parse::<usize>().ok().filter(|k| (1..=7).contains(k)) {
                             w.mod_models[k - 1] = Some(m.to_string());
+                        }
+                    }
+                }
+                "fp_model" => w.fp_model = Some(v.to_string()),
+                "fp_model_mod" => {
+                    if let Some((k, m)) = v.split_once(' ') {
+                        if let Some(k) = k.parse::<usize>().ok().filter(|k| (1..=7).contains(k)) {
+                            w.fp_mod_models[k - 1] = Some(m.to_string());
                         }
                     }
                 }
@@ -1049,6 +1076,13 @@ mod tests {
         assert_eq!(w.with_mods(1), (Some("ext.nvm".into()), None));
         assert_eq!(w.with_mods(5), (Some("scope.nvm".into()), Some([4.0, 5.0, 6.0])));
         assert_eq!(w.with_mods(2), (Some("plain.nvm".into()), Some([1.0, 2.0, 3.0])), "no model of its own");
+        assert_eq!(w.in_view(1).as_deref(), Some("ext.nvm"), "no form for the view: as everyone sees it");
+        let w = WeaponDef::parse("model plain.nvm\nmodel_mod 1 ext.nvm\nmodel_mod 2 go.nvm\nfp_model sharp.nvm\nfp_model_mod 1 sharp_ext.nvm\n");
+        assert_eq!([0, 1, 2, 4].map(|f| w.in_view(f).unwrap()), ["sharp.nvm", "sharp_ext.nvm", "sharp.nvm", "sharp.nvm"]);
+        assert!(w.clips.is_empty(), "not taken for clips");
+        let mut held = w.clone();
+        held.fit(1);
+        assert_eq!((held.model.as_deref(), held.in_view(0).as_deref()), (Some("ext.nvm"), Some("sharp_ext.nvm")));
     }
     use super::*;
 

@@ -1364,6 +1364,7 @@ fn main() {
                             rows: &rows,
                             sel: Some(3),
                             scroll: &scroll,
+                            made_word: "Made At",
                             made_at: "Campfire",
                             skill_word: "Skill",
                             ingredients_word: "Ingredients",

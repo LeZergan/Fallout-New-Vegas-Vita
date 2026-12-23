@@ -52,13 +52,18 @@ pub fn model_glowing(out: &mut Out, modl: &str, glow: Glow) -> Result<String, St
 
 /// [`model_glowing`], with the model's bounds (min, max, model units).
 pub fn model_with_bounds(out: &mut Out, modl: &str, glow: Glow) -> Result<(String, [f32; 3], [f32; 3]), String> {
+    model_swapped(out, modl, glow, &[])
+}
+
+/// [`model_with_bounds`] with the record's texture swaps.
+pub fn model_swapped(out: &mut Out, modl: &str, glow: Glow, swaps: &[nvv_mesh::swaps::Swap]) -> Result<(String, [f32; 3], [f32; 3]), String> {
     let additive = glow == Glow::All;
     let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
     let bytes = out.vfs.read(&path).ok_or_else(|| format!("missing {path}"))?;
     let mut rig = crate::weapon_motion::Rig::default();
     let mut slots = Vec::new();
     let weapon = path.starts_with("meshes\\weapons\\") && glow == Glow::None;
-    let model = nvv_mesh::extract_parts(&bytes, &out.schema, &HashMap::new(), |shape, nodes| {
+    let model = nvv_mesh::extract_parts(&bytes, &out.schema, &HashMap::new(), swaps, |shape, nodes| {
         if weapon { slots.push(rig.slot(shape, nodes)); }
     }).map_err(|e| e.to_string())?;
     eprintln!("weapon model {path}: {} parts, {} triangles, bounds {:?} .. {:?}", model.parts.len(), model.triangle_count(), model.min, model.max);
@@ -108,7 +113,7 @@ pub fn model_with_bounds(out: &mut Out, modl: &str, glow: Glow) -> Result<(Strin
         Glow::All => "|add",
         Glow::Blended => "|glow",
     };
-    let model_name = format!("{}.nvm", crate::short_hash(&format!("weapon|{path}{tag}")));
+    let model_name = format!("{}.nvm", crate::short_hash(&format!("weapon|{path}{tag}{}", nvv_mesh::swaps::key(swaps))));
     if !rig.chains.is_empty() {
         file.palette = (0..=rig.chains.len() as u16).collect();
         out.write("models", &crate::weapon_motion::model_file(&model_name), &file.to_packed());
@@ -130,7 +135,7 @@ pub fn model_with_bounds(out: &mut Out, modl: &str, glow: Glow) -> Result<(Strin
 pub fn cook(lo: &LoadOrder, schema: &Schema, out: &mut Out, edid: &str, listing: &[String]) -> Result<String, String> {
     let forms = fnv_combat::CombatForms::build(lo, schema);
     let id = forms.by_edid(edid).ok_or_else(|| format!("no form {edid}"))?;
-    let text = cook_weapon(lo, &forms, out, id, listing)?;
+    let text = cook_weapon(lo, schema, &forms, out, id, listing)?;
     std::fs::create_dir_all(out.dir.join("weapon")).map_err(|e| e.to_string())?;
     std::fs::write(out.dir.join("weapon").join("weapon.txt"), &text).map_err(|e| e.to_string())?;
     Ok(text)
@@ -226,9 +231,9 @@ pub fn cook_reload_sounds_fallback(lo: &LoadOrder, out: &mut Out, edid: &str, so
 }
 
 /// The `weapon.txt` lines of weapon `id` (its model cooked on the way).
-pub fn cook_weapon(lo: &LoadOrder, forms: &fnv_combat::CombatForms, out: &mut Out, id: fnv_sim::FormId, listing: &[String]) -> Result<String, String> {
+pub fn cook_weapon(lo: &LoadOrder, schema: &Schema, forms: &fnv_combat::CombatForms, out: &mut Out, id: fnv_sim::FormId, listing: &[String]) -> Result<String, String> {
     let soun_edids = build_soun_index(lo);
-    let mut t = cook_weapon_with(lo, forms, out, id, listing, &soun_edids)?;
+    let mut t = cook_weapon_with(lo, schema, forms, out, id, listing, &soun_edids)?;
     if let Some((_, rec)) = fnv_world::fields::winner(lo, id.0) {
         let edid = edid_of(rec).unwrap_or_else(|| format!("{:08X}", id.0));
         t += &cook_reload_sounds_fallback(lo, out, &edid, &soun_edids, listing);
@@ -237,7 +242,7 @@ pub fn cook_weapon(lo: &LoadOrder, forms: &fnv_combat::CombatForms, out: &mut Ou
 }
 
 /// Same as [`cook_weapon`], without fallback reload scanning (callers add clip keys first).
-pub fn cook_weapon_with(lo: &LoadOrder, forms: &fnv_combat::CombatForms, out: &mut Out, id: fnv_sim::FormId, listing: &[String], _soun_edids: &HashMap<String, u32>) -> Result<String, String> {
+pub fn cook_weapon_with(lo: &LoadOrder, schema: &Schema, forms: &fnv_combat::CombatForms, out: &mut Out, id: fnv_sim::FormId, listing: &[String], _soun_edids: &HashMap<String, u32>) -> Result<String, String> {
     let w = forms.weapons.get(&id).ok_or_else(|| format!("{:08X} is not a weapon", id.0))?;
     let (pi, rec) = fnv_world::fields::winner(lo, id.0).ok_or("no record")?;
     let edid = edid_of(rec).unwrap_or_else(|| format!("{:08X}", id.0));
@@ -256,7 +261,7 @@ pub fn cook_weapon_with(lo: &LoadOrder, forms: &fnv_combat::CombatForms, out: &m
     let model_name = match modl.as_deref() {
         // A creature's built-in weapon is a part of its body: nothing to hold.
         Some(_) if w.embedded => None,
-        Some(m) => Some(weapon_model(out, m)?),
+        Some(m) => Some(model_swapped(out, m, Glow::None, &crate::to_swaps(&fnv_world::alt_textures::alt_textures_of(lo, schema, id.0, b"MODL")))?.0),
         None if id.0 == 0x0000_01F4 || unarmed || w.embedded => None,
         None => return Err("no MODL".into()),
     };
@@ -293,6 +298,19 @@ pub fn cook_weapon_with(lo: &LoadOrder, forms: &fnv_combat::CombatForms, out: &m
             if let Some(t) = out.vfs.read(&full).and_then(|b| nvv_mesh::node_transform(&b, &out.schema, &["##SightingNode", "SightingNode"])) {
                 text += &format!("sighting_mod {k} {:.3} {:.3} {:.3}\n", t.translation[0], t.translation[1], t.translation[2]);
             }
+        }
+        // In the player's own view another form is held, WNAM (WNM1 to WNM7 with its mods): a
+        // STAT, mostly of the same model with sharper textures (MODS: 1024 px against the
+        // 256 px or less others see), sometimes of a model of its own
+        // [TESObjectWEAP::GetFirstPersonModel, documented: xEdit WEAP; NVForever
+        // `Weapon::model_for`].
+        for k in 0..=7u8 {
+            let sig = if k == 0 { *b"WNAM" } else { [b'W', b'N', b'M', b'0' + k] };
+            let Some(form) = subs.iter().find(|s| s.sig == sig).and_then(|s| s.data.get(..4).map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]))).and_then(|f| fnv_world::fields::global(lo, pi, f)) else { continue };
+            let Some(path) = fnv_world::fields::winner(lo, form).and_then(|(_, r)| r.subrecords().ok()).and_then(|s| s.iter().find(|s| &s.sig == b"MODL").map(|s| cstr(&s.data))).filter(|m| !m.trim().is_empty()) else { continue };
+            let swaps = crate::to_swaps(&fnv_world::alt_textures::alt_textures_of(lo, schema, form, b"MODL"));
+            let Ok((m, ..)) = model_swapped(out, &path, Glow::None, &swaps) else { continue };
+            text += &if k == 0 { format!("fp_model {m}\n") } else { format!("fp_model_mod {k} {m}\n") };
         }
     }
     text += &format!(

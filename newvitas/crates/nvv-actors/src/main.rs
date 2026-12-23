@@ -18,6 +18,7 @@ use fnv_world::WorldIndex;
 use nvv_cooked::actors::{self as fmt, ActorBatch, AnimFile, ModelFile, Placed, Pose, SkeletonBone, SkeletonFile};
 use nvv_cooked::interiors::Place;
 use nvv_mesh::actor::{part_shapes, part_shapes_framed, skeleton, ActorShape, Skeleton};
+use nvv_mesh::swaps::Swap;
 use nvv_mesh::Alpha;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -441,7 +442,7 @@ impl Out {
         // The hands in view all the time: 512 px.
         // The Reflectron fills the screen: 1024 px.
         let machine = lower.contains("\\terminals\\nv_reflectron");
-        // Weapons whole (up to the 512 px kept at most): the gun in hand fills a quarter of the
+        // Weapons whole: the gun in hand fills a quarter of the
         // screen, and its 256 px texture dropped to 64 px read as a dark smudge (the
         // player's report, 2026-12-15). Heads, eyes and hair one level more than the rest of
         // a body: a face is looked at from a step away in talks.
@@ -460,7 +461,8 @@ impl Out {
         };
         let name = bytes.and_then(|b| nvv_cook::whole_texture(&mut self.vfs, path, b)).and_then(|(out, side)| {
             let name = nvv_cook::hash_name(path);
-            self.wanted.insert(name.clone(), side >> skip);
+            // 1024 px at most: the gun in hand (`1stperson*.dds`), as the PC game shows it.
+            self.wanted.insert(name.clone(), (side >> skip).min(1024));
             let p = nvv_cooked::texture_path(&self.dir, &name);
             std::fs::create_dir_all(p.parent()?).ok()?;
             std::fs::write(p, out).ok()?;
@@ -765,7 +767,7 @@ impl Out {
     fn shapes(&mut self, sk: &Skeleton, parts: &[PartSpec], hat: bool, skin: Option<&Skin>) -> Option<Vec<ActorShape>> {
         let mut shapes: Vec<ActorShape> = Vec::new();
         let face = skin.and_then(|s| s.shape.clone());
-        for PartSpec { model, texture, tint, skin_mul, filter } in parts {
+        for PartSpec { model, texture, tint, skin_mul, filter, swaps } in parts {
             let Some(bytes) = self.part_file(model) else {
                 self.bump("part models missing");
                 continue;
@@ -794,7 +796,7 @@ impl Out {
             };
             // Only an NPC has a skin (race, FaceGen): without one the parts are a creature's
             // (and the Pip-Boy's, whose rigid parts name their own bone).
-            let read = part_shapes_framed(&bytes, &self.schema, sk, hat, texture.as_deref(), skin.is_none(), &mut morph);
+            let read = part_shapes_framed(&bytes, &self.schema, sk, hat, texture.as_deref(), swaps, skin.is_none(), &mut morph);
             for _ in 0..fitted {
                 self.bump("FaceGen shapes morphed");
             }
@@ -1178,6 +1180,18 @@ pub(crate) struct PartSpec {
     /// Which shapes (by name) are kept; all without one (the first-person arms keep only
     /// the sleeves of an outfit).
     pub(crate) filter: Option<fn(&str) -> bool>,
+    /// The worn item's or head part's texture swaps.
+    pub(crate) swaps: Vec<Swap>,
+}
+
+/// The texture swaps of an appearance part's record (`female`: the wearer is).
+pub(crate) fn swaps_of(actors: &ActorForms, part: &fnv_actor::resolve::Part, female: bool) -> Vec<Swap> {
+    to_swaps(actors.part_alt_textures(part, female))
+}
+
+/// A record's alternate textures as the mesh reader takes them.
+pub(crate) fn to_swaps(list: &[fnv_world::alt_textures::AltTexture]) -> Vec<Swap> {
+    list.iter().map(|a| Swap::new(a.index, a.textures[0].as_deref(), a.textures[2].as_deref())).collect()
 }
 
 /// An NPC's skin: the race's skin textures and the actor's skin tone per area.
@@ -1690,7 +1704,7 @@ fn main() {
             std::process::exit(1);
         };
         let mut parts = vec![
-            PartSpec { model: "meshes\\pipboy3000\\pipboyarm.nif".into(), texture: None, tint: None, skin_mul: None, filter: None },
+            PartSpec { model: "meshes\\pipboy3000\\pipboyarm.nif".into(), texture: None, tint: None, skin_mul: None, filter: None, swaps: Vec::new() },
         ];
         // The player's arm under the Pip-Boy (the arm model is the Pip-Boy alone).
         {
@@ -1936,7 +1950,7 @@ fn main() {
         let mut list = String::new();
         for id in ids {
             let Some(w) = combat.weapons.get(&id) else { continue };
-            match weapon::cook_weapon_with(&lo, &combat, &mut out, id, &listing, &soun_edids) {
+            match weapon::cook_weapon_with(&lo, &schema, &combat, &mut out, id, &listing, &soun_edids) {
                 Ok(t) => {
                     let ap = fnv_combat::vats::shot_ap_cost(w, &rules.ap_attack);
                     let actor = fnv_combat::spread::vats_actor_spread(&rules, &tuning, w, &stance);
@@ -2297,6 +2311,7 @@ fn main() {
                             _ => None,
                         },
                         filter: None,
+                        swaps: swaps_of(resolver.actors, pt, a.female),
                     })
                     .collect();
                 let name = full_name(&lo, a.npc.0).or(a.edid.clone()).unwrap_or_default();
@@ -2304,7 +2319,7 @@ fn main() {
             })
         } else {
             resolver.resolve_creature(FormId(base), FormId(r)).ok().map(|a| {
-                let parts = a.parts.iter().map(|pt| PartSpec { model: pt.model.clone(), texture: pt.texture.clone(), tint: None, skin_mul: None, filter: None }).collect();
+                let parts = a.parts.iter().map(|pt| PartSpec { model: pt.model.clone(), texture: pt.texture.clone(), tint: None, skin_mul: None, filter: None, swaps: Vec::new() }).collect();
                 let name = full_name(&lo, a.creature.0).or_else(|| full_name(&lo, a.body.0)).or(a.edid.clone()).unwrap_or_default();
                 (a.skeleton.clone(), parts, false, a.base_scale as f32, name, None, a.body.0)
             })
@@ -2352,6 +2367,7 @@ fn main() {
         for p in &parts {
             let q = |m: Option<[f32; 3]>| m.map(|m| m.map(|v| (v * 50.0).round() as i32));
             key += &format!("|{}:{}:{:?}:{:?}", p.model, p.texture.as_deref().unwrap_or(""), p.tint, q(p.skin_mul));
+            key += &nvv_mesh::swaps::key(&p.swaps);
         }
         if let Some(s) = &skin {
             key += &format!("|{:?}{:?}", s.body_texture, s.hand_texture);

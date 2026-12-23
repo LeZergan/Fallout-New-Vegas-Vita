@@ -1764,7 +1764,7 @@ pub fn load() -> Option<World> {
         Ok(mut h) => {
             // The weapon in hand's own clips and sights.
             if !gun.def.clips.is_empty() {
-                h.set_weapon(&mut r, gun.def.model.as_deref(), &gun.def.clips, gun.def.sighting);
+                h.set_weapon(&mut r, gun.def.in_view(0).as_deref(), &gun.def.clips, gun.def.sighting);
                 h.set_muzzle(&mut r, gun.def.muzzle.as_ref().map(|(m, _, t)| (m.clone(), Mat4::from_cols_array(t))));
             }
             crate::info!("Hands: the first-person arms loaded in {:.0} ms (aim {:.2} s, attack {:.2} s, reload {:.2} s, equip {:.2} s)", (crate::now_us() - t_hands) as f32 / 1000.0, h.length(nvv_render::firstperson::Pose::Aim), h.length(nvv_render::firstperson::Pose::Attack), h.length(nvv_render::firstperson::Pose::Reload), h.length(nvv_render::firstperson::Pose::Equip));
@@ -1777,7 +1777,7 @@ pub fn load() -> Option<World> {
     };
     // Only load the standalone ViewModel fallback when the first-person arms rig is absent.
     let held = if hands.is_none() {
-        gun.def.model.as_ref().and_then(|m| match nvv_render::actors::ViewModel::load(&mut r, Path::new(config::cooked_dir()), m) {
+        gun.def.in_view(0).as_ref().and_then(|m| match nvv_render::actors::ViewModel::load(&mut r, Path::new(config::cooked_dir()), m) {
             Ok(h) => Some(h),
             Err(e) => {
                 crate::warn!("Weapon: {e}");
@@ -20190,17 +20190,17 @@ impl World {
         let cooked = nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), id);
         if let Some(mut manifest) = cooked.clone() {
             let flags = self.game.weapon_mods_on(id);
-            let (model, sighting) = manifest.with_mods(flags);
-            manifest.select_reload(flags);
-            if model != self.gun.def.model || manifest.clips != self.gun.def.clips {
+            manifest.fit(flags);
+            let (model, view, sighting) = (manifest.model, manifest.fp_model, manifest.sighting);
+            if model != self.gun.def.model || view != self.gun.def.fp_model || manifest.clips != self.gun.def.clips {
                 self.gun.def.clips = manifest.clips;
                 self.draw_clips_for = None;
                 crate::info!("Weapon: {} looks modded now ({:?} -> {:?})", self.gun.def.name, self.gun.def.model, model);
-                self.gun.def.model = model;
+                (self.gun.def.model, self.gun.def.fp_model) = (model, view);
                 self.gun.def.sighting = sighting;
                 let g = &self.gun;
                 if let Some(h) = self.hands.as_mut() {
-                    h.set_weapon(&mut self.renderer, g.def.model.as_deref(), &g.def.clips, g.def.sighting);
+                    h.set_weapon(&mut self.renderer, g.def.in_view(0).as_deref(), &g.def.clips, g.def.sighting);
                 }
                 if let Some(b) = self.player_body.as_mut() {
                     b.set_weapon(&mut self.renderer, g.def.model.as_deref(), &g.def.clips);
@@ -20237,26 +20237,28 @@ impl World {
         };
         let mut def = def;
         let flags = self.game.weapon_mods_on(id);
-        def.select_reload(flags);
-        let mut models: Vec<String> = def.with_mods(flags).0.into_iter().collect();
+        def.fit(flags);
+        let mut models: Vec<String> = Vec::new();
         let mut clips: Vec<String> = def.clips.iter()
             .filter(|(k, v)| v.ends_with(".nvk") && !k.contains("_parts_") && !k.contains("_mod_"))
             .map(|(_, v)| v.clone()).collect();
         // Only fetch the current variant's rig and motions. The numeric
         // animation keys are metadata, never file names.
-        if let Some(model) = models.first().cloned() {
+        for (tag, model) in [("fp", def.in_view(0)), ("tp", def.model.clone())] {
+            let Some(model) = model else { continue };
             let before = clips.len();
-            for tag in ["fp", "tp"] {
-                for action in ["reload", "reloadstart"] {
-                    if let Some(c) = def.clips.get(&format!("{tag}_{action}")) {
-                        clips.extend(def.clips.get(&format!("{tag}_parts_{model}_{c}")).cloned());
-                    }
+            for action in ["reload", "reloadstart"] {
+                if let Some(c) = def.clips.get(&format!("{tag}_{action}")) {
+                    clips.extend(def.clips.get(&format!("{tag}_parts_{model}_{c}")).cloned());
                 }
             }
+            models.push(model.clone());
             if clips.len() > before { models.extend(def.clips.get(&format!("fp_rig_{model}")).cloned()); }
         }
         clips.sort_unstable();
         clips.dedup();
+        models.sort_unstable();
+        models.dedup();
         models.extend(def.muzzle.as_ref().map(|m| m.0.clone()));
         // A fist weapon's hand model worn over the first-person arms is a model, not a clip.
         models.extend(def.clips.get("fp_worn").cloned());
@@ -20344,8 +20346,7 @@ impl World {
         let mut def = def;
         // Its look with its mods on (a scope, a longer barrel: the WEAP's MWD models).
         let flags = self.game.weapon_mods_on(id);
-        (def.model, def.sighting) = def.with_mods(flags);
-        def.select_reload(flags);
+        def.fit(flags);
         // Its mods' magazine (Extended Magazines) [NVForever WeaponStats::modded].
         if let Some(c) = self.game.modded_clip(id) {
             def.clip = c;
@@ -20358,10 +20359,10 @@ impl World {
         // fallout/ai/playercharacter.cpp). One that recharges keeps its charge.
         let kept = self.mags.get(&id).copied();
         g.mag = if self.game.running() && !g.def.ammo_ids.is_empty() { 0 } else { kept.unwrap_or(0).min(g.def.clip) };
-        let model = g.def.model.clone();
+        let (model, view) = (g.def.model.clone(), g.def.in_view(0));
         let t_model = crate::now_us();
         if self.hands.is_none() {
-            match (&mut self.in_hand, model.as_deref()) {
+            match (&mut self.in_hand, view.as_deref()) {
                 (Some(vm), Some(m)) => {
                     if vm.set_model(&mut self.renderer, dir, m).is_err() {
                         if let Some(old) = self.in_hand.take() {
@@ -20397,7 +20398,7 @@ impl World {
         // once on workers, each file once, then handed to the rigs: read one rig after the
         // other here, the swap held the frame 628 ms + 761 ms on the Vita.
         let t_read = crate::now_us();
-        let fp_jobs = self.hands.as_ref().map(|h| h.weapon_jobs(model.as_deref(), &g.def.clips)).unwrap_or_default();
+        let fp_jobs = self.hands.as_ref().map(|h| h.weapon_jobs(view.as_deref(), &g.def.clips)).unwrap_or_default();
         let tp_jobs = self.player_body.as_ref().map(|b| b.weapon_jobs(model.as_deref(), &g.def.clips)).unwrap_or_default();
         let mut unique: Vec<nvv_render::actors::FileJob> = Vec::new();
         for j in fp_jobs.iter().chain(&tp_jobs) {
@@ -20418,8 +20419,8 @@ impl World {
         let t_read = crate::now_us() - t_read;
         let t_hands = crate::now_us();
         if let Some(h) = self.hands.as_mut() {
-            h.take_weapon_files(&mut self.renderer, model.as_deref(), &g.def.clips, fp_files);
-            h.set_weapon(&mut self.renderer, model.as_deref(), &g.def.clips, g.def.sighting);
+            h.take_weapon_files(&mut self.renderer, view.as_deref(), &g.def.clips, fp_files);
+            h.set_weapon(&mut self.renderer, view.as_deref(), &g.def.clips, g.def.sighting);
             h.set_muzzle(&mut self.renderer, g.def.muzzle.as_ref().map(|(m, _, t)| (m.clone(), Mat4::from_cols_array(t))));
         }
         let t_hands = crate::now_us() - t_hands;

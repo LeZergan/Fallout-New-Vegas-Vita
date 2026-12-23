@@ -149,7 +149,9 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
             off != opposite
         });
         let hidden = off || parent_off.unwrap_or(false);
-        let model = cooked.entry(path.clone()).or_insert_with(|| weapon::model_with_bounds(out, &modl, weapon::Glow::None).ok()).clone();
+        let sub = if &sig == b"ARMO" { b"MOD2" } else { b"MODL" };
+        let swaps = crate::to_swaps(&fnv_world::alt_textures::alt_textures_of(lo, schema, base, sub));
+        let model = cooked.entry(format!("{path}{}", nvv_mesh::swaps::key(&swaps))).or_insert_with(|| weapon::model_swapped(out, &modl, weapon::Glow::None, &swaps).ok()).clone();
         let Some((model, min, max)) = model else {
             no_model += 1;
             continue;
