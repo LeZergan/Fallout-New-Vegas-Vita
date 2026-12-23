@@ -786,6 +786,8 @@ pub struct Prompt {
     pub name: String,
     /// An item's weight and value.
     pub figures: Option<(f32, i32)>,
+    /// A line under the name: a lock's level, "[EMPTY]".
+    pub note: Option<String>,
     /// Someone else's: in the crime colour.
     pub crime: bool,
 }
@@ -806,6 +808,9 @@ pub fn draw_prompt(ui: &mut Ui, art: &HudArt, p: &Prompt) {
         line(ui, cx - 3.0 - half - 11.0, base, Align::Right, "X)");
     }
     line(ui, cx + 1.0, base + 40.0, Align::Center, &p.name);
+    if let Some(n) = &p.note {
+        line(ui, cx + 1.0, base + 80.0, Align::Center, n);
+    }
     if let Some((weight, value)) = p.figures {
         let top = base + 40.0 + 8.5;
         let stem = cx - 4.0;

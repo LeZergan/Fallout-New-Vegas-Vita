@@ -43,6 +43,12 @@ pub fn detect_us(k: usize, since: u64) -> u64 {
 pub(crate) mod npcsense;
 pub use npcsense::{FightScan, PlayerSense, Seen};
 
+/// Settles a detection round ([`npcsense::settle_round`]), on whichever thread has the game.
+pub fn settle(g: &mut fnv_game::Game<'static>, people: &[Seen], hits: &[(u32, u32, [f32; 3])], checks: &mut FleeChecks, log: &mut Vec<String>) -> Vec<(u32, u32, bool)> {
+    let mut t = crate::now_us();
+    npcsense::settle_round(data(), g, people, hits, checks, log, &mut |k| t = detect_us(k, t))
+}
+
 /// Reads `combat/` under the cooked folder on a thread of its own.
 pub fn start_loading(cooked: &Path) {
     // Once in a process: they are kept.
@@ -480,8 +486,20 @@ impl GameLayer {
         self.rules_hit_inner(0x14, weapon, None, target, part, part_mult, 1, false, false, roll, false, scale, true, from_front, is_power)
     }
 
-    pub fn rules_melee_on_player(&mut self, attacker_ref: u32, weapon: u32, roll: f32, blocking: bool, from_front: bool, scale: f32) -> Option<(HitResultView, bool, bool)> {
-        self.rules_hit_inner(attacker_ref, weapon, None, 0x14, "Torso", 1.0, 1, false, false, roll, false, scale, blocking, from_front, false)
+    /// Whether the player's hit with `weapon` on something of `target`'s is a critical one
+    /// (`roll`: 0 to 1), for the weapon in its hand, which the damage formula does not hit.
+    pub fn strikes_critical(&mut self, weapon: u32, target: u32, in_vats: bool, roll: f32) -> bool {
+        let flags = self.weapon_mods_on(weapon);
+        let (GameLayer::Running(g, ..), Some(cd)) = (self, data()) else { return false };
+        let Some(w) = cd.forms.weapons.get(&FormId(weapon)) else { return false };
+        let w = w.modded(flags);
+        let me = crate::hitrules::attacker(g, &cd.rules, FormId::PLAYER_REF, &w, false, in_vats);
+        let (mine, its) = crate::hitrules::hit_perks(g, FormId::PLAYER_REF, FormId(weapon), FormId(target));
+        roll * 100.0 < fnv_combat::damage::crit_chance(&cd.rules, &w, &me, &mine, &its)
+    }
+
+    pub fn rules_melee_on_player(&mut self, attacker_ref: u32, weapon: u32, roll: f32, blocking: bool, from_front: bool, scale: f32, is_power: bool) -> Option<(HitResultView, bool, bool)> {
+        self.rules_hit_inner(attacker_ref, weapon, None, 0x14, "Torso", 1.0, 1, false, false, roll, false, scale, blocking, from_front, is_power)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -665,8 +683,7 @@ impl GameLayer {
         log: &mut Vec<String>,
     ) -> Vec<(u32, u32, bool)> {
         let GameLayer::Running(g, ..) = self else { return Vec::new() };
-        let mut t = crate::now_us();
-        npcsense::settle_round(data(), g, people, hits, checks, log, &mut |k| t = detect_us(k, t))
+        settle(g, people, hits, checks, log)
     }
 
     /// Why `r` would attack the player now, for the log.
@@ -828,18 +845,19 @@ impl GameLayer {
     /// A fleeing actor that stopped: the cower the idle tree gives it (asked of the game,
     /// played by `crate::gameidles`) [NVForever idles.md §13].
     /// Whether a hit on `target` at `part` (that `crippled_now` its limb or not) makes it
-    /// play its hit reaction (NVForever `fnv_combat::damage::staggers`, the rule its
-    /// `deaths.rs` staggers NPCs by; `since_last`: seconds since its last reaction ended,
-    /// negative while one plays): which one, 0 torso, 1 head, 2 and 3 the left and right
-    /// arm, 4 and 5 the left and right leg.
-    pub fn staggers(&mut self, target: u32, part: &str, crippled_now: bool, since_last: Option<f32>) -> Option<usize> {
+    /// play its hit reaction: the hit that cripples the limb, and a hit on a torso crippled
+    /// already by the chance iCombatCrippledTorsoHitStaggerChance (`roll`: 0 to 1); none for
+    /// one that ignores crippled limbs (Actor::HitMe @fnv 0x0089a760, fallout/ai/actor.cpp).
+    /// Which one: 0 torso, 1 head, 2 and 3 the left and right arm, 4 and 5 the left and
+    /// right leg.
+    pub fn staggers(&mut self, target: u32, part: &str, crippled_now: bool, roll: f32) -> Option<usize> {
         let cd = data()?;
         let GameLayer::Running(g, ..) = self else { return None };
         let t = FormId(target);
         let code = part_info(cd, g, t, part).condition;
-        let part_crippled = code.is_some_and(|c| g.actor_value_now(t, c) <= 0.0);
-        let torso_crippled = g.actor_value_now(t, 26) <= 0.0;
-        if !fnv_combat::damage::staggers(&cd.tuning, crippled_now, part_crippled, torso_crippled, since_last) {
+        let chance = g.world.forms.setting_f32("iCombatCrippledTorsoHitStaggerChance").unwrap_or(50.0);
+        let torso = code == Some(26) && g.actor_value_now(t, 26) <= 0.0 && (roll * 100.0).floor() <= chance;
+        if !(crippled_now || torso) || g.actor_value_now(t, nvv_render::actors::IGNORE_CRIPPLED_LIMBS) > 0.0 {
             return None;
         }
         Some(match code {
@@ -1090,10 +1108,10 @@ impl GameLayer {
     /// The spread cone (half-angle, degrees) of `actor` firing `weapon` standing, not
     /// aiming down its sights: the gun spread formula with its skill, Strength and limbs,
     /// as the player's ([`Self::player_spread`]; NVForever fnv_combat::spread).
-    pub fn npc_cone(&mut self, actor: u32, weapon: u32) -> Option<f32> {
+    pub fn npc_cone(&mut self, actor: u32, weapon: u32, aiming: bool) -> Option<f32> {
         let cd = data()?;
         let GameLayer::Running(g, ..) = self else { return None };
-        crate::hitrules::npc_cone(cd, g, actor, weapon)
+        crate::hitrules::npc_cone(cd, g, actor, weapon, aiming)
     }
 
     /// An actor value of `actor` now (a limb's condition, 25 to 31), when the game runs.

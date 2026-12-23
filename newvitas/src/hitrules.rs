@@ -470,7 +470,10 @@ pub fn weapon_hit(cd: &CombatData, g: &mut Game, h: &Hit, magic: &mut dyn FnMut(
     let (ap, tp) = hit_perks(g, a_id, w_id, t_id);
     let (dt, dr) = target_armor(g, &cd.forms, t_id);
     let pi = part_info(cd, g, t_id, h.part);
-    let input = HitInput { weapon: w, projectiles: h.projectiles.max(1), condition: item_condition(g, a_id, w_id), ammo_effects: &effects, part: HitPart { damage_mult: h.part_mult.max(0.0), head: pi.head }, power: 1.0 };
+    // Another's power attack (fDamagePowerAttackStandBonus); the player's own comes with
+    // `scale`, by the way it moved.
+    let power = if h.is_power && a_id != FormId::PLAYER_REF { cd.rules.power_attack_stand } else { 1.0 };
+    let input = HitInput { weapon: w, projectiles: h.projectiles.max(1), condition: item_condition(g, a_id, w_id), ammo_effects: &effects, part: HitPart { damage_mult: h.part_mult.max(0.0), head: pi.head }, power };
     let resist = damage::resistance_of(w).and_then(fnv_game::functions::av_by_name).map_or(0.0, |code| g.actor_value_now(t_id, code) as f32);
     let tg = Target { dt, dr, resist, nerve: g.companion_nerve(t_id) as f32, unaware: h.unaware, ..Target::default() };
     let d = damage::hit(&cd.rules, &cd.tuning, &input, &att, &tg, &ap, &tp, h.roll);
@@ -537,7 +540,7 @@ pub fn blow_on(cd: &CombatData, g: &mut Game, attacker_ref: u32, target: u32, ra
 /// The spread cone (half-angle, degrees) of `actor` firing `weapon` standing, not aiming
 /// down its sights: the gun spread formula with its skill, Strength and limbs, as the
 /// player's (NVForever fnv_combat::spread).
-pub fn npc_cone(cd: &CombatData, g: &mut Game, actor: u32, weapon: u32) -> Option<f32> {
+pub fn npc_cone(cd: &CombatData, g: &mut Game, actor: u32, weapon: u32, aiming: bool) -> Option<f32> {
     let w = cd.forms.weapons.get(&FormId(weapon))?.clone();
     let effects = shot_effects(&cd.forms, g, FormId(actor), FormId(weapon), None);
     use fnv_game::actor_values as avs;
@@ -545,6 +548,7 @@ pub fn npc_cone(cd: &CombatData, g: &mut Game, actor: u32, weapon: u32) -> Optio
     let skill = w.skill.as_deref().and_then(fnv_game::functions::av_by_name).map_or(0.0, |c| g.actor_value_now(a, c) as f32);
     let s = fnv_combat::spread::Stance {
         skill,
+        aiming,
         strength: g.actor_value_now(a, avs::STRENGTH) as f32,
         right_arm_crippled: g.actor_value_now(a, fnv_game::combat::RIGHT_ARM) <= 0.0,
         left_arm_crippled: g.actor_value_now(a, fnv_game::combat::LEFT_ARM) <= 0.0,
@@ -592,6 +596,7 @@ pub fn melee_style(cd: Option<&CombatData>, g: &mut Game, r: u32, weapon: Option
         attack: [false, true].map(|a| [false, true].map(|b| chance(a, b))),
         hold: style.hold_timer,
         block: [false, true].map(|a| melee_block_chance(&style, a)),
+        power: (style.power_attack_chance / 100.0).clamp(0.0, 1.0),
     }
 }
 

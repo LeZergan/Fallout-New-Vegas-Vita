@@ -1,5 +1,5 @@
 //! Loads the cooked navmesh around a point and finds paths from it to points around, timing
-//! them. Usage: nav_probe <cooked dir> [x,y,z] [interior cell hex]
+//! them. Usage: nav_probe <cooked dir> [x,y,z] [interior cell hex or -] [goal x,y,z]
 use glam::Vec3;
 use nvv_cooked::interiors::Place;
 
@@ -14,6 +14,13 @@ fn main() {
     let mut start = Vec3::new(at[0], at[1], at[2]);
     nav.update(place, start, &|_| {});
     println!("{} cells, {} triangles loaded in {:.1} ms", nav.cell_count(), nav.triangle_count(), t.elapsed().as_secs_f32() * 1000.0);
+    if let Some(g) = a.get(4).map(|s| s.split(',').filter_map(|v| v.parse().ok()).collect::<Vec<f32>>()) {
+        let goal = Vec3::new(g[0], g[1], g[2]);
+        println!("start {start}: on {:?}, nearest {:?}", nav.tri_at(start), nav.nearest(start, 300.0));
+        println!("goal {goal}: on {:?}, nearest {:?}, footing {:?}", nav.tri_at(goal), nav.nearest(goal, 300.0), nav.footing(goal, 150.0));
+        println!("way: {:?}", nav.path(start, goal));
+        return;
+    }
     // Put the start on the mesh (the given height may be a guess).
     for dz in [0.0, 100.0, 200.0, 400.0, -100.0, -200.0, 800.0, 1600.0] {
         if let Some(h) = nav.height_at(start + Vec3::Z * dz) {

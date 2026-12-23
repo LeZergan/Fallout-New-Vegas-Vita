@@ -7,6 +7,7 @@ pub mod barter;
 pub mod blastfx;
 mod body_spacing;
 pub mod caravan;
+pub mod carry;
 pub mod credits;
 pub mod combat;
 pub mod control_text;

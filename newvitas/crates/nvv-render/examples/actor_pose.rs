@@ -1,6 +1,8 @@
 //! Where a cooked actor's vertices land: bounds in the bind pose and posed by frame 0 of its
 //! idle clip (the runtime's pose rule, skinned on the CPU), and the clip's root bones.
 //! Usage: actor_pose <cooked dir> <actor name in actors.txt>
+//! actor_pose <cooked dir> <actor name> <clip.nvk>...: where the clip puts the head, the hands and
+//! the weapon (x right, y ahead, z up), alone and laid over the idle's upper body.
 use glam::{Affine3A, Quat, Vec3};
 use nvv_cooked::actors::{self as fmt, AnimFile, ModelFile, Pose, SkeletonFile};
 
@@ -15,6 +17,49 @@ fn main() {
     let p = placed.iter().find(|p| p.name == a[2] || p.name.starts_with(&a[2])).expect("actor");
     println!("{} at {:?} rot {:?} scale {}", p.name, p.pos, p.rot, p.scale);
     let sk = SkeletonFile::from_bytes(&std::fs::read(dir.join("skeletons").join(&p.skeleton)).unwrap()).unwrap();
+    if a.len() > 3 {
+        let clip = |n: &str| AnimFile::from_bytes(&nvv_cooked::texpak::read_actor_file(std::path::Path::new(&a[1]), "anims", n).unwrap()).unwrap();
+        let idle = p.anim.as_ref().map(|n| clip(n));
+        let mut upper = vec![false; sk.bones.len()];
+        for (i, b) in sk.bones.iter().enumerate() {
+            upper[i] = b.name.eq_ignore_ascii_case("Bip01 Spine") || b.parent.is_some_and(|q| upper[q as usize]);
+        }
+        let show = |what: &str, layers: &[(&AnimFile, usize, bool)]| {
+            let mut w: Vec<Affine3A> = sk.bones.iter().map(|b| affine(&b.bind)).collect();
+            for (an, f, only_upper) in layers {
+                for (k, &b) in an.bones.iter().enumerate().filter(|(_, &b)| !only_upper || upper[b as usize]) {
+                    w[b as usize] = affine(&an.frames[*f][k]);
+                }
+            }
+            for i in 0..w.len() {
+                if let Some(q) = sk.bones[i].parent {
+                    w[i] = w[q as usize] * w[i];
+                }
+            }
+            print!("{what:28}");
+            for n in ["Bip01 Head", "Bip01 R Hand", "Bip01 L Hand", "Weapon"] {
+                if let Some(i) = sk.bones.iter().position(|b| b.name.eq_ignore_ascii_case(n)) {
+                    let t = w[i].translation;
+                    print!(" | {n} {:.0} {:.0} {:.0}", t.x, t.y, t.z);
+                }
+            }
+            println!();
+        };
+        if let Some(i) = &idle {
+            show("idle", &[(i, 0, false)]);
+        }
+        for n in &a[3..] {
+            let c = clip(n);
+            println!("{n}: {} frames at {} fps, {} bones", c.frames.len(), c.fps, c.bones.len());
+            for f in [0, c.frames.len() / 2, c.frames.len() - 1] {
+                show(&format!("  alone, frame {f}"), &[(&c, f, false)]);
+                if let Some(i) = &idle {
+                    show(&format!("  over the idle, frame {f}"), &[(i, 0, false), (&c, f, true)]);
+                }
+            }
+        }
+        return;
+    }
     let m = ModelFile::from_bytes(&std::fs::read(dir.join("models").join(&p.model)).unwrap()).unwrap();
     let anim = p.anim.as_ref().map(|n| AnimFile::from_bytes(&std::fs::read(dir.join("anims").join(n)).unwrap()).unwrap());
     let compose = |local: &[Affine3A]| {

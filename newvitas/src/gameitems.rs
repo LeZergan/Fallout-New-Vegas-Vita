@@ -111,7 +111,9 @@ impl GameLayer {
             let value = crate::gamebarter::worth(forms, id, lot, rule).round() as i32;
             out.push(InvItem { id: id.0, name: marked(name, lot.mods), count: n, tab, equipped, weight: item.weight.unwrap_or(0.0), value, lot, key: item.kind == fnv_sim::forms::ItemKind::Key });
         }
-        out.sort_by(|a, b| a.tab.cmp(&b.tab).then(a.name.cmp(&b.name)).then(b.equipped.cmp(&a.equipped)).then(b.lot.condition.total_cmp(&a.lot.condition)));
+        // By name, then the better condition, then the one worn (InventoryMenu::SortFunc
+        // @fnv 0x007824e0, fallout/interface/menus/inventorymenu.cpp).
+        out.sort_by(|a, b| a.tab.cmp(&b.tab).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then(b.lot.condition.total_cmp(&a.lot.condition)).then(b.equipped.cmp(&a.equipped)));
         out
     }
 

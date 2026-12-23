@@ -222,6 +222,15 @@ pub const ACTOR_SHADOWS: bool = true;
 /// Main-thread time per frame for streamed cells' GPU uploads.
 pub const UPLOAD_BUDGET_MS: f32 = 4.0;
 
+/// The same in play, from what the frame has left: `spent` ms so far, and `rest` ms the
+/// last frames took from here to their end. A crowded frame uploads less (never under half
+/// the plain budget, so that cells keep coming), a light one more, so they come sooner.
+pub fn upload_budget(spent: f32, rest: f32) -> f32 {
+    /// For the flip and what differs from frame to frame.
+    const KEPT: f32 = 4.0;
+    (FRAME_BUDGET_MS - KEPT - spent - rest).clamp(UPLOAD_BUDGET_MS * 0.5, UPLOAD_BUDGET_MS * 2.5)
+}
+
 /// Game time: the hour the session starts at, and game seconds per real second (the game's
 /// default timescale, 30). Holding TRIANGLE runs the clock at FAST_HOURS_PER_SECOND.
 pub const START_HOUR: f32 = 10.0;
@@ -230,3 +239,22 @@ pub const FAST_HOURS_PER_SECOND: f32 = 1.0;
 
 pub const STATS_EVERY_FRAMES: u32 = 60; // 2 s at 30 FPS
 pub const MEM_REPORT_EVERY_FRAMES: u32 = 300; // 10 s
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_crowded_frame_uploads_less_and_a_light_one_more() {
+        assert_eq!(upload_budget(18.0, 14.0), UPLOAD_BUDGET_MS * 0.5, "over the frame: still some");
+        assert_eq!(upload_budget(4.0, 5.0), UPLOAD_BUDGET_MS * 2.5);
+        let b = upload_budget(12.0, 12.0);
+        assert!((5.0..5.5).contains(&b), "{b}");
+        assert!(12.0 + 12.0 + b < FRAME_BUDGET_MS, "it ends within the frame");
+    }
+
+    #[test]
+    fn video_memory_is_low_only_when_known_to_be() {
+        assert!(!crate::mem::vram_low(0) && crate::mem::vram_low(9 << 20) && !crate::mem::vram_low(10 << 20));
+    }
+}

@@ -268,12 +268,14 @@ pub struct MeleeStyle {
     /// The chance to block (0 to 100, the block skill modifier counted in), by whether its
     /// target is attacking.
     pub block: [f32; 2],
+    /// The share of its blows with a weapon that are power attacks, 0 to 1.
+    pub power: f32,
 }
 
 impl Default for MeleeStyle {
     /// Strikes whenever it can: no combat style is known.
     fn default() -> MeleeStyle {
-        MeleeStyle { attack: [[100.0; 2]; 2], hold: (0.0, 0.0), block: [0.0; 2] }
+        MeleeStyle { attack: [[100.0; 2]; 2], hold: (0.0, 0.0), block: [0.0; 2], power: 0.0 }
     }
 }
 
@@ -281,6 +283,17 @@ impl Default for MeleeStyle {
 /// chance once the combat state's first timer is past 5.0 s) [hypothesis: that timer runs from
 /// the last attack].
 const HELD_LONG: f32 = 5.0;
+
+/// What a hand to hand fighter's target is doing as the next blow is decided.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Foe {
+    pub attacking: bool,
+    pub blocking: bool,
+    /// There is no blow of its to block: it is down, its weapon is away, or it holds a gun.
+    pub harmless: bool,
+    /// Not the player, and not in a fight itself.
+    pub unaware: bool,
+}
 
 /// A fighter hand to hand, between its blows.
 #[derive(Clone, Debug, Default)]
@@ -301,34 +314,38 @@ impl Striker {
     }
 
     /// CombatProcedureAttackMelee::MeleeDecision (@fnv 0x009cc510) and HandleHold (@fnv
-    /// 0x009cd3d0), for a fighter whose target is within reach and which is not in a blow:
-    /// whether it begins one now. One roll over the chances to attack and to hold; a hold lasts
-    /// a random time of the style's, and then it rolls again. First it rolls the chance to
-    /// block (MeleeDecision's block branch), held as long as a hold, when it `can_block` (its
-    /// weapon type has the block clip; the original too leaves the block out for a body
-    /// without the block animation).
-    pub fn strikes(&mut self, attacked: bool, blocked: bool, can_block: bool, rng: &mut u32, dt: f32) -> bool {
+    /// 0x009cd3d0, fallout/ai/combat/combatprocedureattackmelee.cpp), for a fighter whose
+    /// target is within reach and which is not in a blow: whether it begins one now. One
+    /// roll over the chances to attack, to block and to hold; a hold lasts a random time of
+    /// the style's, and then it rolls again. It blocks only when it `can_block` (its weapon
+    /// type has the block clip; the original too leaves the block out for a body without the
+    /// block animation) and only against one that fights hand to hand ([`Foe::harmless`]).
+    pub fn strikes(&mut self, foe: Foe, can_block: bool, rng: &mut u32, dt: f32) -> bool {
         self.since += dt;
         self.hold -= dt;
         self.block = (self.block - dt).max(0.0);
         if self.hold > 0.0 {
             return false;
         }
-        if can_block && unit(rng) * 100.0 < self.style.block[attacked as usize] {
-            self.hold = between(rng, self.style.hold).max(BLOCK_MIN);
-            self.block = self.hold;
-            return false;
-        }
-        let mut attack = self.style.attack[attacked as usize][blocked as usize];
+        let mut attack = self.style.attack[foe.attacking as usize][foe.blocking as usize].max(0.0);
         if self.since > HELD_LONG && attack != 0.0 {
             attack += 100.0;
         }
-        let total = attack.max(0.0) + (100.0 - attack).max(0.0);
-        if unit(rng) * total < attack {
+        if foe.unaware {
+            attack += 100.0;
+        }
+        let block = if can_block && !foe.harmless { self.style.block[foe.attacking as usize].max(0.0) } else { 0.0 };
+        let hold = (100.0 - (attack + block)).max(0.0);
+        let roll = unit(rng) * (attack + block + hold);
+        if roll < attack {
             (self.since, self.hold) = (0.0, 0.0);
             return true;
         }
         self.hold = between(rng, self.style.hold);
+        if roll < attack + block {
+            self.hold = self.hold.max(BLOCK_MIN);
+            self.block = self.hold;
+        }
         false
     }
 
@@ -344,7 +361,7 @@ impl Striker {
 }
 
 /// A number in [0, 1) (xorshift, as the fight's own).
-fn unit(rng: &mut u32) -> f32 {
+pub(crate) fn unit(rng: &mut u32) -> f32 {
     *rng ^= *rng << 13;
     *rng ^= *rng >> 17;
     *rng ^= *rng << 5;
@@ -740,11 +757,11 @@ mod tests {
         let blows = |style: MeleeStyle, attacked: bool, blocked: bool| {
             let (mut s, mut rng, mut n) = (Striker::new(style), 11, 0);
             for _ in 0..30 * 600 {
-                n += s.strikes(attacked, blocked, false, &mut rng, 1.0 / 30.0) as u32;
+                n += s.strikes(Foe { attacking: attacked, blocking: blocked, ..Default::default() }, false, &mut rng, 1.0 / 30.0) as u32;
             }
             n
         };
-        let style = MeleeStyle { attack: [[40.0, 20.0], [30.0, 0.0]], hold: (0.5, 1.5), block: [0.0; 2] };
+        let style = MeleeStyle { attack: [[40.0, 20.0], [30.0, 0.0]], hold: (0.5, 1.5), block: [0.0; 2], power: 0.0 };
         let (free, blocked, attacked) = (blows(style, false, false), blows(style, false, true), blows(style, true, false));
         // 1 s a hold on average, 1.5 holds before a blow: some 400 in ten minutes.
         assert!((300..500).contains(&free), "{free}");
@@ -758,21 +775,25 @@ mod tests {
     #[test]
     fn a_striker_blocks_as_its_style_says() {
         // Share of the time it holds a block, and blows, over ten minutes.
-        let run = |style: MeleeStyle, attacked: bool, can: bool| {
+        let run_on = |style: MeleeStyle, attacked: bool, can: bool, harmless: bool| {
             let (mut s, mut rng, mut held, mut n) = (Striker::new(style), 7, 0u32, 0u32);
             for _ in 0..30 * 600 {
-                n += s.strikes(attacked, false, can, &mut rng, 1.0 / 30.0) as u32;
+                n += s.strikes(Foe { attacking: attacked, harmless, ..Default::default() }, can, &mut rng, 1.0 / 30.0) as u32;
                 held += s.blocking() as u32;
             }
             (held as f32 / (30.0 * 600.0), n)
         };
-        let style = MeleeStyle { attack: [[40.0, 40.0], [40.0, 40.0]], hold: (0.5, 1.5), block: [10.0, 60.0] };
+        let run = |style, attacked, can| run_on(style, attacked, can, false);
+        let style = MeleeStyle { attack: [[40.0, 40.0], [40.0, 40.0]], hold: (0.5, 1.5), block: [10.0, 60.0], power: 0.0 };
         let (calm, n_calm) = run(style, false, true);
         let (pressed, n_pressed) = run(style, true, true);
         assert!(calm > 0.02 && pressed > calm * 2.0, "{calm} {pressed}");
         assert!(n_pressed < n_calm, "{n_pressed} {n_calm}");
         // Without the block clip it never blocks.
         assert_eq!(run(style, true, false).0, 0.0);
+        // Nor against a gun, and it strikes more for it.
+        let (held, n) = run_on(style, true, true, true);
+        assert!(held == 0.0 && n > n_pressed, "{held} {n} {n_pressed}");
     }
 
     #[test]

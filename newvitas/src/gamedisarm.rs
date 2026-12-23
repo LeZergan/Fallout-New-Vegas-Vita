@@ -3,8 +3,12 @@
 //!
 //! - **Disarmed**: a hit that cripples an arm of an actor other than the player makes it
 //!   drop the weapon in its hand [observed: FalloutNV.esm MESG `HelpCrippling`, "Enemies
-//!   will be disarmed at the moment their arm is crippled"]. A weapon with "Can't Drop"
+//!   will be disarmed at the moment their arm is crippled"]: the right arm, the left one
+//!   too with a two-handed weapon, never an essential actor nor one that ignores crippled
+//!   limbs (Actor::HitMe @fnv 0x0089a760, fallout/ai/actor.cpp). A weapon with "Can't Drop"
 //!   stays in the hand.
+//! - **Killed**: it drops the weapon in its hand (Actor::Kill @fnv 0x0089d900,
+//!   iDeathDropWeaponChance), and the body's list still shows it.
 //! - **Shot in the hand**: a V.A.T.S. shot at an actor's held weapon takes the hit's damage
 //!   off the weapon's condition and leaves the actor unhurt; at 0 the weapon falls as a
 //!   disarmed one does [NVForever: the owner's rule; New Vegas offers the weapon as a
@@ -17,9 +21,20 @@
 use crate::gamelayer::GameLayer;
 use fnv_sim::FormId;
 
+/// Why an actor drops the weapon in its hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// This arm's condition code went to nothing.
+    Arm(u16),
+    Broken,
+    /// A critical hit on it.
+    Struck,
+    Killed,
+}
+
 /// The disarms the hits of this frame caused (actor references), for the world to carry
 /// out (`gamecombat::rules_hit_inner` cannot reach the world's lists).
-static DISARMS: std::sync::Mutex<Vec<(u32, &'static str)>> = std::sync::Mutex::new(Vec::new());
+static DISARMS: std::sync::Mutex<Vec<(u32, Why)>> = std::sync::Mutex::new(Vec::new());
 
 pub fn forget() {
     DISARMS.lock().unwrap_or_else(|p| p.into_inner()).clear();
@@ -30,7 +45,7 @@ pub fn forget() {
 pub fn note_cripple(target: FormId, code: u16) {
     if target != FormId::PLAYER_REF && (code == fnv_game::combat::LEFT_ARM || code == fnv_game::combat::RIGHT_ARM) {
         if let Ok(mut d) = DISARMS.lock() {
-            d.push((target.0, "its arm crippled"));
+            d.push((target.0, Why::Arm(code)));
         }
     }
 }
@@ -38,12 +53,26 @@ pub fn note_cripple(target: FormId, code: u16) {
 /// The weapon in `target`'s hand broke from a shot at it: it falls.
 pub fn note_broken(target: u32) {
     if let Ok(mut d) = DISARMS.lock() {
-        d.push((target, "its weapon shot to pieces"));
+        d.push((target, Why::Broken));
+    }
+}
+
+/// A critical hit on the weapon in `target`'s hand (Actor::HitMe @fnv 0x0089a760, its part 14).
+pub fn note_struck(target: u32) {
+    if let Ok(mut d) = DISARMS.lock() {
+        d.push((target, Why::Struck));
+    }
+}
+
+/// `target` died with a weapon in its hand.
+pub fn note_killed(target: u32) {
+    if let Ok(mut d) = DISARMS.lock() {
+        d.push((target, Why::Killed));
     }
 }
 
 /// The disarms noted since the last call, with why.
-pub fn take_disarms() -> Vec<(u32, &'static str)> {
+pub fn take_disarms() -> Vec<(u32, Why)> {
     DISARMS.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default()
 }
 
@@ -58,9 +87,33 @@ pub struct Dropped {
 }
 
 impl GameLayer {
-    /// `actor` drops `item`, the weapon in its hand, in front of it (out of its inventory).
+    /// Whether `actor` lets go of `item`, the weapon in its hand, for `why` (`roll`: 0 to 1).
+    pub fn lets_go(&mut self, actor: u32, item: u32, why: Why, roll: f32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        let id = FormId(actor);
+        let weapon = crate::gamecombat::data().and_then(|d| d.forms.weapons.get(&FormId(item)));
+        // A creature's body weapon is part of it (NVForever combat-ai.md §19); fists too.
+        if weapon.is_some_and(|w| w.embedded) || item == nvv_game::weapon::FISTS_ID {
+            return false;
+        }
+        match why {
+            Why::Killed => (roll * 100.0).floor() < g.world.forms.setting_f32("iDeathDropWeaponChance").unwrap_or(0.0),
+            Why::Broken => true,
+            Why::Struck => {
+                !fnv_game::functions::essential(g, id) && (roll * 100.0).floor() < g.world.forms.setting_f32("iWeaponCriticalHitDropChance").unwrap_or(100.0)
+            }
+            Why::Arm(code) => {
+                !fnv_game::functions::essential(g, id)
+                    && g.actor_value_now(id, nvv_render::actors::IGNORE_CRIPPLED_LIMBS) <= 0.0
+                    && (code == fnv_game::combat::RIGHT_ARM || !weapon.is_some_and(fnv_combat::spread::one_handed))
+            }
+        }
+    }
+
+    /// `actor` drops `item`, the weapon in its hand, at `at` (its hand's place), else in
+    /// front of it, out of its inventory; the body's list shows it when it was `killed`.
     /// None when it can't be dropped (kept in the hand) or nothing could be dropped.
-    pub fn npc_drop_weapon(&mut self, actor: u32, item: u32) -> Option<Dropped> {
+    pub fn npc_drop_weapon(&mut self, actor: u32, item: u32, at: Option<[f32; 3]>, killed: bool) -> Option<Dropped> {
         let GameLayer::Running(g, ..) = self else { return None };
         let (actor, item) = (FormId(actor), FormId(item));
         let name = g.data.name(item);
@@ -77,6 +130,10 @@ impl GameLayer {
             _ => g.world.drop_item(actor, item, 1).ok()?,
         };
         let r = *refs.first()?;
+        if let Ok(s) = g.world.get(r) {
+            s.pos = at.unwrap_or(s.pos);
+            s.dropped_by = killed.then_some(actor);
+        }
         let s = g.world.peek(r)?;
         Some(Dropped { reference: r.0, base: item.0, pos: s.pos, rot: s.rot, name })
     }
@@ -135,6 +192,41 @@ impl GameLayer {
     pub fn rearms(&self, actor: u32) -> bool {
         let GameLayer::Running(g, ..) = self else { return false };
         g.rearms(FormId(actor))
+    }
+
+    /// `actor` fights a target `distance` off: a weapon that does not work there gives way
+    /// to one it carries that does, and a grenade launcher too close for its own blast to a
+    /// blade, another gun or the fists (NVForever `fnv_game::rearm`; the original weighs its
+    /// weapons for the fight and switches, CombatActionSwitchWeapon @fnv 0x0097c8e0 and
+    /// CombatProcedureSwitchWeapon::Update @fnv 0x009da7c0, fallout/ai/combat).
+    pub fn weapon_for_distance(&mut self, actor: u32, distance: f32) -> Option<fnv_game::rearm::RangeSwap> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        g.take_up_for_distance(FormId(actor), distance)
+    }
+
+    /// Whether `actor` wants its weapon out now (alarmed, fighting, its package or a script
+    /// says so), and whether its package has it not shown at all while it is put away
+    /// [NVForever engine alert.rs `show`; `Game::wants_weapon_out`].
+    pub fn weapon_wanted(&self, actor: u32) -> (bool, bool) {
+        let GameLayer::Running(g, ..) = self else { return (false, false) };
+        let id = FormId(actor);
+        let unequipped = !g.awareness.state(id).in_combat() && g.package_has(id, fnv_game::package::flags::WEAPONS_UNEQUIPPED);
+        (g.wants_weapon_out(id), unequipped)
+    }
+
+    /// Whether `actor` fights with its fists by choice, its weapon put away.
+    pub fn put_away(&self, actor: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        g.rearms.put_away.contains_key(&FormId(actor))
+    }
+
+    /// Those whose fight is over hold what they put away again.
+    pub fn calm_put_away(&mut self) {
+        let GameLayer::Running(g, ..) = self else { return };
+        let over: Vec<FormId> = g.rearms.put_away.keys().copied().filter(|&a| !g.awareness.state(a).in_combat()).collect();
+        for a in over {
+            g.calm_rearm(a);
+        }
     }
 
     /// `actor`, with nothing usable in its hand, holds the best weapon it carries.

@@ -141,9 +141,9 @@ pub fn sense_fighters(
             continue;
         }
         let current = g.combat_target_of(id);
-        if current == Some(FormId::PLAYER_REF) {
-            continue;
-        }
+        // One fighting the player looks at the others too: CombatGroup::GetBestTarget
+        // @fnv 0x00986c60 (fallout/ai/combat/combatgroup.cpp) weighs every target the
+        // group knows, so a companion beside it draws it off the player.
         candidates.clear();
         for other in nearby.iter().take(MAX_PEOPLE) {
             let target = FormId(other.id);

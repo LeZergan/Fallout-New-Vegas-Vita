@@ -174,7 +174,20 @@ impl GameLayer {
         // Pockets: what is worn or held stays on the victim [NVForever pickpocket.rs: the
         // equipped items listed only with SetPlayerCanPickpocketEquippedItems].
         let worn_too = steal && g.pickpocket_worn(FormId(container));
-        let container_rows = list(g, FormId(container), steal && !worn_too);
+        let mut container_rows = list(g, FormId(container), steal && !worn_too);
+        // The weapon that fell from its hand as it died, lying beside it, is one of the
+        // body's things [NVForever nvf-play menu/model.rs `add_dropped_beside`].
+        for r in g.world.dropped_beside(FormId(container)) {
+            let Some(s) = g.world.peek(r) else { continue };
+            let (id, lot, count) = (s.base, lot_of(&s.extra), s.count.max(1));
+            let Some(item) = forms.item(id).filter(|i| !i.non_playable) else { continue };
+            if let Some(r) = container_rows.iter_mut().find(|r| r.id == id.0 && r.lot == lot) {
+                r.count += count;
+                continue;
+            }
+            let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
+            container_rows.push(Row { free: false, worn: false, id: id.0, lot, name: crate::gameitems::marked(name, lot.mods), count, tab: crate::gameitems::tab_of_item(item).unwrap_or(3), weight: item.weight.unwrap_or(0.0), value: worth(forms, id, lot, rule).round() as i32 });
+        }
         let player_rows = list(g, FormId::PLAYER_REF, false);
         let carried = Self::carried_of(g);
         LootView { container: container_rows, player: player_rows, carried }
@@ -286,7 +299,17 @@ impl GameLayer {
     /// Moves `n` of `item` from `from` to `to`; how many moved.
     pub fn loot_move(&mut self, from: u32, to: u32, (item, lot): (u32, Lot), n: i32) -> i32 {
         let GameLayer::Running(g, ..) = self else { return 0 };
-        crate::gamecrime::loot_move_at(g, FormId(from), FormId(to), FormId(item), n, pick(lot))
+        let mut moved = crate::gamecrime::loot_move_at(g, FormId(from), FormId(to), FormId(item), n, pick(lot));
+        // Not on the body: its weapon lying beside it.
+        if to == FormId::PLAYER_REF.0 {
+            for r in g.world.dropped_beside(FormId(from)) {
+                let Some(count) = g.world.peek(r).filter(|s| moved < n && s.base.0 == item && lot_of(&s.extra) == lot).map(|s| s.count.max(1)) else { continue };
+                if crate::gamecrime::activate(g, r).is_ok_and(|o| o["result"] == "picked_up") {
+                    moved += count;
+                }
+            }
+        }
+        moved
     }
 }
 

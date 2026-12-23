@@ -624,7 +624,7 @@ fn take_up(
     weapon: Option<u32>,
 ) -> Option<u32> {
     let gun = weapon.filter(|&w| register_npc_weapon(cooked, cd, combat, w));
-    match gun.and_then(|w| hitrules::npc_cone(cd, game, id.0, w)) {
+    match gun.and_then(|w| hitrules::npc_cone(cd, game, id.0, w, false)) {
         Some(cone) => combat.cones.insert(id.0, cone),
         None => combat.cones.remove(&id.0),
     };

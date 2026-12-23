@@ -504,6 +504,11 @@ pub struct ActorSet {
     pub sync: bool,
     /// Models held in the hand (actor index → one-bone model in `actors/models`).
     pub held: HashMap<usize, String>,
+    /// Weapons not in the hand but put away: the bone each hangs from and its place there;
+    /// None: not shown (its package has it unequipped). [`Self::put_away`] sets one.
+    pub away: HashMap<usize, Option<(usize, Affine3A)>>,
+    /// Those with their weapon out: their weapon's own walk and run.
+    pub armed: HashMap<usize, (Option<String>, Option<String>)>,
     // Player rigs only, keyed by their selected arm clip.
     weapon_motion: HashMap<String, (Rc<ModelRt>, Rc<AnimRt>)>,
     /// A change laid over an actor's whole pose (model space), its weapon included: the
@@ -782,6 +787,8 @@ impl ActorSet {
             stats,
             sync: false,
             held: HashMap::new(),
+            away: HashMap::new(),
+            armed: HashMap::new(),
             weapon_motion: HashMap::new(),
             adjust: HashMap::new(),
             attached: HashMap::new(),
@@ -860,6 +867,8 @@ impl ActorSet {
             wanting: (None, 0),
             sync: true,
             held: HashMap::new(),
+            away: HashMap::new(),
+            armed: HashMap::new(),
             weapon_motion: HashMap::new(),
             adjust: HashMap::new(),
             attached: HashMap::new(),
@@ -1096,7 +1105,7 @@ impl ActorSet {
         }
         let names = self.layers.get(&i).map_or_else(|| vec![p.model.clone()], |l| l.models.clone());
         let models: Vec<Rc<ModelRt>> = names.iter().filter_map(|n| self.models.get(n).cloned().flatten()).collect();
-        let held = self.held.get(&i).filter(|_| !st.dead).and_then(|n| Some((self.models.get(n).cloned().flatten()?, *world.get(sk.weapon_bone?)?)));
+        let held = self.held.get(&i).filter(|_| !st.dead).and_then(|n| Some((self.models.get(n).cloned().flatten()?, self.weapon_place(i, &sk, &world)?)));
         // The body's middle and reach, from where its bones are.
         let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
         for m in &models {
@@ -1154,6 +1163,34 @@ impl ActorSet {
         let world_m = state_matrix(&p, &ActorState { fall: 0.0, ..st });
         let w = pose(&sk, anim.as_deref(), st.anim_t);
         Some((p.skeleton.clone(), w.iter().map(|b| world_m * Mat4::from(*b)).collect()))
+    }
+
+    /// Actor `i`'s weapon hangs from `bone` at `place` and `turn` (w, x, y, z).
+    pub fn put_away(&mut self, i: usize, bone: &str, place: [f32; 3], turn: [f32; 4]) {
+        let Some(sk) = self.placed.get(i).map(|p| p.skeleton.clone()).and_then(|s| self.skeleton(&s)) else { return };
+        if let Some(b) = sk.names.iter().position(|n| n.eq_ignore_ascii_case(bone)) {
+            self.away.insert(i, Some((b, affine(&Pose { t: place, q: turn, s: 1.0 }))));
+        }
+    }
+
+    /// Where actor `i`'s weapon is, in the actor's space: in its hand, or where it is put
+    /// away; None when it is not shown.
+    fn weapon_place(&self, i: usize, sk: &SkelRt, world: &[Affine3A]) -> Option<Affine3A> {
+        match self.away.get(&i) {
+            Some(None) => None,
+            Some(Some((b, at))) => world.get(*b).map(|w| *w * *at),
+            None => world.get(sk.weapon_bone?).copied(),
+        }
+    }
+
+    /// Where actor `i` has its weapon now (its skeleton's `Weapon` node, or its holster).
+    pub fn held_world(&mut self, i: usize) -> Option<Mat4> {
+        let (skel, bones) = self.bones_drawn(i)?;
+        match self.away.get(&i) {
+            Some(None) => None,
+            Some(Some((b, at))) => bones.get(*b).map(|w| *w * Mat4::from(*at)),
+            None => bones.get(self.skeleton(&skel)?.weapon_bone?).copied(),
+        }
     }
 
     /// As [`Self::bones_world`], from the pose last drawn (its overlays, idles and blends
@@ -1357,6 +1394,10 @@ impl ActorSet {
             }
             if let Some(Some(w)) = self.walk.get(i) {
                 keep_anims.insert(w.as_str());
+            }
+            if let Some((w, r)) = self.armed.get(&i) {
+                keep_anims.extend(w.as_deref());
+                keep_anims.extend(r.as_deref());
             }
             if self.limping.contains_key(&i) {
                 // The fallback walk was kept just above.
@@ -1573,9 +1614,11 @@ impl ActorSet {
     fn moves(&self, i: usize) -> (Option<String>, Option<String>) {
         let walk = self.walk.get(i).cloned().flatten();
         let hurt = if self.limping.contains_key(&i) { self.placed.get(i).and_then(|p| self.hurt.get(&p.skeleton)) } else { None };
-        match hurt {
-            Some(h) => (h.walk.clone().or(walk), h.run.clone()),
-            None => (walk, None),
+        match (hurt, self.armed.get(&i)) {
+            (Some(h), _) => (h.walk.clone().or(walk), h.run.clone()),
+            // Its weapon out: that weapon's walk and run (actors.md §9.4).
+            (None, Some((w, r))) => (w.clone().or(walk), r.clone()),
+            (None, None) => (walk, None),
         }
     }
 
@@ -1817,6 +1860,21 @@ impl ActorSet {
 
     /// A clip for drawing: at once in a set read in place (`sync`), else once a worker has
     /// read it (None until then).
+    /// What lies over actor `i`'s clip (the arms with a weapon, an idle) and whether each is
+    /// read yet, for the test script's `where`.
+    #[doc(hidden)]
+    pub fn describe_layers(&self, i: usize) -> String {
+        let state = |n: &str| match self.anims.get(n) {
+            Some(Some(_)) => "read",
+            Some(None) => "MISSING",
+            None if self.clips_pending.contains(n) => "pending",
+            None => "not asked for",
+        };
+        let over = self.overlay.get(&i).map(|(n, t)| format!("{n} at {t:.2} ({})", state(n)));
+        let idle = self.idle_layer.get(&i).map(|(n, t, w)| format!("{n} at {t:.2} by {w:.2} ({})", state(n)));
+        format!("arms {over:?} whole {} idle {idle:?} held {:?} fading {}", self.overlay_whole.contains(&i), self.held.get(&i), self.fading.contains_key(&i))
+    }
+
     fn anim_async(&mut self, name: &str, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) -> Option<Rc<AnimRt>> {
         if self.sync {
             return self.anim(name);
@@ -2086,8 +2144,8 @@ impl ActorSet {
                             self.fading.remove(&i);
                         }
                     }
-                    self.shown.insert(i, (drawn_clip, local.clone()));
                     let mut world = compose(&sk, &local);
+                    self.shown.insert(i, (drawn_clip, local));
                     if let Some(rag) = self.ragdoll.get(&i) {
                         apply_ragdoll(&sk, &mut world, rag, &world_m);
                     } else if !st.dead {
@@ -2172,9 +2230,9 @@ impl ActorSet {
                 }
             }
             // A weapon in hand, at the skeleton's weapon node (not on the dead).
-            if let (Some(name), Some(b), false) = (self.held.get(&i).cloned(), sk.weapon_bone, st.dead) {
-                if let (Some(hm), Some(bw)) = (self.model(r, &name, spawn), world.get(b)) {
-                    let hand = world_m * Mat4::from(*bw);
+            if let (Some(name), Some(bw), false) = (self.held.get(&i).cloned(), self.weapon_place(i, &sk, &world), st.dead) {
+                if let Some(hm) = self.model(r, &name, spawn) {
+                    let hand = world_m * Mat4::from(bw);
                     if self.attached_on {
                         for (an, local) in self.attached.get(&i).cloned().unwrap_or_default() {
                             if let Some(am) = self.model(r, &an, spawn) {

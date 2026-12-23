@@ -119,6 +119,61 @@ impl GameLayer {
         let GameLayer::Running(g, ..) = self else { return None };
         g.world.lock_of(FormId(r)).filter(|l| l.locked).map(|l| l.level)
     }
+
+    /// The line under the name of the locked `r`: its lock's level, or that the player has
+    /// its key ("[Lock Level - Easy]", "[Needs Key]"); of an unlocked container or a body
+    /// (`holds`) with nothing in it: "[EMPTY]" (HUDMainMenu::SetInfoForRef @fnv 0x00775a00,
+    /// fallout/interface/menus/hudmainmenu.cpp).
+    pub fn prompt_note(&mut self, r: u32, holds: bool) -> Option<String> {
+        use crate::gamewords::word;
+        let GameLayer::Running(g, ..) = self else { return None };
+        if let Some(l) = g.world.lock_of(FormId(r)).filter(|l| l.locked) {
+            let key = l.key.is_some_and(|k| g.world.peek(FormId::PLAYER_REF).and_then(|p| p.inventory.as_ref()).is_some_and(|i| i.count(k) > 0));
+            let level = lock_level_word(l.level);
+            return Some(if key {
+                format!("[{} - {}]", word(g, "sLockLevelText", "Lock Level"), word(g, "sOpenWithKey", "Open with key"))
+            } else if level.0 == "sLockLevelNameImpossible" {
+                format!("[{}]", word(g, level.0, level.1))
+            } else {
+                format!("[{} - {}]", word(g, "sLockLevelText", "Lock Level"), word(g, level.0, level.1))
+            });
+        }
+        if !holds {
+            return None;
+        }
+        let forms = g.world.forms;
+        let inv = g.world.inventory_mut(FormId(r)).ok()?;
+        let some = inv.groups().into_iter().any(|(id, extra, n)| n > 0 && !extra.live && forms.item(id).is_some_and(|i| !i.non_playable));
+        let beside = || !g.world.dropped_beside(FormId(r)).is_empty();
+        (!some && !beside()).then(|| word(g, "sEmpty", "[EMPTY]"))
+    }
+
+    /// How many units the item lying at `r` is, and in what condition.
+    pub fn lying(&self, r: u32) -> (i32, Option<crate::gamebarter::Lot>) {
+        let GameLayer::Running(g, ..) = self else { return (1, None) };
+        if let Some(s) = g.world.peek(FormId(r)) {
+            return (s.count, Some(crate::gamebarter::lot_of(&s.extra)));
+        }
+        let Some(p) = g.world.placed.get(FormId(r)) else { return (1, None) };
+        let extra = fnv_sim::inventory::Extra { condition: p.health, ..Default::default() };
+        (g.world.forms.placed_count(p.base, p.count), Some(crate::gamebarter::lot_of(&extra)))
+    }
+}
+
+/// A lock level's setting and English word.
+fn lock_level_word(level: u8) -> (&'static str, &'static str) {
+    use fnv_game::lockpick::Level;
+    if level >= 255 {
+        return ("sLockLevelNameImpossible", "Needs Key");
+    }
+    match Level::of(level) {
+        Level::VeryEasy => ("sLockLevelNameVeryEasy", "Very Easy"),
+        Level::Easy => ("sLockLevelNameEasy", "Easy"),
+        Level::Average => ("sLockLevelNameAverage", "Average"),
+        Level::Hard => ("sLockLevelNameHard", "Hard"),
+        Level::VeryHard => ("sLockLevelNameVeryHard", "Very Hard"),
+        Level::RequiresKey => ("sLockLevelNameImpossible", "Needs Key"),
+    }
 }
 
 /// HUDMainMenu::SetMenuMode (@fnv 0x00771700, decomp interface/menus/hudmainmenu.cpp):

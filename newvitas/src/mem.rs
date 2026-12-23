@@ -22,9 +22,18 @@ pub fn query_free() -> Free {
     Free { user: info.size_user as u32, cdram: info.size_cdram as u32, phycont: info.size_phycont as u32 }
 }
 
-/// Returns free bytes in vitaGL's CDRAM (`VGL_MEM_VRAM`) pool.
-pub fn vram_free() -> usize {
-    unsafe { sys::vglMemFree(sys::VGL_MEM_VRAM) }
+/// What was free in vitaGL's CDRAM pool at the last [`report`], bytes; 0 before the first.
+/// Asking walks that heap, about 9 ms on the Vita, and `report` does it in a frame's spare
+/// time every few seconds: who only wants to know whether it runs low reads that.
+static VRAM_FREE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn vram_free_seen() -> usize {
+    VRAM_FREE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether so little is free (0: not known) that textures nobody draws now should go.
+pub fn vram_low(free: usize) -> bool {
+    free > 0 && free < 10 * MIB as usize
 }
 
 fn mib(bytes: u64) -> f32 {
@@ -117,6 +126,7 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
     let heap = unsafe { sys::mallinfo() }.uordblks;
     let gl_ram_free = unsafe { sys::vglMemFree(sys::VGL_MEM_RAM) };
     let gl_vram_free = unsafe { sys::vglMemFree(sys::VGL_MEM_VRAM) };
+    VRAM_FREE.store(gl_vram_free, std::sync::atomic::Ordering::Relaxed);
     let gl_ram = (gl_ram_pool as usize).saturating_sub(gl_ram_free);
     let gl_vram = (gl_vram_pool as usize).saturating_sub(gl_vram_free);
 

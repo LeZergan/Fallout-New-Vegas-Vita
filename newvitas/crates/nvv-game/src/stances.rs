@@ -108,6 +108,7 @@ impl Stances {
         gun.attack_clip = swing.map(|a| a.clip.clone());
         gun.attack_length = swing.map(|a| a.length);
         gun.reload_clip = st.and_then(|s| s.reload.as_ref()).map(|r| r.0.clone());
+        gun.sights = None;
         (gun.aim_up_clip, gun.aim_down_clip) = (st.and_then(|s| s.aim_up.clone()), st.and_then(|s| s.aim_down.clone()));
         (gun.run_clip, gun.block_clip, gun.step_clips) = (None, None, Default::default());
         true

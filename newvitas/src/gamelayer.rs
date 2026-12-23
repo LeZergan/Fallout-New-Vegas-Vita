@@ -643,11 +643,12 @@ impl GameLayer {
         }
     }
 
-    /// The game back from its step: the people lent with it, and how long it took (µs).
-    pub fn take_back(&mut self, aside: &crate::rulesaside::RulesAside, lent: Lent) -> (Option<(Box<crate::gameai::GameAi>, Vec<String>)>, u64) {
+    /// The game back from its step: the people lent with it, the detection round it
+    /// settled, and how long it took (µs).
+    pub fn take_back(&mut self, aside: &crate::rulesaside::RulesAside, lent: Lent) -> (Option<(Box<crate::gameai::GameAi>, Vec<String>)>, Option<Box<crate::rulesaside::Settle>>, u64) {
         let done = aside.take_back();
         *self = GameLayer::Running(done.game, lent.0, lent.1);
-        (done.people, done.us)
+        (done.people, done.settled, done.us)
     }
 
     pub fn game_mut(&mut self) -> Option<&mut fnv_game::Game<'static>> {

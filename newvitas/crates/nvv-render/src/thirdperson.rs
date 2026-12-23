@@ -138,7 +138,10 @@ pub struct PlayerBody {
     /// On a crippled leg ([`PlayerBody::set_limping`]).
     limping: bool,
     legs: Legs,
+    sights: bool,
     t: f32,
+    /// The weapon type and where it hangs while put away.
+    holster: (String, Option<(String, [f32; 3], [f32; 4])>),
     clock: f32,
 }
 
@@ -150,10 +153,15 @@ struct TimedClip {
 
 const ACTIONS: &[&str] = &[
     "aim", "aimup", "aimdown", "sneakaim", "attack", "attackleft", "attackpower",
-    "reload", "reloadstart", "equip", "unequip",
+    "reload", "reloadstart", "equip", "unequip", "aimis", "aimisup", "aimisdown", "attackis",
 ];
 
 impl PlayerBody {
+    /// Whether it holds its gun up to the eye (aiming down the sights: the `AimIS` clips).
+    pub fn set_sights(&mut self, on: bool) {
+        self.sights = on;
+    }
+
     /// How much of it shows (a Stealth Boy's cloak): 1 draws it as it is.
     pub fn set_opacity(&mut self, o: f32) {
         self.set.opacity = if o < 1.0 { HashMap::from([(0, o)]) } else { HashMap::new() };
@@ -191,7 +199,15 @@ impl PlayerBody {
             .map(|h| nvv_cooked::actors::HurtClips { walk: h.walk.filter(|c| set.preload_clip(c).is_some()), run: h.run.filter(|c| set.preload_clip(c).is_some()) })
             .unwrap_or(nvv_cooked::actors::HurtClips { walk: None, run: None });
         set.preload(r);
-        Ok(Self { set, base, armed: vec![None; BASES.len()], furniture: None, held_t: None, actions: defaults.clone(), defaults, weapon, hurt, limping: false, legs: Legs::Idle, t: 0.0, clock: 0.0 })
+        Ok(Self { set, base, armed: vec![None; BASES.len()], furniture: None, held_t: None, actions: defaults.clone(), defaults, weapon, hurt, limping: false, legs: Legs::Idle, sights: false, t: 0.0, clock: 0.0, holster: (String::new(), None) })
+    }
+
+    /// Where a weapon of type `prefix` hangs on the body while it is put away (the bone, the
+    /// place and the turn there; `nvv_game::carry`). Without one it is not shown then.
+    pub fn set_holster(&mut self, prefix: &str, place: Option<(&str, [f32; 3], [f32; 4])>) {
+        if self.holster.0 != prefix {
+            self.holster = (prefix.to_string(), place.map(|(b, p, q)| (b.to_string(), p, q)));
+        }
     }
 
     /// Holds another weapon: its model and its body clips (`tp_forward` … `tp_right` for
@@ -347,7 +363,9 @@ impl PlayerBody {
         st.anim_t = self.t;
         let (key, time, relative) = match arms {
             Arms::Aim(_) if legs.sneaking() => ("sneakaim", self.t, false),
+            Arms::Aim(_) if self.sights => ("aimis", self.t, false),
             Arms::Aim(_) => ("aim", self.t, false),
+            Arms::Attack(Attack::Standard, t) if self.sights && !legs.sneaking() => ("attackis", t, false),
             Arms::Attack(attack, t) | Arms::Melee(attack, t) => (match attack { Attack::Standard => "attack", Attack::Left => "attackleft", Attack::Power => "attackpower" }, t, false),
             Arms::Throw(t, _) => ("attack", t, false),
             Arms::Reload(k) => ("reload", k, true),
@@ -357,7 +375,7 @@ impl PlayerBody {
             Arms::None => ("", 0.0, false),
         };
         let fallback = match key {
-            "attackleft" | "attackpower" => "attack",
+            "attackleft" | "attackpower" | "attackis" => "attack",
             "reloadstart" => "reload",
             "" => "",
             _ if in_hand => "aim",
@@ -368,7 +386,15 @@ impl PlayerBody {
             let t = if key.ends_with("aim") || key.starts_with("aim") { t } else { t.min((c.length - 0.001).max(0.0)) };
             (c.name.clone(), t)
         });
-        if in_hand {
+        // Put away, it hangs from its holster (as people's do); a gauntlet sits on the
+        // forearm either way [NVForever docs/spec-notes/actors.md §9.2].
+        self.set.away.remove(&0);
+        if !in_hand || self.holster.0 == "h2h" {
+            if let Some((bone, place, turn)) = &self.holster.1 {
+                self.set.put_away(0, bone, *place, *turn);
+            }
+        }
+        if in_hand || self.set.away.contains_key(&0) {
             if let Some(model) = &self.weapon {
                 self.set.held.entry(0).or_insert_with(|| model.clone());
             }
@@ -386,14 +412,19 @@ impl PlayerBody {
         // near that pitch (the player's "gun shaking in hands", 2026-12-15).
         let tilt = match arms {
             Arms::Aim(pitch) if !legs.sneaking() && pitch.abs() > 0.01 => {
-                let key = if pitch > 0.0 { "aimup" } else { "aimdown" };
+                let key = match (self.sights && self.actions.contains_key("aimis"), pitch > 0.0) {
+                    (true, true) => "aimisup",
+                    (true, false) => "aimisdown",
+                    (false, true) => "aimup",
+                    (false, false) => "aimdown",
+                };
                 self.actions.get(key).map(|c| (c.name.clone(), self.t.rem_euclid(c.length.max(0.001)), (pitch.abs() / AIM_PITCH_FULL).min(1.0)))
             }
             _ => None,
         };
         // The layer is the player's activation idle's too (`gameidles`): only an aim's own
         // is replaced or taken off.
-        let aims: Vec<&str> = ["aimup", "aimdown"].iter().filter_map(|k| self.actions.get(*k).map(|c| c.name.as_str())).collect();
+        let aims: Vec<&str> = ["aimup", "aimdown", "aimisup", "aimisdown"].iter().filter_map(|k| self.actions.get(*k).map(|c| c.name.as_str())).collect();
         let free = self.set.idle_layer.get(&0).is_none_or(|(c, ..)| aims.contains(&c.as_str()));
         match tilt {
             Some(l) if free => {

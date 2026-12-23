@@ -27,6 +27,22 @@ impl TimedAttack {
     }
 }
 
+/// `fCombatIronSightsDistance`, game units: the exe's default (.rdata 0x010231a0), which no
+/// plugin sets.
+pub const SIGHTS_DISTANCE: f32 = 512.0;
+
+/// A gun held up to the eye (the `AimIS` clips on the human skeleton), and from how far its
+/// target is on: [`SIGHTS_DISTANCE`] times the weapon's Sight Usage
+/// (HighProcess::AimAtTarget @fnv 0x008f74c0, fallout/ai/highprocess.cpp).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sights {
+    pub from: f32,
+    pub aim: String,
+    pub attack: Option<String>,
+    pub up: Option<String>,
+    pub down: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NpcGun {
     /// One-bone model in `actors/models`, held at the skeleton's `Weapon` node.
@@ -51,6 +67,8 @@ pub struct NpcGun {
     /// Aiming up and down (laid over the aim by the pitch to the target).
     pub aim_up_clip: Option<String>,
     pub aim_down_clip: Option<String>,
+    /// Aimed down its sights at a target far enough off.
+    pub sights: Option<Sights>,
     /// How an NPC paces its shots, from the weapon's record once the game's rules have
     /// it (`paced`): automatic weapons fire in bursts at `fire_rate`; after a
     /// semi-automatic shot the NPC waits the weapon's Semi-Automatic Fire Delay
@@ -78,6 +96,8 @@ pub struct NpcGun {
 pub struct Arms {
     pub guns: HashMap<u32, NpcGun>,
     pub attacks: HashMap<u32, TimedAttack>,
+    /// A melee weapon's power attack in a person's hands: its clip and timings.
+    pub power: HashMap<u32, (String, TimedAttack)>,
     /// Hostile actors by reference, with their gun (None: they fight up close).
     pub hostile: HashMap<u32, Option<u32>>,
     /// A person turning on the spot, left and right (`turn` line).
@@ -151,6 +171,29 @@ pub fn hit_chance(gun: &NpcGun, dist: f32) -> f32 {
 /// A gunman's shot does this part of its gun's damage [hypothesis: the guns actors carry are
 /// worn (their condition lowers the damage) and the player's armour takes some].
 pub const NPC_DAMAGE: f32 = 0.75;
+
+impl NpcGun {
+    /// How it is held at a target `distance` away: up to the eye beyond its sight distance.
+    pub fn sights_at(&self, distance: f32) -> Option<&Sights> {
+        self.sights.as_ref().filter(|x| distance > x.from)
+    }
+}
+
+#[cfg(test)]
+mod sights_tests {
+    use super::*;
+
+    /// Sight Usage in the masters: 1.0 for most pistols (512 units), 0.1 for the varmint rifle.
+    #[test]
+    fn a_gun_goes_up_to_the_eye_past_its_sight_distance() {
+        let sights = Sights { from: SIGHTS_DISTANCE * 0.5, aim: "up".into(), ..Default::default() };
+        let gun = NpcGun { sights: Some(sights), ..Default::default() };
+        assert!(gun.sights_at(200.0).is_none());
+        assert!(gun.sights_at(256.0).is_none());
+        assert_eq!(gun.sights_at(300.0).map(|s| s.aim.as_str()), Some("up"));
+        assert!(NpcGun::default().sights_at(9000.0).is_none());
+    }
+}
 
 #[cfg(test)]
 mod tests {

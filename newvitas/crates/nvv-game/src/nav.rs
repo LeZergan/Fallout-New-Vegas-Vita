@@ -134,6 +134,10 @@ pub struct NavWorld {
 /// What A* found: waypoints from the start to the goal (the start left out).
 pub type Waypoints = Vec<Vec3>;
 
+/// How far off the mesh the start and the goal of a way may lie.
+const START_OFF: f32 = 128.0;
+const GOAL_OFF: f32 = 300.0;
+
 impl NavWorld {
     pub fn new(dir: &Path) -> NavWorld {
         let (tx, rx) = channel();
@@ -271,8 +275,13 @@ impl NavWorld {
         if let Some(z) = self.height_at(at) {
             return Some(at.truncate().extend(z));
         }
+        self.edge_point(at, within).map(|(_, q)| q)
+    }
+
+    /// The point nearest `at`, off the mesh, on the edge of a triangle, and that triangle.
+    fn edge_point(&self, at: Vec3, within: f32) -> Option<(u32, Vec3)> {
         let p = at.truncate();
-        let mut best: Option<(f32, Vec3)> = None;
+        let mut best: Option<(f32, u32, Vec3)> = None;
         for c in self.cells.values() {
             for t in &c.tris {
                 if t.p.iter().all(|v| v.x < p.x - within) || t.p.iter().all(|v| v.x > p.x + within) || t.p.iter().all(|v| v.y < p.y - within) || t.p.iter().all(|v| v.y > p.y + within) {
@@ -284,13 +293,13 @@ impl NavWorld {
                     let share = ((p - a.truncate()).dot(along) / along.length_squared().max(1e-6)).clamp(0.0, 1.0);
                     let q = a.lerp(b, share);
                     let d = q.truncate().distance(p);
-                    if d <= within && (-BELOW..=ABOVE).contains(&(q.z - at.z)) && best.is_none_or(|(b, _)| d < b) {
-                        best = Some((d, q));
+                    if d <= within && (-BELOW..=ABOVE).contains(&(q.z - at.z)) && best.is_none_or(|(b, ..)| d < b) {
+                        best = Some((d, t.id, q));
                     }
                 }
             }
         }
-        best.map(|(_, q)| q)
+        best.map(|(_, id, q)| (id, q))
     }
 
     /// The navmesh's edges with cover beyond them whose middles lie within `radius` of `at`
@@ -314,13 +323,26 @@ impl NavWorld {
     }
 
     /// A path from `from` to `to` over the loaded navmesh: waypoints (the start left out,
-    /// the goal last). None when either end is off the mesh or no way joins them.
+    /// the goal last). An end off the mesh is taken at the walkable point nearest it (the
+    /// start within [`START_OFF`], the goal within [`GOAL_OFF`]; NVForever `fnv_nav::path`
+    /// takes both so). None when there is none or no way joins them. Before, one who had cut
+    /// a corner a few units off the mesh found no way anywhere again and stood there.
     pub fn path(&self, from: Vec3, to: Vec3) -> Option<Waypoints> {
-        let start = self.tri_at(from)?;
-        let goal = self.tri_at(to).or_else(|| self.nearest(to, 300.0))?;
-        let corridor = self.astar(start, goal, to)?;
-        let goal_pos = if self.tri_at(to) == Some(goal) { to } else { self.tri(goal)?.centre };
-        Some(self.funnel(&corridor, from, goal_pos))
+        let on = |p: Vec3, off: f32| self.tri_at(p).map(|t| (t, p)).or_else(|| self.edge_point(p, off));
+        let (start, first) = on(from, START_OFF)?;
+        let (goal, last) = match on(to, GOAL_OFF) {
+            Some(g) => g,
+            None => {
+                let t = self.nearest(to, GOAL_OFF)?;
+                (t, self.tri(t)?.centre)
+            }
+        };
+        let corridor = self.astar(start, goal, last)?;
+        let mut way = self.funnel(&corridor, first, last);
+        if first != from {
+            way.insert(0, first);
+        }
+        Some(way)
     }
 
     /// A* over triangles (cost and estimate: distances between centres).
@@ -538,5 +560,15 @@ mod tests {
     fn no_path_off_the_mesh() {
         let w = NavWorld::from_files(vec![ell()]);
         assert!(w.path(Vec3::new(250.0, 50.0, 10.0), Vec3::new(50.0, 50.0, 10.0)).is_none());
+    }
+
+    #[test]
+    fn one_a_step_off_the_mesh_still_finds_its_way() {
+        let nav = NavWorld::from_files(vec![ell()]);
+        let way = nav.path(Vec3::new(-6.0, 50.0, 10.0), Vec3::new(390.0, 350.0, 10.0)).expect("a way");
+        assert_eq!(way[0], Vec3::new(0.0, 50.0, 10.0), "back onto it first");
+        assert_eq!(*way.last().unwrap(), Vec3::new(390.0, 350.0, 10.0));
+        let way = nav.path(Vec3::new(50.0, 50.0, 10.0), Vec3::new(50.0, 430.0, 10.0)).expect("a way");
+        assert_eq!(*way.last().unwrap(), Vec3::new(50.0, 400.0, 10.0), "to the walkable point nearest the goal");
     }
 }

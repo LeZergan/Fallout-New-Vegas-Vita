@@ -490,7 +490,7 @@ pub fn cook_locomotion(out: &mut Out) -> Result<String, String> {
 
 pub const THIRD_PERSON_ACTIONS: &[&str] = &[
     "tp_equip", "tp_unequip", "tp_aimup", "tp_aimdown", "tp_reloadstart", "tp_attackleft",
-    "tp_attackpower", "tp_attack_hit", "tp_block",
+    "tp_attackpower", "tp_attack_hit", "tp_block", "tp_aimis", "tp_aimisup", "tp_aimisdown", "tp_attackis",
 ];
 
 pub fn thirdperson_action_clips(out: &mut Out, w: &fnv_combat::data::WeaponStats) -> String {
@@ -510,6 +510,13 @@ pub fn thirdperson_action_clips(out: &mut Out, w: &fnv_combat::data::WeaponStats
     ];
     if player_clips::blocks(prefix) {
         clips.push(("block", player_clips::block_clips(Stance::Stand, prefix)));
+    }
+    // Held up to the eye (`AimIS`): people aim so past their weapon's sight distance.
+    if w.sight_fov > 0.0 && matches!(prefix, "1hp" | "2hr" | "2ha") {
+        clips.push(("aimis", player_clips::aim_clips(Stance::Stand, prefix, Aim::Level, true)));
+        clips.push(("aimisup", player_clips::aim_clips(Stance::Stand, prefix, Aim::Up, true)));
+        clips.push(("aimisdown", player_clips::aim_clips(Stance::Stand, prefix, Aim::Down, true)));
+        clips.push(("attackis", player_clips::attack_clips(Stance::Stand, prefix, &attack, true)));
     }
     if melee {
         clips.push(("attackleft", player_clips::attack_clips(Stance::Stand, prefix, "attackleft", false)));

@@ -17,10 +17,21 @@ type Game = Box<fnv_game::Game<'static>>;
 
 /// What is handed over with the game.
 pub enum Step {
-    /// A step of the rules, that many seconds.
-    Rules(f32),
+    /// A step of the rules, that many seconds, and the settling of a detection round
+    /// after it when one is due.
+    Rules(f32, Option<Box<Settle>>),
     /// A step of the people of the area.
     People(Box<crate::gameai::GameAi>, f32),
+}
+
+/// The settling of a detection round no hit waits for (`npcsense::settle_round`): 6 to 8 ms
+/// of the main thread every 0.4 s before. The world takes up what it `found` in its next
+/// frame.
+pub struct Settle {
+    pub people: Vec<crate::gamecombat::Seen>,
+    pub checks: crate::gamecombat::FleeChecks,
+    pub log: Vec<String>,
+    pub found: Vec<(u32, u32, bool)>,
 }
 
 /// What comes back with the game.
@@ -28,6 +39,7 @@ pub struct Done {
     pub game: Game,
     /// The people, and what their step has for the log.
     pub people: Option<(Box<crate::gameai::GameAi>, Vec<String>)>,
+    pub settled: Option<Box<Settle>>,
     /// How long the step took, µs.
     pub us: u64,
 }
@@ -97,9 +109,14 @@ impl RulesAside {
             for (mut game, step) in jobs {
                 let t = crate::now_us();
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let mut settled = None;
                     let people = match step {
-                        Step::Rules(seconds) => {
+                        Step::Rules(seconds, settle) => {
                             crate::gamequestevents::frame(&mut game, true, false, seconds, &mut None);
+                            settled = settle;
+                            if let Some(s) = settled.as_mut() {
+                                s.found = crate::gamecombat::settle(&mut game, &s.people, &[], &mut s.checks, &mut s.log);
+                            }
                             None
                         }
                         Step::People(mut people, seconds) => {
@@ -107,7 +124,7 @@ impl RulesAside {
                             Some((people, lines))
                         }
                     };
-                    Done { game, people, us: crate::now_us() - t }
+                    Done { game, people, settled, us: crate::now_us() - t }
                 }));
                 crate::jobs::add_busy(crate::now_us() - t);
                 if done.send(ran).is_err() {

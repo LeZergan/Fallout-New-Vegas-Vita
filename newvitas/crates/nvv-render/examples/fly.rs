@@ -1243,7 +1243,7 @@ fn main() {
                         pip.open = true;
                         pip.set_tab(Tab::Items);
                         pip.art = nvv_game::pipboy::Art::load(&mut r, &dir);
-                        let row = |id: u32, name: &str, count: i32, equipped: bool| InvRow { tab: 0, id, name: name.into(), count, equipped, weight: 2.0, value: 250, lot: Default::default(), key: false };
+                        let row = |id: u32, name: &str, count: i32, equipped: bool| InvRow { tab: 0, id, name: name.into(), count, equipped, weight: 2.0, value: 250, lot: Default::default(), key: false, usable: true };
                         pip.inv = vec![row(0x000E3778, "9mm Pistol", 1, true), row(1, "Varmint Rifle", 1, false), row(2, "Single Shotgun", 1, false), row(3, "Hunting Rifle, Extended Magazines", 1, false)];
                         let mut icons = nvv_game::menus::ItemIcons::load(&dir);
                         let icon = icons.show(&mut r, 0x000E3778);

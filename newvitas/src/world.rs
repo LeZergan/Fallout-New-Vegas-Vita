@@ -23,6 +23,27 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
+/// How a person holds the gun of `def` up to the eye (`tp_aimis`), and from how far on
+/// (`usage`: the weapon's Sight Usage).
+fn sights_of(def: &nvv_game::weapon::WeaponDef, usage: f32) -> Option<nvv_game::arms::Sights> {
+    let clip = |k: &str| def.clips.get(k).cloned();
+    Some(nvv_game::arms::Sights { from: nvv_game::arms::SIGHTS_DISTANCE * usage.max(0.0), aim: clip("tp_aimis")?, attack: clip("tp_attackis"), up: clip("tp_aimisup"), down: clip("tp_aimisdown") })
+}
+
+/// How one near person carries its weapon (`World::carry_frame`).
+struct Carried {
+    r: u32,
+    gun: u32,
+    carry: nvv_game::carry::Carry,
+    want: bool,
+    hidden: bool,
+    look_in: f32,
+    /// Hanging, hidden: as the actors were last told.
+    shown: Option<(bool, bool)>,
+    /// The clip on its arms is this one's.
+    laid: bool,
+}
+
 /// A weapon's third-person walks, as `NpcGun::step_clips` lists them.
 const STEP_CLIPS: [&str; 4] = ["tp_forward", "tp_backward", "tp_left", "tp_right"];
 /// The death's sting, SOUN MUSDeath (`fx\mus\mus_death.wav`).
@@ -151,9 +172,6 @@ pub struct World {
     water: Option<nvv_render::water::Water>,
     /// Real seconds since the world loaded (water ripples).
     seconds: f32,
-    /// When each actor's last hit reaction ends or ended (`seconds`), for the stagger
-    /// cooldown.
-    flinch_end: HashMap<u32, f32>,
     /// Index into `places` of the last jump.
     place: usize,
     /// Where CIRCLE jumps: the map markers from `places.txt` (name, x, y), else PLACES.
@@ -333,6 +351,9 @@ pub struct World {
     vats_approach: f32,
     /// Actors' weapons read for their flying shots (model, explosion, sounds).
     npc_weapons: std::collections::HashMap<u32, Option<nvv_game::weapon::WeaponDef>>,
+    /// Where weapons hang while put away, and where each person near has theirs.
+    holsters: nvv_game::carry::Holsters,
+    carries: std::collections::HashMap<usize, Carried>,
     /// A casino game while it is played (blackjack, roulette, a slot machine).
     casino: Option<crate::gamecasino::CasinoSession>,
     /// A Caravan game while it is played (`crate::gamecaravan`).
@@ -432,6 +453,14 @@ pub struct World {
     detect_bands: Vec<(u32, u8)>,
     detect_shot: f64,
     detect_log: Vec<String>,
+    /// A detection round to be settled with the rules' next step on their own thread, and
+    /// one settled there that this frame takes up (`crate::rulesaside::Settle`).
+    settle_due: Option<Box<crate::rulesaside::Settle>>,
+    settled: Option<Box<crate::rulesaside::Settle>>,
+    /// Milliseconds from the uploads' end to the frame's end, of late, and when they ended.
+    after_uploads: f32,
+    uploads_end_us: u64,
+    frame_from_us: u64,
     /// Fighters' flee checks (`gamecombat::FleeChecks`).
     flee_checks: crate::gamecombat::FleeChecks,
     detect_measured_at: f32,
@@ -714,6 +743,8 @@ pub struct World {
     rearm_never: std::collections::HashSet<u32>,
     carried_tried: std::collections::HashSet<u32>,
     rearm_cursor: usize,
+    /// The same for those looked at for a weapon that works at their distance.
+    swap_cursor: usize,
     /// Bases known to be weapons or not (for the looks).
     weapon_bases: HashMap<u32, bool>,
     loose_place: Option<Place>,
@@ -1150,6 +1181,8 @@ pub struct World {
     /// Cached ownership + lock state for hovered world references (`(form_id, owned, lock, timestamp)`).
     owner_cache: (u32, bool, Option<u8>, f32),
     bed_owner_cache: (u32, bool, f32),
+    /// The line under the name of what is looked at: `hover_note`.
+    note_cache: (u32, Option<String>, f32),
     /// Last struck actor's DT shield state for the HUD enemy health bar (`(actor_idx, grazed, timer)`).
     last_enemy_dt: Option<(usize, bool, f32)>,
     /// The crosshair's ray meets a living actor hostile to the player: the crosshair is red
@@ -1217,6 +1250,12 @@ impl World {
 
     pub fn note_frame(&mut self, total_us: u64) {
         let total = total_us as f32 / 1000.0;
+        if self.uploads_end_us > self.frame_from_us {
+            // The longest of late, forgotten slowly: a frame that suddenly takes longer
+            // gives up its uploads at once.
+            let after = (crate::now_us() - self.uploads_end_us) as f32 / 1000.0;
+            self.after_uploads = after.max(self.after_uploads + (after - self.after_uploads) * 0.1);
+        }
         let rest = (total - self.noted_ms).max(0.0);
         self.noted_ms = 0.0;
         let now = crate::now_us();
@@ -1808,7 +1847,6 @@ pub fn load() -> Option<World> {
         weather: None,
         water,
         seconds: 0.0,
-        flinch_end: HashMap::new(),
         place: 0,
         places: load_places(),
         maps: std::collections::HashMap::new(),
@@ -1909,6 +1947,8 @@ pub fn load() -> Option<World> {
         vats_walk: None,
         vats_approach: 0.0,
         npc_weapons: std::collections::HashMap::new(),
+        holsters: Default::default(),
+        carries: std::collections::HashMap::new(),
         moddable_for: (None, false),
         casino: None,
         caravan: None,
@@ -1980,6 +2020,11 @@ pub fn load() -> Option<World> {
         detect_bands: Vec::with_capacity(DETECT_MAX),
         detect_shot: 0.0,
         detect_log: Vec::new(),
+        settle_due: None,
+        settled: None,
+        after_uploads: 12.0,
+        uploads_end_us: 0,
+        frame_from_us: 0,
         flee_checks: Default::default(),
         detect_measured_at: -100.0,
         detect_settled: true,
@@ -2173,6 +2218,7 @@ pub fn load() -> Option<World> {
         rearm_never: Default::default(),
         carried_tried: Default::default(),
         rearm_cursor: 0,
+        swap_cursor: 0,
         weapon_bases: HashMap::new(),
         loose_place: None,
         item: None,
@@ -2533,6 +2579,7 @@ pub fn load() -> Option<World> {
         hotkey_art: None,
         owner_cache: (0, false, None, -10.0),
         bed_owner_cache: (0, false, -10.0),
+        note_cache: (0, None, -10.0),
         last_enemy_dt: None,
         cross_hostile: false,
         combat: nvv_game::combat::Combat::new(),
@@ -2658,6 +2705,7 @@ fn stick(v: u8) -> f32 {
 
 impl World {
     pub fn frame(&mut self, pad: &sys::SceCtrlData, touch: Option<(f32, f32)>, back_tap: bool, dt: f32) -> FrameInfo {
+        self.frame_from_us = crate::now_us();
         let buttons = pad.buttons;
         // The test room's own work (scene reloads, timed lines) timed apart from the game's,
         // so a lab build's late frame names it instead of "untracked".
@@ -3237,6 +3285,7 @@ impl World {
         }
         self.idles_frame(dt);
         self.weapon_uses_frame(dt);
+        self.carry_frame(dt);
         self.script_alpha_frame(real_dt);
         let t = self.ai_part("ai.idles", "idles", t);
         self.spawns_frame(dt);
@@ -3557,6 +3606,7 @@ impl World {
             self.combat.sneaking = self.sneaking;
             self.combat.player_attacking = self.melee.swing.is_some() || (self.trigger_held && !self.holstered);
             self.combat.player_blocking = self.block > 0.45 && !self.holstered;
+            self.combat.player_harmless = self.holstered || self.gun.def.melee.is_none();
             // Crouched, backwards, drawn weapon, armor class, crippled legs, and encumbrance speeds.
             let pace = if self.sneaking { nvv_phys::SNEAK_FRACTION } else { 1.0 };
             let (fwd, side) = (-stick(pad.ly), stick(pad.lx));
@@ -4474,7 +4524,8 @@ impl World {
         let mut cells_freed = false;
         if let Loaded::Streamed(w, lod) = &mut self.scene {
             let uploading = self.travel_loading.is_some() || self.loading_was;
-            w.set_upload_budget(if uploading { config::LOADING_UPLOAD_BUDGET_MS } else { config::UPLOAD_BUDGET_MS });
+            let spent = crate::now_us().saturating_sub(self.frame_from_us) as f32 / 1000.0;
+            w.set_upload_budget(if uploading { config::LOADING_UPLOAD_BUDGET_MS } else { config::upload_budget(spent, self.after_uploads) });
             w.update(&mut self.renderer, self.eye, &crate::jobs::spawn_first);
             if let Some(l) = lod {
                 l.update(&mut self.renderer, self.eye, &crate::jobs::spawn_first);
@@ -4483,6 +4534,7 @@ impl World {
                 self.scene_unloaded_seen = w.stats.unloaded;
                 cells_freed = true;
             }
+            self.uploads_end_us = crate::now_us();
         }
         self.trim_timer += real_dt;
         if (cells_freed && self.inside.is_none()) || self.trim_timer >= 15.0 {
@@ -4505,8 +4557,8 @@ impl World {
         } else if self.trim_step == 3 {
             self.trim_step = 0;
             let t_vram = crate::now_us();
-            let vram_free = crate::mem::vram_free();
-            if vram_free > 0 && vram_free < 10 * 1024 * 1024 {
+            let vram_free = crate::mem::vram_free_seen();
+            if crate::mem::vram_low(vram_free) {
                 let extra = self.renderer.textures.prune_unused(&self.renderer.gl);
                 if self.trim_pruned + extra > 0 {
                     crate::info!("VMEM relief ({:.1} MiB free): pruned {} + {} unused textures", vram_free as f32 / MIB as f32, self.trim_pruned, extra);
@@ -4902,7 +4954,9 @@ impl World {
                     a.set_seat_clip(i, None);
                 }
                 let s = &a.states[i];
-                (s.dead, !s.dead && place == here && !self.combat.fighting(r))
+                // One in a fight too: the fight takes it over each frame, and the walker is
+                // needed when it loses its foe and searches, or the fight ends.
+                (s.dead, !s.dead && place == here)
             };
             if dead {
                 // The body lies where it was put, out of the ragdoll it had.
@@ -6102,6 +6156,7 @@ impl World {
         // a second in a small fight.
         const LOOKS: usize = 3;
         self.rearm_in = 0.33;
+        self.swap_weapons(LOOKS);
         // Those fighting with nothing in the hand (not those known never to take one up).
         let mut unarmed: Vec<u32> = self.combat.arms.hostile.iter().filter(|(r, g)| g.is_none() && !self.fetching.contains_key(r) && !self.rearm_never.contains(r)).map(|(r, _)| *r).collect();
         unarmed.sort_unstable();
@@ -6115,7 +6170,7 @@ impl World {
                 let a = self.actors.as_ref().unwrap().borrow();
                 (a.states[i].dead || a.hidden.contains(&i) || a.states[i].fall > 0.0, a.states[i].pos, a.placed[i].place, a.held.contains_key(&i), a.placed[i].name.clone())
             };
-            if skip || held {
+            if skip || held || self.game.put_away(r) {
                 continue;
             }
             if !self.game.rearms(r) {
@@ -6169,17 +6224,54 @@ impl World {
         }
     }
 
-    /// Actor `i` (reference `r`) drops the weapon in its hand (`why` for the log): it falls
-    /// in front of it, a loose item from now on.
-    fn disarm_actor(&mut self, i: usize, r: u32, why: &str) {
+    /// The next `looks` fighters: one whose weapon does not work at its target's distance
+    /// takes up one that does (`GameLayer::weapon_for_distance`). The fight's own look at
+    /// its gear puts it in the hand.
+    fn swap_weapons(&mut self, looks: usize) {
+        self.game.calm_put_away();
+        let mut fighters: Vec<u32> = self.combat.arms.hostile.keys().chain(self.combat.rivals.keys()).copied().collect();
+        fighters.sort_unstable();
+        fighters.dedup();
+        let n = fighters.len();
+        for j in 0..n.min(looks) {
+            let r = fighters[(self.swap_cursor + j) % n];
+            let Some(&i) = self.ai_index.get(&r) else { continue };
+            // Not in the middle of a blow, a throw or a reload.
+            if !self.combat.fighting(r) || self.combat.committed_weapon(r).is_some() || self.rearm_never.contains(&r) || !self.game.rearms(r) {
+                continue;
+            }
+            let distance = {
+                let a = self.actors.as_ref().unwrap().borrow();
+                if i >= a.placed.len() || a.states[i].dead || a.hidden.contains(&i) || a.states[i].fall > 0.0 {
+                    continue;
+                }
+                let foe = self.combat.rivals.get(&r).and_then(|p| a.states.get(p.0)).map_or(self.body.pos, |s| s.pos);
+                a.states[i].pos.distance(foe)
+            };
+            if let Some(swap) = self.game.weapon_for_distance(r, distance) {
+                crate::info!("Rearm: {r:08X}, {distance:.0} units from its target: {swap:?}");
+            }
+        }
+        self.swap_cursor = self.swap_cursor.wrapping_add(looks) % n.max(1);
+    }
+
+    /// Actor `i` (reference `r`) drops the weapon in its hand: it falls from there, a loose
+    /// item from now on.
+    fn disarm_actor(&mut self, i: usize, r: u32, why: crate::gamedisarm::Why) {
+        let killed = why == crate::gamedisarm::Why::Killed;
+        let roll = self.roll();
         let Some(actors) = self.actors.as_ref() else { return };
-        let (held, place, name) = {
-            let a = actors.borrow();
-            (a.held.contains_key(&i), a.placed[i].place, a.placed[i].name.clone())
+        let (held, place, name, hand) = {
+            let mut a = actors.borrow_mut();
+            (a.held.contains_key(&i), a.placed[i].place, a.placed[i].name.clone(), a.held_world(i))
         };
         let weapon = self.combat.arms.hostile.get(&r).copied().flatten().or_else(|| self.game.equipped_gun(r, &self.combat.arms.guns));
         let Some(w) = weapon.filter(|_| held) else { return };
-        let Some(d) = self.game.npc_drop_weapon(r, w) else { return };
+        if !self.game.lets_go(r, w, why, roll) {
+            return;
+        }
+        let hand = hand.map(|m| m.to_scale_rotation_translation());
+        let Some(d) = self.game.npc_drop_weapon(r, w, hand.map(|(_, _, p)| p.to_array()), killed) else { return };
         if let Some(actors) = self.actors.as_ref() {
             let mut a = actors.borrow_mut();
             a.held.remove(&i);
@@ -6192,10 +6284,13 @@ impl World {
         // Disarmed: what it carries is looked at again.
         self.carried_tried.remove(&r);
         let model = self.combat.arms.guns.get(&w).map(|g| g.model.clone());
-        if self.loose.add_made(d.reference, d.base, place, Vec3::from(d.pos), d.rot, &d.name, model.as_deref()).is_some() {
+        if let Some(k) = self.loose.add_made(d.reference, d.base, place, Vec3::from(d.pos), d.rot, &d.name, model.as_deref()) {
+            if let Some((_, rot, _)) = hand {
+                self.loose.objs[k].rot = rot;
+            }
             self.loose_check = 0.0;
         }
-        crate::info!("Disarm: {name} ({why}) drops its {} ({w:08X}): reference {:08X}", d.name, d.reference);
+        crate::info!("Disarm: {name} ({why:?}) drops its {} ({w:08X}): reference {:08X}", d.name, d.reference);
     }
 
     fn knockouts_frame(&mut self, dt: f32) {
@@ -6775,6 +6870,10 @@ impl World {
                         Some(&(built_in, _)) => built_in,
                         None => g.held_weapon(id).filter(|(w,hp)| *hp > 0.0 && !self.combat.stances.embedded.contains_key(&w.0) && g.world.forms.item(*w).is_some_and(|it| !it.not_for_npcs))
                             .map(|(w,_)| w.0),
+                    }).or_else(|| {
+                        // Bare hands: the fists (`npc_takes_up_fight`).
+                        let person = self.idles.folder_of(&a.placed[i].skeleton).is_some_and(|f| f.starts_with("characters"));
+                        (person && self.combat.arms.attacks.contains_key(&nvv_game::weapon::FISTS_ID)).then_some(nvv_game::weapon::FISTS_ID)
                     });
                     if old.get(&id.0).map(|p| p.1) != Some(weapon) {
                         changes.push((i, id.0, weapon));
@@ -6816,6 +6915,9 @@ impl World {
                         use nvv_render::actors::Clip;
                         let clips = (a.own_speed(i, Clip::Walk), a.own_speed(i, Clip::Run));
                         let (p, turn) = crate::npcpace::read(g, id, &a.placed[i].skeleton, a.placed[i].scale.abs().max(0.1), clips);
+                        if let Some(t) = turn {
+                            self.combat.turn_rates.insert(i, t);
+                        }
                         if a.pace.insert(i, p) != Some(p) || legs_changed {
                             speeds.push((id.0, crate::npcpace::speeds(p, turn, walks_only)));
                             if !known && (p.walk - fnv_ai::NPC_WALK).abs() > 1.0 {
@@ -6944,7 +7046,10 @@ impl World {
         let changed = !changes.is_empty();
         for (i, id, weapon) in changes {
             let gun = weapon.filter(|&w| self.register_npc_weapon(w));
-            if let Some(cone) = gun.and_then(|w| self.game.npc_cone(id, w)) {
+            if let Some(cone) = gun.and_then(|w| self.game.npc_cone(id, w, true)) {
+                self.combat.aimed_cones.insert(id, cone);
+            }
+            if let Some(cone) = gun.and_then(|w| self.game.npc_cone(id, w, false)) {
                 self.combat.cones.insert(id, cone);
             } else {
                 self.combat.cones.remove(&id);
@@ -7558,7 +7663,7 @@ impl World {
     /// reloads"; controls.md: the second hotkey]. The rounds in the magazine go back.
     fn ammo_swap(&mut self) {
         let ids = self.gun.def.ammo_ids.clone();
-        if ids.len() <= 1 || !self.game.running() || self.holstered || !self.gun.ready() || self.gun.reloading() {
+        if ids.len() <= 1 || !self.game.running() || (!self.holstered && !self.gun.ready()) || self.gun.reloading() {
             return;
         }
         let now = self.ammo_type();
@@ -7567,6 +7672,16 @@ impl World {
             self.toast = Some(("No ammunition left".to_string(), 1.5));
             return;
         };
+        // With the gun put away the new rounds are in at once (AmmoSwapHelper: the reload
+        // only for a drawn one).
+        self.load_ammo(next, self.holstered);
+    }
+
+    /// Ammunition `next` for the held gun, from now on. `at_once`: the magazine is full of it
+    /// with no reload (InventoryMenu::DoClick @fnv 0x00780140 and AmmoSwapHelper
+    /// @fnv 0x009462c0 for a gun not drawn, then ReloadWeapon @fnv 0x0095d850 with no clip);
+    /// a gun loaded round by round plays its reload all the same.
+    fn load_ammo(&mut self, next: u32, at_once: bool) {
         self.ammo_sel.insert(self.gun.def.id, next);
         let name = crate::gamecombat::ammo_name(next).unwrap_or_else(|| format!("{next:08X}"));
         crate::info!("Ammo Swap: {} now fires {name}", self.gun.def.name);
@@ -7577,9 +7692,15 @@ impl World {
         self.gun.mag = 0;
         self.gun.reserve = 0;
         self.ammo_seen_type = next;
-        self.ammo_seen = (self.gun.def.id, 0);
-        self.sync_ammo();
-        self.reload_buffer.press(());
+        if at_once && self.gun.round_reload.is_none() {
+            // As one just taken in hand: `sync_ammo` fills it.
+            self.ammo_seen = (u32::MAX, 0);
+            self.sync_ammo();
+        } else {
+            self.ammo_seen = (self.gun.def.id, 0);
+            self.sync_ammo();
+            self.reload_buffer.press(());
+        }
         self.hud_check = 0.0;
     }
 
@@ -8185,6 +8306,14 @@ impl World {
         let lock = self.game.lock_prompt(fid);
         self.owner_cache = (fid, owned, lock, self.seconds);
         (owned, lock)
+    }
+
+    /// Cached [`crate::gamelayer::GameLayer::prompt_note`] (asked again every half second).
+    fn hover_note(&mut self, fid: u32, holds: bool) -> Option<String> {
+        if self.note_cache.0 != fid || (self.seconds - self.note_cache.2).abs() >= 0.5 {
+            self.note_cache = (fid, self.game.prompt_note(fid, holds), self.seconds);
+        }
+        self.note_cache.1.clone()
     }
 
     /// Cached bed ownership check for HUD sleep prompt (refreshed every 1 s).
@@ -10477,6 +10606,10 @@ impl World {
                     if !self.ragdolled.contains(&i) {
                         self.ragdolled.push(i);
                     }
+                    let a = actors.borrow();
+                    if a.states[i].dead && a.held.contains_key(&i) {
+                        crate::gamedisarm::note_killed(a.placed[i].form_id);
+                    }
                     self.rag_queue.push(nvv_ragdoll::Request::Spawn(r));
                 }
             }
@@ -12275,7 +12408,6 @@ impl World {
         match self.idles.flinch_clip(&a.placed[i].skeleton, part) {
             Some((clip, len)) => {
                 crate::info!("Hit reaction: {} ({form:08X}) staggers for {len:.1} s (dev script)", a.placed[i].name);
-                self.flinch_end.insert(form, self.seconds + len);
                 self.combat.flinches.insert(i, (clip, 0.0, len));
             }
             None => crate::info!("Hit reaction: {} has none", a.placed[i].name),
@@ -12397,7 +12529,9 @@ impl World {
             let a = a.borrow();
             if let Some(i) = a.placed.iter().position(|p| p.form_id == r) {
                 let s = &a.states[i];
-                crate::info!("Script: drawn {r:08X}: at [{:.0}, {:.0}, {:.0}], {:?}, limping {:?}", s.pos.x, s.pos.y, s.pos.z, s.clip, a.limping.get(&i));
+                crate::info!("Script: drawn {r:08X}: at [{:.0}, {:.0}, {:.0}], heading {:.0}, {:?}, limping {:?}", s.pos.x, s.pos.y, s.pos.z, s.rot_z.to_degrees(), s.clip, a.limping.get(&i));
+                crate::info!("Script: layers {r:08X}: {}", a.describe_layers(i));
+                crate::info!("Script: combat {r:08X}: {}, walked by the AI {}", self.combat.describe(r, i), self.gai.as_ref().is_some_and(|x| x.ai.agents.contains_key(&fnv_sim::FormId(r))));
             }
         }
     }
@@ -13501,6 +13635,9 @@ impl World {
         // A gun held by a body that faces elsewhere points ahead of it, not where the view does.
         let turned = self.settings.free_body && third;
         let arms = if turned && self.body_faces <= 0.0 && matches!(arms, Arms::Aim(_)) { Arms::Aim(0.0) } else { arms };
+        b.set_sights(self.aim > 0.5);
+        let hung = self.holsters.get(b.skeleton(), &self.gun.def.prefix).map(|h| (h.bone.as_str(), h.place, h.turn));
+        b.set_holster(&self.gun.def.prefix, hung);
         b.set_limping(self.mobility.leg_crippled);
         b.update(self.body.pos + self.body.draw_offset(), if turned { self.body_yaw } else { self.yaw }, self.body_legs, arms, dt);
         let planes = nvv_render::cooked::frustum_planes(viewproj);
@@ -13662,7 +13799,12 @@ impl World {
             return;
         }
         if let Some(aside) = self.rules_aside.as_ref() {
-            self.rules_lent = self.game.lend(aside, crate::rulesaside::Step::Rules(dt)).ok();
+            let settle = self.settle_due.take();
+            match self.game.lend(aside, crate::rulesaside::Step::Rules(dt, settle)) {
+                Ok(lent) => self.rules_lent = Some(lent),
+                Err(crate::rulesaside::Step::Rules(_, settle)) => self.settle_due = settle,
+                Err(_) => {}
+            }
         }
     }
 
@@ -13703,7 +13845,7 @@ impl World {
         let Some(lent) = self.rules_lent.take() else { return };
         let Some(aside) = self.rules_aside.as_ref() else { return };
         let t = crate::now_us();
-        let (people, us) = self.game.take_back(aside, lent);
+        let (people, _, us) = self.game.take_back(aside, lent);
         if let Some((people, lines)) = people {
             self.gai = Some(people);
             self.people_ahead = Some(lines);
@@ -13717,7 +13859,10 @@ impl World {
         let Some(lent) = self.rules_lent.take() else { return };
         let Some(aside) = self.rules_aside.as_ref() else { return };
         let t = crate::now_us();
-        let (_, us) = self.game.take_back(aside, lent);
+        let (_, settled, us) = self.game.take_back(aside, lent);
+        if settled.is_some() {
+            self.settled = settled;
+        }
         self.rules_ahead = true;
         self.record("rules.aside", us as f32 / 1000.0);
         self.note("rules.wait", t);
@@ -15429,6 +15574,136 @@ impl World {
     /// The actors told to use a weapon (`crate::useweapon`: a Use Weapon package, the
     /// UseWeapon function) that stand where they are to: their shots and blows at their
     /// target, an actor, the player or an object.
+    /// Whether actor `i` is a person, and not a creature.
+    fn is_person(&self, i: usize) -> bool {
+        self.actors.as_ref().is_some_and(|a| a.borrow().placed.get(i).is_some_and(|p| self.idles.folder_of(&p.skeleton).is_some_and(|f| f.starts_with("characters"))))
+    }
+
+    /// The weapon `r` fights with now, else the one it has equipped.
+    fn weapon_in_use(&self, r: u32) -> Option<u32> {
+        let fists = nvv_game::weapon::FISTS_ID;
+        let fights = self.combat.rivals.get(&r).map(|x| x.1).unwrap_or_else(|| self.combat.arms.hostile.get(&r).copied().flatten());
+        fights.filter(|&w| w != fists || self.combat.fighting(r)).or_else(|| self.game.equipped_gun(r, &self.combat.arms.guns))
+    }
+
+    /// People near carry their weapon as the game does: on the back or at the hip until they
+    /// are alarmed, fight or are told to have it out; then drawn, held ready between shots
+    /// and with nobody in sight, and put away after [NVForever engine alert.rs `show`,
+    /// weapons.rs `WeaponHold`; docs/spec-notes/actors.md §9.4]. After the fights and the
+    /// scripts' weapon uses of the frame, whose clips for the arms win over the ready pose.
+    fn carry_frame(&mut self, dt: f32) {
+        use nvv_game::carry::Carry;
+        const LOOK_EVERY: f32 = 0.25;
+        self.combat.drawing.clear();
+        if self.holsters.0.is_empty() || !self.game.running() {
+            return;
+        }
+        let here = self.here();
+        self.register_npc_weapon(nvv_game::weapon::FISTS_ID);
+        let Some(actors) = self.actors.as_ref() else { return };
+        let near: Vec<(usize, u32, String)> = {
+            let a = actors.borrow();
+            self.nearby.actors.iter().copied()
+                .filter(|&i| i < a.placed.len() && a.placed[i].place == here && !a.states[i].dead && !a.hidden.contains(&i) && self.holsters.0.contains_key(&a.placed[i].skeleton)
+                    && (a.held.contains_key(&i) || self.combat.fighting(a.placed[i].form_id) && self.weapon_in_use(a.placed[i].form_id) == Some(nvv_game::weapon::FISTS_ID)))
+                .map(|i| (i, a.placed[i].form_id, a.placed[i].skeleton.clone()))
+                .collect()
+        };
+        let gone: Vec<usize> = self.carries.keys().copied().filter(|i| !near.iter().any(|n| n.0 == *i)).collect();
+        for i in gone {
+            let laid = self.carries.remove(&i).is_some_and(|c| c.laid);
+            let mut a = actors.borrow_mut();
+            if laid && !a.whole(i) {
+                a.overlay.remove(&i);
+            }
+            a.away.remove(&i);
+            a.armed.remove(&i);
+        }
+        for (i, r, rig) in near {
+            let look = self.carries.get_mut(&i).is_none_or(|c| {
+                c.look_in -= dt;
+                c.r != r || c.look_in <= 0.0
+            });
+            if look {
+                let Some(gun) = self.weapon_in_use(r) else { continue };
+                if self.carries.get(&i).is_none_or(|c| c.gun != gun) && !self.register_npc_weapon(gun) {
+                    continue;
+                }
+                let (want, hidden) = self.game.weapon_wanted(r);
+                let c = self.carries.entry(i).or_insert_with(|| Carried { r, gun, carry: Carry::at_once(want), want, hidden, look_in: 0.0, shown: None, laid: false });
+                if c.r != r {
+                    *c = Carried { r, gun, carry: Carry::at_once(want), want, hidden, look_in: 0.0, shown: None, laid: false };
+                } else if c.gun != gun {
+                    // Another weapon taken up: out, it is drawn anew.
+                    c.gun = gun;
+                    c.shown = None;
+                    if !matches!(c.carry, Carry::Away) {
+                        c.carry = Carry::Drawing(0.0);
+                    }
+                }
+                (c.want, c.hidden) = (want, hidden);
+                // Not all in the same frame.
+                c.look_in = LOOK_EVERY + (i % 4) as f32 * 0.01;
+            }
+            let Some(c) = self.carries.get_mut(&i) else { continue };
+            let Some(g) = self.combat.arms.guns.get(&c.gun) else { continue };
+            let Some(h) = self.holsters.get(&rig, &g.prefix) else { continue };
+            let Some(actors) = self.actors.as_ref() else { return };
+            let mut a = actors.borrow_mut();
+            let st = a.states[i];
+            // Lying, or out cold: as it was.
+            if st.fall > 0.0 {
+                continue;
+            }
+            let want = (c.want || self.combat.fighting(r)) && !self.combat.fleeing.contains_key(&r);
+            c.carry.step(want, dt, h);
+            // The gauntlets sit on the forearm either way (actors.md §9.2).
+            let hangs = c.carry.hangs(h) || g.prefix == "h2h";
+            let hide = c.hidden && c.carry == Carry::Away;
+            if c.shown != Some((hangs, hide)) {
+                if hide {
+                    a.away.insert(i, None);
+                } else if hangs {
+                    a.away.remove(&i);
+                    a.put_away(i, &h.bone, h.place, h.turn);
+                } else {
+                    a.away.remove(&i);
+                }
+                // Its skeleton still being read: tried again.
+                if !hangs || a.away.contains_key(&i) {
+                    c.shown = Some((hangs, hide));
+                }
+            }
+            let out = c.carry == Carry::Out;
+            if !out && !matches!(c.carry, Carry::Stowing(_)) && want {
+                self.combat.drawing.insert(r);
+            }
+            let own_run = g.run_clip.is_some();
+            if out {
+                a.armed.entry(i).or_insert_with(|| (g.step_clips[0].clone(), g.run_clip.clone()));
+            } else {
+                a.armed.remove(&i);
+            }
+            if st.clip == nvv_render::actors::Clip::Sit {
+                continue;
+            }
+            if let Some((clip, t)) = c.carry.clip(h) {
+                a.full_attack(i, None);
+                a.overlay.insert(i, (clip.to_string(), t));
+                c.laid = true;
+            } else if out && !a.overlay.contains_key(&i) && !(own_run && st.clip == nvv_render::actors::Clip::Run) {
+                if let Some(aim) = &g.aim_clip {
+                    a.overlay.insert(i, (aim.clone(), st.anim_t));
+                    c.laid = true;
+                }
+            } else if c.laid && !out {
+                // Just put away: the last clip off the arms.
+                a.overlay.remove(&i);
+                c.laid = false;
+            }
+        }
+    }
+
     fn weapon_uses_frame(&mut self, dt: f32) {
         use crate::useweapon::{self, Act, Arm, Stand};
         use fnv_sim::FormId;
@@ -15573,7 +15848,7 @@ impl World {
         use nvv_game::combat::NpcHit;
         let one = NpcHit { trace: None, pellets: 1, echo: false, attacker: i, target: i, weapon: Some(weapon), raw: 0.0, shot: true, power: false };
         let straight = (at.aim - at.eyes).normalize_or(Vec3::Y);
-        let cone = if w.always_hit { 0.0 } else { self.game.npc_cone(me.0, weapon).unwrap_or(1.0) };
+        let cone = if w.always_hit { 0.0 } else { self.game.npc_cone(me.0, weapon, false).unwrap_or(1.0) };
         if !w.no_damage && self.launch_for(Some(me.0), weapon, at.eyes + straight * 30.0, straight) {
             self.use_hits.push(one);
             return;
@@ -17110,6 +17385,11 @@ impl World {
         }
         let mut ev = ev;
         ev.npc_hits.append(&mut self.use_hits);
+        if let Some(g) = self.game.game_mut() {
+            for r in ev.gave_up.drain(..) {
+                g.begin_search(fnv_sim::FormId(r));
+            }
+        }
         // What the fighters shout as they attack, each on its own timer
         // (`fnv_game::combat_lines`, combat-dialogue.md).
         {
@@ -17118,7 +17398,7 @@ impl World {
             let on_others = ev.npc_hits.iter().filter(|h| !h.echo && h.attacker != h.target).map(|h| (id(h.attacker), id(h.target), h.weapon, h.power));
             let on_player = ev.npc_shots.iter().map(|s| (id(s.0), 0x14, self.combat.arms.hostile.get(&id(s.0)).copied().flatten(), false))
                 .chain(ev.bite_actors.iter().map(|b| (id(b.0), 0x14, None, b.1.is_some())))
-                .chain(ev.npc_attacks.iter().map(|n| (id(n.0), 0x14, Some(n.1), false)));
+                .chain(ev.npc_attacks.iter().map(|n| (id(n.0), 0x14, Some(n.1), n.3)));
             for (by, on, weapon, power) in on_others.chain(on_player).collect::<Vec<_>>() {
                 self.game.attack_line(by, on, weapon, power);
             }
@@ -17212,7 +17492,7 @@ impl World {
                 self.hits_to_react.extend(h.reaction(target, attacker, at, r.died));
                 let a = actors.borrow();
                 if !r.died {
-                    stagger_hit(&mut self.game, &self.idles, &mut self.combat, &mut self.flinch_end, self.seconds, &a, h.target, &part, r.crippled, false, if r.crippled { "crippled now" } else { "crippled" });
+                    stagger_hit(&mut self.game, &self.idles, &mut self.combat, rolls[(k + 5) % rolls.len()], &a, h.target, &part, r.crippled, false, if r.crippled { "crippled now" } else { "crippled" });
                 }
                 let hit_at = a.bounds(h.target).map_or(a.states[h.target].pos, |b| b.0);
                 drop(a);
@@ -17242,6 +17522,8 @@ impl World {
                                     crate::info!("Hit {}'s weapon ({w:08X}) for {points:.1}: condition {:.0}% -> {:.0}%{}", a.placed[ph.actor].name, before * 100.0, after * 100.0, if broke { ", broken" } else { "" });
                                     if broke {
                                         weapon_broke.push((ph.actor, r));
+                                    } else if self.game.strikes_critical(self.gun.def.id, r, ph.vats, rolls[k % rolls.len()]) {
+                                        crate::gamedisarm::note_struck(r);
                                     }
                                 }
                                 None => crate::info!("Hit {}'s weapon ({w:08X}): it does not wear", a.placed[ph.actor].name),
@@ -17302,13 +17584,12 @@ impl World {
                             break;
                         }
                     }
-                    // Its hit reaction, by NVForever's stagger rule (`deaths.rs`): the hit
-                    // that cripples, later hits on a crippled part or with the torso
-                    // crippled after the cooldown; a power attack that broke its block
-                    // staggers it with the torso's.
+                    // Its hit reaction: the hit that cripples, some of the hits on a
+                    // crippled torso; a power attack that broke its block staggers it with
+                    // the torso's.
                     if last.as_ref().is_some_and(|h| !h.died) {
                         let why = if guard_broken { "its block broken" } else if crippled_now { "crippled now" } else { "crippled" };
-                        stagger_hit(&mut self.game, &self.idles, &mut self.combat, &mut self.flinch_end, self.seconds, &a, ph.actor, &ph.part, crippled_now, guard_broken, why);
+                        stagger_hit(&mut self.game, &self.idles, &mut self.combat, rolls[(k + 5) % rolls.len()], &a, ph.actor, &ph.part, crippled_now, guard_broken, why);
                     }
                     // A melee blow that landed: the special move's effect, then the
                     // Knockdown Chance perks (Super Slam) on one that did not kill.
@@ -17471,17 +17752,17 @@ impl World {
                     any_blocked |= blk;
                     any_staggered |= stg;
                 }
-                for (k, &(i, weapon, attack)) in ev.npc_attacks.iter().enumerate() {
+                for (k, &(i, weapon, attack, power)) in ev.npc_attacks.iter().enumerate() {
                     let actor = a.placed[i].form_id;
                     match attack {
                         nvv_game::arms::Attack::Throw { .. } => flying.push((i, actor, weapon, NpcShot::Throw { on: None })),
                         nvv_game::arms::Attack::Melee { .. } => {
                             let roll = rolls[(k + 11) % rolls.len()];
                             let from_front = fnv_combat::damage::from_front(facing, (self.body.pos - a.states[i].pos).to_array());
-                            if let Some((hit, blk, stg)) = self.game.rules_melee_on_player(actor, weapon, roll, blocking, from_front, vats_mult) {
+                            if let Some((hit, blk, stg)) = self.game.rules_melee_on_player(actor, weapon, roll, blocking, from_front, vats_mult, power) {
                                 any_blocked |= blk;
                                 any_staggered |= stg;
-                                crate::info!("NPC attack: {} strikes with {weapon:08X} for {:.1}{}", a.placed[i].name, hit.dealt, if blk { " (blocked)" } else if stg { " (staggered!)" } else { "" });
+                                crate::info!("NPC attack: {} strikes with {weapon:08X} for {:.1}{}{}", a.placed[i].name, hit.dealt, if power { " (power attack)" } else { "" }, if blk { " (blocked)" } else if stg { " (staggered!)" } else { "" });
                             }
                         }
                     }
@@ -17855,12 +18136,27 @@ impl World {
         let activator_door = self.activator.and_then(|k| self.activators.get(k)).map(|t| t.0).filter(|&r| self.game.is_door(r));
         let activator_lock = activator_door.and_then(|r| self.hover_owner_lock(r).1);
         let activator_open = activator_door.is_some_and(|r| self.game.ref_open(r, false));
+        let body_id = self.corpse.and_then(|i| Some(self.actors.as_ref()?.borrow().placed[i].form_id));
+        let note = match (body_id.or(chest_id), door_id.or(activator_door)) {
+            (Some(r), _) => self.hover_note(r, true),
+            (None, Some(r)) => self.hover_note(r, false),
+            _ => None,
+        };
         let activator_xato = self.activator.and_then(|k| self.activators.get(k)).and_then(|t| self.game.activation_prompt(t.0));
         let bed_owned = bed_id.is_some_and(|id| self.hover_bed_owned(id));
         // The loose object the crosshair is on (an item: CROSS takes it), and where the
         // held one's grip is on the screen.
-        let item_prompt = self.item.filter(|_| self.holding.is_none()).map(|k| (self.loose.objs[k].item, self.loose.name(k).trim_matches('-').to_string()));
-        let item_figures = self.item.filter(|_| self.holding.is_none()).and_then(|k| self.game.item_facts(0x14, self.loose.objs[k].base)).map(|f| (f.weight, f.value));
+        let item_prompt = self.item.filter(|_| self.holding.is_none()).map(|k| {
+            let name = self.loose.name(k).trim_matches('-');
+            // More than one: how many (SetInfoForRef, "%s (%d)").
+            let n = self.game.lying(self.loose.objs[k].form_id).0;
+            (self.loose.objs[k].item, if n > 1 { format!("{name} ({n})") } else { name.to_string() })
+        });
+        // The value at the condition of the one lying there.
+        let item_figures = self.item.filter(|_| self.holding.is_none()).and_then(|k| {
+            let lot = self.game.lying(self.loose.objs[k].form_id).1;
+            self.game.item_facts_at(0x14, self.loose.objs[k].base, lot)
+        }).map(|f| (f.weight, f.value));
         let held_at = self.loose_phys.grip_point().filter(|_| self.holding.is_some()).and_then(|p| {
             let c = self.last_viewproj * p.extend(1.0);
             (c.w > 1.0).then(|| ((c.x / c.w * 0.5 + 0.5) * 960.0, (1.0 - (c.y / c.w * 0.5 + 0.5)) * 544.0))
@@ -17907,6 +18203,7 @@ impl World {
         if self.pipboy.open || self.rig.as_ref().is_some_and(|r| r.visible()) {
             self.map_marks();
         }
+        let loaded = self.ammo_type();
         let Some(ui) = self.ui.as_mut() else { return };
         if self.imod_fade[3] > 0.003 {
             ui.rect(0.0, 0.0, 960.0, 544.0, self.imod_fade);
@@ -17975,9 +18272,12 @@ impl World {
                 self.pipboy.general = self.game.general_page();
             }
             self.pipboy.notes = self.game.notes();
+            // The ammunition loaded is marked; what the gun in hand cannot fire and what is
+            // broken is dim (InventoryMenu::InitFunc @fnv 0x00782850).
+            let fires = &self.gun.def.ammo_ids;
             let rows = inv
                 .into_iter()
-                .map(|r| nvv_game::pipboy::InvRow { tab: r.tab, id: r.id, name: r.name, count: r.count, equipped: r.equipped, weight: r.weight, value: r.value, lot: r.lot, key: r.key })
+                .map(|r| nvv_game::pipboy::InvRow { usable: match r.tab { 4 => fires.contains(&r.id), 0 | 1 => r.lot.condition > 0.0, _ => true }, tab: r.tab, id: r.id, name: r.name, count: r.count, equipped: r.equipped || (r.tab == 4 && loaded == Some(r.id)), weight: r.weight, value: r.value, lot: r.lot, key: r.key })
                 .collect();
             let words = (self.game.said("sKeyring", "Keyring"), self.game.said("sBack", "Back"));
             self.pipboy.set_inventory(rows, &words.0, &words.1);
@@ -18407,54 +18707,41 @@ impl World {
         let _ = target;
         // No text on the player's death: the original shows none (the user, 2026-12-02).
         let _ = stimpaks;
-        // A lock's level in the game's words ("Locked (Average)").
-        let locked = |ui: &nvv_render::ui::Ui, level: u8| {
-            use fnv_game::lockpick::Level;
-            let key = if level >= 255 { "sLockLevelNameImpossible" } else {
-                match Level::of(level) {
-                    Level::VeryEasy => "sLockLevelNameVeryEasy",
-                    Level::Easy => "sLockLevelNameEasy",
-                    Level::Average => "sLockLevelNameAverage",
-                    Level::Hard => "sLockLevelNameHard",
-                    Level::VeryHard => "sLockLevelNameVeryHard",
-                    Level::RequiresKey => "sLockLevelNameImpossible",
-                }
-            };
-            format!("{} ({})", ui.string("sLocked"), ui.string(key))
-        };
         use nvv_game::hud::Prompt;
         let prompt = if let Some(name) = npc_name {
-            Some(Prompt { verb: ui.string(if npc_steal { "sSteal" } else { "sTargetTypeTalk" }).into(), name, figures: None, crime: npc_steal })
+            Some(Prompt { verb: ui.string(if npc_steal { "sSteal" } else { "sTargetTypeTalk" }).into(), name, figures: None, note: None, crime: npc_steal })
         } else if let Some((take, name)) = item_prompt {
             let crime = take && item_owned;
             let verb = if take { ui.string(if crime { "sSteal" } else { "sTargetTypeTake" }).to_string() } else { String::new() };
-            Some(Prompt { verb, name, figures: item_figures.filter(|_| take), crime })
+            Some(Prompt { verb, name, figures: item_figures.filter(|_| take), note: None, crime })
         } else if let Some(name) = corpse_name {
             let owned = chest_id.is_some() && chest_owned;
-            let verb = match chest_lock {
-                Some(level) => locked(ui, level as u8),
-                None => ui.string(if owned { "sSteal" } else if chest_id.is_some() { "sTargetTypeOpen" } else { "sSearch" }).to_string(),
-            };
-            Some(Prompt { verb, name, figures: None, crime: owned })
+            let verb = ui.string(if owned && chest_lock.is_none() { "sSteal" } else if chest_id.is_some() { "sTargetTypeOpen" } else { "sSearch" }).to_string();
+            Some(Prompt { verb, name, figures: None, note, crime: owned })
         } else if let Some(name) = self.terminal.and_then(|k| self.terminals.get(k)).map(|t| t.3.clone()) {
-            Some(Prompt { verb: ui.string("sTargetTypeActivate").into(), name, figures: None, crime: false })
+            Some(Prompt { verb: ui.string("sTargetTypeActivate").into(), name, figures: None, note: None, crime: false })
         } else if let Some((name, mine)) = self.activator.and_then(|k| self.activators.get(k)).map(|t| (t.3.clone(), self.mine_ids.contains(&t.0))) {
+            // A thing's own prompt stands alone, without its name (SetInfoForRef @fnv 0x00775a00).
+            let own = activator_xato.is_some() && !mine && activator_lock.is_none();
+            let name = if own { String::new() } else { name };
             let verb = match activator_xato.filter(|_| !mine) {
-                _ if activator_lock.is_some() => locked(ui, activator_lock.unwrap_or(0) as u8),
+                _ if activator_lock.is_some() => ui.string("sLocked").to_string(),
                 Some(p) => p,
-                None if activator_door.is_some() && !activator_open => ui.string("sTargetTypeOpenDoor").to_string(),
+                None if activator_door.is_some() && activator_open => ui.own("Close"),
+                None if activator_door.is_some() => ui.string("sTargetTypeOpenDoor").to_string(),
                 None => ui.string(if mine { "sDisarmMine" } else { "sTargetTypeActivate" }).into(),
             };
-            Some(Prompt { verb, name, figures: None, crime: false })
+            Some(Prompt { verb, name, figures: None, note, crime: false })
         } else if let Some((name, bed)) = self.seat.and_then(|k| self.seats.get(k)).map(|t| (t.5.clone(), self.seat_beds.contains(&t.0))) {
-            Some(Prompt { verb: ui.string(if bed { "sTargetTypeSleep" } else { "sTargetTypeSit" }).into(), name, figures: None, crime: bed && bed_owned })
+            Some(Prompt { verb: ui.string(if bed { "sTargetTypeSleep" } else { "sTargetTypeSit" }).into(), name, figures: None, note: None, crime: bed && bed_owned })
         } else if let Some(name) = door_name {
+            let own = door_xato.is_some();
             let verb = match door_lock {
-                Some(level) => locked(ui, level as u8),
+                Some(_) => ui.string("sLocked").to_string(),
                 None => door_xato.unwrap_or_else(|| ui.string("sTargetTypeOpenDoor").to_string()),
             };
-            let name = if name.is_empty() { ui.string("world").to_string() } else { name };
-            Some(Prompt { verb, name, figures: None, crime: door_owned && door_lock.is_some() })
+            let name = if own { String::new() } else if name.is_empty() { ui.string("world").to_string() } else { name };
+            Some(Prompt { verb, name, figures: None, note, crime: door_owned && door_lock.is_some() })
         } else {
             None
         };
@@ -19486,14 +19773,17 @@ impl World {
     /// Hostile actors and their guns (`actors/arms.txt`): the guns go in their hands.
     fn arm_hostiles(&mut self) {
         let arms = nvv_game::arms::Arms::load(Path::new(config::cooked_dir()));
+        self.holsters = nvv_game::carry::Holsters::load(Path::new(config::cooked_dir()));
+        crate::info!("Weapons put away: places on {} skeletons", self.holsters.0.len());
         let mut in_hand = 0;
         if let Some(a) = &self.actors {
             let mut a = a.borrow_mut();
             for i in 0..a.placed.len() {
                 if let Some(g) = arms.gun_of(a.placed[i].form_id) {
                     a.held.insert(i, g.model.clone());
-                    // Running with the weapon held (the weapon type's own run).
-                    if let Some(r) = &g.run_clip {
+                    // Running with the weapon held (the weapon type's own run); with the table
+                    // of holsters, only while it is out (`carry_frame`).
+                    if let Some(r) = g.run_clip.as_ref().filter(|_| self.holsters.0.is_empty()) {
                         a.placed[i].run = Some(r.clone());
                     }
                     in_hand += 1;
@@ -19534,6 +19824,7 @@ impl World {
                     if let Some(def) = self.npc_weapons.entry(id).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), id)) {
                         g.step_clips = STEP_CLIPS.map(|c| def.clips.get(c).cloned());
                         g.prefix.clone_from(&def.prefix);
+                        g.sights = sights_of(def, s.sight_usage);
                         if let Some(cd) = crate::gamecombat::data() {
                             self.combat.register_magazine(id, s, def, &cd.tuning);
                         }
@@ -19546,7 +19837,8 @@ impl World {
         let Some(def) = self.npc_weapons.entry(id).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), id)).as_ref() else { return false };
         // One built into a creature is a part of its body: there is nothing to hold.
         let built_in = self.combat.stances.embedded.get(&id).cloned();
-        let Some(model) = def.model.clone().or_else(|| built_in.as_ref().map(|_| String::new())) else { return false };
+        let bare = id == nvv_game::weapon::FISTS_ID;
+        let Some(model) = def.model.clone().or_else(|| (built_in.is_some() || bare).then(String::new)) else { return false };
         let attack = if let Some(reach) = def.melee {
             Some(Attack::Melee { reach: (reach * cd.rules.combat_distance + 24.0).max(55.0) })
         } else if def.thrown {
@@ -19566,6 +19858,14 @@ impl World {
             let duration = def.clips.get("tp_attack").and_then(|name| self.actors.as_ref()?.borrow_mut().preload_clip(name));
             let fallback = def.delay.max(contact.unwrap_or(0.0) + 0.2).max(0.55);
             self.combat.arms.attacks.insert(id, TimedAttack::new(kind, contact, duration.unwrap_or(fallback)));
+            // Its power attack; its moment is the first person clip's (the same swing).
+            if let (Some(_), Some(name)) = (def.melee, def.clips.get("tp_attackpower")) {
+                let seconds = |k: &str| def.clips.get(k).and_then(|s| s.parse::<f32>().ok()).filter(|t| t.is_finite());
+                if let Some(length) = self.actors.as_ref().and_then(|a| a.borrow_mut().preload_clip(name)) {
+                    let contact = seconds("tp_attackpower_hit").or_else(|| seconds("fp_attackpower_hit"));
+                    self.combat.arms.power.insert(id, (name.clone(), TimedAttack::new(kind, contact, length)));
+                }
+            }
         }
         self.combat.register_magazine(id, stats, def, &cd.tuning);
         self.combat.arms.guns.insert(id, NpcGun {
@@ -19583,6 +19883,7 @@ impl World {
             block_clip: clip("tp_block"),
             aim_up_clip: clip("tp_aimup"),
             aim_down_clip: clip("tp_aimdown"),
+            sights: sights_of(def, stats.sight_usage),
             paced: true,
             automatic: stats.automatic,
             fire_rate: stats.fire_rate,
@@ -20051,7 +20352,12 @@ impl World {
         }
         let mut g = nvv_game::weapon::Gun::new(def);
         g.reserve = self.items.ammo.remove(&g.def.ammo).unwrap_or(0);
-        g.mag = self.mags.get(&id).copied().unwrap_or(0).min(g.def.clip);
+        // Out of the inventory a gun is full, as far as its rounds go: `sync_ammo` fills it
+        // from the game's inventory (PlayerCharacter::ReloadWeapon @fnv 0x0095d850 with no
+        // clip; loaded round by round, ReloadLoop @fnv 0x0095d450 mode 0 `bFromInventory`:
+        // fallout/ai/playercharacter.cpp). One that recharges keeps its charge.
+        let kept = self.mags.get(&id).copied();
+        g.mag = if self.game.running() && !g.def.ammo_ids.is_empty() { 0 } else { kept.unwrap_or(0).min(g.def.clip) };
         let model = g.def.model.clone();
         let t_model = crate::now_us();
         if self.hands.is_none() {
@@ -20154,8 +20460,8 @@ impl World {
         self.draw_clips_for = None;
         self.gun_synced_for = None;
         self.sync_gun_if_needed();
-        if self.gun.regen_rate > 0.0 && !self.mags.contains_key(&id) {
-            self.gun.mag = self.gun.def.clip;
+        if self.gun.regen_rate > 0.0 {
+            self.gun.mag = kept.unwrap_or(u32::MAX).min(self.gun.def.clip);
         }
         self.hud_check = 0.0;
     }
@@ -20504,6 +20810,17 @@ impl World {
                     self.equip(id);
                 }
             }
+            // Ammunition the gun in hand can fire is loaded; any other does nothing
+            // (InventoryMenu::DoClick @fnv 0x00780140, PlayerCharacter::CanEquipOrUseObject
+            // @fnv 0x00967b70).
+            Action::Item(id) if self.pipboy.page() == (nvv_game::pipboy::Tab::Items, 4) => {
+                if self.gun.def.ammo_ids.contains(&id) {
+                    if self.ammo_type() != Some(id) && !self.gun.reloading() {
+                        self.load_ammo(id, true);
+                    }
+                    self.sound.player("menu_ok", 1, 0.6);
+                }
+            }
             Action::Item(id) => {
                 let was_active = id == self.gun.def.id;
                 // Another copy than the one worn or held: that copy.
@@ -20568,7 +20885,6 @@ impl World {
         if self.actors.is_none() {
             return;
         }
-        let feet = self.body.pos;
         if !cower.is_empty() {
             let list: Vec<(u32, String)> = {
                 let a = self.actors.as_ref().unwrap().borrow();
@@ -20587,6 +20903,11 @@ impl World {
         self.detect_in -= self.last_dt;
         if !self.game.running() {
             return;
+        }
+        if let Some(s) = self.settled.take() {
+            self.flee_checks = s.checks;
+            self.detect_log.extend(s.log);
+            self.take_up_fights(s.found);
         }
         let hit = !self.hits_to_react.is_empty();
         let stale = self.seconds - self.detect_measured_at > DETECT_KEPT;
@@ -20618,7 +20939,11 @@ impl World {
             self.combat.detect.extend(self.detect_bands.iter().copied());
             self.combat.detect_live = true;
         }
-        if !(finished || hit) {
+        // One left over: no step of the rules took it (a menu, a pause).
+        let left = self.settle_due.take();
+        if let Some(s) = left {
+            self.flee_checks = s.checks;
+        } else if !(finished || hit) {
             return;
         }
         if finished {
@@ -20634,7 +20959,27 @@ impl World {
                 }
             }
         }
+        if !hit && finished && self.rules_aside.is_some() {
+            self.hits_to_react = hits;
+            self.settle_due = Some(Box::new(crate::rulesaside::Settle {
+                people: self.detect_people.clone(),
+                checks: std::mem::take(&mut self.flee_checks),
+                log: Vec::new(),
+                found: Vec::new(),
+            }));
+            return;
+        }
         let fighting = self.game.detection_settle(&self.detect_people, &hits, &mut self.flee_checks, &mut self.detect_log);
+        hits.clear();
+        self.hits_to_react = hits;
+        self.take_up_fights(fighting);
+    }
+
+    /// Who fights whom after a detection round was settled: the player's fights, flights
+    /// and searches as the rules have them now, and who joins (`fighting`: the actor, its
+    /// foe, whether it flees).
+    fn take_up_fights(&mut self, fighting: Vec<(u32, u32, bool)>) {
+        let feet = self.body.pos;
         // The engine clears a flight on calm, death and script cancellation.
         if let Some(g) = self.game.game_mut() {
             let flights = &g.awareness.tactics.flights;
@@ -20648,13 +20993,12 @@ impl World {
                     self.flee_checks.remove(&r);
                 },
             );
+            self.combat.sync_searches(|r| g.awareness.state(fnv_sim::FormId(r)) == fnv_game::awareness::State::Lost);
             self.combat.sync_flights(
                 |r| flights.contains_key(&fnv_sim::FormId(r)),
                 |r| self.ai_index.get(&r).copied(),
             );
         }
-        hits.clear();
-        self.hits_to_react = hits;
         for l in self.detect_log.drain(..) {
             crate::info!("{l}");
         }
@@ -20758,8 +21102,14 @@ impl World {
                     })
                 })
                 .collect();
+            // Who is in a fight or would attack first, then the nearest: in a crowd the
+            // enemies past the nearest DETECT_MAX never saw anyone.
+            if v.len() > DETECT_MAX {
+                let armed = |s: &crate::gamecombat::Seen| self.combat.fighting(s.id) || !self.combat.peaceful.contains(&s.id);
+                v.sort_by(|x, y| armed(&y.1).cmp(&armed(&x.1)).then(x.0.total_cmp(&y.0)));
+                v.truncate(DETECT_MAX);
+            }
             v.sort_by(|x, y| x.0.total_cmp(&y.0));
-            v.truncate(DETECT_MAX);
             v.into_iter().map(|(_, s)| s).collect()
         };
         self.detect_people.extend(people);
@@ -20893,8 +21243,15 @@ impl World {
                 Some(built_in) => built_in,
                 None => throw.or_else(|| held.filter(|&id| !self.combat.stances.embedded.contains_key(&id) && self.register_npc_weapon(id))),
             };
+            // A person with nothing usable fights with their fists, up and swinging [an NPC
+            // fights with the WEAP Fists: NVForever docs/design/combat-ai.md §2]. Before,
+            // they hit while standing idle: people have none of the creatures' own attacks.
+            let gun = gun.or_else(|| (self.is_person(i) && self.register_npc_weapon(nvv_game::weapon::FISTS_ID)).then_some(nvv_game::weapon::FISTS_ID));
             // Its shots' spread cone with that gun (traced, `Combat::cones`).
-            match gun.and_then(|w| self.game.npc_cone(r, w)) {
+            if let Some(c) = gun.and_then(|w| self.game.npc_cone(r, w, true)) {
+                self.combat.aimed_cones.insert(r, c);
+            }
+            match gun.and_then(|w| self.game.npc_cone(r, w, false)) {
                 Some(c) => {
                     if self.combat.cones.insert(r, c).is_none_or(|o| (o - c).abs() > 0.01) {
                         crate::info!("NPCs: {name} shoots within {c:.1} degrees");
@@ -23536,20 +23893,18 @@ fn vats_part_point(part: &nvv_game::vats::Part, bones: &[Mat4]) -> Option<Vec3> 
     bones.get(index).map(|m| m.w_axis.truncate())
 }
 
-/// Actor `i`'s hit reaction to a hit at `part` that did not kill it, by NVForever's stagger
-/// rule (`GameLayer::staggers`; `deaths.rs`), or the torso's when the hit broke its block:
-/// its clip plays whole, what it did broken off (`Combat::flinches`).
+/// Actor `i`'s hit reaction to a hit at `part` that did not kill it (`GameLayer::staggers`;
+/// `roll`: 0 to 1), or the torso's when the hit broke its block: its clip plays whole, what
+/// it did broken off (`Combat::flinches`).
 #[allow(clippy::too_many_arguments)]
-fn stagger_hit(game: &mut crate::gamelayer::GameLayer, idles: &crate::gameidles::IdleDriver, combat: &mut nvv_game::combat::Combat, ends: &mut HashMap<u32, f32>, now: f32, a: &nvv_render::actors::ActorSet, i: usize, part: &str, crippled_now: bool, guard_broken: bool, why: &str) {
+fn stagger_hit(game: &mut crate::gamelayer::GameLayer, idles: &crate::gameidles::IdleDriver, combat: &mut nvv_game::combat::Combat, roll: f32, a: &nvv_render::actors::ActorSet, i: usize, part: &str, crippled_now: bool, guard_broken: bool, why: &str) {
     if a.states[i].dead || a.states[i].fall > 0.0 {
         return;
     }
     let r = a.placed[i].form_id;
-    let since = ends.get(&r).map(|end| now - end);
-    let k = if guard_broken { Some(0) } else { game.staggers(r, part, crippled_now, since) };
+    let k = if guard_broken { Some(0) } else { game.staggers(r, part, crippled_now, roll) };
     if let Some((clip, len)) = k.and_then(|k| idles.flinch_clip(&a.placed[i].skeleton, k)) {
         crate::info!("Hit reaction: {} staggers for {len:.1} s ({why})", a.placed[i].name);
-        ends.insert(r, now + len);
         combat.flinches.insert(i, (clip, 0.0, len));
         combat.npc_blocking.remove(&r);
     }

@@ -38,6 +38,7 @@ mod spawns;
 mod faces;
 mod footsteps;
 mod gore;
+mod holsters;
 mod idles;
 mod loot;
 mod marks;
@@ -1561,6 +1562,7 @@ fn main() {
     let ambient_only = args.iter().position(|a| a == "--ambient").map(|i| args.remove(i)).is_some();
     let lockpick_only = args.iter().position(|a| a == "--lockpick").map(|i| args.remove(i)).is_some();
     let spawns_only = args.iter().position(|a| a == "--spawns").map(|i| args.remove(i)).is_some();
+    let holsters_only = args.iter().position(|a| a == "--holsters").map(|i| args.remove(i)).is_some();
     let gore_only = args.iter().position(|a| a == "--gore").map(|i| args.remove(i)).is_some();
     let marks_only = args.iter().position(|a| a == "--marks").map(|i| args.remove(i)).is_some();
     let destruct_only = args.iter().position(|a| a == "--destruct").map(|i| args.remove(i)).is_some();
@@ -1592,6 +1594,11 @@ fn main() {
     let nif_schema = fnv_nif::schema::Schema::load_dir(Path::new(&args[2])).expect("NIF schema");
     let out_dir = PathBuf::from(&args[3]);
     let names: Vec<&str> = args[4..].iter().map(|s| s.as_str()).collect();
+    if holsters_only {
+        let mut out = Out::new(out_dir, nvv_cook::Vfs::open(&data, &names), nif_schema);
+        println!("{}", holsters::cook(&mut out).expect("holsters"));
+        return;
+    }
     if creature_attacks_only {
         let mut out = Out::new(out_dir, nvv_cook::Vfs::open(&data, &names), nif_schema);
         let (rigs, clips) = creature_attacks::cook(&mut out).expect("creature attack clips");
@@ -1599,6 +1606,7 @@ fn main() {
         let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
         let lo = LoadOrder::new(&plugins).expect("load order");
         println!("{}", stances::cook(&lo, &schema, &mut out).expect("creature weapon stances"));
+        println!("{}", holsters::cook(&mut out).expect("holsters"));
         return;
     }
     let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();

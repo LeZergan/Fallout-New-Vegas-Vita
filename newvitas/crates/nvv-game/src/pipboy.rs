@@ -456,12 +456,14 @@ pub struct InvRow {
     pub lot: crate::barter::Lot,
     /// A key: listed under the MISC page's Keyring.
     pub key: bool,
+    /// Not so: drawn dim (a broken weapon, ammunition the gun in hand cannot fire).
+    pub usable: bool,
 }
 
 impl InvRow {
     /// A row that is no item: the Keyring's (opens it), "Back" (closes it).
     fn folder(name: &str, count: i32) -> InvRow {
-        InvRow { tab: 3, id: 0, name: name.into(), count, equipped: false, weight: 0.0, value: 0, lot: Default::default(), key: false }
+        InvRow { tab: 3, id: 0, name: name.into(), count, equipped: false, weight: 0.0, value: 0, lot: Default::default(), key: false, usable: true }
     }
 }
 
@@ -1278,7 +1280,7 @@ impl PipBoy {
                 } else {
                     // "Name (count)", a filled square before what is worn or held
                     // [NVForever pipboy.md §5].
-                    let rows: Vec<(String, bool)> = items.iter().map(|r| (if r.count > 1 { format!("{} ({})", r.name, r.count) } else { r.name.clone() }, r.equipped)).collect();
+                    let rows: Vec<(String, bool, bool)> = items.iter().map(|r| (if r.count > 1 { format!("{} ({})", r.name, r.count) } else { r.name.clone() }, r.equipped, r.usable)).collect();
                     let sel = self.sel.min(items.len() - 1);
                     let it = items[sel];
                     let (it_id, it_tab) = (it.id, it.tab);
@@ -1500,11 +1502,11 @@ impl PipBoy {
 
     /// The ITEMS list: the names (cut to the list's width), the filled square of what is
     /// worn or held, the selected row boxed; touchable.
-    fn item_list(&mut self, ui: &mut Ui, rows: &[(String, bool)]) {
+    fn item_list(&mut self, ui: &mut Ui, rows: &[(String, bool, bool)]) {
         let sel = self.sel.min(rows.len().saturating_sub(1));
         let start = if sel >= ROWS { sel + 1 - ROWS } else { 0 };
         let room = 440.0;
-        for (k, (name, worn)) in rows.iter().enumerate().skip(start).take(ROWS) {
+        for (k, (name, worn, usable)) in rows.iter().enumerate().skip(start).take(ROWS) {
             let y = LIST_TOP + (k - start) as f32 * ROW_H;
             if k == sel {
                 highlight(ui, 60.0, y - 4.0, 485.0, ROW_H - 4.0);
@@ -1513,7 +1515,8 @@ impl PipBoy {
                 ui.rect(68.0, y + 14.0, 18.0, 18.0, AMBER);
             }
             let (shown, s) = fitted_name(ui, name, room, self.list_size());
-            ui.text(3, 95.0, y + 5.0 + (BODY - s) * 12.0, s, AMBER, Align::Left, &shown);
+            let ink = if *usable { AMBER } else { [AMBER[0], AMBER[1], AMBER[2], AMBER[3] * 127.0 / 255.0] };
+            ui.text(3, 95.0, y + 5.0 + (BODY - s) * 12.0, s, ink, Align::Left, &shown);
             self.hits.push(([60.0, y - 4.0, 845.0, ROW_H], Hit::Row(k)));
         }
         scroll_arrows(ui, start, rows.len());
@@ -2700,7 +2703,7 @@ mod tests {
         p.open = true;
         p.set_tab(Tab::Items);
         p.set_sub(3);
-        let row = |id: u32, key: bool| InvRow { tab: 3, id, name: "x".into(), count: 1, equipped: false, weight: 0.0, value: 0, lot: Default::default(), key };
+        let row = |id: u32, key: bool| InvRow { tab: 3, id, name: "x".into(), count: 1, equipped: false, weight: 0.0, value: 0, lot: Default::default(), key, usable: true };
         let ids = |p: &PipBoy| p.inv_rows().iter().map(|r| r.id).collect::<Vec<_>>();
         p.set_inventory(vec![row(0x10, false), row(0x20, true), row(0x30, true)], "Ring", "Back");
         assert_eq!(ids(&p), [0, 0x10]);
@@ -2720,7 +2723,7 @@ mod tests {
         let mut p = pip();
         p.open = true;
         p.set_tab(Tab::Items);
-        let row = |tab: usize, id: u32| InvRow { tab, id, name: "x".into(), count: 1, equipped: false, weight: 1.0, value: 1, lot: Default::default(), key: false };
+        let row = |tab: usize, id: u32| InvRow { tab, id, name: "x".into(), count: 1, equipped: false, weight: 1.0, value: 1, lot: Default::default(), key: false, usable: true };
         p.inv = vec![row(0, 0x10), row(2, 0x20)];
         assert_eq!(p.input(Buttons { square: true, ..Default::default() }), Action::Repair(0x10), "a weapon");
         p.set_sub(2);
@@ -2796,7 +2799,7 @@ mod tests {
         let mut p = pip();
         p.open = true;
         p.set_tab(Tab::Items);
-        let row = |tab: usize, id: u32| InvRow { tab, id, name: "Item".into(), count: 1, equipped: false, weight: 1.0, value: 1, lot: Default::default(), key: false };
+        let row = |tab: usize, id: u32| InvRow { tab, id, name: "Item".into(), count: 1, equipped: false, weight: 1.0, value: 1, lot: Default::default(), key: false, usable: true };
         p.inv = vec![row(0, 0x10), row(3, 0x30)];
         assert_eq!(p.input(Buttons { drop_item: true, ..Default::default() }), Action::Drop(0x10));
         assert_eq!(p.input(Buttons { hotkey_bind: true, ..Default::default() }), Action::BindHotkey(0x10));
