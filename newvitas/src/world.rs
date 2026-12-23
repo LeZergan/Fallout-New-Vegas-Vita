@@ -10104,7 +10104,8 @@ impl World {
                     }
                     Some(Some(t)) => {
                         self.ime = None;
-                        let t: String = t.trim().chars().take(*limit).collect();
+                        // Only what the game's fonts have (the keyboard has signs they lack).
+                        let t: String = t.trim().chars().filter(|c| nvv_cooked::text::single_byte(*c).is_some()).take(*limit).collect();
                         if !t.is_empty() {
                             *text = t;
                             typed = true;
@@ -10112,7 +10113,7 @@ impl World {
                             // it so the player sees it, DONE (or R to type again) next.
                             let name = self.game.set_player_name(text);
                             crate::info!("Character creation: the Vita's keyboard typed {}", name.clone().unwrap_or_default());
-                            c.notice = Some(format!("Your name is now {}", name.unwrap_or_default()));
+                            c.notice = Some(format!("{} {}", self.phrase("Your name is now"), name.unwrap_or_default()));
                             self.sound.player("menu_ok", 1, 0.6);
                         }
                     }
@@ -10122,8 +10123,9 @@ impl World {
                 // A scripted test types with New Vitas's keys: the Vita's would wait for a person.
                 self.ime_offered = true;
                 // An empty box to type in while the name is still the game's default.
+                let title = self.phrase("What is your name?");
                 let start = if text.as_str() == fnv_game::chargen::DEFAULT_NAME { "" } else { text.as_str() };
-                self.ime = crate::ime::Ime::open("What is your name?", start, *limit);
+                self.ime = crate::ime::Ime::open(&title, start, *limit);
                 if self.ime.is_some() {
                     self.chargen = Some(c);
                     return 0;

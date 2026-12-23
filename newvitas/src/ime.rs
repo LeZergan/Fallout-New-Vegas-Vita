@@ -71,6 +71,8 @@ mod ffi {
     pub const SDK_VERSION: u32 = 0x0357_0011;
     pub const MAGIC: u32 = 0xC0D1_A109;
     pub const LANGUAGE_ENGLISH: u64 = 0x4;
+    pub const LANGUAGE_RUSSIAN: u64 = 0x400;
+    pub const TYPE_DEFAULT: u32 = 0;
     pub const TYPE_BASIC_LATIN: u32 = 1;
     pub const OPTION_NO_ASSISTANCE: u32 = 0x4;
     pub const MODE_WITH_CANCEL: u32 = 1;
@@ -106,14 +108,17 @@ impl Ime {
         }
         let max = max.clamp(1, MAX);
         let title = utf16(title, 127);
+        // A Russian copy's names are typed in its own letters, as on the PC, whatever
+        // languages the console has set (forced); the game's fonts have them.
+        let cyrillic = nvv_cooked::text::cyrillic();
         let mut initial = utf16(initial, max);
         let mut buffer = utf16("", max);
         let mut param = Box::new(ffi::ImeDialogParam {
             sdk_version: ffi::SDK_VERSION,
             input_method: 0,
-            supported_languages: ffi::LANGUAGE_ENGLISH,
-            languages_forced: 0,
-            ty: ffi::TYPE_BASIC_LATIN,
+            supported_languages: if cyrillic { ffi::LANGUAGE_ENGLISH | ffi::LANGUAGE_RUSSIAN } else { ffi::LANGUAGE_ENGLISH },
+            languages_forced: cyrillic as i32,
+            ty: if cyrillic { ffi::TYPE_DEFAULT } else { ffi::TYPE_BASIC_LATIN },
             option: ffi::OPTION_NO_ASSISTANCE,
             filter: core::ptr::null_mut(),
             dialog_mode: ffi::MODE_WITH_CANCEL,

@@ -224,7 +224,7 @@ pub fn setting(english: &str) -> Option<&'static str> {
 
 /// New Vitas's own words that no setting of the game holds (its extra options, hints and
 /// notices), in Russian: the copy's language is known from its settings (`Ui::own`).
-pub const RUSSIAN: [(&str, &str); 171] = [
+pub const RUSSIAN: [(&str, &str); 173] = [
     ("You cannot wait here.", "Здесь нельзя ждать."),
     ("You cannot wait while swimming.", "Нельзя ждать в воде."),
     ("You cannot wait while falling.", "Нельзя ждать во время падения."),
@@ -255,6 +255,8 @@ pub const RUSSIAN: [(&str, &str); 171] = [
     ("Turn", "Поворот"),
     ("Drag the pin / left stick", "Заколка: палец или левый стик"),
     ("The Vita's keyboard", "Клавиатура Vita"),
+    ("What is your name?", "Как вас зовут?"),
+    ("Your name is now", "Ваше имя:"),
     ("Done", "Готово"),
     ("You are over-encumbered and cannot jump.", "Вы перегружены и не можете прыгать."),
     ("Cannot drop that.", "Это нельзя выбросить."),
