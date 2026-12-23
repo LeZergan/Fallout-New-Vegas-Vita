@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Builds out/newvitas.vpk with cargo and the VitaSDK alone (no WSL, no cargo-vita).
+"""Builds out/newvitas.vpk with cargo and the VitaSDK alone (no WSL, no cargo-vita); a build with
+`--features` (test scripts) is out/newvitas-lab.vpk, never the release's name.
 
 Usage: python tools/build_vpk.py [--sdk <VitaSDK folder>] [--vitagl <folder of libvitaGL.a>]
        [--thin] [--jobs N] [--cargo-prefix "<words>"]
 
-The same steps as build-vpk.sh: the ELF, kept unstripped in out/ for crash dumps, then
+The ELF, kept unstripped in out/ for crash dumps, then
 strip, vita-elf-create, vita-make-fself, vita-mksfoex and vita-pack-vpk. `--thin` links with
 thin LTO (minutes faster, for trying things out). The SDK is $VITASDK unless named.
 """
@@ -77,7 +78,7 @@ def main() -> int:
     built = next((p for p in (target / "newvitas.elf", target / "newvitas") if p.exists()), None)
     if built is None:
         sys.exit(f"no newvitas.elf in {target}")
-    whole, elf, velf, eboot, sfo, vpk = (out / n for n in ("newvitas.unstripped.elf", "newvitas.elf", "newvitas.velf", "eboot.bin", "param.sfo", "newvitas.vpk"))
+    whole, elf, velf, eboot, sfo, vpk = (out / n for n in ("newvitas.unstripped.elf", "newvitas.elf", "newvitas.velf", "eboot.bin", "param.sfo", "newvitas-lab.vpk" if a.features else "newvitas.vpk"))
     shutil.copy2(built, whole)
     run(tool("arm-vita-eabi-strip"), "-g", whole, "-o", elf)
     run(tool("vita-elf-create"), elf, velf)
@@ -88,6 +89,9 @@ def main() -> int:
     static = here / "static"
     for f in sorted(p for p in static.rglob("*") if p.is_file()):
         name = f.relative_to(static)
+        # A trophy pack is made from the game's own text: for one's own use only.
+        if name.parts[:2] == ("sce_sys", "trophy") and not a.local_art:
+            continue
         if name.parts[0] == "sce_sys" and f.suffix == ".png" and not a.local_art:
             # Only the package's own drawings, not pictures somebody put there.
             f = here / "art" / name.relative_to("sce_sys")

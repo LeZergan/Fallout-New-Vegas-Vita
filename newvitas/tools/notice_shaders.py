@@ -21,7 +21,7 @@ SHADERS = [
 DATA = [
     (40, "New Vitas has no game data"),
     (26, ""),
-    (26, "The folder ux0:data/newvitas/cooked is missing or not complete."),
+    (26, "The folder ux0:data/newvitas/cooked is missing, damaged or not complete."),
     (26, "It is made on a PC from your own copy of Fallout: New Vegas."),
     (26, ""),
     (26, "1. Run nvv-cooker on the PC (README, Install)."),

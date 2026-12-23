@@ -328,8 +328,10 @@ fn main() {
             stats.add(interval, last_cpu);
         }
         // A late frame: name its parts (at most 30 a stats window, so a slow stretch does not
-        // flood the log writer).
-        if interval > 34_000 && frame > 2 && spikes_named < 30 {
+        // flood the log writer). A player's build names a few of the long ones only: the
+        // naming itself takes time in a frame that is late already.
+        const NAMED: (u64, u32) = if cfg!(feature = "devscript") { (34_000, 30) } else { (50_000, 3) };
+        if interval > NAMED.0 && frame > 2 && spikes_named < NAMED.1 {
             if let Some(w) = world.as_ref() {
                 #[cfg(feature = "devscript")]
                 let run = {
@@ -370,6 +372,8 @@ fn main() {
         if let Some(w) = world.take_if(|w| w.begins_again()) {
             world = begin_again(w);
             if world.is_none() {
+                // The card taken out, or the data gone from it: said, not just closed.
+                gfx::notice_no_data();
                 break;
             }
             mem::report("again", arena_size, gfx.ram_pool, gfx.vram_pool);
@@ -377,6 +381,10 @@ fn main() {
             continue;
         }
         let quit = world.as_ref().is_some_and(|w| w.quit_requested());
+        if !quit && world.as_ref().is_some_and(|w| w.cannot_begin()) {
+            gfx::notice_no_data();
+            break;
+        }
         // A relaunch already drained the pending write. Saving here would
         // overwrite the autosave when loading a different slot on PC.
         if quit {
@@ -486,7 +494,7 @@ fn main() {
         frame = frame.wrapping_add(1);
     }
 
-    info!("START pressed: shutting down");
+    info!("Shutting down");
     drop(motion);
     mem::report("exit", arena_size, gfx.ram_pool, gfx.vram_pool);
     drop(arena);

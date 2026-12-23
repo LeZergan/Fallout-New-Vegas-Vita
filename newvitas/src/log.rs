@@ -48,6 +48,10 @@ static WRITER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static FILE: Mutex<Option<File>> = Mutex::new(None);
 /// Lines written at once (booting) rather than queued.
 static SYNC: AtomicBool = AtomicBool::new(true);
+/// Bytes logged this run; past [`MOST`] only warnings and errors go on into the file (hours of
+/// play filled megabytes of the card).
+static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MOST: usize = if cfg!(feature = "devscript") { 64 << 20 } else { 4 << 20 };
 static STAGE: Mutex<(&'static str, u64)> = Mutex::new(("start", 0));
 
 pub fn init(dir: &str, path: &str) {
@@ -113,8 +117,12 @@ fn heap_mib() -> f32 {
 }
 
 pub fn write(tag: Tag, msg: std::fmt::Arguments<'_>) {
+    if WRITTEN.load(Ordering::Relaxed) > MOST && !matches!(tag, Tag::Warn | Tag::Error) {
+        return;
+    }
     let seconds = crate::now_us() as f64 / 1e6;
     let line = format!("{seconds:9.3} {} {msg}\n", tag.text());
+    WRITTEN.fetch_add(line.len(), Ordering::Relaxed);
     if SYNC.load(Ordering::Relaxed) {
         platform_print(&line);
         if let Some(f) = FILE.lock().unwrap().as_mut() {
