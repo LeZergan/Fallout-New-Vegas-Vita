@@ -15,6 +15,27 @@ pub struct PlacedCatalog {
     /// Their emitters, whose frames go round.
     pub models: Vec<Vec<Emitter>>,
     pub places: Vec<PlacedSystems>,
+    /// The glow cards of placed objects' models: flat shapes that face the camera (lamps,
+    /// sconces, torches), each model's.
+    #[serde(default)]
+    pub cards: Vec<Vec<Card>>,
+    /// Where they stand (`model`: an index into `cards`).
+    #[serde(default)]
+    pub card_places: Vec<PlacedSystems>,
+}
+
+/// A flat shape facing the camera, in its model's space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Card {
+    pub at: [f32; 3],
+    /// Width and height.
+    pub size: [f32; 2],
+    pub uv: [f32; 4],
+    /// Its file in [`TEXTURES`].
+    pub texture: String,
+    pub blend: [u8; 2],
+    pub color: [f32; 4],
+    pub lit: bool,
 }
 
 /// One reference with particle systems.

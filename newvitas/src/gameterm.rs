@@ -20,9 +20,21 @@ pub struct TermSession {
     pub result: String,
     pub note: Option<(String, String)>,
     pub sel: usize,
+    /// The first item shown of a list longer than the screen, and the note's page.
+    pub first: usize,
+    pub page: usize,
     /// The hacking game while the terminal is locked (`fnv_game::hacking`), and how long
     /// it has shown "granted" before the menu comes up.
     pub hack: Option<HackSession>,
+}
+
+impl TermSession {
+    /// Back to the menu before (out of the first: closed).
+    pub fn back(&mut self) {
+        self.stack.pop();
+        (self.sel, self.first) = (0, 0);
+        self.result.clear();
+    }
 }
 
 /// One game of hacking: NVForever's puzzle (its rules: the dump, the words, likeness,
@@ -81,10 +93,15 @@ fn dictionary() -> Option<&'static fnv_game::hacking::Dictionary> {
 }
 
 /// What the terminal screen shows now.
+/// The item a sub menu ends with ("> Back", ComputersMenu::DisplayTerminal @fnv 0x007586e0).
+pub const BACK: usize = usize::MAX;
+
 pub struct TermView {
     pub title: String,
     pub text: String,
-    /// (item index, label).
+    /// The number in the header's server line, from 1.
+    pub server: u32,
+    /// (item index, label); [`BACK`] leads to the menu before.
     pub items: Vec<(usize, String)>,
 }
 
@@ -517,6 +534,12 @@ impl GameLayer {
         g.world.is_enabled(id).ok()
     }
 
+    /// Whether actor `r` is a fixture that never moves nor turns (`Game::is_fixture`).
+    pub fn fixture(&self, r: u32) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        g.is_fixture(FormId(r))
+    }
+
     /// [`Self::ref_enabled`], None for a reference the game does not hold.
     pub fn ref_state(&self, r: u32) -> Option<bool> {
         let GameLayer::Running(g, ..) = self else { return None };
@@ -536,15 +559,28 @@ impl GameLayer {
         let base = g.world.get(reference).map(|s| s.base).map_err(|e| e.to_string())?;
         let sci = terminal::science(g);
         match terminal::opening(g, reference, base, sci) {
-            Some(Opening::Menu) => Ok(TermSession { reference: r, name: name.to_string(), stack: vec![base], result: String::new(), note: None, sel: 0, hack: None }),
+            Some(Opening::Menu) => Ok(TermSession { reference: r, name: name.to_string(), stack: vec![base], result: String::new(), note: None, sel: 0, first: 0, page: 0, hack: None }),
             Some(Opening::Hack { difficulty, words }) => {
                 let dict = dictionary().ok_or_else(|| "Locked: no word list (ui/falloutdict.txt)".to_string())?;
                 let mut rng = Xor((crate::now_us() as u64 ^ 0x9E37_79B9_7F4A_7C15) | 1);
                 let mut puzzle = fnv_game::hacking::Puzzle::new(dict, difficulty, words, &mut rng).ok_or_else(|| format!("Locked ({}): no words to make the puzzle", difficulty.name()))?;
                 puzzle.rules = fnv_game::hacking::HackRules::from_tweaks(&g.tweaks);
+                {
+                    use crate::gamewords::word;
+                    use fnv_game::hacking::words;
+                    let line = |parts: &[(&str, &str)]| parts.iter().map(|(k, e)| word(g, k, e).trim().to_string()).collect::<Vec<_>>().join(" ");
+                    puzzle.own = vec![
+                        (words::GRANTED, line(&[("sHackingGranted", "Exact match!")])),
+                        (words::WAIT, line(&[("sHackingAccessing1", "Please wait"), ("sHackingAccessing2", "while system"), ("sHackingAccessing3", "is accessed.")])),
+                        (words::DENIED, line(&[("sHackingDenied", "Entry denied")])),
+                        (words::LIKENESS, format!("{{n}}/{{len}} {}.", line(&[("sHackingCorrect", "correct")]).trim_end_matches('.'))),
+                        (words::REPLENISHED, line(&[("sHackingToleranceReset1", "Allowance"), ("sHackingToleranceReset2", "replenished.")])),
+                        (words::DUD_REMOVED, line(&[("sHackingDudRemoved", "Dud removed.")])),
+                    ];
+                }
                 let cursor = puzzle.words.first().map_or(0, |w| w.start);
                 crate::info!("Terminal: hacking {} ({} words of {} letters)", difficulty.name(), puzzle.words.len(), puzzle.password().len());
-                Ok(TermSession { reference: r, name: name.to_string(), stack: vec![base], result: String::new(), note: None, sel: 0, hack: Some(HackSession { puzzle, cursor, granted_for: None, rng }) })
+                Ok(TermSession { reference: r, name: name.to_string(), stack: vec![base], result: String::new(), note: None, sel: 0, first: 0, page: 0, hack: Some(HackSession { puzzle, cursor, granted_for: None, rng }) })
             }
             Some(Opening::Refused(fnv_game::hacking::Refusal::Science { needed })) => Err(format!("{{This terminal needs %s at %d.|{}|{needed:.0}}}", fnv_game::chargen::skill_name(g, SCIENCE))),
             Some(Opening::Refused(fnv_game::hacking::Refusal::RequiresKey)) => Err("Requires a key".to_string()),
@@ -577,34 +613,43 @@ impl GameLayer {
 
     /// The screen of the session's menu on top.
     pub fn term_view(&mut self, s: &TermSession) -> TermView {
-        let GameLayer::Running(g, ..) = self else { return TermView { title: String::new(), text: String::new(), items: Vec::new() } };
-        let Some(&base) = s.stack.last() else { return TermView { title: String::new(), text: String::new(), items: Vec::new() } };
+        let GameLayer::Running(g, ..) = self else { return TermView { title: String::new(), text: String::new(), server: 1, items: Vec::new() } };
+        let Some(&base) = s.stack.last() else { return TermView { title: String::new(), text: String::new(), server: 1, items: Vec::new() } };
         let def = g.data.terminals.get(&base);
         let title = def.and_then(|d| d.name.clone()).unwrap_or_else(|| s.name.clone());
         let text = def.map(|d| g.expand_codes(&d.welcome)).unwrap_or_default();
         let shown = terminal::items(g, FormId(s.reference), base);
-        let items = shown.into_iter().filter_map(|i| terminal::item(g, base, i).map(|it| (i, g.expand_codes(&it.text)))).collect();
-        TermView { title, text, items }
+        let mut items: Vec<(usize, String)> = shown.into_iter().filter_map(|i| terminal::item(g, base, i).map(|it| (i, g.expand_codes(&it.text)))).collect();
+        if s.stack.len() > 1 {
+            items.push((BACK, crate::gamewords::word(g, "sComputersBack", "Back")));
+        }
+        let server = g.data.terminals.get(&base).map_or(1, |d| u32::from(d.server) + 1);
+        TermView { title, text, server, items }
     }
 
     /// The player chooses item `i` of the menu on top: its result text, its note, its sub
     /// menu; ForceTerminalBack goes back a level. Returns false when the terminal closed.
     pub fn term_choose(&mut self, s: &mut TermSession, i: usize) -> bool {
         let GameLayer::Running(g, ..) = self else { return false };
+        if i == BACK {
+            s.back();
+            return !s.stack.is_empty();
+        }
         let Some(&base) = s.stack.last() else { return false };
         let Some(c) = terminal::choose(g, FormId(s.reference), base, i) else { return true };
         s.result = g.expand_codes(&c.result);
         if let Some(n) = c.note {
             let d = g.data.notes.get(&n);
+            s.page = 0;
             s.note = Some((d.and_then(|d| d.name.clone()).unwrap_or_default(), d.and_then(|d| d.text.clone()).map(|t| g.expand_codes(&t)).unwrap_or_default()));
         }
         if let Some(sub) = c.submenu {
             s.stack.push(sub);
-            s.sel = 0;
+            (s.sel, s.first) = (0, 0);
         }
         if c.back {
             s.stack.pop();
-            s.sel = 0;
+            (s.sel, s.first) = (0, 0);
         }
         !s.stack.is_empty()
     }

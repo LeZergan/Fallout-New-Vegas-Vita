@@ -54,7 +54,7 @@ impl Pass {
             (Tier::TerrainLayer, _) => Pass::TerrainLayers,
             (_, AlphaKind::Opaque) if b.alpha_ref != nvv_cooked::SOLID_CUTOUT => Pass::Objects,
             (_, AlphaKind::Opaque | AlphaKind::Test) => Pass::Cutout,
-            (_, AlphaKind::Blend | AlphaKind::Add) => Pass::Blended,
+            (_, AlphaKind::Blend | AlphaKind::Add | AlphaKind::Multiply) => Pass::Blended,
         }
     }
 }
@@ -109,6 +109,7 @@ fn to_alpha(b: &nvv_cooked::Batch) -> Alpha {
         AlphaKind::Test => Alpha::Test(b.alpha_ref),
         AlphaKind::Blend => Alpha::Blend,
         AlphaKind::Add => Alpha::Add,
+        AlphaKind::Multiply => Alpha::Multiply,
     }
 }
 
@@ -245,6 +246,7 @@ fn place_batches(cell: &mut Cell, cooked: &CookedCell, tex_ids: &[Option<usize>]
             layer: b.tier == Tier::TerrainLayer,
             unlit: b.unlit,
             emit: b.emit,
+            falloff: if matches!(b.alpha, AlphaKind::Blend | AlphaKind::Add | AlphaKind::Multiply) { b.alpha_ref } else { 0 },
             uv_scale: b.uv_scale(),
         };
         cell.batches.push(Batch { look, page: b.page, lods: b.lods, tier: b.tier, cell: b.cell, center: origin + Vec3::from(b.center) * unit, radius: b.radius * unit });
@@ -400,6 +402,79 @@ pub struct CellLoad {
     pub textures: Vec<(String, TextureFile)>,
     pub file_bytes: usize,
     pub read_ms: f32,
+    /// A room that comes in pieces: what is still to come of it.
+    pieces: Option<Box<Pieces>>,
+}
+
+/// A room's file read a piece at a time: its textures some at once, then its pages one after
+/// the other. Read whole, the biggest rooms' 17 to 30 MiB of pages and all their textures lay in
+/// the heap beside the place just left, and it ran out at the door of Vault 11's lower level
+/// (Vita3K run168, 2026-12-23).
+struct Pieces {
+    bytes: Arc<Vec<u8>>,
+    /// None once damaged.
+    file: Option<nvv_cooked::codec::Paused>,
+    /// Each page's numbers of vertices and indices.
+    counts: Arc<[(usize, usize)]>,
+    /// How many of the pages' vertices, then indices, were read.
+    read: usize,
+    /// Textures still to be read, as they lie in the pack.
+    names: Vec<String>,
+}
+
+enum Piece {
+    Textures(Vec<(String, TextureFile)>),
+    Vertices(Vec<u8>),
+    Indices(Vec<u16>),
+}
+
+/// Textures read at once for a room that comes in pieces.
+const PIECE_TEXTURES: usize = 16;
+/// Pieces read and not uploaded yet, at most (one more may be on its way).
+const PIECES_WAITING: usize = 2;
+
+impl Pieces {
+    /// Whether nothing is to come any more.
+    fn over(&self) -> bool {
+        self.names.is_empty() && (self.file.is_none() || self.read >= self.counts.len() * 2)
+    }
+
+    /// Last to be read first, by their places in the pack.
+    fn order(&mut self, dir: &Path) {
+        let pack = nvv_cooked::texpak::pack(dir);
+        self.names.sort_by_cached_key(|n| std::cmp::Reverse(pack.as_ref().and_then(|p| p.entry(n)).map(|e| (e.part, e.offset))));
+    }
+
+    /// The next piece (any thread); None when the file is damaged or over.
+    fn next(&mut self, dir: &Path) -> Option<Piece> {
+        if !self.names.is_empty() {
+            let from = self.names.len().saturating_sub(PIECE_TEXTURES);
+            return Some(Piece::Textures(read_textures(dir, self.names.split_off(from))));
+        }
+        let pages = self.counts.len();
+        let count = *self.counts.get(self.read % pages.max(1)).filter(|_| self.read < pages * 2)?;
+        let mut runs = self.file.take()?.resume(&self.bytes).ok()?;
+        let piece = if self.read < pages { Piece::Vertices(CookedCell::vertices_of(&mut runs, count).ok()?) } else { Piece::Indices(CookedCell::indices_of(&mut runs, count).ok()?) };
+        self.file = Some(nvv_cooked::codec::Paused::new(runs));
+        self.read += 1;
+        Some(piece)
+    }
+}
+
+/// As [`read_path`] for a room: all but its pages, which come after it with its textures
+/// ([`Pieces`]).
+fn read_room(dir: &Path, path: &Path, grid: (i32, i32), known: Option<&Mutex<HashSet<String>>>) -> Option<CellLoad> {
+    let t = Instant::now();
+    let bytes = nvv_cooked::worldpak::shared(dir, path)?;
+    let Some((cooked, counts, file)) = CookedCell::open_paged(&bytes).ok()? else { return read_path(dir, path, grid, known) };
+    let names: Vec<String> = {
+        let known = known.map(|k| k.lock().unwrap_or_else(|e| e.into_inner()));
+        cooked.textures.iter().filter(|n| !known.as_ref().is_some_and(|k| k.contains(*n))).cloned().collect()
+    };
+    let file_bytes = bytes.len();
+    let mut pieces = Box::new(Pieces { bytes, file: Some(file), counts: counts.into(), read: 0, names });
+    pieces.order(dir);
+    Some(CellLoad { grid, cooked, textures: Vec::new(), file_bytes, read_ms: t.elapsed().as_secs_f32() * 1000.0, pieces: Some(pieces) })
 }
 
 /// Reads and parses one cooked cell; None when there is no file for it (or it is damaged).
@@ -485,7 +560,7 @@ fn read_path(dir: &Path, path: &Path, grid: (i32, i32), known: Option<&Mutex<Has
         cooked.textures.iter().filter(|n| !known.as_ref().is_some_and(|k| k.contains(*n))).cloned().collect()
     };
     let textures = read_textures(dir, names);
-    Some(CellLoad { grid, cooked, textures, file_bytes: bytes.len(), read_ms: t.elapsed().as_secs_f32() * 1000.0 })
+    Some(CellLoad { grid, cooked, textures, file_bytes: bytes.len(), read_ms: t.elapsed().as_secs_f32() * 1000.0, pieces: None })
 }
 
 #[derive(Default, Clone, Debug)]
@@ -510,6 +585,79 @@ struct Uploading {
     tex_ids: Vec<Option<usize>>,
     /// How far the page being uploaded is, bytes.
     at: usize,
+    /// Of a room in pieces: those read, the first to be uploaded next.
+    pieces: VecDeque<Piece>,
+    /// The room's pages' numbers of vertices and indices; None for a cell read whole.
+    counts: Option<Arc<[(usize, usize)]>>,
+    /// The page the next piece of indices is for.
+    indexed: usize,
+    /// A worker reads the next piece (`load.pieces` is with it).
+    reading: bool,
+    /// There was no room for a page: it and those after it are left out.
+    full: bool,
+}
+
+/// Uploads the next bit of a room in pieces, within a slice: true when something was done, false
+/// when a piece is waited for.
+fn upload_piece(r: &mut Renderer, dir: &Path, u: &mut Uploading, st: &mut CookedStats) -> bool {
+    let done = match u.pieces.front_mut() {
+        None => return false,
+        Some(Piece::Textures(list)) => {
+            if let Some((name, file)) = list.pop() {
+                let id = texture_from(r, dir, &name, file.get().and_then(|d| d.as_deref()), true, st);
+                // Held from now on: nothing may evict it before the room is whole.
+                if let Some(id) = id.filter(|id| !u.cell.tex_ids.contains(id)) {
+                    r.textures.retain(id);
+                    u.cell.tex_ids.push(id);
+                }
+            }
+            list.is_empty()
+        }
+        Some(Piece::Vertices(_)) if u.full => true,
+        Some(Piece::Vertices(data)) => {
+            if u.at == 0 {
+                let indices = u.counts.as_ref().and_then(|c| c.get(u.cell.pages.len())).map_or(0, |c| c.1 * 2);
+                let made = r.create_page(data.len(), indices).or_else(|_| {
+                    // Once more after what nothing uses has made room.
+                    r.textures.prune_all_unused(&r.gl);
+                    r.create_page(data.len(), indices)
+                });
+                let Ok(page) = made else {
+                    // No room for it: what it and those after it hold is not drawn.
+                    let lost = u.cell.pages.len() as u16;
+                    u.load.cooked.batches.retain(|b| b.page < lost);
+                    u.full = true;
+                    u.pieces.pop_front();
+                    return true;
+                };
+                st.vertices += data.len() / nvv_cooked::VERTEX_BYTES;
+                u.cell.gpu_bytes += data.len() + indices;
+                u.cell.pages.push(page);
+            }
+            let slice = &data[u.at..(u.at + SLICE).min(data.len())];
+            if let Some(page) = u.cell.pages.last() {
+                r.fill_page(page, false, u.at, slice);
+            }
+            u.at += slice.len();
+            u.at >= data.len()
+        }
+        Some(Piece::Indices(data)) => {
+            let bytes = crate::index_bytes(data);
+            let slice = &bytes[u.at..(u.at + SLICE).min(bytes.len())];
+            if let Some(page) = u.cell.pages.get(u.indexed) {
+                r.fill_page(page, true, u.at, slice);
+            }
+            u.at += slice.len();
+            let done = u.at >= bytes.len();
+            u.indexed += usize::from(done);
+            done
+        }
+    };
+    if done {
+        u.at = 0;
+        u.pieces.pop_front();
+    }
+    true
 }
 
 /// The places read into memory ahead of need (`nvv_cooked::keep`), on a worker, one at a time and
@@ -564,6 +712,13 @@ impl Motion {
     fn ahead(&self, camera: Vec3, size: f32) -> Vec3 {
         camera + (self.velocity * LOOK_AHEAD).clamp_length_max(size).extend(0.0)
     }
+}
+
+/// The south-west cell of the square of `step` cells holding `cell`, squares being counted
+/// from cell `from`.
+fn square_of(cell: (i32, i32), step: i32, from: (i32, i32)) -> (i32, i32) {
+    let on = |v: i32, from: i32| (v - from).div_euclid(step) * step + from;
+    (on(cell.0, from.0), on(cell.1, from.1))
 }
 
 fn ring(a: (i32, i32), b: (i32, i32), step: i32) -> i32 {
@@ -648,6 +803,9 @@ pub struct CookedWorld {
     rx: Receiver<((i32, i32), Option<CellLoad>)>,
     queue: VecDeque<CellLoad>,
     uploading: Option<Uploading>,
+    /// The pieces of a room (`Pieces`), each with what is still to come.
+    piece_tx: Sender<(Box<Pieces>, Option<Piece>)>,
+    piece_rx: Receiver<(Box<Pieces>, Option<Piece>)>,
     motion: Motion,
     reads_ahead: Ahead,
     settled_grids: Option<((i32, i32), (i32, i32))>,
@@ -657,6 +815,8 @@ pub struct CookedWorld {
     /// Past the distant squares, the rest of the land; whether all of it is in.
     horizon: Option<Box<CookedWorld>>,
     whole: bool,
+    /// How far the grid stands from whole multiples of its step, in cells ([`Self::new_lod`]).
+    from: (i32, i32),
 }
 
 impl CookedWorld {
@@ -671,15 +831,18 @@ impl CookedWorld {
     }
 
     /// Streams the distant LOD squares (`lod/`); `cfg.radius` counts squares.
-    pub fn new_lod(dir: &Path, world: u32, cfg: StreamConfig) -> CookedWorld {
+    /// `from`: how far the squares stand from whole multiples of their size, in cells
+    /// (`nvv_cooked::worlds::load_distant`; 0 in the Mojave).
+    pub fn new_lod(dir: &Path, world: u32, from: (i32, i32), cfg: StreamConfig) -> CookedWorld {
         // Every block from wherever the camera is: a worldspace is 8 of them across.
         let all = StreamConfig { radius: 8, unload_radius: 8, upload_budget_ms: cfg.upload_budget_ms, max_in_flight: 4 };
         let horizon = CookedWorld::with_kind(dir, world | nvv_cooked::HORIZON, all, Kind::Horizon);
-        CookedWorld { horizon: Some(Box::new(horizon)), ..CookedWorld::with_kind(dir, world, cfg, Kind::Lod) }
+        CookedWorld { from, horizon: Some(Box::new(horizon)), ..CookedWorld::with_kind(dir, world, cfg, Kind::Lod) }
     }
 
     fn with_kind(dir: &Path, world: u32, cfg: StreamConfig, kind: Kind) -> CookedWorld {
         let (tx, rx) = channel();
+        let (piece_tx, piece_rx) = channel();
         CookedWorld {
             dir: dir.to_path_buf(),
             world,
@@ -693,6 +856,8 @@ impl CookedWorld {
             rx,
             queue: VecDeque::new(),
             uploading: None,
+            piece_tx,
+            piece_rx,
             motion: Motion::default(),
             reads_ahead: Ahead::default(),
             settled_grids: None,
@@ -700,6 +865,7 @@ impl CookedWorld {
             stats: StreamStats::default(),
             horizon: None,
             whole: false,
+            from: (0, 0),
         }
     }
 
@@ -712,9 +878,7 @@ impl CookedWorld {
         if let Kind::Interior(_) = self.kind {
             return (0, 0);
         }
-        let (x, y) = Self::grid_of(p);
-        let st = self.kind.step();
-        (x.div_euclid(st) * st, y.div_euclid(st) * st)
+        square_of(Self::grid_of(p), self.kind.step(), self.from)
     }
 
     /// Cells loaded (for LOD: the main world's), as grid keys.
@@ -760,6 +924,24 @@ impl CookedWorld {
     /// Whether a cell wanted is not in yet.
     pub fn busy(&self) -> bool {
         self.stats.queued > 0
+    }
+
+    /// Has a worker read the next piece of the room being uploaded, when few wait.
+    fn feed(&mut self, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
+        let Some(u) = self.uploading.as_mut().filter(|u| !u.reading && u.pieces.len() < PIECES_WAITING) else { return };
+        if u.load.pieces.as_ref().is_none_or(|p| p.over()) {
+            return;
+        }
+        let Some(mut pieces) = u.load.pieces.take() else { return };
+        u.reading = true;
+        let (dir, tx) = (self.dir.clone(), self.piece_tx.clone());
+        spawn(Box::new(move || {
+            let next = pieces.next(&dir);
+            if next.is_none() {
+                (pieces.file, pieces.names) = (None, Vec::new());
+            }
+            let _ = tx.send((pieces, next));
+        }));
     }
 
     /// Reads the nearest cell beyond those loaded into memory, toward where the camera goes.
@@ -878,13 +1060,13 @@ impl CookedWorld {
                 Kind::Interior(cell) => dir.join(folder).join(nvv_cooked::interiors::file_name(cell)),
                 _ => nvv_cooked::cell_path(&dir, folder, world, g),
             };
-            let cell = self.kind == Kind::Cells;
+            let (cell, room) = (self.kind == Kind::Cells, matches!(self.kind, Kind::Interior(_)));
             spawn(Box::new(move || {
                 if cell && nvv_cooked::keep::budget() > 0 {
                     // With its collision and navmesh, which lie beside it and are asked for next.
                     nvv_cooked::worldpak::ahead(&dir, &nvv_cooked::worldpak::cell_files(&dir, world, g), &|| true);
                 }
-                let load = read_path(&dir, &path, g, Some(&known));
+                let load = if room { read_room(&dir, &path, g, Some(&known)) } else { read_path(&dir, &path, g, Some(&known)) };
                 let _ = tx.send((g, load));
             }));
         }
@@ -904,6 +1086,15 @@ impl CookedWorld {
                 }
             }
         }
+
+        while let Ok((pieces, piece)) = self.piece_rx.try_recv() {
+            if let Some(u) = self.uploading.as_mut().filter(|u| u.reading) {
+                u.reading = false;
+                u.pieces.extend(piece);
+                u.load.pieces = Some(pieces);
+            }
+        }
+        self.feed(spawn);
 
         // Within the budget: give back what freed cells held, then upload, a cell's textures
         // first, then its pages in slices. The clock is read after every texture and slice.
@@ -933,8 +1124,21 @@ impl CookedWorld {
                 // a worker, not here.
                 let gone: Vec<String> = {
                     let known = self.known_textures.lock().unwrap_or_else(|e| e.into_inner());
-                    load.cooked.textures.iter().filter(|n| !known.contains(*n) && !load.textures.iter().any(|(name, _)| name == *n)).cloned().collect()
+                    let coming = |n: &String| load.pieces.as_ref().is_some_and(|p| p.names.contains(n));
+                    load.cooked.textures.iter().filter(|n| !known.contains(*n) && !coming(n) && !load.textures.iter().any(|(name, _)| name == *n)).cloned().collect()
                 };
+                if let Some(p) = &mut load.pieces {
+                    p.names.extend(gone);
+                    p.order(&self.dir);
+                    let mut cell = new_cell(&load.cooked);
+                    // Those there already stay until the room is whole.
+                    let there: Vec<Option<usize>> = load.cooked.textures.iter().map(|n| r.textures.lookup_shared(n).flatten()).collect();
+                    cell.tex_ids = retain_cell_textures(r, &there);
+                    let counts = Some(p.counts.clone());
+                    self.uploading = Some(Uploading { load, cell, tex_ids: Vec::new(), at: 0, pieces: VecDeque::new(), counts, indexed: 0, reading: false, full: false });
+                    self.feed(spawn);
+                    continue;
+                }
                 if !gone.is_empty() {
                     self.pending.insert(load.grid);
                     let (dir, tx) = (self.dir.clone(), self.tx.clone());
@@ -946,10 +1150,23 @@ impl CookedWorld {
                 }
                 let cell = new_cell(&load.cooked);
                 let tex_ids = Vec::with_capacity(load.cooked.textures.len());
-                self.uploading = Some(Uploading { load, cell, tex_ids, at: 0 });
+                self.uploading = Some(Uploading { load, cell, tex_ids, at: 0, pieces: VecDeque::new(), counts: None, indexed: 0, reading: false, full: false });
                 continue;
             }
             let u = self.uploading.as_mut().unwrap();
+            if u.counts.is_some() {
+                let some = upload_piece(r, &self.dir, u, &mut self.stats.totals);
+                tex_changed |= some;
+                if some {
+                    continue;
+                }
+                if u.reading || u.load.pieces.as_ref().is_some_and(|p| !p.over()) {
+                    break; // the next piece is on its way
+                }
+                // All there but the list of its textures, which the pages' branch below ends with.
+                (u.counts, u.at) = (None, usize::MAX);
+                continue;
+            }
             if let Some(name) = u.load.cooked.textures.get(u.tex_ids.len()) {
                 let file = u.load.textures.iter().position(|(n, _)| n == name);
                 let data = file.and_then(|i| u.load.textures[i].1.get()).and_then(|d| d.as_deref());
@@ -982,6 +1199,7 @@ impl CookedWorld {
                 self.cells.insert(done.cell.grid, done.cell);
             }
         }
+        self.feed(spawn);
         if tex_changed {
             r.textures.prune(&r.gl, r.textures.budget_bytes);
         }
@@ -1628,7 +1846,7 @@ mod streaming_tests {
     /// Batches of 30 indices a level, the first levels side by side, then the second.
     fn row(textures: &[usize]) -> Vec<Batch> {
         let n = textures.len() as u32;
-        let look = |t: usize| Look { texture: Some(t), alpha: Alpha::Opaque, two_sided: false, layer: false, unlit: false, emit: 0, uv_scale: 1.0 };
+        let look = |t: usize| Look { texture: Some(t), alpha: Alpha::Opaque, two_sided: false, layer: false, unlit: false, emit: 0, falloff: 0, uv_scale: 1.0 };
         let span = |i: u32, l: u32| Span { first: (l * n + i) * 30, count: 30 };
         (0..n)
             .map(|i| Batch { look: look(textures[i as usize]), page: 0, lods: [span(i, 0), span(i, 1), span(i, 1), span(i, 1)], tier: Tier::Large, cell: i as u8, center: Vec3::ZERO, radius: 1.0 })
@@ -1644,7 +1862,7 @@ mod streaming_tests {
         let vp = proj * look;
         let planes = frustum_planes(&vp);
         let view = View::new(&vp, &planes, Vec3::new(-71680.0, 300.0, 8400.0), [60000.0, 9000.0, 3000.0], [1.0; 4], 2.5);
-        let look_of = Look { texture: None, alpha: Alpha::Opaque, two_sided: false, layer: false, unlit: false, emit: 0, uv_scale: 1.0 };
+        let look_of = Look { texture: None, alpha: Alpha::Opaque, two_sided: false, layer: false, unlit: false, emit: 0, falloff: 0, uv_scale: 1.0 };
         let span = Span { first: 0, count: 3 };
         let (mut over, mut kept) = (0, 0);
         for g in 0..400u32 {
@@ -1912,6 +2130,16 @@ mod streaming_tests {
         // 40 files beside each other: far fewer reads than files.
         assert!(nvv_cooked::keep::stats().reads - before.reads <= 24);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distant_squares_are_counted_from_a_worlds_corner() {
+        // The Mojave: multiples of 4. Freeside's files: x -10, -6, -2, 2, 6; y -8, -4, 0.
+        assert_eq!(square_of((-1, 5), 4, (0, 0)), (-4, 4));
+        assert_eq!(square_of((-1, -1), 4, (2, 0)), (-2, -4));
+        assert_eq!(square_of((-7, 0), 4, (2, 0)), (-10, 0));
+        assert_eq!(square_of((2, -5), 4, (2, 3)), (2, -5));
+        assert_eq!(square_of((-9, 3), 1, (0, 0)), (-9, 3));
     }
 
     #[test]

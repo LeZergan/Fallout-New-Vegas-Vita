@@ -371,6 +371,10 @@ impl Ui {
 
     /// [`Ui::string`], `english` where the cooked strings lack it (an older cook).
     pub fn word(&self, key: &str, english: &str) -> String {
+        // A language without "(s)" leaves that setting empty.
+        if key == "sPlural" && self.strings.get(key).is_some_and(|s| s.trim().is_empty()) {
+            return String::new();
+        }
         self.strings.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or(english).to_string()
     }
 

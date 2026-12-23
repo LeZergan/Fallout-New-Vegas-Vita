@@ -87,6 +87,7 @@ pub fn model_swapped(out: &mut Out, modl: &str, glow: Glow, swaps: &[nvv_mesh::s
             Alpha::Blend if glow == Glow::Blended => (3, 0),
             Alpha::Blend => (2, 0),
             Alpha::Add => (4, 0),
+            Alpha::Multiply => (5, 0),
         };
         let key = (tex, alpha, aref);
         let n = p.positions.len();

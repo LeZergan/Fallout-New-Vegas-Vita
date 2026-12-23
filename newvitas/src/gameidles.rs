@@ -89,6 +89,8 @@ pub struct IdleDriver {
     /// the seconds before it is tried again), and when each is next looked at for a fidget.
     collections: HashMap<FormId, (FormId, IdlePicker, Option<(FormId, f32)>, f32)>,
     fidget_check: HashMap<FormId, f32>,
+    /// When each creature near is next asked for its standing look (`Game::standing_idle`).
+    look_check: HashMap<FormId, f32>,
     /// The actors near the camera that may idle (refreshed every [`LIFE_EVERY`]).
     life_near: Vec<usize>,
     life_in: f32,
@@ -156,6 +158,7 @@ impl IdleDriver {
             gestures: 0,
             collections: HashMap::new(),
             fidget_check: HashMap::new(),
+            look_check: HashMap::new(),
             life_near: Vec::new(),
             life_in: 0.0,
             fidgets: 0,
@@ -231,7 +234,7 @@ impl IdleDriver {
                 self.parts.insert(p.actor, key);
                 self.retry.remove(&p.actor);
             }
-            if !line_may_start_gesture(self.runs.get(&i).map(|(r, _)| r)) {
+            if !line_may_start_gesture(self.runs.get(&i).filter(|(_, why)| *why != IdleSource::Standing).map(|(r, _)| r)) {
                 continue;
             }
             if self.retry.get(&p.actor).is_some_and(|&t| t > self.clock) {
@@ -325,7 +328,7 @@ impl IdleDriver {
                 continue;
             }
             // What gives way to it.
-            let free = self.runs.get(&i).is_none_or(|(r, why)| r.ended() || matches!(why, IdleSource::Fidget | IdleSource::HolsteredFidget | IdleSource::FurnitureFidget | IdleSource::CombatIdle | IdleSource::CalmIdle | IdleSource::Gesture | IdleSource::Cower | IdleSource::PackageIdles | IdleSource::MarkerIdles));
+            let free = self.runs.get(&i).is_none_or(|(r, why)| r.ended() || matches!(why, IdleSource::Fidget | IdleSource::HolsteredFidget | IdleSource::FurnitureFidget | IdleSource::CombatIdle | IdleSource::CalmIdle | IdleSource::Gesture | IdleSource::Cower | IdleSource::PackageIdles | IdleSource::MarkerIdles | IdleSource::Standing));
             let Some((item, idle)) = g.stimpak_wanted(id, free) else { continue };
             log.push(format!("Stimpak: {} uses {}", p.name, g.data.name(item)));
             g.begin_stimpak(id, item, idle);
@@ -396,6 +399,7 @@ impl IdleDriver {
             let keep: HashSet<FormId> = self.life_near.iter().map(|&i| FormId(actors.placed[i].form_id)).collect();
             self.collections.retain(|a, _| keep.contains(a));
             self.fidget_check.retain(|a, _| keep.contains(a));
+            self.look_check.retain(|a, _| keep.contains(a));
         }
         for k in 0..self.life_near.len() {
             let i = self.life_near[k];
@@ -408,8 +412,36 @@ impl IdleDriver {
                 self.fidget_check.remove(&id);
                 continue;
             }
-            let busy = self.runs.get(&i).is_some_and(|(r, _)| !r.ended());
+            let playing = self.runs.get(&i).filter(|(r, _)| !r.ended()).map(|(r, why)| (r.idle, *why));
+            // (Its standing look gives way to anything else.)
+            let busy = playing.is_some_and(|(_, why)| why != IdleSource::Standing);
             let Some(folder) = self.clips.folder(&p.skeleton).map(str::to_string) else { continue };
+            // A creature's standing look, in place of its base idle while its state holds: the
+            // face on Mr House's screen, a robot switched off, his chamber closed
+            // (`Game::standing_idle`; his screen showed "Connection lost" before a word was
+            // said, 2026-12-23).
+            if busy {
+                self.look_check.remove(&id);
+            } else if folder.split('\\').any(|s| s == "creatures") {
+                let check = self.look_check.entry(id).or_insert(0.0);
+                *check -= dt;
+                if *check <= 0.0 {
+                    *check = FIDGET_CHECK_SECONDS;
+                    match g.standing_idle(id, &folder) {
+                        Some(idle) if playing.is_none_or(|(now, _)| now != idle.0) => {
+                            if let Some(l) = self.start(g, actors, i, id, idle, IdleSource::Standing) {
+                                log.push(format!("standing look: {l}"));
+                            }
+                        }
+                        None if playing.is_some() => {
+                            if let Some((r, _)) = self.runs.get_mut(&i) {
+                                r.stop();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             // On a cross (its package put it on a crucifix): the hanging loop holds it there
             // whenever nothing else plays; the package's own idles (giving up, a fidget)
             // take turns with it. Without it the crucified stood on the ground between
@@ -582,6 +614,8 @@ impl IdleDriver {
             }
         }
         let passes = match (def.loop_min, def.loop_max) {
+            // The base idle's stand-in goes round until its state ends.
+            _ if source == IdleSource::Standing => None,
             (255, 255) => None,
             (0, 0) => Some(1),
             (a, b) => {

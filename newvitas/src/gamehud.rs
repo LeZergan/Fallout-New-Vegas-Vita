@@ -122,7 +122,7 @@ impl GameLayer {
 
     /// The line under the name of the locked `r`: its lock's level, or that the player has
     /// its key ("[Lock Level - Easy]", "[Needs Key]"); of an unlocked container or a body
-    /// (`holds`) with nothing in it: "[EMPTY]" (HUDMainMenu::SetInfoForRef @fnv 0x00775a00,
+    /// (`holds`) with nothing in it: "[EMPTY]"; of a terminal not hacked yet, how hard it is (HUDMainMenu::SetInfoForRef @fnv 0x00775a00,
     /// fallout/interface/menus/hudmainmenu.cpp).
     pub fn prompt_note(&mut self, r: u32, holds: bool) -> Option<String> {
         use crate::gamewords::word;
@@ -137,6 +137,13 @@ impl GameLayer {
             } else {
                 format!("[{} - {}]", word(g, "sLockLevelText", "Lock Level"), word(g, level.0, level.1))
             });
+        }
+        if let Some(base) = g.world.get(FormId(r)).ok().map(|s| s.base).filter(|_| !holds) {
+            let hard = fnv_game::terminal::still_locked(g, FormId(r), base)?;
+            const LEVELS: [u8; 6] = [0, 25, 50, 75, 100, 255];
+            let level = lock_level_word(LEVELS[hard.code().min(5) as usize]);
+            let own = word(g, level.0, level.1);
+            return Some(if hard.code() >= 5 { format!("[{own}]") } else { format!("[{} - {own}]", word(g, "sLockLevelText", "Lock Level")) });
         }
         if !holds {
             return None;

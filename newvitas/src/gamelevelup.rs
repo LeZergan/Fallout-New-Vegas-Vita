@@ -48,6 +48,7 @@ pub struct Words {
     pub next: String,
     pub done: String,
     pub back: String,
+    pub reset: String,
     /// "Level" alone.
     pub level: String,
     skill_points: [String; 2],
@@ -61,6 +62,7 @@ impl Words {
             next: word(g, "sContinue", "Continue"),
             done: word(g, "sDone", "Done"),
             back: word(g, "sBack", "Back"),
+            reset: word(g, "sReset", "Reset"),
             level: word(g, "sLevelAbbrev", "Level"),
             skill_points: [word(g, "sLevelUpSkillCounter", "ASSIGN 1 SKILL POINT"), word(g, "sLevelUpSkillCounterPl", "ASSIGN %d SKILL POINTS")],
             choose_perk: [word(g, "sLevelUpPerkCounter", "CHOOSE 1 PERK"), word(g, "sLevelUpPerkCounterPl", "CHOOSE %d PERKS")],
@@ -118,6 +120,30 @@ impl LevelUp {
             Some(p) if self.on_perks => counter(&self.words.choose_perk, p.left() as i32),
             _ => counter(&self.words.skill_points, self.skills.remaining()),
         }
+    }
+
+    /// Whether anything on this page is given out yet.
+    pub fn given(&self) -> bool {
+        match &self.perks {
+            Some(p) if self.on_perks => !p.chosen.is_empty(),
+            _ => (0..self.rows()).any(|i| self.skills.can_lower(i)),
+        }
+    }
+
+    /// Everything given out on this page taken back (LUM_ResetButton).
+    pub fn reset(&mut self) -> bool {
+        if !self.given() {
+            return false;
+        }
+        match self.perks.as_mut() {
+            Some(p) if self.on_perks => p.chosen.clear(),
+            _ => {
+                for i in 0..self.skill_names.len() {
+                    while self.skills.lower(i) {}
+                }
+            }
+        }
+        true
     }
 
     /// Whether Continue or Done may be pressed on this page.

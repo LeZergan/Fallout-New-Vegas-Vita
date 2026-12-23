@@ -82,6 +82,7 @@ fn main() {
                         nvv_mesh::Alpha::Test(_) => "test",
                         nvv_mesh::Alpha::Blend => "blend",
                         nvv_mesh::Alpha::Add => "add",
+                        nvv_mesh::Alpha::Multiply => "multiply",
                         nvv_mesh::Alpha::Opaque => "opaque",
                     }).unwrap_or("none"))).or_default() += 1;
                 }

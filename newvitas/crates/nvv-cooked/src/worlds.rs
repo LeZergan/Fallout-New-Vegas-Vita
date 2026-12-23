@@ -80,6 +80,26 @@ pub fn read(text: &str) -> io::Result<Vec<WorldInfo>> {
     Ok(out)
 }
 
+/// The worldspaces besides the Mojave with a distant look of their own (the Strip, Freeside,
+/// Boulder City...): `W<FormID hex> x y`, a cell where one of their distant squares begins.
+pub const DISTANT_FILE: &str = "distant_worlds.txt";
+
+/// Of each worldspace of [`DISTANT_FILE`], how far its distant squares stand from whole
+/// multiples of their size, in cells: Freeside's begin at cell -10, the Mojave's at -64.
+pub fn load_distant(dir: &std::path::Path) -> Vec<(u32, (i32, i32))> {
+    read_distant(&std::fs::read_to_string(dir.join(DISTANT_FILE)).unwrap_or_default())
+}
+
+fn read_distant(text: &str) -> Vec<(u32, (i32, i32))> {
+    let line = |l: &str| {
+        let mut f = l.split_whitespace();
+        let id = u32::from_str_radix(f.next()?.strip_prefix('W')?, 16).ok()?;
+        let mut cell = || f.next()?.parse::<i32>().ok().map(|v| v.rem_euclid(crate::LOD_CELLS));
+        Some((id, (cell()?, cell()?)))
+    };
+    text.lines().filter_map(line).collect()
+}
+
 /// The cooked worldspaces of a cooked folder (none when it has no `worlds.txt`).
 pub fn load(dir: &std::path::Path) -> Vec<WorldInfo> {
     std::fs::read_to_string(dir.join(FILE)).ok().and_then(|t| read(&t).ok()).unwrap_or_default()
@@ -116,6 +136,12 @@ mod tests {
         // A file from before the projection.
         let old = read("W0010BEEA FreesideWorld Freeside\n").unwrap();
         assert_eq!((old[0].name.as_str(), old[0].map), ("Freeside", IDENTITY));
+    }
+
+    #[test]
+    fn distant_squares_begin_at_a_worlds_own_corner() {
+        let d = read_distant("W0013B308 -32 -32\nW0010BEEA -10 -8\nW0014C723 -6 -5\n\nW12 4\nnot a line\n");
+        assert_eq!(d, [(0x0013_B308, (0, 0)), (0x0010_BEEA, (2, 0)), (0x0014_C723, (2, 3))]);
     }
 
     #[test]

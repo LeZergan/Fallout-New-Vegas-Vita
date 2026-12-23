@@ -58,12 +58,24 @@ fn main() {
     // --swapped: cook again the cells and interiors that hold an object whose record gives its
     // model other textures (`Cooker::swaps_of`), for a cook made before those were read.
     let swapped = args.iter().position(|a| a == "--swapped").map(|i| args.remove(i)).is_some();
+    // --multiplied: likewise those with a model that darkens the picture (`Alpha::Multiply`,
+    // the soft shadows round counters and lamps), for a cook that had them as blended.
+    let multiplied = args.iter().position(|a| a == "--multiplied").map(|i| args.remove(i)).is_some();
+    // --cards: likewise those with a glow card (`nvv_mesh::cards`) or a view-angle falloff
+    // (`nvv_cooked::falloff`), for a cook from before those.
+    let cards = args.iter().position(|a| a == "--cards").map(|i| args.remove(i)).is_some();
     // --pools: the placed waters (`water/placed.txt`), and the cells and interiors that hold
     // one cooked again without their bare squares.
     let pools = args.iter().position(|a| a == "--pools").map(|i| args.remove(i)).is_some();
+    // --switched: the interiors with a lamp scripts turn on or off, or one that is out because
+    // of its enable parent, baked again without it, for a cook from before `lamp_switch`.
+    let switched = args.iter().position(|a| a == "--switched").map(|i| args.remove(i)).is_some();
     // --lights: the interiors' lamps for the detection light (`interiors/lights.txt`).
     let lamps = args.iter().position(|a| a == "--lights").map(|i| args.remove(i)).is_some();
     // --survey: only the lists of the worldspaces and interiors to cook (`Cooker::survey`).
+    // --distant: the distant looks of the other worldspaces (the Strip from its gate, Freeside,
+    // Boulder City), for a cook that had the Mojave's alone.
+    let distant = args.iter().position(|a| a == "--distant").map(|i| args.remove(i)).is_some();
     let survey = args.iter().position(|a| a == "--survey").map(|i| args.remove(i)).is_some();
     let interiors: Option<usize> = opt_interiors(&mut args);
     if args.len() < 4 {
@@ -285,7 +297,32 @@ fn main() {
         let done = |v: &[bool]| v.iter().filter(|r| **r).count();
         println!("placed water: {n} volumes; {} exterior cells and {} interiors cooked again, in {:.1} s", done(&cells), done(&rooms), t.elapsed().as_secs_f32());
     }
-    if swapped {
+    if switched {
+        let t = Instant::now();
+        let ids: Vec<u32> = std::fs::read_to_string(out.join("interiors").join("interiors.txt"))
+            .ok()
+            .and_then(|t| nvv_cooked::interiors::InteriorData::read(&t).ok())
+            .map(|d| d.interiors.iter().map(|i| i.cell).collect())
+            .unwrap_or_default();
+        let rooms = cooker
+            .fan_out(&ids, |c, &id| {
+                let Some(cell) = c.store.cell(id) else { return Ok(false) };
+                let scene = c.store.load_scene_cell(cell)?;
+                let changes = |p: &nvv_esm::typed::Placement| {
+                    let (by_script, off) = c.lamp_switch(p, &scene.placements);
+                    (by_script || off) != p.initially_disabled() && c.store.get(p.base).ok().flatten().and_then(|r| nvv_esm::typed::light(&r)).is_some_and(|l| l.shines())
+                };
+                if !scene.placements.iter().any(changes) {
+                    return Ok(false);
+                }
+                c.bake_interior(id, cell, &scene, &mut nvv_cook::InteriorStats::default())?;
+                Ok(true)
+            })
+            .expect("cook the interiors with switched lamps");
+        println!("switched lamps: {} interiors cooked again, in {:.1} s", rooms.iter().filter(|r| **r).count(), t.elapsed().as_secs_f32());
+    }
+    if swapped || multiplied || cards {
+        let holds = |c: &mut nvv_cook::Cooker, p: &nvv_esm::typed::Placement| swapped && !c.swaps_of(p.base).is_empty() || multiplied && c.multiplies(p.base) || cards && (c.has_cards(p.base) || c.falls_off(p.base));
         let t = Instant::now();
         let mut worlds: Vec<u32> = nvv_cooked::worlds::load(&out).iter().map(|w| w.id).collect();
         if !worlds.contains(&world) {
@@ -297,13 +334,13 @@ fn main() {
                 let Some(cell) = c.store.exterior_cell(w, x, y) else { return Ok(false) };
                 let scene = c.store.load_scene_cell(cell)?;
                 let held = c.persistent_at(w, (x, y))?;
-                if !scene.placements.iter().chain(&held).any(|p| !c.swaps_of(p.base).is_empty()) {
+                if !scene.placements.iter().chain(&held).any(|p| holds(c, p)) {
                     return Ok(false);
                 }
                 c.cook_cell(w, &scene)?;
                 Ok(true)
             })
-            .expect("cook the cells with swapped textures");
+            .expect("cook the cells that hold them");
         let ids: Vec<u32> = std::fs::read_to_string(out.join("interiors").join("interiors.txt"))
             .ok()
             .and_then(|t| nvv_cooked::interiors::InteriorData::read(&t).ok())
@@ -313,15 +350,15 @@ fn main() {
             .fan_out(&ids, |c, &id| {
                 let Some(cell) = c.store.cell(id) else { return Ok(false) };
                 let scene = c.store.load_scene_cell(cell)?;
-                if !scene.placements.iter().any(|p| !c.swaps_of(p.base).is_empty()) {
+                if !scene.placements.iter().any(|p| holds(c, p)) {
                     return Ok(false);
                 }
                 c.bake_interior(id, cell, &scene, &mut nvv_cook::InteriorStats::default())?;
                 Ok(true)
             })
-            .expect("cook the interiors with swapped textures");
+            .expect("cook the interiors that hold them");
         let done = |v: &[bool]| v.iter().filter(|r| **r).count();
-        println!("swapped textures: {} exterior cells and {} interiors cooked again, in {:.1} s", done(&cells), done(&rooms), t.elapsed().as_secs_f32());
+        println!("swapped textures or darkening shapes: {} exterior cells and {} interiors cooked again, in {:.1} s", done(&cells), done(&rooms), t.elapsed().as_secs_f32());
     }
     if animated {
         let t = Instant::now();
@@ -427,6 +464,38 @@ fn main() {
             }
         }
         println!("worlds: {} besides the Mojave, in {:.1} s", found.len(), t.elapsed().as_secs_f32());
+    }
+    if distant || (lod && other_worlds && !worlds_meta) {
+        let mut list = String::new();
+        for w in nvv_cooked::worlds::load(&out).iter().filter(|w| w.id != world) {
+            let t = Instant::now();
+            let squares = cooker.lod_squares(&w.edid);
+            let Some(&(x, y)) = squares.first() else { continue };
+            let before = cooker.stats.clone();
+            let made = cooker.fan_out(&squares, |c, &(x, y)| c.cook_lod_square(w.id, &w.edid.to_ascii_lowercase(), x, y)).expect("cook a worldspace's LOD squares");
+            // Past the squares round the player lies the horizon, where the game has land for
+            // it: its blocks are counted from cell 0, as the Mojave's.
+            let step = nvv_cooked::HORIZON_CELLS;
+            let mut far = 0;
+            if (x.rem_euclid(nvv_cooked::LOD_CELLS), y.rem_euclid(nvv_cooked::LOD_CELLS)) == (0, 0) {
+                let blocks: std::collections::BTreeSet<(i32, i32)> = squares.iter().map(|s| (s.0.div_euclid(step) * step, s.1.div_euclid(step) * step)).collect();
+                let blocks: Vec<(i32, i32)> = blocks.into_iter().collect();
+                far = cooker.fan_out(&blocks, |c, &(x, y)| c.cook_horizon_block(w.id, &w.edid.to_ascii_lowercase(), x, y)).expect("cook a worldspace's horizon").iter().filter(|m| **m).count();
+            }
+            list += &format!("W{:08X} {x} {y}\n", w.id);
+            let s = &cooker.stats;
+            println!(
+                "distant {:08X} {}: {} squares and {far} horizon blocks, {} batches, {} triangles, {:.1} MiB in {:.1} s",
+                w.id,
+                w.edid,
+                made.iter().filter(|m| **m).count(),
+                s.batches - before.batches,
+                s.triangles - before.triangles,
+                (s.cell_bytes - before.cell_bytes) as f32 / 1048576.0,
+                t.elapsed().as_secs_f32()
+            );
+        }
+        std::fs::write(out.join(nvv_cooked::worlds::DISTANT_FILE), list).expect("distant_worlds.txt");
     }
     if let Some(limit) = interiors {
         let t = Instant::now();

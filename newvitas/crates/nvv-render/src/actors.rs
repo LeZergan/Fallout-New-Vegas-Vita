@@ -9,6 +9,7 @@ use glam::{Affine3A, Mat4, Quat, Vec3, Vec4};
 mod sockets;
 use nvv_cooked::actors::{self as fmt, AnimFile, ModelFile, Placed, Pose, SkeletonFile};
 use nvv_cooked::interiors::Place;
+use nvv_cooked::looks::State;
 use nvv_mesh::Alpha;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,14 @@ uniform lowp vec4 u_skin_tint;
 uniform lowp vec4 u_hlcol;
 uniform lowp float u_opacity;
 uniform highp vec4 u_point;
+#ifdef FALL
+// A view-angle falloff, as the world's shader has it (`crate::VS`).
+uniform highp vec4 u_fall;
+#endif
+#ifdef LOOK
+uniform mediump vec4 u_look;
+uniform highp vec4 u_look_uv;
+#endif
 attribute highp vec3 a_pos;
 attribute mediump vec3 a_nrm;
 attribute highp vec2 a_uv;
@@ -114,6 +123,16 @@ void main() {
     mediump float edge = step(0.001, u_hlcol.a) * (1.0 - step(0.5, h)) * 0.4 * rim;
     lowp vec3 lit = u_hlcol.rgb * (1.5 + 0.9 * rim);
     v_col = vec4(mix(skin, lit, clamp(sel * (0.65 + 0.35 * rim) + edge, 0.0, 1.0)), a_col.a * u_opacity);
+#ifdef FALL
+    // [NOLIGHT006.vso] (`nvv_cooked::falloff::opacity`).
+    highp float side = clamp((abs(dot(n, to_eye)) - u_fall.x) * u_fall.y, 0.0, 1.0);
+    v_col.a *= u_fall.z + u_fall.w * side * side * (3.0 - 2.0 * side);
+#endif
+#ifdef LOOK
+    // What a sequence makes of this batch (`nvv_cooked::looks`).
+    v_col *= u_look;
+    v_uv = (a_uv - 0.5) * u_look_uv.zw + 0.5 + u_look_uv.xy;
+#endif
     v_fog = fog_share(length(wp.xyz - u_camera));
 }
 "#;
@@ -146,7 +165,14 @@ pub(crate) struct Uniforms {
     point: Option<glow::UniformLocation>,
     point_col: Option<glow::UniformLocation>,
     shine: Option<glow::UniformLocation>,
+    fall: Option<glow::UniformLocation>,
+    look: Option<glow::UniformLocation>,
+    look_uv: Option<glow::UniformLocation>,
 }
+
+/// The actor shader's variants: plain, cut out, with a view-angle falloff, with a look a
+/// sequence drives (all of these at once).
+pub(crate) const PROGRAMS: usize = 4;
 
 #[derive(Clone)]
 struct SkelRt {
@@ -232,6 +258,11 @@ struct ModelRt {
     skin: Vec<u8>,
     /// Per batch: its shine (`shine_of`).
     shine: Vec<[f32; 3]>,
+    /// Per batch: how its opacity follows the angle it is seen at (`nvv_cooked::falloff`), 0: not.
+    falloff: Vec<u8>,
+    /// Per batch: the shape whose look sequences drive, and its look at rest
+    /// (`nvv_cooked::looks`); empty: none is.
+    looks: Vec<Option<(String, [f32; 4])>>,
     center: Vec3,
     radius: f32,
     body_size: (f32, f32),
@@ -498,7 +529,7 @@ pub struct ActorSet {
     rigs_wanted: Vec<String>,
     models: HashMap<String, Option<Rc<ModelRt>>>,
     anims: HashMap<String, Option<Rc<AnimRt>>>,
-    programs: [(glow::Program, Uniforms); 2],
+    programs: [(glow::Program, Uniforms); PROGRAMS],
     pub stats: ActorStats,
     /// Load models on the calling thread (the PC examples); else on workers.
     pub sync: bool,
@@ -583,6 +614,12 @@ pub struct ActorSet {
     /// (by their place in [`Self::loose`]), and the glow's strength and colour now.
     pub loose_marked: Vec<bool>,
     pub mark_glow: (f32, [f32; 3]),
+    /// How far a clip carries a model from where its file rests ([`Self::carried`]), by model
+    /// and clip.
+    carries: HashMap<String, HashMap<String, f32>>,
+    /// The middle and radius, as last drawn, of the objects of [`Self::animated`] that their
+    /// clip carries away from where their file rests (a vertibird flying in).
+    pub carried_to: HashMap<usize, (Vec3, f32)>,
     /// The objects that move in place in the place shown (`AnimObject`).
     pub animated: Vec<AnimObject>,
     pending: std::collections::HashSet<String>,
@@ -664,7 +701,7 @@ impl ActorSet {
     #[doc(hidden)]
     pub fn headless(dir: &Path) -> Option<ActorSet> {
         let none = glow::NativeProgram(std::num::NonZeroU32::MIN);
-        Self::load_with(dir, || Ok([(none, Uniforms::default()); 2]))?.ok()
+        Self::load_with(dir, || Ok([(none, Uniforms::default()); PROGRAMS]))?.ok()
     }
 
     /// For a [`Self::headless`] set: model `name`'s bounds and body size, read from the
@@ -674,13 +711,13 @@ impl ActorSet {
         let Some((f, _)) = Self::read_model(&self.dir, name) else { return false };
         let (lo, hi) = (Vec3::from(f.min), Vec3::from(f.max));
         let m = ModelRt { palette: Vec::new(), batches: Vec::new(), tex_ids: Vec::new(), custom: false, file_index: Vec::new(), levels: Vec::new(),
-            unlit: Vec::new(), skin: Vec::new(), shine: Vec::new(), center: (lo + hi) * 0.5, radius: (hi - lo).length() * 0.5,
+            unlit: Vec::new(), skin: Vec::new(), shine: Vec::new(), falloff: Vec::new(), looks: Vec::new(), center: (lo + hi) * 0.5, radius: (hi - lo).length() * 0.5,
             body_size: body_size(hi - lo), additive: false, file_batches: Vec::new() };
         self.models.insert(name.to_string(), Some(Rc::new(m)));
         true
     }
 
-    fn load_with(dir: &Path, programs: impl FnOnce() -> Result<[(glow::Program, Uniforms); 2], String>) -> Option<Result<ActorSet, String>> {
+    fn load_with(dir: &Path, programs: impl FnOnce() -> Result<[(glow::Program, Uniforms); PROGRAMS], String>) -> Option<Result<ActorSet, String>> {
         let text = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("actors.txt")).ok()?;
         let placed = fmt::read_placed(&text);
         // Walk clips by reference (`nvv-actors`: `actors/walk.txt`, "REF clip" a line).
@@ -821,6 +858,8 @@ impl ActorSet {
             loose_foliage: Vec::new(),
             loose_marked: Vec::new(),
             mark_glow: (0.0, [0.0; 3]),
+            carries: HashMap::new(),
+            carried_to: HashMap::new(),
             animated: Vec::new(),
             pending: Default::default(),
             tx,
@@ -901,6 +940,8 @@ impl ActorSet {
             loose_foliage: Vec::new(),
             loose_marked: Vec::new(),
             mark_glow: (0.0, [0.0; 3]),
+            carries: HashMap::new(),
+            carried_to: HashMap::new(),
             animated: Vec::new(),
             pending: Default::default(),
             tx,
@@ -1191,6 +1232,11 @@ impl ActorSet {
             Some(Some((b, at))) => bones.get(*b).map(|w| *w * Mat4::from(*at)),
             None => bones.get(self.skeleton(&skel)?.weapon_bone?).copied(),
         }
+    }
+
+    /// The node called `name` of a skeleton that is in.
+    pub fn bone_of(&self, skeleton: &str, name: &str) -> Option<usize> {
+        bone(self.skeletons.get(skeleton)?.as_ref()?, name)
     }
 
     /// As [`Self::bones_world`], from the pose last drawn (its overlays, idles and blends
@@ -1912,7 +1958,14 @@ impl ActorSet {
     fn upload(&mut self, r: &mut Renderer, name: &str, load: Option<(ModelFile, Vec<(String, Option<Vec<u8>>)>)>) -> Option<Rc<ModelRt>> {
         let streamed = !self.sync;
         let dir = &self.dir;
-        let m = load.map(|(f, tex)| Rc::new(upload_model(r, Some(dir), &f, &tex, streamed, false)));
+        let driven = looks(dir).models.get(name);
+        let m = load.map(|(f, tex)| {
+            let mut m = upload_model(r, Some(dir), &f, &tex, streamed, false);
+            if let Some(d) = driven {
+                m.looks = m.file_index.iter().map(|fi| d.iter().find(|b| b.0 == *fi).map(|b| (b.1.clone(), b.2))).collect();
+            }
+            Rc::new(m)
+        });
         if m.is_some() {
             self.stats.models_loaded += 1;
         }
@@ -2205,11 +2258,13 @@ impl ActorSet {
             let highlight = self.highlight.filter(|h| h.0 == i).or_else(|| self.spotted.contains(&i).then_some((i, Some(0), self.spot_glow.0, self.spot_glow.1)));
             let fade = 1.0 - self.opacity.get(&i).copied().unwrap_or(1.0);
             let screen = self.screen_face.get(&i).map(|&to| (self.screen_faces.as_slice(), to));
+            // The clips that show, the one on top first.
+            let playing: Vec<(&str, f32, bool)> = idle.iter().map(|(_, c, t, _)| (c.as_str(), *t, false)).chain(clip_name.map(|c| (c, base_t, st.dead))).collect();
             let look = |model: &ModelRt, tint: Option<[f32; 3]>| {
                 let glow = highlight.map(|(_, part, strength, colour)| {
                     (pack_part_mask(&model.palette, &sk.parents, part), [colour[0], colour[1], colour[2], strength])
                 });
-                SkinLook { tint, glow, fade, foliage: false, screen }
+                SkinLook { tint, glow, fade, foliage: false, screen, states: look_states(model, &playing) }
             };
             let face = self.face.get(&i).map(Vec::as_slice);
             let cuts = self.cut.get(&i);
@@ -2320,21 +2375,41 @@ impl ActorSet {
         // them on the frame's helpers saved nothing: 1.07 against 1.12 ms a frame, and
         // 4.1 ms with the helpers allocating, device 2026-12-17 b197/b198.)
         let animated = std::mem::take(&mut self.animated);
-        for o in animated.iter().filter(|o| o.shown && o.place == place) {
+        self.carried_to.clear();
+        for (k, o) in animated.iter().enumerate().filter(|(_, o)| o.shown && o.place == place) {
             let d = o.world.w_axis.truncate().distance(camera);
-            if d > ACTOR_DISTANCE {
+            if d > SCENE_DISTANCE {
                 continue;
             }
             let (Some(sk), Some(m)) = (self.draw_rig(&o.skeleton, spawn), self.model(r, &o.model, spawn)) else { continue };
-            let rad = m.radius * o.world.x_axis.truncate().length();
-            if (rad < SMALL_RADIUS && d > SMALL_DISTANCE) || (rad < BIG_RADIUS && d > LOOSE_DISTANCE) {
+            let scale = o.world.x_axis.truncate().length();
+            let mut rad = m.radius * scale;
+            if (rad < SMALL_RADIUS && d > SMALL_DISTANCE) || (rad < BIG_RADIUS && d > LOOSE_DISTANCE) || (rad < SCENE_RADIUS && m.looks.is_empty() && d > ACTOR_DISTANCE) {
                 continue;
             }
-            let c = o.world.transform_point3(m.center);
+            let carried = self.carried(&sk, &m, o, spawn) * scale;
+            let mut c = o.world.transform_point3(m.center);
+            let mut posed = None;
+            if carried > rad {
+                let world = self.object_pose(&sk, o, Some(spawn)).unwrap_or_else(|| compose(&sk, &sk.bind_local));
+                let at = middles(&sk, &m, &world);
+                let (lo, hi) = at.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+                if lo.x <= hi.x {
+                    c = o.world.transform_point3((lo + hi) * 0.5);
+                    rad += (hi - lo).length() * 0.5 * scale;
+                }
+                self.carried_to.insert(k, (c, rad));
+                posed = Some(world);
+            } else {
+                rad += carried;
+            }
             if !planes.iter().all(|pl| pl.truncate().dot(c) + pl.w >= -rad * pl.truncate().length()) {
                 continue;
             }
-            let world = self.object_pose(&sk, o, Some(spawn)).unwrap_or_else(|| compose(&sk, &sk.bind_local));
+            let world = match posed {
+                Some(w) => w,
+                None => self.object_pose(&sk, o, Some(spawn)).unwrap_or_else(|| compose(&sk, &sk.bind_local)),
+            };
             let mut pal = Vec::with_capacity(m.palette.len() * 12);
             for &b in &m.palette {
                 let k = world.get(b).copied().unwrap_or(Affine3A::IDENTITY) * sk.inv_bind_world.get(b).copied().unwrap_or(Affine3A::IDENTITY);
@@ -2348,8 +2423,10 @@ impl ActorSet {
                 unsafe { begin(r) };
                 drew_any = true;
             }
-            let light = &crate::lamps::lit(room_light, &lamps, o.world.transform_point3(m.center));
-            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &pal, viewproj, &o.world, camera, light, None, level_of(&m, &o.world)) };
+            let light = &crate::lamps::lit(room_light, &lamps, c);
+            let playing: Vec<(&str, f32, bool)> = o.clip.iter().map(|(c, t, hold)| (c.as_str(), *t, *hold)).collect();
+            let look = SkinLook { states: look_states(&m, &playing), ..Default::default() };
+            self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &m, &pal, viewproj, &o.world, camera, light, None, &look, None, [None; 2], None, level_of(&m, &o.world)) };
         }
         if let (Place::Interior(cell), false) = (place, lamps.is_empty()) {
             self.lamps.insert(cell, lamps);
@@ -2359,6 +2436,32 @@ impl ActorSet {
             unsafe { finish(r) };
         }
         mark(7, &mut t);
+    }
+
+    /// How far, in the model's space, the clip `o` plays carries its model from where the file
+    /// rests: a vertibird's rests at the start of its flight, 16 600 units from its reference,
+    /// and its clip brings it there. 0 while the clip is not in. Measured once a clip, at
+    /// CARRY_SAMPLES places and what it may do between two of them.
+    fn carried(&mut self, sk: &SkelRt, m: &ModelRt, o: &AnimObject, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) -> f32 {
+        const CARRY_SAMPLES: usize = 24;
+        let Some((clip, ..)) = &o.clip else { return 0.0 };
+        if let Some(&v) = self.carries.get(&o.model).and_then(|c| c.get(clip)) {
+            return v;
+        }
+        let Some(a) = self.anim_async(clip, spawn) else { return 0.0 };
+        let long = (a.frames.len().max(2) - 1) as f32 / a.fps;
+        let (mut far, mut step) = (0.0f32, 0.0f32);
+        let mut before: Vec<Vec3> = Vec::new();
+        for s in 0..=CARRY_SAMPLES {
+            let mut local = sk.bind_local.clone();
+            layer_idle(&mut local, &a, long * s as f32 / CARRY_SAMPLES as f32, 1.0, None);
+            let at = middles(sk, m, &compose(sk, &local));
+            far = at.iter().fold(far, |f, p| f.max(p.distance(m.center)));
+            step = at.iter().zip(&before).fold(step, |f, (p, q)| f.max(p.distance(*q)));
+            before = at;
+        }
+        self.carries.entry(o.model.clone()).or_default().insert(clip.clone(), far + step);
+        far + step
     }
 
     /// An animated object's bones in its model's space, posed by its clip (a clip not read
@@ -2389,6 +2492,21 @@ impl ActorSet {
         Some(world.iter().map(|b| o.world * Mat4::from(*b)).collect())
     }
 }
+
+/// Where each bone of a model's palette puts the model's middle, in the model's space: the
+/// model lies within its radius of these.
+fn middles(sk: &SkelRt, m: &ModelRt, world: &[Affine3A]) -> Vec<Vec3> {
+    m.palette
+        .iter()
+        .map(|&b| (world.get(b).copied().unwrap_or(Affine3A::IDENTITY) * sk.inv_bind_world.get(b).copied().unwrap_or(Affine3A::IDENTITY)).transform_point3(m.center))
+        .collect()
+}
+
+/// Animated objects this big (REPCONN's rockets under their dome, vertibirds) are played and
+/// drawn as far as the original keeps the cells around the player: two cells on each side
+/// (uGridsToLoad 5), which is how far the platform is that one watches the launch from.
+pub const SCENE_RADIUS: f32 = 700.0;
+pub const SCENE_DISTANCE: f32 = 12288.0;
 
 /// Animated objects smaller than this radius are drawn within [`LOOSE_DISTANCE`], bigger
 /// ones (gates, reflectors) within [`ACTOR_DISTANCE`] [design].
@@ -2763,6 +2881,7 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
     let mut unlit = Vec::new();
     let mut skin = Vec::new();
     let mut shine = Vec::new();
+    let mut falloff = Vec::new();
     let mut file_index = Vec::new();
     let mut levels = Vec::new();
     let mut file_batches: Vec<(Option<usize>, Alpha)> = Vec::new();
@@ -2771,6 +2890,7 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
             1 => Alpha::Test(b.alpha_ref),
             2 | 3 => Alpha::Blend,
             4 => Alpha::Add,
+            5 => Alpha::Multiply,
             _ => Alpha::Opaque,
         };
         file_batches.push((tex_ids.get(b.texture as usize).copied().flatten(), alpha));
@@ -2784,6 +2904,7 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
             1 => Alpha::Test(b.alpha_ref),
             2 | 3 => Alpha::Blend,
             4 => Alpha::Add,
+            5 => Alpha::Multiply,
             _ => Alpha::Opaque,
         };
         let tex = tex_ids.get(b.texture as usize).copied().flatten();
@@ -2803,13 +2924,14 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
             unlit.push(b.alpha & 0x10 != 0);
             skin.push(if b.alpha & 0x20 != 0 { 1 } else if b.alpha & 0x40 != 0 { 2 } else { 0 });
             shine.push(shine_of(dir, f.textures.get(b.texture as usize).map(String::as_str)));
+            falloff.push(if alpha.blended() { b.alpha_ref } else { 0 });
             file_index.push(fi);
         }
     }
     let (lo, hi) = (Vec3::from(f.min), Vec3::from(f.max));
     let size = hi - lo;
     let body_size = body_size(size);
-    ModelRt { palette: f.palette.iter().map(|&p| p as usize).collect(), batches, tex_ids: retained_tex, custom, file_index, levels, unlit, skin, shine, center: (lo + hi) * 0.5, radius: size.length() * 0.5, body_size, additive: f.batches.iter().any(|b| b.alpha & 0x0F == 3), file_batches }
+    ModelRt { palette: f.palette.iter().map(|&p| p as usize).collect(), batches, tex_ids: retained_tex, custom, file_index, levels, unlit, skin, shine, falloff, looks: Vec::new(), center: (lo + hi) * 0.5, radius: size.length() * 0.5, body_size, additive: f.batches.iter().any(|b| b.alpha & 0x0F == 3), file_batches }
 }
 
 /// How far off a person or a thing may look for its distance, in pixels.
@@ -2851,7 +2973,7 @@ unsafe fn finish(r: &mut Renderer) {
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_model(r: &mut Renderer, programs: &[(glow::Program, Uniforms); 2], m: &ModelRt, pal: &[f32], viewproj: &Mat4, world_m: &Mat4, camera: Vec3, light: &Lighting, tex_override: Option<glow::Texture>, level: usize) -> u64 {
+unsafe fn draw_model(r: &mut Renderer, programs: &[(glow::Program, Uniforms); PROGRAMS], m: &ModelRt, pal: &[f32], viewproj: &Mat4, world_m: &Mat4, camera: Vec3, light: &Lighting, tex_override: Option<glow::Texture>, level: usize) -> u64 {
     draw_model_skin(r, programs, m, pal, viewproj, world_m, camera, light, tex_override, &SkinLook::default(), None, [None; 2], None, level)
 }
 
@@ -2883,6 +3005,8 @@ struct SkinLook<'a> {
     glow: Option<([f32; 4], [f32; 4])>,
     /// How see-through (1 - the script's actor alpha): 0 draws it as it is.
     fade: f32,
+    /// The looks its sequences give its batches (`look_states`); empty: at rest.
+    states: Vec<Option<State>>,
     /// The faces of a Securitron's screen and the one drawn instead of them.
     screen: Option<(&'a [usize], usize)>,
 }
@@ -2917,17 +3041,21 @@ fn bone_palette(world: &[Affine3A], sk: &SkelRt, m: &ModelRt) -> Vec<f32> {
     pal
 }
 
-unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms); 2], m: &ModelRt, pal: &[f32], viewproj: &Mat4, world_m: &Mat4, camera: Vec3, light: &Lighting, tex_override: Option<glow::Texture>, look: &SkinLook, face: Option<&[(usize, GpuPart)]>, skins: [Option<usize>; 2], cut_set: Option<&CutSet>, level: usize) -> u64 {
+unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms); PROGRAMS], m: &ModelRt, pal: &[f32], viewproj: &Mat4, world_m: &Mat4, camera: Vec3, light: &Lighting, tex_override: Option<glow::Texture>, look: &SkinLook, face: Option<&[(usize, GpuPart)]>, skins: [Option<usize>; 2], cut_set: Option<&CutSet>, level: usize) -> u64 {
     use glow::HasContext;
     let mut tris = 0;
     let gl = &r.gl;
     // The batches to draw: the model's (with an actor's own copies where it has them, and
     // some left out), then the caps of what is gone.
     let face = face.filter(|_| level < STILL_FACE);
-    let mut items: Vec<(&GpuPart, bool, u8, (u32, i32), [f32; 3])> = Vec::with_capacity(m.batches.len() + 2);
+    let mut items: Vec<(&GpuPart, bool, u8, (u32, i32), [f32; 3], u8, Option<State>)> = Vec::with_capacity(m.batches.len() + 2);
     for (k, part) in m.batches.iter().enumerate() {
         let fbi = m.file_index.get(k).copied();
         if cut_set.is_some_and(|c| fbi.is_some_and(|f| c.hide.contains(&f))) {
+            continue;
+        }
+        let state = look.states.get(k).copied().flatten().or_else(|| m.looks.get(k)?.as_ref().map(|l| State::rest(l.1)));
+        if state.is_some_and(|s| s.alpha < 0.004) {
             continue;
         }
         // A speaking face's own copy of this batch, when it has one.
@@ -2936,51 +3064,63 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         let part = cut_set.and_then(|c| c.parts.iter().find(|(fb, _)| Some(*fb) == fbi)).map_or(part, |(_, p)| p);
         // A copy of its own has the whole batch only.
         let span = if std::ptr::eq(part, shared) { m.levels[k][level] } else { (0, part.index_count) };
-        items.push((part, m.unlit.get(k).copied().unwrap_or(false), m.skin.get(k).copied().unwrap_or(0), span, m.shine.get(k).copied().unwrap_or([0.0, 0.0, 18.0])));
+        items.push((part, m.unlit.get(k).copied().unwrap_or(false), m.skin.get(k).copied().unwrap_or(0), span, m.shine.get(k).copied().unwrap_or([0.0, 0.0, 18.0]), m.falloff.get(k).copied().unwrap_or(0), state));
     }
     if let Some(c) = cut_set {
         for (fb, p) in &c.parts {
             if !m.file_index.contains(fb) {
-                items.push((p, false, 0, (0, p.index_count), [0.0, 0.0, 18.0]));
+                items.push((p, false, 0, (0, p.index_count), [0.0, 0.0, 18.0], 0, None));
             }
         }
     }
     // What is the same for every batch is given to each program once (a vitaGL draw copies all
     // the uniforms of a stage anew when one of them was set: the bones alone are 3 KiB).
-    let mut given = [None; 2];
+    let mut given = [None; PROGRAMS];
     let mut current = None;
     // Set only when it changes, per program (each keeps its own uniforms), and the blend
     // and depth state likewise: as the user's Rust port's draw loop keeps the last mode, cut,
     // texture and matrices (native/nvv_render.c `nvv_render_frame`, `bound_cut`,
     // `nvv_texture_cache_bind`). The opacity is a vertex uniform: set per batch, it had vitaGL
     // copy the 3 KiB of bones again for every batch. The same state at every draw.
-    let mut given_opacity = [false; 2];
-    let mut given_shine = [[f32::NAN; 3]; 2];
-    let mut given_ref = [f32::NAN; 2];
-    let mut given_blend: Option<(bool, u32, bool)> = None;
+    let mut given_opacity = [false; PROGRAMS];
+    let mut given_shine = [[f32::NAN; 3]; PROGRAMS];
+    let mut given_ref = [f32::NAN; PROGRAMS];
+    let mut given_fall = 0;
+    let mut given_blend: Option<(bool, (u32, u32), bool)> = None;
     let mut given_tex: Option<glow::Texture> = None;
-    for (part, unlit, skin_kind, (first, count), shine) in items {
+    for (part, unlit, skin_kind, (first, count), shine, mark, state) in items {
         // Blended branch cards otherwise write depth even in transparent texels.
         let branches = look.foliage && part.alpha == Alpha::Blend;
         let cut = branches || matches!(part.alpha, Alpha::Test(_));
-        let (program, u) = &programs[cut as usize];
-        if current != Some(cut) {
+        let fall = nvv_cooked::falloff::of(mark).filter(|_| !cut);
+        let p = if state.is_some() { 3 } else if fall.is_some() { 2 } else { cut as usize };
+        let (program, u) = &programs[p];
+        if current != Some(p) {
             gl.use_program(Some(*program));
-            current = Some(cut);
+            current = Some(p);
         }
-        // What is added to the picture fades to nothing in the fog, and takes no part of the
-        // grade's offset, which the picture already has.
-        let adds = m.additive || part.alpha == Alpha::Add;
-        if given[cut as usize] != Some((unlit, adds)) {
+        if let Some(s) = state {
+            gl.uniform_4_f32(u.look.as_ref(), s.colour[0], s.colour[1], s.colour[2], s.alpha);
+            gl.uniform_4_f32(u.look_uv.as_ref(), s.shift[0], s.shift[1], s.scale[0], s.scale[1]);
+            let [a, b, c, d] = fall.map_or([0.0, 0.0, 1.0, 0.0], |[first, last, from, to]| [first, 1.0 / (last - first), from, to - from]);
+            gl.uniform_4_f32(u.fall.as_ref(), a, b, c, d);
+        } else if let Some([first, last, from, to]) = fall.filter(|_| given_fall != mark) {
+            gl.uniform_4_f32(u.fall.as_ref(), first, 1.0 / (last - first), from, to - from);
+            given_fall = mark;
+        }
+        // How it is put on the picture: the whole model added (a muzzle flash) or this batch's own.
+        let onto = if m.additive { Alpha::Add } else if part.alpha.blended() { part.alpha } else { Alpha::Opaque };
+        let adds = matches!(onto, Alpha::Add | Alpha::Multiply);
+        if given[p] != Some((unlit, onto)) {
             // An unlit batch shows its texture as it is: no sun, full ambient.
             let (sun, ambient) = if unlit { (Vec3::ZERO, Vec3::ONE) } else { (light.sun_col, light.ambient) };
             gl.uniform_3_f32(u.sun_col.as_ref(), sun.x, sun.y, sun.z);
             gl.uniform_3_f32(u.ambient.as_ref(), ambient.x, ambient.y, ambient.z);
-            let (fog, grade) = if adds { (Vec3::ZERO, crate::grade_of_added(&light.grade)) } else { (light.fog_col, light.grade) };
+            let (fog, grade) = crate::blended_look(onto, light.fog_col, &light.grade);
             gl.uniform_3_f32(u.fog_col.as_ref(), fog.x, fog.y, fog.z);
             crate::set_grade(gl, &u.grade, &grade);
         }
-        if given[cut as usize].replace((unlit, adds)).is_none() {
+        if given[p].replace((unlit, onto)).is_none() {
             gl.uniform_matrix_4_f32_slice(u.viewproj.as_ref(), false, &crate::about_origin(viewproj, camera).to_cols_array());
             gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &crate::model_about(&world_m, camera).to_cols_array());
             gl.uniform_3_f32(u.origin.as_ref(), camera.x, camera.y, camera.z);
@@ -3005,7 +3145,6 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             _ => -1.0,
         };
         let opacity = (1.0 - look.fade).clamp(0.0, 1.0);
-        let p = cut as usize;
         if !given_opacity[p] {
             gl.uniform_1_f32(u.opacity.as_ref(), opacity);
             given_opacity[p] = true;
@@ -3024,22 +3163,21 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             given_ref[p] = edge;
         }
         // (blend on, its destination factor, depth written)
-        let blend = if opacity < 1.0 && !part.alpha.blended() {
+        let blend = if (opacity < 1.0 || state.is_some_and(|s| s.alpha < 0.996)) && !part.alpha.blended() {
             // See-through by script: blended over what is behind, leaving the depth as it
             // was (its own far side shows through, as a hologram's does).
-            (true, glow::ONE_MINUS_SRC_ALPHA, false)
+            (true, crate::blend_factors(Alpha::Blend), false)
         } else if part.alpha.blended() {
             // Additive: the whole model (a muzzle flash, code 3) or this batch (code 4: a
             // Securitron's screen noise and glass).
-            let additive = m.additive || part.alpha == Alpha::Add;
-            (true, if additive { glow::ONE } else { glow::ONE_MINUS_SRC_ALPHA }, !additive)
+            (true, crate::blend_factors(onto), !adds)
         } else {
-            (false, 0, true)
+            (false, (0, 0), true)
         };
         if given_blend != Some(blend) {
             if blend.0 {
                 gl.enable(glow::BLEND);
-                gl.blend_func(glow::SRC_ALPHA, blend.1);
+                gl.blend_func(blend.1 .0, blend.1 .1);
             } else {
                 gl.disable(glow::BLEND);
             }
@@ -3069,7 +3207,7 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
 /// last over a cleared depth buffer with its own projection, so it never sinks into walls.
 pub struct ViewModel {
     model: ModelRt,
-    programs: [(glow::Program, Uniforms); 2],
+    programs: [(glow::Program, Uniforms); PROGRAMS],
     pub triangles: u64,
 }
 
@@ -3122,7 +3260,7 @@ impl ViewModel {
 pub struct PosedView {
     sk: SkelRt,
     model: ModelRt,
-    programs: [(glow::Program, Uniforms); 2],
+    programs: [(glow::Program, Uniforms); PROGRAMS],
     /// Its sequences' clips by name, and each one's length (seconds).
     clips: Vec<(String, AnimRt, f32)>,
 }
@@ -3250,11 +3388,27 @@ fn body_size(size: Vec3) -> (f32, f32) {
     ((size.z * 0.17).max(size.x.min(size.y) * 0.375), size.z)
 }
 
-pub(crate) fn shared_programs(r: &mut Renderer) -> Result<[(glow::Program, Uniforms); 2], String> {
+/// `actors/looks.txt`, read once.
+static LOOKS: std::sync::OnceLock<nvv_cooked::looks::Looks> = std::sync::OnceLock::new();
+
+/// What sequences change of the look of shapes, of the prepared folder `dir`.
+pub fn looks(dir: &Path) -> &'static nvv_cooked::looks::Looks {
+    LOOKS.get_or_init(|| nvv_cooked::looks::Looks::load(dir))
+}
+
+/// The look each of `m`'s batches has while `playing` play (clip, seconds into it, held at its
+/// end), the first that drives a shape deciding it.
+fn look_states(m: &ModelRt, playing: &[(&str, f32, bool)]) -> Vec<Option<State>> {
+    let Some(all) = LOOKS.get().filter(|_| !m.looks.is_empty()) else { return Vec::new() };
+    let of = |shape: &str, rest: [f32; 4]| playing.iter().find_map(|(c, t, hold)| all.clips.get(*c)?.state(shape, *t, *hold, State::rest(rest)));
+    m.looks.iter().map(|l| l.as_ref().and_then(|(shape, rest)| of(shape, *rest))).collect()
+}
+
+pub(crate) fn shared_programs(r: &mut Renderer) -> Result<[(glow::Program, Uniforms); PROGRAMS], String> {
     if let Some(cached) = r.actor_programs {
         return Ok(cached);
     }
-    let programs = unsafe { [build(r, "#define SHINE\n")?, build(r, "#define SHINE\n#define CUTOUT\n")?] };
+    let programs = unsafe { [build(r, "#define SHINE\n")?, build(r, "#define SHINE\n#define CUTOUT\n")?, build(r, "#define SHINE\n#define FALL\n")?, build(r, "#define SHINE\n#define CUTOUT\n#define FALL\n#define LOOK\n")?] };
     r.actor_programs = Some(programs);
     Ok(programs)
 }
@@ -3295,6 +3449,9 @@ unsafe fn build(r: &Renderer, defines: &str) -> Result<(glow::Program, Uniforms)
             point: loc("u_point"),
             point_col: loc("u_point_col"),
             shine: loc("u_shine"),
+            fall: loc("u_fall"),
+            look: loc("u_look"),
+            look_uv: loc("u_look_uv"),
         },
     ))
 }

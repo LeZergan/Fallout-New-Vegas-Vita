@@ -93,12 +93,15 @@ pub enum AlphaKind {
     Blend = 2,
     /// Additive (NiAlphaProperty's destination factor ONE).
     Add = 3,
+    /// The picture times its colour (soft shadows round furniture and lamps).
+    Multiply = 4,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Batch {
     pub texture: u16,
     pub alpha: AlphaKind,
+    /// Alpha-tested: the threshold; blended: its view-angle falloff ([`falloff::of`]).
     pub alpha_ref: u8,
     pub tier: Tier,
     /// The batch's cell inside its square: for cooked cells the 1024-unit chunk (0..15); for
@@ -393,31 +396,50 @@ impl CookedCell {
     /// From the runs `to_packed` made: the front's three (four with land), then a run of vertices
     /// for each page, then one of indices for each.
     fn from_runs(mut runs: codec::Runs<'_>) -> io::Result<CookedCell> {
+        let (mut cell, counts) = Self::front_of(&mut runs)?;
+        for &c in &counts {
+            cell.pages.push(Page { vertices: Self::vertices_of(&mut runs, c)?, indices: Vec::new() });
+        }
+        for (p, &c) in cell.pages.iter_mut().zip(&counts) {
+            p.indices = Self::indices_of(&mut runs, c)?;
+        }
+        Ok(cell)
+    }
+
+    /// A packed cell's all but its pages, how many vertices and indices each of those has, and
+    /// the rest of the file to go on with ([`Self::vertices_of`] for each page, then
+    /// [`Self::indices_of`] for each). None for a file not packed by runs.
+    pub fn open_paged(bytes: &[u8]) -> io::Result<Option<(CookedCell, Vec<(usize, usize)>, codec::Paused)>> {
+        let Some(mut runs) = codec::Runs::open(bytes)? else { return Ok(None) };
+        let (cell, counts) = Self::front_of(&mut runs)?;
+        Ok(Some((cell, counts, codec::Paused::new(runs))))
+    }
+
+    /// The next page's vertices, `count` its numbers of vertices and indices.
+    pub fn vertices_of(runs: &mut codec::Runs<'_>, count: (usize, usize)) -> io::Result<Vec<u8>> {
+        let mut vertices = Vec::with_capacity(count.0 * VERTEX_BYTES);
+        runs.read(&mut vertices)?;
+        if vertices.len() != count.0 * VERTEX_BYTES { Err(bad("cooked cell: not its runs")) } else { Ok(vertices) }
+    }
+
+    /// The next page's indices, after all the vertices.
+    pub fn indices_of(runs: &mut codec::Runs<'_>, count: (usize, usize)) -> io::Result<Vec<u16>> {
+        let indices = runs.read_indices()?;
+        if indices.len() != count.1 { Err(bad("cooked cell: not its runs")) } else { Ok(indices) }
+    }
+
+    fn front_of(runs: &mut codec::Runs<'_>) -> io::Result<(CookedCell, Vec<(usize, usize)>)> {
         let pages = runs.left().checked_sub(3).ok_or_else(|| bad("cooked cell: cut short"))? / 2;
         let mut front = Vec::new();
         while runs.left() > pages * 2 {
             runs.read(&mut front)?;
         }
         let mut r = Take(&front);
-        let (mut cell, counts) = Self::read_front(&mut r)?;
+        let (cell, counts) = Self::read_front(&mut r)?;
         if counts.len() != pages || !r.0.is_empty() {
             return Err(bad("cooked cell: not its runs"));
         }
-        for c in &counts {
-            let mut vertices = Vec::with_capacity(c.0 * VERTEX_BYTES);
-            runs.read(&mut vertices)?;
-            if vertices.len() != c.0 * VERTEX_BYTES {
-                return Err(bad("cooked cell: not its runs"));
-            }
-            cell.pages.push(Page { vertices, indices: Vec::new() });
-        }
-        for (p, c) in cell.pages.iter_mut().zip(&counts) {
-            p.indices = runs.read_indices()?;
-            if p.indices.len() != c.1 {
-                return Err(bad("cooked cell: not its runs"));
-            }
-        }
-        Ok(cell)
+        Ok((cell, counts))
     }
 
     fn from_raw(raw: &[u8]) -> io::Result<CookedCell> {
@@ -452,6 +474,7 @@ impl CookedCell {
                 1 => AlphaKind::Test,
                 2 => AlphaKind::Blend,
                 3 => AlphaKind::Add,
+                4 => AlphaKind::Multiply,
                 _ => AlphaKind::Opaque,
             };
             let (alpha_ref, tier, cell_index) = (r.u8()?, Tier::from_u8(r.u8()?), r.u8()?);
@@ -561,6 +584,7 @@ pub fn read_textures(dir: &std::path::Path, names: &[String]) -> Vec<Option<Vec<
 }
 
 pub mod codec;
+pub mod falloff;
 pub mod gputex;
 pub mod keep;
 pub mod wanted;
@@ -573,6 +597,7 @@ pub mod words;
 pub mod collision;
 pub mod interiors;
 pub mod loose;
+pub mod looks;
 pub mod objects;
 pub mod nav;
 pub mod sky;
@@ -640,6 +665,7 @@ mod tests {
         assert_eq!(cell.pages[0].indices[6..9], [6, 5, 7]);
         let bytes = cell.to_packed().unwrap();
         assert_eq!(CookedCell::from_bytes(&bytes).unwrap(), cell);
+        assert_eq!(by_pages(&bytes), cell);
         assert_eq!(CookedCell::from_bytes(&unpack(&bytes).unwrap()).unwrap(), cell);
         // Cut short or bent, it is an error, not a crash.
         let raw = unpack(&bytes).unwrap().to_vec();
@@ -653,6 +679,42 @@ mod tests {
         assert_eq!(i16::from_le_bytes([v[0], v[1]]), 2); // 1.0 / 0.5
         assert_eq!(i16::from_le_bytes([v[UV_AT], v[UV_AT + 1]]), 512);
         assert_eq!(v[COLOR_AT..VERTEX_BYTES], [1, 2, 3, 4]);
+    }
+
+    /// The cell of `bytes`, unpacked a page at a time and put down between.
+    fn by_pages(bytes: &[u8]) -> CookedCell {
+        let (mut cell, counts, mut rest) = CookedCell::open_paged(bytes).unwrap().unwrap();
+        for &c in &counts {
+            let mut runs = rest.resume(bytes).unwrap();
+            cell.pages.push(Page { vertices: CookedCell::vertices_of(&mut runs, c).unwrap(), indices: Vec::new() });
+            rest = codec::Paused::new(runs);
+        }
+        for (k, &c) in counts.iter().enumerate() {
+            let mut runs = rest.resume(bytes).unwrap();
+            cell.pages[k].indices = CookedCell::indices_of(&mut runs, c).unwrap();
+            rest = codec::Paused::new(runs);
+        }
+        cell
+    }
+
+    /// NVV_COOKED: every room of the cook comes the same in pieces as whole; tells the biggest.
+    #[test]
+    #[ignore]
+    fn every_room_in_pieces_is_the_room() {
+        let dir = std::path::PathBuf::from(std::env::var("NVV_COOKED").unwrap());
+        let (mut rooms, mut whole, mut piece) = (0, (0, 0), 0);
+        for l in std::fs::read_to_string(dir.join("interiors/interiors.txt")).unwrap().lines() {
+            let mut w = l.split(' ');
+            let (Some("interior"), Some(id)) = (w.next(), w.next().and_then(|w| u32::from_str_radix(w, 16).ok())) else { continue };
+            let Some(bytes) = worldpak::read(&dir, &dir.join("interiors").join(interiors::file_name(id))) else { continue };
+            let cell = by_pages(&bytes);
+            assert!(cell == CookedCell::from_bytes(&bytes).unwrap(), "{id:08X}");
+            rooms += 1;
+            whole = whole.max((cell.pages.iter().map(|p| p.vertices.len() + p.indices.len() * 2).sum::<usize>(), id));
+            piece = cell.pages.iter().map(|p| p.vertices.len().max(p.indices.len() * 2)).fold(piece, usize::max);
+        }
+        println!("{rooms} rooms; the biggest {:08X} {:.1} MiB whole, the biggest piece {:.1} MiB", whole.1, whole.0 as f32 / 1048576.0, piece as f32 / 1048576.0);
+        assert!(rooms > 300);
     }
 
     #[test]

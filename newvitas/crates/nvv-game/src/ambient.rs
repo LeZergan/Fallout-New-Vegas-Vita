@@ -93,6 +93,8 @@ pub struct Ambient {
     squares: HashMap<(Place, i32, i32), Vec<u32>>,
     /// How far the farthest heard of them reaches (once, as the first look finds it).
     farthest: Option<f32>,
+    /// The markers that sound once as they are shown, and whether each was last seen shown.
+    once: Vec<(Marker, Option<bool>)>,
     pub data: HashMap<u32, SoundData>,
     spaces: HashMap<u32, [Option<u32>; 4]>,
     icells: HashMap<u32, u32>,
@@ -147,14 +149,19 @@ impl Ambient {
                         a.data.insert(s, SoundData { flags, chance, start, stop });
                     }
                 }
-                Some(&"mark") => {
+                Some(&kind @ ("mark" | "once")) => {
                     let place = match f.get(2).map(|p| p.split_at(1)) {
                         Some(("W", id)) => u32::from_str_radix(id, 16).ok().map(Place::Exterior),
                         Some(("I", id)) => u32::from_str_radix(id, 16).ok().map(Place::Interior),
                         _ => None,
                     };
                     if let (Some(reference), Some(place), Some(x), Some(y), Some(z), Some(sound)) = (hex(f.get(1)), place, num(3), num(4), num(5), hex(f.get(6))) {
-                        a.markers.push(Marker { reference, place, pos: Vec3::new(x, y, z), sound, disabled: f.get(7) == Some(&"1") });
+                        let m = Marker { reference, place, pos: Vec3::new(x, y, z), sound, disabled: f.get(7) == Some(&"1") };
+                        if kind == "once" {
+                            a.once.push((m, None));
+                        } else {
+                            a.markers.push(m);
+                        }
                     }
                 }
                 Some(&"space") => {
@@ -451,6 +458,18 @@ impl Ambient {
             return;
         }
         self.look_in = 1.0;
+        // One already shown when the player comes to it has played.
+        for (m, was) in self.once.iter_mut() {
+            if m.place != place {
+                *was = None;
+                continue;
+            }
+            let shown = enabled(m.reference).unwrap_or(!m.disabled);
+            if was.replace(shown) == Some(false) && shown {
+                let two_d = self.data.get(&m.sound).is_some_and(|d| d.flags & TWO_D != 0);
+                snd.scripted(m.sound, (!two_d).then_some(m.pos), ear, forward);
+            }
+        }
         // Which markers sound now: in this place, within reach, in their hours, enabled.
         let mut near: Vec<(f32, usize)> = Vec::new();
         let farthest = *self.farthest.get_or_insert_with(|| self.data.keys().filter_map(|&s| snd.sound_range(s)).fold(2000.0, |f, r| f.max(r.1)));

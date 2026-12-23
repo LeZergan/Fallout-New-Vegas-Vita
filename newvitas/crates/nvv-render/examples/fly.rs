@@ -1087,7 +1087,7 @@ fn main() {
     let fog_far = detail("NVV_FOG", if use_lod { 300000.0 } else { 14000.0 });
     let light = Lighting { fog_near: fog_far * 0.667, fog_far, ..Lighting::default() };
     let proj = Mat4::perspective_rh_gl(65f32.to_radians(), W as f32 / H as f32, 10.0, fog_far + 2000.0);
-    let mut lod = (use_lod && view_world == WASTELAND_NV).then(|| CookedWorld::new_lod(&std::env::var_os("NVV_LOD_DIR").map_or(dir.clone(), Into::into), WASTELAND_NV, StreamConfig { radius: 2, unload_radius: 3, upload_budget_ms: 2.0, max_in_flight: 3 }));
+    let mut lod = (use_lod && view_world == WASTELAND_NV).then(|| CookedWorld::new_lod(&std::env::var_os("NVV_LOD_DIR").map_or(dir.clone(), Into::into), WASTELAND_NV, (0, 0), StreamConfig { radius: 2, unload_radius: 3, upload_budget_ms: 2.0, max_in_flight: 3 }));
     let mut world = CookedWorld::new(&dir, view_world, StreamConfig { radius, unload_radius: radius + 1, upload_budget_ms: 4.0, max_in_flight: 3 });
     let spawn = |job: Box<dyn FnOnce() + Send>| {
         std::thread::spawn(job);
@@ -1167,7 +1167,7 @@ fn main() {
                                 Tile { col: 2, row: -1, title: "STR".into(), value: "2".into() },
                             ],
                             condition: Some(0.72),
-                            wide: Some("9mm Round (36)".into()),
+                            wide: Some("9mm Round (36)".into()), effects: String::new()
                         };
                         let m = ItemMenu {
                             barter,
@@ -1223,7 +1223,7 @@ fn main() {
                             alpha: 1.0,
                             marks,
                             sneak: Some(SneakWord::Caution),
-                            enemy: Some(EnemyBar { name: "Bark Scorpion".into(), health: 0.62, hostile: true, dt_shield: Some(false), anatomy: None, preview: 0.0, time: 0.0 }),
+                            enemy: Some(EnemyBar { name: "Bark Scorpion".into(), health: 0.62, hostile: true, shielded: false, anatomy: None, preview: 0.0, time: 0.0 }),
                             // Hardcore's words: thirsty (Minor), hungry (Advanced), RAD red, one limb.
                             needs: {
                                 use nvv_game::hud::NeedLook;
@@ -1257,7 +1257,7 @@ fn main() {
                                 Tile { col: 2, row: -1, title: "STR".into(), value: "2".into() },
                             ],
                             condition: Some(0.72),
-                            wide: Some("9mm Round (36)".into()),
+                            wide: Some("9mm Round (36)".into()), effects: String::new()
                         });
                         let st = Status {
                             name: "Courier", health: 95.0, max_health: 110.0, kills: 3, hour: 14.0, location: "Goodsprings", weapon: "9mm Pistol", damage: 18.0, mag: 13, clip: 13, reserve: 36, ammo: "9mm",
@@ -1357,7 +1357,7 @@ fn main() {
                         let scroll = std::cell::Cell::new(0.0f32);
                         let mut icons = ItemIcons::load(&dir);
                         let icon = icons.show(&mut r, 0x000E3778);
-                        let card = Card { icon, tiles: vec![Tile { col: 1, row: 0, title: "WG".into(), value: "1".into() }, Tile { col: 2, row: 0, title: "VAL".into(), value: "15".into() }], condition: None, wide: None };
+                        let card = Card { icon, tiles: vec![Tile { col: 1, row: 0, title: "WG".into(), value: "1".into() }, Tile { col: 2, row: 0, title: "VAL".into(), value: "15".into() }], condition: None, wide: None, effects: String::new() };
                         let ingredients = vec![("Bighorner Meat (2/1)".to_string(), true), ("Barrel Cactus Fruit (0/1)".to_string(), false)];
                         let m = RecipeMenu {
                             title: "RECIPES",

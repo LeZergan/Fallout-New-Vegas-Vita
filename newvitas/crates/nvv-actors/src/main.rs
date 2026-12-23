@@ -43,6 +43,7 @@ mod holsters;
 mod idles;
 mod loot;
 mod marks;
+mod looks;
 mod loose;
 mod objects;
 mod outfits;
@@ -119,6 +120,8 @@ struct Model {
     parts: Vec<Vec<u16>>,
     /// Head parts with face morphs: (batch, first vertex, vertex count, morph set).
     face_parts: Vec<(usize, usize, usize, String)>,
+    /// The batches sequences drive the look of.
+    looks: Vec<nvv_cooked::looks::Batch>,
 }
 
 /// The positions of a model's vertices, batch after batch.
@@ -185,11 +188,22 @@ struct Out {
     /// Set (to the skeleton's path) while models are only listed for [`Out::bake_queue`].
     defer: Option<String>,
     queue: Vec<Job>,
+    /// What sequences change of the cooked models' looks. Added to `actors/looks.txt` when
+    /// this goes.
+    looks: nvv_cooked::looks::Looks,
 }
 
 impl Drop for Out {
     fn drop(&mut self) {
         nvv_cooked::wanted::add(&self.dir, &self.wanted).expect("the textures' sizes");
+        // Only the clips that were cooked, now or before (a creature's folder has more).
+        let dir = &self.dir;
+        self.looks.clips.retain(|n, _| nvv_cooked::texpak::read_actor_file(dir, "anims", n).is_some());
+        if !self.looks.is_empty() {
+            use std::io::Write;
+            let path = self.dir.join(fmt::ACTOR_DIR).join(nvv_cooked::looks::FILE);
+            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(self.looks.write().as_bytes())).expect("actors/looks.txt");
+        }
         if !self.speeds.is_empty() {
             use std::io::Write;
             let mut lines: Vec<String> = self.speeds.iter().map(|(n, v)| format!("{n} {v:.1}\n")).collect();
@@ -251,6 +265,7 @@ impl Out {
             measuring: false,
             defer: None,
             queue: Vec::new(),
+            looks: Default::default(),
         }
     }
 
@@ -866,6 +881,14 @@ impl Out {
                 Err(_) => self.bump("part models unreadable"),
             }
         }
+        // A creature's own clips change the look of its shapes (the faces on Mr House's screen).
+        if let (None, Some(folder)) = (skin, parts.first().and_then(|p| p.model.rsplit_once('\\')).map(|(f, _)| f.to_string()).filter(|f| f.contains("\\creatures\\"))) {
+            let seqs = looks::of_folder(self, &folder);
+            if !seqs.is_empty() {
+                let clips = looks::assign(&mut shapes, &seqs, true);
+                self.add_looks(clips);
+            }
+        }
         // The open Pip-Boy's arm: the left arm alone (its outfit's sleeves came as a pair, the
         // right one ending where its hand is left out).
         if LEFT_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
@@ -892,8 +915,11 @@ impl Out {
 
     /// Writes the model of `shapes` (bound to `sk`'s bones) as `actors/models/<hash of key>.nvm`.
     pub(crate) fn write_model(&mut self, key: &str, sk: &Skeleton, shapes: &[ActorShape]) -> Option<String> {
-        let Model { file, parts, face_parts } = self.model_file(sk, shapes);
+        let Model { file, parts, face_parts, looks } = self.model_file(sk, shapes);
         let name = model_name(key);
+        if !looks.is_empty() {
+            self.looks.models.insert(name.clone(), looks);
+        }
         for (b, first, n, set) in face_parts {
             self.face_lines.push(format!("{name} {b} {first} {n} {set}"));
         }
@@ -917,6 +943,24 @@ impl Out {
             return out;
         }
         for s in shapes {
+            // Lit by a sequence: at full white, coloured as it is drawn.
+            if let (Some(path), Some(glow), Some(look)) = (&s.texture, &s.whole_glow, &s.look_glow) {
+                let cut = match s.alpha {
+                    Some(Alpha::Test(t)) => Some(t),
+                    Some(Alpha::Blend) => Some(60),
+                    _ => None,
+                };
+                let key = format!("{path}|glow|{:?}|{:.3?}|{cut:?}", glow.map, glow.color);
+                if !self.textures.contains_key(&key) {
+                    let name = self.glow_texture(&key, path, glow, cut);
+                    self.textures.insert(key.clone(), name);
+                }
+                if self.textures[&key].is_some() {
+                    self.bump("shapes that sequences light");
+                    out.push(ActorShape { texture: Some(key), alpha: Some(Alpha::Add), unlit: true, glow: None, look: Some(look.clone()), look_glow: None, ..s.clone() });
+                }
+                continue;
+            }
             let (Some(path), Some(glow), false) = (&s.texture, &s.glow, s.unlit || s.cap || s.skin != 0 || s.alpha.is_some_and(|a| a.blended())) else { continue };
             let cut = if let Some(Alpha::Test(t)) = s.alpha { Some(t) } else { None };
             let key = format!("{path}|glow|{:?}|{:.3?}|{cut:?}", glow.map, glow.color);
@@ -949,6 +993,17 @@ impl Out {
         Some(name)
     }
 
+    /// The sequences' tracks of what they show, kept with the rest (`actors/looks.txt`).
+    pub(crate) fn add_looks(&mut self, clips: HashMap<String, nvv_cooked::looks::Clip>) {
+        for (name, c) in clips {
+            let to = self.looks.clips.entry(name).or_insert_with(|| nvv_cooked::looks::Clip { length: c.length, tracks: Vec::new() });
+            for (shape, t) in c.tracks {
+                to.tracks.retain(|x| x.0 != shape);
+                to.tracks.push((shape, t));
+            }
+        }
+    }
+
     /// The model of `shapes`, in memory.
     fn model_file(&mut self, sk: &Skeleton, shapes: &[ActorShape]) -> Model {
         let shapes = &self.with_glow(shapes)[..];
@@ -970,7 +1025,8 @@ impl Out {
         let mut parts: Vec<Vec<u16>> = Vec::new();
         let mut overflow = 0usize;
         let mut tex_index: HashMap<String, u16> = HashMap::new();
-        let mut batch_of: HashMap<(u16, u8, u8), usize> = HashMap::new();
+        let mut batch_of: HashMap<(u16, u8, u8, Option<String>), usize> = HashMap::new();
+        let mut looks: Vec<nvv_cooked::looks::Batch> = Vec::new();
         // Head parts with face morphs: (batch, first vertex, vertex count, morph set).
         let mut face_parts: Vec<(usize, usize, usize, String)> = Vec::new();
         for s in shapes {
@@ -990,7 +1046,10 @@ impl Out {
                 Alpha::Test(t) => (1, t),
                 Alpha::Blend => (2, 0),
                 Alpha::Add => (4, 0),
+                Alpha::Multiply => (5, 0),
             };
+            // A blended shape's view-angle falloff, where the cut-outs keep their edge.
+            let aref = if alpha >= 2 { s.falloff.and_then(nvv_cooked::falloff::mark).unwrap_or(0) } else { aref };
             // Unlit shapes keep bit 0x10 (a Securitron's face shows with no light on it); a
             // worn model's skin shapes 0x20 (the body's) or 0x40 (the hands'): drawn in layers,
             // they take the wearer's own skin (`outfits.rs`).
@@ -1003,12 +1062,15 @@ impl Out {
             // A dismemberment cap: a batch of its own, not drawn until its part is gone.
             let alpha = if s.cap { alpha | fmt::ALPHA_CAP } else { alpha };
             let n = s.positions.len();
-            let key = (tex, alpha, aref);
+            let key = (tex, alpha, aref, s.look.as_ref().map(|l| l.0.clone()));
             let i = match batch_of.get(&key) {
                 Some(&i) if file.batches[i].vertices.len() / fmt::VERTEX_BYTES + n <= u16::MAX as usize => i,
                 _ => {
                     file.batches.push(ActorBatch { texture: tex, alpha, alpha_ref: aref, vertices: Vec::new(), indices: Vec::new() });
                     parts.push(Vec::new());
+                    if let Some((name, rest)) = &s.look {
+                        looks.push((file.batches.len() - 1, name.clone(), *rest));
+                    }
                     batch_of.insert(key, file.batches.len() - 1);
                     file.batches.len() - 1
                 }
@@ -1071,7 +1133,7 @@ impl Out {
         if overflow > 0 {
             self.bump("models past the 64-bone palette (weights moved to an ancestor)");
         }
-        Model { file, parts, face_parts }
+        Model { file, parts, face_parts, looks }
     }
 }
 
@@ -2241,6 +2303,18 @@ fn main() {
         }
     };
     let mut outfits_txt = String::new();
+    // Those a script names (a SCRO reference) whose home is a cell nobody can enter: the story
+    // keeps them there until it moves them in (ED-E once repaired, Orris's thugs, the fighters
+    // of the Thorn, the hit squads). Cooked as standing at home, which is never drawn.
+    let mut called: HashSet<u32> = HashSet::new();
+    if near.is_none() {
+        for (pi, recs) in lo.records.iter().enumerate() {
+            for rec in recs {
+                let Ok(subs) = rec.subrecords() else { continue };
+                called.extend(subs.iter().filter(|s| &s.sig == b"SCRO" && s.data.len() >= 4).filter_map(|s| lo.to_global(pi, u32::from_le_bytes([s.data[0], s.data[1], s.data[2], s.data[3]]))));
+            }
+        }
+    }
     for (r, sig, cell) in refs {
         // A spawn template (`spawns.rs`): an actor base scripts create (PlaceAtMe), cooked
         // as an actor of its own in a place nobody is in, keyed by its base; New Vitas draws
@@ -2254,6 +2328,10 @@ fn main() {
             let place = match c.world {
                 Some(w) if worlds.contains(&w) => Place::Exterior(w),
                 None if interiors.contains(&cell) => Place::Interior(cell),
+                home if called.contains(&r) => {
+                    out.bump("called in by scripts from a place not cooked");
+                    home.map_or(Place::Interior(cell), Place::Exterior)
+                }
                 _ => continue,
             };
             let Some(p) = fnv_world::placed::placement(&lo, &schema, r) else { continue };

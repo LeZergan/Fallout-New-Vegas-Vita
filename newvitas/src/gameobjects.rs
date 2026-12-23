@@ -11,12 +11,12 @@ use glam::{Mat4, Vec3};
 use nvv_cooked::interiors::Place;
 use nvv_cooked::objects::{flags, Kind, Objects};
 use nvv_game::objanim::{ObjAnims, Out, Start};
-use nvv_render::actors::{ActorSet, AnimObject};
+use nvv_render::actors::{ActorSet, AnimObject, SCENE_DISTANCE, SCENE_RADIUS};
 
 /// How often the game's enabled state of the objects here is read again (seconds).
 const ENABLED_EVERY: f32 = 0.5;
-/// The objects within this of the camera are played and drawn (the draw reaches 6000),
-/// looked at again every NEAR_EVERY seconds.
+/// The objects within this of the camera are played and drawn (very big ones within
+/// `SCENE_DISTANCE`), looked at again every NEAR_EVERY seconds.
 const NEAR_REACH: f32 = 9000.0;
 const NEAR_EVERY: f32 = 1.0;
 /// Objects whose collision the player meets: within this many units of the feet (plus
@@ -29,6 +29,8 @@ pub struct ObjectDriver {
     places: Vec<Option<Place>>,
     worlds: Vec<Mat4>,
     hidden: Vec<bool>,
+    /// Each model: whether its sequences change its look (`actors/looks.txt`).
+    neon: Vec<bool>,
     /// The place shown and the objects in it (their index in `ActorSet::animated` is
     /// their position here).
     shown: Option<Place>,
@@ -54,7 +56,9 @@ impl ObjectDriver {
         let worlds = objs.objs.iter().map(|o| nvv_game::loose::placement(o.pos, o.rot, o.scale)).collect();
         let hidden = objs.objs.iter().map(|o| o.flags & flags::HIDDEN != 0).collect();
         let anims = ObjAnims::new(&objs);
-        ObjectDriver { objs, anims, places, worlds, hidden, shown: None, in_place: Vec::new(), here: Vec::new(), near_in: 0.0, enabled_in: 0.0, elsewhere: 0, swung: Vec::new(), played: 0, logged: Default::default() }
+        let looks = &nvv_render::actors::looks(dir).models;
+        let neon = objs.models.iter().map(|m| looks.contains_key(&m.model)).collect();
+        ObjectDriver { objs, anims, places, worlds, hidden, neon, shown: None, in_place: Vec::new(), here: Vec::new(), near_in: 0.0, enabled_in: 0.0, elsewhere: 0, swung: Vec::new(), played: 0, logged: Default::default() }
     }
 
     /// A game was loaded: the objects here are shown again as it has them (the doors at
@@ -119,7 +123,7 @@ impl ObjectDriver {
         self.near_in -= dt;
         if self.near_in <= 0.0 {
             self.near_in = NEAR_EVERY;
-            let near: Vec<usize> = self.in_place.iter().copied().filter(|&i| self.worlds[i].w_axis.truncate().distance(ear) < NEAR_REACH).collect();
+            let near: Vec<usize> = self.in_place.iter().copied().filter(|&i| self.worlds[i].w_axis.truncate().distance(ear) < self.reach(i)).collect();
             if near != self.here {
                 for &i in near.iter().filter(|i| !self.here.contains(i)) {
                     let r = self.objs.objs[i].form_id;
@@ -204,6 +208,20 @@ impl ObjectDriver {
         log
     }
 
+    /// Half the size of object `i`'s model as its file rests, and how far it is played from.
+    fn size(&self, i: usize) -> f32 {
+        let o = &self.objs.objs[i];
+        let m = &self.objs.models[o.model];
+        (Vec3::from(m.max) - Vec3::from(m.min)).length() * 0.5 * o.scale
+    }
+
+    fn reach(&self, i: usize) -> f32 {
+        // Neon is seen as far as the houses it hangs on.
+        // (No farther: a reference is only there while its cell is loaded, persistent or not,
+        // TESWorldSpace::AssignPersistentRefsToCell @fnv 0x00588150.)
+        if self.size(i) >= SCENE_RADIUS || self.neon[self.objs.objs[i].model] { SCENE_DISTANCE } else { NEAR_REACH }
+    }
+
     fn label(&self, i: usize) -> String {
         let o = &self.objs.objs[i];
         if o.name.is_empty() {
@@ -260,8 +278,8 @@ impl ObjectDriver {
             if m.colls.is_empty() {
                 continue;
             }
-            let size = (Vec3::from(m.max) - Vec3::from(m.min)).length() * 0.5 * o.scale;
-            let centre = self.worlds[i].transform_point3((Vec3::from(m.min) + Vec3::from(m.max)) * 0.5);
+            // One its clip carried away from where its file rests is solid where it is now.
+            let (centre, size) = actors.carried_to.get(&k).copied().unwrap_or_else(|| (self.worlds[i].transform_point3((Vec3::from(m.min) + Vec3::from(m.max)) * 0.5), self.size(i)));
             if centre.distance(feet) > SOLID_NEAR + size {
                 continue;
             }

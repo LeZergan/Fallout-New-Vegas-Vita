@@ -127,6 +127,7 @@ fn cook_pieces(out: &mut Out, path: &str) -> Result<Vec<(String, [f32; 3], [f32;
             Alpha::Test(t) => (1, t),
             Alpha::Blend => (2, 0),
             Alpha::Add => (4, 0),
+            Alpha::Multiply => (5, 0),
         };
         let mut b = ActorBatch { texture: tex, alpha, alpha_ref: aref, vertices: Vec::new(), indices: Vec::new() };
         for (v, pos) in p.positions.iter().enumerate() {

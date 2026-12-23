@@ -127,6 +127,18 @@ impl TableArt {
         }
     }
 
+    /// The part of a reel's symbol between two heights (0 its top, 1 its bottom).
+    #[allow(clippy::too_many_arguments)]
+    pub fn symbol_part(&self, ui: &mut Ui, symbol: usize, x: f32, y: f32, w: f32, h: f32, light: f32, [a, b]: [f32; 2]) {
+        match self.symbols {
+            Some(t) => {
+                let [u0, v0, u1, v1] = cell_uv(symbol.min(SYMBOLS - 1), 4, 2);
+                ui.image(t, x, y + h * a, w, h * (b - a), [u0, v0 + (v1 - v0) * a, u1, v0 + (v1 - v0) * b], [light, light, light, 1.0]);
+            }
+            None => ui.rect(x, y + h * a, w, h * (b - a), [0.9 * light, 0.88 * light, 0.82 * light, 1.0]),
+        }
+    }
+
     /// A picture's part over a box.
     pub fn part(ui: &mut Ui, t: usize, at: [f32; 4], uv: [f32; 4]) {
         ui.image(t, at[0], at[1], at[2], at[3], uv, WHITE);

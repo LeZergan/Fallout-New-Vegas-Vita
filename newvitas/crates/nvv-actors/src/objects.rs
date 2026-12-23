@@ -9,12 +9,12 @@
 //!   or a script naming the reference), whose model has a sequence that moves a shape
 //!   (activators.md §5: traps, harvestable plants, fans, Helios One's reflectors).
 //!
-//! A sequence that moves no node (a material or visibility one: neon signs, the broc
-//! flower's bud) gives no clip; an object all of whose sequences are such stays baked.
-//! Except the parts a sequence fades out or hides whole (`NiAlphaController` on their
-//! material, `NiVisController`): the harvestable plants' fruit (`nv_pricklypearcactus.nif`'s
-//! Forward fades its five fruit to nothing, Backward brings them back). Their node is scaled
-//! to nothing while hidden, in the sequence's clip (the Vita draws no material animation).
+//! A sequence that changes the look of a shape (neon signs) gives a clip whose tracks are in
+//! `actors/looks.txt` (`looks.rs`); an object whose sequences do neither stays baked.
+//! The parts a sequence fades out or hides whole (`NiAlphaController` on their material when
+//! that is not blended, `NiVisController`): the harvestable plants' fruit
+//! (`nv_pricklypearcactus.nif`'s Forward fades its five fruit to nothing, Backward brings them
+//! back). Their node is scaled to nothing while hidden, in the sequence's clip.
 
 use crate::{short_hash, Out};
 use fnv_esm::LoadOrder;
@@ -121,6 +121,8 @@ fn fades(objects: &[fnv_nif::scene::SceneObject], dec: &fnv_nif::scene::Decoded,
     let by_name = |n: &str| objects.iter().find(|o| o.name.as_deref() == Some(n));
     // Per shape block: whether shown at a time.
     let mut shapes: HashMap<usize, Rc<dyn Fn(f32) -> bool>> = HashMap::new();
+    // Those that fade by their own look: no reason to keep their node.
+    let mut soft: HashSet<usize> = HashSet::new();
     // Per node block (a NiVisController on a node).
     let mut nodes: Vec<(usize, Rc<dyn Fn(f32) -> bool>)> = Vec::new();
     for t in &s.tracks {
@@ -128,6 +130,12 @@ fn fades(objects: &[fnv_nif::scene::SceneObject], dec: &fnv_nif::scene::Decoded,
         match (t.controller_type.as_deref(), &t.values, &t.bools) {
             (Some("NiAlphaController"), Some(v), _) if !target.is_node => {
                 let Some(mat) = material(target.block) else { continue };
+                // A blended shape's alpha is in its look (`looks.rs`).
+                let blends = |b: usize| dec.get(b as i32).and_then(|s| s.refs("properties").map(<[i32]>::to_vec)).unwrap_or_default().iter().any(|&p| dec.is_a(p as usize, "NiAlphaProperty") && dec.get(p).and_then(|a| Some((a.int("flags")?, a.int("threshold").unwrap_or(0)))).is_some_and(|(f, t)| f & 1 != 0 && (f & 0x200 == 0 || t < 64 || (f >> 5) & 15 == 0)));
+                if blends(target.block) {
+                    soft.extend(objects.iter().filter(|o| !o.is_node && material(o.block) == Some(mat)).map(|o| o.block));
+                    continue;
+                }
                 let v = v.clone();
                 let f: Rc<dyn Fn(f32) -> bool> = Rc::new(move |t| v.at(t).is_none_or(|a| a[0] >= 0.5));
                 for o in objects.iter().filter(|o| !o.is_node && material(o.block) == Some(mat)) {
@@ -154,11 +162,11 @@ fn fades(objects: &[fnv_nif::scene::SceneObject], dec: &fnv_nif::scene::Decoded,
             continue;
         }
         let kids: Vec<&fnv_nif::scene::SceneObject> = parent.children.iter().filter_map(|c| objects.iter().find(|q| q.block == *c)).collect();
-        if kids.iter().any(|k| k.is_node || !shapes.contains_key(&k.block)) {
+        if kids.iter().any(|k| k.is_node || !(shapes.contains_key(&k.block) || soft.contains(&k.block))) {
             continue;
         }
         let Some(name) = parent.name.clone() else { continue };
-        let fs: Vec<Rc<dyn Fn(f32) -> bool>> = kids.iter().map(|k| shapes[&k.block].clone()).collect();
+        let fs: Vec<Rc<dyn Fn(f32) -> bool>> = kids.iter().filter_map(|k| shapes.get(&k.block).cloned()).collect();
         out.push((name, Box::new(move |t| fs.iter().any(|f| f(t)))));
     }
     for (block, f) in nodes {
@@ -197,6 +205,11 @@ fn look(out: &mut Out, path: &str) -> Option<Look> {
             moving.push(n);
         }
     }
+    // Those that change what a shape looks like.
+    if let Ok((_, mut shapes, _)) = nvv_mesh::actor::object_parts(&bytes, &out.schema, &[]) {
+        let seqs: Vec<(String, crate::looks::Raws)> = fnv_nif::anim::sequences(&file, &dec).iter().filter_map(|s| Some((s.name.clone()?, crate::looks::raws(s)))).collect();
+        moving.extend(crate::looks::assign(&mut shapes, &seqs, false).into_keys().filter(|n| !moving.contains(n)).collect::<Vec<_>>());
+    }
     Some(Look { door: moved && anim.door().is_some(), moving })
 }
 
@@ -214,15 +227,32 @@ fn cook_model(out: &mut Out, path: &str, edids: &HashMap<String, u32>, sounds: &
 /// on its own, not placed: the lockpicking screen's bobby pin, whose root is the pin).
 fn cook_model_with(out: &mut Out, path: &str, swaps: &[nvv_mesh::swaps::Swap], edids: &HashMap<String, u32>, sounds: &mut BTreeSet<u32>, root_tracks: bool) -> Option<ObjModel> {
     let bytes = out.vfs.read(path)?;
-    let (sk, shapes, bone_of) = nvv_mesh::actor::object_parts(&bytes, &out.schema, swaps).ok()?;
+    let (sk, mut shapes, bone_of) = nvv_mesh::actor::object_parts(&bytes, &out.schema, swaps).ok()?;
+    let nif = fnv_nif::file::NifFile::parse(&bytes, Some(&out.schema)).ok()?;
+    let dec = fnv_nif::scene::Decoded::new(&nif, &bytes, &out.schema);
+    // What its sequences change of its look; a shape that is off and stays so is not kept.
+    let swapped = nvv_mesh::swaps::key(swaps);
+    let clip_name = |name: &str| format!("{}.nvk", short_hash(&format!("{path}|{name}")));
+    let driven: Vec<(String, crate::looks::Raws)> = fnv_nif::anim::sequences(&nif, &dec).iter().filter_map(|s| Some((clip_name(s.name.as_deref()?), crate::looks::raws(s)))).collect();
+    let clips = crate::looks::assign(&mut shapes, &driven, false);
+    shapes.retain(|s| !s.off || s.look.is_some());
     if shapes.is_empty() {
         return None;
     }
+    for s in shapes.iter_mut().filter(|s| s.look.is_none() && s.tint != [1.0; 3]) {
+        for c in s.colors.iter_mut() {
+            for k in 0..3 {
+                c[k] = (c[k] as f32 * s.tint[k]).round() as u8;
+            }
+        }
+    }
+    let looked: HashSet<String> = clips.keys().cloned().collect();
+    out.add_looks(clips);
     let key = short_hash(&format!("obj|{path}"));
     let skeleton = format!("{key}.nvb");
     let file = SkeletonFile { bones: sk.bones.iter().map(|b| SkeletonBone { name: b.name.clone(), parent: b.parent.map(|p| p as u16), bind: pose_of(&b.local) }).collect() };
     out.write("skeletons", &skeleton, &file.to_packed());
-    let model = out.write_model(&format!("obj|{path}{}", nvv_mesh::swaps::key(swaps)), &sk, &shapes)?;
+    let model = out.write_model(&format!("obj|{path}{swapped}"), &sk, &shapes)?;
     let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
     for s in &shapes {
         for p in &s.positions {
@@ -232,9 +262,8 @@ fn cook_model_with(out: &mut Out, path: &str, swaps: &[nvv_mesh::swaps::Swap], e
             }
         }
     }
-    let nif = fnv_nif::file::NifFile::parse(&bytes, Some(&out.schema)).ok()?;
-    let dec = fnv_nif::scene::Decoded::new(&nif, &bytes, &out.schema);
     let mut seqs = Vec::new();
+    let mut posed: Vec<Option<AnimFile>> = Vec::new();
     let objects = fnv_nif::scene::scene_objects(&nif, &dec);
     for s in fnv_nif::anim::sequences(&nif, &dec) {
         let Some(name) = s.name.clone().filter(|n| !n.trim().is_empty()) else { continue };
@@ -300,11 +329,8 @@ fn cook_model_with(out: &mut Out, path: &str, swaps: &[nvv_mesh::swaps::Swap], e
             frames.push(row);
         }
         let moved: Vec<u16> = bones.iter().zip(&moves).filter(|(_, m)| **m).map(|(b, _)| *b).collect();
-        let clip = (!moved.is_empty()).then(|| {
-            let name = format!("{}.nvk", short_hash(&format!("{path}|{name}")));
-            out.write("anims", &name, &AnimFile { fps: FPS, bones: bones.clone(), frames }.to_packed());
-            name
-        });
+        let clip = None;
+        posed.push((!bones.is_empty() || looked.contains(&clip_name(&name))).then_some(AnimFile { fps: FPS, bones, frames }));
         let keyed: Vec<(f32, u32)> = s
             .text_keys
             .iter()
@@ -316,8 +342,17 @@ fn cook_model_with(out: &mut Out, path: &str, swaps: &[nvv_mesh::swaps::Swap], e
         sounds.extend(keyed.iter().map(|k| k.1));
         seqs.push(Seq { name, clip, length: fnv_collide::anim::sequence_end(s.start_time, s.stop_time, &s.text_keys), clamp: s.cycle_type == 2, moves: moved, sounds: keyed });
     }
-    if seqs.iter().all(|s| s.clip.is_none()) {
+    // Beside one that does something, a sequence that only shows the pose at rest is what
+    // brings that back (Gomorrah's lights on after off).
+    if seqs.iter().all(|s: &Seq| s.moves.is_empty()) && looked.is_empty() {
         return None;
+    }
+    for (s, file) in seqs.iter_mut().zip(posed) {
+        if let Some(file) = file {
+            let name = clip_name(&s.name);
+            out.write("anims", &name, &file.to_packed());
+            s.clip = Some(name);
+        }
     }
     // Collision under its nodes, in each node's space.
     let mut colls: Vec<(u16, Vec<nvv_cooked::objects::Tri>)> = Vec::new();

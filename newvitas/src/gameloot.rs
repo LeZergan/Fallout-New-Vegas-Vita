@@ -93,12 +93,19 @@ impl LootView {
 pub struct ItemFacts {
     pub tab: usize,
     pub damage: Option<f32>,
+    /// Damage a second (weapons).
+    pub dps: Option<f32>,
     pub threshold: Option<f32>,
+    pub resistance: Option<f32>,
+    /// The class of a piece of armour ("Light"), and what the item does ("HP +40").
+    pub class: Option<String>,
+    pub effects: String,
     pub strength: Option<u32>,
     pub weight: f32,
     pub value: i32,
     pub condition: Option<f32>,
-    pub ammo: Option<(String, i32)>,
+    /// Its name, how many are in the magazine and how many besides.
+    pub ammo: Option<(String, i32, i32)>,
 }
 
 impl ItemFacts {
@@ -113,13 +120,19 @@ impl ItemFacts {
         } else if let Some(t) = self.threshold {
             tiles.push(Tile { col: 0, row: 0, title: "DT".into(), value: figure(t) });
         }
+        // DPS over the damage, DR over the threshold (item_stats_display.xml).
+        if let Some(d) = self.dps {
+            tiles.push(Tile { col: 0, row: -1, title: "DPS".into(), value: format!("{}", d.round() as i32) });
+        } else if let Some(r) = self.resistance {
+            tiles.push(Tile { col: 0, row: -1, title: "DR".into(), value: figure(r) });
+        }
         tiles.push(Tile { col: 1, row: 0, title: "WG".into(), value: if self.weight > 0.0 { figure(self.weight) } else { "--".into() } });
         tiles.push(Tile { col: 2, row: 0, title: "VAL".into(), value: if self.value > 0 { self.value.to_string() } else { "--".into() } });
         if let Some(s) = self.strength.filter(|s| *s > 0) {
             tiles.push(Tile { col: 2, row: -1, title: "STR".into(), value: s.to_string() });
         }
-        let wide = self.ammo.as_ref().map(|(n, k)| format!("{n} ({k})"));
-        Card { icon, tiles, condition: self.condition, wide }
+        let wide = self.ammo.as_ref().map(|(n, k, rest)| format!("{n} ({k}/{rest})")).or_else(|| self.class.clone());
+        Card { icon, tiles, condition: self.condition, wide, effects: self.effects.clone() }
     }
 }
 
@@ -241,7 +254,10 @@ impl GameLayer {
             fnv_sim::forms::ItemKind::Weapon => {
                 f.condition = Some(condition.unwrap_or(1.0));
                 if let Some(w) = rules.and_then(|d| d.forms.weapons.get(&FormId(item))) {
-                    f.damage = Some(w.base_damage as f32 * w.projectile_count.max(1) as f32);
+                    // At its condition (Interface::PopulateItemStatsDisplay @fnv 0x00707e30).
+                    let shot = w.base_damage as f32 * fnv_combat::damage::condition_mult(condition.unwrap_or(1.0));
+                    f.damage = Some(shot);
+                    f.dps = Some(shot * if w.automatic && w.fire_rate > 0.0 { w.fire_rate } else if w.attack_shots_per_sec > 0.0 { w.attack_shots_per_sec } else { 1.0 });
                     f.strength = Some(w.strength_req);
                     let ammo = w.ammo.and_then(|a| match rules.and_then(|d| d.forms.form_lists.get(&a)) {
                         Some(list) => list.first().copied(),
@@ -251,16 +267,30 @@ impl GameLayer {
                         let name = forms.get(a).and_then(|f| f.name.clone()).unwrap_or_default();
                         let have = g.world.inventory_mut(FormId::PLAYER_REF).map(|i| i.count(a)).unwrap_or(0);
                         if !name.is_empty() {
-                            f.ammo = Some((name, have));
+                            let loaded = have.min(w.clip_size as i32);
+                            f.ammo = Some((name, loaded, have - loaded));
                         }
                     }
                 }
             }
             fnv_sim::forms::ItemKind::Armor => {
                 f.condition = it.health.map(|_| condition.unwrap_or(1.0));
-                f.threshold = rules.and_then(|d| d.forms.armor.get(&FormId(item))).map(|a| a.dt).filter(|t| *t > 0.0);
+                let stats = rules.and_then(|d| d.forms.armor.get(&FormId(item)));
+                let worn = fnv_combat::condition::armor_mult(condition.unwrap_or(1.0));
+                f.threshold = stats.map(|a| (a.dt * worn).round()).filter(|t| *t > 0.0);
+                f.resistance = stats.map(|a| (a.dr_raw as f32 / 100.0 * worn).round()).filter(|t| *t > 0.0);
+                let (key, word) = match it.armor_class {
+                    fnv_sim::forms::ArmorClass::Light => ("sArmorWeightLight", "Light"),
+                    fnv_sim::forms::ArmorClass::Medium => ("sArmorWeightMedium", "Medium"),
+                    fnv_sim::forms::ArmorClass::Heavy => ("sArmorWeightHeavy", "Heavy"),
+                };
+                f.class = Some(crate::gamewords::word(g, key, word));
             }
             _ => {}
+        }
+        if !matches!(it.kind, fnv_sim::forms::ItemKind::Weapon) {
+            let from = g.data.armor_enchantments.get(&FormId(item)).copied().unwrap_or(FormId(item));
+            f.effects = if from == FormId(item) { g.item_effect_text(FormId::PLAYER_REF, from) } else { fnv_game::item_text::changes_text(&g.magic_changes(from)) };
         }
         Some(f)
     }

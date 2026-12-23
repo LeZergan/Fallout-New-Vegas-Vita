@@ -189,6 +189,8 @@ pub struct Cooker<'a> {
     /// `nvv-actors --objects`): doors that open where they stand, activators scripts
     /// animate. Their look and collision stay out of the cells' bake.
     pub animated: Arc<std::collections::HashSet<u32>>,
+    /// Models asked for glow cards ([`Self::has_cards`]).
+    carded: HashMap<String, bool>,
     /// References scripts disable or enable (`actors/script_toggled.txt`): drawn as loose
     /// objects, out of the bake (`Cooker::is_toggled`).
     pub script_toggled: Arc<nvv_cooked::loose::ScriptToggled>,
@@ -303,6 +305,7 @@ fn alpha_key(a: Option<Alpha>) -> (AlphaKind, u8) {
         Alpha::Test(t) => (AlphaKind::Test, t),
         Alpha::Blend => (AlphaKind::Blend, 0),
         Alpha::Add => (AlphaKind::Add, 0),
+        Alpha::Multiply => (AlphaKind::Multiply, 0),
     }
 }
 
@@ -326,6 +329,7 @@ impl<'a> Cooker<'a> {
             common: Default::default(),
             spare: Vec::new(),
             animated: std::fs::read_to_string(out.join(nvv_cooked::actors::ACTOR_DIR).join("objects.txt")).map(|t| nvv_cooked::objects::Objects::refs(&t)).unwrap_or_default().into(),
+            carded: HashMap::new(),
             script_toggled: Arc::new(nvv_cooked::loose::ScriptToggled::load(&out)),
             out,
             collision_stats: Default::default(),
@@ -345,6 +349,7 @@ impl<'a> Cooker<'a> {
             common: self.common.clone(),
             spare: Vec::new(),
             animated: self.animated.clone(),
+            carded: HashMap::new(),
             script_toggled: self.script_toggled.clone(),
             collision_stats: Default::default(),
             stats: Default::default(),
@@ -546,14 +551,14 @@ impl<'a> Cooker<'a> {
         }
         let common = self.common.clone();
         common.models.get(format!("{path}{}", nvv_mesh::swaps::key(&swaps)), || {
-            self.vfs.read(path).and_then(|b| nvv_mesh::extract_swapped(&b, &self.schema, &HashMap::new(), &swaps).ok()).map(Arc::new)
+            self.vfs.read(path).and_then(|b| nvv_mesh::extract_scenery(&b, &self.schema, &swaps).ok()).map(Arc::new)
         })
     }
 
     fn model(&mut self, path: &str) -> Option<Arc<Model>> {
         let common = self.common.clone();
         common.models.get(path.to_string(), || {
-            let m = self.vfs.read(path).and_then(|b| nvv_mesh::extract(&b, &self.schema).ok()).map(Arc::new);
+            let m = self.vfs.read(path).and_then(|b| nvv_mesh::extract_scenery(&b, &self.schema, &[]).ok()).map(Arc::new);
             match &m {
                 Some(_) => self.stats.models += 1,
                 None => self.stats.models_failed += 1,
@@ -788,6 +793,7 @@ impl<'a> Cooker<'a> {
             for part in &model.parts {
                 let tex = tex_slot(part.texture.as_ref().and_then(|t| self.texture(t, repeat_length(part) * p.scale.abs())));
                 let (alpha, aref) = alpha_key(part.alpha);
+                let aref = part.falloff.and_then(nvv_cooked::falloff::mark).unwrap_or(aref);
                 let xf = Xform::of(p);
                 let vertex = |i: usize| {
                     let v = vertex_of(part, i, &xf, origin);
@@ -1058,6 +1064,21 @@ impl<'a> Cooker<'a> {
         self.stats.cell_bytes += bytes.len();
         write_file(&nvv_cooked::cell_path(&self.out, nvv_cooked::DISTANT_DIR, world | nvv_cooked::HORIZON, (x, y)), &bytes)?;
         Ok(true)
+    }
+
+    /// The distant squares (level-4 land and object blocks) the game ships for a worldspace, by
+    /// their south-west cells. A small worldspace's are counted from its own corner: Freeside's
+    /// begin at cell -10, not at a multiple of 4.
+    pub fn lod_squares(&self, world_name: &str) -> Vec<(i32, i32)> {
+        let name = world_name.to_ascii_lowercase();
+        let mut out = std::collections::BTreeSet::new();
+        for start in [format!("meshes\\landscape\\lod\\{name}\\{name}.level4.x"), format!("meshes\\landscape\\lod\\{name}\\blocks\\{name}.level4.x")] {
+            out.extend(self.vfs.list(&start).iter().filter_map(|p| {
+                let (x, y) = p[start.len()..].strip_suffix(".nif")?.split_once(".y")?;
+                Some((x.parse().ok()?, y.parse().ok()?))
+            }));
+        }
+        out.into_iter().collect()
     }
 
     /// Bakes the game's distant LOD for one square of 4 × 4 cells starting at cell (x, y) (x and
@@ -1413,6 +1434,29 @@ impl<'a> Cooker<'a> {
             wind_direction: w.wind_direction,
             wind_speed: w.wind_speed,
         }))
+    }
+
+    /// Whether the model of `base` has a shape that multiplies the picture.
+    pub fn multiplies(&mut self, base: u32) -> bool {
+        let Some(path) = self.store.model_of(base).ok().flatten().filter(|p| !p.ends_with(".spt")) else { return false };
+        self.model_of(base, &path).is_some_and(|m| m.parts.iter().any(|p| p.alpha == Some(Alpha::Multiply)))
+    }
+
+    /// Whether the model of `base` has a shape with a view-angle falloff.
+    pub fn falls_off(&mut self, base: u32) -> bool {
+        let Some(path) = self.store.model_of(base).ok().flatten().filter(|p| !p.ends_with(".spt")) else { return false };
+        self.model_of(base, &path).is_some_and(|m| m.parts.iter().any(|p| p.falloff.is_some()))
+    }
+
+    /// Whether the model of `base` has glow cards (`nvv_mesh::cards`).
+    pub fn has_cards(&mut self, base: u32) -> bool {
+        let Some(path) = self.store.model_of(base).ok().flatten().filter(|p| !p.ends_with(".spt")) else { return false };
+        if let Some(&known) = self.carded.get(&path) {
+            return known;
+        }
+        let has = self.vfs.read(&path).and_then(|b| nvv_mesh::cards::cards(&b, &self.schema).ok()).is_some_and(|c| !c.is_empty());
+        self.carded.insert(path, has);
+        has
     }
 
     /// Whether `base` is a placeable water (PWAT).
@@ -1871,6 +1915,9 @@ impl<'a> Cooker<'a> {
     /// (`interiors/lights.txt`: `<cell> <x> <y> <z> <radius> <brightest channel 0-1>
     /// <r> <g> <b>`; the colours light what moves in the room, `nvv_render::lamps`), the
     /// lights the interiors' bake counts. Returns how many.
+    ///
+    /// Those a script turns on or off go to `interiors/switched.txt` instead, in the outdoor
+    /// lamps' format ([`Cooker::cook_outdoor_lamps`]): lit at run time, out of the bake.
     pub fn cook_interior_lamps(&mut self) -> std::io::Result<usize> {
         let ids: Vec<u32> = std::fs::read_to_string(self.out.join("interiors").join("interiors.txt"))
             .ok()
@@ -1878,17 +1925,27 @@ impl<'a> Cooker<'a> {
             .map(|d| d.interiors.iter().map(|i| i.cell).collect())
             .unwrap_or_default();
         let mut text = String::new();
+        let mut switched = String::new();
         let mut n = 0;
         for id in ids {
             let Some(cell) = self.store.cell(id) else { continue };
             let scene = self.store.load_scene_cell(cell)?;
-            for p in scene.placements.iter().filter(|p| !p.initially_disabled()) {
+            for p in &scene.placements {
                 let Some(li) = self.store.get(p.base)?.and_then(|r| nvv_esm::typed::light(&r)) else { continue };
                 let radius = li.placed_radius(p.radius);
                 if !li.shines() || radius <= 0.0 {
                     continue;
                 }
                 let k = li.fade.max(0.0) / 255.0;
+                let (by_script, off) = self.lamp_switch(p, &scene.placements);
+                if by_script {
+                    let [r, g, b] = [0, 1, 2].map(|i| li.color[i] as f32 * k);
+                    switched += &format!("{id:08X} {:.0} {:.0} {:.0} {radius:.0} {r:.3} {g:.3} {b:.3} {:08X} {}\n", p.pos[0], p.pos[1], p.pos[2], p.form_id, u8::from(off));
+                    continue;
+                }
+                if off {
+                    continue;
+                }
                 let c = li.color.iter().map(|&c| c as f32 * k).fold(0.0f32, f32::max).min(1.0);
                 let [r, g, b] = [0, 1, 2].map(|i| li.color[i] as f32 * k);
                 text += &format!("{id:08X} {:.0} {:.0} {:.0} {:.0} {:.3} {r:.3} {g:.3} {b:.3}\n", p.pos[0], p.pos[1], p.pos[2], radius, c);
@@ -1896,6 +1953,7 @@ impl<'a> Cooker<'a> {
             }
         }
         std::fs::write(self.out.join("interiors").join("lights.txt"), text)?;
+        std::fs::write(self.out.join("interiors").join("switched.txt"), switched)?;
         Ok(n)
     }
 
@@ -1921,6 +1979,27 @@ impl<'a> Cooker<'a> {
         std::fs::create_dir_all(self.out.join("world"))?;
         std::fs::write(self.out.join("world").join("lights.txt"), text)?;
         Ok(n)
+    }
+
+    /// Whether a script turns the lamp `p` on or off (it, its base's script, or what its
+    /// enabling follows, `actors/script_toggled.txt`), and whether it is out at the start:
+    /// one with an enable parent among `all` has the parent's state or the opposite.
+    pub fn lamp_switch(&self, p: &Placement, all: &[Placement]) -> (bool, bool) {
+        let (mut at, mut flip, mut by_script) = (*p, false, false);
+        for _ in 0..8 {
+            by_script |= self.script_toggled.has(at.form_id, at.base);
+            if at.enable_parent == 0 {
+                break;
+            }
+            by_script |= self.script_toggled.refs.contains(&at.enable_parent);
+            flip ^= at.enable_opposite;
+            match all.iter().find(|q| q.form_id == at.enable_parent) {
+                Some(q) => at = *q,
+                // One of another cell: taken as shown.
+                None => return (by_script, flip),
+            }
+        }
+        (by_script, at.initially_disabled() ^ flip)
     }
 
     /// Bakes interior `id` (its geometry with its lights baked in, `interiors/<id>.nvc`)
@@ -1949,10 +2028,10 @@ impl<'a> Cooker<'a> {
             dir: interior_light_dir(l.map_or(0, |l| l.directional_rotation_xy), l.map_or(0, |l| l.directional_rotation_z)),
             lights: Vec::new(),
         };
-        for p in &shown {
+        for p in &scene.placements {
             let Some(li) = self.store.get(p.base)?.and_then(|r| nvv_esm::typed::light(&r)) else { continue };
             let radius = li.placed_radius(p.radius);
-            if !li.shines() || radius <= 0.0 {
+            if !li.shines() || radius <= 0.0 || self.lamp_switch(p, &scene.placements) != (false, false) {
                 continue;
             }
             let k = li.fade.max(0.0) / 255.0;

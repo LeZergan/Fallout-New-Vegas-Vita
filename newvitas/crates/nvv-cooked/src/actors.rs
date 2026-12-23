@@ -48,7 +48,7 @@ pub struct SkeletonFile {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActorBatch {
     pub texture: u16,
-    /// 0 opaque, 1 alpha test (`alpha_ref`), 2 blend.
+    /// 0 opaque, 1 alpha test (`alpha_ref`), 2 blend (`alpha_ref`: its falloff's mark, `crate::falloff`).
     pub alpha: u8,
     pub alpha_ref: u8,
     pub vertices: Vec<u8>,

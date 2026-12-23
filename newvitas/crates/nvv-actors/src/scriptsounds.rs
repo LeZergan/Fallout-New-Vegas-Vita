@@ -20,7 +20,7 @@ pub const GEIGER: [&str; 3] = ["UIPipBoyRadiationA", "UIPipBoyRadiationB", "UIPi
 /// landing of a damaging fall (Actor::Move @fnv 0x008a62b0); the heartbeats at low health
 /// (PlayerCharacter::DamageModActorValue @fnv 0x0093b7a0); the interface's own
 /// (`nvv_game::uisounds`, which cites who plays each).
-pub const OWN: [&str; 42] = [
+pub const OWN: [&str; 80] = [
     "UIPopUpMessageGeneral",
     "UIPopUpQuestNew",
     "UIPopUpQuestComplete",
@@ -63,6 +63,44 @@ pub const OWN: [&str; 42] = [
     "NPCHumanSitStoolUp",
     "NPCHumanFloorDown",
     "NPCHumanFloorUp",
+    "GAMEMiscCollectChips",
+    "GAMECaravanLose",
+    "GAMECaravanInvalidStackLocation",
+    "GAMECaravanToggleTrack",
+    "GAMECaravanWin",
+    "GAMECaravanStartMatch",
+    "GAMECaravanSwitchCard",
+    "GAMECaravanRemoveCard",
+    "GAMECaravanNavigate",
+    "GAMECaravanFundsDrop",
+    "GAMECaravanChangeDeck",
+    "GAMECaravanAddToTrack",
+    "GAMECaravanAddRemove",
+    "GAMECaravanConfirmAddToTrack",
+    "GAMEBlackJackLose",
+    "GAMEBlackJackWin",
+    "GAMERouletteIncreaseBet",
+    "GAMERouletteDecreaseBet",
+    "GAMERouletteWin",
+    "GAMERouletteValidBet",
+    "GAMERouletteInvalidBet",
+    "GAMERouletteSpin",
+    "GAMESlotsActivate",
+    "GAMEBlackJackCardFlip",
+    "GAMEBlackJackDecreaseBet",
+    "GAMEBlackJackIncreaseBet",
+    "GAMEBlackJackCardShuffle",
+    "GAMEBlackJackCardCollect",
+    "GAMEBlackJackCardDeal",
+    "GAMESlotsLose",
+    "GAMESlotsWinJackpot",
+    "GAMESlotsWinMed",
+    "GAMESlotsWinSmall",
+    "GAMESlotsDecreaseBet",
+    "GAMESlotsIncreaseBet03",
+    "GAMESlotsIncreaseBet02",
+    "GAMESlotsIncreaseBet01",
+    "GAMESlotsPullLever",
 ];
 
 pub fn cook(lo: &LoadOrder, out: &mut Out) -> String {

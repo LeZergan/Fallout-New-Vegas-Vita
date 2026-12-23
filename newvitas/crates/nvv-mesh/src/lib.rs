@@ -5,6 +5,7 @@
 //! scale, counter-clockwise front faces) and §3–4 (texture slots, alpha flags, editor markers).
 
 pub mod actor;
+pub mod cards;
 pub mod swaps;
 pub mod terrain;
 
@@ -23,12 +24,16 @@ pub enum Alpha {
     /// Additive: the colour times its alpha added to the frame (NiAlphaProperty's blend
     /// with destination factor ONE: glows, a Securitron's screen noise and glass).
     Add,
+    /// The frame times its colour (source factor ZERO, destination factor SRC_COLOR
+    /// [documented: nif.xml AlphaFlags; NVForever nif.md "Multiply blend"]): the soft shadows
+    /// round counters, wall lamps and pillars, 590 shapes, white where they change nothing.
+    Multiply,
 }
 
 impl Alpha {
     /// Drawn in the transparent pass, after the opaque world (blended or additive).
     pub fn blended(self) -> bool {
-        matches!(self, Alpha::Blend | Alpha::Add)
+        matches!(self, Alpha::Blend | Alpha::Add | Alpha::Multiply)
     }
 }
 
@@ -52,6 +57,8 @@ pub struct Part {
     /// A reference's emittance source colours its light (shader flag bit 29,
     /// "External_Emittance" [documented: nif.xml]).
     pub external_emittance: bool,
+    /// How its alpha follows the angle it is seen at ([`falloff`]).
+    pub falloff: Option<[f32; 4]>,
     /// The light it gives off by itself ([`glow`]).
     pub glow: Option<Glow>,
     /// BSSegmentedTriShape segments as triangle ranges (object LOD blocks: one cell each).
@@ -183,7 +190,9 @@ pub(crate) fn material_lit(dec: &Decoded, shape: &Struct) -> (Option<String>, Op
             // keeps ignoring its test [documented: nif.xml AlphaFlags; NVForever nif.md
             // "Additive blend"].
             let additive = blend && (flags >> 5) & 0xF == 0;
+            let multiply = blend && (flags >> 1) & 0xF == 1 && (flags >> 5) & 0xF == 2;
             alpha = Some(match (blend, test) {
+                _ if multiply => Alpha::Multiply,
                 _ if additive => Alpha::Add,
                 (_, true) if !blend || threshold >= 64 => Alpha::Test(threshold),
                 (true, _) => Alpha::Blend,
@@ -228,12 +237,34 @@ pub fn glow(dec: &Decoded, shape: &Struct) -> Option<Glow> {
     if color.iter().all(|&v| v <= 0.02) {
         return None;
     }
+    whole_glow(dec, shape).map(|g| Glow { color, ..g })
+}
+
+/// [`glow`] at full white, whatever the stored colour: what a sequence that lights the shape
+/// colours.
+pub(crate) fn whole_glow(dec: &Decoded, shape: &Struct) -> Option<Glow> {
     let lit = shape.refs("properties")?.iter().find(|&&p| dec.is_a(p as usize, "BSShaderPPLightingProperty")).and_then(|&p| dec.get(p))?;
     if lit.int("shader_flags").unwrap_or(0) & (1 << 10 | 1 << 18) != 0 {
         return None;
     }
     let map = lit.block_ref("texture_set").and_then(|s| dec.get(s)).and_then(|s| s.list("textures")).and_then(|l| l.get(2)).and_then(text_of).and_then(normalize_texture);
-    Some(Glow { color, map })
+    Some(Glow { color: [1.0; 3], map })
+}
+
+/// A shape's material as its file has it, and its block (shapes that share one change
+/// together).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Material {
+    pub block: i32,
+    pub emissive: [f32; 3],
+    pub mult: f32,
+    pub alpha: f32,
+}
+
+pub(crate) fn material_of(dec: &Decoded, shape: &Struct) -> Option<Material> {
+    let block = shape.refs("properties")?.iter().copied().find(|&p| dec.is_a(p as usize, "NiMaterialProperty"))?;
+    let (emissive, mult, alpha) = emissive(dec, shape)?;
+    Some(Material { block, emissive, mult, alpha })
 }
 
 /// An unlit blended shape the original draws nothing of: its stored material alpha is 0 and
@@ -251,10 +282,24 @@ pub fn transparent_unlit(dec: &Decoded, shape: &Struct) -> bool {
         && emissive(dec, shape).is_some_and(|e| e.2 <= 0.0)
 }
 
+/// The view-angle falloff of a blended `BSShaderNoLightingProperty`: the cosines between which
+/// its opacity goes from the third value to the fourth, on a smooth step (light cones, the
+/// glows that fill a room). BSShaderFlags bit 6 switches it on
+/// (`BSShaderNoLighting::PrepareShaderPass` @fnv 0x00bc9a50; the arithmetic: the game's
+/// NOLIGHT006.vso). An empty range or a steady 1 changes nothing.
+pub fn falloff(dec: &Decoded, shape: &Struct) -> Option<[f32; 4]> {
+    let p = shape.refs("properties")?.iter().find(|&&p| dec.is_a(p as usize, "BSShaderNoLightingProperty")).and_then(|&p| dec.get(p))?;
+    if p.int("shader_flags")? & 0x40 == 0 {
+        return None;
+    }
+    let f = [p.float("falloff_start_angle")?, p.float("falloff_stop_angle")?, p.float("falloff_start_opacity")?, p.float("falloff_stop_opacity")?];
+    (f.iter().all(|v| v.is_finite()) && f[0] != f[1] && f[2..] != [1.0, 1.0]).then_some(f)
+}
+
 /// What an unlit shape's emissive colour makes of its texture: its hue (the colour over its
 /// brightest channel), nothing for a black one [NVForever nif.md "Emissive colour of unlit
 /// shapes", a hypothesis there, held to the surface colour as it is without a light glow].
-fn unlit_tint(dec: &Decoded, shape: &Struct) -> [f32; 3] {
+pub(crate) fn unlit_tint(dec: &Decoded, shape: &Struct) -> [f32; 3] {
     let c = emissive(dec, shape).map_or([0.0; 3], |e| e.0);
     let most = c.iter().copied().fold(0.0, f32::max);
     if most > 0.0 { c.map(|v| (v / most).clamp(0.0, 1.0)) } else { [1.0; 3] }
@@ -316,8 +361,59 @@ pub fn extract_swapped(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f3
     extract_parts(data, schema, pose, swaps, |_, _| {})
 }
 
+/// Where a block is in its model's space; the root counts as identity.
+pub(crate) fn world_of(
+    b: usize,
+    by_block: &HashMap<usize, &SceneObject>,
+    world: &mut HashMap<usize, Transform>,
+    dec: &Decoded,
+    pose: &HashMap<String, ([f32; 3], [f32; 9])>,
+) -> Option<Transform> {
+    if let Some(t) = world.get(&b) {
+        return Some(*t);
+    }
+    let o = by_block.get(&b)?;
+    let local = match o.name.as_ref().and_then(|n| pose.get(&n.to_ascii_lowercase())) {
+        Some((t, r)) if o.is_node => Transform { translation: *t, rotation: *r, scale: o.transform.scale },
+        _ => o.transform,
+    };
+    let t = match o.parent {
+        None => Transform::IDENTITY, // replaced by the reference's transform
+        Some(p) => compose(&world_of(p, by_block, world, dec, pose)?, &local),
+    };
+    world.insert(b, t);
+    Some(t)
+}
+
+/// Whether the original does not draw a shape at all: it or a node above it is hidden, or is
+/// an editor marker.
+pub(crate) fn left_out(dec: &Decoded, o: &SceneObject, by_block: &HashMap<usize, &SceneObject>) -> bool {
+    let mut cur = Some(o);
+    while let Some(c) = cur {
+        let s = dec.get(c.block as i32);
+        if s.and_then(|s| s.int("flags")).is_some_and(|f| f & 1 != 0) {
+            return true; // hidden flag
+        }
+        if c.name.as_deref().is_some_and(|n| n.to_ascii_lowercase().starts_with("editormarker")) {
+            return true;
+        }
+        cur = c.parent.and_then(|p| by_block.get(&p).copied());
+    }
+    false
+}
+
+/// [`extract_swapped`] of what stands in a baked cell: without its glow cards ([`cards`]).
+pub fn extract_scenery(data: &[u8], schema: &Schema, swaps: &[swaps::Swap]) -> Result<Model, MeshError> {
+    extract_all(data, schema, &HashMap::new(), swaps, false, |_, _| {})
+}
+
 /// Report each emitted shape and its ancestry in exactly the mesh's part order.
 pub fn extract_parts(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [f32; 9])>, swaps: &[swaps::Swap],
+    visit: impl FnMut(&SceneObject, &HashMap<usize, &SceneObject>)) -> Result<Model, MeshError> {
+    extract_all(data, schema, pose, swaps, true, visit)
+}
+
+fn extract_all(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [f32; 9])>, swaps: &[swaps::Swap], with_cards: bool,
     mut visit: impl FnMut(&SceneObject, &HashMap<usize, &SceneObject>)) -> Result<Model, MeshError> {
     let file = NifFile::parse(data, Some(schema)).map_err(|e| MeshError::Parse(e.to_string()))?;
     let dec = Decoded::new(&file, data, schema);
@@ -326,47 +422,10 @@ pub fn extract_parts(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
 
     // World transform of each object inside the model; roots count as identity.
     let mut world: HashMap<usize, Transform> = HashMap::new();
-    fn world_of(
-        b: usize,
-        by_block: &HashMap<usize, &SceneObject>,
-        world: &mut HashMap<usize, Transform>,
-        dec: &Decoded,
-        pose: &HashMap<String, ([f32; 3], [f32; 9])>,
-    ) -> Option<Transform> {
-        if let Some(t) = world.get(&b) {
-            return Some(*t);
-        }
-        let o = by_block.get(&b)?;
-        let local = match o.name.as_ref().and_then(|n| pose.get(&n.to_ascii_lowercase())) {
-            Some((t, r)) if o.is_node => Transform { translation: *t, rotation: *r, scale: o.transform.scale },
-            _ => o.transform,
-        };
-        let t = match o.parent {
-            None => Transform::IDENTITY, // replaced by the reference's transform
-            Some(p) => compose(&world_of(p, by_block, world, dec, pose)?, &local),
-        };
-        world.insert(b, t);
-        Some(t)
-    }
-    let hidden_or_marker = |o: &SceneObject| -> bool {
-        let mut cur = Some(o);
-        while let Some(c) = cur {
-            let s = dec.get(c.block as i32);
-            if s.and_then(|s| s.int("flags")).is_some_and(|f| f & 1 != 0) {
-                return true; // hidden flag
-            }
-            if c.name.as_deref().is_some_and(|n| n.to_ascii_lowercase().starts_with("editormarker")) {
-                return true;
-            }
-            cur = c.parent.and_then(|p| by_block.get(&p).copied());
-        }
-        false
-    };
-
     let swapped = swaps::by_block(swaps, &objects, &|b| dec.is_a(b, "NiGeometry"));
     let mut model = Model { parts: Vec::new(), min: [f32::MAX; 3], max: [f32::MIN; 3] };
     for o in objects.iter().filter(|o| !o.is_node) {
-        if hidden_or_marker(o) {
+        if left_out(&dec, o, &by_block) {
             continue;
         }
         let Some(shape) = dec.get(o.block as i32) else { continue };
@@ -379,6 +438,9 @@ pub fn extract_parts(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
             continue;
         }
         if helper_shape(&dec, shape) || transparent_unlit(&dec, shape) {
+            continue;
+        }
+        if !with_cards && cards::card(&dec, o, shape, &by_block, |b| world_of(b, &by_block, &mut world, &dec, pose)).is_some() {
             continue;
         }
         let Some(t) = world_of(o.block, &by_block, &mut world, &dec, pose) else { continue };
@@ -394,7 +456,7 @@ pub fn extract_parts(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
                 model.max[k] = model.max[k].max(p[k]);
             }
         }
-        let normals = mesh.normals.iter().map(|&n| rotate(&t, n)).collect();
+        let normals: Vec<[f32; 3]> = mesh.normals.iter().map(|&n| rotate(&t, n)).collect();
         let uvs = mesh.uv_sets.first().cloned().unwrap_or_default();
         let mut colors: Vec<[u8; 4]> = mesh
             .colors
@@ -422,7 +484,8 @@ pub fn extract_parts(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
             None
         };
         visit(o, &by_block);
-        model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, two_sided: two_sided(&dec, shape), unlit, external_emittance: shader_flag(&dec, shape, 29), glow, segments });
+        let lit_normals = !normals.is_empty();
+        model.parts.push(Part { positions, normals, uvs, colors, indices, texture, alpha, two_sided: two_sided(&dec, shape), unlit, external_emittance: shader_flag(&dec, shape, 29), falloff: falloff(&dec, shape).filter(|_| lit_normals && alpha.is_some_and(Alpha::blended)), glow, segments });
     }
     if model.parts.is_empty() {
         model.min = [0.0; 3];

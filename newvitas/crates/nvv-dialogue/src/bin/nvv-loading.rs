@@ -312,65 +312,9 @@ fn cook_credits(data: &std::path::Path, out: &std::path::Path, vfs: &fnv_vfs::Vf
     Ok(())
 }
 
-fn main() {
-    // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
-    nvv_cooked::text::from_env();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() < 3 {
-        eprintln!("usage: nvv-loading <Data dir> <cooked dir> [--menu <schema dir> | --credits-only] <plugin>...");
-        std::process::exit(2);
-    }
-    let data = std::path::PathBuf::from(&args[0]);
-    let out = std::path::PathBuf::from(&args[1]).join("ui").join("loading");
-    let credits_only = args[2] == "--credits-only";
-    let (menu_schema, rest) = match args.get(2).map(|s| s.as_str()) {
-        Some("--menu") => (args.get(3).cloned(), &args[4..]),
-        Some("--credits-only") => (None, &args[3..]),
-        _ => (None, &args[2..]),
-    };
-    let names: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
-    let order = fnv_vfs::Vfs::archive_order(&data, &fnv_vfs::DEFAULT_ARCHIVE_LIST, &names);
-    let vfs = fnv_vfs::Vfs::open(&data, &order).expect("archives");
-    let credits = out.with_file_name("credits");
-    if credits_only {
-        cook_credits(&data, &credits, &vfs).expect("prepare credits");
-        return;
-    }
-    if data.join("Credits.txt").is_file() {
-        cook_credits(&data, &credits, &vfs).expect("prepare credits");
-    }
-    std::fs::create_dir_all(&out).expect("ui/loading");
-    let mut screens = 0;
-    for i in 1..=30 {
-        let path = format!("textures\\interface\\loading\\loading_desktop{i:02}.dds");
-        if let Some(Ok(bytes)) = vfs.read(&path) {
-            screens += 1;
-            std::fs::write(out.join(format!("screen{screens:02}.dds")), &bytes).expect("screen");
-        }
-    }
-    let icon = match vfs.read("textures\\interface\\loading\\glow_loading_vdsgsymbol.dds") {
-        Some(Ok(bytes)) => {
-            std::fs::write(out.join("icon.dds"), &bytes).expect("icon");
-            true
-        }
-        _ => false,
-    };
-    // The roulette that turns while the game loads: the loading menu's `loading_pinwheel`
-    // (`meshes\interface\circular loading\loading01.nif`) draws these three on its wheel,
-    // its ball and the bars at its sides.
-    let mut roulette = 0;
-    for part in ["wheel", "ball", "bars"] {
-        if let Some(Ok(bytes)) = vfs.read(&format!("textures\\interface\\loading\\load_roulette_{part}.dds")) {
-            std::fs::write(out.join(format!("roulette_{part}.dds")), &bytes).expect("roulette");
-            roulette += 1;
-        }
-    }
-    println!("loading roulette: {roulette} of 3 pictures");
-    // The HUD's pictures (NVForever hud.md §2-§4: the brackets, a bar's tick, the compass
-    // strip, the condition's arrows, the crosshair), the pause screen (NVForever
-    // pause.rs: `pausescreen01.dds`) and the Sleep / Wait menu's slider (wait-menu.md §2:
-    // `wait_meter.dds`), into <cooked>/ui/hud/.
-    let hud = std::path::PathBuf::from(&args[1]).join("ui").join("hud");
+/// The HUD's pictures out of the archives into `<cooked>/ui/hud/`.
+fn cook_hud(cooked: &str, vfs: &fnv_vfs::Vfs) {
+    let hud = std::path::PathBuf::from(cooked).join("ui").join("hud");
     std::fs::create_dir_all(&hud).expect("ui/hud");
     let mut pictures = 0;
     for (src, name) in [
@@ -382,6 +326,10 @@ fn main() {
         ("textures\\interface\\hud\\glow_crosshair.dds", "crosshair.dds"),
         ("textures\\interface\\pause\\pausescreen01.dds", "pause.dds"),
         ("textures\\interface\\wait\\wait_meter.dds", "wait_meter.dds"),
+        ("textures\\interface\\wait\\wait_pointer.dds", "wait_pointer.dds"),
+        // The shields of armour that holds: plain, and against armour-piercing.
+        ("textures\\interface\\hud\\hud_icon_armor.dds", "armor.dds"),
+        ("textures\\interface\\hud\\hud_icon_armor_ap.dds", "armor_ap.dds"),
         // The container, barter and quantity menus' pictures (NVForever barter-menu.md §1,
         // §7): the headings' and the meter's arrows, the caps flow's two arrows, the item
         // arrow between the container menu's halves.
@@ -430,7 +378,101 @@ fn main() {
             _ => println!("  missing: {src}"),
         }
     }
-    println!("HUD, pause, wait, item menu, compass V.A.T.S. and radiation, XP and grenade pictures: {pictures} of 36");
+    println!("HUD, pause, wait, item menu, compass V.A.T.S. and radiation, XP and grenade pictures: {pictures} of 39");
+}
+
+/// The maps' pictures into `<cooked>/ui/map/`.
+fn cook_map(cooked: &str, vfs: &fnv_vfs::Vfs) {
+    let map = std::path::PathBuf::from(cooked).join("ui").join("map");
+    std::fs::create_dir_all(&map).expect("ui/map");
+    let kinds = ["undiscovered", "city", "settlement", "encampment", "natural_landmark", "cave", "factory", "monument", "military", "office", "ruins_town", "ruins_urban", "ruins_sewer", "metro", "vault"];
+    let mut map_pictures = 0;
+    let mut wanted = Vec::new();
+    for (k, kind) in kinds.iter().enumerate() {
+        wanted.push((format!("textures\\interface\\icons\\world map\\icon_map_{kind}.dds"), format!("icon_{k}.dds")));
+        wanted.push((format!("textures\\interface\\icons\\world map\\inverted\\icon_map_{kind}_inverted.dds"), format!("icon_{k}_inv.dds")));
+    }
+    wanted.push(("textures\\interface\\icons\\misc\\glow_cursor.dds".into(), "cursor.dds".into()));
+    wanted.push(("textures\\interface\\worldmap\\waypoint_node.dds".into(), "node.dds".into()));
+    wanted.push(("textures\\interface\\icons\\local map\\icon_local_door.dds".into(), "door.dds".into()));
+    for (src, name) in &wanted {
+        match vfs.read(src) {
+            Some(Ok(bytes)) => {
+                std::fs::write(map.join(name), &bytes).expect("map picture");
+                map_pictures += 1;
+            }
+            _ => println!("  missing: {src}"),
+        }
+    }
+    println!("map pictures: {map_pictures} of {}", wanted.len());
+}
+
+fn main() {
+    // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
+    nvv_cooked::text::from_env();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() < 3 {
+        eprintln!("usage: nvv-loading <Data dir> <cooked dir> [--menu <schema dir> | --credits-only | --hud-only] <plugin>...");
+        std::process::exit(2);
+    }
+    let data = std::path::PathBuf::from(&args[0]);
+    let out = std::path::PathBuf::from(&args[1]).join("ui").join("loading");
+    let credits_only = args[2] == "--credits-only";
+    let hud_only = args[2] == "--hud-only";
+    let (menu_schema, rest) = match args.get(2).map(|s| s.as_str()) {
+        Some("--menu") => (args.get(3).cloned(), &args[4..]),
+        Some("--credits-only" | "--hud-only") => (None, &args[3..]),
+        _ => (None, &args[2..]),
+    };
+    let names: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
+    let order = fnv_vfs::Vfs::archive_order(&data, &fnv_vfs::DEFAULT_ARCHIVE_LIST, &names);
+    let vfs = fnv_vfs::Vfs::open(&data, &order).expect("archives");
+    let credits = out.with_file_name("credits");
+    if credits_only {
+        cook_credits(&data, &credits, &vfs).expect("prepare credits");
+        return;
+    }
+    if data.join("Credits.txt").is_file() {
+        cook_credits(&data, &credits, &vfs).expect("prepare credits");
+    }
+    if hud_only {
+        cook_hud(&args[1], &vfs);
+        cook_map(&args[1], &vfs);
+        return;
+    }
+    std::fs::create_dir_all(&out).expect("ui/loading");
+    let mut screens = 0;
+    for i in 1..=30 {
+        let path = format!("textures\\interface\\loading\\loading_desktop{i:02}.dds");
+        if let Some(Ok(bytes)) = vfs.read(&path) {
+            screens += 1;
+            std::fs::write(out.join(format!("screen{screens:02}.dds")), &bytes).expect("screen");
+        }
+    }
+    let icon = match vfs.read("textures\\interface\\loading\\glow_loading_vdsgsymbol.dds") {
+        Some(Ok(bytes)) => {
+            std::fs::write(out.join("icon.dds"), &bytes).expect("icon");
+            true
+        }
+        _ => false,
+    };
+    // The roulette that turns while the game loads: the loading menu's `loading_pinwheel`
+    // (`meshes\interface\circular loading\loading01.nif`) draws these three on its wheel,
+    // its ball and the bars at its sides.
+    let mut roulette = 0;
+    for part in ["wheel", "ball", "bars"] {
+        if let Some(Ok(bytes)) = vfs.read(&format!("textures\\interface\\loading\\load_roulette_{part}.dds")) {
+            std::fs::write(out.join(format!("roulette_{part}.dds")), &bytes).expect("roulette");
+            roulette += 1;
+        }
+    }
+    println!("loading roulette: {roulette} of 3 pictures");
+    // The HUD's pictures (NVForever hud.md §2-§4: the brackets, a bar's tick, the compass
+    // strip, the condition's arrows, the crosshair), the pause screen (NVForever
+    // pause.rs: `pausescreen01.dds`) and the Sleep / Wait menu's slider (wait-menu.md §2:
+    // `wait_meter.dds`), into <cooked>/ui/hud/.
+    let hud = std::path::PathBuf::from(&args[1]).join("ui").join("hud");
+    cook_hud(&args[1], &vfs);
     // The Pip-Boy menu's background and the Status page's Vault Boy, into <cooked>/ui/.
     let mut pip_pictures = 0;
     for (name, src) in nvv_game::pipboy::PICTURES {
@@ -448,27 +490,7 @@ fn main() {
     // the highlight box's dot, into <cooked>/ui/map/ as `icon_<type>.dds`,
     // `icon_<type>_inv.dds` (type 1 City … 14 Vault, 0 undiscovered), `cursor.dds`,
     // `node.dds`.
-    let map = std::path::PathBuf::from(&args[1]).join("ui").join("map");
-    std::fs::create_dir_all(&map).expect("ui/map");
-    let kinds = ["undiscovered", "city", "settlement", "encampment", "natural_landmark", "cave", "factory", "monument", "military", "office", "ruins_town", "ruins_urban", "ruins_sewer", "metro", "vault"];
-    let mut map_pictures = 0;
-    let mut wanted = Vec::new();
-    for (k, kind) in kinds.iter().enumerate() {
-        wanted.push((format!("textures\\interface\\icons\\world map\\icon_map_{kind}.dds"), format!("icon_{k}.dds")));
-        wanted.push((format!("textures\\interface\\icons\\world map\\inverted\\icon_map_{kind}_inverted.dds"), format!("icon_{k}_inv.dds")));
-    }
-    wanted.push(("textures\\interface\\icons\\misc\\glow_cursor.dds".into(), "cursor.dds".into()));
-    wanted.push(("textures\\interface\\worldmap\\waypoint_node.dds".into(), "node.dds".into()));
-    for (src, name) in &wanted {
-        match vfs.read(src) {
-            Some(Ok(bytes)) => {
-                std::fs::write(map.join(name), &bytes).expect("map picture");
-                map_pictures += 1;
-            }
-            _ => println!("  missing: {src}"),
-        }
-    }
-    println!("map pictures: {map_pictures} of {}", wanted.len());
+    cook_map(&args[1], &vfs);
     // The companion wheel's pictures (NVForever companion-wheel.md §1, §2: the matte, the
     // pie, the eight slices, the commands' icons off and on), into <cooked>/ui/wheel/.
     let wheel = std::path::PathBuf::from(&args[1]).join("ui").join("wheel");

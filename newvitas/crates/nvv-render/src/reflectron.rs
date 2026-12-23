@@ -99,7 +99,7 @@ fn parse(bytes: &[u8]) -> Result<Vec<(String, String, Part)>, String> {
         if count > 16384 {
             return Err("reflectron.bin: too many vertices".into());
         }
-        let mut p = Part { positions: Vec::with_capacity(count), normals: Vec::new(), uvs: Vec::with_capacity(count), colors: Vec::with_capacity(count), indices: Vec::new(), texture: None, alpha: Some(alpha), two_sided: true, unlit: true, external_emittance: false, glow: None, segments: None };
+        let mut p = Part { positions: Vec::with_capacity(count), normals: Vec::new(), uvs: Vec::with_capacity(count), colors: Vec::with_capacity(count), indices: Vec::new(), texture: None, alpha: Some(alpha), two_sided: true, unlit: true, external_emittance: false, falloff: None, glow: None, segments: None };
         for _ in 0..count {
             let v = r.take(24)?;
             let f = |k: usize| f32::from_le_bytes([v[k * 4], v[k * 4 + 1], v[k * 4 + 2], v[k * 4 + 3]]);
@@ -186,7 +186,7 @@ impl Reflectron {
             let gpu = r.upload_part(part, texture)?;
             match (lamp, part.alpha) {
                 (Some(k), _) => out.lamps[k] = Some(gpu),
-                (None, Some(Alpha::Blend | Alpha::Add)) => out.glass.push(gpu),
+                (None, Some(Alpha::Blend | Alpha::Add | Alpha::Multiply)) => out.glass.push(gpu),
                 _ => out.body.push(gpu),
             }
         }

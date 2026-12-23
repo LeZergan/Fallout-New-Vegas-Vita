@@ -370,10 +370,30 @@ fn draw_stat(ui: &mut Ui, stat: &Option<(Option<usize>, String)>, x: f32, y: f32
         ui.image(*t, x + (w - size) * 0.5, top, size, size, [0.0, 0.0, 1.0, 1.0], AMBER);
         top += size + 10.0;
     }
-    let chars = ((w / 11.0) as usize).max(16);
-    let lines: Vec<String> = desc.split('\n').flat_map(|p| wrap(p, chars)).collect();
-    for (k, l) in lines.iter().take(((508.0 - top) / 22.0).max(0.0) as usize).enumerate() {
-        ui.text(3, x, top + k as f32 * 22.0, 0.8, AMBER, Align::Left, l);
+    // Smaller letters for the longest, so that the whole of it can be read.
+    let (mut scale, mut lines) = (0.8, Vec::new());
+    for s in [0.8, 0.7, 0.62, 0.55] {
+        scale = s;
+        let chars = ((w / (13.75 * s)) as usize).max(16);
+        lines = desc.split('\n').flat_map(|p| wrap(p, chars)).collect::<Vec<String>>();
+        if top + lines.len() as f32 * 27.5 * s <= 460.0 {
+            break;
+        }
+    }
+    for (k, l) in lines.iter().take(((508.0 - top) / (27.5 * scale)).max(0.0) as usize).enumerate() {
+        ui.text(3, x, top + k as f32 * 27.5 * scale, scale, AMBER, Align::Left, l);
+    }
+}
+
+/// A row's square, filled when it is chosen (the original's list marks).
+fn mark(ui: &mut Ui, x: f32, y: f32, on: bool, col: [f32; 4]) {
+    let s = 14.0;
+    ui.rect(x, y, s, 2.0, col);
+    ui.rect(x, y + s - 2.0, s, 2.0, col);
+    ui.rect(x, y, 2.0, s, col);
+    ui.rect(x + s - 2.0, y, 2.0, s, col);
+    if on {
+        ui.rect(x + 4.0, y + 4.0, s - 8.0, s - 8.0, col);
     }
 }
 
@@ -450,7 +470,8 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
                     ui.rect(rect[0], rect[1], rect[2], rect[3], lit);
                 }
                 let tagged = sheet.tagged.contains(code);
-                ui.text(3, 110.0, y, 0.95, AMBER, Align::Left, &format!("{}{n}", if tagged { "[X] " } else { "[ ] " }));
+                mark(ui, 110.0, y + 5.0, tagged, AMBER);
+                ui.text(3, 134.0, y, 0.95, AMBER, Align::Left, n);
                 ui.text(3, 500.0, y, 0.95, AMBER, Align::Right, &values.get(i).copied().unwrap_or(0).to_string());
                 c.hits.push((rect, i));
             }
@@ -469,7 +490,9 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
                     ui.rect(rect[0], rect[1], rect[2], rect[3], lit);
                 }
                 let chosen = sheet.chosen.contains(t);
-                ui.text(3, 112.0, y, 0.9, if *ok { AMBER } else { dim }, Align::Left, &format!("{}{n}", if chosen { "[X] " } else { "[ ] " }));
+                let col = if *ok { AMBER } else { dim };
+                mark(ui, 110.0, y + 5.0, chosen, col);
+                ui.text(3, 134.0, y, 0.9, col, Align::Left, n);
                 c.hits.push((rect, i));
             }
             match stat {

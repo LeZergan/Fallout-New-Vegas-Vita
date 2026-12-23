@@ -64,7 +64,7 @@ impl Key {
             (_, AlphaKind::Opaque) if self.alpha_ref != nvv_cooked::SOLID_CUTOUT => 0,
             (_, AlphaKind::Opaque) => 2,
             (_, AlphaKind::Test) => 2,
-            (_, AlphaKind::Blend | AlphaKind::Add) => 4,
+            (_, AlphaKind::Blend | AlphaKind::Add | AlphaKind::Multiply) => 4,
         };
         // The 4 x 4 chunks along a Hilbert curve.
         const CURVE: [u8; 16] = [0, 1, 14, 15, 3, 2, 13, 12, 4, 7, 8, 11, 5, 6, 9, 10];

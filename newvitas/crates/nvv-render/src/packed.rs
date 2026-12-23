@@ -33,6 +33,8 @@ pub struct Look {
     pub unlit: bool,
     /// What its colour comes from (`nvv_cooked::Batch::emit`).
     pub emit: u16,
+    /// How its opacity follows the angle it is seen at (`nvv_cooked::falloff`), 0: not.
+    pub falloff: u8,
     pub uv_scale: f32,
 }
 
@@ -43,13 +45,33 @@ struct Given {
     alpha_ref: f32,
     tex_alpha: f32,
     uv_scale: f32,
+    /// The fade of what comes and goes, or a view-angle falloff.
     fade: [f32; 4],
-    /// Unlit, added to the picture, its emittance source, and the lamp that lights it.
-    mood: (bool, bool, u16, u8),
+    /// Unlit, how it is put on the picture, its emittance source, and the lamp that lights it.
+    mood: (bool, Onto, u16, u8),
+}
+
+/// Over the picture, added to it or multiplying it: the fog and the grade follow it.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Onto {
+    #[default]
+    Over,
+    Added,
+    Times,
+}
+
+impl Onto {
+    fn of(alpha: Alpha) -> Onto {
+        match alpha {
+            Alpha::Add => Onto::Added,
+            Alpha::Multiply => Onto::Times,
+            _ => Onto::Over,
+        }
+    }
 }
 
 /// The mood [`Renderer::begin_packed`] leaves the programs in.
-const FRAMES_OWN: (bool, bool, u16, u8) = (false, false, 0, crate::lamps::NONE);
+const FRAMES_OWN: (bool, Onto, u16, u8) = (false, Onto::Over, 0, crate::lamps::NONE);
 
 /// What is set while packed batches are drawn one after the other.
 #[derive(Clone, Copy)]
@@ -58,12 +80,12 @@ struct Set {
     page: glow::Buffer,
     texture: glow::Texture,
     two_sided: bool,
-    /// Blended, and then whether additively.
-    blend: Option<bool>,
+    /// Blended, and then how.
+    blend: Option<Onto>,
 }
 
 pub(crate) struct State {
-    given: [Option<Given>; 3],
+    given: [Option<Given>; 4],
     set: Option<Set>,
     /// The frame's.
     light: Lighting,
@@ -146,21 +168,25 @@ impl Renderer {
         if tested && look.texture.is_none() {
             return;
         }
-        let blend = look.alpha.blended().then_some(look.alpha == Alpha::Add);
+        let blend = look.alpha.blended().then_some(Onto::of(look.alpha));
         let fade = self.packed.fade.filter(|_| blend.is_none());
-        let program = if fade.is_some() { 2 } else { usize::from(tested || !self.split_alpha) };
+        let falloff = nvv_cooked::falloff::of(look.falloff).filter(|_| blend.is_some());
+        let program = if falloff.is_some() { 3 } else if fade.is_some() { 2 } else { usize::from(tested || !self.split_alpha) };
         let texture = look.texture.map_or(self.textures.white(), |i| self.textures.get(i));
         let give = Given {
             model: crate::model_about(model, self.origin).to_cols_array(),
             alpha_ref: match look.alpha {
                 Alpha::Opaque => -1.0,
                 Alpha::Test(t) => t as f32 / 255.0,
-                Alpha::Blend | Alpha::Add => 0.004,
+                Alpha::Blend | Alpha::Add | Alpha::Multiply => 0.004,
             },
             tex_alpha: if look.layer { 0.0 } else { 1.0 },
             uv_scale: look.uv_scale,
-            fade: fade.map_or([0.0; 4], |(reach, share)| [reach, 1.0 / FADE_BAND, share, if tested { 0.001 } else { 0.0 }]),
-            mood: (look.unlit, look.alpha == Alpha::Add, look.emit, if look.unlit { crate::lamps::NONE } else { self.packed.lamp }),
+            fade: match falloff {
+                Some([first, last, from, to]) => [first, 1.0 / (last - first), from, to - from],
+                None => fade.map_or([0.0; 4], |(reach, share)| [reach, 1.0 / FADE_BAND, share, if tested { 0.001 } else { 0.0 }]),
+            },
+            mood: (look.unlit, Onto::of(look.alpha), look.emit, if look.unlit { crate::lamps::NONE } else { self.packed.lamp }),
         };
         let t_gl = std::time::Instant::now();
         let gl = &self.gl;
@@ -177,7 +203,7 @@ impl Renderer {
                 gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &give.model);
             }
             let cuts = tested || fade.is_some();
-            if fade.is_some() && differs(&|g| g.fade != give.fade) {
+            if (fade.is_some() || falloff.is_some()) && differs(&|g| g.fade != give.fade) {
                 gl.uniform_4_f32(u.fade.as_ref(), give.fade[0], give.fade[1], give.fade[2], give.fade[3]);
             }
             if cuts && differs(&|g| g.alpha_ref != give.alpha_ref) {
@@ -191,7 +217,7 @@ impl Renderer {
             }
             // The last given, so the frame's own light where none was yet (`begin_packed`).
             if had.map_or(FRAMES_OWN, |g| g.mood) != give.mood {
-                let (light, (unlit, adds, _, lamp)) = (&self.packed.light, give.mood);
+                let (light, (unlit, _, _, lamp)) = (&self.packed.light, give.mood);
                 let three = |at: &Option<glow::UniformLocation>, v: glam::Vec3| gl.uniform_3_f32(at.as_ref(), v.x, v.y, v.z);
                 let lit = |v: glam::Vec3, without: f32| if unlit { glam::Vec3::splat(without) } else { v };
                 three(&u.ambient, shines.filter(|_| unlit).unwrap_or(lit(light.ambient, 1.0)));
@@ -207,10 +233,9 @@ impl Renderer {
                         three(&u.point_col, lit(light.point_col, 0.0));
                     }
                 }
-                // What is added fades to nothing in the fog, and the picture under it has the
-                // grade's offset already.
-                three(&u.fog_col, if adds { glam::Vec3::ZERO } else { light.fog_col });
-                crate::set_grade(gl, &u.grade, &if adds { crate::grade_of_added(&light.grade) } else { light.grade });
+                let (fog, grade) = crate::blended_look(look.alpha, light.fog_col, &light.grade);
+                three(&u.fog_col, fog);
+                crate::set_grade(gl, &u.grade, &grade);
             }
             // The reference is only set where it is read.
             let alpha_ref = if cuts { give.alpha_ref } else { had.map_or(f32::NAN, |g| g.alpha_ref) };
@@ -218,9 +243,10 @@ impl Renderer {
 
             if !same(&|s| s.blend == blend) {
                 match blend {
-                    Some(additive) => {
+                    Some(_) => {
                         gl.enable(glow::BLEND);
-                        gl.blend_func(glow::SRC_ALPHA, if additive { glow::ONE } else { glow::ONE_MINUS_SRC_ALPHA });
+                        let (from, onto) = crate::blend_factors(look.alpha);
+                        gl.blend_func(from, onto);
                         gl.depth_mask(false);
                     }
                     None => {

@@ -91,8 +91,19 @@ pub fn pieces(text: &str) -> Vec<(bool, String)> {
 }
 
 /// Lines of `pieces` no wider than `width` by `measure` (a piece wider than it alone on a
-/// line).
+/// line); the text's own line breaks stay, those at its end do not.
 pub fn wrap(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
+    if text.trim_end().contains('\n') {
+        return text
+            .trim_end()
+            .split('\n')
+            .flat_map(|l| if l.trim().is_empty() { vec![String::new()] } else { wrap_one(l, width, &measure) })
+            .collect();
+    }
+    wrap_one(text, width, &measure)
+}
+
+fn wrap_one(text: &str, width: f32, measure: &impl Fn(&str) -> f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
     for (space, p) in pieces(text) {
@@ -123,6 +134,14 @@ pub fn decode_z(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_texts_own_line_breaks_stay() {
+        let w = |t| wrap(t, 10.0, |s| s.chars().count() as f32);
+        assert_eq!(w("To: all\r\n\r\nHello every one\r\n"), ["To: all", "", "Hello", "every one"]);
+        assert_eq!(w("one line"), ["one line"]);
+        assert!(w("").is_empty());
+    }
 
     #[test]
     fn code_page_file_round_trips() {

@@ -80,6 +80,11 @@ varying mediump float v_fog;
 uniform highp vec4 u_fade;
 varying mediump float v_keep;
 #endif
+#ifdef FALL
+// A view-angle falloff: (the first angle's cosine, 1 / the way to the last's, the opacity
+// at the first, what the last's adds).
+uniform highp vec4 u_fade;
+#endif
 void main() {
     // About the origin (`about_origin`): small numbers, so near surfaces keep their order
     // in depth; `wp` is the world place for the light and fog.
@@ -121,6 +126,11 @@ void main() {
     v_col = a_col;
     highp float away = length(wp.xyz - u_camera);
     v_fog = fog_share(away);
+#ifdef FALL
+    // [NOLIGHT006.vso] (`nvv_cooked::falloff::opacity`).
+    highp float side = clamp((abs(dot(n, (wp.xyz - u_camera) / max(away, 0.001))) - u_fade.x) * u_fade.y, 0.0, 1.0);
+    v_col = vec4(a_col.rgb, a_col.a * (u_fade.z + u_fade.w * side * side * (3.0 - 2.0 * side)));
+#endif
 #ifdef FADE
     v_keep = clamp((u_fade.x - away) * u_fade.y, 0.0, u_fade.z);
 #endif
@@ -386,7 +396,7 @@ pub struct Renderer {
     /// [plain, cutout]: without and with `discard`.
     programs: [(glow::Program, Uniforms); 2],
     /// The same two for cooked pages ([`packed`]), and one for what fades in or out.
-    packed_programs: [(glow::Program, Uniforms); 3],
+    packed_programs: [(glow::Program, Uniforms); 4],
     packed: packed::State,
     /// How far off cooked geometry may be drawn from afar, in pixels (`cooked::LOD_PIXELS`).
     pub lod_pixels: f32,
@@ -402,7 +412,7 @@ pub struct Renderer {
     /// The frame's.
     sky_grade: [f32; 12],
     /// Shared compiled skinning shader programs (plain, cutout) reused by actor rigs/models.
-    pub(crate) actor_programs: Option<[(glow::Program, actors::Uniforms); 2]>,
+    pub(crate) actor_programs: Option<[(glow::Program, actors::Uniforms); actors::PROGRAMS]>,
     /// The actors' shadows (None: not drawn).
     pub shadows: Option<Box<shadows::Shadows>>,
     /// Built for vitaGL (shader prelude, texture path).
@@ -427,7 +437,7 @@ impl Renderer {
             let prelude = if vita { PRELUDE_VITA } else { PRELUDE_DESKTOP };
             let plain = build_program(&gl, prelude, vita, "")?;
             let cutout = build_program(&gl, prelude, vita, "#define CUTOUT\n")?;
-            let packed_programs = [build_program(&gl, prelude, vita, "#define PACKED\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FADE\n")?];
+            let packed_programs = [build_program(&gl, prelude, vita, "#define PACKED\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FADE\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FALL\n")?];
             let sky = build_sky_program(&gl, prelude, vita)?;
             let mut textures = texture::TextureCache::new(&gl);
             if vita {
@@ -573,9 +583,9 @@ impl Renderer {
         let (alpha_ref, blend) = match part.alpha {
             Alpha::Opaque => (-1.0, false),
             Alpha::Test(t) => (t as f32 / 255.0, false),
-            Alpha::Blend | Alpha::Add => (0.004, true),
+            Alpha::Blend | Alpha::Add | Alpha::Multiply => (0.004, true),
         };
-        let additive = part.alpha == Alpha::Add;
+        let (from, onto) = blend_factors(part.alpha);
         let wanted = if !self.split_alpha || matches!(part.alpha, Alpha::Test(_)) { 1 } else { 0 };
         let gl = &self.gl;
         unsafe {
@@ -589,7 +599,7 @@ impl Renderer {
             gl.uniform_1_f32(u.tex_alpha.as_ref(), if terrain_layer { 0.0 } else { 1.0 });
             if blend {
                 gl.enable(glow::BLEND);
-                gl.blend_func(glow::SRC_ALPHA, if additive { glow::ONE } else { glow::ONE_MINUS_SRC_ALPHA });
+                gl.blend_func(from, onto);
                 gl.depth_mask(false);
             } else {
                 gl.disable(glow::BLEND);
@@ -854,6 +864,26 @@ pub(crate) unsafe fn set_frame(gl: &glow::Context, program: glow::Program, u: &U
     gl.uniform_1_i32(u.tex.as_ref(), 0);
     set_grade(gl, &u.grade, &light.grade);
     set_point(gl, &u.point, &u.point_col, light);
+}
+
+/// The blend equation's factors, of what is drawn and of the picture.
+pub(crate) fn blend_factors(alpha: Alpha) -> (u32, u32) {
+    match alpha {
+        Alpha::Add => (glow::SRC_ALPHA, glow::ONE),
+        Alpha::Multiply => (glow::ZERO, glow::SRC_COLOR),
+        _ => (glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA),
+    }
+}
+
+/// The fog's colour and the grade for a blended part: what is added fades to nothing in the
+/// fog, and the picture under it has the grade's offset already; what multiplies the picture
+/// fades to white and is not graded, being no light.
+pub(crate) fn blended_look(alpha: Alpha, fog: Vec3, grade: &[f32; 12]) -> (Vec3, [f32; 12]) {
+    match alpha {
+        Alpha::Add => (Vec3::ZERO, grade_of_added(grade)),
+        Alpha::Multiply => (Vec3::ONE, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+        _ => (fog, *grade),
+    }
 }
 
 /// `grade` for what is added to a picture that has the grade's offset already.

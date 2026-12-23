@@ -31,6 +31,8 @@ pub const PLACED_PIXELS: f32 = 500_000.0;
 pub struct Sprite {
     pub at: Vec3,
     pub size: f32,
+    /// Its height over its width.
+    pub tall: f32,
     pub angle: f32,
     pub color: [f32; 4],
     pub uv: [f32; 4],
@@ -66,7 +68,8 @@ fn project(viewproj: &Mat4, focal: f32, sprite: Sprite) -> Option<Projected> {
     let x = (p.x / p.w * 0.5 + 0.5) * 960.0;
     let y = (0.5 - p.y / p.w * 0.5) * 544.0;
     let size = (sprite.size * focal / p.w).min(480.0);
-    if size < 1.0 || x + size < 0.0 || x - size > 960.0 || y + size < 0.0 || y - size > 544.0 { return None; }
+    let reach = size * sprite.tall.max(1.0);
+    if size < 1.0 || x + reach < 0.0 || x - reach > 960.0 || y + reach < 0.0 || y - reach > 544.0 { return None; }
     Some(Projected { sprite, depth: p.z / p.w, x, y, size })
 }
 
@@ -77,6 +80,7 @@ fn corners(p: &Projected, out: &mut [f32]) {
     let [u0, v0, u1, v1] = s.uv;
     let color = f32::from_bits(u32::from_le_bytes(s.color.map(|x| (x.clamp(0.0,1.0)*255.0).round() as u8)));
     for (k, (x,y,u,v)) in [(-1.0,-1.0,u0,v0),(1.0,-1.0,u1,v0),(1.0,1.0,u1,v1),(-1.0,-1.0,u0,v0),(1.0,1.0,u1,v1),(-1.0,1.0,u0,v1)].into_iter().enumerate() {
+        let y = y * s.tall;
         let px = p.x + (x*cos-y*sin)*p.size*0.5;
         let py = p.y + (x*sin+y*cos)*p.size*0.5;
         out[k * 6..k * 6 + 6].copy_from_slice(&[px/480.0-1.0,1.0-py/272.0,p.depth,u,v,color]);
@@ -133,7 +137,7 @@ impl Billboards {
         self.projected.sort_by(|a, b| a.depth.total_cmp(&b.depth));
         let mut cost = 0.0;
         self.projected.retain(|p| {
-            let pixels = p.size * p.size;
+            let pixels = p.size * p.size * p.sprite.tall;
             if cost + pixels > most_pixels { return false; }
             cost += pixels;
             true

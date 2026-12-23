@@ -267,6 +267,14 @@ pub struct HitResultView {
     pub grazed: bool,
 }
 
+/// Set as the player's armour stops a blow, for the HUD's shield.
+static PLAYER_SHIELDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the player's armour stopped a blow since the last call.
+pub fn player_shielded() -> bool {
+    PLAYER_SHIELDED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn perk_op(op: fnv_game::perks::Op) -> PerkOp {
     use fnv_game::perks::Op;
     match op {
@@ -506,6 +514,9 @@ pub fn weapon_hit(cd: &CombatData, g: &mut Game, h: &Hit, magic: &mut dyn FnMut(
     // Words about armour that held, or did not.
     g.armour_lines(Some(a_id), t_id, d.raw as f64, d.dt as f64, d.dealt as f64, cd.tuning.dt_floor as f64);
     let grazed = d.dt > 0.5 && d.raw > 0.0 && d.dealt <= d.raw * (cd.tuning.dt_floor + 0.02);
+    if grazed && t_id == FormId::PLAYER_REF {
+        PLAYER_SHIELDED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let view = HitResultView { dealt: r.dealt as f32, critical: d.critical, sneak: h.sneak, health: r.health as f32, max: r.max_health as f32, died: r.died, xp: r.xp as f32, dt: d.dt, dr: d.dr, crippled: r.crippled, grazed };
     Some(Dealt { view, blocked, staggered, immune: r.immune, crippled_arm: r.limb.filter(|_| r.crippled).map(|(code, _)| code) })
 }

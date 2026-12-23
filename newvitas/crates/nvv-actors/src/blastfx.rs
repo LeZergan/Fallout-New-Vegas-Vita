@@ -67,6 +67,9 @@ pub fn cook_placed(lo: &fnv_esm::LoadOrder, esm: &fnv_esm::Schema, ix: &fnv_worl
     let mut saved = HashMap::<String, Option<String>>::new();
     let mut unsupported = BTreeSet::new();
     std::fs::create_dir_all(out.join(TEXTURES)).map_err(|e| e.to_string())?;
+    // An object that moves draws the whole of its model itself.
+    let moving = std::fs::read_to_string(out.join(nvv_cooked::actors::ACTOR_DIR).join("objects.txt")).map(|t| nvv_cooked::objects::Objects::refs(&t)).unwrap_or_default();
+    let mut carded = HashMap::<String, Option<usize>>::new();
     let mut refs: Vec<(u32, u32)> = ix.refs.iter().filter(|(_, e)| &e.sig == b"REFR").map(|(&r, e)| (r, e.cell)).collect();
     refs.sort();
     for (r, cell) in refs {
@@ -93,18 +96,30 @@ pub fn cook_placed(lo: &fnv_esm::LoadOrder, esm: &fnv_esm::Schema, ix: &fnv_worl
             set.models.push(emitters);
             Some(set.models.len() - 1)
         });
-        let Some(model) = model else { continue };
+        let cards = carded.entry(path.clone()).or_insert_with(|| {
+            let cards: Vec<_> = nvv_mesh::cards::cards(&vfs.read(&path)?, schema).ok()?.into_iter().filter_map(|c| {
+                let texture = save_texture(&mut saved, vfs, out, &c.texture)?;
+                Some(nvv_cooked::blastfx::Card { at: c.at, size: c.size, uv: c.uv, texture, blend: c.blend, color: c.color, lit: c.lit })
+            }).collect();
+            if cards.is_empty() { return None; }
+            println!("glow cards: {path}: {cards:?}");
+            set.cards.push(cards);
+            Some(set.cards.len() - 1)
+        }).filter(|_| !moving.contains(&r));
+        if model.is_none() && cards.is_none() { continue; }
         // Rx(-x) Ry(-y) Rz(-z), as everything placed (`nvv_render::placement_matrix`).
         let [x, y, z] = p.rotation;
         let turn = Mat3::from_rotation_x(-x) * Mat3::from_rotation_y(-y) * Mat3::from_rotation_z(-z);
-        set.places.push(PlacedSystems { form: r, place, interior, at: p.position, scale: p.scale, model, off: p.flags & 0x800 != 0, follows: p.enable_parent,
-            axis: turn.to_cols_array_2d() });
+        let at = |model| PlacedSystems { form: r, place, interior, at: p.position, scale: p.scale, model, off: p.flags & 0x800 != 0, follows: p.enable_parent,
+            axis: turn.to_cols_array_2d() };
+        set.places.extend(model.map(at));
+        set.card_places.extend(cards.map(at));
     }
     let path = out.join(PLACED_FILE);
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     set.write(std::fs::File::create(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Ok(format!("placed particles: {} references, {} of {} models, {} emitters, {} textures; modifiers left out: {unsupported:?}",
-        set.places.len(), set.models.len(), models.len(), set.models.iter().map(Vec::len).sum::<usize>(), saved.values().flatten().count()))
+    Ok(format!("glow cards: {} references of {} models; placed particles: {} references, {} of {} models, {} emitters, {} textures; modifiers left out: {unsupported:?}",
+        set.card_places.len(), set.cards.len(), set.places.len(), set.models.len(), models.len(), set.models.iter().map(Vec::len).sum::<usize>(), saved.values().flatten().count()))
 }
 
 /// An effect texture for the Vita, at most 256 texels wide; its cooked name.

@@ -21,6 +21,7 @@ pub mod breathmeter;
 pub mod grenademark;
 pub mod heartbeat;
 pub mod xpmeter;
+pub mod questlines;
 pub mod hud;
 pub mod lip_stream;
 pub mod gyro;

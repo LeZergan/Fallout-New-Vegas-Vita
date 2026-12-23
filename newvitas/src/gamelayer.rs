@@ -47,6 +47,8 @@ pub struct Sync {
     /// objectives, items added or removed, XP, reputation, a script's notification.
     /// With each its sound (`nvv_game::uisounds`; 0 none) and its picture.
     pub notices: Vec<(String, u32, Face)>,
+    /// What is said of the quests, at the left of the view (`nvv_game::questlines`).
+    quest_lines: Vec<nvv_game::questlines::Said>,
     /// What the player's activations open ([`Open`]), a script's `Activate` among them.
     opens: Vec<Open>,
     /// The Meltdown perk's blasts to set off (explosion, where, killer, weapon), and the
@@ -445,7 +447,9 @@ impl GameLayer {
     /// story's own (`SystemSave`) [NVForever nvf-play save.rs `autosaves`].
     pub fn script_saves(&mut self) -> (bool, bool) {
         let Self::Running(g, ..) = self else { return (false, false) };
-        (std::mem::take(&mut g.ui.autosaves) > 0, std::mem::take(&mut g.ui.system_saves) > 0)
+        // ForceSave is an autosave that no setting holds back; ours has none.
+        let forced = std::mem::take(&mut g.ui.force_saves) > 0;
+        (std::mem::take(&mut g.ui.autosaves) > 0 || forced, std::mem::take(&mut g.ui.system_saves) > 0)
     }
 
     /// The player found a cooked Pip-Boy marker (`gameplaces::found`): the experience.
@@ -581,6 +585,17 @@ impl GameLayer {
         let GameLayer::Running(g, ..) = self else { return None };
         let looks = &g.script_looks;
         (looks.generation != generation).then(|| (looks.generation, looks.alpha.iter().map(|(r, &a)| (r.0, a)).collect()))
+    }
+
+    /// What the scripts' fades (`Disable 1`, MoveToMarkerWithFade) take out of view now, with
+    /// how much of each is still seen, and those they bring back since the last call
+    /// (NVForever `ScriptLooks::fading_out`, `fade_moves`, `fades`).
+    pub fn script_fades(&mut self) -> (Vec<(u32, f32)>, Vec<u32>) {
+        let GameLayer::Running(g, ..) = self else { return Default::default() };
+        let left = |until: f64| ((until - g.time) / fnv_game::functions::FADE_OUT_HOLD).clamp(0.0, 1.0) as f32;
+        let looks = &g.script_looks;
+        let out = looks.fading_out.iter().map(|(r, &u)| (r.0, left(u))).chain(looks.fade_moves.iter().map(|(r, m)| (r.0, left(m.at)))).collect();
+        (out, std::mem::take(&mut g.script_looks.fades).into_iter().filter(|f| f.1).map(|f| f.0 .0).collect())
     }
 
     /// Which of `refs` a Stealth Boy or the like hides: their Chameleon or Invisibility is 1
@@ -812,6 +827,7 @@ impl GameLayer {
 /// The frame's events (`Game::events`, cleared here: nothing else reads them, and they
 /// grew for the whole session before) turned into the HUD's notices.
 fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
+    use nvv_game::questlines::Said;
     use nvv_game::uisounds;
     use fnv_game::trace::EventKind as E;
     use crate::gamewords::{counted_item, said};
@@ -872,22 +888,34 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
                 script_issue(sync, unit, format!("{name} failed: {error}"));
                 None
             }
-            E::QuestCompleted { quest } => quest_name(g, *quest).map(|n| format!("{}: {n}", said(g, "sQuestCompletedText", "Quest completed"))),
-            E::QuestFailed { quest } => quest_name(g, *quest).map(|n| format!("{}: {n}", said(g, "sQuestFailed", "Quest failed"))),
+            E::QuestCompleted { quest } | E::QuestFailed { quest } => {
+                if let Some(name) = quest_name(g, *quest) {
+                    let done = matches!(&e.kind, E::QuestCompleted { .. });
+                    let label = if done { said(g, "sQuestCompletedText", "Quest completed") } else { said(g, "sQuestFailed", "Quest failed") };
+                    sync.quest_lines.push(Said::Banner { label, name, sound: uisounds::QUEST_COMPLETE });
+                }
+                None
+            }
             E::ObjectiveDisplayed { quest, index, on: true } => {
                 let text = g.data.quests.get(quest).and_then(|d| d.objectives.get(index)).and_then(|o| o.text.clone());
                 // Announced already when another of its objectives was shown before (a loaded
                 // game's quests: the set starts empty, and VCG02 was "added" again on Continue).
                 let shown_before = g.quests.get(quest).is_some_and(|q| q.objectives.iter().any(|(k, o)| k != index && o.displayed));
                 if let (true, false, Some(n)) = (sync.announced.insert(quest.0), shown_before, quest_name(g, *quest)) {
-                    sync.notices.push((format!("{}: {n}", said(g, "sQuestAddedText", "Quest added")), uisounds::QUEST_NEW, Face::Neutral));
+                    sync.quest_lines.push(Said::Banner { label: said(g, "sQuestAddedText", "Quest added"), name: n, sound: uisounds::QUEST_NEW });
                 }
-                text.map(|t| format!("> {t}"))
+                if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
+                    sync.quest_lines.push(Said::Objective { quest: quest.0, index: *index as i32, text, done: false });
+                }
+                None
             }
             // [NVForever script_events.rs, `ObjectiveCompleted`.]
             E::ObjectiveCompleted { quest, index, on: true, silent: false } if quest_name(g, *quest).is_some() => {
                 let text = g.data.quests.get(quest).and_then(|d| d.objectives.get(index)).and_then(|o| o.text.clone()).filter(|t| !t.trim().is_empty());
-                text.map(|t| format!("{{COMPLETED}}: {t}"))
+                if let Some(text) = text {
+                    sync.quest_lines.push(Said::Objective { quest: quest.0, index: *index as i32, text, done: true });
+                }
+                None
             }
             E::ItemAdded { to, item, count, silent: false } if *to == FormId::PLAYER_REF => item_name(g, *item).map(|n| counted_item(&n, *count, &said(g, "sAddItemtoInventory", "added"))),
             E::ItemRemoved { from, item, count, silent: false } if *from == FormId::PLAYER_REF => item_name(g, *item).map(|n| counted_item(&n, *count, &said(g, "sRemoveItemfromInventory", "removed"))),
@@ -920,8 +948,6 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
         let pushed = line.is_some();
         if let Some(l) = line {
             let sound = match &e.kind {
-                E::QuestCompleted { .. } | E::QuestFailed { .. } => uisounds::QUEST_COMPLETE,
-                E::ObjectiveDisplayed { .. } | E::ObjectiveCompleted { .. } => uisounds::QUEST_UPDATE,
                 E::IngestibleWoreOff { .. } => uisounds::CHEMS_WORE_OFF,
                 E::Addicted { .. } => uisounds::CHEMS_ADDICTED,
                 E::LimbCrippled { .. } => uisounds::MESSAGE_GENERAL,
@@ -1014,6 +1040,14 @@ fn crime_notices(g: &mut fnv_game::Game, notices: &mut Vec<(String, u32, Face)>)
 }
 
 impl GameLayer {
+    /// What was said of the quests since the last call.
+    pub fn take_quest_lines(&mut self) -> Vec<nvv_game::questlines::Said> {
+        match self {
+            GameLayer::Running(_, sync, _) => std::mem::take(&mut sync.quest_lines),
+            _ => Vec::new(),
+        }
+    }
+
     /// The notices gathered since the last call.
     pub fn take_notices(&mut self) -> Vec<(String, u32, Face)> {
         match self {

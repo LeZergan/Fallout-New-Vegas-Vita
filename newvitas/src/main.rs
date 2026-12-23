@@ -28,6 +28,8 @@ mod useweapon;
 mod gameitems;
 mod gamehotkeys;
 mod gameterm;
+mod localmap;
+mod termscreen;
 mod gamebarter;
 mod gamecraft;
 mod gamehud;

@@ -101,6 +101,17 @@ impl Mesh {
         self.tris.len()
     }
 
+    /// The solid triangles.
+    pub fn triangles(&self) -> &[[Vec3; 3]] {
+        &self.tris[..self.solid as usize]
+    }
+
+    /// Of these triangles alone, all solid (tests).
+    pub fn from_triangles(tris: Vec<[Vec3; 3]>) -> Mesh {
+        let solid = tris.len() as u32;
+        Mesh { tris, solid, mats: Vec::new(), keys: Vec::new(), starts: vec![0], items: Vec::new(), span: ((0, 0), (0, 0)) }
+    }
+
     /// Each triangle whose buckets and box overlap the box, once, in the order of its first
     /// bucket; for `sight`, not the see-through ones. Stops when `found` says so (back: it
     /// did).
@@ -223,6 +234,11 @@ impl CollisionWorld {
                 }));
             }
         }
+    }
+
+    /// The meshes loaded (the local map's).
+    pub fn meshes(&self) -> Vec<Arc<Mesh>> {
+        self.cells.values().flatten().cloned().collect()
     }
 
     /// Triangles loaded, for the log.

@@ -17,7 +17,7 @@
 //! Buttons: L/R change tab, LEFT/RIGHT the sub-tab, UP/DOWN pick, CROSS uses, CIRCLE or
 //! TRIANGLE closes. Touch: [`PipBoy::touch`] with a point on the canvas.
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use nvv_render::ui::{Align, Ui, AMBER};
 
 /// The distance a map marker the game does not hold is found within [design]; the others
@@ -68,6 +68,26 @@ pub struct WorldMap {
     pub texture: usize,
     pub nw: (i32, i32),
     pub se: (i32, i32),
+}
+
+/// The Local Map's plan: its picture, the middle and half the side of what it shows, the doors with where they lead, the quest's targets, the player.
+#[derive(Clone, Debug, Default)]
+pub struct LocalPlan {
+    /// None while it is being drawn.
+    pub texture: Option<usize>,
+    pub centre: Vec2,
+    pub half: f32,
+    pub doors: Vec<(Vec3, String)>,
+    pub targets: Vec<Vec3>,
+    pub me: Vec3,
+}
+
+impl LocalPlan {
+    /// Where `p` is on the picture, 0..1 each way.
+    pub fn uv(&self, p: Vec3) -> (f32, f32) {
+        let d = (p.truncate() - self.centre) / (self.half.max(1.0) * 2.0);
+        (0.5 + d.x, 0.5 - d.y)
+    }
 }
 
 impl WorldMap {
@@ -181,6 +201,8 @@ pub struct Art {
     /// [NVForever pipboy/data.rs `QUEST_FILE`, `PC_MARKER_FILE`].
     pub quest: Option<usize>,
     pub custom: Option<usize>,
+    /// The Local Map's door [MapMenu::UpdateLocalMap @fnv 0x0079d410].
+    pub door: Option<usize>,
 }
 
 /// The menu's own pictures under `ui/` and the game's textures they are copied from (the
@@ -236,13 +258,14 @@ impl Art {
         let map_icon = std::array::from_fn(|k| load_map(format!("icon_{k}")));
         let map_icon_inv = std::array::from_fn(|k| load_map(format!("icon_{k}_inv")));
         let (cursor, node) = (load_map("cursor".into()), load_map("node".into()));
+        let door = load_map("door".into());
         let mut load_hud = |name: &str| -> Option<usize> {
             let b = std::fs::read(dir.join("ui").join("hud").join(format!("{name}.dds"))).ok()?;
             let gl = &r.gl;
             r.textures.load_dds(gl, &format!("map_{name}"), &b, 0)
         };
         let (quest, custom) = (load_hud("compass_quest"), load_hud("compass_player"));
-        Art { background, scanlines, body, body_broken, face, bars, rad, map_icon, map_icon_inv, cursor, node, quest, custom }
+        Art { background, scanlines, body, body_broken, face, bars, rad, map_icon, map_icon_inv, cursor, node, quest, custom, door }
     }
 }
 
@@ -612,6 +635,13 @@ pub struct PipBoy {
     local_view: Option<MapView>,
     world_view: Option<MapView>,
     drawn_view: [Option<MapView>; 2],
+    /// The Local Map's plan, the caller's while its page is up.
+    pub plan: Option<LocalPlan>,
+    /// How far the long text at the right is scrolled and may be (canvas points), and the
+    /// page and row it belongs to.
+    text_from: f32,
+    text_over: f32,
+    text_of: (usize, usize, usize),
     pub art: Art,
     /// The World Map's question "Do you want to travel to <place>?" while it is up: the
     /// marker and whether Yes is chosen [NVForever fast-travel.md §3: a message box over
@@ -639,7 +669,7 @@ impl PipBoy {
         }
         markers.sort_by(|a, b| a.name.cmp(&b.name));
         let found = vec![false; markers.len()];
-        PipBoy { open: false, list_text: 1.0, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), folders: [InvRow::folder("Keyring", 0), InvRow::folder("Back", 0)], keyring_open: false, perks: Vec::new(), special_names: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, card: None, active_quest: None, shown: Vec::new(), targets: Vec::new(), custom: None, effects_from: 0, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, local_view: None, world_view: None, drawn_view: [None; 2], art: Art::default(), travel_ask: None, hits: Vec::new() }
+        PipBoy { open: false, list_text: 1.0, tab: Tab::Stats, sub: [0, 0, 1], markers, family: MOJAVE, found, sel: 0, radio: Vec::new(), weapons: Vec::new(), quests: Vec::new(), inv: Vec::new(), folders: [InvRow::folder("Keyring", 0), InvRow::folder("Back", 0)], keyring_open: false, perks: Vec::new(), special_names: Vec::new(), notes: Vec::new(), general: GeneralPage::default(), general_reputations: true, card: None, active_quest: None, shown: Vec::new(), targets: Vec::new(), custom: None, effects_from: 0, repair: None, msg: String::new(), limb: None, mods: None, moddable: false, status_page: StatusPage::default(), stat: None, wave: 0.0, map: None, local_view: None, world_view: None, drawn_view: [None; 2], plan: None, text_from: 0.0, text_over: 0.0, text_of: (0, 0, 0), art: Art::default(), travel_ask: None, hits: Vec::new() }
     }
 
     /// Marks the markers within [`DISCOVER`] of `pos` (horizontally) found; returns the
@@ -660,6 +690,15 @@ impl PipBoy {
             }
         }
         new
+    }
+
+    /// The found marker of `world` the player at `pos` stands in, the nearest of several.
+    pub fn place_at(&self, world: u32, pos: Vec3, reach: &dyn Fn(&MapMarker) -> f32) -> Option<usize> {
+        let away = |m: &MapMarker| m.pos.truncate().distance(pos.truncate());
+        (0..self.markers.len())
+            .filter(|&i| self.found.get(i) == Some(&true) && self.markers[i].world == world)
+            .filter(|&i| away(&self.markers[i]) < FARTHEST && away(&self.markers[i]) < reach(&self.markers[i]))
+            .min_by(|&a, &b| away(&self.markers[a]).total_cmp(&away(&self.markers[b])))
     }
 
     /// The markers' types from `places_types.txt` (`x y type` lines), matched by place.
@@ -774,6 +813,18 @@ impl PipBoy {
             } else {
                 self.world_view = v;
             }
+        }
+    }
+
+    /// The right stick, (`x`, `y`) of -1..1 for `dt` seconds: moves the map, else scrolls the
+    /// long text at the right.
+    pub fn stick(&mut self, x: f32, y: f32, dt: f32) {
+        if !self.open || x.hypot(y) < 0.2 {
+            return;
+        }
+        match self.on_map() {
+            Some(local) => self.map_drag(local, -x * 500.0 * dt, -y * 500.0 * dt),
+            None => self.text_from = (self.text_from + y * 420.0 * dt).clamp(0.0, self.text_over),
         }
     }
 
@@ -1105,8 +1156,8 @@ impl PipBoy {
         // The maps' Place Marker, at the page's middle (moved there with the fingers): sets
         // or moves the one marker, or takes it off when it is there already [NVForever
         // pipboy/data/marker.rs; the question left out, `quick`: design].
-        if b.square && matches!(self.page(), (Tab::Data, 0 | 1)) {
-            let local = self.page().1 == 0;
+        if b.square && self.page() == (Tab::Data, 1) {
+            let local = false;
             let (Some(m), Some(view)) = (self.map, self.drawn_view[local as usize]) else { return Action::None };
             let near = self.custom.is_some_and(|c| {
                 let (u, v) = m.uv(c);
@@ -1234,19 +1285,25 @@ impl PipBoy {
             None => ui.rect(0.0, 0.0, w, h, [0.05, 0.035, 0.01, 1.0]),
         }
         self.headline(ui, st);
+        // Another row's text begins at its top.
+        let of = (tab_index(self.tab), self.page().1, self.sel);
+        if self.text_of != of {
+            (self.text_of, self.text_from) = (of, 0.0);
+        }
+        self.text_over = 0.0;
         match self.page() {
             (Tab::Stats, 0) => self.status(ui, st),
             (Tab::Stats, 1) => {
                 let rows: Vec<(String, String)> = (0..SPECIAL.len()).map(|k| (self.special_name(k), st.special.get(k).map_or("-".into(), |v| v.to_string()))).collect();
                 self.list_page(ui, &rows);
-                self.stat_panel(ui);
+                self.text_over = self.stat_panel(ui);
             }
             (Tab::Stats, 2) => {
                 // One list, as the original's, scrolled to the selection; the picture and
                 // the description beside it.
                 let rows: Vec<(String, String)> = st.skills.iter().map(|(n, v)| (n.clone(), v.to_string())).collect();
                 self.list_page(ui, &rows);
-                self.stat_panel(ui);
+                self.text_over = self.stat_panel(ui);
                 if st.points > 0 {
                     ui.text(3, 75.0, 600.0, HEAD * 0.8, AMBER, Align::Left, &format!("{}: +{} X)", ui.own("Skills"), st.points));
                 }
@@ -1257,7 +1314,7 @@ impl PipBoy {
                 } else {
                     let rows: Vec<(String, String)> = self.perks.iter().map(|p| (p.clone(), String::new())).collect();
                     self.list_page(ui, &rows);
-                    self.stat_panel(ui);
+                    self.text_over = self.stat_panel(ui);
                 }
             }
             (Tab::Data, 3) => {
@@ -1269,7 +1326,7 @@ impl PipBoy {
                     // The picked note's text, at the right.
                     let sel = self.sel.min(self.notes.len() - 1);
                     let text = self.notes[sel].1.clone();
-                    right_text(ui, &[(text, None)]);
+                    self.text_over = right_text(ui, &[(text, None)], self.text_from);
                 }
             }
             (Tab::Stats, 4) => self.general_page(ui),
@@ -1358,7 +1415,7 @@ impl PipBoy {
                 rows.extend(st.other_ammo.iter().map(|(k, n)| (format!("{} Round", k.replace('_', " ")), n.to_string())));
                 self.plain_rows(ui, &rows);
             }
-            (Tab::Data, 0) => self.map_page(ui, st, true),
+            (Tab::Data, 0) => self.local_page(ui, st),
             (Tab::Data, 1) => self.map_page(ui, st, false),
             (Tab::Data, 2) => {
                 if self.quests.is_empty() {
@@ -1375,7 +1432,7 @@ impl PipBoy {
                     let sel = self.sel.min(self.quests.len() - 1);
                     let mut objectives: Vec<(String, Option<bool>)> = self.quests[sel].1.iter().filter(|o| !o.1).map(|o| (o.0.clone(), Some(false))).collect();
                     objectives.extend(self.quests[sel].1.iter().filter(|o| o.1).map(|o| (o.0.clone(), Some(true))));
-                    right_text(ui, &objectives);
+                    self.text_over = right_text(ui, &objectives, self.text_from);
                 }
             }
             (Tab::Data, 4) => {
@@ -1561,6 +1618,18 @@ impl PipBoy {
         if let Some(wide) = card.wide.as_deref().filter(|w| !w.is_empty()) {
             frame(ui, x0, y, w * 3.0);
             ui.text(3, x0 + 5.0, y + 12.0, s, AMBER, Align::Left, wide);
+            y += h;
+        }
+        // What the item does, over as many lines as there is room for.
+        if !card.effects.is_empty() {
+            frame(ui, x0, y, w * 3.0);
+            for (k, l) in crate::dialogue::wrap(ui, 3, s, w * 3.0 - 16.0, &card.effects).iter().enumerate() {
+                let ty = y + 12.0 + k as f32 * 26.0;
+                if ty > 612.0 {
+                    break;
+                }
+                ui.text(3, x0 + 5.0, ty, s, AMBER, Align::Left, l);
+            }
         }
     }
 
@@ -1617,8 +1686,8 @@ impl PipBoy {
     /// The selected S.P.E.C.I.A.L., skill or perk beside the list: its picture, a line
     /// with a fading end, the description under it [documented: stats_menu.xml
     /// `stats_display_rect`; NVForever pipboy.md §5.1], drawn for the Vita's screen.
-    fn stat_panel(&self, ui: &mut Ui) {
-        let Some((icon, desc)) = &self.stat else { return };
+    fn stat_panel(&self, ui: &mut Ui) -> f32 {
+        let Some((icon, desc)) = &self.stat else { return 0.0 };
         if let Some(t) = icon {
             ui.image(*t, 640.0, 105.0, 230.0, 230.0, [0.0, 0.0, 1.0, 1.0], AMBER);
         }
@@ -1628,16 +1697,19 @@ impl PipBoy {
             ui.rect(x + w - 3.0, y + k as f32 * 7.0, 3.0, 7.0, [AMBER[0], AMBER[1], AMBER[2], 1.0 - k as f32 / 6.0]);
         }
         let scale = 1.05;
-        let mut ty = y + 12.0;
+        let top = y + 12.0;
+        let mut ty = top - self.text_from;
         for para in desc.split('\n') {
             for l in crate::dialogue::wrap(ui, 3, scale, w - 20.0, para) {
-                if ty > 610.0 {
-                    return;
+                if (top - 1.0..=610.0).contains(&ty) {
+                    ui.text(3, x + 10.0, ty, scale, AMBER, Align::Left, &l);
                 }
-                ui.text(3, x + 10.0, ty, scale, AMBER, Align::Left, &l);
                 ty += 28.0;
             }
         }
+        let over = (ty + self.text_from - 28.0 - 610.0).max(0.0);
+        text_arrows(ui, x + w - 8.0, top, 625.0, self.text_from, over);
+        over
     }
 
     /// The mod list: the weapon's name over its mods (a filled square before those on it,
@@ -2044,6 +2116,77 @@ impl PipBoy {
         }
     }
 
+    /// The Local Map: the plan round the player in the HUD's colour, the doors, the active
+    /// quest's targets, the player's arrow; the box at the page's middle names the door under
+    /// it [MapMenu::UpdateLocalMap @fnv 0x0079d410; map_menu.xml].
+    fn local_page(&mut self, ui: &mut Ui, st: &Status) {
+        const K: f32 = 0.75;
+        let Some(plan) = &self.plan else { return };
+        let (x, y, w, h) = MAP_RECT;
+        let (pu, pv) = plan.uv(plan.me);
+        let view = self.local_view.unwrap_or(MapView { cu: pu, cv: pv, span: (3000.0 / (plan.half * 2.0)).clamp(0.3, 1.0) }).clamped();
+        self.drawn_view[1] = Some(view);
+        let (u0, v0, su, sv) = view.window();
+        let to = |p: Vec3| {
+            let (u, v) = plan.uv(p);
+            (x + (u - u0) / su * w, y + (v - v0) / sv * h)
+        };
+        let inside = |p: (f32, f32)| p.0 >= x && p.0 <= x + w && p.1 >= y && p.1 <= y + h;
+        let dim = [AMBER[0], AMBER[1], AMBER[2], 220.0 / 255.0];
+        if let Some(t) = plan.texture {
+            // The page is wider than the square picture: only the part there is.
+            let (a, b) = (u0.max(0.0), (u0 + su).min(1.0));
+            let (c, d) = (v0.max(0.0), (v0 + sv).min(1.0));
+            if b > a && d > c {
+                ui.image(t, x + (a - u0) / su * w, y + (c - v0) / sv * h, (b - a) / su * w, (d - c) / sv * h, [a, c, b, d], AMBER);
+            }
+        }
+        let (bx, by) = (x + w * 0.5, y + h * 0.5);
+        let icon = 26.0 * K;
+        let mut named: Option<(f32, &str)> = None;
+        for (at, name) in &plan.doors {
+            let p = to(*at);
+            if !inside(p) {
+                continue;
+            }
+            match self.art.door {
+                Some(t) => ui.image(t, p.0 - icon * 0.5, p.1 - icon * 0.5, icon, icon, [0.0, 0.0, 1.0, 1.0], dim),
+                None => ui.rect(p.0 - 5.0, p.1 - 5.0, 10.0, 10.0, dim),
+            }
+            let away = (p.0 - bx).hypot(p.1 - by);
+            if away < 40.0 && named.is_none_or(|n| away < n.0) {
+                named = Some((away, name));
+            }
+        }
+        for at in &plan.targets {
+            let p = to(*at);
+            if inside(p) {
+                let (qw, qh) = (56.0 * K, 70.0 * K);
+                match self.art.quest {
+                    Some(t) => ui.image(t, p.0 - qw * 0.5 + 15.0 * K, p.1 - qh * 0.5 + 5.0 * K, qw, qh, [0.0, 0.0, 1.0, 1.0], AMBER),
+                    None => ui.rect(p.0 - 6.0, p.1 - 6.0, 12.0, 12.0, AMBER),
+                }
+            }
+        }
+        let me = to(plan.me);
+        if inside(me) {
+            let angle = std::f32::consts::FRAC_PI_2 - st.yaw + 24f32.to_radians();
+            match self.art.cursor {
+                Some(t) => ui.image_region_rotated_tinted(t, [me.0, me.1], [40.0 * K, 51.2 * K], angle, [0.0, 0.0, 40.0 / 1.4 / 32.0, 51.2 / 1.4 / 64.0], AMBER),
+                None => ui.rect(me.0 - 6.0, me.1 - 6.0, 12.0, 12.0, AMBER),
+            }
+        }
+        let (half, arm, t) = (80.0 * K, 40.0 * K, 2.0);
+        for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let (cx, cy) = (bx + sx * half, by + sy * half);
+            ui.rect(if sx < 0.0 { cx } else { cx - arm }, if sy < 0.0 { cy } else { cy - t }, arm, t, AMBER);
+            ui.rect(if sx < 0.0 { cx } else { cx - t }, if sy < 0.0 { cy } else { cy - arm }, t, arm, AMBER);
+        }
+        if let Some((_, name)) = named {
+            ui.text(3, bx, by + half + 4.0, HEAD, AMBER, Align::Center, name);
+        }
+    }
+
     /// The travel question over the map [NVForever fast-travel.md §3, from a screenshot of
     /// the original: a black box with a thin line all round in the middle of the map, the
     /// question centred at its top, Yes above No centred under it, the chosen one framed].
@@ -2126,25 +2269,42 @@ fn square(ui: &mut Ui, x: f32, y: f32, s: f32, filled: bool, col: [f32; 4]) {
 /// DATA's right pane: texts (a quest's objectives, a note's text), each behind a square
 /// when it has one (filled, and dimmer, when done), broken to the pane's width, cut at its
 /// foot [documented: map_menu.xml `MM_DataRect`, 400 wide at the menus' right edge].
-fn right_text(ui: &mut Ui, texts: &[(String, Option<bool>)]) {
+/// Scrolled up by `from`; how far it may be is the answer.
+fn right_text(ui: &mut Ui, texts: &[(String, Option<bool>)], from: f32) -> f32 {
     let (x, w, scale, pitch) = (575.0, 330.0, 1.2, 30.0);
-    let mut y = LIST_TOP;
+    let mut y = LIST_TOP - from;
+    let seen = |y: f32| (LIST_TOP - 1.0..=600.0).contains(&y);
     for (t, mark) in texts {
         let col = if *mark == Some(true) { DIM } else { AMBER };
         let tx = if mark.is_some() { x + 28.0 } else { x };
-        if let Some(done) = mark {
-            square(ui, x, y + 6.0, 16.0, *done, col);
+        if let Some(done) = mark.filter(|_| seen(y)) {
+            square(ui, x, y + 6.0, 16.0, done, col);
         }
         for para in t.split('\n') {
             for l in crate::dialogue::wrap(ui, 3, scale, x + w - tx, para) {
-                if y > 600.0 {
-                    return;
+                if seen(y) {
+                    ui.text(3, tx, y, scale, col, Align::Left, &l);
                 }
-                ui.text(3, tx, y, scale, col, Align::Left, &l);
                 y += pitch;
             }
         }
         y += pitch * 0.4;
+    }
+    let over = (y + from - pitch * 1.4 - 600.0).max(0.0);
+    text_arrows(ui, x + w + 6.0, LIST_TOP, 620.0, from, over);
+    over
+}
+
+/// Small arrows beside a text that goes on above or below.
+fn text_arrows(ui: &mut Ui, x: f32, top: f32, bottom: f32, from: f32, over: f32) {
+    for k in 0..6 {
+        let half = 1.0 + k as f32;
+        if from > 0.5 {
+            ui.rect(x - half, top + k as f32 * 1.6, half * 2.0, 1.6, AMBER);
+        }
+        if from + 0.5 < over {
+            ui.rect(x - half, bottom - k as f32 * 1.6, half * 2.0, 1.6, AMBER);
+        }
     }
 }
 

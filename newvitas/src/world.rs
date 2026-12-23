@@ -206,6 +206,13 @@ pub struct World {
     /// Where the player starts (and comes back after dying).
     start: Vec3,
     /// A name shown for a moment (a place jumped to, a door gone through) and its time left.
+    /// The quest lines at the left and the name of the place walked into (`questlines`), the
+    /// marker the player stands in.
+    quest_lines: nvv_game::questlines::Lines,
+    place_name: nvv_game::questlines::PlaceName,
+    place_in: Option<usize>,
+    plan_drawing: Option<crate::localmap::Drawing>,
+    plan_texture: Option<usize>,
     toast: Option<(String, f32)>,
     /// The NPCs with a cooked conversation.
     talkers: std::collections::HashSet<u32>,
@@ -614,6 +621,11 @@ pub struct World {
     /// The worldspaces' lamps (`world/lights.txt`), and seconds until the nearest are picked.
     outdoor_lamps: HashMap<u32, Vec<nvv_render::lamps::Outdoor>>,
     outdoor_lamps_in: f32,
+    /// The rooms' lamps scripts turn on and off (`interiors/switched.txt`), by cell.
+    switched_lamps: HashMap<u32, Vec<nvv_render::lamps::Outdoor>>,
+    /// Those a script's fade brings back into view, and how much of each is seen.
+    fades_in: Vec<(u32, f32)>,
+    fading: bool,
     /// The invisible walls (`world/walls.txt`).
     unseen_walls: nvv_game::unseen::Walls,
     /// The player's shots that struck a loose object this frame (object, the shot's way,
@@ -1185,6 +1197,8 @@ pub struct World {
     note_cache: (u32, Option<String>, f32),
     /// Last struck actor's DT shield state for the HUD enemy health bar (`(actor_idx, grazed, timer)`).
     last_enemy_dt: Option<(usize, bool, f32)>,
+    /// Seconds the player's own armour's shield is still shown.
+    player_shield: f32,
     /// The crosshair's ray meets a living actor hostile to the player: the crosshair is red
     /// [documented: GECK wiki IsCrimeOrEnemy; NVForever reticle.md §6].
     cross_hostile: bool,
@@ -1418,12 +1432,19 @@ fn renderer() -> Option<Renderer> {
     }
 }
 
-fn start_lod() -> Option<CookedWorld> {
-    if !nvv_cooked::worldpak::has(Path::new(config::cooked_dir()), nvv_cooked::DISTANT_DIR) {
+/// The distant look of worldspace `world`: the Mojave's, or that of another the game ships one
+/// for (the Strip, Freeside, Boulder City: their buildings past the loaded cells).
+fn start_lod(world: u32) -> Option<CookedWorld> {
+    let dir = Path::new(config::cooked_dir());
+    if !nvv_cooked::worldpak::has(dir, nvv_cooked::DISTANT_DIR) {
         crate::warn!("World: no distant LOD in {}/lod (cook it with nvv-cook --lod)", config::cooked_dir());
         return None;
     }
-    Some(CookedWorld::new_lod(Path::new(config::cooked_dir()), WASTELAND_NV, lod_stream()))
+    let from = match world {
+        WASTELAND_NV => (0, 0),
+        w => nvv_cooked::worlds::load_distant(dir).into_iter().find(|d| d.0 == w)?.1,
+    };
+    Some(CookedWorld::new_lod(dir, world, from, lod_stream()))
 }
 
 fn report_lod(l: &CookedWorld, elapsed_ms: f32) {
@@ -1454,7 +1475,7 @@ fn load_streamed(r: &mut Renderer, start: Vec3, world: u32) -> (CookedWorld, Opt
     let mut w = CookedWorld::new(Path::new(config::cooked_dir()), world, scene_stream());
     // Same bounded queues as outdoor play. Let workers read distant
     // squares while the main thread uploads the nearby cells.
-    let mut lod = if world == WASTELAND_NV { start_lod() } else { None };
+    let mut lod = start_lod(world);
     let t = crate::now_us();
     w.set_upload_budget(config::LOADING_UPLOAD_BUDGET_MS);
     loop {
@@ -2127,6 +2148,9 @@ pub fn load() -> Option<World> {
         dev_later: Vec::new(),
         outdoor_lamps: nvv_render::lamps::read_outdoor(&std::fs::read_to_string(Path::new(config::cooked_dir()).join("world").join("lights.txt")).unwrap_or_default()),
         outdoor_lamps_in: 0.0,
+        switched_lamps: nvv_render::lamps::read_outdoor(&std::fs::read_to_string(Path::new(config::cooked_dir()).join("interiors").join("switched.txt")).unwrap_or_default()),
+        fades_in: Vec::new(),
+        fading: false,
         unseen_walls: {
             let w = nvv_game::unseen::Walls::read(&std::fs::read_to_string(Path::new(config::cooked_dir()).join("world").join("walls.txt")).unwrap_or_default());
             crate::info!("Invisible walls: {}", w.len());
@@ -2253,6 +2277,11 @@ pub fn load() -> Option<World> {
         throw_r_was: false,
         vats_damage: None,
         notices: Default::default(),
+        quest_lines: Default::default(),
+        place_name: Default::default(),
+        place_in: None,
+        plan_drawing: None,
+        plan_texture: None,
         achievement_notices: Default::default(),
         nv_menu: None,
         health_seen: -1.0,
@@ -2581,6 +2610,7 @@ pub fn load() -> Option<World> {
         bed_owner_cache: (0, false, -10.0),
         note_cache: (0, None, -10.0),
         last_enemy_dt: None,
+        player_shield: 0.0,
         cross_hostile: false,
         combat: nvv_game::combat::Combat::new(),
         start: Vec3::new(GOODSPRINGS.0 as f32 * 4096.0 + 2048.0, GOODSPRINGS.1 as f32 * 4096.0 + 300.0, 8400.0),
@@ -2726,6 +2756,7 @@ impl World {
         // Settings > Controls: the buttons as bound.
         let pad = &sys::SceCtrlData { time_stamp: pad.time_stamp, buttons: self.settings.remap(buttons), lx, ly, rx, ry, pressure: pad.pressure, reserved: pad.reserved };
         self.race_stick = (rx, ry);
+        self.pipboy.stick(stick(rx), stick(ry), dt);
         let pressed = pad.buttons & !self.held;
         self.held = pad.buttons;
         self.last_dt = dt;
@@ -2819,7 +2850,7 @@ impl World {
         let pressed = if self.hotkey_wheel.is_some() { self.hotkey_frame(pressed, pad, touch, dt) } else { pressed };
         // The companion wheel takes every press while up (the Pip-Boy does not open over it).
         let pressed = self.wheel_frame(pressed, pad, touch, dt);
-        let pressed = self.casino_frame(pressed);
+        let pressed = self.casino_frame(pressed, dt);
         let pressed = self.caravan_frame(pressed, dt);
         self.table_pictures();
         let pressed = self.repair_service_frame(pressed, touch);
@@ -3215,6 +3246,17 @@ impl World {
         }
         self.carry_out();
         self.talk_when_awake();
+        // What the frame says to the player: a corner message, as the original's
+        // (HUDMainMenu's message queue @fnv 0x00775380).
+        if let Some((line, _)) = self.toast.take() {
+            if !line.trim().is_empty() && self.notices.back().is_none_or(|b| b.0 != line) && self.notices.len() < 64 {
+                crate::info!("Message: {line}");
+                self.notices.push_back((line, NOTICE_TIME, 0, Face::Neutral));
+            }
+        }
+        for said in self.game.take_quest_lines() {
+            self.quest_lines.say(said);
+        }
         for (n, mut sound, face) in self.game.take_notices() {
             crate::info!("Notice: {n}");
             // One the same as the last waiting is left out; at most 64 wait [NVForever
@@ -3237,7 +3279,20 @@ impl World {
         }
         // One at a time, each for its own time; the clock stands still while a menu or a
         // conversation hides the HUD [NVForever corner-messages.md §5].
-        let hud_hidden = paused || self.live.is_some() || self.talk.is_some();
+        // In a conversation with the player the messages go on (NVForever quest-messages.md §4,
+        // the original's "Quest added" over its dialogue).
+        let hud_hidden = paused || self.talk.is_some();
+        if !hud_hidden {
+            let was = self.quest_lines.told();
+            let sound = self.quest_lines.step(real_dt);
+            self.ui_sound(sound);
+            if let Some(now) = self.quest_lines.told().filter(|n| was.as_ref() != Some(n)) {
+                crate::info!("Quest line: {now}");
+            }
+        }
+        if self.live.is_none() {
+            self.place_name.step(real_dt);
+        }
         if let Some(achievement) = self.achievement_notices.front_mut() {
             // Count time only after the artwork had a chance to draw in the HUD.
             if std::mem::take(&mut achievement.drawn) && !hud_hidden {
@@ -4988,9 +5043,21 @@ impl World {
         let Some(actors) = self.actors.as_ref() else { return };
         self.cloaks_in -= dt;
         let scripts = self.game.script_alpha(self.looks_generation);
-        if scripts.is_none() && self.cloaks_in > 0.0 {
+        // `Disable 1` and MoveToMarkerWithFade take their actors out of view little by little,
+        // and the move brings them back in so.
+        let (out, back) = self.game.script_fades();
+        self.fades_in.iter_mut().for_each(|f| f.1 += dt / fnv_game::functions::FADE_OUT_HOLD as f32);
+        self.fades_in.extend(back.into_iter().map(|r| (r, 0.0)));
+        self.fades_in.retain(|f| f.1 < 1.0 && !out.iter().any(|o| o.0 == f.0));
+        let fading = !out.is_empty() || !self.fades_in.is_empty();
+        if scripts.is_none() && self.cloaks_in > 0.0 && !fading && !self.fading {
             return;
         }
+        if fading != self.fading {
+            crate::info!("Script fades: {} going out of view, {} coming in", out.len(), self.fades_in.len());
+        }
+        let steady = !fading && !self.fading;
+        self.fading = fading;
         self.cloaks_in = CLOAKS_EVERY;
         if let Some((generation, alpha)) = scripts {
             self.looks_generation = generation;
@@ -5023,8 +5090,15 @@ impl World {
                 *o = o.min(CLOAK_OPACITY);
             }
         }
+        for (r, seen) in out.iter().chain(&self.fades_in) {
+            if let Some(&i) = self.ai_index.get(r) {
+                *opacity.entry(i).or_insert(1.0) *= seen;
+            }
+        }
         let mut set = actors.borrow_mut();
-        if set.opacity != opacity {
+        if set.opacity != opacity && !steady {
+            set.opacity = opacity;
+        } else if set.opacity != opacity {
             crate::info!("Actors see-through: {} by script, {} cloaked ({} placed here)", self.scripted_alpha.len(), cloaked.len() - player as usize, opacity.len());
             set.opacity = opacity;
         }
@@ -7847,6 +7921,7 @@ impl World {
         let mut next = b(SCE_CTRL_TRIANGLE | SCE_CTRL_START) || !lu.on_perks && b(SCE_CTRL_CROSS);
         let mut take = lu.on_perks && b(SCE_CTRL_CROSS);
         let mut back = b(SCE_CTRL_CIRCLE);
+        let mut reset = b(SCE_CTRL_SQUARE);
         if let Some((x, y)) = touch {
             use level_up_place as at;
             let inside = |r: [f32; 4]| x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3];
@@ -7855,6 +7930,8 @@ impl World {
                 next = true;
             } else if inside(at::BACK) {
                 back = true;
+            } else if inside(at::RESET) {
+                reset = true;
             } else if y >= at::TOP && (at::LEFT..=at::LEFT + at::WIDTH).contains(&x) && row < lu.rows().min(at::first(lu.sel) + at::ROWS) {
                 let same = lu.sel == row;
                 lu.sel = row;
@@ -7869,7 +7946,9 @@ impl World {
             }
         }
         let mut changed = lu.sel != was;
-        if !lu.on_perks {
+        if reset {
+            changed |= lu.reset();
+        } else if !lu.on_perks {
             changed |= raise && lu.skills.raise(lu.sel) || lower && lu.skills.lower(lu.sel);
         } else if take {
             changed |= lu.toggle_perk();
@@ -7892,7 +7971,6 @@ impl World {
             }
         }
         if done {
-            self.toast = Some((format!("{} {}", lu.words.level, lu.level), 2.0));
             self.health_seen = -1.0;
         } else {
             self.level_up = Some(lu);
@@ -8144,7 +8222,7 @@ impl World {
                     return;
                 }
                 crate::gamesteal::Steal::Failed => {
-                    s.msg = format!("{} cannot be moved", r.name);
+                    self.sound.player("menu_cancel", 1, 0.7);
                     0
                 }
             }
@@ -8336,7 +8414,8 @@ impl World {
                 let now = self.ammo_type().filter(|a| kinds.contains(a));
                 let name = now.and_then(|a| self.game.item_name(a));
                 let count = now.map_or(0, |a| self.game.item_count(a));
-                let mut info = vec!["AMMO SWAP".to_string()];
+                let swap = self.game.word_of("sUActnAMmoSwap", "Ammo Swap");
+                let mut info = vec![swap.to_uppercase()];
                 if let Some(n) = &name {
                     info.push(n.clone());
                     info.push(format!("{{Carried}}: {count}"));
@@ -8347,7 +8426,7 @@ impl World {
                 });
                 return SlotView {
                     id: now,
-                    label: "Ammo Swap".into(),
+                    label: swap,
                     sub: name.unwrap_or_else(|| "No ammunition".into()),
                     equipped: false,
                     enabled: kinds.len() > 1,
@@ -8439,6 +8518,7 @@ impl World {
         self.game.set_player_weapon_out(!self.holstered);
         // Not a corner notice over the menu or the opening.
         self.toast = None;
+        self.quest_lines.clear();
         crate::info!("Weapon: in hand {} ({:08X}, the game's{})", self.gun.def.name, self.gun.def.id, if self.holstered { ", put away" } else { "" });
     }
 
@@ -8502,7 +8582,6 @@ impl World {
             self.equip(id);
             self.holstered = false;
             self.game.set_player_weapon_out(true);
-            self.toast = Some((format!("{}) {name}", k + 1), 1.2));
         } else {
             if let Some(msg) = self.use_item_heard(id, None) {
                 self.toast = Some((msg, 1.5));
@@ -8603,7 +8682,6 @@ impl World {
                     self.hotkeys_push();
                     self.hotkey_last = Some(k);
                     crate::info!("Hotkeys: assigned {name} ({id:08X}) to key {}", k + 1);
-                    self.toast = Some((format!("{{Hotkey}} {}: {name}", k + 1), 1.8));
                     self.sound.player("menu_ok", 1, 0.7);
                     finish(self, &w);
                     return 0;
@@ -8676,17 +8754,17 @@ impl World {
     /// A casino game a table's or a machine's script asked for: opened (or the casino's
     /// refusal shown), then it takes every press until the player leaves (NVForever's
     /// blackjack, roulette and slots rules, `crate::gamecasino`).
-    fn casino_frame(&mut self, pressed: u32) -> u32 {
+    fn casino_frame(&mut self, pressed: u32, dt: f32) -> u32 {
         if self.casino.is_none() {
             match self.game.take_casino() {
                 Some(Ok(s)) => {
                     crate::info!("Casino: {} at {} ({} chips)", s.title(), s.name, self.game.casino_chips(&s));
-                    self.sound.player("menu_ok", 1, 0.6);
                     self.casino = Some(s);
                     return 0;
                 }
                 Some(Err(line)) => {
                     crate::info!("Casino: {line}");
+                    self.ui_sound(nvv_game::uisounds::MESSAGE_GENERAL);
                     self.notices.push_back((line, NOTICE_TIME, 0, Face::Neutral));
                 }
                 None => {}
@@ -8695,9 +8773,6 @@ impl World {
         }
         let Some(mut s) = self.casino.take() else { return pressed };
         let b = |m: u32| pressed & m != 0;
-        if pressed & (SCE_CTRL_UP | SCE_CTRL_DOWN | SCE_CTRL_LEFT | SCE_CTRL_RIGHT | SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER) != 0 {
-            self.sound.player("menu_focus", 1, 0.4);
-        }
         let step = self.game.casino_input(
             &mut s,
             b(SCE_CTRL_UP),
@@ -8710,22 +8785,19 @@ impl World {
             b(SCE_CTRL_LTRIGGER),
             b(SCE_CTRL_RTRIGGER),
             b(SCE_CTRL_CIRCLE),
+            dt,
         );
+        for id in s.sounds_due(dt) {
+            self.ui_sound(id);
+        }
         match step {
-            crate::gamecasino::Step::Stay => {
-                if pressed & (SCE_CTRL_CROSS | SCE_CTRL_SQUARE | SCE_CTRL_TRIANGLE) != 0 {
-                    self.sound.player("menu_ok", 1, 0.5);
-                    if !s.msg.is_empty() {
-                        crate::info!("Casino: {}", s.msg);
-                    }
-                }
-                self.casino = Some(s);
-            }
-            crate::gamecasino::Step::Leave(line) => {
-                crate::info!("Casino: left {line}");
+            crate::gamecasino::Step::Stay => self.casino = Some(s),
+            crate::gamecasino::Step::Leave(lines) => {
+                crate::info!("Casino: left {}", s.name);
                 self.sound.player("menu_cancel", 1, 0.6);
-                if !line.is_empty() {
-                    self.notices.push_back((line, NOTICE_TIME, 0, Face::Neutral));
+                for (line, face) in lines {
+                    crate::info!("Casino: {line}");
+                    self.notices.push_back((line, NOTICE_TIME, nvv_game::uisounds::MESSAGE_GENERAL, face));
                 }
                 self.refresh_carried();
             }
@@ -8757,13 +8829,10 @@ impl World {
         }
         let Some(mut s) = self.caravan.take() else { return pressed };
         let b = |m: u32| pressed & m != 0;
-        if pressed & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT | SCE_CTRL_UP | SCE_CTRL_DOWN) != 0 {
-            self.sound.player("menu_focus", 1, 0.4);
-        }
-        if pressed & (SCE_CTRL_CROSS | SCE_CTRL_SQUARE | SCE_CTRL_TRIANGLE) != 0 {
-            self.sound.player("menu_ok", 1, 0.5);
-        }
         let leave = self.game.caravan_input(&mut s, dt.min(0.1), [b(SCE_CTRL_LEFT), b(SCE_CTRL_RIGHT), b(SCE_CTRL_UP), b(SCE_CTRL_DOWN)], b(SCE_CTRL_CROSS), b(SCE_CTRL_SQUARE), b(SCE_CTRL_TRIANGLE), b(SCE_CTRL_CIRCLE));
+        for id in std::mem::take(&mut s.sounds) {
+            self.ui_sound(id);
+        }
         if leave {
             self.game.caravan_close(&mut s);
             self.sound.player("menu_cancel", 1, 0.6);
@@ -9571,8 +9640,10 @@ impl World {
     /// 50 removes the package ("turn off the animated cam so the player can look around").
     /// The camera follows the clips' `Camera1st` node from where the player was put
     /// (VCG01PlayerStartMarkerREF).
-    /// Where actor `i`'s face is, as drawn now: its head part's bone (the skeleton's body
-    /// parts), a little above it; else near the top of its bounds.
+    /// Where actor `i`'s face is, as drawn now, a little above its head part's bone (the
+    /// skeleton's body parts), else its node `Bip01 Head` (Mr House's screen), else
+    /// `Bip01 Speaker`. Without one the view stays as it is
+    /// (PlayerCharacter::FocusOnActor @fnv 0x00953060, ai/playercharacter.cpp).
     fn speaker_face(&mut self, i: usize) -> Option<Vec3> {
         let actors = self.actors.as_ref()?;
         let mut a = actors.borrow_mut();
@@ -9582,10 +9653,7 @@ impl World {
         let head = self.combat.parts.get(&skel).and_then(|ps| ps.iter().find(|p| p.head)).and_then(|p| bones.get(p.bone)).map(|m| m.w_axis.truncate());
         let at = match head {
             Some(p) => p,
-            None => {
-                let (c, r) = a.bounds(i)?;
-                c + Vec3::Z * r * 0.75
-            }
+            None => ["Bip01 Head", "Bip01 Speaker"].iter().find_map(|n| bones.get(a.bone_of(&skel, n)?)).map(|m| m.w_axis.truncate())?,
         };
         // The head's bone sits where the neck meets the skull: the face's centre (the eyes,
         // halfway from crown to chin) is 22 units above it on a person of scale 1, measured
@@ -9915,6 +9983,13 @@ impl World {
                 self.term = Some(s);
                 return 0;
             }
+            // Locked out: the screen that says so, until it is left.
+            if h.puzzle.state == fnv_game::hacking::State::LockedOut {
+                if pressed & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE) == 0 && touch.is_none() {
+                    self.term = Some(s);
+                }
+                return 0;
+            }
             if pressed & SCE_CTRL_CIRCLE != 0 || touch.is_some_and(|(tx, ty)| tx >= 740.0 && ty >= 492.0) {
                 crate::info!("Terminal: {} left while hacking", s.name);
                 return 0;
@@ -9940,7 +10015,7 @@ impl World {
                 h.cursor = (1 - column.min(1)) * col_chars + h.cursor % col_chars;
             }
             let mut pick = pressed & SCE_CTRL_CROSS != 0;
-            if let Some(i) = touch.and_then(|(x, y)| hack_char_at(self.ui.as_ref(), x, y)) {
+            if let Some(i) = touch.and_then(|(x, y)| crate::termscreen::hack_char_at(self.ui.as_ref(), x, y)) {
                 if h.puzzle.span(h.puzzle.target(h.cursor)).contains(&i) {
                     pick = true;
                 } else {
@@ -9961,8 +10036,6 @@ impl World {
                     crate::gameterm::HackPick::LockedOut => {
                         crate::info!("Terminal: {} locked out", s.name);
                         self.sound.player("hack_bad", 1, 0.8);
-                        self.toast = Some(("Terminal locked".to_string(), 2.5));
-                        return 0;
                     }
                     crate::gameterm::HackPick::Other => {}
                 }
@@ -9970,8 +10043,18 @@ impl World {
             self.term = Some(s);
             return 0;
         }
-        if s.note.is_some() {
-            if pressed & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE) != 0 || touch.is_some() {
+        if let Some((_, text)) = &s.note {
+            // A page at a time, the menu after the last.
+            let pages = self.ui.as_ref().map_or(1, |ui| crate::termscreen::note_pages(ui, text));
+            if pressed & (SCE_CTRL_CROSS | SCE_CTRL_DOWN) != 0 || (touch.is_some() && pressed & SCE_CTRL_CIRCLE == 0) {
+                if s.page + 1 < pages {
+                    s.page += 1;
+                } else if pressed & SCE_CTRL_DOWN == 0 {
+                    s.note = None;
+                }
+            } else if pressed & SCE_CTRL_UP != 0 {
+                s.page = s.page.saturating_sub(1);
+            } else if pressed & SCE_CTRL_CIRCLE != 0 {
                 s.note = None;
             }
             self.term = Some(s);
@@ -9989,25 +10072,14 @@ impl World {
                 s.sel = (s.sel + 1) % n;
             }
             s.sel = s.sel.min(n - 1);
-            if let Some((tx, ty)) = touch {
-                if tx >= 740.0 && ty >= 492.0 {
-                    touch_back = true;
-                } else if (50.0..=910.0).contains(&tx) {
-                    if let Some(top) = self.ui.as_ref().map(|ui| terminal_menu_top(ui, &s, &v)) {
-                        for (k, _) in v.items.iter().enumerate() {
-                            let ry = top + k as f32 * 28.0;
-                            if ry > 480.0 {
-                                break;
-                            }
-                            if (ry - 2.0..=ry + 26.0).contains(&ty) {
-                                if s.sel == k {
-                                    touch_cross = true;
-                                } else {
-                                    s.sel = k;
-                                }
-                                break;
-                            }
-                        }
+            if let Some(l) = self.ui.as_ref().map(|ui| crate::termscreen::layout(ui, &s, &v)) {
+                s.first = crate::termscreen::scrolled(s.first, s.sel, l.rows, v.items.len());
+                if let Some((tx, ty)) = touch {
+                    if tx >= 740.0 && ty >= 492.0 {
+                        touch_back = true;
+                    } else if let Some(k) = crate::termscreen::item_at(&l, s.first, v.items.len(), ty).filter(|_| (50.0..=910.0).contains(&tx)) {
+                        touch_cross = s.sel == k;
+                        s.sel = k;
                     }
                 }
             }
@@ -10021,9 +10093,7 @@ impl World {
             }
         }
         if pressed & SCE_CTRL_CIRCLE != 0 || touch_back {
-            s.stack.pop();
-            s.sel = 0;
-            s.result.clear();
+            s.back();
             open = !s.stack.is_empty();
         }
         if open {
@@ -10235,6 +10305,49 @@ impl World {
         0
     }
 
+    /// The Pip-Boy's Local Map (`localmap`): drawn as its page opens, let go as the Pip-Boy
+    /// closes.
+    fn local_map(&mut self) {
+        const NAME: &str = "local map";
+        if !self.pipboy.open {
+            if self.pipboy.plan.take().is_some() {
+                self.plan_drawing = None;
+                if let Some(id) = self.plan_texture.take() {
+                    self.renderer.textures.free(&self.renderer.gl, id);
+                }
+            }
+            return;
+        }
+        if self.pipboy.on_map() != Some(true) {
+            return;
+        }
+        let feet = self.body.pos;
+        if self.pipboy.plan.is_none() {
+            let here = self.here();
+            let scene = &self.scene;
+            let d = crate::localmap::start(self.collision.meshes(), feet, matches!(here, Place::Interior(_)), &|x, y| scene.height_at(x, y));
+            let doors = self.interiors.as_ref().map_or_else(Vec::new, |data| {
+                let near = |p: Vec3| (p.x - d.area.centre.x).abs().max((p.y - d.area.centre.y).abs()) < d.area.half;
+                let named = |to: Place| match to {
+                    Place::Exterior(w) => self.world_name(w),
+                    Place::Interior(c) => data.interior(c).map_or(String::new(), |i| if i.full.is_empty() { i.name.clone() } else { i.full.clone() }),
+                };
+                data.doors.iter().filter(|o| o.at == here && near(Vec3::from(o.pos))).map(|o| (Vec3::from(o.pos), named(o.to))).collect()
+            });
+            crate::info!("Local map: {:.0} units across, {} doors", d.area.half * 2.0, doors.len());
+            self.pipboy.plan = Some(nvv_game::pipboy::LocalPlan { texture: None, centre: d.area.centre, half: d.area.half, doors, targets: self.quest_marks.iter().map(|p| Vec3::from(*p)).collect(), me: feet });
+            self.plan_drawing = Some(d);
+        }
+        if let Some(px) = self.plan_drawing.as_ref().and_then(|d| d.done()) {
+            self.plan_drawing = None;
+            let side = crate::localmap::SIDE as u32;
+            self.plan_texture = self.renderer.textures.load_rgba(&self.renderer.gl, NAME, side, side, &px);
+            if let Some(p) = self.pipboy.plan.as_mut() {
+                p.texture = self.plan_texture;
+            }
+        }
+    }
+
     /// What the Pip-Boy's maps mark, twice a second while it is up: the places people told
     /// the player of, the active quest's targets and the player's own marker.
     fn map_marks(&mut self) {
@@ -10327,6 +10440,7 @@ impl World {
     /// ray along the view up to 8192, while no activation prompt is up), else the one the
     /// player fights, kept 5.5 s after the crosshair leaves it; none at full health or dead.
     fn enemy_bar_view(&mut self, dt: f32) -> Option<nvv_game::hud::EnemyBar> {
+        self.player_shield = if crate::hitrules::player_shielded() { SHIELD_TIME } else { (self.player_shield - dt).max(0.0) };
         if let Some((_, _, t)) = self.last_enemy_dt.as_mut() {
             *t -= dt;
             if *t <= 0.0 {
@@ -10345,7 +10459,7 @@ impl World {
                 .map(|m| self.gun.def.damage * parts.and_then(|ps| ps.get(m.part)).map_or(1.0, |pt| pt.mult) * self.vats.style.shots_per_mark() as f32)
                 .sum();
             let preview = (queued / s.max_health.max(1.0)).max(0.0);
-            return Some(nvv_game::hud::EnemyBar { name: p.name.clone(), health: (s.health / s.max_health.max(1.0)).clamp(0.0, 1.0), hostile, dt_shield: None, anatomy: self.game.anatomy(p.form_id), preview, time: self.played });
+            return Some(nvv_game::hud::EnemyBar { name: p.name.clone(), health: (s.health / s.max_health.max(1.0)).clamp(0.0, 1.0), hostile, shielded: false, anatomy: self.game.anatomy(p.form_id), preview, time: self.played });
         }
         let (eye, dir) = self.view_ray();
         let here = self.here();
@@ -10385,8 +10499,8 @@ impl World {
         }
         let (p, s) = (&a.placed[i], &a.states[i]);
         let hostile = self.combat.arms.hostile.contains_key(&p.form_id) && !self.combat.peaceful.contains(&p.form_id);
-        let dt_shield = self.last_enemy_dt.and_then(|(idx, grazed, _)| (idx == i).then_some(grazed));
-        Some(nvv_game::hud::EnemyBar { name: p.name.clone(), health: (s.health / s.max_health.max(1.0)).clamp(0.0, 1.0), hostile, dt_shield, anatomy: self.game.anatomy(p.form_id), preview: 0.0, time: self.played })
+        let shielded = self.last_enemy_dt.is_some_and(|(idx, grazed, _)| idx == i && grazed);
+        Some(nvv_game::hud::EnemyBar { name: p.name.clone(), health: (s.health / s.max_health.max(1.0)).clamp(0.0, 1.0), hostile, shielded, anatomy: self.game.anatomy(p.form_id), preview: 0.0, time: self.played })
     }
 
     /// The view's ray: the eye and where the crosshair points.
@@ -13830,6 +13944,12 @@ impl World {
         let (Some(i), Some(actors)) = (self.turning_to_me, self.actors.as_ref()) else { return };
         let mut a = actors.borrow_mut();
         let r = a.placed[i].form_id;
+        // One flagged Immobile stands as it was put (NVForever `Game::is_fixture`, "the engine
+        // never turns it"): Mr House's screen turned its back to the player (2026-12-23).
+        if self.game.fixture(r) {
+            self.turning_to_me = None;
+            return;
+        }
         let s = &mut a.states[i];
         let off = nvv_game::combat::heading_off(s.rot_z, (self.body.pos - s.pos).truncate());
         let most = fnv_nav::follow::SPOT_TURN_RATE * dt;
@@ -13881,9 +14001,12 @@ impl World {
         const FAR: f32 = 9000.0;
         let eye = self.eye;
         let running = self.game.running();
-        let mut near: Vec<(f32, nvv_render::lamps::Lamp)> = self
-            .outdoor_lamps
-            .get(&self.world)
+        // In a room, its lamps that scripts turn on and off: the others are baked in.
+        let here = match self.inside.as_ref().map(|i| i.0) {
+            Some(cell) => self.switched_lamps.get(&cell),
+            None => self.outdoor_lamps.get(&self.world),
+        };
+        let mut near: Vec<(f32, nvv_render::lamps::Lamp)> = here
             .into_iter()
             .flatten()
             .map(|o| (o.lamp.at.distance(eye) - o.lamp.radius, o))
@@ -17042,7 +17165,7 @@ impl World {
                         let v = if running { self.game.rules_blast(by, weapon, form, h.damage, 1.0, kd_roll) } else { None };
                         if let Some(ref hr) = v {
                             if hr.dt > 0.5 && by == 0x14 {
-                                self.last_enemy_dt = Some((i, hr.grazed, 5.5));
+                                self.last_enemy_dt = Some((i, hr.grazed, SHIELD_TIME));
                             }
                         }
                         let mut a = actors.borrow_mut();
@@ -17563,7 +17686,7 @@ impl World {
                             crate::info!("Hit part: {} on {} (limb {limb:?} at {now:?})", if ph.part.is_empty() { "body" } else { ph.part.trim() }, a.placed[ph.actor].name);
                         }
                         if h.dt > 0.5 {
-                            self.last_enemy_dt = Some((ph.actor, h.grazed, 5.5));
+                            self.last_enemy_dt = Some((ph.actor, h.grazed, SHIELD_TIME));
                         }
                         if h.critical || h.sneak || h.crippled {
                             crate::info!("Hit {} ({}): {:.1} damage{}{}{} (DT {:.0}, DR {:.0})", a.placed[ph.actor].name, if ph.part.is_empty() { "body" } else { &ph.part }, h.dealt, if h.critical { ", critical" } else { "" }, if h.sneak { ", sneak attack" } else { "" }, if h.crippled { ", crippled" } else { "" }, h.dt, h.dr);
@@ -18142,7 +18265,7 @@ impl World {
         let note = match (body_id.or(chest_id), door_id.or(activator_door)) {
             (Some(r), _) => self.hover_note(r, true),
             (None, Some(r)) => self.hover_note(r, false),
-            _ => None,
+            _ => self.terminal.and_then(|k| self.terminals.get(k)).map(|t| t.0).and_then(|r| self.hover_note(r, false)),
         };
         let activator_xato = self.activator.and_then(|k| self.activators.get(k)).and_then(|t| self.game.activation_prompt(t.0));
         let bed_owned = bed_id.is_some_and(|id| self.hover_bed_owned(id));
@@ -18159,11 +18282,11 @@ impl World {
             let lot = self.game.lying(self.loose.objs[k].form_id).1;
             self.game.item_facts_at(0x14, self.loose.objs[k].base, lot)
         }).map(|f| (f.weight, f.value));
-        let held_at = self.loose_phys.grip_point().filter(|_| self.holding.is_some()).and_then(|p| {
-            let c = self.last_viewproj * p.extend(1.0);
-            (c.w > 1.0).then(|| ((c.x / c.w * 0.5 + 0.5) * 960.0, (1.0 - (c.y / c.w * 0.5 + 0.5)) * 544.0))
-        });
-        let pip_location = self.place_name(self.here());
+        // A room without a name of its own is known by its world's.
+        let pip_location = match self.here() {
+            Place::Interior(c) => self.interiors.as_ref().and_then(|d| d.interior(c)).map(|i| i.full.clone()).filter(|f| !f.is_empty()).unwrap_or_else(|| self.world_name(self.world)),
+            p => self.place_name(p),
+        };
         let wait_view = self.wait.as_ref().map(|w| (w.sleep, w.hours, w.passed, w.passing.is_some(), w.ends_at));
         let calendar = if wait_view.is_some() { self.game.calendar() } else { None };
         let clock_now = self.hour;
@@ -18205,6 +18328,7 @@ impl World {
         if self.pipboy.open || self.rig.as_ref().is_some_and(|r| r.visible()) {
             self.map_marks();
         }
+        self.local_map();
         let loaded = self.ammo_type();
         let Some(ui) = self.ui.as_mut() else { return };
         if self.imod_fade[3] > 0.003 {
@@ -18422,8 +18546,8 @@ impl World {
         if let Some(s) = &self.term {
             let v = self.game.term_view(s);
             match &s.hack {
-                Some(h) => draw_hacking(ui, &v.title, h),
-                None => draw_terminal(ui, s, &v),
+                Some(h) => crate::termscreen::draw_hacking(ui, h),
+                None => crate::termscreen::draw_terminal(ui, s, &v),
             }
             // The CRT's scanlines over the screen: a dark line every 3 pixels, one batch of
             // rects (no texture, no extra target) [design].
@@ -18549,6 +18673,12 @@ impl World {
             };
             // A tap on the band goes on while a line is said; on a choice, picks it.
             let hits = nvv_game::dialogue::draw_shown(ui, &name, &shown);
+            if let Some((text, left, _, face)) = self.notices.front() {
+                let alpha = ((NOTICE_TIME - left) / NOTICE_FADE).min(left / NOTICE_FADE).clamp(0.0, 1.0);
+                let text = ui.phrase(text);
+                nvv_game::hud::draw_notice(ui, &self.hud_art, &text, *face, alpha);
+            }
+            self.quest_lines.draw(ui, &self.hud_art, 1.0);
             ui.draw(&mut self.renderer);
             if let Some(lt) = self.live.as_mut() {
                 lt.hits = hits;
@@ -18582,6 +18712,8 @@ impl World {
             let text = ui.phrase(text);
             nvv_game::hud::draw_notice(ui, &self.hud_art, &text, *face, alpha);
         }
+        self.quest_lines.draw(ui, &self.hud_art, 1.0);
+        self.place_name.draw(ui, f32::from(self.settings.hud_opacity) * 0.01);
         // Scoped weapon lens overlay (under HUD brackets, hiding crosshair and 1st-person gun).
         // The weapon's own picture (MOD3) when it was cooked, else the plain lens.
         if let Some(nv) = scope_nv {
@@ -18608,7 +18740,9 @@ impl World {
         let vats_on = self.vats.mode != nvv_game::vats::Mode::Off;
         // Movement turned off by a script (the opening): HUD mode 12, no crosshair and no
         // corners (crate::gamehud::MOVEMENT_DISABLED_FLAGS, @fnv 0x00771700).
-        let hud_flags = crate::gamehud::hud_flags(self.controls_off[0]);
+        // Picking a lock only the messages stay.
+        let picking = self.picking.is_some();
+        let hud_flags = if picking { 0 } else { crate::gamehud::hud_flags(self.controls_off[0]) };
         let cross = if scope_nv.is_some() || hide_for_is || vats_on || !self.settings.crosshair || !crate::gamehud::crosshair_shown(hud_flags) { [0.0, 0.0, 0.0, 0.0] } else { cross };
         let usable = self.npc.is_some() || self.door.is_some() || self.chest.is_some() || self.corpse.is_some() || self.activator.is_some() || self.terminal.is_some() || self.seat.is_some() || item_prompt.is_some();
         let picture = if usable { self.hud_art.crosshair_filled.or(self.hud_art.crosshair) } else { self.hud_art.crosshair };
@@ -18621,16 +18755,6 @@ impl World {
             None => {
                 ui.rect(474.0, 271.0, 12.0, 2.0, cross);
                 ui.rect(479.0, 266.0, 2.0, 12.0, cross);
-            }
-        }
-        // Holding a loose object: four small corners around where it is held.
-        if let (Some((hx, hy)), false) = (held_at, vats_on) {
-            let (hx, hy) = (hx.clamp(20.0, 940.0), hy.clamp(20.0, 524.0));
-            let faint = [AMBER[0], AMBER[1], AMBER[2], 0.8];
-            for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let (cx, cy) = (hx + sx * 12.0, hy + sy * 12.0);
-                ui.rect(if sx < 0.0 { cx } else { cx - 6.0 }, cy - 1.0, 6.0, 2.0, faint);
-                ui.rect(cx - 1.0, if sy < 0.0 { cy } else { cy - 6.0 }, 2.0, 6.0, faint);
             }
         }
         // The original's HUD corners: HP and the compass at the left; AP, the weapon's
@@ -18667,12 +18791,15 @@ impl World {
                 enemy: enemy_view,
                 needs: self.hud_needs,
                 radiation: self.hud_radiation.clone(),
+                shielded: self.player_shield > 0.0,
                 time: self.seconds,
             };
             if crate::gamehud::corners_shown(hud_flags) {
                 nvv_game::hud::draw_hud(ui, &self.hud_art, &view);
             }
-            self.limb_flash.draw(ui, &self.pipboy.art, view.alpha);
+            if !picking {
+                self.limb_flash.draw(ui, &self.pipboy.art, view.alpha);
+            }
             self.xp_meter.draw(ui, &self.hud_art, view.alpha);
             // The grenade indicator: live grenades whose blast would reach the player.
             if let Some(tex) = self.hud_art.grenade {
@@ -18721,7 +18848,7 @@ impl World {
             let verb = ui.string(if owned && chest_lock.is_none() { "sSteal" } else if chest_id.is_some() { "sTargetTypeOpen" } else { "sSearch" }).to_string();
             Some(Prompt { verb, name, figures: None, note, crime: owned })
         } else if let Some(name) = self.terminal.and_then(|k| self.terminals.get(k)).map(|t| t.3.clone()) {
-            Some(Prompt { verb: ui.string("sTargetTypeActivate").into(), name, figures: None, note: None, crime: false })
+            Some(Prompt { verb: ui.string("sTargetTypeActivate").into(), name, figures: None, note, crime: false })
         } else if let Some((name, mine)) = self.activator.and_then(|k| self.activators.get(k)).map(|t| (t.3.clone(), self.mine_ids.contains(&t.0))) {
             // A thing's own prompt stands alone, without its name (SetInfoForRef @fnv 0x00775a00).
             let own = activator_xato.is_some() && !mine && activator_lock.is_none();
@@ -18760,8 +18887,15 @@ impl World {
             let left = if passing { hours - passed } else { hours };
             let end = if passing { ends_at } else { clock_now + hours as f32 };
             let hours_line = format!("{left} {} ({})", if left == 1 { ui.word("sHour", "hour") } else { ui.word("sHours", "hours") }, clock_text(end));
-            let date_line = calendar.map_or_else(String::new, |[year, month, day, hour, _]| format!("{}.{}.{:02}, {}", day as i32, month as i32 + 1, (year as i32).rem_euclid(100), clock_text(hour)));
-            let question = ui.string("sHowManyWait").to_string();
+            // The weekday, the date and the clock (SleepWaitMenu::SetTimeText @fnv 0x007c0000).
+            let date_line = calendar.map_or_else(String::new, |[year, month, day, hour, _]| {
+                let k = fnv_game::functions::misc::weekday(year as i64, month as i64 + 1, day as i64).rem_euclid(7) as usize;
+                let name = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][k];
+                let name = ui.word(&format!("sDay{name}"), name);
+                format!("{name}, {}.{}.{:02}, {}", day as i32, month as i32 + 1, (year as i32).rem_euclid(100), clock_text(hour))
+            });
+            // "How long would you like to" and the verb (SleepWaitMenu::Create @fnv 0x007bfc30).
+            let question = format!("{} {}?", ui.word("sHowManyWait", "How long would you like to").trim(), ui.string(if sleep { "sSleep" } else { "sWait" }).to_lowercase());
             let accept = ui.string(if sleep { "sSleep" } else { "sWait" }).to_string();
             let cancel = ui.string("sCancel").to_string();
             let shown = if passing { hours.saturating_sub(passed).max(1) } else { hours };
@@ -18771,14 +18905,6 @@ impl World {
             // Without NVForever's game nothing of it works (trade, taking things, scripts):
             // said where a tester sees it.
             ui.text(1, 480.0, 18.0, 0.7, [1.0, 0.35, 0.3, 1.0], Align::Center, &format!("Game data off: {why}. Re-cook with this version's cooker."));
-        }
-        if let Some((name, left)) = self.toast.as_mut() {
-            let a = (*left).min(1.0);
-            ui.text(1, 480.0, 60.0, 1.0, [AMBER[0], AMBER[1], AMBER[2], a], Align::Center, &ui.phrase(name));
-            *left -= dt;
-            if *left <= 0.0 {
-                self.toast = None;
-            }
         }
         ui.draw(&mut self.renderer);
     }
@@ -18900,6 +19026,7 @@ impl World {
             crate::gamelayer::read_ahead(&s);
         }
         self.pending_game = game.map(|_| s);
+        crate::gamecasino::save_loaded();
         self.restore(&sv);
     }
 
@@ -20456,7 +20583,6 @@ impl World {
             g.def.prefix,
             (crate::now_us() - t) as f32 / 1000.0
         );
-        self.toast = Some((g.def.name.clone(), 1.5));
         self.gun = g;
         self.game.sync_equipped_weapon(id);
         self.kick = Default::default();
@@ -21439,7 +21565,6 @@ impl World {
         }
         crate::info!("Fast travel to {} ({:.0}, {:.0}{}), {:.1} h on the road", m.name, at.x, at.y, if arrival.is_some() { ", its arrival marker" } else { "" }, hours);
         self.travel_loading = Some(std::time::Instant::now());
-        self.toast = Some((m.name, 2.5));
     }
 
     /// Every half second outside: map markers near the player are found.
@@ -21451,17 +21576,30 @@ impl World {
         self.discover_in = 0.5;
         let game = &self.game;
         let reach = |m: &nvv_game::pipboy::MapMarker| game.marker_reach(m.world, m.pos, nvv_game::pipboy::DISCOVER);
-        let mut found = false;
         for index in self.pipboy.discover_markers(self.world, self.body.pos, &reach) {
             let marker = &self.pipboy.markers[index];
             let xp = self.game.find_marker(marker.world, marker.pos);
             let name = &marker.name;
             crate::info!("Location found: {name}, {} XP", xp.unwrap_or(0));
-            self.toast = Some((format!("{} {name}", self.game.said("sDiscoveredText", "You have discovered")), 3.0));
-            found = true;
+            // As a quest's banner: the words, the place in large capitals, its sound
+            // (HUDMainMenu::UpdateCompass @fnv 0x00779070).
+            self.quest_lines.say(nvv_game::questlines::Said::Banner {
+                label: self.game.said("sDiscoveredText", "You have discovered").trim_end().trim_end_matches(':').to_string(),
+                name: name.clone(),
+                sound: nvv_game::uisounds::QUEST_NEW,
+            });
+            self.place_in = Some(index);
         }
-        if found {
-            self.ui_sound(nvv_game::uisounds::QUEST_NEW);
+        // The name of a known place comes up low at the left as the player walks into it
+        // (HUDMainMenu::SetLocationText @fnv 0x00772aa0).
+        let game = &self.game;
+        let now = self.pipboy.place_at(self.world, self.body.pos, &|m| game.marker_reach(m.world, m.pos, nvv_game::pipboy::DISCOVER));
+        if now != self.place_in {
+            self.place_in = now;
+            if let Some(m) = now.and_then(|i| self.pipboy.markers.get(i)) {
+                crate::info!("Place: {}", m.name);
+                self.place_name.show(&m.name);
+            }
         }
     }
 
@@ -21602,8 +21740,8 @@ impl World {
         }
     }
 
-    /// Streams worldspace `w` outside in place of the one there (its cells, the distant LOD
-    /// only in the Mojave's); the loading screen stays up until its first cells are in.
+    /// Streams worldspace `w` outside in place of the one there (its cells, and its
+    /// distant LOD where it has one); the loading screen stays up until its first cells are in.
     fn switch_world(&mut self, w: u32) {
         if w == self.world {
             return;
@@ -21615,8 +21753,7 @@ impl World {
                 l.clear(&mut self.renderer);
             }
             *cw = CookedWorld::new(Path::new(config::cooked_dir()), w, scene_stream());
-            *lod = (w == WASTELAND_NV && nvv_cooked::worldpak::has(Path::new(config::cooked_dir()), nvv_cooked::DISTANT_DIR))
-                .then(|| CookedWorld::new_lod(Path::new(config::cooked_dir()), WASTELAND_NV, lod_stream()));
+            *lod = start_lod(w);
         }
         self.world = w;
         self.scene_unloaded_seen = 0;
@@ -21848,8 +21985,6 @@ impl World {
                 let cfg = StreamConfig { radius: 0, unload_radius: 1000, upload_budget_ms: config::UPLOAD_BUDGET_MS * 2.0, max_in_flight: 1 };
                 self.inside = Some((cell, CookedWorld::new_interior(dir, cell, cfg), std::time::Instant::now(), false));
                 }
-                let shown = self.interiors.as_ref().and_then(|d| d.interior(cell)).map(|i| if i.full.is_empty() { i.name.clone() } else { i.full.clone() });
-                self.toast = shown.map(|n| (n, 2.5));
             }
             Place::Exterior(w) => {
                 let other = w != self.world;
@@ -21860,7 +21995,6 @@ impl World {
                 // it is drawn once.
                 self.travel_loading = Some(std::time::Instant::now());
                 crate::info!("{} in {:.0} ms", if other { format!("Out into {}", self.world_name(w)) } else { "Back outside".to_string() }, t.elapsed().as_secs_f32() * 1000.0);
-                self.toast = Some((self.world_name(w), 2.5));
             }
         }
         self.eye = pos + Vec3::new(0.0, 0.0, EYE_HEIGHT);
@@ -22406,15 +22540,16 @@ mod level_up_place {
     /// The list: its left edge, its width, its first row's top, a row's height, how many fit.
     pub const LEFT: f32 = 96.0;
     pub const WIDTH: f32 = 424.0;
-    pub const TOP: f32 = 104.0;
+    pub const TOP: f32 = 88.0;
     pub const ROW: f32 = 27.0;
     pub const ROWS: usize = 13;
     /// The middle of a skill row's "-", value and "+".
     pub const MINUS: f32 = 392.0;
     pub const VALUE: f32 = 440.0;
     pub const PLUS: f32 = 490.0;
-    pub const BACK: [f32; 4] = [96.0, 466.0, 200.0, 42.0];
-    pub const NEXT: [f32; 4] = [320.0, 466.0, 200.0, 42.0];
+    pub const BACK: [f32; 4] = [96.0, 466.0, 130.0, 42.0];
+    pub const RESET: [f32; 4] = [236.0, 466.0, 134.0, 42.0];
+    pub const NEXT: [f32; 4] = [380.0, 466.0, 140.0, 42.0];
 
     /// The first row shown with `sel` picked.
     pub fn first(sel: usize) -> usize {
@@ -22432,10 +22567,19 @@ fn draw_level_up(ui: &mut nvv_render::ui::Ui, lu: &crate::gamelevelup::LevelUp, 
     let lit = [AMBER[0], AMBER[1], AMBER[2], 0.22];
     ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 0.7]);
     ui.rect(80.0, 24.0, 800.0, 496.0, [0.02, 0.03, 0.02, 0.92]);
-    ui.rect(80.0, 24.0, 800.0, 2.0, AMBER);
-    ui.rect(80.0, 518.0, 800.0, 2.0, AMBER);
-    ui.text(1, 480.0, 36.0, 1.1, AMBER, Align::Center, &lu.words.title);
-    ui.text(3, 480.0, 72.0, 0.9, AMBER, Align::Center, &lu.counter());
+    // The headline in its bracket (levelup_menu.xml: LUM_HeadlineRect): a short line, the
+    // title, the line on to the right, both ends turned down and fading.
+    let fall = |ui: &mut nvv_render::ui::Ui, x: f32, y: f32| {
+        for k in 0..8 {
+            ui.rect(x, y + k as f32 * 4.0, 2.0, 4.0, [AMBER[0], AMBER[1], AMBER[2], 1.0 - k as f32 / 8.0]);
+        }
+    };
+    let long = ui.measure(1, 1.0, &lu.words.title);
+    ui.rect(96.0, 48.0, 28.0, 2.0, AMBER);
+    ui.text(1, 136.0, 34.0, 1.0, AMBER, Align::Left, &lu.words.title);
+    ui.rect(148.0 + long, 48.0, (864.0 - 148.0 - long).max(0.0), 2.0, AMBER);
+    fall(ui, 96.0, 48.0);
+    fall(ui, 862.0, 48.0);
     let start = at::first(lu.sel);
     for (k, i) in (start..lu.rows()).take(at::ROWS).enumerate() {
         let y = at::TOP + k as f32 * at::ROW;
@@ -22474,17 +22618,27 @@ fn draw_level_up(ui: &mut nvv_render::ui::Ui, lu: &crate::gamelevelup::LevelUp, 
     };
     let (x, w, mut y) = (544.0, 320.0, at::TOP);
     if let Some(t) = picture {
-        let size = 124.0;
-        ui.image(t, x + (w - size) * 0.5, y, size, size, [0.0, 0.0, 1.0, 1.0], AMBER);
-        y += size + 8.0;
+        let size = 176.0;
+        ui.image(t, x + (w - size) * 0.5, y - 14.0, size, size, [0.0, 0.0, 1.0, 1.0], AMBER);
+        y += size - 8.0;
     }
+    // The picked one's words between two lines, the points still to give under them
+    // (LUM_DividerA, LUM_DividerB, LUM_PointCounter).
+    ui.rect(x, y, w, 2.0, AMBER);
+    fall(ui, x + w - 2.0, y);
+    ui.rect(x, 464.0, w, 2.0, AMBER);
+    fall(ui, x + w - 2.0, 464.0);
+    let counter = lu.counter();
+    let size = 0.95 * ((w - 16.0) / ui.measure(3, 0.95, &counter).max(1.0)).min(1.0);
+    ui.text(3, x, 476.0, size, AMBER, Align::Left, &counter);
+    y += 10.0;
     let lines: Vec<String> = words.split('\n').flat_map(|p| if p.is_empty() { vec![String::new()] } else { nvv_cooked::text::wrap(p, w, |s: &str| ui.measure(3, 0.75, s)) }).collect();
     // A description too long for its place is drawn smaller.
-    let room = 510.0 - y;
+    let room = 458.0 - y;
     let k = (room / (lines.len() as f32 * 20.0).max(1.0)).clamp(0.7, 1.0);
     for (i, l) in lines.iter().enumerate() {
         let top = y + i as f32 * 20.0 * k;
-        if top + 20.0 * k > 512.0 {
+        if top + 20.0 * k > 462.0 {
             break;
         }
         ui.text(3, x, top, 0.75 * k, AMBER, Align::Left, l);
@@ -22492,8 +22646,10 @@ fn draw_level_up(ui: &mut nvv_render::ui::Ui, lu: &crate::gamelevelup::LevelUp, 
     let complete = lu.complete();
     let mut button = |r: [f32; 4], on: bool, label: &str| {
         ui.rect(r[0], r[1], r[2], r[3], if on { lit } else { [0.0, 0.0, 0.0, 0.4] });
-        ui.text(3, r[0] + r[2] * 0.5, r[1] + 10.0, 0.95, if on { AMBER } else { dim }, Align::Center, label);
+        let size = 0.95 * ((r[2] - 8.0) / ui.measure(3, 0.95, label).max(1.0)).min(1.0);
+        ui.text(3, r[0] + r[2] * 0.5, r[1] + 10.0, size, if on { AMBER } else { dim }, Align::Center, label);
     };
+    button(at::RESET, lu.given(), &format!("[]) {}", lu.words.reset));
     button(at::NEXT, complete, &format!("/\\) {}", lu.next_word()));
     if lu.on_perks {
         button(at::BACK, true, &format!("O) {}", lu.words.back));
@@ -22522,138 +22678,6 @@ fn a_chaser_opens_the_door_ahead_and_no_other() {
     assert!(!door_in_way(me, Vec3::new(400.0, 0.0, 0.0), door(300.0, 0.0, 0.0)), "far off");
     assert!(!door_in_way(me, Vec3::new(400.0, 0.0, 0.0), door(50.0, 110.0, 0.0)), "beside the way");
     assert!(!door_in_way(me, Vec3::new(400.0, 0.0, 0.0), door(100.0, 0.0, 200.0)), "the floor above");
-}
-
-/// A menu NVForever opened (a script's message box, a tutorial): its title, text and
-/// buttons, the picked one lit.
-/// A terminal's screen: its name, welcome text, the last result, its menu items (the picked
-/// one lit); a note it shows covers it.
-/// The hacking screen's layout: the left edge of each column (its address first), the
-/// first row's top, a row's height, a character's width (font 3 at 0.9 is the game's
-/// monospaced Monofonto).
-fn hack_layout(ui: &nvv_render::ui::Ui) -> ([f32; 2], f32, f32, f32) {
-    let cw = ui.measure(3, 0.9, "W").max(8.0);
-    let col_w = cw * (7.0 + fnv_game::hacking::ROW_CHARS as f32);
-    ([40.0, 40.0 + col_w + 24.0], 132.0, 21.0, cw)
-}
-
-/// The dump character under a tap, if any.
-fn hack_char_at(ui: Option<&nvv_render::ui::Ui>, x: f32, y: f32) -> Option<usize> {
-    use fnv_game::hacking::{Puzzle, ROWS, ROW_CHARS};
-    let (cols, top, rh, cw) = hack_layout(ui?);
-    let row = ((y - top) / rh).floor();
-    if row < 0.0 || row >= ROWS as f32 {
-        return None;
-    }
-    for (c, x0) in cols.iter().enumerate() {
-        let start = x0 + cw * 7.0;
-        let col = ((x - start) / cw).floor();
-        if col >= 0.0 && col < ROW_CHARS as f32 {
-            return Some(Puzzle::index(c, row as usize, col as usize));
-        }
-    }
-    None
-}
-
-/// The hacking game, as the original's screen lays it out: the terminal's header, the
-/// attempts left as blocks, two columns of 17 rows (address, 12 characters), the word or
-/// symbol under the cursor lit, and the log at the right, newest at the bottom.
-fn draw_hacking(ui: &mut nvv_render::ui::Ui, title: &str, h: &crate::gameterm::HackSession) {
-    use fnv_game::hacking::{COLUMNS, ROWS, ROW_CHARS};
-    use nvv_render::ui::Align;
-    let green = [0.45, 1.0, 0.55, 1.0];
-    let dim = [0.45, 1.0, 0.55, 0.55];
-    let p = &h.puzzle;
-    ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.03, 0.01, 0.95]);
-    ui.text(3, 40.0, 24.0, 0.9, green, Align::Left, title);
-    let state = match p.state {
-        fnv_game::hacking::State::Guessing => ui.own("ENTER PASSWORD NOW"),
-        fnv_game::hacking::State::Granted => ui.own("Exact match!"),
-        fnv_game::hacking::State::LockedOut => ui.own("Locked out"),
-    };
-    ui.text(3, 40.0, 52.0, 0.9, green, Align::Left, &state);
-    let attempts = format!("{} {} {}", p.attempts, ui.own("ATTEMPT(S) LEFT:"), "# ".repeat(p.attempts as usize));
-    ui.text(3, 40.0, 92.0, 0.9, green, Align::Left, &attempts);
-    let (cols, top, rh, cw) = hack_layout(ui);
-    let lit = p.span(p.target(h.cursor));
-    for (c, x0) in cols.iter().enumerate().take(COLUMNS) {
-        for row in 0..ROWS {
-            let y = top + row as f32 * rh;
-            ui.text(3, *x0, y, 0.9, dim, Align::Left, &format!("0x{:04X}", p.row_address(c, row)));
-            let start = x0 + cw * 7.0;
-            for col in 0..ROW_CHARS {
-                let i = fnv_game::hacking::Puzzle::index(c, row, col);
-                let x = start + col as f32 * cw;
-                let on = lit.contains(&i);
-                if on {
-                    ui.rect(x, y - 1.0, cw, rh - 2.0, green);
-                }
-                let ch = p.chars[i].to_string();
-                ui.text(3, x, y, 0.9, if on { [0.0, 0.05, 0.02, 1.0] } else { green }, Align::Left, &ch);
-            }
-        }
-    }
-    // The log, newest at the bottom, with the pick under the cursor last.
-    let x = cols[1] + cw * (7.0 + ROW_CHARS as f32) + 24.0;
-    let bottom = top + (ROWS as f32 - 1.0) * rh;
-    ui.text(3, x, bottom, 0.9, green, Align::Left, &format!(">{}", p.text(p.target(h.cursor))));
-    let lines: Vec<&String> = p.log.iter().rev().take(15).collect();
-    for (k, l) in lines.iter().enumerate() {
-        ui.text(3, x, bottom - (k + 1) as f32 * rh, 0.9, green, Align::Left, l);
-    }
-    ui.text(3, 920.0, 512.0, 0.8, dim, Align::Right, &ui.phrase("X) {Select}   O) {Exit}"));
-}
-
-fn terminal_menu_top(ui: &nvv_render::ui::Ui, s: &crate::gameterm::TermSession, v: &crate::gameterm::TermView) -> f32 {
-    let mut y = 64.0 + nvv_game::dialogue::wrap(ui, 3, 0.9, 840.0, &v.text).len().min(6) as f32 * 24.0;
-    if !s.result.is_empty() {
-        y += 6.0 + nvv_game::dialogue::wrap(ui, 3, 0.9, 840.0, &s.result).len().min(4) as f32 * 24.0;
-    }
-    y + 10.0
-}
-
-fn draw_terminal(ui: &mut nvv_render::ui::Ui, s: &crate::gameterm::TermSession, v: &crate::gameterm::TermView) {
-    use nvv_render::ui::{Align, AMBER};
-    let green = [0.45, 1.0, 0.55, 1.0];
-    let dim = [0.45, 1.0, 0.55, 0.55];
-    ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.03, 0.01, 0.95]);
-    let mut y = 24.0;
-    ui.text(1, 480.0, y, 1.0, green, Align::Center, &v.title);
-    y += 40.0;
-    if let Some((name, text)) = &s.note {
-        ui.text(3, 60.0, y, 1.0, green, Align::Left, name);
-        y += 32.0;
-        for l in nvv_game::dialogue::wrap(ui, 3, 0.9, 840.0, text).iter().take(16) {
-            ui.text(3, 60.0, y, 0.9, green, Align::Left, l);
-            y += 24.0;
-        }
-        ui.text(3, 900.0, 510.0, 0.85, dim, Align::Right, &ui.phrase("O) {Back}"));
-        return;
-    }
-    for l in nvv_game::dialogue::wrap(ui, 3, 0.9, 840.0, &v.text).iter().take(6) {
-        ui.text(3, 60.0, y, 0.9, green, Align::Left, l);
-        y += 24.0;
-    }
-    if !s.result.is_empty() {
-        y += 6.0;
-        for l in nvv_game::dialogue::wrap(ui, 3, 0.9, 840.0, &s.result).iter().take(4) {
-            ui.text(3, 60.0, y, 0.9, dim, Align::Left, l);
-            y += 24.0;
-        }
-    }
-    let mut y = terminal_menu_top(ui, s, v);
-    for (k, (_, label)) in v.items.iter().enumerate() {
-        if y > 480.0 {
-            break;
-        }
-        if k == s.sel {
-            ui.rect(50.0, y - 2.0, 860.0, 26.0, [0.45, 1.0, 0.55, 0.2]);
-        }
-        ui.text(3, 70.0, y, 1.0, if k == s.sel { green } else { dim }, Align::Left, &format!("> {label}"));
-        y += 28.0;
-    }
-    let _ = AMBER;
-    ui.text(3, 900.0, 510.0, 0.85, dim, Align::Right, &ui.phrase("X) {Select}   O) {Back}"));
 }
 
 /// The barter screen: the merchant's wares on the left, the player's on the right (the side
@@ -23054,6 +23078,8 @@ struct Nearby {
 /// the game's messages, 2 s, and a quarter second's fade at each end [NVForever
 /// corner-messages.md §5].
 const NOTICE_TIME: f32 = 2.5;
+/// How long the shield of armour that stopped a blow stays [design].
+const SHIELD_TIME: f32 = 2.0;
 
 struct AchievementToast {
     notice: crate::gameachievements::UnlockNotice,
@@ -23664,7 +23690,6 @@ impl World {
             match self.game.pick_activate(m.sel) {
                 Some(ActPick::Choice(label)) => {
                     crate::info!("Activate: {:08X}: chose {label}", m.target);
-                    self.toast = Some((label, 2.0));
                 }
                 Some(ActPick::Default(t)) => self.act_default = Some(t),
                 Some(ActPick::Closed) | None => {}

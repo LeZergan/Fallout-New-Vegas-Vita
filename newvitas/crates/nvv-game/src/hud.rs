@@ -80,6 +80,9 @@ pub struct HudArt {
     info_divider: Option<usize>,
     pause: Option<usize>,
     wait_meter: Option<usize>,
+    wait_pointer: Option<usize>,
+    /// The shield of armour that stops a blow.
+    armor: Option<usize>,
     /// The container, barter and quantity menus' pictures: the headings' arrows, the caps
     /// flow's arrows (to the merchant, to the player), the item arrows.
     pub(crate) arrow_left: Option<usize>,
@@ -144,6 +147,8 @@ impl HudArt {
             crosshair: load("crosshair.dds"),
             pause: load("pause.dds"),
             wait_meter: load("wait_meter.dds"),
+            wait_pointer: load("wait_pointer.dds"),
+            armor: load("armor.dds"),
             arrow_left: load("arrow_left.dds"),
             arrow_right: load("arrow_right.dds"),
             caps_buy: load("caps_buy.dds"),
@@ -409,6 +414,8 @@ pub struct HudView {
     pub condition: Option<f32>,
     pub ammo: Option<(u32, u32)>,
     pub ammo_label: Option<String>,
+    /// The player's armour has just stopped a blow.
+    pub shielded: bool,
     /// The bars' and the compass's opacity (the HUD fades with menus).
     pub alpha: f32,
     /// What the compass marks.
@@ -512,13 +519,13 @@ impl SneakWord {
 }
 
 /// The enemy's health bar: whose, how much is left (0..1), whether it would attack,
-/// and optional DT armor shield state (`Some(false)` normal DT, `Some(true)` grazed/absorbed).
+/// and whether its armour stops the player's blows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnemyBar {
     pub name: String,
     pub health: f32,
     pub hostile: bool,
-    pub dt_shield: Option<bool>,
+    pub shielded: bool,
     /// Living Anatomy's figures: its health and damage threshold.
     pub anatomy: Option<(f32, f32)>,
     /// In V.A.T.S.: the share of the bar (0..health) the queued attacks would take if they
@@ -556,6 +563,11 @@ pub fn draw_hud(ui: &mut Ui, art: &HudArt, v: &HudView) {
     let amber = |k: f32| [AMBER[0] * k, AMBER[1] * k, AMBER[2] * k, a];
     let bar_col = amber(BAR_BRIGHT);
     let top = 960.0 - BOTTOM - PIECE_H;
+    // The player's armour stopped a blow (HUDMainMenu::ShowDDTIcon @fnv 0x0077f420;
+    // `DDTIcon` stands at 414, 852: hud.md).
+    if let (true, Some(t)) = (v.shielded, art.armor) {
+        ui.image(t, px(414.0), px(852.0), px(32.0), px(32.0), [0.0, 0.0, 1.0, 1.0], amber(1.0));
+    }
     // The left piece: its bracket, "HP", the health bar, the compass.
     let lx = SIDE;
     match art.left {
@@ -756,19 +768,11 @@ fn draw_enemy(ui: &mut Ui, art: &HudArt, e: &EnemyBar, a: f32) {
     } else {
         draw_ticks(ui, art, px(start), px(y0 + 3.0 + 21.0 - TICK_H), first..first + lit, c(BAR_BRIGHT));
     }
-    if let Some(grazed) = e.dt_shield {
-        // DT shield indicator to the right of the enemy health ticks (red/bright on absorbed graze).
-        let sx = px(x0 + inner.1 + 12.0);
-        let sy = px(y0 + 2.0);
-        let sc = if grazed { [HUD_ALT[0], HUD_ALT[1], HUD_ALT[2], a] } else { c(1.0) };
-        let w = px(20.0);
-        let h = px(22.0);
-        ui.rect(sx, sy, w, px(12.0), sc);
-        ui.rect(sx + px(2.0), sy + px(12.0), w - px(4.0), px(5.0), sc);
-        ui.rect(sx + px(5.0), sy + px(17.0), w - px(10.0), h - px(17.0), sc);
-        if grazed {
-            // Broken/absorbed inner highlight bar.
-            ui.rect(sx + px(4.0), sy + px(5.0), w - px(8.0), px(3.0), [0.05, 0.02, 0.02, a]);
+    if e.shielded {
+        // Its armour stops the player's blows (HUDMainMenu::ShowEnemyDDTIcon @fnv 0x0077f490;
+        // `DDTIconEnemy` stands 207 left of the view's middle, 846 down: hud.md).
+        if let Some(t) = art.armor {
+            ui.image(t, 480.0 - px(207.0), px(846.0), px(32.0), px(32.0), [0.0, 0.0, 1.0, 1.0], [HUD_ALT[0], HUD_ALT[1], HUD_ALT[2], a]);
         }
     }
     let mid = x0 + (inner.0 + inner.1) * 0.5;
@@ -941,10 +945,10 @@ pub fn draw_wait(ui: &mut Ui, art: &HudArt, question: &str, shown: u32, hours_li
             ui.rect(x, y0 + bh - (k + 1) as f32 * h, line, h, amber(f));
         }
     }
-    ui.text(FONT, 480.0, y0 + px(55.0), UNIT, amber(1.0), Align::Center, question);
-    // The slider (516 × 64 of the picture's 512 × 64), its marker over the hours.
-    let (sw, sh) = (px(688.0), px(86.0));
-    let (sx, sy) = ((960.0 - sw) * 0.5, y0 + px(150.0));
+    ui.text(FONT, 480.0, y0 + px(70.0), UNIT, amber(1.0), Align::Center, question);
+    // The slider (765 × 95.6 at 50, 165), its marker over the hours.
+    let (sw, sh) = (px(765.0), px(95.625));
+    let (sx, sy) = (x0 + px(50.0), y0 + px(165.0));
     match art.wait_meter {
         Some(t) => ui.image(t, sx, sy, sw, sh, [0.0, 0.0, 1.0, 1.0], amber(1.0)),
         None => ui.rect(sx, sy + sh * 0.5, sw, px(4.0), amber(1.0)),
@@ -952,11 +956,11 @@ pub fn draw_wait(ui: &mut Ui, art: &HudArt, question: &str, shown: u32, hours_li
     // The picture's 24 ticks lie between its posts (about 5.7% to 92.8% of its width).
     let (p0, p1) = (0.068, 0.926);
     let mx = sx + sw * (p0 + (p1 - p0) * (shown.clamp(1, 24) - 1) as f32 / 23.0);
-    for row in 0..7 {
-        let half = px(15.0) - row as f32 * px(2.0);
-        ui.rect(mx - half, sy + px(10.0) + row as f32 * px(2.5), half * 2.0, px(2.5), amber(1.0));
+    match art.wait_pointer {
+        Some(t) => ui.image(t, mx - px(24.0), y0 + px(145.0), px(48.0), px(48.0), [0.0, 0.0, 1.0, 1.0], amber(1.0)),
+        None => ui.rect(mx - px(8.0), y0 + px(155.0), px(16.0), px(20.0), amber(1.0)),
     }
-    ui.text(FONT, 480.0, sy + sh + px(10.0), UNIT * 1.15, amber(1.0), Align::Center, hours_line);
+    ui.text(FONT, 480.0, y0 + px(210.0), UNIT * 1.15, amber(1.0), Align::Center, hours_line);
     ui.text(3, 480.0, y0 + px(330.0), UNIT * 1.4, amber(1.0), Align::Center, date_line);
     // The buttons at the right, one over the other, the key after the word.
     let bx = x0 + px(838.0);

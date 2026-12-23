@@ -38,6 +38,47 @@ pub const RADIO_FOUND: u32 = 0x0005_632F;
 pub const CHEMS_WORE_OFF: u32 = 0x0003_DC5E;
 pub const CHEMS_ADDICTED: u32 = 0x0003_DC5D;
 
+/// The casinos' games and Caravan: the SOUN each menu names (GAMECaravan*, GAMEBlackJack*,
+/// GAMERoulette*, GAMESlots*; interface/menus/caravanmenu.cpp, blackjackmenu.cpp,
+/// roulettemenu.cpp, slotmachinemenu.cpp).
+pub const CHIPS: u32 = 0x0017_1BE0;
+pub const CARAVAN_LOSE: u32 = 0x0016_9961;
+pub const CARAVAN_WIN: u32 = 0x0016_995E;
+pub const CARAVAN_START: u32 = 0x0016_995D;
+pub const CARAVAN_SWITCH_CARD: u32 = 0x0016_995C;
+pub const CARAVAN_REMOVE: u32 = 0x0016_995B;
+pub const CARAVAN_NAVIGATE: u32 = 0x0016_995A;
+pub const CARAVAN_FUNDS: u32 = 0x0016_9959;
+pub const CARAVAN_CHANGE_DECK: u32 = 0x0016_9956;
+pub const CARAVAN_ADD_TO_TRACK: u32 = 0x0016_9955;
+pub const CARAVAN_ADD_REMOVE: u32 = 0x0016_9954;
+pub const CARAVAN_PLACED: u32 = 0x0016_9953;
+pub const CARAVAN_TOGGLE_TRACK: u32 = 0x0016_995F;
+pub const CARAVAN_INVALID: u32 = 0x0016_9960;
+pub const BLACKJACK_LOSE: u32 = 0x0015_4022;
+pub const BLACKJACK_WIN: u32 = 0x0015_4021;
+pub const BLACKJACK_FLIP: u32 = 0x0014_AEF4;
+pub const BLACKJACK_BET_DOWN: u32 = 0x0014_AEF3;
+pub const BLACKJACK_BET_UP: u32 = 0x0014_AEF2;
+pub const BLACKJACK_SHUFFLE: u32 = 0x0014_AEF1;
+pub const BLACKJACK_COLLECT: u32 = 0x0014_AEEF;
+pub const BLACKJACK_DEAL: u32 = 0x0014_AEEE;
+pub const ROULETTE_BET_UP: u32 = 0x0015_19E7;
+pub const ROULETTE_BET_DOWN: u32 = 0x0015_19E6;
+pub const ROULETTE_WIN: u32 = 0x0015_19E5;
+pub const ROULETTE_VALID: u32 = 0x0015_19E4;
+pub const ROULETTE_INVALID: u32 = 0x0015_19E3;
+pub const ROULETTE_SPIN: u32 = 0x0015_19E2;
+pub const SLOTS_ACTIVATE: u32 = 0x0014_D3EB;
+pub const SLOTS_LOSE: u32 = 0x0014_89FA;
+pub const SLOTS_JACKPOT: u32 = 0x0014_89DA;
+pub const SLOTS_WIN_MED: u32 = 0x0014_89D9;
+pub const SLOTS_WIN_SMALL: u32 = 0x0014_89D8;
+pub const SLOTS_BET_DOWN: u32 = 0x0014_89D7;
+pub const SLOTS_LEVER: u32 = 0x0014_89D3;
+/// One louder for each bet raised in a row, then again from the first.
+pub const SLOTS_BET_UP: [u32; 3] = [0x0014_89D4, 0x0014_89D5, 0x0014_89D6];
+
 /// The chance that opening the Pip-Boy or changing its page crackles (the callers of
 /// TriggerBurst: forenderedmenu.cpp, statsmenu.cpp, mapmenu.cpp, inventorymenu.cpp).
 pub const STATIC_CHANCE: f32 = 0.5;

@@ -30,6 +30,11 @@ pub struct Skeleton {
     pub by_name: HashMap<String, usize>,
 }
 
+/// A blended shape's view-angle falloff, when it has normals to go by.
+fn angle(dec: &Decoded, shape: &Struct, alpha: Option<Alpha>, normals: bool) -> Option<[f32; 4]> {
+    crate::falloff(dec, shape).filter(|_| normals && alpha.is_some_and(Alpha::blended))
+}
+
 /// One shape of an actor part in the skeleton's bind pose.
 #[derive(Clone, Debug, Default)]
 pub struct ActorShape {
@@ -50,8 +55,22 @@ pub struct ActorShape {
     pub hair: bool,
     /// No light on it (`BSShaderNoLightingProperty`): a Securitron's face, a glow.
     pub unlit: bool,
+    /// How its alpha follows the angle it is seen at ([`crate::falloff`]); blended shapes only.
+    pub falloff: Option<[f32; 4]>,
     /// The light it gives off by itself.
     pub glow: Option<crate::Glow>,
+    /// The same at full white, for a sequence to colour.
+    pub whole_glow: Option<crate::Glow>,
+    pub material: Option<crate::Material>,
+    /// The colour a moving object's unlit shape gives its picture, not yet in its vertex colours.
+    pub tint: [f32; 3],
+    /// The original draws nothing of it as its file rests ([`crate::transparent_unlit`]).
+    pub off: bool,
+    /// Its look is driven by sequences (set by the cooker): what they call it, and its look at
+    /// rest (`nvv_cooked::looks`).
+    pub look: Option<(String, [f32; 4])>,
+    /// The same of the light it gives off.
+    pub look_glow: Option<(String, [f32; 4])>,
     /// Its shader is the skin shader (type 14): the race's skin and tone go on it, not on
     /// the underwear or clothes beside it.
     pub skin_shader: bool,
@@ -162,6 +181,45 @@ pub fn inverse(t: &Transform) -> Transform {
 
 pub fn mul(a: &Transform, b: &Transform) -> Transform {
     compose(a, b)
+}
+
+/// Whether a head part's unskinned geometry is in the head bone's own axes, whose x runs up the
+/// skull, and not in the skeleton's: centred along it and on both sides of z 0. `points`: its
+/// vertices with the part's own transforms; `bind`: the bone's.
+/// [NVForever nvf-assets actor.rs `rigid_part_frame`, `BONE_LOCAL_HEAD_ALIGNMENT`; actors.md §1.2]
+fn along_the_bone(points: impl Iterator<Item = [f32; 3]>, bind: &Transform) -> bool {
+    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for p in points {
+        for k in 0..3 {
+            if !p[k].is_finite() {
+                return false;
+            }
+            (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
+        }
+    }
+    let c: [f32; 3] = std::array::from_fn(|k| (lo[k] + hi[k]) * 0.5);
+    let up = rotate(&inverse(bind), [0.0, 0.0, 1.0]);
+    let long = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let dot = (0..3).map(|k| c[k] * up[k]).sum::<f32>();
+    lo[2] <= 0.0 && hi[2] >= 0.0 && dot >= 0.9 * long(c) * long(up) && long(c) > 0.0
+}
+
+/// [`along_the_bone`] of a part file's unskinned shapes together, hidden ones too.
+fn in_the_bones_axes(objects: &[SceneObject], dec: &Decoded, bind: &Transform) -> bool {
+    let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
+    let mut points = Vec::new();
+    for o in objects.iter().filter(|o| !o.is_node) {
+        let Some(shape) = dec.get(o.block as i32).filter(|s| s.block_ref("skin_instance").is_none_or(|r| r < 0)) else { continue };
+        let Some(data) = shape.block_ref("data").and_then(|d| dec.get(d)) else { continue };
+        let mut t = o.transform;
+        let mut cur = o.parent.and_then(|p| by_block.get(&p));
+        while let Some(c) = cur {
+            t = compose(&c.transform, &t);
+            cur = c.parent.and_then(|p| by_block.get(&p));
+        }
+        points.extend(mesh_data(data).positions.iter().map(|&p| apply(&t, p)));
+    }
+    along_the_bone(points.into_iter(), bind)
 }
 
 fn parse(data: &[u8], schema: &Schema) -> Result<(NifFile, Vec<u8>), String> {
@@ -289,6 +347,7 @@ pub fn part_shapes_framed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool
     let mut out = Vec::new();
     let mut skins: Vec<bool> = Vec::new();
     let mut dropped = 0;
+    let mut in_bone: Option<bool> = None;
     let swapped = crate::swaps::by_block(swaps, &objects, &|b| dec.is_a(b, "NiGeometry"));
     for o in objects.iter().filter(|o| !o.is_node) {
         let Some(shape) = dec.get(o.block as i32) else { continue };
@@ -321,6 +380,8 @@ pub fn part_shapes_framed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool
         }
         let (mut tex, alpha, unlit) = crate::material_lit(&dec, shape);
         let mut glow = crate::glow(&dec, shape);
+        let mut whole_glow = crate::whole_glow(&dec, shape);
+        crate::swaps::apply(swapped.get(&o.block), &dec, shape, &mut tex.clone(), &mut whole_glow);
         if !crate::swaps::apply(swapped.get(&o.block), &dec, shape, &mut tex, &mut glow) {
             continue;
         }
@@ -339,7 +400,7 @@ pub fn part_shapes_framed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool
             vec![[255; 4]; n]
         };
         let normals_in = if mesh.normals.len() == n { mesh.normals.clone() } else { vec![[0.0, 0.0, 1.0]; n] };
-        let mut s = ActorShape { name, uvs, colors, indices, texture: tex, alpha, hair, unlit, glow, skin_shader, ..Default::default() };
+        let mut s = ActorShape { name, uvs, colors, indices, texture: tex, alpha, hair, unlit, falloff: angle(&dec, shape, alpha, n == mesh.normals.len()), glow, whole_glow, material: crate::material_of(&dec, shape), skin_shader, ..Default::default() };
 
         let skin = shape.block_ref("skin_instance").filter(|&r| r >= 0).and_then(|r| dec.get(r));
         // Dismemberment caps: a shape all of whose partitions clear part-flag bit 0 is a cap,
@@ -466,8 +527,9 @@ pub fn part_shapes_framed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool
                         // forearm, a weapon in the hand) is that bone's child, as a Gamebryo
                         // node attached there [documented: NVForever nif.md, Prn "parent node"].
                         (b, compose(bw, &local))
-                    } else if near(&root.rotation, &inv.rotation) {
-                        // The part's root already undoes the bone's bind rotation: a child of it.
+                    } else if near(&root.rotation, &inv.rotation) || *in_bone.get_or_insert_with(|| in_the_bones_axes(&objects, &dec, bw)) {
+                        // The part's root already undoes the bone's bind rotation, or its vertices
+                        // are in the bone's axes (General Oliver's cap): a child of it.
                         (b, compose(bw, &local))
                     } else {
                         // Vertices in the skeleton's axes about the bone (actors.md §1.2).
@@ -602,11 +664,13 @@ pub fn object_parts(data: &[u8], schema: &Schema, swaps: &[crate::swaps::Swap]) 
         let Some(sdata) = shape.block_ref("data").and_then(|d| dec.get(d)) else { continue };
         let mesh = mesh_data(sdata);
         let n = mesh.positions.len();
-        if n == 0 || mesh.triangles.is_empty() || (crate::helper_shape(&dec, shape) || crate::transparent_unlit(&dec, shape)) {
+        if n == 0 || mesh.triangles.is_empty() || crate::helper_shape(&dec, shape) {
             continue;
         }
         let (mut tex, alpha, unlit) = crate::material_lit(&dec, shape);
         let mut glow = crate::glow(&dec, shape);
+        let mut whole_glow = crate::whole_glow(&dec, shape);
+        crate::swaps::apply(swapped.get(&o.block), &dec, shape, &mut tex.clone(), &mut whole_glow);
         if !crate::swaps::apply(swapped.get(&o.block), &dec, shape, &mut tex, &mut glow) {
             continue;
         }
@@ -618,7 +682,7 @@ pub fn object_parts(data: &[u8], schema: &Schema, swaps: &[crate::swaps::Swap]) 
             vec![[255; 4]; n]
         };
         let normals_in = if mesh.normals.len() == n { mesh.normals.clone() } else { vec![[0.0, 0.0, 1.0]; n] };
-        let mut s = ActorShape { name, uvs, colors, indices, texture: tex, alpha, unlit, glow, ..Default::default() };
+        let mut s = ActorShape { name, uvs, colors, indices, texture: tex, alpha, unlit, tint: if unlit { crate::unlit_tint(&dec, shape) } else { [1.0; 3] }, falloff: angle(&dec, shape, alpha, n == mesh.normals.len()), glow, whole_glow, material: crate::material_of(&dec, shape), off: crate::transparent_unlit(&dec, shape), ..Default::default() };
         let skin = shape.block_ref("skin_instance").filter(|&r| r >= 0).and_then(|r| dec.get(r));
         if let Some(si) = skin {
             let Some(sd) = si.block_ref("data").and_then(|r| dec.get(r)) else { continue };
@@ -680,4 +744,21 @@ pub fn object_parts(data: &[u8], schema: &Schema, swaps: &[crate::swaps::Swap]) 
         }
     }
     Ok((sk, out, bone_of))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cap_in_the_head_bones_axes_is_told_from_a_hat_in_the_skeletons() {
+        // The head bone's x runs up: x to z, z to -x.
+        let bind = Transform { translation: [0.0, 0.4, 112.8], rotation: [0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0], scale: 1.0 };
+        assert_eq!(rotate(&bind, [1.0, 0.0, 0.0]), [0.0, 0.0, 1.0]);
+        let cap = [[8.89, -7.71, -8.57], [17.71, 10.99, 8.57]];
+        assert!(along_the_bone(cap.into_iter(), &bind));
+        let cowboy = [[-9.0, -11.0, 3.8], [9.0, 12.0, 17.5]];
+        assert!(!along_the_bone(cowboy.into_iter(), &bind));
+        assert!(!along_the_bone(std::iter::empty(), &bind));
+    }
 }

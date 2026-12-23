@@ -278,6 +278,8 @@ pub struct Card {
     pub condition: Option<f32>,
     /// The second row's other two tiles as one: the ammunition, or the effects.
     pub wide: Option<String>,
+    /// What the item does: a line across the third row (the second, when that is free).
+    pub effects: String,
 }
 
 /// What stands between the halves.
@@ -757,6 +759,16 @@ fn draw_card(ui: &mut Ui, v: V, cx: f32, cy: f32, card: &Card) {
         let x = cx + TILE_W;
         frame(ui, x, y, TILE_W * 2.0);
         v.text(ui, 2, x + 5.0, y + 20.0, col, Align::Left, w);
+    }
+    if !card.effects.is_empty() {
+        let y = if card.condition.is_some() || card.wide.is_some() { y + TILE_H } else { y };
+        frame(ui, cx, y, TILE_W * 3.0);
+        // A long line in smaller letters.
+        let room = TILE_W * 3.0 - 20.0;
+        let k = (room / v.measure(ui, 2, &card.effects).max(1.0)).clamp(0.6, 1.0);
+        let small = V { k: v.k * k, ..v };
+        let base = v.y(y + 20.0) + v.l(text_base(2)) - ui.baseline(2, small.k);
+        ui.text(2, v.x(cx + 5.0), base, small.k, col, Align::Left, &card.effects);
     }
 }
 

@@ -273,6 +273,34 @@ impl<'a> Runs<'a> {
     }
 }
 
+/// [`Runs`] between two of its runs, without the file's bytes: a big room is unpacked a run at
+/// a time, by one worker after another.
+pub struct Paused {
+    /// How much of the file is still to be read.
+    rest: usize,
+    from: Unlz4<'static>,
+    table: Vec<(usize, u32)>,
+}
+
+impl Paused {
+    pub fn new(runs: Runs<'_>) -> Paused {
+        let f = runs.from;
+        Paused {
+            rest: f.src.len(),
+            from: Unlz4 { src: &[], literals: f.literals, matched: f.matched, back: f.back, match_next: f.match_next, buf: f.buf, used: f.used },
+            table: runs.table,
+        }
+    }
+
+    /// On with the same file's `bytes`.
+    pub fn resume(self, bytes: &[u8]) -> io::Result<Runs<'_>> {
+        let at = bytes.len().checked_sub(self.rest).ok_or_else(|| bad("another file"))?;
+        let f = self.from;
+        let from = Unlz4 { src: &bytes[at..], literals: f.literals, matched: f.matched, back: f.back, match_next: f.match_next, buf: f.buf, used: f.used };
+        Ok(Runs { from, table: self.table })
+    }
+}
+
 fn unpack_runs(len: usize, payload: &[u8]) -> io::Result<Vec<u8>> {
     let short = || bad("cut short");
     let u32_at = |i: usize| Some(u32::from_le_bytes(payload.get(i..i + 4)?.try_into().ok()?));

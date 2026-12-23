@@ -7,6 +7,7 @@
 //! - `mark <ref> <place> <x> <y> <z> <SOUN> <initially disabled 0/1>`: every reference
 //!   whose base is a SOUN that loops or plays at random, in a cooked place (`W<world>` or
 //!   `I<cell>`) [NVForever fnv_world::audio::markers];
+//! - `once`, as `mark`: one hidden at the start that plays through once when it is shown;
 //! - `space <ASPC> <dawn> <afternoon> <dusk> <night>`: the acoustic spaces' background
 //!   loops (SOUN or `-`) [NVForever fnv_world::audio::AcousticSpace];
 //! - `icell <cell> <ASPC>` and `xcell <world> <x> <y> <ASPC>`: the space of each interior
@@ -69,7 +70,9 @@ pub fn cook(lo: &LoadOrder, schema: &Schema, ix: &WorldIndex, interiors: &HashSe
     let mut kept = 0;
     for m in &markers {
         let Some((flags, ..)) = *data.entry(m.sound).or_insert_with(|| sound_data(lo, m.sound)) else { continue };
-        if flags & (LOOP | PLAY_AT_RANDOM) == 0 {
+        // One that plays once does so as a script shows it (Vault 11's slide show).
+        let once = flags & (LOOP | PLAY_AT_RANDOM) == 0;
+        if once && !m.initially_disabled {
             continue;
         }
         let Some(c) = ix.cells.get(&m.cell) else { continue };
@@ -78,7 +81,8 @@ pub fn cook(lo: &LoadOrder, schema: &Schema, ix: &WorldIndex, interiors: &HashSe
             None => format!("I{:08X}", m.cell),
         };
         let [x, y, z] = m.position;
-        lines.push_str(&format!("mark {:08X} {place} {x:.0} {y:.0} {z:.0} {:08X} {}\n", m.ref_id, m.sound, u8::from(m.initially_disabled)));
+        let kind = if once { "once" } else { "mark" };
+        lines.push_str(&format!("{kind} {:08X} {place} {x:.0} {y:.0} {z:.0} {:08X} {}\n", m.ref_id, m.sound, u8::from(m.initially_disabled)));
         named.insert(m.sound);
         kept += 1;
     }
