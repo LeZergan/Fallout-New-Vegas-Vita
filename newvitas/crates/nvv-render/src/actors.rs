@@ -542,6 +542,8 @@ pub struct ActorSet {
     pub speeds: HashMap<String, f32>,
     /// Each skeleton's forward length (`actors/forward.txt`, its BBX half depth).
     pub forward: HashMap<String, f32>,
+    /// Each skeleton's bound, half sizes to the side, forward and up (`actors/bounds.txt`).
+    pub bounds: HashMap<String, [f32; 3]>,
     /// An actor's own clip on furniture (getting on, the marker's loop, getting off),
     /// played for `Clip::Sit` instead of its skeleton's seated loop.
     pub seat_clip: HashMap<usize, String>,
@@ -733,6 +735,16 @@ impl ActorSet {
                 Some((n.to_string(), v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)?))
             })
             .collect();
+        let bounds: HashMap<String, [f32; 3]> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("bounds.txt"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let mut w = l.split_whitespace();
+                let n = w.next()?.to_string();
+                let mut half = || w.next()?.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+                Some((n, [half()?, half()?, half()?]))
+            })
+            .collect();
         let forward: HashMap<String, f32> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("forward.txt"))
             .unwrap_or_default()
             .lines()
@@ -786,6 +798,7 @@ impl ActorSet {
             cut: HashMap::new(),
             sit,
             speeds,
+            bounds,
             forward,
             look_at: HashMap::new(),
             layers: HashMap::new(),
@@ -863,6 +876,7 @@ impl ActorSet {
             sit: HashMap::new(),
             speeds: HashMap::new(),
             forward: HashMap::new(),
+            bounds: HashMap::new(),
             look_at: HashMap::new(),
             layers: HashMap::new(),
             cut: HashMap::new(),
@@ -1545,6 +1559,12 @@ impl ActorSet {
         let (radius, height) = self.models.get(&p.model).and_then(Option::as_ref).map_or((22.0, 128.0), |m| m.body_size);
         let scale = p.scale.abs();
         ((radius * scale).clamp(10.0, 64.0), (height * scale).clamp(24.0, 240.0))
+    }
+
+    /// Actor `i`'s bound from its skeleton, half sizes to the side, forward and up at its scale.
+    pub fn movement_bound(&self, i: usize) -> Option<[f32; 3]> {
+        let p = &self.placed[i];
+        self.bounds.get(&p.skeleton).map(|h| h.map(|v| v * p.scale.abs()))
     }
 
     /// Actor `i`'s walk clip and the run clip it plays instead of its own: on a crippled

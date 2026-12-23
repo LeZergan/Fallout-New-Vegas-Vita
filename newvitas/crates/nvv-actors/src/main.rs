@@ -154,6 +154,9 @@ struct Out {
     /// (BSBound), what the original's melee distances leave out between two bodies
     /// (Actor::GetForwardLength @fnv 0x008be420). Added to `actors/forward.txt` when this goes.
     forward: HashMap<String, f32>,
+    /// The half sizes of that bound (side, forward, up): the body others walk into. Added to
+    /// `actors/bounds.txt` when this goes.
+    bounds: HashMap<String, [f32; 3]>,
     /// Each cooked texture's shine (specular, environment), `actors/shine.txt`.
     shine: HashMap<String, (f32, f32)>,
     textures: HashMap<String, Option<String>>,
@@ -200,6 +203,13 @@ impl Drop for Out {
             let path = self.dir.join(fmt::ACTOR_DIR).join("forward.txt");
             std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.concat().as_bytes())).expect("actors/forward.txt");
         }
+        if !self.bounds.is_empty() {
+            use std::io::Write;
+            let mut lines: Vec<String> = self.bounds.iter().map(|(n, [x, y, z])| format!("{n} {x:.2} {y:.2} {z:.2}\n")).collect();
+            lines.sort();
+            let path = self.dir.join(fmt::ACTOR_DIR).join("bounds.txt");
+            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.concat().as_bytes())).expect("actors/bounds.txt");
+        }
         if !self.shine.is_empty() {
             use std::io::Write;
             let mut lines: Vec<String> = self.shine.iter().map(|(n, (s, e))| format!("{} {s:.3} {e:.3}\n", n.trim_end_matches(".dds"))).collect();
@@ -224,6 +234,7 @@ impl Out {
             clip_keys: HashMap::new(),
             speeds: HashMap::new(),
             forward: HashMap::new(),
+            bounds: HashMap::new(),
             shine: HashMap::new(),
             textures: HashMap::new(),
             wanted: HashMap::new(),
@@ -479,8 +490,9 @@ impl Out {
             (name, sk)
         });
         if let (Some(b), Some((name, _))) = (&bytes, &r) {
-            if let Some(y) = bbx_depth(b, &self.schema) {
-                self.forward.insert(name.clone(), y);
+            if let Some(half) = bbx(b, &self.schema) {
+                self.forward.insert(name.clone(), half[1]);
+                self.bounds.insert(name.clone(), half);
             }
         }
         // Its ragdoll beside it (the bodies and joints the dead fall with).
@@ -1263,16 +1275,16 @@ pub(crate) fn skin_of(out: &mut Out, a: &fnv_actor::Appearance) -> Skin {
     s
 }
 
-/// The half depth (y) of a skeleton's `BBX` bound (BSBound), as NVForever reads its
+/// The half sizes (side, forward, up) of a skeleton's `BBX` bound (BSBound), as NVForever reads its
 /// half width (nvf-assets `skeleton_bbx`).
-fn bbx_depth(bytes: &[u8], schema: &fnv_nif::schema::Schema) -> Option<f32> {
+fn bbx(bytes: &[u8], schema: &fnv_nif::schema::Schema) -> Option<[f32; 3]> {
     let file = fnv_nif::file::NifFile::parse(bytes, Some(schema)).ok()?;
     let dec = fnv_nif::scene::Decoded::new(&file, bytes, schema);
     (0..dec.blocks.len()).find_map(|i| {
         let b = dec.blocks[i].as_ref().ok().filter(|_| dec.is_a(i, "BSBound"))?;
         b.text("name").filter(|n| n.eq_ignore_ascii_case("BBX"))?;
         let d = b.floats("dimensions").filter(|d| d.len() == 3)?;
-        (d[1].is_finite() && d[1] > 0.0).then_some(d[1])
+        d.iter().all(|v| v.is_finite() && *v > 0.0).then_some([d[0], d[1], d[2]])
     })
 }
 
@@ -1529,6 +1541,7 @@ fn main() {
     let loot_only = args.iter().position(|a| a == "--loot").map(|i| args.remove(i)).is_some();
     let furniture_only = args.iter().position(|a| a == "--furniture").map(|i| args.remove(i)).is_some();
     let shapes_only = args.iter().position(|a| a == "--loose-shapes").map(|i| args.remove(i)).is_some();
+    let bounds_only = args.iter().position(|a| a == "--bounds").map(|i| args.remove(i)).is_some();
     let loose_only = args.iter().position(|a| a == "--loose").map(|i| args.remove(i)).is_some();
     let opening_only = args.iter().position(|a| a == "--opening").map(|i| args.remove(i)).is_some();
     let arms_only = args.iter().position(|a| a == "--arms").map(|i| args.remove(i)).is_some();
@@ -2013,6 +2026,22 @@ fn main() {
     if opening_only {
         std::fs::create_dir_all(out_dir.join(fmt::ACTOR_DIR)).unwrap();
         println!("{}", opening::cook(&mut out, &lo, &schema, &ix));
+        return;
+    }
+    // --bounds: only actors/bounds.txt, for the skeletons a cook made before it was known has.
+    if bounds_only {
+        let path = out_dir.join(fmt::ACTOR_DIR).join("bounds.txt");
+        let _ = std::fs::remove_file(&path);
+        for p in out.vfs.list("meshes\\").into_iter().filter(|p| p.ends_with(".nif") && p.contains("skeleton")) {
+            let name = format!("{}.nvb", short_hash(&p));
+            if !out_dir.join(fmt::ACTOR_DIR).join("skeletons").join(&name).exists() {
+                continue;
+            }
+            if let Some(half) = out.vfs.read(&p).and_then(|b| bbx(&b, &out.schema)) {
+                out.bounds.insert(name, half);
+            }
+        }
+        println!("bounds: {} skeletons", out.bounds.len());
         return;
     }
     // --loose-shapes: only the collision of the models --loose found (loose.rs).

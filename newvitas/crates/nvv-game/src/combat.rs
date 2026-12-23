@@ -802,6 +802,11 @@ impl NpcHit {
 }
 
 impl Combat {
+    /// The fighters standing inside one another after the last step: whom, how deep (test scripts).
+    pub fn overlaps(&self) -> Vec<(u32, u32, f32)> {
+        body_spacing::overlaps(&self.bodies)
+    }
+
     /// Where actor `i`'s weapon `weapon` fires from: the node its record names on the
     /// creature it is built into (WEAP NNAM), as posed now. None for a weapon in hand.
     pub fn muzzle(&self, actors: &mut ActorSet, i: usize, weapon: u32) -> Option<Vec3> {
@@ -1159,10 +1164,12 @@ impl Combat {
                 return None;
             }
             let (radius, height) = actors.movement_body_size(i);
-            Some(Body { id: p.form_id, feet: s.pos, radius, height, movable: false })
+            let (radius, along) = actors.movement_bound(i).map_or((radius, Vec2::ZERO), body_spacing::shape);
+            let along = Vec2::from_angle(-s.rot_z).rotate(along);
+            Some(Body { id: p.form_id, feet: s.pos, radius, along, height, movable: false })
         }));
         if alive {
-            bodies.push(Some(Body { id: 0x14, feet, radius: nvv_phys::RADIUS, height: nvv_phys::HEIGHT, movable: false }));
+            bodies.push(Some(Body { id: 0x14, feet, radius: nvv_phys::RADIUS, along: Vec2::ZERO, height: nvv_phys::HEIGHT, movable: false }));
         }
         let ground_at = |pos: Vec3| ground(pos.x, pos.y);
         // Rebuild this frame's guards. Flight, a weapon change or leaving
@@ -2245,7 +2252,7 @@ mod attack_tests {
     #[test]
     fn a_pursuer_goes_around_a_blocker_on_the_side_the_wall_leaves_open() {
         let mut state = ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 20.0, max_health: 20.0, clip: Clip::Run, anim_t: 0.0, dead: false, fall: 0.0 };
-        let mover = Body { id: 2, feet: state.pos, radius: 20.0, height: 128.0, movable: true };
+        let mover = Body { id: 2, feet: state.pos, radius: 20.0, along: Vec2::ZERO, height: 128.0, movable: true };
         let blocker = Body { id: 4, feet: Vec3::X * 40.0, movable: false, ..mover };
         let mut bodies = [Some(mover), Some(blocker)];
         let moved = walk_around(&mut state, false, Vec2::X * 100.0, 1.0 / 30.0, CREATURE_SPEED, 0, &mut bodies, None, &|_| Some(0.0), &mut |_, to| to.y <= 0.0);
@@ -2403,7 +2410,7 @@ mod attack_tests {
     fn ordinary_steps_check_solids_even_without_neighbours() {
         for tracked in [true, false] {
             let mut s = ActorState { pos: Vec3::ZERO, rot_z: 0.0, health: 20.0, max_health: 20.0, clip: Clip::Run, anim_t: 0.0, dead: false, fall: 0.0 };
-            let mut bodies = [tracked.then_some(Body { id: 2, feet: s.pos, radius: 20.0, height: 128.0, movable: true })];
+            let mut bodies = [tracked.then_some(Body { id: 2, feet: s.pos, radius: 20.0, along: Vec2::ZERO, height: 128.0, movable: true })];
             let mut step = |actor: &mut ActorState, open: bool| {
                 walk_around(actor, false, Vec2::X * 100.0, 0.1, 200.0, 0, &mut bodies, None, &|_| Some(0.0),
                     &mut |a, b| open || !(a.x < 10.0 && b.x >= 10.0 && a.z > 0.0))
