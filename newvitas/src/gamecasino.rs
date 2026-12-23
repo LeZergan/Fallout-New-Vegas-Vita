@@ -276,7 +276,7 @@ impl GameLayer {
         }
         if let Some(n) = net {
             if self.casino_settle(s, n) {
-                return Step::Leave(format!("{} has asked you to leave: you have won too much", s.name));
+                return Step::Leave(format!("{}: {{you have won too much and must leave.}}", s.name));
             }
         }
         Step::Stay

@@ -53,6 +53,10 @@ impl GameLayer {
         let stage_name = |g: &fnv_game::Game, code: u16, what: &str| -> String {
             let Some(held) = g.player.need_stages.get(&code) else { return String::new() };
             let Some(list) = g.data.need_stages.get(&code) else { return String::new() };
+            // The stage's effect by the game's own name ("Minor Dehydration"), in its language.
+            if let Some(name) = list.iter().find(|s| s.stage == *held).and_then(|s| g.world.forms.get(s.spell)).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()) {
+                return name;
+            }
             let mut sorted: Vec<&fnv_game::data::NeedStage> = list.iter().collect();
             sorted.sort_by_key(|s| s.threshold);
             let words = ["Minor", "Advanced", "Critical", "Deadly", "Fatal"];

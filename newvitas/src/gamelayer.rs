@@ -1005,7 +1005,7 @@ fn crime_notices(g: &mut fnv_game::Game, notices: &mut Vec<(String, u32, Face)>)
             Note::Warned { actor, level } => {
                 let name = g.data.name(actor);
                 crate::info!("Crime: {name} warned the player about trespassing ({level})");
-                notices.push((format!("{name} warns you to leave"), 0, Face::Neutral));
+                notices.push((format!("{name}: {{leave this place!}}"), 0, Face::Neutral));
             }
             note => crate::info!("Crime: {note:?}"),
         }

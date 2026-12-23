@@ -104,6 +104,10 @@ pub struct Voices {
     /// on the card at each new line held the frame 34-53 ms (device log 2026-11-30).
     idx: Mutex<Option<std::fs::File>>,
     parts_here: Mutex<HashMap<u16, bool>>,
+    /// The folders of loose voice files there are; None: ask the card for each file. A line
+    /// without a voice asked the card for up to four files that no pack has, on the frame:
+    /// the radio's next line took 8-53 ms (Vita3K, 2026-12-23).
+    loose: Option<[bool; 256]>,
 }
 
 /// The pack index's header: magic, version, count, 257 bucket starts; then 20-byte entries
@@ -124,15 +128,42 @@ pub fn prepared_times() -> Option<&'static nvv_cooked::voice_times::Prepared> {
 /// The pack parts on the card. Listing the folder took 2.8 s of Continue on the main
 /// thread (device log 2026-12-22), so the menu's loader job asks first.
 pub fn parts_present() -> &'static [u16] {
-    static PARTS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
-    PARTS.get_or_init(|| {
-        let Ok(files) = std::fs::read_dir(std::path::Path::new(crate::config::cooked_dir()).join("voice")) else { return Vec::new() };
-        files.take(1024).flatten().filter_map(|entry| {
-            let name = entry.file_name();
-            let part = name.to_str()?.strip_prefix("voices.")?.parse::<u16>().ok()?;
-            (name == std::ffi::OsStr::new(&format!("voices.{part:03}"))).then_some(part)
-        }).collect()
+    &voice_folder().0
+}
+
+/// The voice folder listed once: the pack's parts, and which of the 256 folders of loose
+/// files (`voice/3f/`) there are.
+fn voice_folder() -> &'static (Vec<u16>, [bool; 256]) {
+    static LISTED: std::sync::OnceLock<(Vec<u16>, [bool; 256])> = std::sync::OnceLock::new();
+    LISTED.get_or_init(|| {
+        let names = std::fs::read_dir(std::path::Path::new(crate::config::cooked_dir()).join("voice"))
+            .map(|files| files.take(1024).flatten().filter_map(|e| e.file_name().into_string().ok()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        voice_names(&names)
     })
+}
+
+/// [`voice_folder`] from the names in it.
+fn voice_names(names: &[String]) -> (Vec<u16>, [bool; 256]) {
+    let mut loose = [false; 256];
+    let mut parts = Vec::new();
+    for name in names {
+        if let Some(part) = name.strip_prefix("voices.").and_then(|p| p.parse::<u16>().ok()).filter(|p| *name == format!("voices.{p:03}")) {
+            parts.push(part);
+        } else if let Some(b) = u8::from_str_radix(name, 16).ok().filter(|b| *name == format!("{b:02x}")) {
+            loose[b as usize] = true;
+        }
+    }
+    (parts, loose)
+}
+
+#[cfg(test)]
+#[test]
+fn the_voice_folder_names_its_parts_and_loose_folders() {
+    let names: Vec<String> = ["voices.idx", "voices.000", "voices.012", "voices.1", "0a", "ff", "0A", "100", "words"].map(String::from).to_vec();
+    let (parts, loose) = voice_names(&names);
+    assert_eq!(parts, [0, 12]);
+    assert_eq!((0..256).filter(|&b| loose[b]).collect::<Vec<_>>(), [0x0a, 0xff]);
 }
 
 /// [`pak_starts`] of the cooked folder, read once: the menu's loader job asks first (it
@@ -163,12 +194,13 @@ impl Voices {
         });
         let times = pak.as_ref().and_then(|_| prepared_times());
         let mut parts = HashMap::new();
+        let loose = (ours && times.is_some()).then(|| voice_folder().1);
         if times.is_some() {
             // One directory listing at load replaces a synchronous stat on each first use.
             parts.extend(parts_present().iter().map(|&part| (part, true)));
             crate::info!("Voices: prepared timings, {} parts present", parts.len());
         }
-        Voices { data, times, dir: cooked.to_path_buf(), lengths: Mutex::new(HashMap::new()), found: Mutex::new(HashMap::new()), pak, idx: Mutex::new(None), parts_here: Mutex::new(parts) }
+        Voices { data, times, dir: cooked.to_path_buf(), lengths: Mutex::new(HashMap::new()), found: Mutex::new(HashMap::new()), pak, idx: Mutex::new(None), parts_here: Mutex::new(parts), loose }
     }
 
     /// Where a voice (by its name's hash) is in the pack: part, offset and length.
@@ -243,7 +275,7 @@ impl Voices {
                 return Some(rel);
             }
             let rel = format!("voice/{:02x}/{h:016x}.ogg", h & 0xFF);
-            if self.dir.join(&rel).exists() {
+            if self.loose.is_none_or(|l| l[(h & 0xFF) as usize]) && self.dir.join(&rel).exists() {
                 return Some(rel);
             }
         }

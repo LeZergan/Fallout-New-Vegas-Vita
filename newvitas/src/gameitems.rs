@@ -235,7 +235,7 @@ impl GameLayer {
                 // The script functions, with their events (OnEquip, the slots, worn enchantments).
                 let ctx = fnv_game::game::RunCtx { self_ref: Some(FormId::PLAYER_REF), action_ref: None, quest: None };
                 match g.run_source(&format!("player.{verb} {edid}"), ctx) {
-                    Ok(_) => Some(format!("{} {name}", if on { "Took off" } else { "Equipped" })),
+                    Ok(_) => Some(format!("{{{}|{name}}}", if on { "Took off %s" } else { "Equipped %s" })),
                     Err(e) => Some(format!("{name}: {verb} refused ({e})")),
                 }
             }
@@ -265,7 +265,7 @@ impl GameLayer {
         }
         g.equip_events(me, item, e.consumed);
         g.sync_actor_effects(me);
-        Some(format!("Equipped {name}"))
+        Some(format!("{{Equipped %s|{name}}}"))
     }
 
     /// Whether the player wears or holds an item.
@@ -329,9 +329,9 @@ impl GameLayer {
         match g.world.player_drop_item_at(item, n.clamp(1, count), units) {
             Ok(made) if !made.is_empty() => {
                 crate::gamecrime::dropped(g, item);
-                Ok((if n > 1 { format!("Dropped {name} ({n})") } else { format!("Dropped {name}") }, made.iter().map(|r| r.0).collect()))
+                Ok((if n > 1 { format!("{{Dropped %s|{name} ({n})}}") } else { format!("{{Dropped %s|{name}}}") }, made.iter().map(|r| r.0).collect()))
             }
-            _ => Err(format!("Cannot drop {name}.")),
+            _ => Err(format!("{name}: {{Cannot drop that.}}")),
         }
     }
 

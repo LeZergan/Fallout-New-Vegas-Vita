@@ -236,24 +236,27 @@ pub fn draw(ui: &mut Ui, art: &WheelArt, buttons: &[Button], sel: Option<usize>,
     let title = ui.own(TITLE);
     centred(ui, 1, &title, cx, TITLE_Y, Some(TITLE_WRAP), bright);
     let picked = sel.and_then(|i| buttons.get(i)).filter(|_| !exit);
-    let words = if exit { Some((EXIT.to_string(), true)) } else { picked.map(|b| (b.label.clone(), b.enabled)) };
+    let words = if exit { Some((ui.own(EXIT), true)) } else { picked.map(|b| (b.label.clone(), b.enabled)) };
     if let Some((words, enabled)) = words {
-        // The bar kept inside the empty top slice (±30° from up).
+        // The bar kept inside the empty top slice (±30° from up), as high as its lines (a
+        // translation's words take two).
+        let lines = crate::dialogue::wrap(ui, 3, UNIT, LABEL_WRAP * UNIT, &words).len().max(1);
+        let bar_h = BAR[1] + (lines - 1) as f32 * 25.0;
         let bar_top = PREVIEW_Y - (BAR[1] - 25.0) / 2.0;
-        let room = 2.0 * ((cx - (bar_top - t + BAR[1])) * S.tan() - BAR_EDGE_GAP);
+        let room = 2.0 * ((cx - (bar_top - t + bar_h)) * S.tan() - BAR_EDGE_GAP);
         let bar_w = BAR[0].min(room);
         let (x, y) = px(cx - bar_w / 2.0, bar_top);
-        ui.rect(x, y, bar_w * UNIT, BAR[1] * UNIT, with(if enabled { 1.0 } else { DISABLED }));
+        ui.rect(x, y, bar_w * UNIT, bar_h * UNIT, with(if enabled { 1.0 } else { DISABLED }));
         centred(ui, 3, &words, cx, PREVIEW_Y, Some(LABEL_WRAP), [0.0, 0.0, 0.0, 1.0]);
     }
     if let Some(b) = picked {
         let mut y = CONTEXT_Y;
         if let Some(ctx) = &b.context {
-            let n = centred(ui, 3, ctx, cx, y, Some(LABEL_WRAP), with(if b.enabled { 1.0 } else { DISABLED }));
+            let n = centred(ui, 3, &ui.phrase(ctx), cx, y, Some(LABEL_WRAP), with(if b.enabled { 1.0 } else { DISABLED }));
             y += n as f32 * 25.0 + 8.0;
         }
         if let Some(reason) = b.reason.as_deref().filter(|_| !b.enabled) {
-            centred(ui, 3, reason, cx, y, Some(LABEL_WRAP + 60.0), bright);
+            centred(ui, 3, &ui.phrase(reason), cx, y, Some(LABEL_WRAP + 60.0), bright);
         }
     }
     // Exit in the hub, boxed when picked.
@@ -261,10 +264,11 @@ pub fn draw(ui: &mut Ui, art: &WheelArt, buttons: &[Button], sel: Option<usize>,
         let (x, y) = px(EXIT_AT[0] - 50.0, EXIT_AT[1] - 26.0);
         ui.rect(x, y, 100.0 * UNIT, 52.0 * UNIT, with(0.35));
     }
-    centred(ui, 1, EXIT, EXIT_AT[0], EXIT_AT[1] - 16.0, None, bright);
+    let exit_word = ui.own(EXIT);
+    centred(ui, 1, &exit_word, EXIT_AT[0], EXIT_AT[1] - 16.0, None, bright);
     // The companion's reply under the wheel.
     if let Some(l) = line.filter(|l| !l.is_empty()) {
-        centred(ui, 1, l, cx, t + SUBTITLE_Y, Some(SUBTITLE_W), bright);
+        centred(ui, 1, &ui.phrase(l), cx, t + SUBTITLE_Y, Some(SUBTITLE_W), bright);
     }
 }
 

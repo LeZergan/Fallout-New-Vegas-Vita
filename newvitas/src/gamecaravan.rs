@@ -11,7 +11,7 @@
 //! stepping through the places it can go.
 
 use crate::gamelayer::GameLayer;
-use fnv_game::caravan::{self as car, Bet, Card, End, Event, Game as Table, Help, Move, Phase, Record, CAPS, MIN_DECK, OPPONENT, PLAYER, TRACKS};
+use fnv_game::caravan::{self as car, Bet, Card, End, Event, Game as Table, Help, Move, Phase, Rank, Record, Suit, CAPS, MIN_DECK, OPPONENT, PLAYER, TRACKS};
 use nvv_game::caravan::{page_start, pay_plan, step_cursor, Payment, Purse, CURRENCY};
 use nvv_game::menus::Pad;
 use nvv_game::tables::{self, TableArt};
@@ -300,7 +300,7 @@ impl GameLayer {
                 let mut line = String::new();
                 for e in events {
                     match e {
-                        Event::Played { card, side, track, .. } => line = format!("{who}: {{card %s, {} caravan %d.|{}|{}}}", if side == PLAYER { "your" } else { "their" }, card.short(), track + 1),
+                        Event::Played { card, side, track, .. } => line = format!("{who}: {}, {{{} caravan %d.|{}}}", card_words(&card), if side == PLAYER { "your" } else { "their" }, track + 1),
                         Event::Discarded { .. } => line = format!("{who}: {{a card discarded.}}"),
                         Event::TrackDiscarded { track, .. } => line = format!("{who}: {{caravan %d thrown away.|{}}}", track + 1),
                         Event::Removed { cards, .. } => line += &format!(" {{Cards taken off: %d.|{}}}", cards.len()),
@@ -575,6 +575,26 @@ fn side_shade(ui: &mut Ui) {
         ui.rect(SIDE_X - 12.0 + 4.0 * k as f32, 0.0, 4.0, 544.0, [0.0, 0.0, 0.0, 0.15 + 0.15 * k as f32]);
     }
     ui.rect(SIDE_X + 4.0, 0.0, 960.0 - SIDE_X - 4.0, 544.0, [0.0, 0.0, 0.0, 0.74]);
+}
+
+/// A card in words, in braces for the screen's own language: "10 {of diamonds}".
+fn card_words(c: &Card) -> String {
+    let rank = match c.rank {
+        Rank::Num(1) => "{Ace}".to_string(),
+        Rank::Num(n) => n.to_string(),
+        Rank::Jack => "{Jack}".into(),
+        Rank::Queen => "{Queen}".into(),
+        Rank::King => "{King}".into(),
+        Rank::Joker => return "{Joker}".into(),
+    };
+    let suit = match c.suit {
+        Suit::Hearts => " {of hearts}",
+        Suit::Spades => " {of spades}",
+        Suit::Diamonds => " {of diamonds}",
+        Suit::Clubs => " {of clubs}",
+        Suit::Joker => "",
+    };
+    rank + suit
 }
 
 /// A pile of cards face down.

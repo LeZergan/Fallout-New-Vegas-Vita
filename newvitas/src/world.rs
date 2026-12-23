@@ -8210,11 +8210,11 @@ impl World {
                 let mut info = vec!["AMMO SWAP".to_string()];
                 if let Some(n) = &name {
                     info.push(n.clone());
-                    info.push(format!("Carried: {count}"));
+                    info.push(format!("{{Carried}}: {count}"));
                 }
                 info.push(match kinds.len() {
                     0 | 1 => "No other ammunition".to_string(),
-                    n => format!("{n} kinds for this weapon"),
+                    n => format!("{{Kinds for this weapon}}: {n}"),
                 });
                 return SlotView {
                     id: now,
@@ -8228,7 +8228,7 @@ impl World {
                 };
             }
             let Some(id) = self.hotkeys[k] else {
-                return SlotView { info: vec![format!("HOTKEY {} IS EMPTY", k + 1), "X) or []) Assign".into(), "or START) on a Pip-Boy item".into()], ..SlotView::default() };
+                return SlotView { info: vec![format!("{{Hotkey}} {}: {{None}}", k + 1), "X) []) {Assign}".into(), "START) {in the Pip-Boy}".into()], ..SlotView::default() };
             };
             let count = if running { self.game.item_count(id) } else { 0 };
             let carried = self.carried.iter().find(|c| c.0 == id);
@@ -8240,22 +8240,22 @@ impl World {
             let (sub, badge) = if !enabled {
                 ("None carried".to_string(), "0".to_string())
             } else if held_gun {
-                (format!("{} / {} rounds", self.gun.mag, self.gun.reserve), format!("{}/{}", self.gun.mag, self.gun.reserve))
+                (format!("{} / {}", self.gun.mag, self.gun.reserve), format!("{}/{}", self.gun.mag, self.gun.reserve))
             } else if count > 1 {
-                (if equipped { format!("Equipped, x{count}") } else { format!("x{count}") }, count.to_string())
+                (if equipped { format!("{{Equipped}}, x{count}") } else { format!("x{count}") }, count.to_string())
             } else if equipped {
                 ("Equipped".to_string(), String::new())
             } else {
                 (String::new(), String::new())
             };
-            let mut info = vec![format!("HOTKEY {}", k + 1)];
+            let mut info = vec![format!("{{Hotkey}} {}", k + 1)];
             if running {
-                info.push(format!("Carried: {}", count.max(0)));
+                info.push(format!("{{Carried}}: {}", count.max(0)));
             }
             if equipped {
-                info.push(if held_gun { format!("In hand: {} / {}", self.gun.mag, self.gun.reserve) } else { "Equipped".into() });
+                info.push(if held_gun { format!("{{In hand}}: {} / {}", self.gun.mag, self.gun.reserve) } else { "Equipped".into() });
             }
-            info.push(if enabled { "X) Use   /\\) Clear".into() } else { "/\\) Clear".into() });
+            info.push(if enabled { "X) {Use}   /\\) {Clear}".into() } else { "/\\) {Clear}".into() });
             SlotView { id: Some(id), label, sub, equipped, enabled, icon, badge, info }
         })
     }
@@ -8797,6 +8797,7 @@ impl World {
                 rows: &rows,
                 sel: (!rows.is_empty()).then_some(s.sel.min(rows.len().saturating_sub(1))),
                 scroll: &s.scroll,
+                made_word: "",
                 made_at: "",
                 skill_word: "",
                 ingredients_word: "",
@@ -13075,7 +13076,7 @@ impl World {
                 }
                 Err(e) => {
                     crate::warn!("Import: {e}");
-                    self.menu_status = Some(format!("Not imported: {e}"));
+                    self.menu_status = Some(format!("{{Not imported}}: {e}"));
                 }
             }
         }
@@ -18276,7 +18277,8 @@ impl World {
             }
         } else if let Some((text, left, _, face)) = self.notices.front() {
             let alpha = ((NOTICE_TIME - left) / NOTICE_FADE).min(left / NOTICE_FADE).clamp(0.0, 1.0);
-            nvv_game::hud::draw_notice(ui, &self.hud_art, text, *face, alpha);
+            let text = ui.phrase(text);
+            nvv_game::hud::draw_notice(ui, &self.hud_art, &text, *face, alpha);
         }
         // Scoped weapon lens overlay (under HUD brackets, hiding crosshair and 1st-person gun).
         // The weapon's own picture (MOD3) when it was cooked, else the plain lens.
@@ -18735,9 +18737,9 @@ impl World {
             Ok(_) => {
                 crate::info!("Import: converting {file}");
                 self.import_job = Some(rx);
-                self.menu_status = Some(format!("Importing {file}..."));
+                self.menu_status = Some(format!("{{Importing}} {file}..."));
             }
-            Err(e) => self.menu_status = Some(format!("Not imported: no thread ({e})")),
+            Err(e) => self.menu_status = Some(format!("{{Not imported}}: {e}")),
         }
     }
 
@@ -20395,8 +20397,8 @@ impl World {
                 self.repair_lot = self.pipboy.selected_lot(id);
                 self.pipboy.msg = match self.game.repair_view(id, self.repair_lot) {
                     None => "That cannot be repaired".into(),
-                    Some(v) if v.condition >= crate::gamerepair::FULL => format!("{} is in full condition", v.name),
-                    Some(v) if v.parts.is_empty() => format!("Nothing to repair {} with", v.name),
+                    Some(v) if v.condition >= crate::gamerepair::FULL => format!("{}: {{in full condition}}", v.name),
+                    Some(v) if v.parts.is_empty() => format!("{}: {{No items to repair with}}", v.name),
                     Some(v) => {
                         crate::info!("Pip-Boy: repair {} ({:.0}%), {} parts, Repair {:.0}", v.name, v.condition * 100.0, v.parts.len(), v.skill);
                         self.pipboy.repair = Some(repair_list(&v, 0));
@@ -22316,7 +22318,7 @@ fn draw_craft(ui: &mut nvv_render::ui::Ui, art: &nvv_game::hud::HudArt, s: &crat
     };
     let skill = picked.and_then(|r| r.skill.as_ref()).map(|(n, have, need)| (format!("{n} ({have}/{need})"), have >= need));
     let ingredients: Vec<(String, bool)> = picked.map_or_else(Vec::new, |r| r.ingredients.iter().map(|(n, have, need)| (format!("{n} ({have}/{need})"), have >= need)).collect());
-    let made_at = if s.view.made_at.is_empty() { word(ui, "sMadeAt", "Made At") } else { s.view.made_at.clone() };
+    let made_word = word(ui, "sMadeAt", "Made At");
     let (skill_word, ingredients_word) = (word(ui, "sSkillRequirement", "Skill"), word(ui, "sIngredients", "Ingredients"));
     let (accept, exit) = (word(ui, "sAccept", "Accept"), word(ui, "sExit", "Exit"));
     let m = RecipeMenu {
@@ -22324,7 +22326,8 @@ fn draw_craft(ui: &mut nvv_render::ui::Ui, art: &nvv_game::hud::HudArt, s: &crat
         rows: &rows,
         sel: (!rows.is_empty()).then_some(s.sel.min(rows.len().saturating_sub(1))),
         scroll: &s.scroll,
-        made_at: &made_at,
+        made_word: &made_word,
+        made_at: &s.view.made_at,
         skill_word: &skill_word,
         ingredients_word: &ingredients_word,
         skill,
@@ -22781,7 +22784,7 @@ static FIGHT_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic:
 /// The NPC AI's parts on the stats line (the rest of `ai.npcs` is the walkers drawn where
 /// the AI has them): teammates and scripts' moves, the status scan and the area, the AI's step.
 const AI_NPC_PARTS: [&str; 7] = ["npc.moves", "npc.status", "npc.step", "step.plan", "step.walk", "step.social", "step.seats"];
-pub(crate) static AI_NPC_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+use crate::gameai::AI_NPC_US;
 
 /// The walk's parts on the stats line: the collision cells about the player, the walls and
 /// boxes near, the step itself, the pushes, the legs.

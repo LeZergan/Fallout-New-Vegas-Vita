@@ -114,7 +114,7 @@ impl GameLayer {
             let have_of = |id: FormId| counts.iter().find(|c| c.0 == id).map_or(0, |c| c.1);
             // The skill's value now (the check reads it through a plain closure).
             let skill_now = r.skill.map_or(0.0, |(av, _)| g.actor_value_now(FormId::PLAYER_REF, av));
-            let skill = r.skill.map(|(av, level)| (crafting::skill_name(av).to_string(), skill_now.max(0.0).floor() as u32, level));
+            let skill = r.skill.map(|(av, level)| (fnv_game::chargen::skill_name(g, av), skill_now.max(0.0).floor() as u32, level));
             let missing = crafting::missing(r, 1, |_| skill_now, have_of);
             let times = if missing.is_empty() { crafting::times_possible(r, have_of).min(999) } else { 0 };
             let ingredients = r.ingredients.iter().map(|&(id, n)| (name_of(g, id), have_of(id).max(0) as u32, crafting::recipe_count(n))).collect();
@@ -144,7 +144,7 @@ impl GameLayer {
         let missing = crafting::missing(&r, times, |_| skill_now, |id| counts.iter().find(|c| c.0 == id).map_or(0, |c| c.1));
         if let Some(m) = missing.first() {
             return Err(match m {
-                crafting::Missing::Skill(av, have, need) => format!("{} {have}/{need}", crafting::skill_name(*av)),
+                crafting::Missing::Skill(av, have, need) => format!("{} {have}/{need}", fnv_game::chargen::skill_name(g, *av)),
                 crafting::Missing::Ingredient(id, have, need) => format!("{} {have}/{need}", g.data.name(*id)),
             });
         }

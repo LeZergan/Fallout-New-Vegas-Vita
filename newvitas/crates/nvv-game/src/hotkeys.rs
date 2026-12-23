@@ -40,7 +40,7 @@ pub const BOX: f32 = 84.0;
 /// The middle of the panel (the rose's).
 pub const MID: (f32, f32) = (PANEL_X + PANEL * 0.5, PANEL_Y + PANEL * 0.5);
 /// The close chip at the top right.
-pub const CLOSE: [f32; 4] = [842.0, 8.0, 108.0, 36.0];
+pub const CLOSE: [f32; 4] = [818.0, 8.0, 132.0, 36.0];
 /// The list of what can go in a key, at the panel's right.
 pub const LIST_X: f32 = 684.0;
 pub const LIST_W: f32 = 256.0;
@@ -662,8 +662,8 @@ pub fn draw(ui: &mut Ui, w: &HotkeyWheel, slots: &[SlotView; SLOTS], art: &Hotke
     let t = w.age;
     ui.rect(0.0, 0.0, 960.0, 544.0, [0.0, 0.0, 0.0, 0.72]);
     let title = match &w.binding {
-        Some((_, name, _)) => format!("ASSIGN HOTKEY: {}", name.to_uppercase()),
-        None => "HOTKEYS".to_string(),
+        Some((_, name, _)) => format!("{}: {}", ui.own("ASSIGN HOTKEY"), name.to_uppercase()),
+        None => ui.own("HOTKEYS"),
     };
     let title = clip(ui, 1, 0.95, &title, 520.0);
     ui.text(1, MID.0, 12.0, 0.95, AMBER, Align::Center, &title);
@@ -671,7 +671,8 @@ pub fn draw(ui: &mut Ui, w: &HotkeyWheel, slots: &[SlotView; SLOTS], art: &Hotke
     // The close chip.
     ui.rect(CLOSE[0], CLOSE[1], CLOSE[2], CLOSE[3], [0.0, 0.0, 0.0, 0.6]);
     frame(ui, CLOSE, 1.5, with(0.6));
-    let close = if w.binding.is_some() { "O) Cancel" } else { "O) Close" };
+    let close = if w.binding.is_some() { "O) {Cancel}" } else { "O) {Close}" };
+    let close = &ui.phrase(close);
     ui.text(3, CLOSE[0] + CLOSE[2] * 0.5, CLOSE[1] + 7.0, 0.8, AMBER, Align::Center, close);
 
     // The rose behind the boxes.
@@ -767,14 +768,14 @@ pub fn draw(ui: &mut Ui, w: &HotkeyWheel, slots: &[SlotView; SLOTS], art: &Hotke
     let name = if w.sel == AMMO_SWAP {
         "Ammo Swap".to_string()
     } else if s.id.is_some() {
-        s.label.clone()
+        ui.phrase(&s.label)
     } else {
         format!("{} {}: {}", ui.own("Hotkey"), w.sel + 1, ui.own("None"))
     };
     let name = clip(ui, 1, 0.85, &name, 600.0);
     ui.text(1, MID.0, PANEL_Y + PANEL + 6.0, 0.85, AMBER, Align::Center, &name);
     if !s.sub.is_empty() {
-        ui.text(3, MID.0, PANEL_Y + PANEL + 38.0, 0.8, with(0.75), Align::Center, &s.sub);
+        ui.text(3, MID.0, PANEL_Y + PANEL + 38.0, 0.8, with(0.75), Align::Center, &ui.phrase(&s.sub));
     }
 
     // Left: the selected item's picture.
@@ -823,7 +824,7 @@ pub fn draw(ui: &mut Ui, w: &HotkeyWheel, slots: &[SlotView; SLOTS], art: &Hotke
         }
         None => {
             for (n, line) in s.info.iter().take(8).enumerate() {
-                let line = clip(ui, 3, 0.8, line, LIST_W);
+                let line = clip(ui, 3, 0.8, &ui.phrase(line), LIST_W);
                 ui.text(3, LIST_X, LIST_Y + n as f32 * 30.0, 0.8, with(if n == 0 { 1.0 } else { 0.75 }), Align::Left, &line);
             }
         }
@@ -833,13 +834,13 @@ pub fn draw(ui: &mut Ui, w: &HotkeyWheel, slots: &[SlotView; SLOTS], art: &Hotke
         ui.text(3, MID.0, 480.0, 0.85, AMBER, Align::Center, &ui.phrase(&w.msg));
     }
     let hint = if w.picker.is_some() {
-        "UP/DOWN) Choose   X) Put in   O) Back"
+        "UP/DOWN) {Choose}   X) {Put in}   O) {Back}"
     } else if w.binding.is_some() {
-        "X) Assign   /\\) Clear   Touch: drag the item onto a key"
+        "X) {Assign}   /\\) {Clear}   {Touch: drag the item onto a key}"
     } else {
-        "X) Use   []) Assign   /\\) Clear   SELECT) Fill   Touch: tap, drag"
+        "X) {Use}   []) {Assign}   /\\) {Clear}   SELECT) {Fill}   {Touch: tap, drag}"
     };
-    ui.text(3, MID.0, 512.0, 0.78, with(0.7), Align::Center, hint);
+    ui.text(3, MID.0, 512.0, 0.78, with(0.7), Align::Center, &ui.phrase(hint));
 }
 
 #[cfg(test)]

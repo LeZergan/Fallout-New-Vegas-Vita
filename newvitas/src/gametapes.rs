@@ -49,19 +49,32 @@ impl GameLayer {
         let Some(def) = view.info(&info) else { return Vec::new() };
         let vt = g.voice_type_of(speaker).or_else(|| g.data.actors.get(&speaker).and_then(|a| a.voice));
         let fixed = def.speaker.and_then(|s| g.data.actors.get(&s).and_then(|a| a.voice));
-        def.response_order()
+        // What a slow line spent its time on (the words with their codes, the voice's file,
+        // its length), logged below.
+        let mut spent = [0u64; 3];
+        let said: Vec<Said> = def.response_order()
             .iter()
             .map(|&r| {
+                let t0 = crate::now_us();
                 let text = g.expand_codes(&def.responses[r].text);
+                let t1 = crate::now_us();
                 let voice = vt.and_then(|v| voices.file(info, r, v)).or_else(|| fixed.and_then(|v| voices.file(info, r, v)));
+                let t2 = crate::now_us();
                 let seconds = vt
                     .or(fixed)
                     .and_then(|v| fnv_game::voice::VoiceLengths::response_seconds_in_voice(voices, info, r, v))
                     .map(|s| s as f32 + 0.3)
                     .unwrap_or_else(|| text_seconds(&text));
+                for (s, t) in spent.iter_mut().zip([t1 - t0, t2 - t1, crate::now_us() - t2]) {
+                    *s += t;
+                }
                 Said { voice, text, seconds }
             })
-            .collect()
+            .collect();
+        if spent.iter().sum::<u64>() > 3_000 {
+            crate::info!("Line {:08X}: {} responses; words {} us, voice files {} us, lengths {} us", info.0, said.len(), spent[0], spent[1], spent[2]);
+        }
+        said
     }
 
     /// What note `note` plays, starting it (its begin result script runs); None for a note

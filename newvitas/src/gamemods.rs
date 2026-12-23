@@ -34,18 +34,18 @@ fn effect_text(effect: Option<&str>, a: f32) -> Option<String> {
         s.trim_end_matches('0').trim_end_matches('.').to_string()
     };
     Some(match effect? {
-        "Increase Weapon Damage" => format!("Damage + {}", n(a)),
-        "Increase Clip Capacity" => format!("Ammunition capacity + {}", n(a)),
-        "Decrease Spread" => format!("Spread - {}", n(a)),
-        "Decrease Weight" => format!("Weight - {}", n(a)),
-        "Increase Max. Condition" => format!("Maximum condition + {}", n(a)),
-        "Increase Rate of Fire" => format!("Rate of fire + {}%", n(a * 100.0)),
+        "Increase Weapon Damage" => format!("{{Damage}} + {}", n(a)),
+        "Increase Clip Capacity" => format!("{{Ammunition capacity}} + {}", n(a)),
+        "Decrease Spread" => format!("{{Spread}} - {}", n(a)),
+        "Decrease Weight" => format!("{{Weight}} - {}", n(a)),
+        "Increase Max. Condition" => format!("{{Maximum condition}} + {}", n(a)),
+        "Increase Rate of Fire" => format!("{{Rate of fire}} + {}%", n(a * 100.0)),
         "Increase Zoom" => "Zoom increased".to_string(),
-        "Split Beam" => format!("Beams + {}", n(a)),
+        "Split Beam" => format!("{{Beams}} + {}", n(a)),
         "Silence" | "Suppressor" => "Silenced".to_string(),
-        "Increase Projectile Speed" => format!("Projectile speed x {}", n(a)),
+        "Increase Projectile Speed" => format!("{{Projectile speed}} x {}", n(a)),
         "Regenerate Ammo (shots)" => "Every fourth shot is free".to_string(),
-        "Regenerate Ammo (seconds)" => format!("Recharge time + {} s", n(a)),
+        "Regenerate Ammo (seconds)" => format!("{{Recharge time}} + {} {{s}}", n(a)),
         _ => return None,
     })
 }

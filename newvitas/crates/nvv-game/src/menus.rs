@@ -28,6 +28,8 @@ const BACKING: f32 = 193.8 / 255.0;
 const HALF_W: f32 = 464.0;
 const HALF_H: f32 = 480.0;
 const HALF_GAP: f32 = 560.0;
+/// The recipe menu's right pane is taller [documented: `RM_Container_footer_h1`].
+const RECIPE_H: f32 = 515.0;
 /// The list: 15 left of its half and 60 down, 365 high; rows start 32 into it (the scroll
 /// bar's room); a row is its text's height and 20.
 const LIST_X: f32 = -15.0;
@@ -766,7 +768,8 @@ pub struct RecipeMenu<'a> {
     pub rows: &'a [Row],
     pub sel: Option<usize>,
     pub scroll: &'a Cell<f32>,
-    /// Where it is made (the category's name).
+    /// The right pane's title ("Made At:") and where it is made (the category's name).
+    pub made_word: &'a str,
     pub made_at: &'a str,
     /// The words over the skill and the ingredients.
     pub skill_word: &'a str,
@@ -797,30 +800,31 @@ pub fn draw_recipe_menu(ui: &mut Ui, art: &HudArt, m: &RecipeMenu) {
     heading_with(ui, art, v, lx, hy, m.title, "", 12.5, Some(true));
     let half = Half { title: m.title, figure: "", rows: m.rows, sel: m.sel, scroll: m.scroll };
     list(ui, v, lx, hy, &half, m.sel, 370.0);
-    heading_with(ui, art, v, rx, hy, m.made_at, "", 12.5, None);
-    for hx in [lx, rx] {
-        v.hline(ui, hx, hx + HALF_W, hy + HALF_H, col);
-        v.fade(ui, hx + LINE * 0.5, hy + HALF_H, -40.0, col);
-        v.fade(ui, hx + HALF_W - LINE * 0.5, hy + HALF_H, -40.0, col);
+    // The right pane: a short line before its title, a foot lower than the list's.
+    v.hline(ui, rx, rx + 25.0, hy, col);
+    v.fade(ui, rx + LINE * 0.5, hy, 40.0, col);
+    v.text(ui, 6, rx + 50.0, hy - 10.0, col, Align::Left, m.made_word);
+    v.text(ui, 2, rx + 60.0, hy + 50.0, col, Align::Left, m.made_at);
+    for (hx, foot) in [(lx, HALF_H), (rx, RECIPE_H)] {
+        v.hline(ui, hx, hx + HALF_W, hy + foot, col);
+        v.fade(ui, hx + LINE * 0.5, hy + foot, -40.0, col);
+        v.fade(ui, hx + HALF_W - LINE * 0.5, hy + foot, -40.0, col);
     }
-    // The chosen recipe at the right: the skill, then the ingredients one under the other.
-    let mut y = hy + 45.0;
+    // The chosen recipe: each word in the title's letters, what it names under it (beside
+    // one another a translation's longer words ran into the skill).
     if m.sel.is_some() {
-        v.text(ui, 2, rx + 20.0, y, col, Align::Left, m.skill_word);
+        v.text(ui, 6, rx + 50.0, hy + 100.0, col, Align::Left, m.skill_word);
         let (skill, met) = m.skill.clone().unwrap_or_else(|| ("--".to_string(), true));
-        v.text(ui, 2, rx + HALF_W - 20.0, y, amber(if met { 1.0 } else { DIM }), Align::Right, &skill);
-        y += 55.0;
-        v.hline(ui, rx + 20.0, rx + HALF_W - 20.0, y, amber(DIM));
-        y += 10.0;
-        v.text(ui, 2, rx + 20.0, y, col, Align::Left, m.ingredients_word);
-        y += PITCH + 5.0;
+        v.text(ui, 2, rx + 60.0, hy + 160.0, amber(if met { 1.0 } else { DIM }), Align::Left, &skill);
+        v.text(ui, 6, rx + 50.0, hy + 210.0, col, Align::Left, m.ingredients_word);
+        let mut y = hy + 270.0;
         for (text, enough) in m.ingredients {
             let c = amber(if *enough { 1.0 } else { DIM });
-            for (k, l) in crate::dialogue::wrap(ui, 2, v.k, v.l(HALF_W - 70.0), text).iter().enumerate() {
-                if y > hy + HALF_H - 45.0 {
+            for (k, l) in crate::dialogue::wrap(ui, 2, v.k, v.l(HALF_W - 80.0), text).iter().enumerate() {
+                if y > hy + RECIPE_H - PITCH {
                     break;
                 }
-                v.text(ui, 2, rx + 50.0 + if k > 0 { 20.0 } else { 0.0 }, y, c, Align::Left, l);
+                v.text(ui, 2, rx + 60.0 + if k > 0 { 20.0 } else { 0.0 }, y, c, Align::Left, l);
                 y += PITCH;
             }
         }
@@ -834,7 +838,9 @@ pub fn draw_recipe_menu(ui: &mut Ui, art: &HudArt, m: &RecipeMenu) {
         if let Some(t) = card.icon {
             ui.image(t, v.x(lx + 22.0), v.y(hy + 472.0), v.l(256.0), v.l(256.0), [0.0, 0.0, 1.0, 1.0], col);
         }
-        draw_card(ui, v, lx + 307.0, hy + 535.0, card);
+        // 565 under the right pane's top [documented: `RM_ItemData`]: 30 higher, a third row of
+        // figures stood on that pane's foot.
+        draw_card(ui, v, lx + 307.0, hy + 565.0, card);
     }
     let right = rx + HALF_W - 10.0;
     for (k, (label, pad, on)) in m.buttons.iter().enumerate() {

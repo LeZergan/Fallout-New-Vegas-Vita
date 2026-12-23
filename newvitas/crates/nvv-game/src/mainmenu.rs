@@ -765,7 +765,7 @@ impl MainMenu {
         // Small print: the status at the bottom left (`main_version`: font 3, 31 up from the
         // bottom), the buttons at the bottom right.
         if let Some(s) = &self.status {
-            ui.text(SMALL, TITLE_LEFT * k, 544.0 - 31.0 * k - 6.0, k, amber(0.6), Align::Left, s);
+            ui.text(SMALL, TITLE_LEFT * k, 544.0 - 31.0 * k - 6.0, k, amber(0.6), Align::Left, &ui.phrase(s));
         }
         // The key hints; BACK and DELETE can be tapped.
         let y = 544.0 - 31.0 * k - 6.0;

@@ -18,6 +18,31 @@ pub enum WheelResult {
     Refused(String),
 }
 
+/// The setting with a command's words, where the game has one: the English masters hold only
+/// `sCWheelUseStimPack` (the rules' own words stand), the Russian `FalloutNV_lang.esp` all.
+fn label_setting(c: Command, alt: bool) -> &'static str {
+    match (c, alt) {
+        (Command::AggressivePassive, false) => "sCWheelBeAggressive",
+        (Command::AggressivePassive, true) => "sCWheelBePassive",
+        (Command::UseStimpak, _) => "sCWheelUseStimpak",
+        (Command::StayFollow, false) => "sCWheelWaitHere",
+        (Command::StayFollow, true) => "sCWheelFollowMe",
+        (Command::Talk, _) => "sCWheelTalkTo",
+        (Command::BackUp, _) => "sCWheelBackUp",
+        (Command::NearFar, false) => "sCWheelKeepDistance",
+        (Command::NearFar, true) => "sCWheelStayClose",
+        (Command::OpenInventory, _) => "sCWheelOpenInventory",
+        (Command::RangedMelee, false) => "sCWheelUseRanged",
+        (Command::RangedMelee, true) => "sCWheelUseMelee",
+    }
+}
+
+/// "HP 94/285\nStimpak 84" with its words in braces, for the screen's own language.
+fn in_braces(lines: &str) -> String {
+    let line = |l: &str| l.rsplit_once(' ').map_or(l.to_string(), |(word, n)| format!("{{{word}}} {n}"));
+    lines.lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
 impl GameLayer {
     /// Whether activating `actor` opens its wheel (a living teammate).
     pub fn has_wheel(&self, actor: u32) -> bool {
@@ -49,7 +74,7 @@ impl GameLayer {
         let states = g.wheel_buttons(c);
         states
             .iter()
-            .map(|s| Button { label: s.label.to_string(), alt: s.alt, enabled: s.enabled, context: s.context.clone(), reason: g.wheel_unavailable_reason_for(c, s) })
+            .map(|s| Button { label: crate::gamewords::word(g, label_setting(s.command, s.alt), s.label), alt: s.alt, enabled: s.enabled, context: s.context.as_deref().map(in_braces), reason: g.wheel_unavailable_reason_for(c, s) })
             .collect()
     }
 
@@ -105,5 +130,14 @@ impl GameLayer {
         let def = view.info(&s.info)?;
         let r = *def.response_order().get(s.response)?;
         Some(g.expand_codes(&def.responses[r].text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_context_lines_words_go_in_braces() {
+        assert_eq!(super::in_braces("HP 94/285\nScrap Metal 3"), "{HP} 94/285\n{Scrap Metal} 3");
+        assert_eq!(super::in_braces("Wg 95/100"), "{Wg} 95/100");
     }
 }

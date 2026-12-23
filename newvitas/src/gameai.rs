@@ -428,6 +428,9 @@ mod marker_tests {
     }
 }
 
+/// Where the people's AI spends its time, in microseconds (`world.rs` `AI_NPC_PARTS` names the parts).
+pub static AI_NPC_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
 impl GameAi {
     /// Reads the pieces' index and the door facts (100 KiB); None without them.
     pub fn load(cooked: &Path) -> Option<GameAi> {
@@ -924,7 +927,7 @@ impl GameAi {
     fn step_ready(&mut self, g: &mut fnv_game::Game<'static>, dt: f32, mut t: u64) -> Vec<String> {
         let mut mark = |k: usize| {
             let now = crate::now_us();
-            crate::world::AI_NPC_US[k].fetch_add(now.saturating_sub(t), std::sync::atomic::Ordering::Relaxed);
+            AI_NPC_US[k].fetch_add(now.saturating_sub(t), std::sync::atomic::Ordering::Relaxed);
             t = now;
         };
         self.level_check -= dt;

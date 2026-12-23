@@ -875,7 +875,7 @@ impl PipBoy {
         match s.items[k] {
             Some(id) if s.counts[k] > 0 => Action::Item(id),
             _ => {
-                self.msg = format!("No {}", s.names[k]);
+                self.msg = format!("{{No %s|{}}}", s.names[k]);
                 Action::None
             }
         }
@@ -1659,7 +1659,7 @@ impl PipBoy {
             let (n, ns) = fitted(ui, &label, 420.0, BODY * 0.7);
             ui.text(3, 95.0, y - 1.0, ns, AMBER, Align::Left, &n);
             if !r.effect.is_empty() {
-                ui.text(3, 95.0, y + 25.0, HEAD * 0.6, DIM, Align::Left, &r.effect);
+                ui.text(3, 95.0, y + 25.0, HEAD * 0.6, DIM, Align::Left, &ui.phrase(&r.effect));
             }
             self.hits.push(([60.0, y - 4.0, 485.0, ROW_H], Hit::Row(k)));
         }
@@ -1674,7 +1674,7 @@ impl PipBoy {
                 ui.text(3, x, 380.0 + k as f32 * 28.0, 1.05, AMBER, Align::Left, l);
             }
             if !r.effect.is_empty() {
-                ui.text(3, x, 470.0, FIGURES * 1.1, AMBER, Align::Left, &r.effect);
+                ui.text(3, x, 470.0, FIGURES * 1.1, AMBER, Align::Left, &ui.phrase(&r.effect));
             }
         }
         ui.text(3, 905.0, 598.0, HEAD * 0.75, DIM, Align::Right, &format!("X) {}   O) {}", ui.own("Mod"), ui.own("Back")));
@@ -1857,8 +1857,8 @@ impl PipBoy {
             }
         } else {
             match &self.general.karma {
-                Some(k) => vec![ui.own(&k.word), k.title.clone(), format!("Karma {}", k.value)],
-                None => vec!["Karma: --".to_string()],
+                Some(k) => vec![ui.own(&k.word), k.title.clone(), format!("{} {}", ui.own("Karma"), k.value)],
+                None => vec![format!("{}: --", ui.own("Karma"))],
             }
         };
         ui.rect(x, 362.0, w - 3.0, 3.0, AMBER);
@@ -2781,7 +2781,7 @@ mod tests {
         p.status_page.counts = [2, 0, 1, 1];
         assert_eq!(p.input(Buttons { accept: true, ..Default::default() }), Action::UseStimpak, "CND's Stimpak");
         assert_eq!(p.input(Buttons { square: true, ..Default::default() }), Action::None, "no Doctor's Bag");
-        assert_eq!(p.msg, "No Doctor's Bag");
+        assert_eq!(nvv_cooked::words::phrase(&p.msg, str::to_string), "No Doctor's Bag");
         p.input(Buttons { down: true, ..Default::default() });
         assert_eq!(p.input(Buttons { accept: true, ..Default::default() }), Action::Item(3), "RAD's RadAway");
         assert_eq!(p.input(Buttons { square: true, ..Default::default() }), Action::Item(4), "RAD's Rad-X");

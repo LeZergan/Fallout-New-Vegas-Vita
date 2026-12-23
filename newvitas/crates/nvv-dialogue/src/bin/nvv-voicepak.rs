@@ -15,7 +15,9 @@
 //! (u32), length (u32).
 //!
 //! Optional voices.times holds the exact Vorbis durations in index order.
-//! Usage: nvv-voicepak [--keep-loose] <cooked dir>
+//! `--times` writes only that, for a pack made before it: without it the game opens and
+//! reads a part on the frame for every line said (6-7 ms, Vita3K 2026-12-23).
+//! Usage: nvv-voicepak [--keep-loose | --times] <cooked dir>
 
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -221,6 +223,33 @@ fn pack_voices(voice: &Path, clean_loose: bool) -> io::Result<Stats> {
     Ok(Stats { count: n, total_bytes: total, parts: part_count, idx_bytes: idx.len(), cleaned })
 }
 
+/// `voices.times` for the pack as it stands; how many lines have a length.
+fn write_times(voice: &Path) -> io::Result<(usize, usize)> {
+    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+    let (entries, parts) = parse_existing_index(voice).ok_or_else(|| bad("no pack index"))?;
+    if entries.len() > nvv_cooked::voice_times::MAX_ROWS {
+        return Err(bad("more lines than the table holds"));
+    }
+    let mut files = (0..parts).map(|p| std::fs::File::open(voice.join(format!("voices.{p:03}")))).collect::<io::Result<Vec<_>>>()?;
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|&i| (entries[i].part, entries[i].offset));
+    let mut times = vec![0u64; entries.len()];
+    for i in order {
+        let e = entries[i];
+        let mut bytes = vec![0u8; e.len as usize];
+        let f = &mut files[e.part as usize];
+        f.seek(SeekFrom::Start(e.offset as u64))?;
+        f.read_exact(&mut bytes)?;
+        times[i] = nvv_cooked::voice_times::duration(&bytes).unwrap_or_default().to_bits();
+    }
+    let idx = std::fs::read(voice.join("voices.idx"))?;
+    std::fs::write(voice.join("voices.times"), nvv_cooked::voice_times::encode(&idx, &times)?)?;
+    if nvv_cooked::voice_times::Prepared::open(voice).is_none() {
+        return Err(bad("the table does not read back"));
+    }
+    Ok((entries.len(), times.iter().filter(|&&t| t != 0).count()))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let keep_loose = args.iter().any(|a| a == "--keep-loose");
@@ -230,6 +259,16 @@ fn main() {
     };
     let t = std::time::Instant::now();
     let voice = Path::new(dir).join("voice");
+    if args.iter().any(|a| a == "--times") {
+        match write_times(&voice) {
+            Ok((n, with)) => println!("voices.times: {with} of {n} lines with a length, in {:.1} s", t.elapsed().as_secs_f32()),
+            Err(e) => {
+                eprintln!("voices.times: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     match pack_voices(&voice, !keep_loose) {
         Ok(s) => println!(
             "voices: {} files, {:.1} MiB in {} parts of up to 32 MiB, index {:.0} KiB ({} loose cleaned), in {:.1} s",
@@ -285,6 +324,11 @@ mod tests {
         assert_eq!((s2.count, s2.cleaned, s2.parts), (3, 2, 1));
         assert_eq!(read_packed(&voice, 1).as_deref(), Some(&b"voice_one"[..]));
         assert_eq!(read_packed(&voice, 2).as_deref(), Some(&b"voice_two_v2"[..]));
+        // The table alone, made anew from the pack, is the same.
+        let packed = std::fs::read(voice.join("voices.times")).unwrap();
+        std::fs::remove_file(voice.join("voices.times")).unwrap();
+        write_times(&voice).unwrap();
+        assert_eq!(std::fs::read(voice.join("voices.times")).unwrap(), packed);
         let timings = nvv_cooked::voice_times::Prepared::open(&voice).unwrap();
         assert_eq!(timings.find(3), Some((0, 21, 11, None)));
         assert_eq!(read_packed(&voice, 3).as_deref(), Some(&b"voice_three"[..]));
