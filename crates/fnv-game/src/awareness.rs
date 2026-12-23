@@ -431,6 +431,20 @@ impl Awareness {
         }
     }
 
+    /// It looked where it last knew its targets to be and found nobody: undetected long
+    /// enough by it, so it goes Lost and searches at the next settling, unless a comrade
+    /// still detects one (`shared`). The original's search takes over at that place
+    /// (CombatProcedureSearch::Update @fnv 0x009d8d40), it does not stand there until a
+    /// timer runs out. Nothing while it detects a target, or outside Combat.
+    pub fn found_nobody(&mut self, now: f64, t: &Timers) {
+        if self.state != State::Combat || self.combat_target().is_some() {
+            return;
+        }
+        for x in self.targets.values_mut() {
+            x.detected = x.detected.map(|d| d.min(now - t.lost));
+        }
+    }
+
     /// Every target that is not `measured` any more counts as hidden from `now`: the
     /// engine's round has no measurement of the pair (the actor or the target left the
     /// loaded area, or they are out of detection reach), and nothing but a measurement
@@ -1426,6 +1440,15 @@ impl Game<'_> {
         true
     }
 
+    /// `actor` found nobody where it last knew its targets to be ([`Awareness::found_nobody`]).
+    pub fn begin_search(&mut self, actor: FormId) {
+        let t = self.awareness_timers();
+        let now = self.time;
+        if let Some(a) = self.awareness.actors.get_mut(&actor) {
+            a.found_nobody(now, &t);
+        }
+    }
+
     /// After a round's pairs, before [`Game::settle_awareness`], with the old pairs
     /// forgotten (`Detections::forget_older_than`): a target whose pair is not in the table
     /// counts as hidden ([`Awareness::lose_unmeasured`]), and a Lost actor outside the
@@ -2373,6 +2396,28 @@ mod tests {
         b.observe(FOE, &det(3.0), [0.0; 3], 1.0, &t);
         assert_eq!(step(&mut b, 1.0), Some((State::Alert, State::Combat)));
         assert_eq!(b.combat_target().map(|x| x.0), Some(FOE));
+    }
+
+    #[test]
+    fn one_who_found_nobody_at_the_last_known_place_searches_at_once() {
+        let t = Timers::default();
+        let mut a = Awareness::default();
+        a.observe(FOE, &det(10.0), [10.0, 0.0, 0.0], 0.0, &t);
+        step(&mut a, 0.0);
+        a.found_nobody(0.5, &t);
+        assert_eq!(step(&mut a, 0.5), None, "it still detects its target");
+        a.observe(FOE, &det(-5.0), [20.0, 0.0, 0.0], 1.0, &t);
+        assert_eq!(step(&mut a, 1.0), None);
+        a.found_nobody(1.5, &t);
+        assert_eq!(step(&mut a, 1.5), Some((State::Combat, State::Lost)));
+        // A comrade still detects the target: it stays in the fight.
+        let mut b = Awareness::default();
+        b.observe(FOE, &det(10.0), [10.0, 0.0, 0.0], 0.0, &t);
+        step(&mut b, 0.0);
+        b.observe(FOE, &det(-5.0), [20.0, 0.0, 0.0], 1.0, &t);
+        b.shared.insert(FOE, 1.0);
+        b.found_nobody(1.5, &t);
+        assert_eq!(step(&mut b, 1.5), None);
     }
 
     #[test]
