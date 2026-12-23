@@ -1580,7 +1580,8 @@ pub fn load() -> Option<World> {
     loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, 0.2);
     let cx = GOODSPRINGS.0 as f32 * 4096.0 + 2048.0;
     let cy = GOODSPRINGS.1 as f32 * 4096.0 + 300.0;
-    // The saved game, unless L is held at boot (a new game; the save is kept until the next).
+    // The saved game. Test builds: none where L is held at boot (a player's would then lose its
+    // autosave to that new game's first one).
     let mut pad = sys::SceCtrlData::default();
     unsafe { sys::sceCtrlPeekBufferPositive(0, &mut pad, 1) };
     if pad.buttons & sys::SCE_CTRL_INTERCEPTED != 0 {
@@ -1604,7 +1605,7 @@ pub fn load() -> Option<World> {
         slots.iter().position(|s| s.dir.file_name().and_then(|f| f.to_str()) == Some(name.trim()))
     });
     crate::info!("Saves: {} on the card{}", slots.len(), resume_at.map_or(String::new(), |i| format!("; loading {} now", slots[i].meta.kind.label())));
-    let save = if pad.buttons & SCE_CTRL_LTRIGGER != 0 && resume_at.is_none() {
+    let save = if cfg!(feature = "devscript") && pad.buttons & SCE_CTRL_LTRIGGER != 0 && resume_at.is_none() {
         crate::info!("Save: L held at boot, new game");
         None
     } else {
