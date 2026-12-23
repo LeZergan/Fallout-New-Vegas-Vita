@@ -185,6 +185,17 @@ impl Leaning {
     }
 }
 
+/// Whether an object that lay at `from` and is at `at` now fell out of its place and is to be
+/// put back: under the land (`land`: its height there), or far down inside, or some way down
+/// with none of the room under it (`under`; asked only then).
+pub fn fell_out(from: Vec3, at: Vec3, land: Option<f32>, under: impl FnOnce() -> bool) -> bool {
+    let down = from.z - at.z;
+    match land {
+        Some(h) => down > 300.0 && at.z < h - 100.0,
+        None => down > 2000.0 || (down > 150.0 && !under()),
+    }
+}
+
 /// Where loose objects are grouped: an interior, or an exterior grid cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Bucket {
@@ -235,6 +246,11 @@ pub struct LooseSet {
 }
 
 impl LooseSet {
+    /// Room kept beyond the cooked objects for those the game makes in play: a list left to
+    /// grow by itself takes up to twice what it holds, and is copied whole when it does
+    /// [design].
+    const ROOM: usize = 1024;
+
     /// The loose objects among `near` within [`SOLID_NEAR`] of `feet` as boxes, at the pose
     /// `pose_of` gives (a moving one's, else its own); `skip` (the one held) is left out.
     pub fn solids_near(&self, near: &[usize], feet: Vec3, pose_of: &dyn Fn(&LooseObj) -> Mat4, skip: Option<u32>, out: &mut Vec<Solid>) {
@@ -259,6 +275,24 @@ impl LooseSet {
             let mass = if o.fixed { f32::MAX } else { o.mass };
             out.push(Solid { k, centre, axes, mass, solid });
         }
+    }
+
+    /// The objects among `near` that somebody walking with their feet at one of `walkers` may
+    /// touch, before any is looked at closely; those in motion (`moving`) always.
+    pub fn at_feet(&self, near: &[usize], walkers: &[Vec3], moving: &[u32], out: &mut Vec<usize>) {
+        out.clear();
+        if walkers.is_empty() {
+            return;
+        }
+        out.extend(near.iter().copied().filter(|&k| {
+            let Some(o) = self.objs.get(k).filter(|o| !o.fixed && !o.taken && !o.disabled) else { return false };
+            let reach = nvv_phys::RADIUS + 10.0 + o.radius() + Vec3::from(o.centre).length() * o.scale;
+            let touched = |w: &Vec3| {
+                let d = o.pos - *w;
+                d.truncate().length_squared() < reach * reach && d.z > -reach && d.z < nvv_phys::HEIGHT + reach
+            };
+            walkers.iter().any(touched) || moving.contains(&o.form_id)
+        }));
     }
 
     /// Whether somebody walking into object `k` moves it ([`nvv_ragdoll::loose::push_factor`]).
@@ -387,6 +421,7 @@ impl LooseSet {
             });
         }
         set.made_from = set.objs.len();
+        set.objs.shrink_to(set.made_from + Self::ROOM);
         let shapes = std::fs::read_to_string(dir.join("actors").join(BodyShape::FILE)).unwrap_or_default();
         let mut own: HashMap<String, Arc<BodyShape>> = shapes.lines().filter_map(BodyShape::parse).map(|(m, s)| (m, Arc::new(s))).collect();
         set.shapes = set.models.iter().enumerate().filter_map(|(i, m)| Some((i as u16, own.remove(m)?))).collect();
@@ -453,6 +488,10 @@ impl LooseSet {
         let (mass, centre, half) = like.and_then(|k| self.objs.get(k)).map_or((5.0, [0.0; 3], [24.0, 4.0, 8.0]), |o| (o.mass, o.centre, o.half));
         let k = self.objs.len();
         self.by.entry(bucket(place, pos)).or_default().push(k);
+        // (A full list would be copied whole into one twice its size.)
+        if self.objs.len() == self.objs.capacity() {
+            self.objs.reserve_exact(Self::ROOM);
+        }
         self.objs.push(LooseObj {
             form_id,
             base,
@@ -706,6 +745,30 @@ mod set_tests {
         assert_eq!(hit.map(|h| h.0), Some(k));
         // Beyond the sphere: still missed.
         assert!(set.pick_wide(&near, Vec3::new(0.0, 0.0, 20.0), Vec3::X, REACH, ACTIVATE_PICK_RADIUS, |_| true).is_none());
+    }
+
+    #[test]
+    fn a_walker_touches_what_lies_at_its_feet() {
+        let mut set = LooseSet::default();
+        let mut put = |id: u32, at: Vec3| {
+            let k = set.add(id, 1, Place::Interior(1), at, [0.0; 3], "can.nif", "can", None).unwrap();
+            set.objs[k].half = [4.0; 3];
+            k
+        };
+        let near = [put(1, Vec3::new(20.0, 0.0, 4.0)), put(2, Vec3::new(500.0, 0.0, 4.0)), put(3, Vec3::new(0.0, 20.0, 400.0)), put(4, Vec3::new(20.0, 5.0, 4.0))];
+        set.objs[near[3]].fixed = true;
+        let mut out = vec![9];
+        set.at_feet(&near, &[], &[2], &mut out);
+        assert!(out.is_empty());
+        // The one at its feet; one in motion wherever it started; none fixed, far or overhead.
+        set.at_feet(&near, &[Vec3::ZERO], &[], &mut out);
+        assert_eq!(out, [near[0]]);
+        set.at_feet(&near, &[Vec3::ZERO], &[2], &mut out);
+        assert_eq!(out, [near[0], near[1]]);
+        let mut solids = Vec::new();
+        set.solids_near(&out, Vec3::ZERO, &|o| o.pose(), None, &mut solids);
+        let (_, into) = solids[0].contact(Vec3::ZERO, &nvv_phys::SPHERES).unwrap();
+        assert!(solids.len() == 1 && into.x > 0.9);
     }
 
     #[test]

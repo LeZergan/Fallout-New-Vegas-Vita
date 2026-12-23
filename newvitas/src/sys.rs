@@ -216,7 +216,6 @@ extern "C" {
 
     // Threads and cores
     pub fn sceKernelGetThreadId() -> SceUID;
-    #[cfg(feature = "devscript")]
     pub fn sceKernelGetThreadInfo(thid: SceUID, info: *mut c_void) -> c_int;
     pub fn sceKernelChangeThreadCpuAffinityMask(thid: SceUID, mask: c_int) -> c_int;
     pub fn sceKernelGetCpuId() -> c_int;

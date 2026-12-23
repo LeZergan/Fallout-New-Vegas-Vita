@@ -42,6 +42,18 @@ pub const REST_WAY: f32 = 1.4;
 pub const REST_TURN: f32 = 0.1305;
 pub const REST_TIME: f32 = 0.4;
 pub const MAX_SECONDS: f32 = 8.0;
+const LINEAR_DAMPING: f32 = 0.05;
+const ANGULAR_DAMPING: f32 = 0.3;
+/// One that moves and in this many seconds got no farther than this many game units is slowed
+/// by so much more a second each time in a row [design]. The original's solver settles a heap on
+/// a plate; rapier's small things in one another's way tremble there without end (a corn cob on
+/// a plate in 000FE889: 20 s at 100 units a second, and every rest knocked on again by the next).
+const CALM_TIME: f32 = 0.5;
+const CALM_WAY: f32 = 3.0;
+const CALM_DAMPING: f32 = 3.0;
+/// After so many times it knocks no neighbour on; after so many it lies where it is.
+const CALM_KNOCK: u8 = 2;
+const CALM_REST: u8 = 5;
 /// Let go when the grip point stays this far from where it is wanted (caught on
 /// something), game units [NVForever grab.md §3: 90], for [`DROP_AFTER`] seconds [design:
 /// a quick swipe of the finger moves the target farther than that for a frame or two].
@@ -108,6 +120,23 @@ struct Moving {
     kept: (Vec3, Quat),
     held: bool,
     wind: bool,
+    /// Whether it was looked at for lying sunk in its floor ([`LooseWorld::seat`]).
+    seated: bool,
+    /// Where it was [`CALM_TIME`] ago, the time since, and how often in a row it had got nowhere.
+    mark: Vec3,
+    marked: f32,
+    calm: u8,
+}
+
+impl Moving {
+    /// Set going by somebody: no longer slowed for getting nowhere ([`CALM_TIME`]).
+    fn stir(&mut self, b: &mut RigidBody) {
+        if self.calm > 0 {
+            b.set_linear_damping(LINEAR_DAMPING);
+            b.set_angular_damping(ANGULAR_DAMPING);
+        }
+        (self.mark, self.marked, self.calm) = (back(b.position().translation), 0.0, 0);
+    }
 }
 
 struct Grip {
@@ -169,6 +198,9 @@ fn pieces(f: &Form, scale: f32) -> Vec<(Pose, SharedShape, f32)> {
 
 /// The loose objects in motion.
 pub struct LooseWorld {
+    /// How calm those were that came to rest while others moved on: one the rest of its heap
+    /// knocks again goes on from there. Forgotten once all lie still.
+    calmed: HashMap<u32, u8>,
     /// The most objects in motion at once.
     max: usize,
     w: PhysicsWorld,
@@ -208,7 +240,14 @@ impl LooseWorld {
         let mut w = PhysicsWorld::new();
         w.integration_parameters.dt = STEP;
         w.gravity = Vector::new(0.0, 0.0, -9.81);
-        LooseWorld { max: MAX_MOVING, w, moving: HashMap::new(), statics: HashMap::new(), built: HashMap::new(), ground: None, grip: None, acc: 0.0 }
+        // rapier's 4 solver passes with one of stabilising each are for things a metre across: of
+        // 1536 things pushed in 256 rooms 19 were pressed out through a shelf or a floor and 5 never
+        // lay still, with these 5 and 1 (nvv-game's loose_saloon.rs, 2026-12-23). What lies sunk in
+        // another comes out of it gently.
+        w.integration_parameters.num_solver_iterations = 6;
+        w.integration_parameters.num_internal_stabilization_iterations = 4;
+        w.integration_parameters.normalized_max_corrective_velocity = 0.5;
+        LooseWorld { calmed: HashMap::new(), max: MAX_MOVING, w, moving: HashMap::new(), statics: HashMap::new(), built: HashMap::new(), ground: None, grip: None, acc: 0.0 }
     }
 
     /// A world for more objects in motion at once (the gore of an exploded body).
@@ -273,7 +312,8 @@ impl LooseWorld {
             return false;
         }
         let c = t + q * (f.centre * scale);
-        let body = RigidBodyBuilder::dynamic().pose(Pose::from_parts(v(c), Rotation::from_xyzw(q.x, q.y, q.z, q.w))).linear_damping(0.05).angular_damping(0.3).ccd_enabled(true).build();
+        let calm = self.calmed.remove(&f.id).unwrap_or(0);
+        let body = RigidBodyBuilder::dynamic().pose(Pose::from_parts(v(c), Rotation::from_xyzw(q.x, q.y, q.z, q.w))).linear_damping(LINEAR_DAMPING + CALM_DAMPING * calm as f32).angular_damping(ANGULAR_DAMPING + CALM_DAMPING * calm as f32).ccd_enabled(true).build();
         let h = self.w.insert_body(body);
         // rapier counts a step as still while half the farthest point's way is under the
         // threshold (fnv-phys `PhysWorld::insert_ref`).
@@ -292,7 +332,7 @@ impl LooseWorld {
             let col = dress(f, scale, *pose, shape).mass(mass * vol / volume).collision_groups(InteractionGroups::new(Group::GROUP_1, Group::GROUP_1 | Group::GROUP_2, InteractionTestMode::And));
             self.w.insert_collider(col.build(), Some(h));
         }
-        self.moving.insert(f.id, Moving { body: h, centre: f.centre, scale, mass, layer: f.shape.as_ref().map_or(4, |s| s.1.layer), age: 0.0, still: 0.0, kept: (c, q), wind: f.radius.is_some(), held: false });
+        self.moving.insert(f.id, Moving { body: h, centre: f.centre, scale, mass, layer: f.shape.as_ref().map_or(4, |s| s.1.layer), age: 0.0, still: 0.0, kept: (c, q), wind: f.radius.is_some(), held: false, seated: false, mark: c, marked: 0.0, calm });
         true
     }
 
@@ -340,6 +380,7 @@ impl LooseWorld {
         }
         b.apply_impulse_at_point(n * impulse, p, true);
         m.age = 0.0;
+        m.stir(b);
         true
     }
 
@@ -364,6 +405,7 @@ impl LooseWorld {
             now.z = now.z.max(vel.z);
         }
         b.set_linvel(v(now), true);
+        m.stir(b);
     }
 
     /// The objects lying still that those in motion run into: these, replacing the last (one
@@ -502,6 +544,13 @@ impl LooseWorld {
         out.is_finite().then_some(out)
     }
 
+    /// How fast object `id` goes for what it knocks along: one that trembles in its place
+    /// ([`CALM_TIME`]) knocks nothing.
+    pub fn knock_speed(&self, id: u32) -> Option<f32> {
+        let m = self.moving.get(&id)?;
+        if m.calm >= CALM_KNOCK { Some(0.0) } else { self.speed(id) }
+    }
+
     /// The middle of object `id` and how far it reaches down from there, while it moves here.
     pub fn middle(&self, id: u32) -> Option<(Vec3, f32)> {
         let m = self.moving.get(&id)?;
@@ -524,6 +573,41 @@ impl LooseWorld {
         b.set_linvel(v(vel), true);
     }
 
+    /// Things put in motion that lie sunk in their floor beyond their middle (a tin or a clipboard
+    /// the makers let into it: harmless while asleep) are set on it: a floor's triangles push a
+    /// thing out by the side its middle is on, and these fell through it for good. Sunk is one
+    /// whose own reach upwards crosses the ground while nothing is under it within its own reach
+    /// downwards; or which lies just below the ground and has none at all under it.
+    fn seat(&mut self) {
+        /// How far under its lowest point its own floor may lie, game units [design].
+        const SLACK: f32 = 2.0;
+        /// How far over a thing with nothing under it its floor may be, and how far down is
+        /// looked (the ground is gathered 350 around), game units [design].
+        const BURIED: f32 = 10.0;
+        const DEEP: f32 = 340.0;
+        let Some(ground) = self.ground.as_ref().and_then(|g| self.w.colliders.get(g.0)) else { return };
+        let mut up = Vec::new();
+        for (&id, m) in self.moving.iter_mut().filter(|(_, m)| !m.seated) {
+            m.seated = true;
+            let Some(b) = self.w.bodies.get(m.body).filter(|_| !m.held) else { continue };
+            let c = b.position().translation;
+            let (low, high) = b.colliders().iter().filter_map(|c| Some(self.w.colliders.get(*c)?.compute_aabb())).fold((c.z, c.z), |r, a| (r.0.min(a.mins.z), r.1.max(a.maxs.z)));
+            let meets = |way: f32, far: f32| ground.shape().cast_ray(ground.position(), &Ray::new(c.into(), Vector::new(0.0, 0.0, way)), far, false);
+            let Some(over) = meets(1.0, high - c.z + BURIED * K) else { continue };
+            let deep = if over <= high - c.z { c.z - low + SLACK * K } else { DEEP * K };
+            if meets(-1.0, deep).is_none() {
+                up.push((id, (over + c.z - low) / K + GROUND_SHELL));
+            }
+        }
+        for (id, by) in up {
+            self.lift(id, by);
+            // (The way it is judged at rest by starts here.)
+            if let Some(m) = self.moving.get_mut(&id) {
+                m.kept.0.z += by;
+            }
+        }
+    }
+
     /// Takes object `id` out of the world (its pose is the caller's to keep).
     pub fn remove(&mut self, id: u32) {
         if self.grip.as_ref().is_some_and(|g| g.id == id) {
@@ -531,6 +615,11 @@ impl LooseWorld {
         }
         if let Some(m) = self.moving.remove(&id) {
             self.w.remove_body_with_colliders(m.body, true);
+            if self.moving.is_empty() {
+                self.calmed.clear();
+            } else if m.calm > 0 {
+                self.calmed.insert(id, m.calm);
+            }
         }
     }
 
@@ -549,6 +638,7 @@ impl LooseWorld {
             self.acc = 0.0;
             return (Vec::new(), None);
         }
+        self.seat();
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let limit = super::step_limit(dt);
         self.acc = (self.acc + dt).min(STEP * limit as f32);
@@ -597,10 +687,19 @@ impl LooseWorld {
             if m.held {
                 continue;
             }
-            let Some(b) = self.w.bodies.get(m.body) else {
+            let Some(b) = self.w.bodies.get_mut(m.body) else {
                 rested.push(*id);
                 continue;
             };
+            m.marked += dt;
+            if m.marked >= CALM_TIME && !m.wind {
+                let at = back(b.position().translation);
+                m.calm = if at.distance(m.mark) < CALM_WAY { (m.calm + 1).min(CALM_REST) } else { 0 };
+                (m.mark, m.marked) = (at, 0.0);
+                let more = CALM_DAMPING * m.calm as f32;
+                b.set_linear_damping(LINEAR_DAMPING + more);
+                b.set_angular_damping(ANGULAR_DAMPING + more);
+            }
             let at = b.position();
             let now = (back(at.translation), Quat::from_xyzw(at.rotation.x, at.rotation.y, at.rotation.z, at.rotation.w).normalize());
             if b.is_sleeping() || (now.0.distance(m.kept.0) < REST_WAY && now.1.angle_between(m.kept.1) < REST_TURN) {
@@ -608,7 +707,7 @@ impl LooseWorld {
             } else {
                 (m.still, m.kept) = (0.0, now);
             }
-            if m.still >= REST_TIME || m.age >= MAX_SECONDS {
+            if m.still >= REST_TIME || m.age >= MAX_SECONDS || (m.calm >= CALM_REST && m.marked == 0.0) {
                 rested.push(*id);
             }
         }
@@ -688,6 +787,32 @@ mod tests {
         }
         let z = w.pose(7).unwrap().w_axis.z;
         assert!((z - 20.0).abs() < 2.0, "lies on the land: {z}");
+    }
+
+    #[test]
+    fn one_let_into_its_floor_comes_out_on_top() {
+        // Its middle a unit under the floor; wholly under it; and one under a table's top, with
+        // the floor below, which stays under it.
+        for (z, half, want) in [(-1.0, 3.0, 3.0), (-8.0, 3.0, 3.0)] {
+            let mut w = LooseWorld::new();
+            w.set_ground(&floor(), Vec3::ZERO);
+            assert!(w.wake(7, Mat4::from_translation(Vec3::new(0.0, 0.0, z)), Vec3::ZERO, Vec3::splat(half), 5.0));
+            for _ in 0..40 {
+                w.step(1.0 / 30.0);
+            }
+            let at = w.pose(7).unwrap().w_axis.z;
+            assert!((at - want).abs() < 1.5, "from {z}: lies at {at}");
+        }
+        let mut w = LooseWorld::new();
+        let mut tris = floor().to_vec();
+        tris.extend(floor().into_iter().map(|t| t.map(|p| p + Vec3::Z * 30.0)));
+        w.set_ground(&tris, Vec3::ZERO);
+        assert!(w.wake(7, Mat4::from_translation(Vec3::new(0.0, 0.0, 20.0)), Vec3::ZERO, Vec3::splat(3.0), 5.0));
+        for _ in 0..40 {
+            w.step(1.0 / 30.0);
+        }
+        let at = w.pose(7).unwrap().w_axis.z;
+        assert!((at - 3.0).abs() < 1.5, "under the table: {at}");
     }
 
     #[test]

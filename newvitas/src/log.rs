@@ -243,6 +243,13 @@ pub fn after_shutdown(text: &str) {
     }
 }
 
+/// What is written so far, onto the card itself: before a notice that waits, where many switch off.
+pub fn onto_card() {
+    if let Some(f) = FILE.lock().unwrap().as_mut() {
+        let _ = f.sync_all();
+    }
+}
+
 /// Writes out everything queued and stops the writer. Call before exiting the process.
 pub fn shutdown() {
     drop(TX.lock().unwrap().take());
@@ -286,10 +293,66 @@ macro_rules! perf { ($tag:ident, $($a:tt)*) => { $crate::log::write($crate::log:
 /// into the program are written (`arm-vita-eabi-addr2line -Cfpie newvitas.elf <address>`, after
 /// taking off how far the program was moved: the address of this function is given too).
 /// Allocates nothing: the heap may be what broke.
+/// Where the program's code lies (its first segment, `readelf -l`: 29 MiB from 0x81000000 on
+/// 2026-12-23), for picking return addresses out of a stack.
+const TEXT: std::ops::Range<usize> = 0x8100_0000..0x82e0_0000;
+
+/// Where this thread's stack begins (its highest address), asked of the system once a thread;
+/// 0 when it does not say. Without a `thread_local`, whose first use may allocate: the allocator
+/// asks.
+#[cfg(feature = "devscript")]
+fn stack_top() -> usize {
+    use std::sync::atomic::AtomicUsize;
+    static SEEN: [(AtomicUsize, AtomicUsize); 64] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 64];
+    let here = 0usize;
+    // SAFETY: asks for this thread's own number and data.
+    let id = unsafe { crate::sys::sceKernelGetThreadId() } as usize;
+    let s = &SEEN[(id >> 1) % 64];
+    let top = s.1.load(Ordering::Acquire);
+    // (Two threads may share a slot: a top not just above here is another's.)
+    let at = &here as *const usize as usize;
+    if s.0.load(Ordering::Acquire) == id && top > at && top - at < 4 << 20 {
+        return top;
+    }
+    // SceKernelThreadInfo: its size first, `stack` at 0x34, `stackSize` at 0x38.
+    let mut info = [0u32; 0x7C / 4];
+    info[0] = 0x7C;
+    // SAFETY: as large as the system writes.
+    if unsafe { crate::sys::sceKernelGetThreadInfo(id as _, info.as_mut_ptr().cast()) } < 0 {
+        return 0;
+    }
+    let top = info[13] as usize + info[14] as usize;
+    s.0.store(0, Ordering::Release);
+    s.1.store(top, Ordering::Release);
+    s.0.store(id, Ordering::Release);
+    top
+}
+
+/// The code addresses found up this thread's stack (return addresses, and what older calls left
+/// there), nearest first.
+#[cfg(feature = "devscript")]
+pub fn callers(out: &mut [u32]) {
+    // From above the list itself, or it finds what it wrote. (Through a number: the compiler knows
+    // that nothing lies beyond a local, and would leave the reads out.)
+    let sp = std::hint::black_box(out.as_ptr_range().end as usize) as *const usize;
+    let words = stack_top().saturating_sub(sp as usize) / size_of::<usize>();
+    let mut n = 0;
+    for i in 0..words.min(400) {
+        // SAFETY: up the stack from here, and not past its top.
+        let w = unsafe { sp.add(i).read_volatile() };
+        if w & 1 == 1 && TEXT.contains(&w) {
+            out[n] = w as u32;
+            n += 1;
+            if n == out.len() {
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "vita")]
 #[no_mangle]
 pub extern "C" fn abort() -> ! {
-    const TEXT: std::ops::Range<usize> = 0x8100_0000..0x8228_0000;
     static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !TOLD.swap(true, Ordering::Relaxed) {
         let here = 0usize;

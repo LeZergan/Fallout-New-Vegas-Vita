@@ -730,6 +730,10 @@ pub struct World {
     /// the player walking into them does not wake them again for a while (two pushed
     /// against a wall rested and woke every 0.4 s for 30 s, device log 2026-12-02).
     loose_leaning: nvv_game::loose::Leaning,
+    /// The same for the people walking about, and where each of them was a frame ago (by
+    /// their place in the actors' list).
+    people_leaning: nvv_game::loose::Leaning,
+    people_at: std::collections::HashMap<usize, Vec3>,
     holding: Option<Held>,
     loose_finger: Option<(f32, f32)>,
     /// Where the player came into the place last (a door's marker, a script's move).
@@ -1283,6 +1287,13 @@ impl World {
             s += &format!(" | ragdolls {} moving, {} lying, step {:.1} ms (on a worker)", self.rag_stats.0, self.ragdolled.len(), self.rag_stats.1);
         }
         s
+    }
+
+    /// Shares out what the heap has over ([`crate::mem::balance`]) and lets the sound effects go
+    /// that have no room.
+    pub fn balance_memory(&self) {
+        crate::mem::balance(self.sound.fit());
+        self.sound.fit();
     }
 
     /// The decoded sound effects held, for the memory line (`main`).
@@ -2171,6 +2182,8 @@ pub fn load() -> Option<World> {
         loose_walls: Vec::new(),
         loose_pushed: std::collections::HashSet::new(),
         loose_leaning: Default::default(),
+        people_leaning: Default::default(),
+        people_at: Default::default(),
         loose_finger: None,
         entry_point: None,
         ground_marks: [None, None],
@@ -7292,7 +7305,9 @@ impl World {
                         Some((_, x, y, stop, looped)) => (entry + turn([*x, *y]), (seat_heading - (stop - looped)).rem_euclid(std::f32::consts::TAU)),
                         None => seat_frame(entry, seat_heading, marker),
                     };
-                    let clip = own.map(|o| o.0.clone());
+                    // (A crucifix has no chair's loop: whoever is on it hangs.)
+                    let hangs = || self.idles.hanging.clone().filter(|_| n.human && marker == fnv_ai::furniture::CRUCIFIX_MARKER);
+                    let clip = own.map(|o| o.0.clone()).or_else(hangs);
                     a.set_seat_clip(i, clip.as_deref());
                     let s = &mut a.states[i];
                     s.pos = at;
@@ -12781,6 +12796,8 @@ impl World {
                 .map(|(&r, a)| format!("{r} {} {:?} cell {:?} here {} the player {}", g.data.name(r), a.state, g.cell_of(r), g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c)), a.targets.contains_key(&me))).collect();
             crate::info!("Script: state: the player in combat {}, those fighting: {who:?}", g.player_in_combat());
         }
+        let inside = self.combat.overlaps();
+        crate::info!("Script: state: {} fighters inside one another: {:?}", inside.len(), inside.iter().map(|(a, b, d)| format!("{a:08X} {b:08X} {d:.0}")).collect::<Vec<_>>());
         let p = self.body.pos;
         crate::info!("Script: state: {:?} at [{:.0}, {:.0}, {:.0}], hour {:.1}, menu {:?}, talking {}, controls off {:?}", self.here(), p.x, p.y, p.z, self.hour, self.game.menu_code(), self.live.is_some(), self.controls_off);
         for q in self.game.quests().into_iter().filter(|q| !q.completed) {
@@ -14495,6 +14512,7 @@ impl World {
                 Ok(set) => {
                     crate::info!("Wind: {} dynamic bases", set.wind.bodies.len());
                     self.loose = set;
+                    self.dest_refs = None;
                     // An object that moves in place is drawn as one (`crate::gameobjects`),
                     // not as a loose object too.
                     let mut dropped = 0;
@@ -14537,7 +14555,9 @@ impl World {
         self.loose_check -= dt.max(0.0);
         if self.loose_check <= 0.0 {
             self.loose_check = 1.0;
+            let t = crate::now_us();
             self.loose_refresh(place, false);
+            self.part("loose.near", t);
         }
         let finger = self.touch_held;
         let fresh = finger.is_some() && self.loose_finger.is_none();
@@ -14581,7 +14601,11 @@ impl World {
             self.loose_blast(at, reach, force);
             self.corpse_blast(at, reach, force);
         }
+        let t_push = crate::now_us();
+        self.people_push(dt);
+        self.part("loose.people", t_push);
         if !self.loose_phys.is_empty() {
+            let t_ground = crate::now_us();
             // The ground around each of those in motion (gathered again once one wanders
             // off it). Around their average only, one far from the others had none and fell
             // through the land (device log 2026-12-02: 9,684 units down).
@@ -14601,10 +14625,13 @@ impl World {
                 }
                 self.loose_phys.set_ground_around(&tris, centres);
             }
+            self.part("loose.ground", t_ground);
+            let t_step = crate::now_us();
             self.loose_neighbours();
             let speed = self.weather_sys.as_ref().map_or(0.0, |ws|
                 self.loose.wind.speed(matches!(place, Place::Exterior(_)), ws.current, ws.previous, ws.fade));
             let (rested, dropped) = self.loose_phys.step_wind(dt, speed);
+            self.part("loose.step", t_step);
             // One whose middle went under the land from above it is set back on it: the wind
             // pressed tumbleweeds between Goodsprings' rocks through it, and they came back
             // where they had lain a while later (every run since 2026-12-02).
@@ -14626,6 +14653,13 @@ impl World {
             }
             for id in rested {
                 self.loose_rest(id);
+            }
+            // Fallen out of its place: back at once, not once it has fallen for its 8 seconds.
+            for id in self.loose_phys.ids() {
+                let (Some(k), Some(m)) = (self.loose_index(id, &self.loose_near), self.loose_phys.pose(id)) else { continue };
+                if self.loose_lost(k, m.w_axis.truncate()) {
+                    self.loose_rest(id);
+                }
             }
             // The moving ones drawn where they are.
             if let Some(a) = &self.actors {
@@ -14650,7 +14684,7 @@ impl World {
         use nvv_ragdoll::loose::MAX_MOVING;
         let held = self.holding.as_ref().map(|h| h.k);
         let phys = &self.loose_phys;
-        let (wake, mut fast) = self.loose.neighbours(&self.loose_near, held, &|id| Some((phys.pose(id)?, phys.speed(id)?)));
+        let (wake, mut fast) = self.loose.neighbours(&self.loose_near, held, &|id| Some((phys.pose(id)?, phys.knock_speed(id)?)));
         for k in wake {
             // No room: it stands fast.
             if self.loose_phys.len() >= MAX_MOVING {
@@ -14744,8 +14778,6 @@ impl World {
         crate::info!("Grab: {} {why}{}", self.loose.name(h.k), if released { "; its OnRelease ran" } else { "" });
     }
 
-    /// Loose object `id` came to rest: it stays there (NVForever keeps it, in its saves
-    /// too) and leaves the physics.
     /// The player walking into loose objects: what it touches is pushed there as the original's
     /// character does it ([`nvv_ragdoll::loose::LooseWorld::push`]). Those too heavy only
     /// stand in the way (`step_among`).
@@ -14754,7 +14786,58 @@ impl World {
         if want.length() < 10.0 || !self.game.running() {
             return;
         }
-        let feet = self.body.pos;
+        self.walk_into(solids, self.body.pos, want, true);
+    }
+
+    /// The people walking near the player push what they walk into as the player does: the
+    /// callback is every character's (bhkCharacterController::objectInteractionCallback
+    /// @fnv 0x00c6f280).
+    fn people_push(&mut self, dt: f32) {
+        /// Nobody farther off pushes anything, game units [design: seen and heard there].
+        const NEAR: f32 = 1200.0;
+        /// The most looked at in a frame, the nearest first [design].
+        const MOST: usize = 8;
+        self.people_leaning.frame(dt);
+        let Some(actors) = self.actors.as_ref().filter(|_| dt > 0.0 && self.game.running()) else { return };
+        let mut walkers: Vec<(f32, Vec3, glam::Vec2)> = Vec::new();
+        {
+            use nvv_render::actors::Clip;
+            let (place, eye) = (self.here(), self.eye);
+            let a = actors.borrow();
+            let was = std::mem::take(&mut self.people_at);
+            for &i in &self.nearby.actors {
+                let (Some(p), Some(s)) = (a.placed.get(i), a.states.get(i)) else { continue };
+                let far = s.pos.distance_squared(eye);
+                if p.place != place || s.dead || !matches!(s.clip, Clip::Walk | Clip::Run) || far > NEAR * NEAR || a.hidden.contains(&i) {
+                    continue;
+                }
+                self.people_at.insert(i, s.pos);
+                // (Set down somewhere else, not walked there: no pace of anybody's.)
+                if let Some(pace) = was.get(&i).map(|w| (s.pos - *w).truncate() / dt).filter(|v| (10.0..1000.0).contains(&v.length())) {
+                    walkers.push((far, s.pos, pace));
+                }
+            }
+        }
+        walkers.sort_by(|a, b| a.0.total_cmp(&b.0));
+        walkers.truncate(MOST);
+        let feet: Vec<Vec3> = walkers.iter().map(|w| w.1).collect();
+        let mut among = Vec::new();
+        self.loose.at_feet(&self.loose_near, &feet, &self.loose_phys.ids(), &mut among);
+        if among.is_empty() {
+            return;
+        }
+        let held = self.holding.as_ref().and_then(|h| self.loose.objs.get(h.k)).map(|o| o.form_id);
+        let mut solids = Vec::new();
+        for (_, feet, pace) in walkers {
+            let phys = &self.loose_phys;
+            self.loose.solids_near(&among, feet, &|o| phys.pose(o.form_id).unwrap_or_else(|| o.pose()), held, &mut solids);
+            self.walk_into(&solids, feet, pace, false);
+        }
+    }
+
+    /// Somebody with their feet at `feet` walking at `want` (the player, or another) pushes
+    /// those of `solids` they touch.
+    fn walk_into(&mut self, solids: &[nvv_game::loose::Solid], feet: Vec3, want: glam::Vec2, player: bool) {
         for b in solids {
             if !self.loose.gives_way(b.k) || b.gap(feet, &nvv_phys::SPHERES) > nvv_phys::RADIUS + 3.0 {
                 continue;
@@ -14766,11 +14849,17 @@ impl World {
             }
             let Some((at, into)) = b.contact(feet, &nvv_phys::SPHERES).filter(|c| want.extend(0.0).dot(c.1) > 0.0) else { continue };
             let id = self.loose.objs[b.k].form_id;
-            if !self.loose_leaning.push(id, b.centre, into, want.length()) || !self.loose_wake(b.k) {
+            // Others never stop what the player set in motion to make room for theirs.
+            if !player && !self.loose_phys.has(id) && self.loose_phys.len() >= nvv_ragdoll::loose::MAX_MOVING {
+                continue;
+            }
+            let leaning = if player { &mut self.loose_leaning } else { &mut self.people_leaning };
+            if !leaning.push(id, b.centre, into, want.length()) || !self.loose_wake(b.k) {
                 continue;
             }
             if self.loose_phys.push(id, at, into, want.extend(0.0)) && self.loose_pushed.insert(id) {
-                crate::info!("Loose: {} {} ({:.0} kg)", if b.solid { "pushed" } else { "kicked" }, self.loose.name(b.k), b.mass);
+                let who = if player { "" } else { " by somebody" };
+                crate::info!("Loose: {} {}{who} ({:.0} kg)", if b.solid { "pushed" } else { "kicked" }, self.loose.name(b.k), b.mass);
             }
         }
     }
@@ -14833,6 +14922,17 @@ impl World {
         }
     }
 
+    /// Whether loose object `k`, now at `at`, fell out of its place ([`nvv_game::loose::fell_out`]).
+    fn loose_lost(&mut self, k: usize, at: Vec3) -> bool {
+        let from = self.loose.objs[k].pos;
+        let outside = self.inside.is_none();
+        let land = if outside { self.scene.height_at(at.x, at.y) } else { None };
+        let collision = &mut self.collision;
+        nvv_game::loose::fell_out(from, at, land, || outside || !collision.triangles_in(at - Vec3::new(2.0, 2.0, 6000.0), at + Vec3::new(2.0, 2.0, 0.0)).is_empty())
+    }
+
+    /// Loose object `id` came to rest: it stays there (NVForever keeps it, in its saves
+    /// too) and leaves the physics.
     fn loose_rest(&mut self, id: u32) {
         let Some(m) = self.loose_phys.pose(id) else {
             self.loose_phys.remove(id);
@@ -14844,10 +14944,15 @@ impl World {
             // Fallen through the floor (under the land outside, far down inside): it stays
             // where it was before it moved.
             let at = m.w_axis.truncate();
-            let land = if self.inside.is_none() { self.scene.height_at(at.x, at.y) } else { None };
-            let lost = from.z - at.z > 300.0 && land.map_or(from.z - at.z > 2000.0, |h| at.z < h - 100.0);
-            if lost {
-                crate::info!("Loose: {} fell through the ground to ({:.0}, {:.0}, {:.0}); put back where it was", self.loose.name(k), at.x, at.y, at.z);
+            if self.loose_lost(k, at) {
+                // What was let go of in the air has no place of its own: to the player's feet.
+                let made = id >= 0xFF00_0000;
+                crate::info!("Loose: {} fell through the ground to ({:.0}, {:.0}, {:.0}); put back {}", self.loose.name(k), at.x, at.y, at.z, if made { "before the player" } else { "where it was" });
+                if made {
+                    self.loose.objs[k].pos = self.body.pos + Vec3::Z * 4.0;
+                    let (pos, ang) = (self.loose.objs[k].pos, self.loose.objs[k].angles());
+                    self.game.set_ref_pose(id, pos.into(), ang);
+                }
                 let back = self.loose.objs[k].pose();
                 if let (Some(a), Some(slot)) = (&self.actors, self.loose_near.iter().position(|&j| j == k)) {
                     if let Some(o) = a.borrow_mut().loose.get_mut(slot) {
@@ -15856,18 +15961,30 @@ impl World {
             }
         }
         if self.dest_refs.as_ref().map_or(true, |(n, _)| *n != self.loose.objs.len()) {
+            // One more dropped or fallen from a hand: it alone is looked at, not all 32,000 (2 ms
+            // on a PC at every drop).
             let t = crate::now_us();
+            let (from, mut list) = self.dest_refs.take().filter(|(n, _)| *n <= self.loose.objs.len()).unwrap_or_default();
+            if from == 0 {
+                self.dest_by_ref.clear();
+            }
+            let before = list.len();
             let mut known: HashMap<u32, bool> = HashMap::new();
-            let list: Vec<usize> = (0..self.loose.objs.len())
-                .filter(|&k| {
-                    let b = self.loose.objs[k].base;
-                    *known.entry(b).or_insert_with(|| self.game.base_destructible(b))
-                })
-                .collect();
-            self.dest_by_ref = list.iter().map(|&k| (self.loose.objs[k].form_id, k)).collect();
-            crate::info!("Destructibles: {} of {} loose objects can be destroyed ({} bases looked at in {} us)", list.len(), self.loose.objs.len(), known.len(), crate::now_us() - t);
+            for k in from..self.loose.objs.len() {
+                let (id, b) = (self.loose.objs[k].form_id, self.loose.objs[k].base);
+                if *known.entry(b).or_insert_with(|| self.game.base_destructible(b)) {
+                    list.push(k);
+                    self.dest_by_ref.insert(id, k);
+                }
+            }
+            if from == 0 {
+                crate::info!("Destructibles: {} of {} loose objects can be destroyed ({} bases looked at in {} us)", list.len(), self.loose.objs.len(), known.len(), crate::now_us() - t);
+            }
+            let more = from == 0 || list.len() > before;
             self.dest_refs = Some((self.loose.objs.len(), list));
-            self.sync_hulks();
+            if more {
+                self.sync_hulks();
+            }
         }
         let mut work: Vec<(usize, f32, Option<u32>, u32, bool)> = std::mem::take(&mut self.dest_hits).into_iter().map(|(k, a, by, w)| (k, a, by, w, false)).collect();
         if !self.blast_points.is_empty() {
@@ -18596,8 +18713,6 @@ impl World {
         }
     }
 
-    /// Starts the app again (`sceAppMgrLoadExec`): into save `slot` at once (`resume.txt`),
-    /// or to its main menu. A clean start is how a save is loaded during a game.
     /// Imports the original game's save at place `j` of the menu's IMPORT list on a thread of
     /// its own (`nvv_fos::import` over the game's data read), into a new manual save slot.
     fn start_import(&mut self, j: usize) {
@@ -18625,6 +18740,8 @@ impl World {
         }
     }
 
+    /// Starts the app again (`sceAppMgrLoadExec`): into save `slot` at once (`resume.txt`),
+    /// or to its main menu. A clean start is how a save is loaded during a game.
     fn relaunch(&mut self, slot: Option<&Path>) {
         self.start_again(slot, false);
     }
@@ -20173,21 +20290,32 @@ impl World {
     /// Drops `n` of item `id` from the Pip-Boy's page.
     fn drop_units(&mut self, id: u32, n: i32, lot: Option<(crate::gamebarter::Lot, bool)>) {
         let was_active = id == self.gun.def.id;
-        match self.game.drop_item(id, n, lot) {
+        let mut at = crate::now_us();
+        let dropped = self.game.drop_item(id, n, lot);
+        self.part("drop.game", at);
+        match dropped {
             Ok((msg, made)) => {
                 crate::info!("Pip-Boy: {msg}");
                 self.pipboy.msg = msg.clone();
                 self.toast = Some((msg, 1.5));
+                at = crate::now_us();
                 self.made_items(&made);
+                self.part("drop.made", at);
+                at = crate::now_us();
                 // Its drop sound [NVForever world_sounds.rs: a reference a drop creates].
                 if !self.sound.item(id, false, None, self.eye, Vec3::X) {
                     self.sound.player("menu_ok", 1, 0.6);
                 }
+                self.part("drop.sound", at);
+                at = crate::now_us();
                 if was_active && self.game.item_count(id) <= 0 {
                     self.equip_now(nvv_game::weapon::FISTS_ID);
                 }
                 self.refresh_carried();
+                self.part("drop.carried", at);
+                at = crate::now_us();
                 self.refresh_player_layers(false);
+                self.part("drop.layers", at);
                 self.mobility_in = 0.0;
             }
             Err(why) => {
@@ -21381,6 +21509,7 @@ impl World {
             actors.moved();
         }
         self.renderer.textures.prune_all_unused(&self.renderer.gl);
+        self.balance_memory();
         self.collision.set_space(match to {
             Place::Interior(c) => nvv_phys::Space::Interior(c),
             Place::Exterior(w) => nvv_phys::Space::Exterior(w),

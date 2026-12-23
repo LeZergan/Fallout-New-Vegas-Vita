@@ -74,9 +74,19 @@ pub struct Entry {
     pub len: u32,
 }
 
+/// Set by a package made for the emulator ([`read_at`]).
+pub static ONE_AT_A_TIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Reads `buf` from `at` on, leaving the file's own place alone (`sceIoPread` on the Vita): one
 /// open part serves every reader at once.
+///
+/// Except in a Vita3K up to 0.2.1-4207, whose `sceIoPread` sets the file's one place, reads and sets
+/// it back with no lock around the three: two readers got each other's bytes, which `keep` then
+/// kept (a cell read over and over behind a loading picture for 27 s, run92; and 10 and 25 s in
+/// run80 and run76). A package for it reads one at a time ([`ONE_AT_A_TIME`]).
 fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    let _alone = ONE_AT_A_TIME.load(Ordering::Relaxed).then(|| ALONE.lock().unwrap_or_else(|p| p.into_inner()));
     #[cfg(unix)]
     return std::os::unix::fs::FileExt::read_exact_at(file, buf, at);
     #[cfg(windows)]

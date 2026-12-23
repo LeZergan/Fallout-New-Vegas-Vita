@@ -3,6 +3,7 @@
 use crate::config::{self, MIB};
 use crate::sys;
 use core::ffi::c_void;
+use std::alloc::GlobalAlloc as _;
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug)]
@@ -169,11 +170,15 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
 pub static KEEP_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Gives what the heap has over ([`config::HEAP_RESERVE`]) to the files kept in memory
-/// (`nvv_cooked::keep`), or takes it back. Every few seconds: the count walks the free chunks.
-pub fn balance() {
+/// (`nvv_cooked::keep`), or takes it back; the decoded sound effects (`sounds`: the bytes of those
+/// that may go) are held within what is left over too, never under [`config::SOUNDS_LEAST`]: 18 MiB
+/// of them stayed while the heap ran out at Gomorrah's door (run92, 2026-12-23). Every few seconds
+/// and at every door: the count walks the free chunks.
+pub fn balance(sounds: usize) {
     use nvv_cooked::keep;
     let used = unsafe { sys::mallinfo() }.uordblks;
     let free = (config::NEWLIB_HEAP as usize).saturating_sub(used);
+    nvv_game::sound::set_room((free + keep::held() + sounds).saturating_sub(config::HEAP_RESERVE).max(config::SOUNDS_LEAST));
     let budget = (keep::budget() + free).saturating_sub(config::HEAP_RESERVE).min(config::KEEP_MOST);
     #[cfg(feature = "devscript")]
     let budget = if KEEP_OFF.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { budget };
@@ -203,7 +208,6 @@ pub struct Guarded;
 
 impl Guarded {
     unsafe fn system(&self, l: std::alloc::Layout) -> *mut u8 {
-        use std::alloc::GlobalAlloc as _;
         let mut p = unsafe { std::alloc::System.alloc(l) };
         if p.is_null() && nvv_cooked::keep::release() > 0 {
             p = unsafe { std::alloc::System.alloc(l) };
@@ -215,8 +219,9 @@ impl Guarded {
     }
 }
 
-unsafe impl std::alloc::GlobalAlloc for Guarded {
-    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+impl Guarded {
+    // (The names end in _ beside the trait's, which count the blocks in the test builds.)
+    unsafe fn alloc_(&self, l: std::alloc::Layout) -> *mut u8 {
         let q = crate::snap_pool::take(l);
         if !q.is_null() {
             return q;
@@ -231,9 +236,9 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         }
         unsafe { self.system(l) }
     }
-    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+    unsafe fn alloc_zeroed_(&self, l: std::alloc::Layout) -> *mut u8 {
         if crate::small_cache::class_of(l).is_some() {
-            let q = unsafe { self.alloc(l) };
+            let q = unsafe { self.alloc_(l) };
             if !q.is_null() {
                 unsafe { q.write_bytes(0, l.size()) };
             }
@@ -248,7 +253,7 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         }
         p
     }
-    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+    unsafe fn dealloc_(&self, p: *mut u8, l: std::alloc::Layout) {
         if crate::snap_pool::holds(p) {
             return crate::snap_pool::give(p, l);
         }
@@ -260,14 +265,14 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         }
         unsafe { std::alloc::System.dealloc(p, l) }
     }
-    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+    unsafe fn realloc_(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
         // SAFETY: the caller guarantees n and the old alignment form a valid layout.
         let new_l = unsafe { std::alloc::Layout::from_size_align_unchecked(n, l.align()) };
         if crate::snap_pool::holds(p) {
             if crate::snap_pool::fits(l, n) {
                 return p;
             }
-            let q = unsafe { self.alloc(new_l) };
+            let q = unsafe { self.alloc_(new_l) };
             if !q.is_null() {
                 unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(n)) };
                 crate::snap_pool::give(p, l);
@@ -280,10 +285,10 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         }
         if old_class.is_some() || new_class.is_some() {
             // Into, out of, or between classes: a fresh block and a copy.
-            let q = unsafe { self.alloc(new_l) };
+            let q = unsafe { self.alloc_(new_l) };
             if !q.is_null() {
                 unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(n)) };
-                unsafe { self.dealloc(p, l) };
+                unsafe { self.dealloc_(p, l) };
             }
             return q;
         }
@@ -294,6 +299,34 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
         if q.is_null() {
             crate::log::out_of_memory(n);
         }
+        q
+    }
+}
+
+unsafe impl std::alloc::GlobalAlloc for Guarded {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { self.alloc_(l) };
+        #[cfg(feature = "devscript")]
+        crate::memwho::made(p, l.size());
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { self.alloc_zeroed_(l) };
+        #[cfg(feature = "devscript")]
+        crate::memwho::made(p, l.size());
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        #[cfg(feature = "devscript")]
+        crate::memwho::gone(p, l.size());
+        unsafe { self.dealloc_(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        #[cfg(feature = "devscript")]
+        crate::memwho::gone(p, l.size());
+        let q = unsafe { self.realloc_(p, l, n) };
+        #[cfg(feature = "devscript")]
+        crate::memwho::made(if q.is_null() { p } else { q }, if q.is_null() { l.size() } else { n });
         q
     }
 }

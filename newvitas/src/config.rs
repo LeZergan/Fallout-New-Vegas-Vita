@@ -117,6 +117,8 @@ pub const LOD_UPLOAD_BUDGET_MS: f32 = 2.0;
 /// grows by as much again.
 pub const KEEP_MOST: usize = 32 * MIB as usize;
 pub const HEAP_RESERVE: usize = 56 * MIB as usize;
+/// The decoded sound effects held even where the heap is short.
+pub const SOUNDS_LEAST: usize = 4 * MIB as usize;
 /// Main-thread time per frame for uploads while a loading screen is up: the rest of the frame
 /// only draws that.
 pub const LOADING_UPLOAD_BUDGET_MS: f32 = 22.0;

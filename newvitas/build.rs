@@ -16,6 +16,7 @@ fn main() {
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     println!("cargo:rustc-env=NVV_BUILD={y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rest / 3600, rest % 3600 / 60);
     println!("cargo:rerun-if-changed=src");
+    println!("cargo:rustc-check-cfg=cfg(for_emulator)");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("vita") {
         return; // host builds (cargo check/test on the PC) link nothing of the Vita
     }
@@ -23,6 +24,10 @@ fn main() {
     // Our own vitaGL before the SDK's (tools/build_vitagl.sh).
     println!("cargo:rerun-if-env-changed=NVV_VITAGL");
     if let Ok(own) = std::env::var("NVV_VITAGL") {
+        // The emulator's own vitaGL: a package for the emulator.
+        if own.ends_with("vita3k") {
+            println!("cargo:rustc-cfg=for_emulator");
+        }
         println!("cargo:rerun-if-changed={own}/libvitaGL.a");
         println!("cargo:rustc-link-search=native={own}");
     }

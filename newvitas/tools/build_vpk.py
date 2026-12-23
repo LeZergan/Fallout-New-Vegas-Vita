@@ -47,6 +47,14 @@ def main() -> int:
         env["NVV_VITAGL"] = pathlib.Path(a.vitagl).resolve().as_posix()
     if a.thin:
         env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "16"
+    if not a.features:
+        # A program to give away does not name the builder's folders (file names in its messages).
+        # (Its own flags: such a build compiles everything anew beside the test builds.)
+        named = [(pathlib.Path.home(), "home"), (here.parent, "newvitas-src")]
+        before = env.pop("CARGO_ENCODED_RUSTFLAGS", "").split("\x1f") if "CARGO_ENCODED_RUSTFLAGS" in env else env.pop("RUSTFLAGS", "").split()
+        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([*filter(None, before), *(f"--remap-path-prefix={p}={n}" for p, n in named)])
+        for flags in ("TARGET_CFLAGS", "TARGET_CXXFLAGS"):
+            env[flags] = " ".join([env.get(flags, ""), *(f"-ffile-prefix-map={q}={n}" for p, n in named for q in (str(p), p.as_posix()) if " " not in q)]).strip()
     env.setdefault("TARGET_CC", "arm-vita-eabi-gcc")
     env.setdefault("TARGET_CXX", "arm-vita-eabi-g++")
 

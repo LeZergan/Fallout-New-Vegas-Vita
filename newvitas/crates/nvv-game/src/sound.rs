@@ -38,6 +38,14 @@ enum VoiceState {
 /// 20 MiB since 2026-12-23: with 8 a session of 27 minutes decoded 2,074 effects again (500 MiB),
 /// on the workers, beside the frame; the game data's pool gave the heap 24 back.
 pub const SOUND_CACHE_BYTES: usize = 20 << 20;
+/// What of them may go is held within this now: less where the heap is short ([`set_room`]).
+static ROOM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(SOUND_CACHE_BYTES);
+
+/// The most the decoded effects may hold from now on (at most [`SOUND_CACHE_BYTES`]); what is
+/// over goes with [`GameSound::fit`] or the next effect decoded.
+pub fn set_room(bytes: usize) {
+    ROOM.store(bytes.min(SOUND_CACHE_BYTES), std::sync::atomic::Ordering::Relaxed);
+}
 
 /// An effect decoded (None: being decoded, or missing), when it was last wanted, and whether
 /// it was asked for with others at once (the player's own sounds: kept).
@@ -101,7 +109,7 @@ impl SoundCache {
     /// Drops the effects wanted longest ago until the budget holds; never `keep`, one asked
     /// to be kept, one being decoded, or one the mixer still holds.
     fn trim(&mut self, keep: &str) {
-        while self.bytes > SOUND_CACHE_BYTES {
+        while self.bytes > ROOM.load(std::sync::atomic::Ordering::Relaxed) {
             let oldest = self
                 .map
                 .iter()
@@ -531,6 +539,14 @@ impl GameSound {
         }
     }
 
+    /// Lets go of the decoded effects over the room there is ([`set_room`]), those wanted longest
+    /// ago first. The bytes of those that may go and stay.
+    pub fn fit(&self) -> usize {
+        let mut c = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        c.trim("");
+        c.held()
+    }
+
     /// The decoded effects held (those that may go, and all), and how many went, for the log.
     pub fn cache_report(&self) -> String {
         let c = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -540,7 +556,7 @@ impl GameSound {
             c.map.len(),
             all as f32 / 1048576.0,
             c.held() as f32 / 1048576.0,
-            SOUND_CACHE_BYTES as f32 / 1048576.0,
+            ROOM.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1048576.0,
             c.dropped,
             c.dropped_bytes as f32 / 1048576.0
         )

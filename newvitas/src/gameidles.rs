@@ -97,6 +97,8 @@ pub struct IdleDriver {
     /// The crucifixes (furniture whose Editor ID names one) and the hanging loop played on
     /// them (`DynamicIdle_NVCrucifiedIdle`), read once.
     cross: Option<(HashSet<FormId>, Option<FormId>)>,
+    /// The clip of that loop: the pose of whoever is seated on a crucifix.
+    pub hanging: Option<String>,
     /// The crucifix bases being found on a worker ([`crosses`]).
     cross_ahead: Option<std::sync::Arc<std::sync::Mutex<Option<(HashSet<FormId>, Option<FormId>)>>>>,
     /// The idle the player's own activation plays (`activation`).
@@ -159,6 +161,7 @@ impl IdleDriver {
             fidgets: 0,
             collection_idles: 0,
             cross: None,
+            hanging: None,
             cross_ahead: None,
             player_run: None,
             stim_in: 0.0,
@@ -378,6 +381,8 @@ impl IdleDriver {
             let done = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
             match done {
                 Some(c) => {
+                    self.hanging = c.1.and_then(|h| g.idle_animation_path(h)).and_then(|p| self.clips.by_path.get(&normalize(p))).map(|c| c.clip.clone());
+                    crate::info!("Idles: {} crucifix bases, hanging clip {:?}", c.0.len(), self.hanging);
                     self.cross = Some(c);
                     self.cross_ahead = None;
                 }
@@ -415,7 +420,8 @@ impl IdleDriver {
             // (Or its package's idles are the crucified's own.)
             let cross_idles = || g.package_idles(id).is_some_and(|(_, c)| c.idles.iter().any(|&x| g.idle_animation_path(x).is_some_and(|p| p.to_ascii_lowercase().contains("nvcrucif"))));
             let on_cross = hang.is_some() && (on_furniture_cross || cross_idles());
-            if on_cross && !busy {
+            // (Seated on it, the loop is its seat's own pose: `hanging`.)
+            if on_cross && !busy && !(seated && self.hanging.is_some()) {
                 if let Some(h) = hang {
                     // The package's next idle, when one is due, goes first (below).
                     let due = self.collections.get(&id).is_some_and(|c| c.3 <= 0.0 && c.2.is_some_and(|(_, w)| w <= dt));
@@ -594,10 +600,15 @@ impl IdleDriver {
     }
 }
 
+/// The idle that holds an actor on a crucifix while GetSitting is 3 (IDLE 00151B81; its file is
+/// `DynamicIdle_NVCrucifiedIdle.kf`, by which it was looked for in vain until 2026-12-23: the
+/// crucified of Nipton sat on the air beside their crosses).
+const HANGING: &str = "NVCrucifixDynamicIdle";
+
 /// The bases whose editor ID names a crucifix, and the crucified's hanging loop (any thread).
 fn crosses(data: &fnv_game::GameData) -> (HashSet<FormId>, Option<FormId>) {
     let bases = data.edids.iter().filter(|(k, _)| k.contains("crucifix")).map(|(_, v)| *v).collect();
-    (bases, data.by_edid("DynamicIdle_NVCrucifiedIdle"))
+    (bases, data.by_edid(HANGING))
 }
 
 /// Whether a conversation's line (or a turn to listen) may start a talking gesture on an

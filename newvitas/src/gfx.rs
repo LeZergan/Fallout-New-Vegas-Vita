@@ -7,7 +7,6 @@
 
 use crate::config::{self, MIB};
 use crate::{cpu, mem, sys};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// The size the frame is drawn at (width << 16 | height), set by [`init`].
@@ -47,6 +46,7 @@ fn start_shader_compiler() {
 
 /// Shows a picture of 960 x 544 bits (`tools/notice_shaders.py`) until CROSS: needs no shader.
 fn notice(bits: &[u8]) {
+    crate::log::onto_card();
     // 960 x 544 x 4 bytes out of vitaGL's video memory (it has taken all there is), placed at
     // a step of 256 KiB as memory blocks for the display are.
     const STEP: usize = 256 * 1024;

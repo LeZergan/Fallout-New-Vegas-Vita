@@ -72,6 +72,8 @@ mod jobs;
 #[macro_use]
 mod log;
 mod mem;
+#[cfg(feature = "devscript")]
+mod memwho;
 mod small_cache;
 #[cfg(target_os = "vita")]
 mod storage;
@@ -192,6 +194,11 @@ fn begin_again(old: world::World) -> Option<world::World> {
 fn main() {
     log::init(config::DATA_DIR, config::LOG_FILE);
     info!("New Vitas {}, target {} FPS", env!("CARGO_PKG_VERSION"), config::TARGET_FPS);
+    #[cfg(for_emulator)]
+    {
+        nvv_cooked::texpak::ONE_AT_A_TIME.store(true, std::sync::atomic::Ordering::Relaxed);
+        info!("A package for the emulator: files are read one at a time");
+    }
     // Why a run ends, kept: a panic's message and place (with its thread) in the log.
     std::panic::set_hook(Box::new(|p| {
         let at = p.location().map_or(String::new(), |l| format!(" at {}:{}", l.file(), l.line()));
@@ -485,8 +492,8 @@ fn main() {
             stats.flush();
             spikes_named = 0;
         }
-        if frame % 90 == 45 && world.is_some() {
-            mem::balance();
+        if let (45, Some(w)) = (frame % 90, &world) {
+            w.balance_memory();
         }
         if frame % 32 == 0 {
             cpu::keep_awake();

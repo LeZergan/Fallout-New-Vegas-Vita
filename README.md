@@ -28,7 +28,7 @@ Fitting *New Vegas* onto a 2011 handheld takes some heavy lifting. On PC, a tool
 - **Memory:** uses Vita extra-RAM mode (`DMR.skprx`, up to ~`381 MiB` main RAM) alongside a strict `38 MiB` LRU VRAM texture cache so the Mojave, NPCs, audio, and `game.snap` quest state all fit together without crashing on cell transitions.
 - **Clocks:** the game sets the highest clocks an app may set itself (CPU `444`, bus `222`, GPU `222`, crossbar `166 MHz`); the system puts its own back when the game closes. No overclocking plugin is needed. An empty file `ux0:data/newvitas/stock-clocks.txt` keeps the system's clocks. `CapUnlocker.skprx`, which opens the 4th core for background streaming and audio, is strongly recommended.
 
-## Getting started
+## Install
 
 ### 1. Prepare your PS Vita
 - HENkaku / Enso with **Enable Unsafe Homebrew** turned on in HENkaku Settings.

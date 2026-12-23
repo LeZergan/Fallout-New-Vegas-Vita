@@ -432,8 +432,19 @@ impl Script {
             }
             "keep" => {
                 crate::mem::KEEP_OFF.store(words.get(1).is_some_and(|w| w == "off"), std::sync::atomic::Ordering::Relaxed);
-                crate::mem::balance();
+                if let Some(w) = world.as_ref() {
+                    w.balance_memory();
+                }
                 crate::mem::report_kept();
+                true
+            }
+            // Who holds the memory now (`crate::memwho`): `who <name>`.
+            "who" => {
+                let path = format!("{}/who-{}.txt", crate::config::DATA_DIR, words.get(1).map_or("now", |w| w.as_str()));
+                match crate::memwho::write(&path) {
+                    Ok(()) => crate::info!("Script: memory written to {path}"),
+                    Err(e) => crate::error!("Script: {path}: {e}"),
+                }
                 true
             }
             "pace" => {
