@@ -136,8 +136,16 @@ impl Spot {
         }
     }
 
+    /// Whether the bet wins on `pocket`. The menu takes the outside bets by arithmetic, so the
+    /// zeros win some of them: 0 is even, red and in the third column, 00 (37) odd, black and
+    /// in the first [fnv_decomp: RouletteMenu::DoIdle 0x007bd2a0].
     pub fn covers(&self, pocket: u8) -> bool {
         self.numbers.contains(&pocket)
+            || match pocket {
+                0 => matches!(self.kind, Kind::Even | Kind::Red | Kind::Column(3)),
+                DOUBLE_ZERO => matches!(self.kind, Kind::Odd | Kind::Black | Kind::Column(1)),
+                _ => false,
+            }
     }
 
     /// The bet's name for the menu's "Bet:" line: the kind, then the numbers of an inside
@@ -343,6 +351,9 @@ pub fn spin(rng: &mut ChaCha8Rng) -> u8 {
     (rng.next_u32() % POCKETS as u32) as u8
 }
 
+/// The bets the table holds [fnv_decomp: RouletteMenu::SetBet 0x007bed70].
+pub const MAX_BETS: usize = 10;
+
 /// Why a bet was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -350,8 +361,10 @@ pub enum Refusal {
     NoSpot,
     /// More than the player's chips on the table.
     Chips,
-    /// Over the table's maximum on one spot.
+    /// Over the table's maximum, or more than [`MAX_BETS`] bets.
     Limit,
+    /// The spot has its bet.
+    Taken,
     /// No bet there to take back.
     NoBet,
     /// No bets on the table to spin for.
@@ -392,45 +405,43 @@ impl Table {
         self.bets.iter().find(|(s, _)| s.point.eq_ignore_ascii_case(point)).map_or(0, |(_, a)| *a)
     }
 
-    /// The bet the next chips would make: between the minimum and the maximum.
-    pub fn clamp_bet(&self, bet: u32) -> u32 {
-        bet.clamp(self.min_bet, self.max_bet)
+    /// The bet the next chips would make with `chips` carried: at least the minimum, and what
+    /// is on the table with it no more than the maximum and the chips; 0 when there is no room
+    /// for one [fnv_decomp: RouletteMenu::DoClick 0x007bc870, SetBet 0x007bed70].
+    pub fn clamp_bet(&self, bet: u32, chips: u32) -> u32 {
+        if self.bets.len() >= MAX_BETS {
+            return 0;
+        }
+        bet.max(self.min_bet).min(self.max_bet.min(chips).saturating_sub(self.total()))
     }
 
-    /// The bet one step up or down: by 1 under 10, 5 under 50, 25 from there (as
-    /// blackjack's, blackjack.md §5) [design].
-    pub fn step_bet(&self, bet: u32, up: bool) -> u32 {
-        let step = |b: u32| if b < 10 { 1 } else if b < 50 { 5 } else { 25 };
-        let next = if up { bet + step(bet) } else { bet.saturating_sub(step(bet.saturating_sub(1))) };
-        self.clamp_bet(next)
+    /// The bet one step up or down ([`crate::casino::bet_step`]).
+    pub fn step_bet(&self, bet: u32, up: bool, chips: u32) -> u32 {
+        self.clamp_bet(crate::casino::bet_step(bet, up, 500, u32::MAX), chips)
     }
 
-    /// Whether `amount` more can go on `point` with `chips` carried: the spot's stake no
-    /// more than the table's maximum, the table's no more than the chips [hypothesis].
+    /// Whether `amount` can go on `point` with `chips` carried: one bet to a spot, ten on the
+    /// table, together no more than the table's maximum and the chips [fnv_decomp:
+    /// RouletteMenu::SetBet 0x007bed70, DoClick 0x007bc870].
     pub fn can_place(&self, point: &str, amount: u32, chips: u32) -> Result<Spot, Refusal> {
         let s = spot(point).ok_or(Refusal::NoSpot)?;
+        if self.on(point) > 0 {
+            return Err(Refusal::Taken);
+        }
         if amount == 0 || self.total() + amount > chips {
             return Err(Refusal::Chips);
         }
-        if self.on(point) + amount > self.max_bet {
+        if self.bets.len() >= MAX_BETS || self.total() + amount > self.max_bet {
             return Err(Refusal::Limit);
         }
         Ok(s)
     }
 
-    /// Put `amount` on `point`: the spot's stake after.
+    /// Put `amount` on `point`: the spot's stake.
     pub fn place(&mut self, point: &str, amount: u32, chips: u32) -> Result<u32, Refusal> {
         let s = self.can_place(point, amount, chips)?;
-        match self.bets.iter_mut().find(|(b, _)| b.point == s.point) {
-            Some((_, a)) => {
-                *a += amount;
-                Ok(*a)
-            }
-            None => {
-                self.bets.push((s, amount));
-                Ok(amount)
-            }
-        }
+        self.bets.push((s, amount));
+        Ok(amount)
     }
 
     /// Take the bet on `point` back: its stake.
@@ -462,8 +473,8 @@ pub struct RouletteRequest {
     pub casino: FormId,
     pub min_bet: u32,
     pub max_bet: u32,
-    /// 0: the casino's own.
-    pub max_winnings: u32,
+    /// What the player must have won at the casino before, 0: nothing.
+    pub min_winnings: u32,
     /// The reference whose script asked (the table activated), if any.
     pub table: Option<FormId>,
 }
@@ -554,14 +565,24 @@ mod tests {
     fn bets_are_placed_limited_and_paid() {
         let mut t = Table::new(1, 200);
         assert_eq!(t.place("D12", 10, 50), Ok(10));
-        assert_eq!(t.place("D12", 5, 50), Ok(15));
+        assert_eq!(t.place("D12", 5, 50), Err(Refusal::Taken));
+        assert_eq!(t.remove("D12"), Ok(10));
+        assert_eq!(t.place("D12", 15, 50), Ok(15));
         assert_eq!(t.place("S08", 40, 50), Err(Refusal::Chips));
         assert_eq!(t.place("S08", 35, 50), Ok(35));
         assert_eq!(t.total(), 50);
         assert_eq!(t.place("Z1", 1, 500), Err(Refusal::NoSpot));
         let mut big = Table::new(1, 200);
         assert_eq!(big.place("S08", 150, 1000), Ok(150));
-        assert_eq!(big.place("S08", 100, 1000), Err(Refusal::Limit));
+        assert_eq!(big.place("S09", 100, 1000), Err(Refusal::Limit), "the maximum is the whole table's");
+        assert_eq!(big.clamp_bet(100, 1000), 50);
+        assert_eq!(big.clamp_bet(100, 170), 20);
+        let mut many = Table::new(1, 200);
+        for c in 1..=MAX_BETS {
+            assert_eq!(many.place(&format!("B{c:02}"), 1, 100), Ok(1));
+        }
+        assert_eq!(many.place("D12", 1, 100), Err(Refusal::Limit));
+        assert_eq!(many.clamp_bet(5, 100), 0);
         // 17 is black: the straight-up wins 35 to 1, red loses.
         let (paid, net) = t.settle(17);
         assert_eq!(paid[0], Paid { point: "D12".into(), stake: 15, back: 15 * 36 });
@@ -570,24 +591,28 @@ mod tests {
         assert!(t.bets.is_empty());
         assert_eq!(t.spins, 1);
         assert_eq!(t.remove("D12"), Err(Refusal::NoBet));
-        // The zeros lose every outside bet.
+        // The zeros lose most outside bets, but win the menu's arithmetic.
         let mut z = Table::new(1, 200);
         z.place("S05", 10, 100).unwrap();
         z.place("S12", 10, 100).unwrap();
         assert_eq!(z.settle(DOUBLE_ZERO).1, -20);
+        let wins = |p: u8| (4..=15).map(|n| format!("S{n:02}")).filter(|s| spot(s).unwrap().covers(p)).collect::<Vec<_>>();
+        assert_eq!(wins(0), ["S06", "S08", "S15"]);
+        assert_eq!(wins(DOUBLE_ZERO), ["S09", "S11", "S13"]);
     }
 
     #[test]
     fn bet_steps() {
         let t = Table::new(1, 200);
-        assert_eq!(t.step_bet(1, true), 2);
-        assert_eq!(t.step_bet(9, true), 10);
-        assert_eq!(t.step_bet(10, true), 15);
-        assert_eq!(t.step_bet(10, false), 9);
-        assert_eq!(t.step_bet(50, true), 75);
-        assert_eq!(t.step_bet(50, false), 45);
-        assert_eq!(t.step_bet(200, true), 200);
-        assert_eq!(t.step_bet(1, false), 1);
+        assert_eq!(t.step_bet(1, true, 1000), 2);
+        assert_eq!(t.step_bet(9, true, 1000), 10);
+        assert_eq!(t.step_bet(10, true, 1000), 15);
+        assert_eq!(t.step_bet(10, false, 1000), 9);
+        assert_eq!(t.step_bet(50, true, 1000), 60);
+        assert_eq!(t.step_bet(50, false, 1000), 40);
+        assert_eq!(t.step_bet(200, true, 1000), 200);
+        assert_eq!(t.step_bet(1, false, 1000), 1);
+        assert_eq!(t.step_bet(30, true, 32), 32);
     }
 
     #[test]

@@ -505,11 +505,12 @@ pub fn show_repair_menu(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Str
     open(g, crate::repair::REPAIR_SERVICES_MENU)
 }
 
-/// `ShowBlackJackMenuParams casino [minBet] [maxBet] [maxWinnings]`: the blackjack menu
+/// `ShowBlackJackMenuParams casino [minBet] [maxBet] [minWinnings]`: the blackjack menu
 /// at a casino's table (`Game::blackjack_requests`; the engine checks the chips and the
 /// ban and opens it) [documented: GECK wiki ShowBlackJackMenuParams; docs/spec-notes/
 /// blackjack.md §1]. Left out, the bets run from 1 to 200 (every table's script passes
-/// those [observed]); a max winnings of 0 is the casino's own [hypothesis].
+/// those [observed]). The original opens the menu without the last one [fnv_decomp:
+/// BlackJackMenu::Create 0x00733630].
 /// The No Casino Bet Limit tweak's limit: more than any purse holds [design: docs/design/tweaks.md].
 pub const NO_BET_LIMIT: u32 = 1_000_000;
 
@@ -522,16 +523,16 @@ pub fn show_blackjack_menu(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
     let max_bet = (a.num_or(2, 200.0).max(0.0) as u32).max(min_bet);
     // The player's tweak lifts the table's limit [design: docs/design/tweaks.md].
     let max_bet = if g.tweaks.no_max_casino_bet { NO_BET_LIMIT } else { max_bet };
-    let max_winnings = a.num_or(3, 0.0).max(0.0) as u32;
-    g.blackjack_requests.push(crate::blackjack::BlackjackRequest { casino, min_bet, max_bet, max_winnings, table: ctx.self_ref });
+    g.blackjack_requests.push(crate::blackjack::BlackjackRequest { casino, min_bet, max_bet, table: ctx.self_ref });
     none()
 }
 
-/// `ShowRouletteMenuParams casino [minBet] [maxBet] [maxWinnings]`: the roulette menu at
+/// `ShowRouletteMenuParams casino [minBet] [maxBet] [minWinnings]`: the roulette menu at
 /// a casino's table (`Game::roulette_requests`; the engine checks the chips and the ban and
 /// opens it) [documented: GECK wiki ShowRouletteMenuParams; docs/spec-notes/roulette.md
 /// §1]. Left out, the bets run from 1 to 200 (every table's script passes those
-/// [observed]); a max winnings of 0 is the casino's own [hypothesis].
+/// [observed]); the menu does not open for one who has won less than `minWinnings`
+/// [fnv_decomp: RouletteMenu::Create 0x007bbe20].
 pub fn show_roulette_menu(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let casino = a.form(0)?;
     if !g.data.casinos.contains_key(&casino) {
@@ -540,12 +541,12 @@ pub fn show_roulette_menu(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     let min_bet = a.num_or(1, 1.0).max(1.0) as u32;
     let max_bet = (a.num_or(2, 200.0).max(0.0) as u32).max(min_bet);
     let max_bet = if g.tweaks.no_max_casino_bet { NO_BET_LIMIT } else { max_bet };
-    let max_winnings = a.num_or(3, 0.0).max(0.0) as u32;
-    g.roulette_requests.push(crate::roulette::RouletteRequest { casino, min_bet, max_bet, max_winnings, table: ctx.self_ref });
+    let min_winnings = a.num_or(3, 0.0).max(0.0) as u32;
+    g.roulette_requests.push(crate::roulette::RouletteRequest { casino, min_bet, max_bet, min_winnings, table: ctx.self_ref });
     none()
 }
 
-/// `ShowSlotMachineMenuParams casino [minBet] [maxBet] [maxWinnings]`: the slot machine
+/// `ShowSlotMachineMenuParams casino [minBet] [maxBet] [minWinnings]`: the slot machine
 /// menu for a casino (`Game::slots_requests`; the engine opens it when the player carries
 /// the casino's chips and is not banned there) [documented: GECK wiki
 /// ShowSlotMachineMenuParams; docs/spec-notes/slots.md §1]. Left out, the bets are 1 to 75
@@ -558,8 +559,8 @@ pub fn show_slot_machine_menu(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value
     let min_bet = a.num_or(1, 1.0).max(1.0) as u32;
     let max_bet = (a.num_or(2, 75.0).max(0.0) as u32).max(min_bet);
     let max_bet = if g.tweaks.no_max_casino_bet { NO_BET_LIMIT } else { max_bet };
-    let max_winnings = a.num_or(3, 0.0).max(0.0) as u32;
-    g.slots_requests.push(crate::slots::SlotsRequest { casino, min_bet, max_bet, max_winnings, machine: ctx.self_ref });
+    let min_winnings = a.num_or(3, 0.0).max(0.0) as u32;
+    g.slots_requests.push(crate::slots::SlotsRequest { casino, min_bet, max_bet, min_winnings, machine: ctx.self_ref });
     none()
 }
 

@@ -552,15 +552,15 @@ mod tests {
         assert_eq!(t.phase, Phase::Over);
         assert_eq!(t.dealer, cards("8h 9c"), "no draw");
         assert_eq!(outcome(&t, 0), vec![(Outcome::Bust, 0)]);
-        assert_eq!(outcome(&t, 1), vec![(Outcome::Surrendered, 3)]);
+        assert_eq!(outcome(&t, 1), vec![(Outcome::Surrendered, 2)]);
         // A lone natural settles at the deal.
         let mut t = table();
         t.arrive(0, 100, 0.0).unwrap();
         t.stack(&cards("Ah 9c Kd 7s"));
         t.deal(0, 100, 0.0).unwrap();
         assert_eq!(t.phase, Phase::Over, "nobody has a choice to make");
-        assert_eq!(outcome(&t, 0), vec![(Outcome::Blackjack, 12)]);
-        assert_eq!(t.seat_of(0).unwrap().chips, 95 + 12);
+        assert_eq!(outcome(&t, 0), vec![(Outcome::Blackjack, 13)]);
+        assert_eq!(t.seat_of(0).unwrap().chips, 95 + 13);
     }
 
     #[test]
@@ -681,7 +681,7 @@ mod tests {
         t.deal(0, 500, 0.0).unwrap();
         t.act(0, Action::Split, 495, 1.0).unwrap();
         t.act(0, Action::Switch, 490, 1.0).unwrap();
-        t.act(0, Action::Stay, 490, 1.0).unwrap();
+        t.act(0, Action::Switch, 490, 1.0).unwrap();
         t.act(0, Action::Hit, 490, 1.0).unwrap();
         t.act(0, Action::Stay, 490, 1.0).unwrap();
         t.act(1, Action::Double, 295, 2.0).unwrap();
@@ -727,8 +727,7 @@ mod tests {
         assert!(refused);
         assert_eq!(t.seat_of(0).unwrap().log.iter().filter(|s| matches!(s, Step::Act { action: Action::Switch, .. })).count(), MAX_SWITCHES);
         assert!(t.seat_of(0).unwrap().log.len() <= MAX_STEPS);
-        // The seat can still finish its round.
-        t.act(0, Action::Stay, 4990, 0.0).unwrap();
+        // The seat can still finish its round (Stay leaves both hands).
         t.act(0, Action::Stay, 4990, 0.0).unwrap();
         assert_eq!(t.phase, Phase::Over);
     }

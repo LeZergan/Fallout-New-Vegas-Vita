@@ -171,6 +171,48 @@ pub fn max_winnings(g: &Game, casino: FormId, asked: u32) -> u32 {
     crate::nvse_lutana::casino(g, casino).map_or(0, |c| c.max_winnings)
 }
 
+/// A bet one press up or down, as all three menus step it: by 1 under 10, 5 under 40, 10 under
+/// 100, 25 under `hundreds`, then 100, and 500 from `large` on; down to the next round
+/// figure [fnv_decomp: BlackJackMenu::DoClick 0x00733ff0 (400, 1500),
+/// RouletteMenu::DoClick 0x007bc870 and SlotMachineMenu::DoClick 0x007c2460 (500)]. Limits are
+/// the caller's.
+pub fn bet_step(bet: u32, up: bool, hundreds: u32, large: u32) -> u32 {
+    if up {
+        return bet
+            + match bet {
+                b if b < 10 => 1,
+                b if b < 40 => 5,
+                b if b < 100 => 10,
+                b if b < hundreds => 25,
+                b if b < large => 100,
+                _ => 500,
+            };
+    }
+    let by = match bet {
+        b if b <= 10 => return bet.saturating_sub(1),
+        b if b <= 40 => 5,
+        b if b <= 100 => 10,
+        b if b <= hundreds => 25,
+        b if b <= large => 100,
+        _ => 500,
+    };
+    if bet % by != 0 {
+        bet / by * by
+    } else {
+        bet - by
+    }
+}
+
+/// Starts the casino's quest, whose script sends the floor manager with a comp: a game's menu
+/// does it as it closes on a new winnings level [fnv_decomp: BlackJackMenu::DoIdle 0x00734db0,
+/// RouletteMenu::DoIdle 0x007bd2a0, SlotMachineMenu::DoIdle 0x007c2c70,
+/// TESQuest::SetEnabled 0x0060c9c0].
+pub fn start_comps(g: &mut Game, casino: FormId) {
+    if let Some(q) = g.data.casinos.get(&casino).and_then(|c| c.quest) {
+        g.start_quest(q);
+    }
+}
+
 /// Why the menu does not open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Closed {
@@ -199,13 +241,14 @@ pub fn opening(g: &Game, casino: FormId, chips: u32, max: u32) -> Result<(), Clo
     Ok(())
 }
 
-/// The line shown when a casino's menu does not open [hypothesis: the original's words are
-/// not in the plugins; these are NVForever's].
-pub fn closed_line(c: Closed, casino: &str) -> String {
+/// The line shown when a casino's menu does not open [fnv_decomp: SlotMachineMenu::Create
+/// 0x007c0a40].
+pub fn closed_line(c: Closed) -> String {
     match c {
         Closed::NoCasino => "This table is closed.".into(),
-        Closed::NoChips => format!("You need {casino} chips to play."),
-        Closed::Banned => format!("You have been banned from playing at {casino}."),
+        // The settings sGamblingBrokeText and sGamblingBannedText.
+        Closed::NoChips => "You must purchase chips before you can play this game.".into(),
+        Closed::Banned => "You have been banned from gambling at this casino.".into(),
     }
 }
 
@@ -223,6 +266,17 @@ mod tests {
         assert_eq!(winnings_level(8999, 9000), 3);
         assert_eq!(winnings_level(9000, 9000), 4);
         assert_eq!(winnings_level(50, 0), 0);
+    }
+
+    #[test]
+    fn bets_step_as_the_menus_do() {
+        let up = |b| bet_step(b, true, 400, 1500);
+        let down = |b| bet_step(b, false, 400, 1500);
+        assert_eq!([1, 9, 10, 40, 100, 400, 1500].map(up), [2, 10, 15, 50, 125, 500, 2000]);
+        assert_eq!([2, 10, 15, 40, 50, 125, 500, 2000].map(down), [1, 9, 10, 35, 40, 100, 400, 1500]);
+        // An odd bet steps up as it is and down to a round one.
+        assert_eq!((up(12), down(12), down(133)), (17, 10, 125));
+        assert_eq!(bet_step(400, true, 500, u32::MAX), 425);
     }
 
     #[test]

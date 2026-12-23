@@ -296,6 +296,8 @@ pub struct Puzzle {
     pub rules: HackRules,
     /// Words already tried and denied (for [`HackRules`]).
     pub guessed: Vec<usize>,
+    /// The game's own words for some of [`words`], set by whoever opens the game.
+    pub own: Vec<(&'static str, String)>,
 }
 
 /// The player's hacking tweaks (Stewie's Tweaks bImprovedHacking's options) [design: docs/design/tweaks.md].
@@ -403,7 +405,7 @@ impl Puzzle {
         let password = words.iter().position(|w| w.text == password)?;
         // [design] A four-digit address that the whole dump stays within.
         let address = 0x1000 + below(rng, 0xF000 - DUMP_CHARS) as u16;
-        Some(Puzzle { chars, address, words, password, attempts: ATTEMPTS, used: Vec::new(), log: Vec::new(), state: State::Guessing, rules: HackRules::default(), guessed: Vec::new() })
+        Some(Puzzle { chars, address, words, password, attempts: ATTEMPTS, used: Vec::new(), log: Vec::new(), state: State::Guessing, rules: HackRules::default(), guessed: Vec::new(), own: Vec::new() })
     }
 
     /// The address shown before a row.
@@ -481,7 +483,10 @@ impl Puzzle {
 
     /// Say one of NVForever's own words ([`words`]) in the chosen language.
     fn say_own(&mut self, en: &'static str) {
-        self.say(fnv_util::words::tr(en));
+        match self.own.iter().find(|w| w.0 == en).map(|w| w.1.clone()) {
+            Some(w) => self.say(&w),
+            None => self.say(fnv_util::words::tr(en)),
+        }
     }
 
     /// The player picks the character at `index`.
@@ -534,7 +539,10 @@ impl Puzzle {
                 } else {
                     self.say(&entered);
                     self.say_own(words::DENIED);
-                    self.say(&words::likeness(n, len));
+                    match self.own.iter().find(|w| w.0 == words::LIKENESS).map(|w| w.1.replace("{n}", &n.to_string()).replace("{len}", &len.to_string())) {
+                        Some(w) => self.say(&w),
+                        None => self.say(&words::likeness(n, len)),
+                    }
                 }
                 if self.attempts == 0 {
                     self.state = State::LockedOut;
@@ -886,7 +894,7 @@ mod tests {
             Word { text: "MEETING".into(), len: 7, start: 26, removed: false },
             Word { text: "GETTING".into(), len: 7, start: 38, removed: false },
         ];
-        Puzzle { chars, address: 0xF6EC, words, password: 1, attempts: ATTEMPTS, used: Vec::new(), log: Vec::new(), state: State::Guessing, rules: HackRules::default(), guessed: Vec::new() }
+        Puzzle { chars, address: 0xF6EC, words, password: 1, attempts: ATTEMPTS, used: Vec::new(), log: Vec::new(), state: State::Guessing, rules: HackRules::default(), guessed: Vec::new(), own: Vec::new() }
     }
 
     #[test]

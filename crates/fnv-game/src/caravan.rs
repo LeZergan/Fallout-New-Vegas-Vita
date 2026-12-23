@@ -20,6 +20,10 @@ pub const MIN_DECK: usize = 30;
 /// Cards each side draws at the start [documented: HelpCaravanStartingCaravans].
 pub const HAND: usize = 8;
 pub const TRACKS: usize = 3;
+/// The numbered cards a caravan holds, and the face cards one of them does [fnv_decomp:
+/// CaravanMenu::IsValidCardPlacement 0x0074f6c0].
+pub const MAX_ROWS: usize = 7;
+pub const MAX_FACES: usize = 3;
 pub const PLAYER: usize = 0;
 pub const OPPONENT: usize = 1;
 /// A caravan is sold at these values [documented: HelpCaravanContractWar].
@@ -254,6 +258,18 @@ impl CaravanState {
     pub fn is_empty(&self) -> bool {
         *self == CaravanState::default()
     }
+
+    /// The player's games against everyone together, as the menu shows them [fnv_decomp:
+    /// CaravanMenu::PrepareResultsMenu 0x00740980].
+    pub fn total(&self) -> Record {
+        self.records.values().fold(Record::default(), |a, r| Record {
+            won: a.won + r.won,
+            lost: a.lost + r.lost,
+            winnings: a.winnings + r.winnings,
+            losses: a.losses + r.losses,
+            biggest_pot: a.biggest_pot.max(r.biggest_pot),
+        })
+    }
 }
 
 fn is_zero(v: &u8) -> bool {
@@ -392,17 +408,27 @@ pub struct Bet {
     /// The player's and the opponent's currency.
     pub funds: u32,
     pub opponent_funds: u32,
+    /// The most the opponent raises to.
+    pub top: u32,
 }
 
 impl Bet {
     pub fn new(funds: u32, opponent_funds: u32, share: f32) -> Bet {
         let bid = (opponent_funds as f32 * share.clamp(0.0, 1.0)).floor() as u32;
-        Bet { bid, ante: 0, funds, opponent_funds }
+        Bet { bid, ante: 0, funds, opponent_funds, top: bid }
     }
 
-    /// The most the ante can be: the opponent raises to half again its bid [design].
+    /// The opponent raises above its bid by the player's Barter, a hundredth of the bid for
+    /// each point [fnv_decomp: CaravanMenu::ItemSelectCallback 0x0074a090].
+    pub fn with_barter(mut self, share: f32, barter: f32) -> Bet {
+        let bid = self.opponent_funds as f32 * share.clamp(0.0, 1.0);
+        self.top = (bid + bid * barter.max(0.0) / 100.0) as u32;
+        self
+    }
+
+    /// The most the ante can be, the lower of what the two sides put in.
     pub fn max(&self) -> u32 {
-        (self.bid + self.bid / 2).min(self.funds).min(self.opponent_funds)
+        self.top.min(self.funds).min(self.opponent_funds)
     }
 
     pub fn can_match(&self) -> bool {
@@ -415,25 +441,23 @@ impl Bet {
         self.ante != before
     }
 
-    /// A tenth of the bid at a time [design].
-    pub fn step(&self) -> u32 {
-        (self.bid / 10).max(1)
-    }
-
+    /// Raising comes after matching [fnv_decomp: CaravanMenu::UpdateCaravanFlags 0x00749740].
     pub fn can_raise(&self) -> bool {
-        self.ante < self.max()
+        self.ante > 0 && self.ante < self.max()
     }
 
-    pub fn raise(&mut self) -> bool {
+    /// The ante `by` higher or lower, no lower than the matched bid.
+    pub fn raise(&mut self, by: i32) -> bool {
         let before = self.ante;
-        self.ante = (self.ante + self.step()).min(self.max());
+        if before > 0 {
+            self.ante = before.saturating_add_signed(by).clamp(self.bid.min(self.max()), self.max());
+        }
         self.ante != before
     }
 
-    /// Accept is dimmed at an ante of 0 [observed], unless the opponent has nothing to
-    /// bid [design].
+    /// Accept is dimmed at an ante of 0, unless the opponent has nothing to bid (the same).
     pub fn can_accept(&self) -> bool {
-        self.ante > 0 || self.max() == 0
+        self.ante > 0 || self.bid == 0
     }
 
     pub fn pot(&self) -> u32 {
@@ -620,6 +644,8 @@ pub enum Illegal {
     Order,
     /// A Queen goes on a caravan's last card.
     QueenNotLast,
+    /// The caravan has [`MAX_ROWS`] cards, or the card [`MAX_FACES`] on it.
+    Full,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -677,6 +703,9 @@ impl Game {
         }
         let me = &self.sides[by];
         match m {
+            // The player's hand discards only while there is a card to draw for it
+            // [fnv_decomp: CaravanMenu::UpdateCaravanFlags 0x00749740].
+            Move::Discard { .. } if by == PLAYER && me.deck.is_empty() => Err(Illegal::NoSuchCard),
             Move::Discard { card } => me.hand.get(card).map(|_| ()).ok_or(Illegal::NoSuchCard),
             Move::DiscardTrack { track } => {
                 if self.phase == Phase::Opening {
@@ -701,6 +730,9 @@ impl Game {
                     if c.rank == Rank::Queen && i + 1 != target.cards.len() {
                         return Err(Illegal::QueenNotLast);
                     }
+                    if target.cards[i].faces.len() >= MAX_FACES {
+                        return Err(Illegal::Full);
+                    }
                     return Ok(());
                 }
                 if side != by {
@@ -708,6 +740,9 @@ impl Game {
                 }
                 if self.phase == Phase::Opening {
                     return if target.is_empty() { Ok(()) } else { Err(Illegal::Opening) };
+                }
+                if target.cards.len() >= MAX_ROWS {
+                    return Err(Illegal::Full);
                 }
                 if target.accepts(c) {
                     Ok(())
@@ -1540,12 +1575,19 @@ mod tests {
         assert!(!b.can_raise());
         assert_eq!(b.pot(), 36);
         let mut b = Bet::new(500, 200, 0.5);
+        assert!(!b.can_raise() && !b.raise(1), "matched first");
         b.auto_match();
         assert_eq!(b.ante, 100);
-        while b.raise() {}
-        assert_eq!(b.ante, 150, "half again the bid");
+        assert!(!b.can_raise(), "no Barter, no more than the bid");
+        let mut b = b.with_barter(0.5, 40.0);
+        assert!(b.raise(7) && b.raise(100));
+        assert_eq!(b.ante, 140, "Barter 40: 40 % over the bid");
+        assert!(b.raise(-100));
+        assert_eq!(b.ante, 100);
+        assert_eq!(Bet::new(5000, 200, 0.9).with_barter(0.9, 100.0).max(), 200, "all its caps");
         let b = Bet::new(500, 0, 0.5);
         assert!(b.can_accept(), "nothing to bid: play for nothing");
+        assert!(!Bet::new(0, 200, 0.5).can_accept(), "a bid the player cannot meet");
     }
 
     #[test]
