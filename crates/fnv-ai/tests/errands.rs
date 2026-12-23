@@ -435,6 +435,19 @@ fn an_escort_waits_for_the_one_it_leads_and_goes_on_when_it_comes_up() {
     assert!(s.goal_met(R_LEADER));
 }
 
+/// One that ran ahead is not waited for: it is nearer where they go than the escort
+/// (HighProcess::ShouldWaitForEscortTarget @fnv 0x008df1e0, fallout/ai/highprocess.cpp).
+#[test]
+fn an_escort_does_not_wait_for_one_that_ran_ahead() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_LEADER]);
+    s.put(R_GUEST, [1800.0, 150.0, 0.0]);
+    s.run(40.0);
+    let ev = s.events(R_LEADER);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::EscortWaits { .. })), "{ev:?}");
+    assert!(s.goal_met(R_LEADER), "{ev:?}");
+}
+
 #[test]
 fn a_find_package_goes_to_the_item_and_takes_it() {
     let f = fixture();

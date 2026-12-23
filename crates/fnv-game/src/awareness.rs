@@ -1112,10 +1112,10 @@ impl Game<'_> {
             if self.extra.get(&actor).is_some_and(|e| e.teammate) {
                 return Some(Hostile::No);
             }
-            // The player's crimes (`crate::crime`): its own crime enmity, else a flag on
-            // one of its factions.
-            if self.crime_enemy(actor) {
-                return Some(if self.player.crime_enemies.contains(&actor) { Hostile::CrimeEnemy } else { Hostile::FactionFlag });
+            // The player's crimes (`crate::crime`): its own crime enmity. A flag on one of
+            // its factions makes the player its enemy, below.
+            if self.player.crime_enemies.contains(&actor) && self.crime_enemy(actor) {
+                return Some(Hostile::CrimeEnemy);
             }
         } else {
             if !self.world.is_enabled(other).unwrap_or(false) {
@@ -1140,6 +1140,14 @@ impl Game<'_> {
         if matches!(relation, 2 | 3) && other != FormId::PLAYER_REF && aggression(other).is_some_and(|a| a >= 3) {
             relation = 0;
         }
+        // The player an enemy of one of its factions (SetPCEnemyOfFaction, a crime) is its
+        // enemy, no more: one with Aggression 0 still does not attack
+        // (Actor::GetFactionFightReaction @fnv 0x008b87a0 gives "enemy" for the flag,
+        // Actor::GetShouldAttackActor @fnv 0x008b06d0 goes by Aggression, fallout/ai/actor.cpp).
+        let flagged = other == FormId::PLAYER_REF && self.crime_enemy(actor);
+        if flagged {
+            relation = 1;
+        }
         let aggression = aggression(actor)?;
         let hostile = match aggression {
             a if a >= 3 => true,
@@ -1147,7 +1155,7 @@ impl Game<'_> {
             1 => relation == 1,
             _ => false,
         };
-        Some(Hostile::of(hostile, Hostile::Aggression { aggression, relation }))
+        Some(Hostile::of(hostile, if flagged { Hostile::FactionFlag } else { Hostile::Aggression { aggression, relation } }))
     }
 
     /// Whether `actor`'s current package keeps it out of Alert: the package flag "No

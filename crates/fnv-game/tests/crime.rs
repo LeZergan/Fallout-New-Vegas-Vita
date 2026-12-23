@@ -126,7 +126,12 @@ fn snam_at_rank(faction: u32, rank: i8) -> fnv_esm::raw::Subrecord {
 
 /// AIDT: aggression, and Assistance 0.
 fn aidt(aggression: u8) -> fnv_esm::raw::Subrecord {
-    let mut d = vec![aggression, 0, 50, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    aidt_helping(aggression, 0)
+}
+
+/// AIDT with an Assistance (2: Helps Friends and Allies).
+fn aidt_helping(aggression: u8, assistance: u8) -> fnv_esm::raw::Subrecord {
+    let mut d = vec![aggression, 0, 50, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, assistance, 0];
     d.extend(0i32.to_le_bytes());
     sub(b"AIDT", d)
 }
@@ -190,8 +195,8 @@ fn plugin_bytes() -> Vec<u8> {
     .concat();
     let npcs = [
         record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), acbs(0.0), snam(PLAYER_FACTION)]),
-        record(b"NPC_", 0, SHOPKEEPER, &[sub(b"EDID", z("Shopkeeper")), acbs(0.0), snam(TOWN), aidt(0)]),
-        record(b"NPC_", 0, TOWNSMAN, &[sub(b"EDID", z("Townsman")), acbs(500.0), snam(TOWN), aidt(0)]),
+        record(b"NPC_", 0, SHOPKEEPER, &[sub(b"EDID", z("Shopkeeper")), acbs(0.0), snam(TOWN), aidt_helping(0, 2)]),
+        record(b"NPC_", 0, TOWNSMAN, &[sub(b"EDID", z("Townsman")), acbs(500.0), snam(TOWN), aidt_helping(0, 2)]),
         record(b"NPC_", 0, FIEND, &[sub(b"EDID", z("Fiend")), acbs(-500.0), snam(GANG), aidt(0)]),
         record(b"NPC_", 0, STRANGER, &[sub(b"EDID", z("Stranger")), acbs(0.0), aidt(0)]),
         record(b"NPC_", 0, CONVICT, &[sub(b"EDID", z("Convict")), acbs_templated(0.0, 0x01), sub(b"TPLT", FIEND.to_le_bytes().to_vec()), aidt(0)]),
@@ -201,9 +206,10 @@ fn plugin_bytes() -> Vec<u8> {
         // Template flag 0x04: Use Factions [schema `gameplay.json`].
         record(b"NPC_", 0, HEIR, &[sub(b"EDID", z("Heir")), acbs_templated(0.0, 0x04), snam(GANG), sub(b"TPLT", SHOPKEEPER.to_le_bytes().to_vec()), aidt(0)]),
         record(b"NPC_", 0, EXILE, &[sub(b"EDID", z("Exile")), acbs(0.0), snam_at_rank(TOWN, -1), aidt(0)]),
-        record(b"NPC_", 0, WATCHMAN, &[sub(b"EDID", z("Watchman")), acbs(0.0), snam(TOWN), aidt(0)]),
+        // Aggressive, as the game's guards are, and helps nobody.
+        record(b"NPC_", 0, WATCHMAN, &[sub(b"EDID", z("Watchman")), acbs(0.0), snam(TOWN), aidt(1)]),
         record(b"NPC_", 0, LEGIONARY, &[sub(b"EDID", z("Legionary")), acbs(0.0), snam(LEGION), snam(TAG), aidt(0)]),
-        record(b"NPC_", 0, DECANUS, &[sub(b"EDID", z("Decanus")), acbs(0.0), snam(LEGION), snam(TAG), aidt(0)]),
+        record(b"NPC_", 0, DECANUS, &[sub(b"EDID", z("Decanus")), acbs(0.0), snam(LEGION), snam(TAG), aidt_helping(0, 2)]),
         // Aggressive (1): attacks enemies on sight.
         record(b"NPC_", 0, TROOPER, &[sub(b"EDID", z("Trooper")), acbs(0.0), snam(REPUBLIC), snam(TAG), aidt(1)]),
     ]
@@ -702,7 +708,7 @@ fn set_faction_flag(g: &mut Game, faction: u32, on: f64) {
 }
 
 /// The townsman murdered in front of the shopkeeper: the shopkeeper turns, and the town
-/// becomes the player's enemy, so the watchman, in the town only, unaggressive and out of
+/// becomes the player's enemy, so the watchman, in the town only, aggressive and out of
 /// sight, attacks.
 fn murder_townsman(g: &mut Game) {
     sees(g, SHOPKEEPER_REF);
@@ -755,6 +761,32 @@ fn a_seen_murders_flag_ends_in_minutes_and_the_witnesss_grudge_in_three_days() {
     assert_eq!(ended(&mut g), (vec![], vec![FormId(SHOPKEEPER_REF)]));
     assert_eq!(call(&mut g, GET_ACTOR_CRIME_PLAYER_ENEMY, Some(SHOPKEEPER_REF), &[]), 0.0);
     assert!(g.player.enemy_of_crimes.is_empty() && g.player.crime_enemy_since.is_empty());
+}
+
+/// A flag on its faction makes the player an actor's enemy, no more: one with Aggression 0
+/// does not attack for it (Actor::GetFactionFightReaction @fnv 0x008b87a0,
+/// Actor::GetShouldAttackActor @fnv 0x008b06d0).
+#[test]
+fn a_flagged_factions_unaggressive_member_does_not_attack() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert!(g.kill(FormId(TOWNSMAN_REF), Some(FormId::PLAYER_REF)));
+    assert!(g.player.enemy_of.contains(&FormId(TOWN)) && g.player.crime_enemies.is_empty());
+    assert!(g.would_attack(FormId(WATCHMAN_REF), FormId::PLAYER_REF), "Aggressive");
+    assert!(!g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF), "Unaggressive");
+}
+
+/// A murder turns the witnesses that would help the victim; one that helps nobody sees it
+/// and does not (Actor::MurderAlarm @fnv 0x008c09e0, Actor::GetShouldHelp @fnv 0x008b0970).
+#[test]
+fn a_witness_that_helps_nobody_does_not_turn_for_a_murder() {
+    let f = fixture();
+    let mut g = game(&f);
+    sees(&mut g, WATCHMAN_REF);
+    sees(&mut g, SHOPKEEPER_REF);
+    assert!(g.kill(FormId(TOWNSMAN_REF), Some(FormId::PLAYER_REF)));
+    assert!(g.player.crime_enemies.contains(&FormId(SHOPKEEPER_REF)));
+    assert!(!g.player.crime_enemies.contains(&FormId(WATCHMAN_REF)));
 }
 
 /// crime-karma.md §3.4 (#6699): a murder nobody saw still flags the victim's crime-tracking
@@ -893,11 +925,12 @@ fn an_older_save_dates_its_crime_enemies_at_the_load_and_keeps_every_faction_fla
     // Three days after the crime, two after the load: the witness is still a crime enemy.
     pass_hours(&mut h, 48.0);
     assert_eq!(call(&mut h, GET_ACTOR_CRIME_PLAYER_ENEMY, Some(SHOPKEEPER_REF), &[]), 1.0);
-    // Three days after the load the witness forgives its own crime (it still fights by the
-    // town's flag, kept); the flags stay.
+    // Three days after the load the witness forgives its own crime (Unaggressive, it does
+    // not fight by the town's flag, as the watchman does); the flags stay.
     pass_hours(&mut h, 25.0);
     assert_eq!(call(&mut h, GET_ACTOR_CRIME_PLAYER_ENEMY, Some(SHOPKEEPER_REF), &[]), 0.0);
-    assert!(h.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+    assert!(!h.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+    assert!(h.would_attack(FormId(WATCHMAN_REF), FormId::PLAYER_REF));
     pass_hours(&mut h, 24.0 * 10.0);
     assert!(h.would_attack(FormId(WATCHMAN_REF), FormId::PLAYER_REF), "the town's flag is kept");
     assert_eq!(faction_flag(&mut h, TOWN), 1.0);

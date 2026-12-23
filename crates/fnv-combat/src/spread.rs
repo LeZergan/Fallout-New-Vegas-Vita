@@ -41,7 +41,7 @@ pub struct Stance {
 /// Whether a weapon counts as one-handed for the crippled-arm penalties: pistols
 /// [documented: the page names GetWeaponAnimType 4 as one-handed; we take every
 /// "(1 Hand)" gun type].
-pub(crate) fn one_handed(w: &WeaponStats) -> bool {
+pub fn one_handed(w: &WeaponStats) -> bool {
     w.anim_type.as_deref().is_some_and(|t| t.ends_with("(1 Hand)"))
 }
 

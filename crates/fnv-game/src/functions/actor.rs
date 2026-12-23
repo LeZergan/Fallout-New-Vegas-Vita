@@ -333,7 +333,7 @@ pub fn actor_value_parts(g: &mut Game, actor: FormId, code: u16) -> Result<[f64;
 
 /// Put `v` in the base's place (as SetActorValue). An attribute's permanent value goes
 /// to the world when the world holds attributes for the actor.
-fn set_base(g: &mut Game, actor: FormId, code: u16, v: f64) -> Result<(), String> {
+pub(crate) fn set_base(g: &mut Game, actor: FormId, code: u16, v: f64) -> Result<(), String> {
     told(g, actor, code, |g| set_base_untold(g, actor, code, v))
 }
 

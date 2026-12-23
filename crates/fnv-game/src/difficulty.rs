@@ -151,16 +151,12 @@ impl Game<'_> {
         self.difficulty_multipliers(self.difficulty).kill_xp
     }
 
-    /// The multiplier of damage from `attacker` (none: an explosion without an owner, a
-    /// fall) to `target`: taken by the player, else dealt by the player, else 1 (spec §3).
-    pub fn damage_mult(&self, attacker: Option<FormId>, target: FormId) -> f64 {
-        if target == FormId::PLAYER_REF {
-            self.damage_to_player_mult()
-        } else if attacker == Some(FormId::PLAYER_REF) {
-            self.damage_by_player_mult()
-        } else {
-            1.0
-        }
+    /// The multiplier of health damage to `target`, whoever deals it: the player's own, else
+    /// the one of the damage "by the player" (Actor::DifficultyLevelAdjustHealthModifier
+    /// @fnv 0x008808a0, fallout/ai/actor.cpp, and GamePlayFormulas::GetDifficultyMultiplier
+    /// @fnv 0x00648cb0, fallout/misc/taskqueueinterface.cpp, which look at the target only).
+    pub fn damage_mult(&self, target: FormId) -> f64 {
+        if target == FormId::PLAYER_REF { self.damage_to_player_mult() } else { self.damage_by_player_mult() }
     }
 
     /// Set the level; returns the line the engine logs.

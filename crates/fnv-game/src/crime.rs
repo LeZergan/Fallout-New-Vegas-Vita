@@ -945,7 +945,11 @@ impl Game<'_> {
         for &w in &seen_by {
             if matches!(self.reaction_to(w, victim), ALLY | FRIEND) {
                 cared = true;
-                if self.turn_on_player(w, Kind::Murder) {
+                // One that would help the victim (its Assistance) turns on the player
+                // (Actor::MurderAlarm @fnv 0x008c09e0, Actor::GetShouldHelp @fnv
+                // 0x008b0970, fallout/ai/actor.cpp).
+                let assistance = crate::functions::actor::actor_value(self, w, crate::actor_values::ASSISTANCE).unwrap_or(0.0) as i64;
+                if crate::provocation::helps(assistance, self.reaction_to(w, victim)) && self.turn_on_player(w, Kind::Murder) {
                     hostile.push(w);
                 }
             }

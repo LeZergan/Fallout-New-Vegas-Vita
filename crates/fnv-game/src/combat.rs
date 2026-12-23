@@ -733,7 +733,7 @@ impl Game<'_> {
             return;
         }
         // Scaled by the difficulty as a hit is.
-        let amount = self.itr_health_damage(target, caster, amount * self.damage_mult(caster, target));
+        let amount = self.itr_health_damage(target, caster, amount * self.damage_mult(target));
         if self.is_dead(target) {
             return;
         }
@@ -814,14 +814,11 @@ impl Game<'_> {
 
     /// Apply `damage` health damage to `target` (see the module notes).
     pub fn hit(&mut self, target: FormId, damage: f64, mut info: HitInfo) -> HitResult {
-        // The difficulty scales the player's hits and the hits on the player, limb damage
-        // too (`crate::difficulty`, docs/spec-notes/difficulty.md §3).
-        let mult = self.damage_mult(info.attacker, target);
+        // The difficulty scales the health damage alone (`crate::difficulty`; a limb's
+        // condition is lowered on its own, Actor::HitMe @fnv 0x0089a760).
+        let mult = self.damage_mult(target);
         let base = damage;
         let mut damage = damage * mult;
-        if let Some(l) = info.limb.as_mut() {
-            l.damage *= mult;
-        }
         let max_health = actor::actor_value_base(self, target, HEALTH);
         if let Some(result) = self.inactive_hit(target, damage, max_health) {
             return result;
@@ -1174,6 +1171,10 @@ impl Game<'_> {
             self.jip_event("crippledlimb", Some(target), vec![fnv_script::vm::XVal::Num(limb)]);
             if target == FormId::PLAYER_REF {
                 self.count_stat(crate::misc_stats::HAVE_LIMBS_CRIPPLED, 1.0);
+            } else if l.condition == crate::actor_values::BRAIN_CONDITION {
+                // A robot's combat inhibitor, an insect's antennae: it is frenzied, Aggression
+                // 100 (Actor::ConditionModifiedCallback @fnv 0x008b9240, fallout/ai/actor.cpp).
+                let _ = actor::set_base(self, target, crate::actor_values::AGGRESSION, 100.0);
             }
         }
         (condition, crippled)
@@ -1181,20 +1182,18 @@ impl Game<'_> {
 
     /// An explosion's limb damage on the actor it caught (docs/spec-notes/crippled-limbs.md
     /// §5): every limb in `limbs` ([`blast_limb_shares`]) at once, after its health damage
-    /// ([`Game::hit`], whose hit record this marks crippled), scaled by the difficulty as
-    /// a hit's, so the shares hold of the Health it lost. Nothing on a
+    /// ([`Game::hit`], whose hit record this marks crippled). Nothing on a
     /// dead or immune actor. Returns each limb's condition code, its condition after and
     /// whether this blast crippled it.
     pub fn blast_limbs(&mut self, target: FormId, attacker: Option<FormId>, limbs: &[LimbHit]) -> Vec<(u16, f64, bool)> {
         if self.is_dead(target) || self.is_immune(target) {
             return Vec::new();
         }
-        let mult = self.damage_mult(attacker, target);
         let max_health = actor::actor_value_base(self, target, HEALTH);
         limbs
             .iter()
             .map(|&l| {
-                let (after, crippled) = self.hit_limb(target, LimbHit { damage: l.damage * mult, ..l }, max_health);
+                let (after, crippled) = self.hit_limb(target, l, max_health);
                 if crippled {
                     self.emit(crate::trace::EventKind::LimbCrippled { actor: target, condition: l.condition, by: attacker });
                 }

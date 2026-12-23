@@ -310,13 +310,17 @@ impl Ai {
     // ---- Escort ------------------------------------------------------------------
 
     /// Whether the one an escort leads is too far behind: farther than the escort
-    /// distance, or in another space. One that is gone or dead is not waited for.
+    /// distance, or in another space. One that is gone or dead is not waited for, nor one
+    /// that has run ahead: nearer where they go than the escort itself
+    /// (HighProcess::ShouldWaitForEscortTarget @fnv 0x008df1e0, fallout/ai/highprocess.cpp,
+    /// which compares both ways' lengths; here the straight distances [design]).
     fn escort_too_far(&self, game: &Game, actor: FormId, e: &Escort) -> bool {
         if !Self::alive(game, e.target) {
             return false;
         }
         let feet = self.feet(actor);
-        goal::place_of_ref(game, e.target).is_none_or(|t| t.space != feet.space || hdist(t.pos, feet.pos) > e.distance)
+        let ahead = |t: &Place| self.way_to(feet, &e.to).is_some_and(|to| to.space == feet.space && hdist(t.pos, to.pos) <= hdist(feet.pos, to.pos));
+        goal::place_of_ref(game, e.target).is_none_or(|t| t.space != feet.space || (hdist(t.pos, feet.pos) > e.distance && !ahead(&t)))
     }
 
     fn escort_wait(&mut self, game: &mut Game, actor: FormId, package: FormId, e: &Escort) {

@@ -39,17 +39,17 @@ the settings page row `difficulty` and the console's `SetGameDifficulty` /
    VE 0.5, E 0.75, N 1.0, H 1.5, VH 2.0 [documented]. With the vanilla masters every level
    gives 1.0 (§2), so nothing changes in play. Other XP (locks, terminals, quests) is not
    scaled [documented: the page names only the kill rewards].
-2. **Damage the player deals.** A hit whose attacker is the player, on any other actor,
-   is multiplied by `fDiffMultHPByPC<level>` before it is applied (health and limb
-   damage alike) [hypothesis: the setting's role, from its name ("HP by PC")].
-3. **Damage the player takes.** A hit on the player, from anyone (an actor, an explosion,
-   the player's own grenade), is multiplied by `fDiffMultHPToPC<level>` [hypothesis: the
-   setting's role, from its name; that every source counts].
+2. **Damage to anyone but the player**, whoever deals it, is multiplied by
+   `fDiffMultHPByPC<level>` [decompiled: `Actor::DifficultyLevelAdjustHealthModifier`
+   0x008808a0 asks only whether its own actor is the player, and
+   `GamePlayFormulas::GetDifficultyMultiplier` 0x00648cb0 picks the setting by that;
+   before, a hypothesis from the settings' names had only the player's own hits scaled].
+3. **Damage to the player**, from anyone, is multiplied by `fDiffMultHPToPC<level>`
+   [decompiled: as 2].
 4. **Effect damage** (burns and poison from hit effects, `Game::effect_health_damage`)
-   follows the same two rules by the effect's caster [hypothesis].
-5. **Followers and other actors** are not scaled: a companion's hit on an enemy and an
-   enemy's hit on a companion do their full damage [hypothesis: the settings name only the
-   player (PC); nothing in docs/design/followers.md or the wiki export says otherwise].
+   follows the same two rules [decompiled: magiccaster.cpp calls the same function].
+5. **Limb damage is not scaled** [decompiled: `Actor::HitMe` 0x0089a760 lowers the limb's
+   condition by the hit's own limb damage].
 6. **Defaults** used while no plugin sets them (always, with the shipped masters):
 
    | Level | ByPC (dealt) | ToPC (taken) |

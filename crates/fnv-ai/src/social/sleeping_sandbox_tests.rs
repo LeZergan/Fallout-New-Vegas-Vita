@@ -103,7 +103,7 @@ fn with_sandboxers(second: bool, test: impl FnOnce(&mut Ai, &mut Game)) {
         agent.activity = Activity::There;
         agent.sandbox = Some(Sandbox::start(&game, actor, PACKAGE, &def, &Goal::Inside { space: ROOM, at }, at));
     }
-    ai.social.next_chatter = Some(0.0);
+    ai.social.next_chatter.extend([FIRST, SECOND].map(|a| (a, 0.0)));
     ai.social.next_try = Some(0.0);
     test(&mut ai, &mut game);
 }
@@ -185,7 +185,7 @@ fn both_sandboxers_must_be_awake_for_a_random_conversation() {
             starter.apply(ai, game, FIRST);
             partner.apply(ai, game, SECOND);
             ai.social.greeted.extend([FIRST, SECOND]);
-            ai.social.next_chatter = Some(f64::INFINITY);
+            ai.social.next_chatter.extend([FIRST, SECOND].map(|a| (a, f64::INFINITY)));
             ai.social(game, &NavGraph::default(), 0.25);
             let started = starter.awake() && partner.awake();
             assert_eq!(game.in_actor_conversation(FIRST), started);

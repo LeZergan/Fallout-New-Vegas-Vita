@@ -91,26 +91,29 @@ fn the_same_hit_scales_by_the_level() {
     // On the player: fDiffMultHPToPC (defaults 0.5, 0.75, 1, 1.5, 2).
     assert_eq!(dealt(Difficulty::VeryEasy, RAIDER_REF, FormId::PLAYER_REF), 5.0);
     assert_eq!(dealt(Difficulty::VeryHard, RAIDER_REF, FormId::PLAYER_REF), 20.0);
-    // Between other actors (a companion, an enemy): never scaled.
-    assert_eq!(dealt(Difficulty::VeryEasy, GUARD_REF, RAIDER_REF), 10.0);
-    assert_eq!(dealt(Difficulty::VeryHard, GUARD_REF, RAIDER_REF), 10.0);
+    // Between other actors (a companion, an enemy): by the target too, which is not the
+    // player (Actor::DifficultyLevelAdjustHealthModifier @fnv 0x008808a0).
+    assert_eq!(dealt(Difficulty::VeryEasy, GUARD_REF, RAIDER_REF), 20.0);
+    assert_eq!(dealt(Difficulty::VeryHard, GUARD_REF, RAIDER_REF), 5.0);
     // A hit on the player without an attacker (an explosion of nobody's) is scaled too.
     let mut g = game(&f, Difficulty::VeryHard);
     assert_eq!(g.hit(FormId::PLAYER_REF, 10.0, HitInfo { location: -1, ..HitInfo::default() }).dealt, 20.0);
 }
 
 #[test]
-fn limb_damage_scales_with_the_hit() {
+fn limb_damage_does_not_follow_the_level() {
     let f = fixture();
-    // A part holding 10 % of 100+ health: 10 limb damage at Very Hard is 5, half of a
-    // pool of about 10, at Very Easy 20, enough to cripple.
-    let hit = |d: Difficulty| {
+    // A part holding 10 % of 100+ health, a pool of about 10: 8 limb damage never cripples
+    // it, 20 always does (Actor::HitMe @fnv 0x0089a760 lowers a limb's condition by the
+    // hit's own limb damage; the level is in the health damage alone).
+    let hit = |d: Difficulty, damage: f64| {
         let mut g = game(&f, d);
-        let info = HitInfo { limb: Some(LimbHit { condition: LEFT_ARM, health_percent: 10.0, damage: 10.0, points: false }), ..by(FormId::PLAYER_REF) };
+        let info = HitInfo { limb: Some(LimbHit { condition: LEFT_ARM, health_percent: 10.0, damage, points: false }), ..by(FormId::PLAYER_REF) };
         g.hit(RAIDER_REF, 1.0, info).crippled
     };
-    assert!(hit(Difficulty::VeryEasy));
-    assert!(!hit(Difficulty::VeryHard));
+    for d in [Difficulty::VeryEasy, Difficulty::Normal, Difficulty::VeryHard] {
+        assert!(!hit(d, 8.0) && hit(d, 20.0), "{d:?}");
+    }
 }
 
 #[test]
@@ -148,7 +151,7 @@ fn custom_takes_the_players_multipliers() {
     let mut g = custom(CustomDifficulty { dealt: 3.0, taken: 0.5, kill_xp: 2.0 });
     assert_eq!(g.hit(RAIDER_REF, 10.0, by(FormId::PLAYER_REF)).dealt, 30.0, "the player's hits at 300%");
     assert_eq!(g.hit(FormId::PLAYER_REF, 10.0, by(RAIDER_REF)).dealt, 5.0, "hits on the player at 50%");
-    assert_eq!(g.hit(GUARD_REF, 10.0, by(RAIDER_REF)).dealt, 10.0, "others' hits on others are not scaled");
+    assert_eq!(g.hit(GUARD_REF, 10.0, by(RAIDER_REF)).dealt, 30.0, "others' hits on others by the same number");
     assert_eq!(g.kill_xp(RAIDER_REF), normal_xp * 2.0);
     let mut g = custom(CustomDifficulty { dealt: 9.0, taken: 0.1, kill_xp: 1.0 });
     assert_eq!(g.hit(RAIDER_REF, 10.0, by(FormId::PLAYER_REF)).dealt, 30.0, "held to 300%");
@@ -181,7 +184,7 @@ fn every_level_scales_each_direction_and_the_kill_xp() {
         assert_eq!(g.hit(RAIDER_REF, 20.0, by(FormId::PLAYER_REF)).dealt, 20.0 * BY_PC[i], "{d:?}: the player's hit");
         assert_eq!(g.hit(FormId::PLAYER_REF, 20.0, by(RAIDER_REF)).dealt, 20.0 * TO_PC[i], "{d:?}: a hit on the player");
         assert_eq!(g.hit(FormId::PLAYER_REF, 20.0, HitInfo { location: -1, ..HitInfo::default() }).dealt, 20.0 * TO_PC[i], "{d:?}: nobody's hit on the player");
-        assert_eq!(g.hit(GUARD_REF, 20.0, by(RAIDER_REF)).dealt, 20.0, "{d:?}: an NPC's hit on an NPC");
+        assert_eq!(g.hit(GUARD_REF, 20.0, by(RAIDER_REF)).dealt, 20.0 * BY_PC[i], "{d:?}: an NPC's hit on an NPC");
         assert_eq!(game(&f, d).kill_xp(RAIDER_REF), normal_xp * XP[i], "{d:?}: kill XP");
     }
 }
@@ -210,7 +213,7 @@ fn custom_sliders_do_nothing_under_the_five_levels() {
                 assert_eq!(g.hit(RAIDER_REF, 20.0, by(FormId::PLAYER_REF)).dealt, 20.0 * BY_PC[i], "{d:?}, {c:?}: the player's hit");
                 assert_eq!(g.hit(FormId::PLAYER_REF, 20.0, by(RAIDER_REF)).dealt, 20.0 * TO_PC[i], "{d:?}, {c:?}: a hit on the player");
                 assert_eq!(g.hit(FormId::PLAYER_REF, 20.0, HitInfo { location: -1, ..HitInfo::default() }).dealt, 20.0 * TO_PC[i], "{d:?}, {c:?}: nobody's hit on the player");
-                assert_eq!(g.hit(GUARD_REF, 20.0, by(RAIDER_REF)).dealt, 20.0, "{d:?}, {c:?}: an NPC's hit on an NPC");
+                assert_eq!(g.hit(GUARD_REF, 20.0, by(RAIDER_REF)).dealt, 20.0 * BY_PC[i], "{d:?}, {c:?}: an NPC's hit on an NPC");
             }
             let mut g = game_custom(&f, c);
             g.set_difficulty(d);
@@ -238,23 +241,35 @@ fn each_custom_slider_moves_only_its_own_number() {
             assert_eq!(g.hit(RAIDER_REF, 20.0, by(FormId::PLAYER_REF)).dealt, 20.0 * c.dealt, "{c:?}: the player's hit");
             assert_eq!(g.hit(FormId::PLAYER_REF, 20.0, by(RAIDER_REF)).dealt, 20.0 * c.taken, "{c:?}: a hit on the player");
             assert_eq!(g.hit(FormId::PLAYER_REF, 20.0, HitInfo { location: -1, ..HitInfo::default() }).dealt, 20.0 * c.taken, "{c:?}: nobody's hit on the player");
-            assert_eq!(g.hit(GUARD_REF, 20.0, by(RAIDER_REF)).dealt, 20.0, "{c:?}: an NPC's hit on an NPC");
+            assert_eq!(g.hit(GUARD_REF, 20.0, by(RAIDER_REF)).dealt, 20.0 * c.dealt, "{c:?}: an NPC's hit on an NPC");
             assert_eq!(game_custom(&f, c).kill_xp(RAIDER_REF), normal_xp * c.kill_xp, "{c:?}: kill XP");
         }
     }
 }
 
-/// A Custom limb hit scales as the Health hit does (crippling follows the slider).
+/// A Custom level's sliders leave limb damage alone, as every level does.
 #[test]
-fn custom_limb_damage_follows_player_damage() {
+fn custom_limb_damage_stays_as_it_is() {
     let f = fixture();
     let hit = |dealt: f64| {
         let mut g = game_custom(&f, CustomDifficulty { dealt, ..CustomDifficulty::default() });
         let info = HitInfo { limb: Some(LimbHit { condition: LEFT_ARM, health_percent: 10.0, damage: 10.0, points: false }), ..by(FormId::PLAYER_REF) };
         g.hit(RAIDER_REF, 1.0, info).crippled
     };
-    assert!(hit(2.0), "200%: 20 limb damage cripples");
-    assert!(!hit(0.5), "50%: 5 does not");
+    assert_eq!(hit(2.0), hit(1.0));
+    assert_eq!(hit(0.5), hit(1.0));
+}
+
+/// A crippled brain (a robot's combat inhibitor, an insect's antennae) frenzies its owner
+/// (Actor::ConditionModifiedCallback @fnv 0x008b9240); any other limb does not.
+#[test]
+fn a_crippled_brain_frenzies() {
+    let f = fixture();
+    let limb = |condition: u16| HitInfo { limb: Some(LimbHit { condition, health_percent: 10.0, damage: 60.0, points: false }), ..by(FormId::PLAYER_REF) };
+    let mut g = game(&f, Difficulty::Normal);
+    assert!(g.hit(RAIDER_REF, 1.0, limb(LEFT_ARM)).crippled && !g.is_frenzied(RAIDER_REF));
+    assert!(g.hit(RAIDER_REF, 1.0, limb(fnv_game::actor_values::BRAIN_CONDITION)).crippled);
+    assert!(g.is_frenzied(RAIDER_REF) && g.would_attack(RAIDER_REF, GUARD_REF));
 }
 
 /// A limb crippled is told once with who did it; not on the dead

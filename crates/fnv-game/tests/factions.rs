@@ -98,6 +98,7 @@ const MIXED_REFS: std::ops::Range<u32> = 0x340..0x350;
 const PLAYER: u32 = 0x14;
 
 const GET_AV: u16 = 0x100E;
+const SET_AV: u16 = 0x100F;
 const GET_IN_FACTION: u16 = 0x1047;
 const GET_FACTION_RANK: u16 = 0x1049;
 const GET_FACTION_RELATION: u16 = 0x11C2;
@@ -2271,6 +2272,8 @@ fn an_alarm_about_a_disguised_player_turns_nobody_the_disguise_fools() {
     call(&mut g, SET_PC_ENEMY_OF_FACTION, PLAYER, &[form(GANG_A), num(1.0)]);
     call(&mut g, ADD_TO_FACTION, HELPER_REF, &[form(IDLERS), num(0.0)]);
     call(&mut g, SET_ALLY, PLAYER, &[form(PLAYER_FACTION), form(IDLERS), num(1.0), num(1.0)]);
+    // The flag makes the player its enemy; an Aggressive one attacks an enemy.
+    call(&mut g, SET_AV, OWN_REF, &[ArgValue::Enum(av::AGGRESSION), num(1.0)]);
     assert!(g.would_attack(own, player) && !g.would_attack(helper, player), "the helper is fooled");
     let now = g.time;
     let near: std::collections::BTreeMap<FormId, [f32; 3]> = [(own, [0.0; 3]), (helper, [1000.0, 0.0, 0.0]), (player, [3500.0, 0.0, 0.0])].into_iter().collect();
@@ -2330,12 +2333,17 @@ fn a_crime_against_the_disguise_faction_seen_by_a_member_ends_the_disguise() {
         g.player_kills(own);
         assert!(!g.player.enemy_of.contains(&FormId(IDLERS)), "nobody saw it");
         assert!(g.player.enemy_of.contains(&FormId(RATS)) && g.player.crime_enemies.is_empty());
+        assert!(!g.would_attack(helper, player), "its enemy, but Unaggressive");
+        call(&mut g, SET_AV, HELPER_REF, &[ArgValue::Enum(av::AGGRESSION), num(1.0)]);
         assert!(g.would_attack(helper, player), "by the victim's faction's brief flag");
     }
     // An assault the victim feels: it saw who hit it, and so did the helper.
     {
         let mut g = game(&f);
         disguised_as_rats(&mut g);
+        // Aggressive, as a legionary is: it attacks an enemy, and is fooled till then.
+        call(&mut g, SET_AV, HELPER_REF, &[ArgValue::Enum(av::AGGRESSION), num(1.0)]);
+        assert!(!g.would_attack(helper, player));
         sees_player(&mut g, HELPER_REF);
         let hits = (0..20).take_while(|_| !g.attacked_by(own, player)).count();
         assert!(hits < 20, "the friend turns once its friendly hits run out");

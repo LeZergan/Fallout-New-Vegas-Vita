@@ -69,11 +69,12 @@
 //! conditions' target), never by an actor in a combat state:
 //! - **Idle chatter** ("Allow idle chatter using the IdleChatter topic" [documented:
 //!   Category:Packages]; IdleChatter is "said by actors on a random basis who aren't in
-//!   combat" [documented: Conversation Tab]): the loaded area tries one after a time
-//!   drawn between `fIdleChatterCommentTimer` and `fIdleChatterCommentTimerMax` (15 and
-//!   60 in FalloutNV.esm) [hypothesis: the settings' meaning; one timer for the area as
-//!   for random conversations]; an actor within [`HELLO_DISTANCE`] of the player, with a
-//!   clear line to it, is drawn and says its line, under the idle lines' waits above.
+//!   combat" [documented: Conversation Tab]): each actor says its line after a time drawn
+//!   between `fIdleChatterCommentTimer` and `fIdleChatterCommentTimerMax` (15 and 60 in
+//!   FalloutNV.esm), and again after another [decompiled: `fIdleChatterTimer` is a
+//!   HighProcess's own, HighProcess::Update, fallout/ai/highprocess.cpp]; here within
+//!   [`CHATTER_HEARD`] of the player with a clear line to it, not in its wait after a
+//!   hello, two people's lines [`CHATTER_GAP`] apart, and no line said of late.
 //! - **Reaction to player actions** (the PLAYER… topics [documented: Topics Tab]: "the
 //!   player fires their weapon near an actor", "throws a grenade near an actor who isn't
 //!   in a combat state", "places a mine near an actor"): when the player's body starts a
@@ -144,6 +145,11 @@ const RADIUS: f32 = 1000.0;
 /// values in FalloutNV.esm].
 const CHATTER_MIN: f32 = 15.0;
 const CHATTER_MAX: f32 = 60.0;
+/// Idle chatter is said from this close to the player, game units [design: about as far as
+/// a voice carries; the original has every actor of the loaded area say its own, heard or not].
+pub const CHATTER_HEARD: f32 = 800.0;
+/// Seconds between two people's chatter [design: so that two do not begin at once].
+const CHATTER_GAP: f64 = 3.0;
 /// `fCommentOnPlayerActionsTimer` when the load order does not set it [its value in
 /// FalloutNV.esm].
 const COMMENT_SECONDS: f32 = 60.0;
@@ -192,8 +198,10 @@ pub(crate) struct Social {
     quiet: BTreeMap<FormId, f64>,
     pub(crate) rng: Rng,
     pub(crate) stats: SocialStats,
-    /// When the loaded area next tries idle chatter.
-    next_chatter: Option<f64>,
+    /// When each actor near the player next chatters.
+    next_chatter: BTreeMap<FormId, f64>,
+    /// Until when nobody else begins to chatter ([`CHATTER_GAP`]).
+    chatter_gap: f64,
     /// When an actor may next comment on what the player does.
     next_comment: f64,
     /// Until when each actor that commented on a fight watches quietly.
@@ -247,7 +255,8 @@ impl Default for Social {
             quiet: BTreeMap::new(),
             rng: Rng(0x5EED_C0DE),
             stats: SocialStats::default(),
-            next_chatter: None,
+            next_chatter: BTreeMap::new(),
+            chatter_gap: 0.0,
             next_comment: 0.0,
             observed: BTreeMap::new(),
             fleeing: BTreeMap::new(),
@@ -477,32 +486,35 @@ impl Ai {
         self.social.quiet.insert(actor, now + IDLE_LINE_AGAIN);
     }
 
-    /// Idle chatter (module notes): when the area's timer is due, an actor next to the
-    /// player that may chatter says its IdleChatter line.
+    /// Idle chatter (module notes): an actor near the player whose own timer is due and
+    /// that may chatter says its IdleChatter line.
     fn idle_chatter(&mut self, game: &mut Game, player: Place, events: &mut Vec<(FormId, AiEvent)>) {
         let now = game.time;
         let (lo, hi) = (setting(game, "fIdleChatterCommentTimer", CHATTER_MIN), setting(game, "fIdleChatterCommentTimerMax", CHATTER_MAX));
-        let due = *self.social.next_chatter.get_or_insert_with(|| now + self.social.rng.range(lo, hi) as f64);
-        if now < due || now < self.social.next_idle_line || game.speech.iter().any(|s| s.hello) {
+        if now < self.social.chatter_gap || game.speech.iter().any(|s| s.hello) {
             return;
         }
         let Some(topic) = game.data.by_edid("IdleChatter").filter(|t| game.data.topic_defs.contains_key(t)) else { return };
         let mut can: Vec<(FormId, f32)> = self
             .onlookers(game, player, fallout::ALLOW_IDLE_CHATTER)
             .into_iter()
-            .filter(|(a, _, d)| *d <= HELLO_DISTANCE && self.may_say_idle_line(*a, now) && game.greet_sight(*a, FormId::PLAYER_REF))
+            .filter(|(a, _, d)| *d <= CHATTER_HEARD && self.social.quiet.get(a).is_none_or(|&t| now >= t))
             .map(|(a, _, d)| (a, d))
             .collect();
-        // Nobody next to the player: due again as soon as someone is.
-        if can.is_empty() {
-            return;
-        }
-        self.social.next_chatter = Some(now + self.social.rng.range(lo, hi) as f64);
+        // Each its own timer, begun when it first could chatter.
+        let social = &mut self.social;
+        can.retain(|(a, _)| *social.next_chatter.entry(*a).or_insert_with(|| now + social.rng.range(lo, hi) as f64) <= now);
         while !can.is_empty() {
             let i = ((self.social.rng.next() * can.len() as f32) as usize).min(can.len() - 1);
             let (actor, away) = can.swap_remove(i);
+            if !game.greet_sight(actor, FormId::PLAYER_REF) {
+                continue;
+            }
+            // Its timer starts again whether it had a line or not.
+            let next = now + self.social.rng.range(lo, hi) as f64;
+            self.social.next_chatter.insert(actor, next);
             if let Some(line) = game.say_chatter(actor, topic) {
-                self.said_idle_line(actor, now);
+                self.social.chatter_gap = now + CHATTER_GAP;
                 events.push((actor, AiEvent::IdleChatter { line, away }));
                 return;
             }

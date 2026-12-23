@@ -46,7 +46,8 @@ Wasteland" 11, "Call Elevator" 10 …) and 59 activators ("Play Roulette", "Play
 GetRefActivationPromptOverride names it the reference's "Activation Prompt Override"
 [documented]. Under the crosshair the prompt's action line shows the reference's XATO,
 else its ACTI base's, in place of the action word ("Open", "Activate"); the second line
-(the name, or a door's destination) stays [hypothesis: the override replaces the verb].
+(the name, or a door's destination) is left empty (HUDMainMenu::SetInfoForRef @fnv
+0x00775a00, hudmainmenu.cpp: with a prompt of its own the name tile is set to "").
 It does not replace a lock's or key's line, nor an inaccessible door's.
 
 **A nameless activator with a prompt is offered.** An activator, talking activator or

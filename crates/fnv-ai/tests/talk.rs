@@ -1269,8 +1269,8 @@ fn start_conversation_near_the_player_talks_at_once() {
 }
 
 /// Idle chatter (fnv-ai social.rs, packages.md §7.7): an actor whose package allows it
-/// says its IdleChatter line next to the player once the area's timer (15 to 60 s by
-/// default) runs out; far from the player it says nothing.
+/// says its IdleChatter line near the player once its timer (15 to 60 s by default) runs
+/// out; far from the player it says nothing.
 #[test]
 fn an_actor_next_to_the_player_chatters_now_and_then() {
     let f = fixture();
@@ -1280,7 +1280,17 @@ fn an_actor_next_to_the_player_chatters_now_and_then() {
     s.player_to([CORNER[0] + 100.0, CORNER[1], 0.0]);
     s.run_social(70.0);
     let said: Vec<&AiEvent> = s.events().into_iter().filter(|e| matches!(e, AiEvent::IdleChatter { .. })).collect();
-    assert!(matches!(said.first(), Some(AiEvent::IdleChatter { line, away }) if line.0 == I_CHATTER && *away <= fnv_ai::social::HELLO_DISTANCE), "{:?}", s.events());
+    assert!(matches!(said.first(), Some(AiEvent::IdleChatter { line, away }) if line.0 == I_CHATTER && *away <= fnv_ai::social::CHATTER_HEARD), "{:?}", s.events());
+}
+
+/// It is heard across a room too, not only by a player who stands next to it: the timer is
+/// the actor's own (HighProcess::Update, fallout/ai/highprocess.cpp).
+#[test]
+fn chatter_is_heard_across_a_room() {
+    let f = fixture();
+    let mut s = sim(&f, R_IDLE, [CORNER[0] + 500.0, CORNER[1], 0.0]);
+    s.run_social(70.0);
+    assert!(s.events().iter().any(|e| matches!(e, AiEvent::IdleChatter { away, .. } if *away > fnv_ai::social::HELLO_DISTANCE)), "{:?}", s.events());
 }
 
 /// Hellos (fnv-ai social.rs; #2156, owner's playtest 2026-11-11): said from
@@ -1338,7 +1348,7 @@ fn idle_lines_wait_for_each_other_and_do_not_repeat() {
         spent += 10.0;
     }
     assert_eq!(count(&s), (1, 0), "within the actor's wait: {:?}", s.events());
-    // Its wait over: it chatters when the area's timer is due, but its one hello line
+    // Its wait over: it chatters when its timer is due, but its one hello line
     // is still remembered.
     while spent + 10.0 < IDLE_LINE_MEMORY {
         s.player_to(far);
