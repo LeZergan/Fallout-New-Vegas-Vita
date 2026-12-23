@@ -134,7 +134,11 @@ pub struct GameSound {
     pub note: Option<fn(String)>,
     creatures: HashMap<u32, HashMap<String, Kind>>,
     /// Footstep takes by (material, kind) (`sound/footsteps.txt`).
-    footsteps: HashMap<(String, String), Vec<String>>,
+    footsteps: HashMap<(String, String), Kind>,
+    /// The creatures' own steps: sets by foot (0 left, 1 right, 2 left back, 3 right back),
+    /// and the set of each creature base (the same file).
+    feet: HashMap<u32, HashMap<u32, Kind>>,
+    creature_feet: HashMap<u32, u32>,
     /// The sounds scripts play, by SOUN (`sound/script_sounds.txt`, `nvv-actors --soun`).
     scripted: HashMap<u32, Kind>,
     /// The items' pick-up and put-down SOUNs by base form, and the generic pair
@@ -155,6 +159,8 @@ pub const GUN_GAIN: f32 = 0.45;
 pub const CREATURE_GAIN: f32 = 0.9;
 pub const VOICE_GAIN: f32 = 1.0;
 pub const FOOTSTEP_GAIN: f32 = 0.4;
+/// Others' steps, at their nearest.
+pub const STEP_GAIN: f32 = 0.6;
 
 impl GameSound {
     /// Reads `actors/sounds.txt` under the cooked folder `dir` (missing: no creature sounds).
@@ -167,12 +173,29 @@ impl GameSound {
                 creatures.entry(r).or_default().insert(kind.to_string(), Kind { min, max, files: files.split(',').map(|s| format!("sound/{s}")).collect() });
             }
         }
-        let mut footsteps = HashMap::new();
+        let (mut footsteps, mut feet, mut creature_feet) = (HashMap::new(), HashMap::<u32, HashMap<u32, Kind>>::new(), HashMap::new());
         if let Ok(t) = std::fs::read_to_string(dir.join("sound").join("footsteps.txt")) {
             for l in t.lines() {
                 let f: Vec<&str> = l.split(' ').collect();
-                if f.len() == 4 && f[0] == "fst" {
-                    footsteps.insert((f[1].to_string(), f[2].to_string()), f[3].split(',').map(|s| format!("sound/{s}")).collect::<Vec<_>>());
+                let files = |w: &str| w.split(',').map(|s| format!("sound/{s}")).collect::<Vec<_>>();
+                let far = |w: Option<&&str>, or: f32| w.and_then(|w| w.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(or);
+                match f[..] {
+                    ["fst", material, kind, takes, ..] => {
+                        // (A cook before others' steps has no distances.)
+                        let k = Kind { min: far(f.get(4), 100.0), max: far(f.get(5), 1500.0), files: files(takes) };
+                        footsteps.insert((material.to_string(), kind.to_string()), k);
+                    }
+                    ["feet", set, foot, _, _, takes] => {
+                        if let (Ok(set), Ok(foot)) = (set.parse(), foot.parse()) {
+                            feet.entry(set).or_default().insert(foot, Kind { min: far(f.get(3), 100.0), max: far(f.get(4), 1500.0), files: files(takes) });
+                        }
+                    }
+                    ["crea", base, set] => {
+                        if let (Ok(base), Ok(set)) = (u32::from_str_radix(base, 16), set.parse()) {
+                            creature_feet.insert(base, set);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -215,7 +238,7 @@ impl GameSound {
                 scripted.insert(id, Kind { min, max, files: files.split(',').map(|s| format!("sound/{s}")).collect() });
             }
         }
-        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, note: None, creatures, footsteps, scripted, items, item_generic, doors, blasts, voice: Arc::new(Mutex::new(VoiceState::None)), generation: 0, rng: 0x1234_5678 }
+        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, note: None, creatures, footsteps, feet, creature_feet, scripted, items, item_generic, doors, blasts, voice: Arc::new(Mutex::new(VoiceState::None)), generation: 0, rng: 0x1234_5678 }
     }
 
     /// Gives reference `new` the creature sounds cooked for `like` (a spawn template: the
@@ -364,7 +387,7 @@ impl GameSound {
 
     /// The footstep takes of `materials` (to preload).
     pub fn footstep_files(&self, materials: &[&str]) -> Vec<String> {
-        self.footsteps.iter().filter(|((m, _), _)| materials.contains(&m.as_str())).flat_map(|(_, f)| f.iter().cloned()).collect()
+        self.footsteps.iter().filter(|((m, _), _)| materials.contains(&m.as_str())).flat_map(|(_, f)| f.files.iter().cloned()).collect()
     }
 
     /// The player's footstep of the first of `kinds` `material` has (dirt's when it has none).
@@ -372,8 +395,33 @@ impl GameSound {
         let has = |m: &str| kinds.iter().find_map(|k| self.footsteps.get(&(m.to_string(), k.to_string())));
         let files = has(material).or_else(|| has("Dirt")).cloned();
         if let Some(f) = files {
-            self.effect_on(&f, FOOTSTEP_GAIN, Volume::Footsteps);
+            self.effect_on(&f.files, FOOTSTEP_GAIN, Volume::Footsteps);
         }
+    }
+
+    /// Somebody else's footstep at `at`, as [`Self::footstep`]; heard from `ear` facing
+    /// `forward` (ImpactMixer::PlayFootstep @fnv 0x00837cc0).
+    pub fn footstep_at(&mut self, material: &str, kinds: &[&str], at: Vec3, ear: Vec3, forward: Vec3) {
+        let has = |m: &str| kinds.iter().find_map(|k| self.footsteps.get(&(m.to_string(), k.to_string())));
+        let step = has(material).or_else(|| has("Dirt")).map(|k| (k.files.clone(), k.min, k.max));
+        if let Some((files, min, max)) = step {
+            self.placed(&files, at, (min, max), ear, forward, STEP_GAIN, Volume::Footsteps);
+        }
+    }
+
+    /// How many feet the creature `base` is heard on (0: none, or not a creature).
+    pub fn creature_feet(&self, base: u32) -> u32 {
+        let set = self.creature_feet.get(&base).and_then(|s| self.feet.get(s));
+        set.map_or(0, |s| if s.contains_key(&2) || s.contains_key(&3) { 4 } else { 2 })
+    }
+
+    /// Creature `base` sets down its `fall`th foot of [`Self::creature_feet`]: on four feet
+    /// the left, the right back, the right, the left back [design: a walk's order].
+    pub fn creature_step(&mut self, base: u32, fall: u32, at: Vec3, ear: Vec3, forward: Vec3) {
+        let foot = if self.creature_feet(base) == 4 { [0, 3, 1, 2][fall as usize % 4] } else { fall % 2 };
+        let Some(k) = self.creature_feet.get(&base).and_then(|s| self.feet.get(s)).and_then(|s| s.get(&foot)) else { return };
+        let (files, min, max) = (k.files.clone(), k.min, k.max);
+        self.placed(&files, at, (min, max), ear, forward, STEP_GAIN, Volume::Footsteps);
     }
 
     fn random(&mut self, n: usize) -> usize {
@@ -526,6 +574,11 @@ impl GameSound {
     /// and `max` (a gunman's shot).
     #[allow(clippy::too_many_arguments)]
     pub fn effect_at(&mut self, files: &[String], at: Vec3, min: f32, max: f32, ear: Vec3, forward: Vec3, gain: f32) {
+        self.placed(files, at, (min, max), ear, forward, gain, Volume::Effects);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn placed(&mut self, files: &[String], at: Vec3, (min, max): (f32, f32), ear: Vec3, forward: Vec3, gain: f32, volume: Volume) {
         if files.is_empty() {
             return;
         }
@@ -534,7 +587,7 @@ impl GameSound {
             return;
         }
         let pick = files[self.random(files.len())].clone();
-        self.play(&pick, g * gain, pan, Volume::Effects);
+        self.play(&pick, g * gain, pan, volume);
     }
 
     /// The sounds scripts play, weapon sounds, etc.

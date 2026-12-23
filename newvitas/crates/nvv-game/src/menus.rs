@@ -1220,6 +1220,46 @@ pub struct ItemIcons {
     /// The picture in the slot, and the last picture that could not be read.
     in_slot: Option<u32>,
     failed: Option<u32>,
+    reader: Option<IconReader>,
+    /// The pictures read last, for a step back in the list (the newest last).
+    kept: std::collections::VecDeque<(u32, Vec<u8>)>,
+}
+
+/// The pictures' files read on a thread of their own: opened on the frame, each new row of a
+/// list held it for the card (about 57 ms a file on the Vita).
+struct IconReader {
+    ask: std::sync::mpsc::Sender<u32>,
+    got: std::sync::mpsc::Receiver<(u32, Option<Vec<u8>>)>,
+    asked: Option<u32>,
+}
+
+/// How many read pictures are kept (about 64 KiB each).
+const ICONS_KEPT: usize = 12;
+
+impl IconReader {
+    fn start(dir: std::path::PathBuf) -> Option<IconReader> {
+        let (ask, asked) = std::sync::mpsc::channel::<u32>();
+        let (tx, got) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("nv_icons".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                if let Some(place) = nvv_render::par::PLACE_BACKGROUND.get() {
+                    place();
+                }
+                while let Ok(mut n) = asked.recv() {
+                    // The list went on meanwhile: only the row it stands on now.
+                    while let Ok(later) = asked.try_recv() {
+                        n = later;
+                    }
+                    if tx.send((n, std::fs::read(dir.join(format!("{n}.dds"))).ok())).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(IconReader { ask, got, asked: None })
+    }
 }
 
 impl ItemIcons {
@@ -1274,6 +1314,43 @@ impl ItemIcons {
         Some((n.and_then(|n| self.show_picture(r, n)), desc))
     }
 
+    /// Picture `n`'s file, None until it is read (asked for here) or when it cannot be.
+    fn bytes(&mut self, n: u32) -> Option<Vec<u8>> {
+        if let Some(k) = self.kept.iter().position(|k| k.0 == n) {
+            let at = self.kept.remove(k)?;
+            self.kept.push_back(at);
+            return self.kept.back().map(|k| k.1.clone());
+        }
+        if self.reader.is_none() {
+            self.reader = IconReader::start(self.dir.clone());
+        }
+        let Some(reader) = self.reader.as_mut() else {
+            self.failed = Some(n);
+            return std::fs::read(self.dir.join(format!("{n}.dds"))).ok();
+        };
+        if reader.asked != Some(n) {
+            reader.asked = Some(n);
+            let _ = reader.ask.send(n);
+        }
+        let mut wanted = None;
+        while let Ok((m, bytes)) = reader.got.try_recv() {
+            if m == n {
+                reader.asked = None;
+                if bytes.is_none() {
+                    self.failed = Some(n);
+                }
+                wanted.clone_from(&bytes);
+            }
+            if let Some(b) = bytes {
+                self.kept.push_back((m, b));
+                if self.kept.len() > ICONS_KEPT {
+                    self.kept.pop_front();
+                }
+            }
+        }
+        wanted
+    }
+
     fn show_picture(&mut self, r: &mut nvv_render::Renderer, n: u32) -> Option<usize> {
         if self.in_slot == Some(n) {
             return self.slot;
@@ -1282,8 +1359,8 @@ impl ItemIcons {
             // Not read before: do not read the card again every frame.
             return None;
         }
+        let bytes = self.bytes(n)?;
         self.failed = Some(n);
-        let bytes = std::fs::read(self.dir.join(format!("{n}.dds"))).ok()?;
         let gl = &r.gl;
         match self.slot {
             Some(t) => {
@@ -1319,6 +1396,42 @@ mod tests {
             assert!(in_category(0, tab));
             assert_eq!((1..CATEGORIES.len()).filter(|c| in_category(*c, tab)).count(), 1);
         }
+    }
+
+    #[test]
+    fn item_pictures_are_read_off_the_frame_and_kept() {
+        let dir = std::env::temp_dir().join(format!("nvv-icons-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..20u32 {
+            std::fs::write(dir.join(format!("{n}.dds")), n.to_le_bytes()).unwrap();
+        }
+        let mut icons = ItemIcons { dir: dir.clone(), ..ItemIcons::default() };
+        let mut wait = |icons: &mut ItemIcons, n: u32| {
+            for _ in 0..2000 {
+                if let Some(b) = icons.bytes(n) {
+                    return Some(b);
+                }
+                if icons.failed == Some(n) {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("picture {n} never came");
+        };
+        // A list run through quickly: the last row's picture comes, whatever was skipped.
+        for n in 0..10 {
+            let _ = icons.bytes(n);
+        }
+        assert_eq!(wait(&mut icons, 9), Some(9u32.to_le_bytes().to_vec()));
+        // One step back and forth is there at once.
+        assert_eq!(wait(&mut icons, 8), Some(8u32.to_le_bytes().to_vec()));
+        assert_eq!(icons.bytes(9), Some(9u32.to_le_bytes().to_vec()));
+        for n in 0..20 {
+            assert!(wait(&mut icons, n).is_some());
+        }
+        assert!(icons.kept.len() <= ICONS_KEPT);
+        assert_eq!(wait(&mut icons, 99), None, "a missing file is told once");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

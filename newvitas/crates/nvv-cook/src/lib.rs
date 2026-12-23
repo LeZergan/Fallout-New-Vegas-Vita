@@ -4,9 +4,11 @@
 pub mod bake;
 pub mod cutout;
 pub mod dxt;
+pub mod grass;
 pub mod people;
 pub mod relief;
 pub mod shared;
+pub mod trees;
 pub mod collision;
 
 use bake::{Batches, Ground, Key, Vertex};
@@ -145,6 +147,8 @@ pub struct CookStats {
     pub speedtrees_skipped: usize,
     /// SpeedTree references drawn as crossed billboard quads.
     pub tree_billboards: usize,
+    /// Grass plants.
+    pub grass: usize,
     /// Jointed clutter drawn in the pose its reference stores (`XRGD`: skeletons).
     pub posed_clutter: usize,
     /// Loose objects left out of the bake (`nvv_cooked::loose`: drawn, taken and held at
@@ -198,6 +202,14 @@ struct Common {
     models: Memo<String, Option<Arc<Model>>>,
     /// TREE base → its billboard as a two-quad model.
     trees: Memo<u32, Option<Arc<Model>>>,
+    /// TREE base → its twig cards, for the cells near the player (`trees`).
+    bushes: Memo<u32, Option<Arc<Model>>>,
+    /// GRAS -> what grows, its picture, texture and alpha threshold (`grass`).
+    grasses: Memo<u32, Option<Arc<(grass::Kind, Vec<grass::Card>, String, u8)>>>,
+    /// LTEX -> the grass types it names.
+    grass_of: Memo<u32, Arc<Vec<u32>>>,
+    /// Worldspace -> its default water height.
+    world_water: Memo<u32, Option<f32>>,
     /// Source texture path → cooked file name (None when it could not be read).
     textures: Memo<String, Option<(String, u32)>>,
     /// Source texture path -> where it is solid and where clear.
@@ -534,6 +546,29 @@ impl<'a> Cooker<'a> {
         common.trees.get(base, || self.make_tree(base, spt_path))
     }
 
+    /// A SpeedTree near the player: twig cards about its crown (`trees`), else as far away.
+    fn bush_model(&mut self, base: u32, spt_path: &str) -> Option<Arc<Model>> {
+        let common = self.common.clone();
+        common.bushes.get(base, || self.make_bush(base, spt_path)).or_else(|| self.tree_model(base, spt_path))
+    }
+
+    fn make_bush(&mut self, base: u32, spt_path: &str) -> Option<Arc<Model>> {
+        let rec = self.store.get(base).ok().flatten()?;
+        let (w, h) = nvv_esm::typed::tree_billboard_size(&rec)?;
+        let icon = rec.find(b"ICON")?;
+        let icon: String = icon.iter().take_while(|&&b| b != 0).map(|&b| (b as char).to_ascii_lowercase()).collect();
+        let texture = format!("textures\\trees\\leaves\\{}", icon.trim().replace('/', "\\").trim_start_matches('\\'));
+        // CNAM: curvature, two angles, branch dimming, leaf dimming.
+        let dimming = rec.find(b"CNAM").and_then(|d| d.get(16..20).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))).unwrap_or(1.0);
+        let file = spt_path.rsplit('\\').next()?;
+        let bytes = self.vfs.read(spt_path).or_else(|| self.vfs.read(&format!("trees\\{file}")))?;
+        let tree = fnv_spt::Tree::parse(&bytes).map_err(|e| eprintln!("{spt_path}: {e}")).ok()?;
+        let part = trees::cards(&fnv_spt::generate(&tree), &tree.leaf_uvs, w.max(h), dimming, &texture)?;
+        let bound = |f: fn(f32, f32) -> f32, from: f32| std::array::from_fn(|i| part.positions.iter().map(|p| p[i]).fold(from, f));
+        let (min, max) = (bound(f32::min, f32::MAX), bound(f32::max, f32::MIN));
+        Some(Arc::new(Model { parts: vec![part], min, max }))
+    }
+
     fn make_tree(&self, base: u32, spt_path: &str) -> Option<Arc<Model>> {
         let size = self.store.get(base).ok().flatten().and_then(|r| nvv_esm::typed::tree_billboard_size(&r));
         let texture = nvv_esm::typed::tree_billboard_texture(spt_path);
@@ -567,7 +602,13 @@ impl<'a> Cooker<'a> {
         // in its persistent cell, not in the grid cell's own groups.
         let mut placements = cell.placements.clone();
         placements.extend(self.persistent_at(world, grid)?);
-        let cooked = self.bake(world, grid, origin, cell.land.as_ref(), &placements, cell.info.hidden_land);
+        let water = (cell.info.flags & 2 != 0).then(|| {
+            let common = self.common.clone();
+            let default = || common.world_water.get(world, || self.store.get(world).ok().flatten().and_then(|w| nvv_esm::sky::world_water(&w, &self.store.remapper(w.plugin)).0));
+            // XCLW 3.4e38: no height of its own (as `cook_water`).
+            cell.info.water_height.filter(|h| *h < 1e30).or_else(default)
+        });
+        let cooked = self.bake(world, grid, origin, cell.land.as_ref(), &placements, cell.info.hidden_land, water.flatten());
         let bytes = cooked.to_packed()?;
         self.stats.cell_bytes += bytes.len();
         write_file(&nvv_cooked::cell_path(&self.out, nvv_cooked::EXTERIOR_DIR, world, grid), &bytes)
@@ -600,8 +641,8 @@ impl<'a> Cooker<'a> {
     }
 
     /// Bakes landscape and placed objects around `origin` into a cooked cell.
-    fn bake(&mut self, world: u32, grid: (i32, i32), origin: [f32; 3], land: Option<&nvv_esm::typed::Land>, placements: &[Placement], hidden_land: u32) -> CookedCell {
-        self.bake_lit(world, grid, origin, land, placements, None, hidden_land)
+    fn bake(&mut self, world: u32, grid: (i32, i32), origin: [f32; 3], land: Option<&nvv_esm::typed::Land>, placements: &[Placement], hidden_land: u32, water: Option<f32>) -> CookedCell {
+        self.bake_lit(world, grid, origin, land, placements, None, hidden_land, water)
     }
 
     /// [`Self::bake`], with `light` multiplied into the vertex colours when given.
@@ -614,6 +655,7 @@ impl<'a> Cooker<'a> {
         placements: &[Placement],
         light: Option<&LightBake>,
         hidden_land: u32,
+        water: Option<f32>,
     ) -> CookedCell {
         let heights = land.and_then(|l| l.heights.as_ref());
         let mut texture_names: Vec<String> = Vec::new();
@@ -645,6 +687,17 @@ impl<'a> Cooker<'a> {
             }
         }
 
+        // Grass: near objects of one texture, a batch to a chunk.
+        if let Some(land) = land {
+            let corner = [grid.0 as f32 * 4096.0, grid.1 as f32 * 4096.0, 0.0];
+            for (chunk, texture, threshold, part) in self.grow(land, grid, hidden_land, water) {
+                let tex = tex_slot(self.texture(&texture, repeat_length(&part)));
+                let key = Key::new(chunk, tex, AlphaKind::Test, threshold, Tier::Small).two_sided(true);
+                self.stats.grass += part.positions.len() / 8;
+                batches.add(key, part.positions.len(), |i| (local(std::array::from_fn(|k| part.positions[i][k] + corner[k])), part.normals[i], part.uvs[i], part.colors[i]), &part.indices, None);
+            }
+        }
+
         // What lies under the landscape is never seen, unless the cell hides part of it.
         let ground = heights.filter(|_| hidden_land == 0).and_then(|h| Ground::new(h, origin[2]));
 
@@ -670,7 +723,7 @@ impl<'a> Cooker<'a> {
                 continue;
             }
             let model = if path.ends_with(".spt") {
-                match self.tree_model(p.base, &path) {
+                match self.bush_model(p.base, &path) {
                     Some(m) => {
                         self.stats.tree_billboards += 1;
                         m
@@ -745,6 +798,70 @@ impl<'a> Cooker<'a> {
         let mut cell = CookedCell { world, grid, origin, textures: texture_names, heights: heights.map(|h| h.to_vec()), ..Default::default() };
         self.finish_batches(batches, &mut cell);
         cell
+    }
+
+    /// The grass of a cell (`grass`): per chunk and texture its cards, from the cell's
+    /// south-west corner.
+    fn grow(&mut self, land: &nvv_esm::typed::Land, grid: (i32, i32), hidden: u32, water: Option<f32>) -> Vec<(u8, String, u8, Part)> {
+        let mut textures: Vec<u32> = land.base.iter().copied().chain(land.layers.iter().map(|l| l.texture)).filter(|&t| t != 0).collect();
+        textures.sort_unstable();
+        textures.dedup();
+        let (common, store) = (self.common.clone(), self.store);
+        let mut kinds: Vec<Arc<(grass::Kind, Vec<grass::Card>, String, u8)>> = Vec::new();
+        let mut grows = Vec::new();
+        for t in textures {
+            let names = common.grass_of.get(t, || {
+                let mut own = Vec::new();
+                if let Some(r) = store.get(t).ok().flatten() {
+                    let remap = store.remapper(r.plugin);
+                    let _ = r.visit(|s, d| {
+                        if s == b"GNAM" && d.len() >= 4 {
+                            own.push(remap(u32::from_le_bytes([d[0], d[1], d[2], d[3]])));
+                        }
+                    });
+                }
+                Arc::new(own)
+            });
+            let mut own = Vec::new();
+            for &g in names.iter().take(grass::TYPES) {
+                let Some(k) = common.grasses.get(g, || self.make_grass(g)) else { continue };
+                own.push(kinds.iter().position(|o| o.0.form == g).unwrap_or(kinds.len()));
+                if *own.last().unwrap_or(&0) == kinds.len() {
+                    kinds.push(k);
+                }
+            }
+            if !own.is_empty() {
+                grows.push((t, own));
+            }
+        }
+        if grows.is_empty() {
+            return Vec::new();
+        }
+        let plain: Vec<grass::Kind> = kinds.iter().map(|k| k.0.clone()).collect();
+        let mut parts: std::collections::BTreeMap<(u8, String, u8), Part> = Default::default();
+        for p in grass::place(land, grid, hidden, water, &plain, &grows) {
+            let k = &kinds[p.kind];
+            let chunk = chunk_of([p.at[0] - 2048.0, p.at[1] - 2048.0]);
+            grass::draw(parts.entry((chunk, k.2.clone(), k.3)).or_default(), &p, &k.1, k.0.fit);
+        }
+        parts.into_iter().map(|((c, t, a), p)| (c, t, a, p)).collect()
+    }
+
+    fn make_grass(&mut self, form: u32) -> Option<Arc<(grass::Kind, Vec<grass::Card>, String, u8)>> {
+        let kind = grass::Kind::of(&*self.store.get(form).ok().flatten()?, form)?;
+        let bytes = self.vfs.read(&kind.model)?;
+        let model = nvv_mesh::extract(&bytes, &self.schema).ok()?;
+        let part = model.parts.iter().max_by_key(|p| p.indices.len())?;
+        let texture = part.texture.clone()?;
+        let threshold = match part.alpha { Some(Alpha::Test(t)) => t, _ => 100 };
+        let cards = grass::cards(part);
+        let sheet = self.vfs.read(&texture);
+        let threshold = cards.iter().filter_map(|c| {
+            let (a, b) = ([c.uv[0], c.uv[2]], [c.uv[1].min(c.uv[3]), c.uv[1].max(c.uv[3])]);
+            let rect = if c.lying { [b[0], a[0], b[1], a[1]] } else { [a[0], b[0], a[1], b[1]] };
+            sheet.as_ref().map(|s| cutout::kept_ref(s, rect, threshold))
+        }).min().unwrap_or(threshold);
+        (!cards.is_empty()).then(|| Arc::new((kind, cards, texture, threshold)))
     }
 
     /// An alpha-tested part's triangles that are solid in its texture, then those that need the
@@ -1113,13 +1230,13 @@ impl<'a> Cooker<'a> {
             // DATA's fourth byte, Trans Delta: 30 s x it / 255 [NVForever fnv_world::sky,
             // a hypothesis; every New Vegas weather stores 255].
             let trans = rec.find(b"DATA").and_then(|d| d.get(3).copied()).unwrap_or(255);
-            let mut grades = [to_grade(&base); TIMES];
+            let mut grades: [_; TIMES] = std::array::from_fn(|t| to_grade(&base, t));
             for (t, &id) in w.adapters.iter().enumerate() {
                 if id == 0 {
                     continue;
                 }
                 if let Some(a) = self.store.get(id)?.and_then(|r| esm::adapter(&r)) {
-                    grades[t] = to_grade(&base.adapt(&a));
+                    grades[t] = to_grade(&base.adapt(&a), t);
                     stats.adapters += 1;
                 }
             }
@@ -1800,7 +1917,7 @@ impl<'a> Cooker<'a> {
         let grade = nvv_esm::sky::cell_image_space(&rec, &self.store.remapper(rec.plugin))
             .and_then(|id| self.store.get(id).ok().flatten())
             .and_then(|r| nvv_esm::sky::image_space(&r))
-            .map(|g| to_grade(&g));
+            .map(|g| to_grade(&g, nvv_cooked::sky::DAY));
         let mut bake = LightBake {
             ambient: l.map_or([60, 60, 60], |l| l.ambient).map(|v| v as f32 / 255.0),
             directional: l.map_or([80, 80, 80], |l| l.directional).map(|v| v as f32 / 255.0),
@@ -1818,7 +1935,7 @@ impl<'a> Cooker<'a> {
         }
         stats.lights += bake.lights.len();
         let before = self.stats.out_of_range_instances;
-        let cooked = self.bake_lit(0, (0, 0), origin, None, &shown, Some(&bake), 0);
+        let cooked = self.bake_lit(0, (0, 0), origin, None, &shown, Some(&bake), 0, None);
         stats.out_of_range += self.stats.out_of_range_instances - before;
         let bytes = cooked.to_packed()?;
         stats.bytes += bytes.len();
@@ -2390,7 +2507,12 @@ impl<'a> Cooker<'a> {
     }
 }
 
-fn to_grade(g: &nvv_esm::sky::Grade) -> nvv_cooked::sky::Grade {
+/// The grade of time of day `time`, with the sun's strength against the Mojave's clear
+/// weather then, whose light the renderer's colours are taken for [NVForever
+/// `fnv_world::imagespace::REFERENCE_DIMMER` and `sun_scale`, world.md §6 "Sunlight Dimmer"].
+fn to_grade(g: &nvv_esm::sky::Grade, time: usize) -> nvv_cooked::sky::Grade {
+    /// Sunrise, day, sunset, night, high noon, midnight.
+    const REFERENCE: [f32; nvv_cooked::sky::TIMES] = [1.65, 1.21, 1.3, 1.1, 1.21, 1.1];
     nvv_cooked::sky::Grade {
         saturation: g.saturation,
         contrast_avg_lum: g.contrast_avg_lum,
@@ -2398,6 +2520,8 @@ fn to_grade(g: &nvv_esm::sky::Grade) -> nvv_cooked::sky::Grade {
         brightness: g.brightness,
         tint: g.tint,
         tint_amount: g.tint_amount,
+        sky: if g.lum_ramp.is_finite() { g.lum_ramp.clamp(0.0, 8.0) } else { 1.0 },
+        sun: if g.sun_dimmer.is_finite() { (g.sun_dimmer / REFERENCE[time]).clamp(0.0, 8.0) } else { 1.0 },
     }
 }
 

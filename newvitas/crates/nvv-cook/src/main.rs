@@ -420,6 +420,7 @@ fn main() {
     }
     cooker.write_wanted().expect("wanted.txt");
     let s = &cooker.stats;
+    println!("{} grass plants", s.grass);
     println!(
         "cooked {} cells in {:.1} s: {} instances of {} models ({} failed, {} SpeedTree skipped, {} trees as billboards, {} out of range) -> {} batches, {} vertices, {} triangles, {:.1} MiB of cells",
         s.cells,

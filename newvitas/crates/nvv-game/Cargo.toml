@@ -13,6 +13,7 @@ nvv-cooked = { path = "../nvv-cooked" }
 nvv-render = { path = "../nvv-render" }
 nvv-audio = { path = "../nvv-audio" }
 nvv-phys = { path = "../nvv-phys" }
+nvv-ragdoll = { path = "../nvv-ragdoll" }
 fnv-combat = { path = "../../../nvforever/crates/fnv-combat" }
 fnv-sim = { path = "../../../nvforever/crates/fnv-sim" }
 serde = "1"

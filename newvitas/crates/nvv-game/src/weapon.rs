@@ -67,7 +67,7 @@ impl Default for DrawClips {
 }
 /// Where the reload's sounds fall, as fractions of the reload (magazine out, in, slide)
 /// [hypothesis: spaced over the reload; the game times them by the clip's text keys].
-const RELOAD_SOUND_AT: [f32; 4] = [0.08, 0.45, 0.78, 0.9];
+pub(crate) const RELOAD_SOUND_AT: [f32; 4] = [0.08, 0.45, 0.78, 0.9];
 
 #[derive(Clone, Debug)]
 pub struct WeaponDef {

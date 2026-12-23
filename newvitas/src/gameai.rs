@@ -631,6 +631,14 @@ impl GameAi {
     /// saloon, Boone at his post).
     pub fn enter(&mut self, g: &mut fnv_game::Game<'static>, actors: &[(u32, [f32; 3], bool)], arriving: bool) -> Option<String> {
         let t = crate::now_us();
+        // Where its time goes, for the log's line: the graph and its doors, those let go, those
+        // kept or taken on, those put at their package's place, the rest.
+        let (mut parts, mut last) = ([0u64; 5], t);
+        let mut part = |k: usize| {
+            let now = crate::now_us();
+            parts[k] = now.saturating_sub(last);
+            last = now;
+        };
         let (NavRequest { area, route }, (nav, pieces, ms_nav)) = self.ready.take()?;
         let tris = nav.tris.len();
         self.nav = nav;
@@ -649,6 +657,7 @@ impl GameAi {
         };
         let loaded = fnv_ai::LoadedArea { space, cells };
         self.linked = self.pieces.linked(area);
+        part(0);
         // Who walks here: those in the area and behind its doors, present and alive.
         let here: Vec<u32> = actors
             .iter()
@@ -664,6 +673,7 @@ impl GameAi {
             self.ai.agents.remove(a);
         }
         self.ai.set_loaded(Some(loaded));
+        part(1);
         let mut added = 0;
         let mut new_ones = Vec::new();
         for &r in &here {
@@ -692,6 +702,7 @@ impl GameAi {
                 }
             }
         }
+        part(2);
         // Already where their package has them, on a trip of the player's.
         let mut arrived = 0;
         if arriving {
@@ -715,6 +726,7 @@ impl GameAi {
                 }
             }
         }
+        part(3);
         // Their first packages and ways, the nearest first and a couple a frame.
         if let Some((_, eye)) = self.viewer {
             let far = |id: &FormId| actors.iter().find(|a| a.0 == id.0).map_or(f32::INFINITY, |a| (0..3).map(|k| (a.1[k] - eye[k]).powi(2)).sum());
@@ -723,8 +735,10 @@ impl GameAi {
         self.ai.queue_first_steps(new_ones);
         let _ = self.levels(g);
         self.level_check = 0.5;
+        part(4);
+        let split = parts.map(|p| format!("{:.1}", p as f32 / 1000.0)).join(" ");
         Some(format!(
-            "NPC AI: area {area:?}: {pieces} navmesh pieces ({} behind its doors, {} for travel), {tris} triangles, {} doors (assembled on a thread in {ms_nav:.0} ms); {} actors walk ({added} new, {arrived} already at their package's place, {} let go), in {:.0} ms on the main thread",
+            "NPC AI: area {area:?}: {pieces} navmesh pieces ({} behind its doors, {} for travel), {tris} triangles, {} doors (assembled on a thread in {ms_nav:.0} ms); {} actors walk ({added} new, {arrived} already at their package's place, {} let go), in {:.0} ms on the main thread ({split}: graph, let go, taken on, placed, levels)",
             self.linked.len(),
             self.route.len(),
             self.nav.stats.doors,

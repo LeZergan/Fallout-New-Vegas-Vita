@@ -1,6 +1,6 @@
 //! Loose objects in motion: one held by the player, dropped or thrown, falling and coming
-//! to rest. Each is one dynamic box (the model's bounds) in a small rapier world of its
-//! own (metres, 70 game units a metre), against the ground triangles around it; at rest it
+//! to rest. Each is one dynamic body of its model's own collision ([`BodyShape`]; the
+//! model's bounds as a box without it) in a small rapier world of its own (metres, 70 game units a metre), against the ground triangles around it; at rest it
 //! leaves the world and its pose is kept by the caller. Nothing here moves while nothing
 //! is held or falling.
 //!
@@ -19,19 +19,27 @@
 
 use crate::K;
 use glam::{Mat4, Quat, Vec3};
+use nvv_cooked::loose::{BodyShape, Part};
 use rapier3d::math::{Pose, Rotation, Vector};
 use rapier3d::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const STEP: f32 = 1.0 / 60.0;
 /// Normal step budget. One extra tick is allowed for a missed 30 Hz frame.
 pub const MAX_STEPS: usize = 3;
-/// Objects moving at once; the oldest one not held comes to rest where it is to make room.
+/// Objects moving at once; the slowest one not held comes to rest where it is to make room.
 pub const MAX_MOVING: usize = 10;
-/// Settled: slower than this (game units a second) and turning slower than [`REST_SPIN`]
-/// for [`REST_TIME`] seconds, or moving for [`MAX_SECONDS`] after it was let go.
-pub const REST_SPEED: f32 = 3.0;
-pub const REST_SPIN: f32 = 0.3;
+/// Models whose collision is kept built.
+const MAX_BUILT: usize = 96;
+/// Settled: asleep, or for [`REST_TIME`] seconds within this of where it was (game units,
+/// radians), or moving for [`MAX_SECONDS`] after it was let go. The original judges rest by
+/// the way from a kept pose too, not by the speed of the moment, so a thing that trembles in
+/// place rests: hkRigidMotionUtilCheckDeactivation (called at @fnv 0x00d29bf0,
+/// hkprigidmotionutil), m_fDeactivationReferenceDistance 0.02 m (@fnv 0x00c90b80,
+/// hkpworldcinfo) and its rotation bound 0.1305.
+pub const REST_WAY: f32 = 1.4;
+pub const REST_TURN: f32 = 0.1305;
 pub const REST_TIME: f32 = 0.4;
 pub const MAX_SECONDS: f32 = 8.0;
 /// Let go when the grip point stays this far from where it is wanted (caught on
@@ -39,6 +47,32 @@ pub const MAX_SECONDS: f32 = 8.0;
 /// a quick swipe of the finger moves the target farther than that for a frame or two].
 pub const DROP_GAP: f32 = 90.0;
 pub const DROP_AFTER: f32 = 0.25;
+/// An object may come to rest once its farthest point moves slower than this (game units a
+/// second) for half a second: NVForever's `PLACED_SLEEP_SPEED` (fnv-phys world.rs, its issue
+/// 2663). rapier rocks a thing that lies across two triangles meeting at a small angle
+/// between two tilts at 10-27 units a second for ever; its own threshold is 7.
+pub const SLEEP_SPEED: f32 = 21.0;
+/// How far outside its surface the original keeps contacts with fixed collision: the 0.1
+/// Havok units of a triangle mesh's radius.
+const GROUND_SHELL: f32 = 0.7;
+/// Nothing this heavy or heavier gives way to somebody walking into it, kg
+/// (bhkCharacterController::objectInteractionCallback @fnv 0x00c6f280, DAT_011b0128).
+pub const PUSH_MAX: f32 = 95.0;
+
+/// How many times the impulse that would bring an object of `mass` kg on collision `layer`
+/// up to a walker's pace it is given (the same callback): props over half [`PUSH_MAX`] and
+/// traps hardly budge, lighter props jump ahead, creatures' bodies (6) not at all.
+pub fn push_factor(layer: u8, mass: f32) -> f32 {
+    match layer & 0x7f {
+        _ if !(mass > 0.0 && mass < PUSH_MAX) => 0.0,
+        6 => 0.0,
+        10 if mass > PUSH_MAX * 0.5 => 0.1,
+        10 => 3.0,
+        14 => 0.1,
+        _ => 2.0,
+    }
+}
+
 /// A throw: this impulse (kg × game units a second) over the mass, at most
 /// [`THROW_MAX_SPEED`] [NVForever grab.md §3: 2500, 600].
 pub const THROW_IMPULSE: f32 = 2500.0;
@@ -66,8 +100,12 @@ struct Moving {
     scale: f32,
     /// Its mass, kg (the model's, not the box's volume's).
     mass: f32,
+    /// Its collision layer.
+    layer: u8,
     age: f32,
     still: f32,
+    /// The pose the way is measured from ([`REST_WAY`]).
+    kept: (Vec3, Quat),
     held: bool,
     wind: bool,
 }
@@ -83,14 +121,50 @@ struct Grip {
     far: f32,
 }
 
-/// An object lying still that those in motion run into: its world matrix (game units,
-/// uniform scale), its box's centre in its own frame (model units) and half sizes.
-#[derive(Clone, Copy, Debug)]
-pub struct Static {
+/// A loose object as the physics takes it: its world matrix (game units, uniform scale),
+/// its box's centre in its own frame (model units) and half sizes, its weight (kg), and its
+/// model's own collision, if cooked (`key` names the model: its shape is built once).
+#[derive(Clone, Debug)]
+pub struct Form {
     pub id: u32,
     pub pose: Mat4,
     pub centre: Vec3,
     pub half: Vec3,
+    pub mass: f32,
+    /// A ball of this radius the wind rolls (a tumbleweed).
+    pub radius: Option<f32>,
+    pub shape: Option<(u32, Arc<BodyShape>)>,
+}
+
+/// The pieces of one model's collision at one scale, about its box's centre (metres), with
+/// their volumes.
+type Pieces = Arc<Vec<(Pose, SharedShape, f32)>>;
+
+/// Builds the pieces of `f` (see [`Pieces`]); none of its own: its box.
+fn pieces(f: &Form, scale: f32) -> Vec<(Pose, SharedShape, f32)> {
+    let at = |p: &[f32; 3]| v((Vec3::from(*p) - f.centre) * scale);
+    let mut out = Vec::new();
+    if let Some(r) = f.radius.filter(|r| *r > 0.0) {
+        out.push((Pose::IDENTITY, SharedShape::ball(r * scale * K)));
+    } else if let Some((_, s)) = &f.shape {
+        for p in &s.parts {
+            out.extend(match p {
+                Part::Ball { at: c, radius } => Some((Pose::from_parts(at(c), Rotation::IDENTITY), SharedShape::ball(radius * scale * K))),
+                Part::Capsule { a, b, radius } => Some((Pose::IDENTITY, SharedShape::capsule(at(a), at(b), radius * scale * K))),
+                Part::Hull(points) => crate::hull::convex_hull(&points.iter().map(at).collect::<Vec<_>>()).map(|h| (Pose::IDENTITY, h)),
+            });
+        }
+    }
+    if out.is_empty() {
+        let hh = (f.half * scale).max(Vec3::splat(0.5)) * K;
+        out.push((Pose::IDENTITY, SharedShape::cuboid(hh.x, hh.y, hh.z)));
+    }
+    out.into_iter()
+        .map(|(p, s)| {
+            let vol = s.mass_properties(1.0).mass();
+            (p, s, if vol.is_finite() { vol.max(1e-9) } else { 1e-9 })
+        })
+        .collect()
 }
 
 /// The loose objects in motion.
@@ -100,7 +174,9 @@ pub struct LooseWorld {
     w: PhysicsWorld,
     moving: HashMap<u32, Moving>,
     /// The boxes of objects lying near those in motion, by object.
-    statics: HashMap<u32, (ColliderHandle, Mat4)>,
+    statics: HashMap<u32, (Vec<ColliderHandle>, Mat4)>,
+    /// Shapes built, by model and scale.
+    built: HashMap<(u32, u32), Pieces>,
     /// The ground's collider and the points it was gathered around.
     ground: Option<(ColliderHandle, Vec<Vec3>)>,
     grip: Option<Grip>,
@@ -121,12 +197,18 @@ fn back(p: Vector) -> Vec3 {
     Vec3::new(p.x / K, p.y / K, p.z / K)
 }
 
+/// A piece of `f`'s collision at `pose` with its friction, bounce and contact shell.
+fn dress(f: &Form, scale: f32, pose: Pose, shape: &SharedShape) -> ColliderBuilder {
+    let (friction, restitution, shell) = f.shape.as_ref().filter(|_| f.radius.is_none()).map_or((0.7, 0.1, 0.0), |s| (s.1.friction, s.1.restitution, s.1.shell));
+    ColliderBuilder::new(shape.clone()).position(pose).friction(friction).restitution(restitution).contact_skin(shell * scale * K)
+}
+
 impl LooseWorld {
     pub fn new() -> LooseWorld {
         let mut w = PhysicsWorld::new();
         w.integration_parameters.dt = STEP;
         w.gravity = Vector::new(0.0, 0.0, -9.81);
-        LooseWorld { max: MAX_MOVING, w, moving: HashMap::new(), statics: HashMap::new(), ground: None, grip: None, acc: 0.0 }
+        LooseWorld { max: MAX_MOVING, w, moving: HashMap::new(), statics: HashMap::new(), built: HashMap::new(), ground: None, grip: None, acc: 0.0 }
     }
 
     /// A world for more objects in motion at once (the gore of an exploded body).
@@ -161,48 +243,107 @@ impl LooseWorld {
     /// Puts object `id` in motion from its world matrix `pose` (game units, uniform scale),
     /// as a box of `half` sizes about `centre` (model units) of `mass` kg (at least 0.5).
     pub fn wake(&mut self, id: u32, pose: Mat4, centre: Vec3, half: Vec3, mass: f32) -> bool {
-        self.wake_shape(id, pose, centre, half, mass, None)
+        self.wake_as(&Form { id, pose, centre, half, mass, radius: None, shape: None })
     }
 
-    pub fn wake_shape(&mut self, id: u32, pose: Mat4, centre: Vec3, half: Vec3, mass: f32, radius: Option<f32>) -> bool {
-        if self.moving.contains_key(&id) {
+    /// The pieces `f` collides with, built once a model and scale.
+    fn pieces_of(&mut self, f: &Form, scale: f32) -> Pieces {
+        let Some(key) = f.shape.as_ref().filter(|_| f.radius.is_none()).map(|s| (s.0, scale.to_bits())) else {
+            return Arc::new(pieces(f, scale));
+        };
+        if self.built.len() >= MAX_BUILT && !self.built.contains_key(&key) {
+            self.built.clear();
+        }
+        self.built.entry(key).or_insert_with(|| Arc::new(pieces(f, scale))).clone()
+    }
+
+    /// Puts object `f` in motion where it lies.
+    pub fn wake_as(&mut self, f: &Form) -> bool {
+        if self.moving.contains_key(&f.id) {
             return true;
         }
-        // Room: the oldest one not held comes to rest where it is.
+        // Room: the slowest one not held comes to rest where it is.
         while self.moving.len() >= self.max {
-            let Some(old) = self.moving.iter().filter(|(_, m)| !m.held).max_by(|a, b| a.1.age.total_cmp(&b.1.age)).map(|(k, _)| *k) else { break };
+            let Some(old) = self.quietest_free() else { break };
             self.remove(old);
         }
-        let (s, q, t) = pose.to_scale_rotation_translation();
+        let (s, q, t) = f.pose.to_scale_rotation_translation();
         let scale = s.x.abs().max(1e-3);
         if !(q.is_finite() && t.is_finite()) {
             return false;
         }
-        let c = t + q * (centre * scale);
+        let c = t + q * (f.centre * scale);
         let body = RigidBodyBuilder::dynamic().pose(Pose::from_parts(v(c), Rotation::from_xyzw(q.x, q.y, q.z, q.w))).linear_damping(0.05).angular_damping(0.3).ccd_enabled(true).build();
         let h = self.w.insert_body(body);
-        let hh = (half * scale).max(Vec3::splat(0.5)) * K;
-        // The model's mass, not the box's volume's.
-        let mass = if mass.is_finite() { mass.max(0.5) } else { 1.0 };
-        // Those in motion meet the ground and the boxes lying about (group 2) and one another
-        // (group 1).
-        let shape = match radius {
-            Some(r) if r > 0.0 => ColliderBuilder::ball(r * scale * K),
-            _ => ColliderBuilder::cuboid(hh.x, hh.y, hh.z),
-        };
-        let collider = shape.mass(mass).friction(0.7).restitution(0.1).collision_groups(InteractionGroups::new(Group::GROUP_1, Group::GROUP_1 | Group::GROUP_2, InteractionTestMode::And)).build();
-        self.w.insert_collider(collider, Some(h));
-        self.moving.insert(id, Moving { body: h, centre, scale, mass, age: 0.0, still: 0.0, wind: radius.is_some(), held: false });
+        // rapier counts a step as still while half the farthest point's way is under the
+        // threshold (fnv-phys `PhysWorld::insert_ref`).
+        if f.radius.is_none() {
+            if let Some(b) = self.w.bodies.get_mut(h) {
+                b.activation_mut().normalized_linear_threshold = SLEEP_SPEED * K * 0.5;
+            }
+        }
+        // The model's mass, not the shape's volume's, shared out by volume.
+        let mass = if f.mass.is_finite() { f.mass.max(0.5) } else { 1.0 };
+        let parts = self.pieces_of(f, scale);
+        let volume: f32 = parts.iter().map(|p| p.2).sum();
+        // Those in motion meet the ground and the objects lying about (group 2) and one
+        // another (group 1).
+        for (pose, shape, vol) in parts.iter() {
+            let col = dress(f, scale, *pose, shape).mass(mass * vol / volume).collision_groups(InteractionGroups::new(Group::GROUP_1, Group::GROUP_1 | Group::GROUP_2, InteractionTestMode::And));
+            self.w.insert_collider(col.build(), Some(h));
+        }
+        self.moving.insert(f.id, Moving { body: h, centre: f.centre, scale, mass, layer: f.shape.as_ref().map_or(4, |s| s.1.layer), age: 0.0, still: 0.0, kept: (c, q), wind: f.radius.is_some(), held: false });
         true
     }
 
-    /// The moving object not held that has moved longest: the one [`LooseWorld::wake`]
-    /// takes out to make room ([`MAX_MOVING`]), for the caller to keep its pose first.
-    pub fn oldest_free(&self) -> Option<u32> {
-        self.moving.iter().filter(|(_, m)| !m.held).max_by(|a, b| a.1.age.total_cmp(&b.1.age)).map(|(k, _)| *k)
+    /// How fast object `id` moves, its turning at its box's edge with it (game units a
+    /// second), while it moves here.
+    pub fn speed(&self, id: u32) -> Option<f32> {
+        let b = self.w.bodies.get(self.moving.get(&id)?.body)?;
+        if b.is_sleeping() {
+            return Some(0.0);
+        }
+        let reach = b.colliders().iter().filter_map(|c| Some(self.w.colliders.get(*c)?.shape().compute_local_bounding_sphere())).map(|s| s.center.length() + s.radius).fold(0.0, f32::max);
+        Some((b.linvel().length() + b.angvel().length() * reach) / K)
     }
 
-    /// The player walking into moving object `id`: its speed along the push (game units
+    /// The moving object not held that is slowest: the one [`LooseWorld::wake_as`] takes out
+    /// to make room, for the caller to keep its pose first.
+    pub fn quietest_free(&self) -> Option<u32> {
+        self.moving.iter().filter(|(_, m)| !m.held).filter_map(|(k, _)| Some((*k, self.speed(*k)?))).min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))).map(|(k, _)| k)
+    }
+
+    /// Somebody walking at `vel` against moving object `id`, touching it at `at` (game units),
+    /// `into` leading into it: an impulse there for nine tenths of the speed they close at,
+    /// times [`push_factor`], and none once it goes ahead of them
+    /// (hkpCharacterProxy::applySurfaceInteractions @fnv 0x00cacf80). Its bound, the
+    /// character's strength, is not known and not kept. Returns whether it was pushed.
+    pub fn push(&mut self, id: u32, at: Vec3, into: Vec3, vel: Vec3) -> bool {
+        let Some(m) = self.moving.get_mut(&id).filter(|m| !m.held) else { return false };
+        let factor = push_factor(m.layer, m.mass);
+        let n = into.normalize_or_zero();
+        if factor <= 0.0 || n == Vec3::ZERO || !(at.is_finite() && vel.is_finite()) {
+            return false;
+        }
+        let Some(b) = self.w.bodies.get_mut(m.body) else { return false };
+        let (p, n) = (v(at), Vector::new(n.x, n.y, n.z));
+        let closing = vel.dot(into.normalize_or_zero()) * K - b.velocity_at_point(p).dot(n);
+        if closing <= 0.0 {
+            return false;
+        }
+        let props = b.mass_properties();
+        let arm = (p - props.world_com).cross(n);
+        let give = (props.effective_world_inv_inertia * arm).dot(arm) + props.effective_inv_mass.x;
+        let impulse = 0.9 * closing / give * factor;
+        if !(give > 0.0 && impulse.is_finite()) {
+            return false;
+        }
+        b.apply_impulse_at_point(n * impulse, p, true);
+        m.age = 0.0;
+        true
+    }
+
+    /// Something striking moving object `id`: its speed along the push (game units
     /// a second) is brought up to `vel`'s, and it rises at least at `vel.z` (a kick).
     pub fn shove(&mut self, id: u32, vel: Vec3) {
         let Some(m) = self.moving.get_mut(&id) else { return };
@@ -225,45 +366,35 @@ impl LooseWorld {
         b.set_linvel(v(now), true);
     }
 
-    /// The objects lying still that those in motion run into: these boxes, replacing the
-    /// last (one that came back is moved, one no longer named is let go). An object that is
-    /// in motion here is not one of them.
-    pub fn set_statics(&mut self, boxes: &[Static]) {
-        let keep: std::collections::HashSet<u32> = boxes.iter().filter(|b| !self.moving.contains_key(&b.id)).map(|b| b.id).collect();
-        let gone: Vec<u32> = self.statics.keys().filter(|k| !keep.contains(k)).copied().collect();
+    /// The objects lying still that those in motion run into: these, replacing the last (one
+    /// that came back is moved, one no longer named is let go). An object that is in motion
+    /// here is not one of them.
+    pub fn set_statics(&mut self, lying: &[Form]) {
+        let keep: std::collections::HashSet<u32> = lying.iter().filter(|b| !self.moving.contains_key(&b.id)).map(|b| b.id).collect();
+        // Moved since (a neighbour came to rest elsewhere): put there anew.
+        let stale = |id: &u32, was: &Mat4| !keep.contains(id) || lying.iter().any(|b| b.id == *id && !was.abs_diff_eq(b.pose, 0.05));
+        let gone: Vec<u32> = self.statics.iter().filter(|(k, s)| stale(k, &s.1)).map(|(k, _)| *k).collect();
         for k in gone {
-            if let Some((h, _)) = self.statics.remove(&k) {
+            for h in self.statics.remove(&k).into_iter().flat_map(|s| s.0) {
                 self.w.remove_collider(h);
             }
         }
-        for b in boxes.iter().filter(|b| keep.contains(&b.id)) {
-            let (s, q, t) = b.pose.to_scale_rotation_translation();
+        for f in lying.iter().filter(|b| keep.contains(&b.id)) {
+            let (s, q, t) = f.pose.to_scale_rotation_translation();
             let scale = s.x.abs().max(1e-3);
-            if !(q.is_finite() && t.is_finite()) {
+            if !(q.is_finite() && t.is_finite()) || self.statics.contains_key(&f.id) {
                 continue;
             }
-            if let Some((h, was)) = self.statics.get_mut(&b.id) {
-                // Moved since (a neighbour came to rest elsewhere): follow it.
-                if was.abs_diff_eq(b.pose, 0.05) {
-                    continue;
-                }
-                let c = t + q * (b.centre * scale);
-                if let Some(col) = self.w.colliders.get_mut(*h) {
-                    col.set_position(Pose::from_parts(v(c), Rotation::from_xyzw(q.x, q.y, q.z, q.w)));
-                }
-                *was = b.pose;
-                continue;
-            }
-            let c = t + q * (b.centre * scale);
-            let hh = (b.half * scale).max(Vec3::splat(0.5)) * K;
-            let col = ColliderBuilder::cuboid(hh.x, hh.y, hh.z)
-                .position(Pose::from_parts(v(c), Rotation::from_xyzw(q.x, q.y, q.z, q.w)))
-                .friction(0.7)
-                .restitution(0.1)
-                .collision_groups(InteractionGroups::new(Group::GROUP_2, Group::GROUP_1, InteractionTestMode::And))
-                .build();
-            let h = self.w.insert_collider(col, None);
-            self.statics.insert(b.id, (h, b.pose));
+            let at = Pose::from_parts(v(t + q * (f.centre * scale)), Rotation::from_xyzw(q.x, q.y, q.z, q.w));
+            let parts = self.pieces_of(f, scale);
+            let handles = parts
+                .iter()
+                .map(|(pose, shape, _)| {
+                    let col = dress(f, scale, at * *pose, shape).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::GROUP_1, InteractionTestMode::And));
+                    self.w.insert_collider(col.build(), None)
+                })
+                .collect();
+            self.statics.insert(f.id, (handles, f.pose));
         }
     }
 
@@ -285,7 +416,7 @@ impl LooseWorld {
         let verts: Vec<Vector> = tris.iter().flat_map(|t| t.iter().map(|p| v(*p))).collect();
         let idx: Vec<[u32; 3]> = (0..tris.len() as u32).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
         if let Ok(mesh) = SharedShape::trimesh(verts, idx) {
-            let g = self.w.insert_collider(ColliderBuilder::new(mesh).friction(0.8).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::GROUP_1, InteractionTestMode::And)).build(), None);
+            let g = self.w.insert_collider(ColliderBuilder::new(mesh).friction(0.8).contact_skin(GROUND_SHELL * K).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::GROUP_1, InteractionTestMode::And)).build(), None);
             self.ground = Some((g, centres));
             for m in self.moving.values() {
                 self.w.wake_up(m.body, true);
@@ -376,7 +507,7 @@ impl LooseWorld {
         let m = self.moving.get(&id)?;
         let b = self.w.bodies.get(m.body)?;
         let c = back(b.position().translation);
-        let low = self.w.colliders.get(*b.colliders().first()?)?.compute_aabb().mins.z / K;
+        let low = b.colliders().iter().filter_map(|c| Some(self.w.colliders.get(*c)?.compute_aabb().mins.z)).fold(f32::MAX, f32::min) / K;
         (c.is_finite() && low.is_finite()).then_some((c, (c.z - low).max(0.0)))
     }
 
@@ -470,9 +601,13 @@ impl LooseWorld {
                 rested.push(*id);
                 continue;
             };
-            let speed = b.linvel().length() / K;
-            let spin = b.angvel().length();
-            m.still = if b.is_sleeping() || (speed < REST_SPEED && spin < REST_SPIN) { m.still + dt } else { 0.0 };
+            let at = b.position();
+            let now = (back(at.translation), Quat::from_xyzw(at.rotation.x, at.rotation.y, at.rotation.z, at.rotation.w).normalize());
+            if b.is_sleeping() || (now.0.distance(m.kept.0) < REST_WAY && now.1.angle_between(m.kept.1) < REST_TURN) {
+                m.still += dt;
+            } else {
+                (m.still, m.kept) = (0.0, now);
+            }
             if m.still >= REST_TIME || m.age >= MAX_SECONDS {
                 rested.push(*id);
             }
@@ -517,7 +652,7 @@ mod tests {
         let mut w = LooseWorld::new();
         w.set_ground(&floor(), Vec3::ZERO);
         // A wall of a box at x 60, and a box shoved at it.
-        w.set_statics(&[Static { id: 9, pose: Mat4::from_translation(Vec3::new(60.0, 0.0, 20.0)), centre: Vec3::ZERO, half: Vec3::new(10.0, 40.0, 20.0) }]);
+        w.set_statics(&[Form { id: 9, pose: Mat4::from_translation(Vec3::new(60.0, 0.0, 20.0)), centre: Vec3::ZERO, half: Vec3::new(10.0, 40.0, 20.0), mass: 1.0, radius: None, shape: None }]);
         assert!(w.wake(7, Mat4::from_translation(Vec3::new(0.0, 0.0, 10.0)), Vec3::ZERO, Vec3::splat(10.0), 5.0));
         for _ in 0..60 {
             w.shove(7, Vec3::new(300.0, 0.0, 0.0));
@@ -543,7 +678,7 @@ mod tests {
     fn one_through_the_land_is_set_back_on_it() {
         let mut w = LooseWorld::new();
         w.set_ground(&floor(), Vec3::ZERO);
-        assert!(w.wake_shape(7, Mat4::from_translation(Vec3::new(0.0, 0.0, -40.0)), Vec3::ZERO, Vec3::splat(20.0), 5.0, Some(20.0)));
+        assert!(w.wake_as(&Form { id: 7, pose: Mat4::from_translation(Vec3::new(0.0, 0.0, -40.0)), centre: Vec3::ZERO, half: Vec3::splat(20.0), mass: 5.0, radius: Some(20.0), shape: None }));
         w.step(1.0 / 30.0);
         let (at, down) = w.middle(7).unwrap();
         assert!(at.z < -39.0 && (down - 20.0).abs() < 1.0, "{at:?} {down}");
@@ -567,7 +702,7 @@ mod tests {
         }
         let at = w.pose(7).unwrap().w_axis;
         assert!(at.x > 60.0 && at.y.abs() < 20.0, "{at:?}");
-        assert_eq!(w.oldest_free(), Some(7));
+        assert_eq!(w.quietest_free(), Some(7));
     }
 
     pub(super) fn floor() -> Vec<[Vec3; 3]> {
@@ -658,7 +793,7 @@ mod wind_tests {
         for (radius, speed, rolls) in [(None, 1.0, false), (Some(48.0), 0.0, false), (Some(48.0), 0.5, true)] {
             let mut w = LooseWorld::new();
             w.set_ground(&super::tests::floor(), Vec3::ZERO);
-            assert!(w.wake_shape(7, Mat4::from_translation(Vec3::Z * 48.0), Vec3::ZERO, Vec3::splat(48.0), 2.5, radius));
+            assert!(w.wake_as(&Form { id: 7, pose: Mat4::from_translation(Vec3::Z * 48.0), centre: Vec3::ZERO, half: Vec3::splat(48.0), mass: 2.5, radius: radius, shape: None }));
             for _ in 0..60 { w.step_wind(1.0/30.0, speed); }
             let pose = w.pose(7).unwrap();
             assert_eq!(pose.w_axis.x < -5.0, rolls, "{pose:?}");

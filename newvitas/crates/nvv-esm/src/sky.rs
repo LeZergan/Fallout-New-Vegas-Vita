@@ -177,16 +177,19 @@ pub struct Grade {
     pub brightness: f32,
     pub tint: [f32; 3],
     pub tint_amount: f32,
+    /// The HDR block's "LUM Ramp No Tex" and "Sunlight Dimmer".
+    pub lum_ramp: f32,
+    pub sun_dimmer: f32,
 }
 
 impl Default for Grade {
     fn default() -> Self {
-        Grade { saturation: 1.0, contrast_avg_lum: 0.5, contrast: 1.0, brightness: 1.0, tint: [1.0; 3], tint_amount: 0.0 }
+        Grade { saturation: 1.0, contrast_avg_lum: 0.5, contrast: 1.0, brightness: 1.0, tint: [1.0; 3], tint_amount: 0.0, lum_ramp: 1.0, sun_dimmer: 1.0 }
     }
 }
 
 /// IMGS DNAM's cinematic block: byte 100 of a 152-byte DNAM, byte 96 of the 148- and
-/// 132-byte ones [observed: NVForever world.md §6].
+/// 132-byte ones; the HDR block's floats 8 and 11 [observed: NVForever world.md §6].
 pub fn image_space(r: &RecordData) -> Option<Grade> {
     if &r.header.sig != b"IMGS" {
         return None;
@@ -201,6 +204,8 @@ pub fn image_space(r: &RecordData) -> Option<Grade> {
         brightness: at(3)?,
         tint: [at(4)?, at(5)?, at(6)?],
         tint_amount: at(7)?,
+        lum_ramp: f32_at(&d, 32)?,
+        sun_dimmer: f32_at(&d, 44)?,
     })
 }
 
@@ -224,6 +229,8 @@ pub struct Adapter {
     pub contrast_avg_lum: MultAdd,
     pub contrast: MultAdd,
     pub brightness: MultAdd,
+    pub lum_ramp: MultAdd,
+    pub sun_dimmer: MultAdd,
     /// TNAM's first key: RGB and alpha (the amount).
     pub tint: Option<([f32; 3], f32)>,
 }
@@ -239,7 +246,7 @@ pub fn adapter(r: &RecordData) -> Option<Adapter> {
     let tint = r.find(b"TNAM").filter(|d| d.len() >= 20).map(|d| {
         ([f32_at(&d, 4).unwrap(), f32_at(&d, 8).unwrap(), f32_at(&d, 12).unwrap()], f32_at(&d, 16).unwrap())
     });
-    Some(Adapter { saturation: pair(0x11), contrast_avg_lum: pair(0x12), contrast: pair(0x13), brightness: pair(0x14), tint })
+    Some(Adapter { saturation: pair(0x11), contrast_avg_lum: pair(0x12), contrast: pair(0x13), brightness: pair(0x14), lum_ramp: pair(0x08), sun_dimmer: pair(0x0B), tint })
 }
 
 impl Grade {
@@ -266,6 +273,8 @@ impl Grade {
             brightness: a.brightness.apply(self.brightness),
             tint,
             tint_amount,
+            lum_ramp: a.lum_ramp.apply(self.lum_ramp),
+            sun_dimmer: a.sun_dimmer.apply(self.sun_dimmer),
         }
     }
 }

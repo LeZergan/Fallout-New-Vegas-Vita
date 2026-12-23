@@ -236,9 +236,12 @@ pub fn live_fight(cooked: &Path, game: &mut fnv_game::Game<'static>, ai: &mut ga
             let fighting = npcsense::settle_round(Some(&cd), game, &people, &hits_to_react, &mut flee_checks, &mut detect_log, &mut |_| {});
             hits_to_react.clear();
             combat.sync_player_fights(|r| game.combat_target_of(FormId(r)) == Some(FormId::PLAYER_REF), |_| {});
-            for (r, flees) in fighting {
+            for (r, foe, flees) in fighting {
                 let Some(&(i, id)) = fighters.iter().find(|f| f.1 .0 == r) else { continue };
                 if flees {
+                    if let Some(&(j, _)) = fighters.iter().find(|f| f.1 .0 == foe) {
+                        combat.flee_from.insert(r, j);
+                    }
                     combat.begin_flight(r);
                     continue;
                 }

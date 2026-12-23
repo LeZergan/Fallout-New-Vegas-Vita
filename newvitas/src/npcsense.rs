@@ -394,8 +394,8 @@ pub fn hear(g: &mut fnv_game::Game<'_>, me: &PlayerSense, people: &[Seen], noise
 
 /// The end of a detection round: who was not measured is lost, crimes and hostility are
 /// settled, hits (victim, attacker, where) make their victims turn and fight, allies take up
-/// fights and comrades are alarmed. Back: who of `people` now fights the player, and
-/// whether each flees from it (`hitrules::flees_now`). `probe(k)` as [`measure_player`].
+/// fights and comrades are alarmed. Back: who of `people` now fights the player, or runs from
+/// anyone: the actor, its enemy, and whether it flees (`hitrules::flees_now`). `probe(k)` as [`measure_player`].
 pub fn settle_round(
     cd: Option<&crate::hitrules::CombatData>,
     g: &mut fnv_game::Game<'static>,
@@ -404,7 +404,7 @@ pub fn settle_round(
     checks: &mut crate::hitrules::FleeChecks,
     log: &mut Vec<String>,
     probe: &mut dyn FnMut(usize),
-) -> Vec<(u32, bool)> {
+) -> Vec<(u32, u32, bool)> {
     let player = FormId::PLAYER_REF;
     g.detection.measures_player = true;
     g.begin_detection_round();
@@ -457,36 +457,37 @@ pub fn settle_round(
     if allies > 0 || alarmed > 0 {
         log.push(format!("Detection: {allies} allies take up the fight, {alarmed} comrades alarmed"));
     }
-    let player_at = g.world.peek(player).map(|s| s.pos);
     // A confidence modifier belongs to this fight only. CombatState_CheckShouldFlee
     // (decomp src/staging/blk_009a0000_od.cpp @fnv 0x009a1380) requires
     // a target and compares the actor's own modified confidence.
-    checks.retain(|&r, _| g.combat_target_of(FormId(r)) == Some(player));
+    checks.retain(|&r, _| g.combat_target_of(FormId(r)).is_some());
     let mut out = Vec::new();
     for p in people {
         let id = FormId(p.id);
         if g.is_dead(id) || g.ai_off(id) {
             continue;
         }
-        // Being on a target list does not mean the actor picked the player.
-        if g.combat_target_of(id) != Some(player) {
-            continue;
-        }
+        // Its own pick: being on a target list does not mean it fights that one. Whoever it
+        // is, the same check decides (@fnv 0x009a1380 asks only that there is a target).
+        let Some(foe) = g.combat_target_of(id) else { continue };
+        let foe_at = g.world.peek(foe).map(|s| s.pos);
         // Respect the rules engine's active flight, including ForceFlee.
         // A stale renderer flag cannot turn a new encounter into a rout.
         let flees = if let Some(f) = g.awareness.tactics.flights.get(&id) {
-            if f.from != player {
+            if f.from != foe {
                 continue;
             }
-            player_at.is_none_or(|at| crate::hitrules::still_flees(g, id, at, checks, log))
-        } else if crate::hitrules::flees_now(cd, g, id, checks, log) {
-            let Some(at) = player_at else { continue };
-            g.start_flight(id, player, at);
+            foe_at.is_none_or(|at| crate::hitrules::still_flees(g, id, foe, at, checks, log))
+        } else if crate::hitrules::flees_now(cd, g, id, foe, checks, log) {
+            let Some(at) = foe_at else { continue };
+            g.start_flight(id, foe, at);
             true
         } else {
             false
         };
-        out.push((p.id, flees));
+        if flees || foe == player {
+            out.push((p.id, foe.0, flees));
+        }
     }
     probe(9);
     out

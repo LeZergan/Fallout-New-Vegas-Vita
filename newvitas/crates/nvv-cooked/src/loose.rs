@@ -160,6 +160,76 @@ impl ItemLook {
     }
 }
 
+/// One convex piece of a loose object's collision, in its model's frame and units.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
+    Ball { at: [f32; 3], radius: f32 },
+    Capsule { a: [f32; 3], b: [f32; 3], radius: f32 },
+    /// The convex hull of the points (a box: its corners).
+    Hull(Vec<[f32; 3]>),
+}
+
+/// `actors/loose_shapes.txt`: the collision of a loose object's model as its file has it
+/// (the dynamic bhkRigidBody's shape, friction and restitution), a line a model:
+/// `<model> <layer> <friction> <restitution> <shell>[ <material>]|b x y z r|c ax ay az bx by bz r|h x y z ...`.
+/// `shell`: how far outside its surface the original keeps contacts; `layer`: its collision
+/// layer (4 clutter, 5 weapon, 10 props, 14 trap), which decides how a walker pushes it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BodyShape {
+    pub layer: u8,
+    pub friction: f32,
+    pub restitution: f32,
+    pub shell: f32,
+    /// The Havok material it is made of (none in an older cook).
+    pub material: Option<u8>,
+    pub parts: Vec<Part>,
+}
+
+impl BodyShape {
+    pub const FILE: &'static str = "loose_shapes.txt";
+    /// The most pieces and the most points of a piece a line may have.
+    pub const PARTS: usize = 16;
+    pub const POINTS: usize = 64;
+
+    pub fn line(&self, model: &str) -> String {
+        let nums = |v: &[f32]| v.iter().map(|v| format!("{:.3}", if v.is_finite() { *v } else { 0.0 })).collect::<Vec<_>>().join(" ");
+        let mut out = format!("{model} {} {}", self.layer, nums(&[self.friction, self.restitution, self.shell]));
+        if let Some(m) = self.material {
+            out += &format!(" {m}");
+        }
+        for p in &self.parts {
+            out += "|";
+            out += &match p {
+                Part::Ball { at, radius } => format!("b {}", nums(&[at[0], at[1], at[2], *radius])),
+                Part::Capsule { a, b, radius } => format!("c {}", nums(&[a[0], a[1], a[2], b[0], b[1], b[2], *radius])),
+                Part::Hull(points) => format!("h {}", nums(&points.iter().flatten().copied().collect::<Vec<_>>())),
+            };
+        }
+        out
+    }
+
+    pub fn parse(l: &str) -> Option<(String, BodyShape)> {
+        let mut pieces = l.trim_end().split('|');
+        let mut head = pieces.next()?.split(' ');
+        let model = head.next().filter(|m| !m.is_empty())?.to_string();
+        let layer = head.next()?.parse().ok()?;
+        let mut n = || head.next()?.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+        let mut s = BodyShape { layer, friction: n()?, restitution: n()?, shell: n()?, material: None, parts: Vec::new() };
+        s.material = head.next().map(|m| m.parse()).transpose().ok()?;
+        for piece in pieces {
+            let (kind, rest) = piece.split_once(' ')?;
+            let v: Vec<f32> = rest.split(' ').map(|v| v.parse::<f32>().ok().filter(|v| v.is_finite())).collect::<Option<_>>()?;
+            s.parts.push(match (kind, v.len()) {
+                ("b", 4) if v[3] > 0.0 => Part::Ball { at: [v[0], v[1], v[2]], radius: v[3] },
+                ("c", 7) if v[6] > 0.0 => Part::Capsule { a: [v[0], v[1], v[2]], b: [v[3], v[4], v[5]], radius: v[6] },
+                ("h", k) if k % 3 == 0 && (12..=3 * Self::POINTS).contains(&k) => Part::Hull(v.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect()),
+                _ => return None,
+            });
+        }
+        (!s.parts.is_empty() && s.parts.len() <= Self::PARTS).then_some((model, s))
+    }
+}
+
 impl Loose {
     pub fn line(&self) -> String {
         let flags: String = [(self.item, 't'), (self.holdable, 'h'), (self.disabled, 'd'), (self.fixed, 'f')].iter().filter(|f| f.0).map(|f| f.1).collect();
@@ -225,6 +295,26 @@ mod tests {
         let l = ItemLook { base: 0x15169, model: "a b".into(), mass: 2.5, centre: [1.0, -2.0, 0.25], half: [3.0, 4.0, 5.0] };
         assert_eq!(ItemLook::parse(&l.line()), Some(l));
         assert_eq!(ItemLook::parse("00015169 1 2 3"), None);
+    }
+
+    #[test]
+    fn a_shape_reads_back() {
+        let s = BodyShape {
+            layer: 10,
+            friction: 0.5,
+            restitution: 0.25,
+            shell: 0.7,
+            material: Some(9),
+            parts: vec![
+                Part::Ball { at: [1.0, 2.0, 3.0], radius: 3.5 },
+                Part::Capsule { a: [0.0; 3], b: [0.0, 0.0, -8.0], radius: 2.0 },
+                Part::Hull(vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.5]]),
+            ],
+        };
+        assert_eq!(BodyShape::parse(&s.line("ab.nvm")), Some(("ab.nvm".into(), s)));
+        assert_eq!(BodyShape::parse("ab.nvm 4 0.5 0.2 0.0|b 0 0 0 1").map(|s| s.1.material), Some(None), "an older cook");
+        assert_eq!(BodyShape::parse("ab.nvm 4 0.5 0.2 0.0"), None, "no pieces");
+        assert_eq!(BodyShape::parse("ab.nvm 4 0.5 0.2 0.0|h 1 2 3"), None, "no volume");
     }
 
     #[test]

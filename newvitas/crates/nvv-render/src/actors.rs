@@ -572,6 +572,10 @@ pub struct ActorSet {
     /// their own within [`LOOSE_DISTANCE`] and the view.
     pub loose: Vec<SwapObject>,
     pub loose_foliage: Vec<bool>,
+    /// The loose objects a companion's Search and Mark perk marks while the player aims
+    /// (by their place in [`Self::loose`]), and the glow's strength and colour now.
+    pub loose_marked: Vec<bool>,
+    pub mark_glow: (f32, [f32; 3]),
     /// The objects that move in place in the place shown (`AnimObject`).
     pub animated: Vec<AnimObject>,
     pending: std::collections::HashSet<String>,
@@ -795,6 +799,8 @@ impl ActorSet {
             objects: Vec::new(),
             loose: Vec::new(),
             loose_foliage: Vec::new(),
+            loose_marked: Vec::new(),
+            mark_glow: (0.0, [0.0; 3]),
             animated: Vec::new(),
             pending: Default::default(),
             tx,
@@ -870,6 +876,8 @@ impl ActorSet {
             objects: Vec::new(),
             loose: Vec::new(),
             loose_foliage: Vec::new(),
+            loose_marked: Vec::new(),
+            mark_glow: (0.0, [0.0; 3]),
             animated: Vec::new(),
             pending: Default::default(),
             tx,
@@ -2216,8 +2224,14 @@ impl ActorSet {
                 unsafe { begin(r) };
                 drew_any = true;
             }
-            let light = &crate::lamps::lit(room_light, &lamps, c);
-            let look = SkinLook { foliage: self.loose_foliage.get(index).copied().unwrap_or(false), ..Default::default() };
+            let mut light = crate::lamps::lit(room_light, &lamps, c);
+            let glow = self.loose_marked.get(index).copied().unwrap_or(false).then(|| {
+                let (k, c) = self.mark_glow;
+                light.ambient += Vec3::from(c) * k * 0.8;
+                ([65535.0; 4], [c[0], c[1], c[2], k])
+            });
+            let light = &light;
+            let look = SkinLook { foliage: self.loose_foliage.get(index).copied().unwrap_or(false), glow, ..Default::default() };
             self.stats.triangles += unsafe {
                 draw_model_skin(r, &self.programs, &m, &ONE_BONE, &loose_vp, &o.world, camera, light, o.texture, &look, None, [None; 2], None, level_of(&m, &o.world))
             };

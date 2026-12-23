@@ -94,7 +94,7 @@ impl Effect {
 
     /// The grade as an affine map (row-major 3 × 3, then the offset), as the world's.
     pub fn affine(&self) -> [f32; 12] {
-        nvv_cooked::sky::Grade { saturation: self.saturation, contrast_avg_lum: 0.5, contrast: self.contrast, brightness: self.brightness, tint: self.tint, tint_amount: self.tint_amount }.affine()
+        nvv_cooked::sky::Grade { saturation: self.saturation, contrast_avg_lum: 0.5, contrast: self.contrast, brightness: self.brightness, tint: self.tint, tint_amount: self.tint_amount, ..Default::default() }.affine()
     }
 }
 

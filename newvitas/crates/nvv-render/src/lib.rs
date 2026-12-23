@@ -23,6 +23,7 @@ pub mod thirdperson;
 pub mod pad;
 pub mod ui;
 pub mod blastfx;
+pub mod marks;
 pub mod texture;
 
 use glam::{Mat4, Vec3};

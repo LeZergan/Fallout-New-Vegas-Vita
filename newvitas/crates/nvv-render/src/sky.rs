@@ -241,9 +241,17 @@ impl Sky {
             }
             None => dist(w),
         };
+        // The sky's own brightness, and the sun's against the Mojave's clear weather.
+        let level = {
+            let now = w.grade(d, hour);
+            let was = from.map_or((now, 1.0), |(f, k)| (f.grade(d, hour), k));
+            let mix = |a: f32, b: f32| a + (b - a) * was.1;
+            (mix(was.0.sky, now.sky), mix(was.0.sun, now.sun))
+        };
+        let lit = |c: [f32; 3]| c.map(|v| v * level.0);
         let light = Lighting {
             sun_dir: sun.to_light,
-            sun_col: Vec3::from(col(model::SUNLIGHT)),
+            sun_col: Vec3::from(col(model::SUNLIGHT)) * level.1,
             ambient: Vec3::from(col(model::AMBIENT)),
             fog_col: Vec3::from(fog),
             fog_near,
@@ -268,16 +276,16 @@ impl Sky {
             days: 0.0,
             light,
             clear: [fog[0], fog[1], fog[2], 1.0],
-            horizon: col(model::HORIZON),
-            lower: col(model::SKY_LOWER),
-            upper: col(model::SKY_UPPER),
+            horizon: lit(col(model::HORIZON)),
+            lower: lit(col(model::SKY_LOWER)),
+            upper: lit(col(model::SKY_UPPER)),
             sun_color: col(model::SUN),
             sun,
             moon_dir: -orbit,
             sun_height: orbit.z.clamp(-1.0, 1.0).asin().to_degrees(),
             stars: col(model::STARS),
             glare: from.map_or(w.glare as f32, |(f, k)| f.glare as f32 + (w.glare as f32 - f.glare as f32) * k) / 54.0,
-            clouds: std::array::from_fn(|l| w.cloud_color(d, l, hour)),
+            clouds: std::array::from_fn(|l| w.cloud_color(d, l, hour).map(|v| v * w.grade(d, hour).sky)),
         }
     }
 
@@ -336,7 +344,7 @@ impl Sky {
                 if let Some((p, a)) = was {
                     if let Some(tex) = self.cloud_textures.get(p).and_then(|t| t[layer]) {
                         let w = &self.data.weathers[p];
-                        let c = w.cloud_color(&self.data, layer, f.hour);
+                        let c = w.cloud_color(&self.data, layer, f.hour).map(|v| v * w.grade(&self.data, f.hour).sky);
                         r.draw_sky(part, &model, SkyPaint::Textured { texture: tex, color: [c[0], c[1], c[2], a], scroll: w.cloud_offset(layer, seconds), add: false });
                     }
                 }

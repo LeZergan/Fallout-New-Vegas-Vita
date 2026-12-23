@@ -56,6 +56,8 @@ firstperson  nvv-actors   {data} {esm} {nif} {out} --firstperson WeapNV9mmPistol
 arms         nvv-actors   {data} {esm} {nif} {out} --arms {plugins}
 pipboy       nvv-actors   {data} {esm} {nif} {out} --pipboy {plugins}
 footsteps    nvv-actors   {data} {esm} {nif} {out} --footsteps {plugins}
+# The marks shots and explosions leave on what they strike.
+marks        nvv-actors   {data} {esm} {nif} {out} --marks {plugins}
 loot         nvv-actors   {data} {esm} {nif} {out} --loot {plugins}
 furniture    nvv-actors   {data} {esm} {nif} {out} --furniture {plugins}
 loose        nvv-actors   {data} {esm} {nif} {out} --loose {plugins}

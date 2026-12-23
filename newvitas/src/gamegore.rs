@@ -54,6 +54,17 @@ impl GameLayer {
         g.world.peek(FormId(r)).map(|s| s.base.0)
     }
 
+    /// The step sound of the armour actor `r` wears beside the ground's: power armour's, else
+    /// heavy armour's (HasPowerArmorFootsteps, Actor_IsHeavyBodyArmorWorn).
+    pub fn armour_step(&self, r: u32) -> Option<&'static str> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let id = FormId(r);
+        if g.wears_power_armor(id) {
+            return Some("ArmorPower");
+        }
+        matches!(fnv_game::combat::worn_armor_class(&g.world, id), fnv_sim::forms::ArmorClass::Heavy).then_some("Armor")
+    }
+
     /// The box reference `r` fills in the world: its base's bounds where the game has it.
     pub fn ref_shape(&self, r: u32) -> Option<nvv_game::pick::Shape> {
         let GameLayer::Running(g, ..) = self else { return None };

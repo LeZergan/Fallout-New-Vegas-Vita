@@ -63,6 +63,17 @@ impl Footsteps {
     }
 }
 
+/// The footfall a looping walk or run clip of `len` seconds passes as it goes from `was` to
+/// `now` (its running time), `feet` to a round, counted from the clip's start [design: the
+/// feet evenly spaced; the original has a key in the clip for each].
+pub fn footfall(was: f32, now: f32, len: f32, feet: u32) -> Option<u32> {
+    if !(len > 0.05 && feet > 0 && now > was && now - was < len) {
+        return None;
+    }
+    let fall = |t: f32| (t * feet as f32 / len).floor() as i64;
+    (fall(now) > fall(was)).then(|| fall(now).rem_euclid(feet as i64) as u32)
+}
+
 /// The ground's material for the footstep sounds when the collision gives none.
 pub fn material(interior: bool, on_landscape: bool) -> &'static str {
     if !interior && on_landscape {
@@ -119,6 +130,16 @@ pub fn kinds(kind: &'static str, stairs: bool) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_walking_clip_sets_its_feet_down_in_turn() {
+        let falls = |feet: u32| (0..60).filter_map(|k| footfall(k as f32 / 30.0, (k + 1) as f32 / 30.0, 1.0, feet)).collect::<Vec<_>>();
+        assert_eq!(falls(2), [1, 0, 1, 0]);
+        assert_eq!(falls(4), [1, 2, 3, 0, 1, 2, 3, 0]);
+        assert_eq!(footfall(0.4, 0.4, 1.0, 2), None, "stands still");
+        assert_eq!(footfall(5.0, 0.0, 1.0, 2), None, "the clip began again");
+        assert_eq!(footfall(0.0, 0.5, 0.0, 2), None);
+    }
 
     #[test]
     fn running_alternates_feet_every_stride() {

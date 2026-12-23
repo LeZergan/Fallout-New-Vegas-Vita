@@ -48,6 +48,7 @@ impl CookStats {
         self.models_failed += o.models_failed;
         self.speedtrees_skipped += o.speedtrees_skipped;
         self.tree_billboards += o.tree_billboards;
+        self.grass += o.grass;
         self.posed_clutter += o.posed_clutter;
         self.loose_left_out += o.loose_left_out;
         self.out_of_range_instances += o.out_of_range_instances;

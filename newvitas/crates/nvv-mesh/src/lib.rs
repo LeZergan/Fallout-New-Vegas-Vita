@@ -196,6 +196,9 @@ pub(crate) fn material_lit(dec: &Decoded, shape: &Struct) -> (Option<String>, Op
                 // BSShaderNoLightingProperty names its texture directly.
                 texture = prop.text("file_name").and_then(normalize_texture);
             }
+        } else if dec.is_a(idx, "TallGrassShaderProperty") && texture.is_none() {
+            // Grass names its texture in its shader [NVForever grass.md §2].
+            texture = prop.text("file_name").and_then(normalize_texture);
         } else if dec.is_a(idx, "NiTexturingProperty") && texture.is_none() {
             texture = prop
                 .strukt("base_texture")

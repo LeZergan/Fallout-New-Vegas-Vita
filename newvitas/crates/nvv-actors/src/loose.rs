@@ -7,7 +7,7 @@ use crate::{weapon, Out};
 use fnv_esm::LoadOrder;
 use fnv_sim::{FormId, FormStore};
 use fnv_world::WorldIndex;
-use nvv_cooked::loose::{kind, Bodies, ItemLook, Loose};
+use nvv_cooked::loose::{kind, Bodies, BodyShape, ItemLook, Loose, Part};
 use std::collections::{HashMap, HashSet};
 
 /// The model path a base form is drawn with in the world (`MODL`; an armour's `MOD2`, its
@@ -38,6 +38,59 @@ fn bodies(out: &mut Out, path: &str) -> (Bodies, f32) {
     let dynamic: Vec<&fnv_collide::shape::CollisionObject> = objects.iter().filter(|o| o.motion == fnv_collide::shape::Motion::Dynamic && o.layer as i64 != nvv_cooked::loose::LAYER_NONCOLLIDABLE).collect();
     let mass = dynamic.first().map_or(0.0, |o| o.mass).max(0.0);
     (Bodies { dynamic: dynamic.len(), other: objects.len() - dynamic.len() }, if mass.is_finite() { mass } else { 0.0 })
+}
+
+/// The convex pieces of a shape under `iso` (model units).
+fn pieces(shape: &fnv_collide::shape::Shape, iso: &fnv_collide::shape::Iso, out: &mut Vec<Part>) {
+    use fnv_collide::shape::Shape;
+    match shape {
+        Shape::Sphere { radius } => out.push(Part::Ball { at: iso.translation, radius: *radius }),
+        Shape::Capsule { a, b, radius } => out.push(Part::Capsule { a: iso.apply(*a), b: iso.apply(*b), radius: *radius }),
+        Shape::Compound { children } => children.iter().for_each(|(at, s)| pieces(s, &iso.compose(at), out)),
+        Shape::Box { .. } | Shape::ConvexHull { .. } | Shape::TriMesh { .. } => {
+            let mut points = Vec::new();
+            shape.bound_points(iso, &mut |p| points.push(p));
+            out.push(Part::Hull(outermost(points)));
+        }
+    }
+}
+
+/// At most [`BodyShape::POINTS`] of `points`: with more, the farthest one each way of a
+/// sphere of directions (their hull is the shape's to within a few hundredths).
+fn outermost(points: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
+    let n = BodyShape::POINTS;
+    if points.len() <= n {
+        return points;
+    }
+    let mut keep: Vec<usize> = (0..n)
+        .filter_map(|i| {
+            let z = 1.0 - (2 * i + 1) as f32 / n as f32;
+            let (r, a) = ((1.0 - z * z).sqrt(), i as f32 * 2.399_963_2);
+            let d = [r * a.cos(), r * a.sin(), z];
+            let along = |p: &[f32; 3]| p[0] * d[0] + p[1] * d[1] + p[2] * d[2];
+            (0..points.len()).max_by(|&a, &b| along(&points[a]).total_cmp(&along(&points[b])))
+        })
+        .collect();
+    keep.sort();
+    keep.dedup();
+    keep.into_iter().map(|k| points[k]).collect()
+}
+
+/// The collision a model falls and rolls with: its one dynamic body's.
+fn body_shape(out: &mut Out, path: &str) -> Option<BodyShape> {
+    let bytes = out.vfs.read(path)?;
+    let file = fnv_nif::file::NifFile::parse(&bytes, Some(&out.schema)).ok()?;
+    let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &out.schema);
+    let (objects, _) = fnv_collide::nif::collision_objects(&file, &dec);
+    let o = objects.iter().find(|o| o.motion == fnv_collide::shape::Motion::Dynamic && o.layer as i64 != nvv_cooked::loose::LAYER_NONCOLLIDABLE)?;
+    let mut parts = Vec::new();
+    pieces(&o.shape, &o.node_transform.compose(&o.body_transform), &mut parts);
+    parts.retain(|p| !matches!(p, Part::Hull(v) if v.len() < 4));
+    parts.truncate(BodyShape::PARTS);
+    let material = o.material.and_then(|m| u8::try_from(m).ok());
+    let s = BodyShape { layer: o.layer, friction: o.friction.max(0.0), restitution: o.restitution.max(0.0), shell: o.shell.max(0.0), material, parts };
+    // What the game reads back is what counts.
+    BodyShape::parse(&s.line("-")).map(|(_, s)| s)
 }
 
 /// Cooks `actors/loose.txt`; returns a summary.
@@ -80,6 +133,11 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
         // drawn here, out of its cell's bake (`nvv_cooked::loose::toggled`).
         let switched = nvv_cooked::loose::toggled(sig, off, p.enable_parent.is_some() || scripted.has(r, base));
         let (item, holdable, fixed) = match kind(sig, b, posed) {
+            // Scenery whose model has a dynamic body stands still all the same: the original
+            // gives a static or a static collection fixed motion once it is loaded
+            // (TESObjectREFR::InitHavok @fnv 0x005768b0, form types 0x20 and 0x21). Drawn
+            // here (the cells' bake leaves it out), never held, shot about or pushed.
+            Some(_) if matches!(&sig, b"STAT" | b"SCOL") => (false, false, true),
             Some((item, holdable)) => (item, holdable, false),
             None if switched && !posed => (false, false, true),
             None => continue,
@@ -152,6 +210,39 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
         text.lines().count(),
         cooked.values().filter(|m| m.is_some()).count()
     )
+}
+
+/// `actors/loose_shapes.txt`: the collision each model in `loose.txt` and `item_looks.txt`
+/// falls with ([`BodyShape`]), beside them (also for a cook made before it was known).
+pub fn shapes(lo: &LoadOrder, forms: &FormStore, out: &mut Out) {
+    let dir = out.dir.join(nvv_cooked::actors::ACTOR_DIR);
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+    let (loose, looks) = (read("loose.txt"), read(ItemLook::FILE));
+    assert!(!loose.is_empty(), "cook --loose first");
+    // Each model and a base drawn with it.
+    let mut models: std::collections::BTreeMap<String, u32> = Default::default();
+    for l in loose.lines().filter_map(Loose::parse).filter(|l| !l.fixed) {
+        if let Some(m) = l.model {
+            models.entry(m).or_insert(l.base);
+        }
+    }
+    for l in looks.lines().filter_map(ItemLook::parse) {
+        models.entry(l.model).or_insert(l.base);
+    }
+    let (mut text, mut none, mut points) = (String::new(), 0, 0);
+    for (model, base) in &models {
+        let path = forms.sig(FormId(*base)).and_then(|sig| model_path(lo, *base, sig)).map(|m| format!("meshes\\{}", m.to_ascii_lowercase().replace('/', "\\")));
+        match path.and_then(|p| body_shape(out, &p)) {
+            Some(s) => {
+                points += s.parts.iter().map(|p| if let Part::Hull(v) = p { v.len() } else { 0 }).sum::<usize>();
+                text += &s.line(model);
+                text.push('\n');
+            }
+            None => none += 1,
+        }
+    }
+    std::fs::write(dir.join(BodyShape::FILE), &text).expect("loose_shapes.txt");
+    println!("loose shapes: {} models ({points} hull points), {none} without a dynamic body (their box is used)", text.lines().count());
 }
 
 /// Optional supplement for old loose.txt cooks. Only single dynamic wind bodies.

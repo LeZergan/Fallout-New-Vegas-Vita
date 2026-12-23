@@ -782,6 +782,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fnv-spt"
+version = "0.9.2"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fnv-ui"
 version = "0.9.2"
 dependencies = [
@@ -1617,6 +1624,7 @@ dependencies = [
  "fnv-dds",
  "fnv-font",
  "fnv-nif",
+ "fnv-spt",
  "meshopt",
  "nvv-cooked",
  "nvv-esm",
@@ -1708,6 +1716,7 @@ dependencies = [
  "nvv-audio",
  "nvv-cooked",
  "nvv-phys",
+ "nvv-ragdoll",
  "nvv-render",
  "serde",
  "serde_json",

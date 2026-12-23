@@ -60,6 +60,8 @@ pub struct Script {
     /// Sticks held across the lines after (`hold lx ly rx ry`; `hold` alone lets go): moving
     /// while pictures are taken.
     hold: Option<(u8, u8, u8, u8)>,
+    /// The buttons kept down with it (`hold 128 128 128 128 l`).
+    hold_buttons: u32,
     /// Seconds since the last press of a line that presses in turn, and since its business
     /// was last on.
     beat: f32,
@@ -120,12 +122,13 @@ impl Script {
             info!("Script: writes isolated in bench-saves");
         }
         info!("Script: {} lines", lines.len());
-        Some(Self { lines, t: 0.0, shot: None, black: 0, pace: 1.0, hold: None, beat: 0.0, quiet: 0.0 })
+        Some(Self { lines, t: 0.0, shot: None, black: 0, pace: 1.0, hold: None, hold_buttons: 0, beat: 0.0, quiet: 0.0 })
     }
 
     /// One frame: what the pad holds now. False: the script ends the run.
     pub fn step(&mut self, pad: &mut sys::SceCtrlData, mut world: Option<&mut World>, dt: f32) -> bool {
         self.t += dt;
+        pad.buttons |= self.hold_buttons;
         if let Some(h) = self.hold {
             (pad.lx, pad.ly, pad.rx, pad.ry) = h;
         }
@@ -167,6 +170,7 @@ impl Script {
             }
             "hold" => {
                 self.hold = (words.len() >= 5).then(|| (num(1, 128.0) as u8, num(2, 128.0) as u8, num(3, 128.0) as u8, num(4, 128.0) as u8));
+                self.hold_buttons = words.get(5).map_or(0, |b| button(b));
                 true
             }
             "stick" => {

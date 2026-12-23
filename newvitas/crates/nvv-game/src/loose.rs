@@ -3,9 +3,11 @@
 
 use glam::{Mat3, Mat4, Quat, Vec3};
 use nvv_cooked::interiors::Place;
-use nvv_cooked::loose::Loose;
+use nvv_cooked::loose::{BodyShape, Loose};
+use nvv_ragdoll::loose::Form;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 /// How far from the eye a loose object can be taken or held, game units [NVForever
 /// grab.md §3: the activation reach, 150].
@@ -69,6 +71,12 @@ impl LooseObj {
         angles(Mat3::from_quat(self.rot))
     }
 
+    /// Its box under `m`: the centre and the three half axes.
+    fn box_at(&self, m: &Mat4) -> [Vec3; 4] {
+        let h = self.half;
+        [m.transform_point3(Vec3::from(self.centre)), m.transform_vector3(Vec3::X * h[0]), m.transform_vector3(Vec3::Y * h[1]), m.transform_vector3(Vec3::Z * h[2])]
+    }
+
     /// Radius of its box at its scale.
     pub fn radius(&self) -> f32 {
         Vec3::from(self.half).length() * self.scale
@@ -87,11 +95,6 @@ pub const FIXED_SOLID_MAX: f32 = 150.0;
 /// [design: the original's character controller pushes every Havok object it meets; what
 /// it walks against is the game's, unmeasured].
 pub const SOLID_HALF: f32 = 8.0;
-/// The heaviest object the player pushes by walking into it, kg; heavier ones stand fast
-/// [design: the barrels weigh 45-50 kg (`Barrel01`, `NVWoodBarrel`, `ToxicBarrel`), the
-/// Nellis crates 60 and up].
-pub const PUSH_MAX: f32 = 55.0;
-
 /// A loose object near the player as a box: its index, world centre and axes (each
 /// scaled by its half size), mass, and whether it stands in the way.
 #[derive(Clone, Copy, Debug)]
@@ -115,6 +118,71 @@ impl Solid {
             })
             .fold(f32::MAX, f32::min)
     }
+
+    /// Where the player's capsule at `feet` meets the box, and the level way into it.
+    pub fn contact(&self, feet: Vec3, spheres: &[f32]) -> Option<(Vec3, Vec3)> {
+        let near = |z: &f32| {
+            let c = feet + Vec3::Z * *z;
+            (c, nvv_phys::box_closest(c, self.centre, self.axes))
+        };
+        let (c, at) = spheres.iter().map(near).min_by(|a, b| a.0.distance_squared(a.1).total_cmp(&b.0.distance_squared(b.1)))?;
+        let into = [at - c, self.centre - c].into_iter().map(|d| Vec3::new(d.x, d.y, 0.0)).find(|d| d.length() > 0.5)?;
+        Some((at, into.normalize()))
+    }
+}
+
+/// What the player leans on: an object pushed for [`Leaning::PATIENCE`] seconds that got less
+/// than [`Leaning::PROGRESS`] of the walker's own way is wedged, and stands fast until the
+/// player lets off it or pushes another way. Without this a barrel between the player and the
+/// bar is thrown against the wood every frame and trembles [design: the original's player
+/// keeps pushing].
+#[derive(Default)]
+pub struct Leaning {
+    on: HashMap<u32, Lean>,
+}
+
+struct Lean {
+    from: Vec3,
+    into: Vec3,
+    /// Seconds since `from`, and since the last touch.
+    t: f32,
+    off: f32,
+    wedged: bool,
+}
+
+impl Leaning {
+    pub const PATIENCE: f32 = 0.4;
+    pub const PROGRESS: f32 = 0.25;
+    const LET_OFF: f32 = 0.5;
+    /// The push has turned: the cosine of 30 degrees.
+    const TURNED: f32 = 0.866;
+
+    /// A frame of `dt` seconds.
+    pub fn frame(&mut self, dt: f32) {
+        self.on.retain(|_, l| {
+            l.t += dt;
+            l.off += dt;
+            l.off < Self::LET_OFF
+        });
+    }
+
+    /// The player walking at `pace` touches object `id`, now at `at`, leading `into` it:
+    /// whether it is to be pushed.
+    pub fn push(&mut self, id: u32, at: Vec3, into: Vec3, pace: f32) -> bool {
+        let new = Lean { from: at, into, t: 0.0, off: 0.0, wedged: false };
+        let l = self.on.entry(id).or_insert(Lean { ..new });
+        l.off = 0.0;
+        if l.into.dot(into) < Self::TURNED {
+            *l = new;
+        } else if !l.wedged && l.t >= Self::PATIENCE {
+            if at.distance(l.from) < Self::PROGRESS * pace * l.t {
+                l.wedged = true;
+            } else {
+                *l = new;
+            }
+        }
+        !l.wedged
+    }
 }
 
 /// Where loose objects are grouped: an interior, or an exterior grid cell.
@@ -131,6 +199,23 @@ fn bucket(place: Place, at: Vec3) -> Bucket {
     }
 }
 
+/// Whether two boxes (centre and half axes) come within `gap` of each other: no axis of
+/// either, nor across a pair of them, parts them by more.
+pub fn boxes_meet(a: &[Vec3; 4], b: &[Vec3; 4], gap: f32) -> bool {
+    let d = b[0] - a[0];
+    let parted = |axis: Vec3| {
+        let n = axis.length();
+        if n < 1e-4 {
+            return false;
+        }
+        let u = axis / n;
+        let reach = |m: &[Vec3; 4]| m[1..].iter().map(|h| h.dot(u).abs()).sum::<f32>();
+        d.dot(u).abs() > reach(a) + reach(b) + gap
+    };
+    let unit = |m: &[Vec3; 4], i: usize| m[i].normalize_or_zero();
+    !(1..4).any(|i| parted(a[i]) || parted(b[i]) || (1..4).any(|j| parted(unit(a, i).cross(unit(b, j)))))
+}
+
 /// Every loose object, grouped by place, and the models and names they share.
 #[derive(Default)]
 pub struct LooseSet {
@@ -139,8 +224,12 @@ pub struct LooseSet {
     pub models: Vec<String>,
     pub names: Vec<String>,
     by: HashMap<Bucket, Vec<usize>>,
+    /// The models' own collision, by their index in [`Self::models`].
+    shapes: HashMap<u16, Arc<BodyShape>>,
     /// How an item the game makes lies in the world, by its base (`ItemLook`).
     looks: HashMap<u32, nvv_cooked::loose::ItemLook>,
+    /// The collision of models nothing placed has ([`Self::looks`]'), by model.
+    item_shapes: HashMap<String, Arc<BodyShape>>,
     /// The first object the game made during play (the ones before are cooked).
     made_from: usize,
 }
@@ -170,6 +259,86 @@ impl LooseSet {
             let mass = if o.fixed { f32::MAX } else { o.mass };
             out.push(Solid { k, centre, axes, mass, solid });
         }
+    }
+
+    /// Whether somebody walking into object `k` moves it ([`nvv_ragdoll::loose::push_factor`]).
+    pub fn gives_way(&self, k: usize) -> bool {
+        let o = &self.objs[k];
+        let layer = self.shapes.get(&o.model).map_or(4, |s| s.layer);
+        !o.fixed && nvv_ragdoll::loose::push_factor(layer, o.mass) > 0.0
+    }
+
+    /// The Havok material object `k` is made of, if the cook knows it.
+    pub fn material(&self, k: usize) -> Option<u32> {
+        self.shapes.get(&self.objs[k].model)?.material.map(u32::from)
+    }
+
+    /// Object `k` as the physics takes it, where it lies now.
+    pub fn form(&self, k: usize) -> Form {
+        let o = &self.objs[k];
+        let radius = self.wind.bodies.get(&o.base).copied();
+        let shape = self.shapes.get(&o.model).map(|s| (o.model as u32, s.clone()));
+        Form { id: o.form_id, pose: o.pose(), centre: Vec3::from(o.centre), half: Vec3::from(o.half), mass: o.mass, radius, shape }
+    }
+
+    /// The objects among `near` lying about those in motion (`moving_of`: a moving one's
+    /// matrix and speed): the ones now knocked along, and the ones that stand fast. `held`:
+    /// the one in the player's hand.
+    ///
+    /// One is knocked by a thing that moves and whose box meets its own, as the original
+    /// brings two islands together once their bodies' broad-phase boxes meet
+    /// (hkpWorldAgentUtil::addAgent @fnv 0x00cc0f40, hkpworldagentutil). Woken by nearness
+    /// alone, things side by side started one another in turn: each rested and moved again
+    /// every half second for as long as the player looked on.
+    pub fn neighbours(&self, near: &[usize], held: Option<usize>, moving_of: &dyn Fn(u32) -> Option<(Mat4, f32)>) -> (Vec<usize>, Vec<usize>) {
+        /// Objects up to this heavy are knocked along, kg [design: barrels 45-50 kg].
+        const KNOCK_MAX: f32 = 200.0;
+        /// Boxes this near each other meet, game units [design: the broad phase's margin].
+        const MEET: f32 = 2.0;
+        /// Slower than this nothing is knocked along, game units a second [design].
+        const KNOCK_SPEED: f32 = 15.0;
+        /// Neighbours are kept this far from the moving ones, game units [design: the way
+        /// of the fastest throw in one frame's six steps, 60, and a margin].
+        const STATIC_GAP: f32 = 90.0;
+        let mut moving: Vec<(Vec3, f32, [Vec3; 4], bool)> = Vec::new();
+        for &k in near {
+            let o = &self.objs[k];
+            if let Some((m, speed)) = moving_of(o.form_id) {
+                let b = o.box_at(&m);
+                moving.push((b[0], o.radius(), b, speed > KNOCK_SPEED));
+            }
+        }
+        let (mut wake, mut fast) = (Vec::new(), Vec::new());
+        if moving.is_empty() {
+            return (wake, fast);
+        }
+        for &k in near {
+            let o = &self.objs[k];
+            if o.taken || o.disabled || Some(k) == held || moving_of(o.form_id).is_some() {
+                continue;
+            }
+            // Most lie too far off, whatever their turn.
+            let far = STATIC_GAP + o.radius() + Vec3::from(o.centre).length() * o.scale;
+            if !moving.iter().any(|m| m.0.distance_squared(o.pos) < (far + m.1) * (far + m.1)) {
+                continue;
+            }
+            let b = o.box_at(&o.pose());
+            let light = !o.fixed && o.mass <= KNOCK_MAX && (o.holdable || o.item);
+            if light && moving.iter().any(|m| m.3 && boxes_meet(&m.2, &b, MEET)) {
+                wake.push(k);
+            } else {
+                fast.push(k);
+            }
+        }
+        (wake, fast)
+    }
+
+    /// The objects among `near` that lie against object `k` (what rested on it falls once it
+    /// is taken away).
+    pub fn touching(&self, near: &[usize], k: usize) -> Vec<usize> {
+        let b = self.objs[k].box_at(&self.objs[k].pose());
+        let of = |j: usize| (&self.objs[j], self.objs[j].box_at(&self.objs[j].pose()));
+        near.iter().copied().filter(|&j| j != k).map(|j| (j, of(j))).filter(|(_, (o, m))| !o.taken && !o.disabled && !o.fixed && (o.holdable || o.item) && boxes_meet(&b, m, 1.0)).map(|(j, _)| j).collect()
     }
 
     /// Reads `actors/loose.txt` under the cooked folder `dir` (empty without it).
@@ -218,6 +387,10 @@ impl LooseSet {
             });
         }
         set.made_from = set.objs.len();
+        let shapes = std::fs::read_to_string(dir.join("actors").join(BodyShape::FILE)).unwrap_or_default();
+        let mut own: HashMap<String, Arc<BodyShape>> = shapes.lines().filter_map(BodyShape::parse).map(|(m, s)| (m, Arc::new(s))).collect();
+        set.shapes = set.models.iter().enumerate().filter_map(|(i, m)| Some((i as u16, own.remove(m)?))).collect();
+        set.item_shapes = own;
         let looks = std::fs::read_to_string(dir.join("actors").join(nvv_cooked::loose::ItemLook::FILE)).unwrap_or_default();
         set.looks = looks.lines().filter_map(nvv_cooked::loose::ItemLook::parse).map(|l| (l.base, l)).collect();
         set
@@ -261,6 +434,9 @@ impl LooseSet {
             Some(i) => i,
             None if self.models.len() < u16::MAX as usize => {
                 self.models.push(model.to_string());
+                if let Some(s) = self.item_shapes.get(model) {
+                    self.shapes.insert((self.models.len() - 1) as u16, s.clone());
+                }
                 self.models.len() - 1
             }
             None => return None,
@@ -304,6 +480,9 @@ impl LooseSet {
             Some(i) => i,
             None if self.models.len() < u16::MAX as usize => {
                 self.models.push(model.to_string());
+                if let Some(s) = self.item_shapes.get(model) {
+                    self.shapes.insert((self.models.len() - 1) as u16, s.clone());
+                }
                 self.models.len() - 1
             }
             None => return,

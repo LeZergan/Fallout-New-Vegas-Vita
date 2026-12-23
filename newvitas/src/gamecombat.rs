@@ -576,7 +576,7 @@ impl GameLayer {
             if !fights {
                 continue;
             }
-            let flees = fleeing.contains_key(&r) || flees_now(data(), g, id, checks, &mut log);
+            let flees = fleeing.contains_key(&r) || flees_now(data(), g, id, FormId::PLAYER_REF, checks, &mut log);
             if flees && !fleeing.contains_key(&r) {
                 if let Some(at) = player_at {
                     g.start_flight(id, FormId::PLAYER_REF, at);
@@ -656,14 +656,14 @@ impl GameLayer {
     /// measures older than a second are forgotten, awareness that went unmeasured is lost;
     /// then the hits (`attacked_by`, `hurt_by`), allies, states and alarms as
     /// `react_to_hits`. A hit settles at once, on the measures already kept. Back: who
-    /// fights the player among `people` and whether it flees; lines go to `log`.
+    /// fights the player among `people`, or runs from anyone (actor, enemy, whether it flees); lines go to `log`.
     pub fn detection_settle(
         &mut self,
         people: &[Seen],
         hits: &[(u32, u32, [f32; 3])],
         checks: &mut FleeChecks,
         log: &mut Vec<String>,
-    ) -> Vec<(u32, bool)> {
+    ) -> Vec<(u32, u32, bool)> {
         let GameLayer::Running(g, ..) = self else { return Vec::new() };
         let mut t = crate::now_us();
         npcsense::settle_round(data(), g, people, hits, checks, log, &mut |k| t = detect_us(k, t))
@@ -1177,6 +1177,21 @@ impl GameLayer {
         use fnv_game::combat::{HEAD, LEFT_ARM, LEFT_MOBILITY, RIGHT_ARM, RIGHT_MOBILITY, TORSO};
         let limbs = [HEAD, TORSO, LEFT_ARM, RIGHT_ARM, LEFT_MOBILITY, RIGHT_MOBILITY].map(|c| g.is_crippled(p, c));
         PlayerMobility { move_mult, overencumbered, left_arm_crippled, right_arm_crippled, head_crippled, leg_crippled, limbs }
+    }
+
+    /// Whether things of `base` are what Rex's Search and Mark marks: chems and Stimpaks,
+    /// guns and energy weapons, ammunition [NVForever nvf-play perk_marks.rs `searched`].
+    pub fn searched_item(&self, base: u32) -> bool {
+        use fnv_game::actor_values::{ENERGY_WEAPONS, GUNS};
+        use fnv_game::data::IngestibleDef;
+        let GameLayer::Running(g, ..) = self else { return false };
+        let base = FormId(base);
+        match g.data.sig(base).as_ref() {
+            Some(b"ALCH") => g.data.ingestibles.get(&base).is_some_and(|i| i.equip_type == IngestibleDef::CHEMS || i.equip_type == IngestibleDef::STIMPAK),
+            Some(b"WEAP") => g.data.weapon_skills.get(&base).is_some_and(|s| *s == GUNS as i64 || *s == ENERGY_WEAPONS as i64),
+            Some(b"AMMO") => true,
+            _ => false,
+        }
     }
 
     /// Returns a 1:1 FNV refusal message when fast travel is blocked by script override,

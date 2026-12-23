@@ -19,6 +19,14 @@
 //! damped out over [`SETTLE`] seconds, so that a rolling head does not stop dead.
 
 pub mod loose;
+// NVForever's hulls that keep their whole face in contact, from its own files (rapier only;
+// the crate itself would bring the plugin readers and a slower rapier build with it).
+#[allow(dead_code)]
+#[path = "../../../../nvforever/crates/fnv-phys/src/hull.rs"]
+mod hull;
+#[allow(dead_code)]
+#[path = "../../../../nvforever/crates/fnv-phys/src/tapered_cylinder.rs"]
+mod tapered_cylinder;
 
 use glam::{Mat3, Mat4, Quat, Vec3};
 use rapier3d::math::{Matrix, Pose, Rotation, Vector};

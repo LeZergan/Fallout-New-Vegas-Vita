@@ -639,17 +639,17 @@ pub fn natural_attack(g: &Game, r: u32, folder: Option<&str>, scale: f32, forwar
 /// modifier; and its health as it reached its flee spot.
 pub type FleeChecks = std::collections::HashMap<u32, (f64, f64, Option<f64>)>;
 
-/// Whether `id`, fleeing the player and at its flee spot, still flees: attacked there, or
-/// cornered (the player seen within fCombatFleeBoostConfidenceTargetRadius), its confidence
+/// Whether `id`, fleeing `foe` and at its flee spot, still flees: attacked there, or
+/// cornered (`foe` seen within fCombatFleeBoostConfidenceTargetRadius), its confidence
 /// goes up a level for this fight; then, or once it has waited fCombatFleeWaitTime there, it
 /// checks again and may turn to fight [NVForever engine/nvforever/src/npc_combat.rs, "At its
 /// flee spot"; the original's flee procedure @fnv 0x0097cdb0].
-pub fn still_flees(g: &mut Game, id: FormId, at: [f32; 3], checks: &mut FleeChecks, log: &mut Vec<String>) -> bool {
+pub fn still_flees(g: &mut Game, id: FormId, foe: FormId, at: [f32; 3], checks: &mut FleeChecks, log: &mut Vec<String>) -> bool {
     let Some(arrived) = g.awareness.tactics.flights.get(&id).and_then(|f| f.arrived) else { return true };
     let (health, _) = g.health_now_and_full(id);
     let Some(feet) = g.world.peek(id).map(|s| s.pos) else { return true };
     let away = (feet[0] - at[0]).hypot(feet[1] - at[1]);
-    let sees = g.detection.get(id, FormId::PLAYER_REF).is_some_and(|d| d.band == fnv_game::detection::Band::Detected && d.seen);
+    let sees = g.detection.get(id, foe).is_some_and(|d| d.band == fnv_game::detection::Band::Detected && d.seen);
     let gs = g.group_settings();
     let now = g.time;
     let entry = checks.entry(id.0).or_insert((now, 0.0, None));
@@ -671,7 +671,7 @@ pub fn still_flees(g: &mut Game, id: FormId, at: [f32; 3], checks: &mut FleeChec
         return false;
     }
     if hurt || cornered {
-        g.start_flight(id, FormId::PLAYER_REF, at);
+        g.start_flight(id, foe, at);
     } else if let Some(f) = g.awareness.tactics.flights.get_mut(&id) {
         f.arrived = Some(now);
     }
@@ -708,14 +708,14 @@ fn dps_of(g: &Game, cd: &CombatData, id: FormId) -> f64 {
     }
 }
 
-/// Whether `id`, fighting the player, flees now. A cowardly one or a child flees at once;
+/// Whether `id`, fighting `foe` (the player or anyone else), flees now. A cowardly one or a child flees at once;
 /// another, once hurt, checks now and then (the threat ratio update time, spread) whether
-/// its group's strength against the player's, or its own survival, falls below its
+/// its group's strength against its enemy's, or its own survival, falls below its
 /// confidence with this fight's modifier (NVForever engine `npc_combat`, "Confidence: once
 /// hurt, now and then"; `Game::flee_check`; the original's `CombatState::CheckShouldFlee`
-/// @fnv 0x009a1380 compares the threat ratio with the confidence level). Only cowards and
+/// @fnv 0x009a1380 compares the threat ratio with the confidence level, whoever the target). Only cowards and
 /// children fled before: raiders fought to the death however outgunned.
-pub fn flees_now(cd: Option<&CombatData>, g: &mut Game, id: FormId, checks: &mut FleeChecks, log: &mut Vec<String>) -> bool {
+pub fn flees_now(cd: Option<&CombatData>, g: &mut Game, id: FormId, foe: FormId, checks: &mut FleeChecks, log: &mut Vec<String>) -> bool {
     if g.always_flees(id) || g.never_fights(id) {
         return true;
     }
@@ -745,9 +745,9 @@ pub fn flees_now(cd: Option<&CombatData>, g: &mut Game, id: FormId, checks: &mut
     }
     let mine = fnv_game::combat_group::Strength { health, dps: dps_of(g, cd, id) };
     g.awareness.tactics.strengths.insert(id, mine);
-    let (player_health, _) = g.health_now_and_full(FormId::PLAYER_REF);
-    let theirs = fnv_game::combat_group::Strength { health: player_health, dps: dps_of(g, cd, FormId::PLAYER_REF) };
-    g.awareness.tactics.strengths.insert(FormId::PLAYER_REF, theirs);
+    let (foe_health, _) = g.health_now_and_full(foe);
+    let theirs = fnv_game::combat_group::Strength { health: foe_health, dps: dps_of(g, cd, foe) };
+    g.awareness.tactics.strengths.insert(foe, theirs);
     let check = g.flee_check(id, entry.1);
     if check.flees {
         log.push(format!(

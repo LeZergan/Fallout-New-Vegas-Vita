@@ -56,6 +56,7 @@ pub mod sticks;
 pub mod tactics;
 pub mod jpeg;
 pub mod decals;
+pub mod marks;
 pub mod mines;
 pub mod uisounds;
 pub mod scope;

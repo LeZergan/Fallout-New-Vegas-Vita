@@ -40,6 +40,8 @@ pub struct ObjectDriver {
     /// Requests of objects in no cooked place, and of references that are not objects,
     /// counted for the log.
     pub elsewhere: usize,
+    /// Where doors began to swing (`World::objects_frame` takes the shots' marks off them).
+    pub swung: Vec<Vec3>,
     pub played: usize,
     /// The last group logged for each object (a script asking every frame is logged once).
     logged: std::collections::HashMap<u32, u16>,
@@ -52,7 +54,7 @@ impl ObjectDriver {
         let worlds = objs.objs.iter().map(|o| nvv_game::loose::placement(o.pos, o.rot, o.scale)).collect();
         let hidden = objs.objs.iter().map(|o| o.flags & flags::HIDDEN != 0).collect();
         let anims = ObjAnims::new(&objs);
-        ObjectDriver { objs, anims, places, worlds, hidden, shown: None, in_place: Vec::new(), here: Vec::new(), near_in: 0.0, enabled_in: 0.0, elsewhere: 0, played: 0, logged: Default::default() }
+        ObjectDriver { objs, anims, places, worlds, hidden, shown: None, in_place: Vec::new(), here: Vec::new(), near_in: 0.0, enabled_in: 0.0, elsewhere: 0, swung: Vec::new(), played: 0, logged: Default::default() }
     }
 
     /// A game was loaded: the objects here are shown again as it has them (the doors at
@@ -178,6 +180,7 @@ impl ObjectDriver {
                 let seen = self.anims.states[i].door.is_some();
                 self.anims.door_state(&self.objs, i, open, &mut out);
                 if seen && was != open {
+                    self.swung.push(self.worlds[i].w_axis.truncate());
                     log.push(format!("Door {} ({:08X}) {}", self.label(i), o.form_id, if open { "opens" } else { "closes" }));
                 }
             }

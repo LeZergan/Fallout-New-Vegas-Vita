@@ -40,6 +40,7 @@ mod footsteps;
 mod gore;
 mod idles;
 mod loot;
+mod marks;
 mod loose;
 mod objects;
 mod outfits;
@@ -433,10 +434,12 @@ impl Out {
         // player's report, 2026-12-15). Heads, eyes and hair one level more than the rest of
         // a body: a face is looked at from a step away in talks.
         let weapon = lower.contains("\\weapons\\");
+        // A decal's picture holds four marks, each looked at from a step away.
+        let decal = lower.contains("\\decals\\");
         let face = ["\\characters\\head", "\\characters\\eyes", "\\characters\\hair", "\\facemods\\"].iter().any(|d| lower.contains(d));
         let skip = if lower.contains("pipboy3000") || screen || slide || weapon || machine && width <= 1024 {
             0
-        } else if face {
+        } else if face || decal {
             FACE_SKIP_MIPS
         } else if machine || lower.ends_with("_1st.dds") {
             1
@@ -1525,6 +1528,7 @@ fn main() {
     let footsteps_only = args.iter().position(|a| a == "--footsteps").map(|i| args.remove(i)).is_some();
     let loot_only = args.iter().position(|a| a == "--loot").map(|i| args.remove(i)).is_some();
     let furniture_only = args.iter().position(|a| a == "--furniture").map(|i| args.remove(i)).is_some();
+    let shapes_only = args.iter().position(|a| a == "--loose-shapes").map(|i| args.remove(i)).is_some();
     let loose_only = args.iter().position(|a| a == "--loose").map(|i| args.remove(i)).is_some();
     let opening_only = args.iter().position(|a| a == "--opening").map(|i| args.remove(i)).is_some();
     let arms_only = args.iter().position(|a| a == "--arms").map(|i| args.remove(i)).is_some();
@@ -1545,6 +1549,7 @@ fn main() {
     let lockpick_only = args.iter().position(|a| a == "--lockpick").map(|i| args.remove(i)).is_some();
     let spawns_only = args.iter().position(|a| a == "--spawns").map(|i| args.remove(i)).is_some();
     let gore_only = args.iter().position(|a| a == "--gore").map(|i| args.remove(i)).is_some();
+    let marks_only = args.iter().position(|a| a == "--marks").map(|i| args.remove(i)).is_some();
     let destruct_only = args.iter().position(|a| a == "--destruct").map(|i| args.remove(i)).is_some();
     let calls_names: Option<String> = args.iter().position(|a| a == "--calls").and_then(|i| {
         let v = args.get(i + 1)?.clone();
@@ -1615,6 +1620,16 @@ fn main() {
     if wind_only {
         let mut out = Out::new(out_dir, nvv_cook::Vfs::open(&data, &names), nif_schema);
         loose::wind(&lo, &schema, &mut out);
+        return;
+    }
+    if marks_only {
+        // The marks of shots and blasts: `actors/marks.txt` and their textures (`marks`).
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
+        let fx = fnv_combat::fx::FxForms::build(&lo, &schema);
+        let text = marks::cook(&fx, &mut out);
+        std::fs::create_dir_all(out_dir.join("actors")).unwrap();
+        std::fs::write(out_dir.join("actors").join("marks.txt"), &text).unwrap();
+        println!("marks: {} marks, {} weapons and explosions; {:?}", text.lines().filter(|l| l.starts_with("mark ")).count(), text.lines().filter(|l| !l.starts_with("mark ")).count(), out.stats);
         return;
     }
     if weatherfx_only {
@@ -2000,10 +2015,16 @@ fn main() {
         println!("{}", opening::cook(&mut out, &lo, &schema, &ix));
         return;
     }
+    // --loose-shapes: only the collision of the models --loose found (loose.rs).
+    if shapes_only {
+        loose::shapes(&lo, &forms, &mut out);
+        return;
+    }
     // --loose: only actors/loose.txt (items lying about, clutter that can be held) and
     // their models.
     if loose_only {
         println!("{}", loose::cook(&lo, &schema, &ix, &forms, &interiors, &worlds, &mut out));
+        loose::shapes(&lo, &forms, &mut out);
         loose::wind(&lo, &schema, &mut out);
         return;
     }

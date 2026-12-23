@@ -40,11 +40,17 @@ pub struct Grade {
     pub brightness: f32,
     pub tint: [f32; 3],
     pub tint_amount: f32,
+    /// How bright the sky's own colours are shown (dome and clouds; the image space's LUM Ramp
+    /// No Tex) and how strong the sun and moon light is, 1 in the Mojave's clear weather (its
+    /// Sunlight Dimmer) [NVForever world.md §6 "Sky level", measured on the original's frames:
+    /// 0.88 at noon in the Mojave, 1.55 in the Capital Wasteland]. 1 in a cook without them.
+    pub sky: f32,
+    pub sun: f32,
 }
 
 impl Default for Grade {
     fn default() -> Self {
-        Grade { saturation: 1.0, contrast_avg_lum: 0.5, contrast: 1.0, brightness: 1.0, tint: [1.0; 3], tint_amount: 0.0 }
+        Grade { saturation: 1.0, contrast_avg_lum: 0.5, contrast: 1.0, brightness: 1.0, tint: [1.0; 3], tint_amount: 0.0, sky: 1.0, sun: 1.0 }
     }
 }
 
@@ -58,6 +64,8 @@ impl Grade {
             brightness: l(self.brightness, o.brightness),
             tint: std::array::from_fn(|i| l(self.tint[i], o.tint[i])),
             tint_amount: l(self.tint_amount, o.tint_amount),
+            sky: l(self.sky, o.sky),
+            sun: l(self.sun, o.sun),
         }
     }
 
@@ -67,7 +75,9 @@ impl Grade {
     /// luminance [hypothesis, NVForever world.md §6]. Each step is affine in the colour, so
     /// the whole grade costs the shader one 3×3 multiply and an add.
     pub fn affine(&self) -> [f32; 12] {
-        const LUM: [f32; 3] = [0.2125, 0.7154, 0.0721];
+        // The original's final pass (ISHDRBLENDINSHADERCIN.pso of its shaderpackage019.sdp,
+        // c3): the television weights.
+        const LUM: [f32; 3] = [0.299, 0.587, 0.114];
         // Saturation: c' = l + s (c − l) = s c + (1 − s) l.
         let mut m = [[0f32; 3]; 3];
         for (r, row) in m.iter_mut().enumerate() {
@@ -192,8 +202,8 @@ impl SkyData {
             o += &format!("air {} {} {} {} {} {} {}\n", w.fog_power[0], w.fog_power[1], s[0], s[1], s[2], s[3], w.glare);
             for (t, g) in w.grades.iter().enumerate() {
                 o += &format!(
-                    "grade {t} {} {} {} {} {} {} {} {}\n",
-                    g.saturation, g.contrast_avg_lum, g.contrast, g.brightness, g.tint[0], g.tint[1], g.tint[2], g.tint_amount
+                    "grade {t} {} {} {} {} {} {} {} {} {} {}\n",
+                    g.saturation, g.contrast_avg_lum, g.contrast, g.brightness, g.tint[0], g.tint[1], g.tint[2], g.tint_amount, g.sky, g.sun
                 );
             }
         }
@@ -278,6 +288,8 @@ impl SkyData {
                                 brightness: num(5)?,
                                 tint: [num(6)?, num(7)?, num(8)?],
                                 tint_amount: num(9)?,
+                                sky: if f.len() > 10 { num(10)? } else { 1.0 },
+                                sun: if f.len() > 11 { num(11)? } else { 1.0 },
                             };
                         }
                         _ => return Err(bad(line)),
@@ -533,9 +545,9 @@ mod tests {
 
     #[test]
     fn affine_matches_steps() {
-        let g = Grade { saturation: 1.1, contrast_avg_lum: 0.2, contrast: 1.1, brightness: 1.3, tint: [0.99, 0.66, 0.03], tint_amount: 0.39 };
+        let g = Grade { saturation: 1.1, contrast_avg_lum: 0.2, contrast: 1.1, brightness: 1.3, tint: [0.99, 0.66, 0.03], tint_amount: 0.39, ..Grade::default() };
         let c = [0.4f32, 0.5, 0.6];
-        let lum = |c: [f32; 3]| 0.2125 * c[0] + 0.7154 * c[1] + 0.0721 * c[2];
+        let lum = |c: [f32; 3]| 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
         let l = lum(c);
         let s: [f32; 3] = std::array::from_fn(|i| l + g.saturation * (c[i] - l));
         let l2 = lum(s);

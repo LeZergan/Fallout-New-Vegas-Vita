@@ -167,6 +167,7 @@ impl InteriorData {
                                 brightness: v[3],
                                 tint: [v[4], v[5], v[6]],
                                 tint_amount: v[7],
+                                ..Default::default()
                             })
                         }
                     },
