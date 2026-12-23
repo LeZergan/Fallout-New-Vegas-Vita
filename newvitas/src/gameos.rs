@@ -8,6 +8,11 @@
 //! - no system dialogs, trophies nor kernel modules of ours;
 //! - hardly any physically continuous memory, much more of the plain kind.
 
+//!
+//! On the stock system the player is asked at the start whether to go there ([`offer`]), when
+//! GameOS is installed. Its SDK (`gameos-sdk/`) does the asking and the restart. All it asks of
+//! the kernel is bound weakly: without GameOS the app starts as ever.
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -16,12 +21,48 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// with DMR); GameOS gives 455-482.
 const MORE_THAN_STOCK: u64 = 400 << 20;
 
+/// Written before the app starts itself again: that start asks nothing.
+const AGAIN_FILE: &str = "ux0:data/newvitas/started-again.txt";
+
+#[cfg(target_os = "vita")]
+mod ffi {
+    /// `GameosProfile`: 482 MiB of main memory; no network, no hardware film decoder (the
+    /// films are decoded by the game itself).
+    pub const PROFILE_DEFAULT: i32 = 0;
+    /// `GAMEOS_SDK_STATUS_READY`: installed, and its loader is running.
+    pub const STATUS_READY: i32 = 0;
+    /// `GAMEOS_SDK_ERR_CANCELED`: the player said no.
+    pub const CANCELED: i32 = -8;
+    extern "C" {
+        pub fn gameosSdkIsGameOS() -> i32;
+        pub fn gameosSdkGetRuntimeVersion() -> u32;
+        pub fn gameosSdkCheckInstallStatus(profile: i32) -> i32;
+        pub fn gameosSdkBootSelf(profile: i32) -> i32;
+    }
+}
+
+#[cfg(target_os = "vita")]
+fn sdk_says() -> bool {
+    unsafe { ffi::gameosSdkIsGameOS() != 0 }
+}
+
+#[cfg(not(target_os = "vita"))]
+fn sdk_says() -> bool {
+    false
+}
+
 /// Told once at the start: `free` bytes of main memory left beside the heap.
+/// `gameos.on` takes the GameOS paths on another system (test builds only).
 pub fn look(free: u32) {
     let all = free as u64 + crate::config::NEWLIB_HEAP as u64;
-    if all > MORE_THAN_STOCK {
+    let asked = cfg!(feature = "devscript") && std::path::Path::new("ux0:data/newvitas/gameos.on").exists();
+    if sdk_says() || all > MORE_THAN_STOCK || asked {
         ON.store(true, Ordering::Relaxed);
-        crate::info!("GameOS: {} MiB of main memory", all >> 20);
+        #[cfg(target_os = "vita")]
+        let version = unsafe { ffi::gameosSdkGetRuntimeVersion() };
+        #[cfg(not(target_os = "vita"))]
+        let version = 0;
+        crate::info!("GameOS: runtime {version:#x}, {} MiB of main memory{}", all >> 20, if asked { " (a test: gameos.on)" } else { "" });
     }
 }
 
@@ -33,4 +74,43 @@ pub fn on() -> bool {
 /// it on the stock system (test builds only).
 pub fn in_place() -> bool {
     on() || (cfg!(feature = "devscript") && std::path::Path::new("ux0:data/newvitas/in-place.on").exists())
+}
+
+/// Before the app starts itself again on the stock system.
+pub fn starting_again() {
+    let _ = std::fs::write(AGAIN_FILE, "1");
+}
+
+/// The restart did not happen: the next start is one of the player's own.
+pub fn not_started_again() {
+    let _ = std::fs::remove_file(AGAIN_FILE);
+}
+
+/// On the stock system with GameOS installed: asks whether to restart into it, and does not
+/// come back on a yes. Everything else (not installed, a no, an error) goes on here. Before
+/// the graphics: the SDK sets up its own for the question and takes them down.
+pub fn offer() {
+    let again = std::path::Path::new(AGAIN_FILE).exists();
+    if again {
+        not_started_again();
+    }
+    if on() || again {
+        return;
+    }
+    #[cfg(target_os = "vita")]
+    unsafe {
+        let status = ffi::gameosSdkCheckInstallStatus(ffi::PROFILE_DEFAULT);
+        if status != ffi::STATUS_READY {
+            crate::info!("GameOS: not ready here (status {status}), the stock system");
+            return;
+        }
+        crate::info!("GameOS: installed, asking");
+        crate::log::onto_card();
+        let r = ffi::gameosSdkBootSelf(ffi::PROFILE_DEFAULT);
+        if r == ffi::CANCELED {
+            crate::info!("GameOS: not now, the stock system");
+        } else {
+            crate::warn!("GameOS: it did not start ({r}), the stock system");
+        }
+    }
 }

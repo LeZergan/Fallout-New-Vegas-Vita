@@ -1,0 +1,3 @@
+The GameOS SDK 1.1.4 by shoui520, GPL-3.0-or-later (the text: ../../LICENSE), unchanged.
+https://github.com/shoui520/PSP2-GameOS/releases/tag/v1.1.4 (its source: sdk/ there)
+gameos-sdk.zip sha256 e3115b04f282d2029129f87f196f99b0c35daaa466afa8c98c3dfb47ffee6387

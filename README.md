@@ -36,6 +36,7 @@ Fitting *New Vegas* onto a 2011 handheld takes some heavy lifting. On PC, a tool
 - Recommended kernel plugins under `*KERNEL` in `ur0:tai/config.txt`:
   - `DMR.skprx` (unlocks extra main RAM needed for full world + quest state)
   - `CapUnlocker.skprx` (lets worker and audio threads use the 4th CPU core)
+- Optional: [GameOS](https://github.com/shoui520/PSP2-GameOS), which restarts the console for one app alone, with more memory and locked top clocks. When it is installed and active, the game asks at each start whether to restart into it; *No* plays on the normal system. Inside it, quitting the game brings the console back to the normal system, and names are typed on the game's own keyboard. The two plugins above are not needed there. Same `.vpk`, same saves. (Not tried on a console yet.)
 
 ### 2. Cook your game files on PC
 1. Install your own copy of *Fallout: New Vegas* on Windows (Steam, GOG, or Epic Games; DLCs are detected and included automatically if you have them).

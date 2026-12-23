@@ -223,6 +223,7 @@ fn main() {
         start.phycont as f32 / MIB as f32
     );
     gameos::look(start.user);
+    gameos::offer();
     mem::grow_budget();
 
     // 2. Clocks and cores.

@@ -71,7 +71,7 @@ pub struct CaravanSession {
     think: f32,
     staked: bool,
     settled: bool,
-    skill: f32,
+    difficulty: i32,
     opp_deck: Vec<Card>,
     player_deck: Vec<FormId>,
     stock: Option<FormId>,
@@ -144,7 +144,6 @@ impl GameLayer {
         if opp_deck.len() < MIN_DECK.min(10) {
             return Some(Err(format!("{name} has no cards to play with.")));
         }
-        let skill = car::skill(&opp_deck);
         // The deck: the one last built, else a random one (kept for the next game).
         let mut deck = car::saved_deck(g);
         if deck.len() < MIN_DECK {
@@ -160,7 +159,7 @@ impl GameLayer {
         let record = g.player.caravan.total();
         g.open_menu(car::MENU_CODE);
         let help = car::first_help(g, Help::Betting);
-        crate::info!("Caravan: against {name} ({}): its deck {} cards (skill {skill:.2}), yours {} of {} owned; bid {} of {opp_funds} caps, you have {funds}", req.opponent, opp_deck.len(), deck.len(), owned.len(), bet.bid);
+        crate::info!("Caravan: against {name} ({}): its deck {} cards (difficulty {}), yours {} of {} owned; bid {} of {opp_funds} caps, you have {funds}", req.opponent, opp_deck.len(), req.difficulty, deck.len(), owned.len(), bet.bid);
         Some(Ok(CaravanSession {
             opponent: req.opponent.0,
             name,
@@ -181,7 +180,7 @@ impl GameLayer {
             think: THINK,
             staked: false,
             settled: false,
-            skill,
+            difficulty: req.difficulty,
             opp_deck,
             player_deck: deck,
             stock,
@@ -422,7 +421,7 @@ impl GameLayer {
                     s.think -= dt;
                     if s.think <= 0.0 {
                         s.think = THINK;
-                        let m = car::choose(t, OPPONENT, s.skill, &mut s.rng);
+                        let m = car::think(t, s.difficulty);
                         let over = match m {
                             Some(m) => Self::caravan_apply(s, OPPONENT, m),
                             None => {

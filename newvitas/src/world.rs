@@ -10110,7 +10110,7 @@ impl World {
     /// traits menus the opening's scripts open, answered here; Done (TRIANGLE or START, or
     /// its button) writes the sheet into the game and closes the menu.
     fn chargen_frame(&mut self, pressed: u32, touch: Option<(f32, f32)>) -> u32 {
-        use crate::gamechargen::{Sheet, keys, DELETE, DONE};
+        use crate::gamechargen::{Sheet, keys, DELETE, DONE, RESET};
         // The Vita's keyboard up while the name menu went away: its name is still the
         // player's when it comes back.
         if self.ime.is_some() && !matches!(self.chargen.as_ref().map(|c| &c.sheet), Some(Sheet::Name { .. })) {
@@ -10217,6 +10217,7 @@ impl World {
             match hit {
                 Some(DONE) => done = true,
                 Some(DELETE) => c.type_key(keys().len(), 0),
+                Some(RESET) => toggle = Some(RESET),
                 Some(w) if name => c.type_key(w / 100, w % 100),
                 Some(w) if w >= 2000 => {
                     if let Sheet::Special { sheet, .. } = &mut c.sheet {
@@ -19187,10 +19188,12 @@ impl World {
             self.again = true;
             return;
         }
+        crate::gameos::starting_again();
         crate::log::shutdown();
         #[cfg(target_os = "vita")]
         unsafe {
             let r = sys::sceAppMgrLoadExec(c"app0:/eboot.bin".as_ptr(), core::ptr::null(), core::ptr::null());
+            crate::gameos::not_started_again();
             crate::log::after_shutdown(&format!("Restart: sceAppMgrLoadExec came back ({:#x}); the run ends", r as u32));
         }
         // Still here: it did not start again; the run ends.

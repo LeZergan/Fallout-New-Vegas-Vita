@@ -55,6 +55,7 @@ struct Words {
     traits: String,
     traits_left: String,
     done: String,
+    reset: String,
     delete: String,
 }
 
@@ -68,6 +69,7 @@ impl Words {
             traits: word(g, "sTraitMenuTitleText", "CHOOSE UP TO %d TRAITS (OR NONE)"),
             traits_left: word(g, "sTraitMenuCounter", "%d TRAITS LEFT"),
             done: word(g, "sDone", "DONE"),
+            reset: word(g, "sReset", "Reset"),
             delete: word(g, "sDelete", "DELETE"),
         }
     }
@@ -77,6 +79,8 @@ impl Words {
 pub const DONE: usize = usize::MAX;
 /// The name's Delete key's touch target.
 pub const DELETE: usize = usize::MAX - 1;
+/// The Reset button's touch target (every sheet but the name's).
+pub const RESET: usize = usize::MAX - 2;
 
 impl Chargen {
     /// The record whose picture and words go beside the row picked: its kind (`AVIF` for
@@ -128,7 +132,8 @@ impl Chargen {
     }
 
     /// The pad: UP/DOWN (and LEFT/RIGHT on the keyboard and the S.P.E.C.I.A.L.) move or
-    /// change; CROSS takes (a key, a skill, a trait); SQUARE deletes a letter. Returns
+    /// change; CROSS takes (a key, a skill, a trait); SQUARE deletes a letter or
+    /// takes everything back. Returns
     /// whether a tag or trait was toggled (`toggle` asked of the caller with the game).
     pub fn pad(&mut self, up: bool, down: bool, left: bool, right: bool, cross: bool, square: bool) -> Option<usize> {
         let n = self.rows().max(1);
@@ -173,7 +178,7 @@ impl Chargen {
                 if right {
                     sheet.raise(self.sel);
                 }
-                None
+                square.then_some(RESET)
             }
             Sheet::Tags { .. } | Sheet::Traits { .. } => {
                 if up {
@@ -182,8 +187,32 @@ impl Chargen {
                 if down {
                     self.sel = (self.sel + 1) % n;
                 }
-                cross.then_some(self.sel)
+                if square { Some(RESET) } else { cross.then_some(self.sel) }
             }
+        }
+    }
+
+    /// Reset: the attributes at the lowest they may have, the skills untagged but those that
+    /// stay, no trait [fnv_decomp: CharGenMenu::ResetAttributesFunc 0x00754330, ResetSkillsFunc
+    /// 0x007543c0, TraitMenu::DoClick 0x007e7280 case 5]. Whether anything changed.
+    pub fn reset(&mut self) -> bool {
+        let given = self.given();
+        match &mut self.sheet {
+            Sheet::Name { .. } => {}
+            Sheet::Special { sheet, .. } => (0..7).for_each(|i| while sheet.lower(i) {}),
+            Sheet::Tags { sheet, .. } => sheet.tagged = sheet.tagged.intersection(&sheet.locked).copied().collect(),
+            Sheet::Traits { sheet, .. } => sheet.chosen.clear(),
+        }
+        given
+    }
+
+    /// Whether there is anything to take back.
+    fn given(&self) -> bool {
+        match &self.sheet {
+            Sheet::Name { .. } => false,
+            Sheet::Special { sheet, .. } => (0..7).any(|i| sheet.can_lower(i)),
+            Sheet::Tags { sheet, .. } => sheet.tagged.iter().any(|t| !sheet.locked.contains(t)),
+            Sheet::Traits { sheet, .. } => !sheet.chosen.is_empty(),
         }
     }
 }
@@ -312,18 +341,17 @@ impl GameLayer {
     /// shown follow.
     pub fn chargen_toggle(&mut self, c: &mut Chargen, i: usize) -> bool {
         let GameLayer::Running(g, ..) = self else { return false };
+        let reset = i == RESET && c.reset();
         match &mut c.sheet {
             Sheet::Tags { sheet, rows, values } => {
-                let Some(&(code, _)) = rows.get(i) else { return false };
-                let ok = sheet.toggle(code);
+                let ok = reset || rows.get(i).is_some_and(|&(code, _)| sheet.toggle(code));
                 *values = rows.iter().map(|(c, _)| sheet.value(g, *c)).collect();
                 ok
             }
             Sheet::Traits { sheet, rows } => {
-                let Some(&(t, _, _, allowed)) = rows.get(i) else { return false };
-                sheet.toggle(t, allowed)
+                reset || rows.get(i).is_some_and(|&(t, _, _, allowed)| sheet.toggle(t, allowed))
             }
-            _ => false,
+            _ => reset,
         }
     }
 
@@ -512,5 +540,10 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
         ui.rect(rect[0], rect[1], rect[2], rect[3], if complete { lit } else { [0.0, 0.0, 0.0, 0.4] });
         ui.text(3, 480.0, 476.0, 1.0, if complete { AMBER } else { dim }, Align::Center, &format!("/\\) {}", words.done));
         c.hits.push((rect, DONE));
+        let rect = [96.0, 466.0, 200.0, 44.0];
+        let some = c.given();
+        ui.rect(rect[0], rect[1], rect[2], rect[3], if some { lit } else { [0.0, 0.0, 0.0, 0.4] });
+        ui.text(3, 196.0, 476.0, 1.0, if some { AMBER } else { dim }, Align::Center, &format!("[]) {}", words.reset));
+        c.hits.push((rect, RESET));
     }
 }

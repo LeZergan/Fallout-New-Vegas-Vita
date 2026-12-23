@@ -16,6 +16,7 @@ It is made with these C libraries:
   vitaShaRK     LGPL-3.0   https://github.com/Rinnegatamante/vitaShaRK
   SceShaccCgExt LGPL-2.1   https://github.com/bythos14/SceShaccCgExt
   math-neon     MIT        https://github.com/Rinnegatamante/math-neon
+  GameOS SDK    GPL-3.0    https://github.com/shoui520/PSP2-GameOS (1.1.4, sdk/)
   taiHEN        MIT        https://github.com/yifanlu/taiHEN
   VitaSDK and newlib       https://vitasdk.org
 

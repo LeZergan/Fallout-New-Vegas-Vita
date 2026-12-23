@@ -32,6 +32,10 @@ fn main() {
         println!("cargo:rustc-link-search=native={own}");
     }
     println!("cargo:rustc-link-search=native={sdk}/arm-vita-eabi/lib");
+    // The GameOS SDK (src/gameos.rs), as its author released it (gameos-sdk/ORIGIN.txt).
+    let gameos = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("gameos-sdk").join("lib");
+    println!("cargo:rerun-if-changed={}", gameos.display());
+    println!("cargo:rustc-link-search=native={}", gameos.display());
     // A page of room after the code segment for vita-elf-create (see vita-gap.ld).
     let gap = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("vita-gap.ld");
     println!("cargo:rerun-if-changed={}", gap.display());
@@ -46,6 +50,7 @@ fn main() {
     }
     // Order matters for static archives: users first, their dependencies after.
     for lib in [
+        "gameos_sdk",
         "vitaGL",
         "vitashark",
         "SceShaccCgExt",
@@ -64,7 +69,8 @@ fn main() {
         "SceAppMgr_stub",
         "SceAppUtil_stub",
         "SceNpTrophy_stub",
-        "SceCommonDialog_stub",
+        // Weakly: GameOS has no such module, and the SDK asks for it so (its README).
+        "SceCommonDialog_stub_weak",
         "SceSysmodule_stub",
         "SceIofilemgr_stub",
         "ScePower_stub",
