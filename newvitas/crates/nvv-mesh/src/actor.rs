@@ -289,7 +289,7 @@ pub fn part_shapes_framed(data: &[u8], schema: &Schema, sk: &Skeleton, hat: bool
     let mut out = Vec::new();
     let mut skins: Vec<bool> = Vec::new();
     let mut dropped = 0;
-    let swapped = crate::swaps::by_block(swaps, &objects);
+    let swapped = crate::swaps::by_block(swaps, &objects, &|b| dec.is_a(b, "NiGeometry"));
     for o in objects.iter().filter(|o| !o.is_node) {
         let Some(shape) = dec.get(o.block as i32) else { continue };
         let name = o.name.clone().unwrap_or_default();
@@ -581,7 +581,7 @@ pub fn object_parts(data: &[u8], schema: &Schema, swaps: &[crate::swaps::Swap]) 
         return Err("model without nodes".into());
     }
     let mut out = Vec::new();
-    let swapped = crate::swaps::by_block(swaps, &objects);
+    let swapped = crate::swaps::by_block(swaps, &objects, &|b| dec.is_a(b, "NiGeometry"));
     for o in objects.iter().filter(|o| !o.is_node) {
         let Some(shape) = dec.get(o.block as i32) else { continue };
         let name = o.name.clone().unwrap_or_default();

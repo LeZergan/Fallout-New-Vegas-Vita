@@ -363,7 +363,7 @@ pub fn extract_parts(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32;
         false
     };
 
-    let swapped = swaps::by_block(swaps, &objects);
+    let swapped = swaps::by_block(swaps, &objects, &|b| dec.is_a(b, "NiGeometry"));
     let mut model = Model { parts: Vec::new(), min: [f32::MAX; 3], max: [f32::MIN; 3] };
     for o in objects.iter().filter(|o| !o.is_node) {
         if hidden_or_marker(o) {
