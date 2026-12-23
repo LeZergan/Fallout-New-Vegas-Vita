@@ -7,16 +7,17 @@
 //!   began. It is not SetUnconscious's flag (`RefExtra::unconscious`), which only
 //!   scripts set and GetUnconscious reads [documented: GECK wiki GetUnconscious].
 //! - Essential at zero health ([`Game::knock_out`] from `Game::hit`, the effects'
-//!   health damage and KillActor): it keeps 1 health and does not die [documented:
-//!   KillActor notes; design: what stays undone].
+//!   health damage and KillActor): it does not die [documented: KillActor notes]; its
+//!   Health, Fatigue and limbs are whole at once [fnv_decomp: Actor::Kill calling
+//!   Actor::RestoreFullHealthAndConditions 0x008a0960]. Brought to zero again while down,
+//!   unconscious or restrained, it has [`ESSENTIAL_AGAIN_HEALTH`] of its maximum.
 //! - Fatigue at zero ([`Game::fatigue_changed`], after any fatigue damage) [documented:
 //!   GECK wiki Stats Tab - Creatures, "unconscious at zero"].
 //! - Each frame ([`Game::tick_knockouts`]) fatigue returns at [`FATIGUE_RETURN`] a
 //!   second, and the knocked out get up: fatigue knockouts after [`FATIGUE_DOWN`]
 //!   seconds, fight or not, with their Fatigue whole; essential ones once no fight goes
-//!   on within [`FIGHT_RADIUS`] of them (and at least [`ESSENTIAL_DOWN`] seconds), with
-//!   health back to [`ESSENTIAL_UP_HEALTH`] of the maximum [owner rules 2026-10-17;
-//!   design: the numbers, no setting in the data].
+//!   on within [`FIGHT_RADIUS`] of them (and at least [`ESSENTIAL_DOWN`] seconds)
+//!   [owner rules 2026-10-17; design: the numbers, no setting in the data].
 //! - **Getting up** is a stage of the knockout ([`KnockOut::rising`]): the actor still
 //!   counts as knocked out — it does not move, fight or talk — until the engine has played
 //!   its get-up clip ([`Game::finish_getting_up`]), or [`GETUP_MAX`] seconds for an
@@ -62,8 +63,11 @@ pub const FATIGUE_DOWN: f64 = 30.0;
 /// 2.41-2.53 s after RingoRef's pushes, AI observer campaign `knockdown_look` 2026-10-19,
 /// docs/spec-notes/unconscious.md §5.5].
 pub const GETUP_MAX: f64 = 2.5;
-/// The share of its maximum health an essential actor gets up with, at least [design].
-pub const ESSENTIAL_UP_HEALTH: f64 = 0.5;
+/// The share of its maximum health an essential actor has when brought to zero while down
+/// already, unconscious or restrained (`fEssentialHealthPercentReGain`)
+/// [fnv_decomp: Actor::Kill reads it at 0x011d0144; hypothesis: the number, whose
+/// initializer 0x00f69160 is read without its value].
+pub const ESSENTIAL_AGAIN_HEALTH: f64 = 0.3;
 /// Seconds of game time a knockdown (PushActorAway, an explosion) keeps an actor down,
 /// from the push to the start of its get-up [observed: 2.38 s after four of five pushes
 /// of RingoRef at forces 10 and 120, whatever the distance, as the player's
@@ -245,6 +249,16 @@ impl Game<'_> {
             return false;
         }
         let old = self.knockout(r);
+        if cause == Cause::Essential && (old.is_some_and(|k| k.lying() && k.cause == cause) || self.extra.get(&r).is_some_and(|e| e.unconscious || e.restrained)) {
+            // [fnv_decomp: Actor::Kill, an essential one IsUnConscious or IsRestrained.]
+            let share = self.world.setting_f32("fEssentialHealthPercentReGain").map_or(ESSENTIAL_AGAIN_HEALTH, f64::from);
+            let max = actor::actor_value_base(self, r, HEALTH);
+            let health = actor::actor_value(self, r, HEALTH).unwrap_or(max);
+            if health < max * share {
+                actor::restore(self, r, HEALTH, max * share - health);
+            }
+            return false;
+        }
         let replaces = match old {
             None => true,
             Some(k) if k.lying() => cause.rank() > k.cause.rank(),
@@ -287,6 +301,9 @@ impl Game<'_> {
             // subsequent `attacked_by` call still records an assault grudge so the
             // victim can re-engage after waking [hypothesis: §16.5 tested DamageAV
             // without an attacker].
+            // [fnv_decomp: Actor::RestoreFullHealthAndConditions 0x008a0960.]
+            actor::restore(self, r, HEALTH, f64::MAX);
+            actor::restore(self, r, FATIGUE, f64::MAX);
             for code in crate::actor_values::LIMB_CONDITIONS {
                 if actor::damage(self, r, code) > 0.0 {
                     actor::restore(self, r, code, f64::MAX);
@@ -496,19 +513,10 @@ impl Game<'_> {
     }
 
     /// `r`, lying knocked out as `k`, begins to get up now: its Fatigue whole after
-    /// unconsciousness, an essential one's health back to [`ESSENTIAL_UP_HEALTH`], the
-    /// events, and its Wake line.
+    /// unconsciousness, the events, and its Wake line.
     fn begin_getting_up(&mut self, r: FormId, k: KnockOut) {
         if !k.cause.awake() {
             actor::restore(self, r, FATIGUE, f64::MAX);
-        }
-        if k.cause == Cause::Essential {
-            let max = actor::actor_value_base(self, r, HEALTH);
-            let health = actor::actor_value(self, r, HEALTH).unwrap_or(max);
-            let want = max * ESSENTIAL_UP_HEALTH;
-            if health < want {
-                actor::restore(self, r, HEALTH, want - health);
-            }
         }
         let now = self.time;
         if let Some(k) = self.extra.get_mut(&r).and_then(|e| e.knocked_out.as_mut()) {
@@ -576,7 +584,8 @@ impl Game<'_> {
         if self.tweaks.revive_companions && t > 0.0 && self.is_teammate(r) {
             t
         } else {
-            ESSENTIAL_DOWN
+            // [fnv_decomp: fEssentialDeathTime, initializer 0x00f69130.]
+            self.world.setting_f32("fEssentialDeathTime").map_or(ESSENTIAL_DOWN, f64::from)
         }
     }
 }

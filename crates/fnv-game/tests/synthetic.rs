@@ -2515,12 +2515,13 @@ fn combat_hits_damage_health_kill_and_reward() {
     assert_eq!(g.player.xp, 20.0);
     let r = g.hit(npc, 10.0, by_player);
     assert!(r.immune && r.corpse && r.overkill == 10.0);
-    // An essential actor falls unconscious at 1 health instead.
+    // An essential actor falls unconscious instead, its health whole at once
+    // [fnv_decomp: Actor::Kill, Actor::RestoreFullHealthAndConditions 0x008a0960].
     let mut g = game(&f);
     g.new_game();
     g.extra.entry(npc).or_default().essential = Some(true);
     let r = g.hit(npc, 500.0, by_player);
-    assert!(r.knocked_out && !r.died && r.health == 1.0 && !g.is_dead(npc));
+    assert!(r.knocked_out && !r.died && r.health == 55.0 && !g.is_dead(npc));
     // Others did most of the damage: no XP.
     let mut g = game(&f);
     g.new_game();

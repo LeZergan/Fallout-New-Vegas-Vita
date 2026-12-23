@@ -96,8 +96,8 @@ on screen).
    read. The only sighting is check 22: two super
    mutants hurt by DamageAV 300 died [observed, run o21_air: not isolated from the NCR
    troopers firing in the scene, no GetDead read, their Health not known to be below 300].
-   Health stays where the damage left it, with no floor of 1, and an essential actor still
-   gets up at half its maximum [design].
+   A dead actor's Health stays where the damage left it, with no floor of 1 [design]; an
+   essential one's is whole at the knockout (below).
    The death has no killer: no XP, karma, murder or challenge, and OnDeath's killer is 0
    [hypothesis]. A child does not die of scripted `DamageAV Health`, whereas a `SetGhost 1`
    actor does [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` +
@@ -167,9 +167,11 @@ on screen).
      no actor in combat (alive, not knocked out itself, not the knocked-out actor)
      within `FIGHT_RADIUS` = 4096 units in the same interior or worldspace [owner rule;
      design: the radius]. The first time a fight holds it down past its time the engine
-     logs `knockout: <name> <id> stays down: a fight goes on near it`. It gets up with
-     its health back to `ESSENTIAL_UP_HEALTH` = half its maximum (when it had less) and
-     its Fatigue whole [design].
+     logs `knockout: <name> <id> stays down: a fight goes on near it`. Its
+     Health, Fatigue and limbs are whole from the moment it goes down; brought to zero
+     again while down, unconscious or restrained it has `ESSENTIAL_AGAIN_HEALTH` = 0.3
+     of its maximum and nothing else happens [fnv_decomp: Actor::Kill,
+     Actor::RestoreFullHealthAndConditions 0x008a0960; hypothesis: the number].
    - An actor that died while down (a non-essential knocked out by fatigue and then
      killed) stays dead.
    - **Getting up is part of the knockout** [owner rule 2026-10-17: NPCs do not move

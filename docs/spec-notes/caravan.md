@@ -25,9 +25,9 @@ owner, 2026-10-19), 43 screenshots of a game against Ringo taken by the owner
   bare (on the speaker), with difficulty 0 or 1 and shares from 0.25 to 1 [observed: 29
   calls in the decompiled INFO results, e.g. Ringo `CaravanDeckRingo 0 0.25`, Johnson Nash
   `CaravanDeckNash 1 0.25`].
-- The difficulty is not used. How hard an opponent plays follows the share of face cards
-  (Jack, Queen, King, Joker) in its deck (§6) [owner ruling 2026-10-19: "more face cards
-  in a deck determines how difficult the opponent is for now"].
+- The difficulty (0-3) picks how the opponent weighs its moves (`caravan::think`, §6) [fnv_decomp:
+  CaravanMenu::Create 0x00741060, ProcessAI 0x0074fdc0]. nvf-play still goes by the deck's face
+  cards (`caravan::choose`) [owner ruling 2026-10-19].
 - The menu's code to scripts is 1083 [documented: GECK wiki GetMenuTargetRef, "1083 The
   opponent actor in a Caravan game"]. It is a menu: the world and the game clock stand
   still (`PlayState::Menu`).
@@ -184,7 +184,8 @@ rulings:
 
 ## 6. The opponent
 
-Not the original's (unknown: it is in the executable) [design]:
+The original's is `caravan::think` [fnv_decomp: CaravanMenu::ProcessAI 0x0074fdc0], its slips kept (a
+Jack found for the player's caravan goes on its own). `caravan::choose` is NVForever's own [design]:
 
 - Skill from 0 to 1 from the share of face cards in its deck: 10 % or fewer → 0, 35 % or
   more → 1, in between in proportion [design, owner ruling 2026-10-19; a full 54-card

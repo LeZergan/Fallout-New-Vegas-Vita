@@ -392,7 +392,7 @@ pub struct CaravanRequest {
     /// The calling reference: the opponent.
     pub opponent: FormId,
     pub deck: FormId,
-    /// 0–3; not used (the deck's face cards set the skill, §6).
+    /// 0–3: how the opponent chooses its moves ([`think`]).
     pub difficulty: i32,
     /// The most of its currency the opponent bets.
     pub max_bet_share: f32,
@@ -1283,6 +1283,487 @@ pub fn choose(g: &Game, side: usize, skill: f32, rng: &mut ChaCha8Rng) -> Option
     best.map(|(_, m)| m)
 }
 
+/// What the original's opponent weighs [fnv_decomp: CaravanAIPackage, CaravanMenu::ProcessAI
+/// 0x0074fdc0]: lanes 0-2 are the player's, 3-5 its own; lane `l` faces lane `5 - l`.
+#[derive(Debug, Clone, Copy, Default)]
+struct Thought {
+    action: Action,
+    lane: usize,
+    row: usize,
+    card: usize,
+    score: i32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Action {
+    /// A card played, on its own caravans or the player's (the original's 0, 2, 3, 7).
+    #[default]
+    Play,
+    /// A caravan thrown away (5).
+    DropLane,
+    /// A card thrown away (6).
+    DropCard,
+}
+
+const JACK: i32 = 12;
+const KING: i32 = 14;
+const JOKER: i32 = 15;
+
+/// The table as the original's opponent reads it.
+struct Table<'a> {
+    g: &'a Game,
+    hand: Vec<i32>,
+    totals: [i32; 6],
+    thoughts: Vec<Thought>,
+    cur: Thought,
+}
+
+fn code(c: &Card) -> i32 {
+    match c.rank {
+        Rank::Num(n) => n as i32,
+        Rank::Jack => JACK,
+        Rank::Queen => 13,
+        Rank::King => KING,
+        Rank::Joker => JOKER,
+    }
+}
+
+fn suit_code(s: Suit) -> i32 {
+    match s {
+        Suit::Hearts => 1,
+        Suit::Spades => 2,
+        Suit::Diamonds => 3,
+        Suit::Clubs => 4,
+        Suit::Joker => 5,
+    }
+}
+
+/// -1 under 21, 1 over 26, else 0 [fnv_decomp: 0x00752df0].
+fn band(v: i32) -> i32 {
+    if v < SOLD_MIN as i32 {
+        -1
+    } else {
+        i32::from(v > SOLD_MAX as i32)
+    }
+}
+
+fn seat(lane: usize) -> (usize, usize) {
+    if lane < TRACKS { (PLAYER, lane) } else { (OPPONENT, 5 - lane) }
+}
+
+impl<'a> Table<'a> {
+    fn new(g: &'a Game) -> Self {
+        let totals = std::array::from_fn(|l| {
+            let (side, track) = seat(l);
+            g.sides[side].caravans[track].value() as i32
+        });
+        Table { g, hand: g.sides[OPPONENT].hand.iter().map(code).collect(), totals, thoughts: Vec::new(), cur: Thought::default() }
+    }
+
+    fn rows(&self, lane: usize) -> &[Placed] {
+        let (side, track) = seat(lane);
+        &self.g.sides[side].caravans[track].cards
+    }
+
+    /// CaravanMenu::GetRowValue 0x0074f600; 0 where there is no card.
+    fn row_value(&self, lane: usize, row: usize) -> i32 {
+        self.rows(lane).get(row).map_or(0, |p| p.value() as i32)
+    }
+
+    /// CaravanMenu::IsValidCardPlacement 0x0074f6c0 for the opponent.
+    fn valid(&self, lane: usize, row: usize, card: usize) -> bool {
+        self.play(lane, row, card).is_some_and(|m| self.g.legal(OPPONENT, m).is_ok())
+    }
+
+    fn play(&self, lane: usize, row: usize, card: usize) -> Option<Move> {
+        let (side, track) = seat(lane);
+        let on = (*self.hand.get(card)? > 10).then_some(row);
+        Some(Move::Play { card, side, track, on })
+    }
+
+    /// What a Joker takes from the lane [fnv_decomp: CaravanMenu::GetValueOfCardValueInTrack
+    /// 0x00752cb0 and GetValueOfCardSuitInTrack 0x00752d40]. The original asks the first for an
+    /// ace and the second for the rest, with the card's value where a suit belongs; so does this.
+    fn joker_takes(&self, lane: usize, value: i32) -> i32 {
+        let cards = self.rows(lane).iter().map(|p| &p.card);
+        if value == 1 {
+            cards.filter(|c| code(c) == value).count() as i32 * value
+        } else {
+            cards.filter(|c| suit_code(c.suit) == value).map(code).sum()
+        }
+    }
+
+    /// The thought is kept; the next begins at the same place, its score at 0 [hypothesis: the
+    /// new package's own values].
+    fn keep(&mut self, score: i32) {
+        self.cur.score = score;
+        self.thoughts.push(self.cur);
+        self.cur = Thought { lane: self.cur.lane, row: self.cur.row, card: self.cur.card, ..Default::default() };
+    }
+
+    /// A face card the opening throws away: a Joker, else a Queen, a King before a Jack.
+    fn spare_face(&self) -> usize {
+        let (mut held, mut at) = (0, 0);
+        for (i, &v) in self.hand.iter().enumerate().filter(|(_, v)| **v > 10) {
+            if v == JOKER {
+                return i;
+            }
+            if held == 0 || held == JACK || (held == KING && v != JACK) {
+                (held, at) = (v, i);
+            }
+        }
+        at
+    }
+
+    /// The opening: the card that starts a caravan, or one thrown away.
+    fn opening(&self, difficulty: i32) -> (Action, usize) {
+        let len = self.hand.len();
+        let count = |f: &dyn Fn(i32) -> bool| self.hand.iter().filter(|v| f(**v)).count();
+        let first = |f: &dyn Fn(i32) -> bool| self.hand.iter().position(|v| f(*v)).unwrap_or(0);
+        if difficulty < 1 {
+            if len - count(&|v| v <= 10) > 5 {
+                return (Action::DropCard, self.hand.iter().rposition(|v| *v > 10).unwrap_or(0));
+            }
+            return (Action::Play, self.hand.iter().rposition(|v| *v <= 10).unwrap_or(0));
+        }
+        if difficulty < 3 {
+            let middle = |v: i32| v > 5 && v <= 10;
+            let (high, low) = (count(&middle), count(&|v| v < 4));
+            if len - low - high > 5 {
+                return (Action::DropCard, self.spare_face());
+            }
+            return (Action::Play, if high > low { first(&middle) } else { first(&|v| v < 4) });
+        }
+        if len - count(&|v| v <= 10) > 5 {
+            return (Action::DropCard, self.spare_face());
+        }
+        (Action::Play, (0..len).min_by_key(|&i| (self.hand[i] - 6).abs()).unwrap_or(0))
+    }
+
+    /// One of its own caravans still under 21.
+    fn build(&mut self, lane: usize, difficulty: i32) {
+        for card in 0..self.hand.len() {
+            self.cur.card = card;
+            let v = self.hand[card];
+            if v == KING {
+                for row in 0..self.rows(lane).len() {
+                    self.cur.row = row;
+                    if self.rows(lane)[row].faces.len() >= MAX_FACES {
+                        continue;
+                    }
+                    let total = self.row_value(lane, row) + self.totals[lane];
+                    if band(total) < 1 && self.valid(lane, row, card) {
+                        self.keep(total + if difficulty == 2 { -5 } else { 1 });
+                    }
+                }
+            } else if v <= 10 {
+                let row = self.rows(lane).len();
+                self.cur.row = row;
+                let total = v + self.totals[lane];
+                if band(total) < 1 && self.valid(lane, row, card) {
+                    self.keep(total);
+                }
+            }
+        }
+    }
+
+    /// One of its own at 21 to 26, the player's facing it sold and higher.
+    fn outbid(&mut self, lane: usize, difficulty: i32) {
+        let (mine, theirs) = (self.totals[lane], self.totals[5 - lane]);
+        for card in 0..self.hand.len() {
+            self.cur.card = card;
+            let v = self.hand[card];
+            if v == JACK {
+                // The card is found in the player's caravan and the Jack is put on its own, at
+                // the same row: the original's own slip.
+                for row in 0..self.rows(5 - lane).len() {
+                    self.cur.row = row;
+                    let value = self.row_value(5 - lane, row);
+                    if value > theirs - mine {
+                        let lead = mine - (theirs - value);
+                        self.cur.score = if theirs - value > 21 { 100 - lead } else { lead + 75 };
+                        if self.valid(lane, row, card) {
+                            self.keep(self.cur.score);
+                        }
+                    }
+                }
+            } else if v == JOKER && difficulty >= 1 {
+                for row in 0..self.rows(lane).len() {
+                    self.cur.row = row;
+                    if self.valid(lane, row, card) {
+                        self.weigh_joker(lane, row, difficulty);
+                    }
+                }
+            } else if v <= 10 {
+                let row = self.rows(lane).len();
+                self.cur.row = row;
+                let total = v + mine;
+                if total <= SOLD_MAX as i32 {
+                    self.cur.score = match total.cmp(&theirs) {
+                        std::cmp::Ordering::Greater => 100 - (total - theirs),
+                        std::cmp::Ordering::Equal => 50,
+                        std::cmp::Ordering::Less => 25 - (26 - total),
+                    };
+                }
+                if self.valid(lane, row, card) {
+                    self.keep(self.cur.score);
+                }
+            }
+        }
+    }
+
+    fn weigh_joker(&mut self, lane: usize, row: usize, difficulty: i32) {
+        let value = code(&self.rows(lane)[row].card);
+        let mut lost: [i32; 6] = std::array::from_fn(|l| self.joker_takes(l, value));
+        lost[lane] += value;
+        let t = self.totals;
+        if difficulty < 3 {
+            let lead = t[lane] - lost[lane] - t[5 - lane] - lost[5 - lane];
+            if lead > 0 {
+                self.keep(lead + 50);
+            }
+            return;
+        }
+        // The original sets lane 3 against 0, 4 against 1, 5 against 2 here.
+        let lead: [i32; 3] = std::array::from_fn(|i| t[i + 3] - lost[i + 3] - t[i] - lost[i]);
+        let mut score = if lead[5 - lane] > 0 { 75 } else { 0 };
+        for i in 0..3 {
+            let (own, left) = (t[i + 3], t[i + 3] - lost[i + 3]);
+            if band(own) == 0 && left < 21 {
+                score -= 25 - (21 - left);
+            }
+            if band(own) >= 0 {
+                if own < 27 && left < 21 {
+                    score -= (21 - own) - lost[i + 3];
+                }
+                if own < 27 && lead[i] < 0 && band(t[i] - lost[i]) == 0 {
+                    score -= lead[i] + 25;
+                }
+                if band(own) > 0 && band(left) <= 0 {
+                    score += left;
+                }
+            }
+            if band(own) > 0 && lost[i + 3] > 0 {
+                score += match band(left) {
+                    0 => 25 + left,
+                    -1 => left,
+                    _ => lost[i + 3],
+                };
+            }
+            if band(t[i]) == 0 && band(t[i] - lost[i]) < 0 {
+                score += 46 - t[i] + lost[i];
+            }
+            if score > 0 {
+                self.keep(score);
+            }
+        }
+    }
+
+    /// One of its own sold and not behind: nearer to 26.
+    fn raise(&mut self, lane: usize) {
+        let mine = self.totals[lane];
+        for card in 0..self.hand.len() {
+            self.cur.card = card;
+            let v = self.hand[card];
+            if v == KING {
+                for row in 0..MAX_ROWS {
+                    self.cur.row = row;
+                    let total = mine + self.row_value(lane, row) * 2;
+                    if band(total) < 1 && self.valid(lane, row, card) {
+                        self.keep(total);
+                    }
+                }
+            } else if v <= 10 {
+                let row = self.rows(lane).len();
+                self.cur.row = row;
+                if self.valid(lane, row, card) && band(v + mine) < 1 {
+                    self.keep(v + mine);
+                }
+            }
+        }
+    }
+
+    /// One of its own over 26: a Jack brings it back.
+    fn lighten(&mut self, lane: usize) {
+        for card in (0..self.hand.len()).filter(|&c| self.hand[c] == JACK).collect::<Vec<_>>() {
+            self.cur.card = card;
+            for row in 0..MAX_ROWS {
+                self.cur.row = row;
+                let left = self.totals[lane] - self.row_value(lane, row);
+                if left <= SOLD_MAX as i32 && self.valid(lane, row, card) {
+                    self.keep(100 - (26 - left));
+                }
+            }
+        }
+    }
+
+    /// Jacks and Kings against the player's caravans. (Its Queens are asked for on a place both
+    /// empty and not: the original never plays one.)
+    fn attack(&mut self, lane: usize) {
+        self.cur.lane = lane;
+        let total = self.totals[lane];
+        for card in 0..self.hand.len() {
+            self.cur.card = card;
+            for row in 0..self.rows(lane).len() {
+                self.cur.row = row;
+                if self.rows(lane)[row].faces.len() >= MAX_FACES {
+                    continue;
+                }
+                let value = self.row_value(lane, row);
+                match self.hand[card] {
+                    JACK if band(total) == 0 => self.keep(26 - (total - value) + 25),
+                    JACK if band(total) < 0 => self.keep(26 - (total - value)),
+                    KING if band(total + value) == 1 => self.keep(total + value - 1),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Nothing worth playing: the highest card goes, or a caravan far over 26.
+    fn give_way(&mut self, difficulty: i32) {
+        let card = (0..self.hand.len()).fold(0, |best, i| if self.hand[i] > self.hand[best] { i } else { best });
+        self.thoughts.push(Thought { action: Action::DropCard, card, score: card as i32, ..Default::default() });
+        let jacks = self.g.sides[PLAYER].hand.iter().filter(|c| c.rank == Rank::Jack).count() as i32;
+        for lane in 3..6 {
+            let total = self.totals[lane];
+            if band(total) != 0 {
+                let score = match difficulty {
+                    i32::MIN..=0 => total - 26,
+                    1..=2 => total * 2 - 52,
+                    _ => total * 2 - 52 - jacks * 5,
+                };
+                self.thoughts.push(Thought { action: Action::DropLane, lane, score, ..Default::default() });
+            }
+        }
+    }
+}
+
+/// The thoughts sorted as the original sorts them, highest first (CaravanAIPackage::
+/// SortPackagesFunc 0x0073b6e0): its library's quicksort, which settles which of two equal
+/// ones comes first.
+fn sort_thoughts(v: &mut [Thought]) {
+    let cmp = |a: &Thought, b: &Thought| b.score.cmp(&a.score) as i32;
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    if n <= 8 {
+        for hi in (1..n).rev() {
+            let mut max = 0;
+            for p in 1..=hi {
+                if cmp(&v[p], &v[max]) > 0 {
+                    max = p;
+                }
+            }
+            v.swap(max, hi);
+        }
+        return;
+    }
+    let hi = n - 1;
+    let mut mid = n / 2;
+    for (a, b) in [(0, mid), (0, hi), (mid, hi)] {
+        if cmp(&v[a], &v[b]) > 0 {
+            v.swap(a, b);
+        }
+    }
+    let (mut low, mut high) = (0, hi);
+    loop {
+        if mid > low {
+            loop {
+                low += 1;
+                if low >= mid || cmp(&v[low], &v[mid]) > 0 {
+                    break;
+                }
+            }
+        }
+        if mid <= low {
+            loop {
+                low += 1;
+                if low > hi || cmp(&v[low], &v[mid]) > 0 {
+                    break;
+                }
+            }
+        }
+        loop {
+            high -= 1;
+            if high <= mid || cmp(&v[high], &v[mid]) <= 0 {
+                break;
+            }
+        }
+        if high < low {
+            break;
+        }
+        v.swap(low, high);
+        if mid == high {
+            mid = low;
+        }
+    }
+    high += 1;
+    if mid < high {
+        loop {
+            high -= 1;
+            if high <= mid || cmp(&v[high], &v[mid]) != 0 {
+                break;
+            }
+        }
+    }
+    if mid >= high {
+        loop {
+            high -= 1;
+            if high == 0 || cmp(&v[high], &v[mid]) != 0 {
+                break;
+            }
+        }
+    }
+    let (left, right) = v.split_at_mut(low.min(n));
+    sort_thoughts(&mut left[..=high]);
+    sort_thoughts(right);
+}
+
+/// The opponent's move as the original chooses it, `difficulty` being ShowCaravanMenu's (0 to
+/// 3) [fnv_decomp: CaravanMenu::ProcessAI 0x0074fdc0, carried out in CaravanMenu::DoIdle].
+/// `None` when it has no card.
+pub fn think(g: &Game, difficulty: i32) -> Option<Move> {
+    let mut t = Table::new(g);
+    if t.hand.is_empty() || g.phase == Phase::Over || g.turn != OPPONENT {
+        return None;
+    }
+    let highest = (0..t.hand.len()).fold(0, |best, i| if t.hand[i] > t.hand[best] { i } else { best });
+    let m = if g.phase == Phase::Opening {
+        let (action, card) = t.opening(difficulty);
+        match (action, g.sides[OPPONENT].caravans.iter().position(Caravan::is_empty)) {
+            (Action::Play, Some(track)) => Move::Play { card, side: OPPONENT, track, on: None },
+            _ => Move::Discard { card },
+        }
+    } else {
+        for lane in 3..6 {
+            t.cur.lane = lane;
+            match band(t.totals[lane]) {
+                -1 => t.build(lane, difficulty),
+                0 if t.totals[lane] < t.totals[5 - lane] && t.totals[5 - lane] < 27 => t.outbid(lane, difficulty),
+                0 => t.raise(lane),
+                _ => t.lighten(lane),
+            }
+        }
+        for lane in 0..3 {
+            t.attack(lane);
+        }
+        if t.thoughts.is_empty() {
+            t.give_way(difficulty);
+        }
+        sort_thoughts(&mut t.thoughts);
+        let best = t.thoughts[0];
+        match best.action {
+            Action::DropCard => Move::Discard { card: best.card },
+            Action::DropLane => Move::DiscardTrack { track: seat(best.lane).1 },
+            Action::Play => t.play(best.lane, best.row, best.card)?,
+        }
+    };
+    // A hand without a card to start a caravan with: the original would lay down what it has.
+    Some(if g.legal(OPPONENT, m).is_ok() { m } else { Move::Discard { card: highest } })
+}
+
 /// Choose a move honoring [`BetterCaravanConfig::ai_fixes`] and
 /// [`BetterCaravanConfig::improved_ai`] [design: NVForever's own scoring heuristics, not
 /// Better Caravan's AI implementation; caravan.md §9].
@@ -1598,6 +2079,82 @@ mod tests {
         faces.extend((0..14).map(|_| c("Ks")));
         assert_eq!(skill(&numbers), 0.0);
         assert!(skill(&faces) > 0.9);
+    }
+
+    /// [`war`] with the opponent's hand given and its turn.
+    fn theirs_to_move(hand: &[&str], mine: [&[&str]; 3], theirs: [&[&str]; 3]) -> Game {
+        let mut g = war(&["2h", "3h", "4h", "5h", "6h"], mine, theirs);
+        g.sides[OPPONENT].hand = hand.iter().map(|s| c(s)).collect();
+        g.turn = OPPONENT;
+        g
+    }
+
+    #[test]
+    fn the_original_opponent_weighs_as_process_ai_does() {
+        let play = |card, side, track, on| Some(Move::Play { card, side, track, on });
+        // Over 26: a Jack on the card that leaves the most in range (30 - 4 = 26).
+        let g = theirs_to_move(&["Jh", "9c", "8c", "7c", "6c"], [&["2h"], &["3h"], &["4h"]], [&["10h", "9h", "7h", "4h"], &["5h"], &["5s"]]);
+        assert_eq!(think(&g, 1), play(0, OPPONENT, 0, Some(3)));
+        // Sold but behind on track 1: the number that passes the player's by the least.
+        let g = theirs_to_move(&["5d", "3d", "2d"], [&["2h"], &["10h", "9h", "4h"], &["4h"]], [&["5h"], &["10d", "8d", "4d"], &["5s"]]);
+        assert_eq!(think(&g, 0), play(2, OPPONENT, 1, None));
+        // A King on the player's sold caravan when it puts it over 26 for more than any other move.
+        let g = theirs_to_move(&["Kd"], [&["10h", "9h", "6h"], &["3h"], &["4h"]], [&["10s"], &["10d"], &["10c"]]);
+        assert_eq!(think(&g, 0), play(0, PLAYER, 0, Some(0)));
+        // Nothing to play: the highest card is thrown away.
+        let g = theirs_to_move(&["Qd", "Qh"], [&["2h"], &["3h"], &["4h"]], [&["10s"], &["10d"], &["10c"]]);
+        assert_eq!(think(&g, 0), Some(Move::Discard { card: 0 }));
+    }
+
+    #[test]
+    fn the_original_opponent_opens_by_its_difficulty() {
+        let open = |hand: &[&str], difficulty| {
+            let mut g = theirs_to_move(hand, [&[], &[], &[]], [&[], &[], &[]]);
+            g.phase = Phase::Opening;
+            think(&g, difficulty)
+        };
+        let play = |card| Some(Move::Play { card, side: OPPONENT, track: 0, on: None });
+        let hand = ["Kh", "2h", "9h", "7h", "5h", "Jd", "4d", "Qs"];
+        assert_eq!(open(&hand, 0), play(6), "the last number");
+        assert_eq!(open(&hand, 1), play(2), "the first of 6 to 10");
+        assert_eq!(open(&hand, 3), play(3), "the nearest to 6");
+        let faces = ["Kh", "Jh", "Qh", "Kd", "Jd", "Qs", "4d", "5d"];
+        assert_eq!(open(&faces, 0), Some(Move::Discard { card: 5 }));
+        assert_eq!(open(&faces, 1), Some(Move::Discard { card: 2 }));
+    }
+
+    #[test]
+    fn thoughts_come_highest_first() {
+        for n in 0..60usize {
+            let mut v: Vec<Thought> = (0..n).map(|i| Thought { score: (i * 37 % 23) as i32, card: i, ..Default::default() }).collect();
+            sort_thoughts(&mut v);
+            assert!(v.windows(2).all(|w| w[0].score >= w[1].score), "{n}");
+            let mut cards: Vec<usize> = v.iter().map(|t| t.card).collect();
+            cards.sort();
+            assert_eq!(cards, (0..n).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn the_original_opponent_finishes_games() {
+        let deck: Vec<Card> = (1..=10).flat_map(|n| ["h", "s", "c", "d"].map(|s| c(&format!("{}{s}", if n == 1 { "A".into() } else { n.to_string() })))).chain(["Kh", "Qs", "Jd", "Jo", "Ks", "Jc"].map(c)).collect();
+        for difficulty in 0..4 {
+            let mut won = 0;
+            for seed in 0..40 {
+                let mut rng = ChaCha8Rng::seed_from_u64(seed);
+                let mut g = Game::new(deck.clone(), deck.clone(), &mut rng);
+                let mut turns = 0;
+                while g.phase != Phase::Over {
+                    let by = g.turn;
+                    let m = if by == PLAYER { choose(&g, by, 0.0, &mut rng) } else { think(&g, difficulty) }.expect("a move");
+                    g.apply(by, m).unwrap();
+                    turns += 1;
+                    assert!(turns < 500, "difficulty {difficulty}, seed {seed}: the game never ends");
+                }
+                won += usize::from(g.winner.is_some_and(|(w, _)| w == OPPONENT));
+            }
+            eprintln!("difficulty {difficulty}: {won} of 40 won against a careless player");
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@ use fnv_game::combat::HitInfo;
 use fnv_game::functions::Ctx;
 use fnv_game::game::{Game, GameConfig};
 use fnv_game::trace::EventKind;
-use fnv_game::unconscious::{Cause, ESSENTIAL_DOWN, ESSENTIAL_UP_HEALTH, FATIGUE_DOWN, GETUP_MAX};
+use fnv_game::unconscious::{Cause, ESSENTIAL_DOWN, ESSENTIAL_AGAIN_HEALTH, FATIGUE_DOWN, GETUP_MAX};
 use fnv_game::GameData;
 use fnv_script::vm::{ArgValue, Value};
 use fnv_script::FunctionTable;
@@ -135,7 +135,7 @@ fn an_essential_actor_beaten_to_zero_is_knocked_out_not_killed_and_gets_up() {
     assert!(max > 1.0);
     let r = g.hit(HERO_REF, max * 10.0, by_player());
     assert!(r.knocked_out && !r.died && r.xp == 0.0, "{r:?}");
-    assert_eq!(r.health, 1.0);
+    assert_eq!(r.health, max, "whole at once [fnv_decomp: Actor::Kill]");
     assert!(!g.is_dead(HERO_REF));
     assert_eq!(g.knockout(HERO_REF).map(|k| k.cause), Some(Cause::Essential));
     assert_eq!(events(&g, |k| matches!(k, EventKind::KnockedOut { actor, cause: "essential" } if *actor == HERO_REF)), 1);
@@ -143,9 +143,9 @@ fn an_essential_actor_beaten_to_zero_is_knocked_out_not_killed_and_gets_up() {
     assert_eq!(ask(&mut g, HERO_REF, GET_KNOCKED_STATE, &[]), 1.0);
     assert_eq!(ask(&mut g, HERO_REF, GET_DEAD, &[]), 0.0);
     assert_eq!(ask(&mut g, HERO_REF, GET_UNCONSCIOUS, &[]), 0.0);
-    // Hit again while down: nothing new, still at 1.
-    let again = g.hit(HERO_REF, 50.0, by_player());
-    assert!(!again.knocked_out && !again.died && again.health == 1.0, "{again:?}");
+    // Beaten to zero again while down: no new knockout, 0.3 of its health.
+    let again = g.hit(HERO_REF, max * 10.0, by_player());
+    assert!(!again.knocked_out && !again.died && (again.health - max * ESSENTIAL_AGAIN_HEALTH).abs() < 1e-6, "{again:?}");
     assert_eq!(events(&g, |k| matches!(k, EventKind::KnockedOut { .. })), 1);
     // Nobody fights it or talks to it while it is down.
     assert!(!g.would_attack(BOXER_REF, HERO_REF));
@@ -154,7 +154,7 @@ fn an_essential_actor_beaten_to_zero_is_knocked_out_not_killed_and_gets_up() {
     // The engine saw it come to rest face down: IsFacingUp reads it.
     g.set_knocked_side(HERO_REF, false);
     assert_eq!(ask(&mut g, HERO_REF, IS_FACING_UP, &[]), 0.0);
-    // Up after its time, with half its health.
+    // Up after its time, with the health it has.
     wait(&mut g, ESSENTIAL_DOWN - 1.0);
     assert!(g.knockout(HERO_REF).is_some());
     wait(&mut g, 1.5);
@@ -165,7 +165,7 @@ fn an_essential_actor_beaten_to_zero_is_knocked_out_not_killed_and_gets_up() {
     g.finish_getting_up(HERO_REF);
     assert!(g.knockout(HERO_REF).is_none() && !g.is_out_cold(HERO_REF));
     let health = ask(&mut g, HERO_REF, GET_ACTOR_VALUE, &[av(HEALTH)]);
-    assert!((health - max * ESSENTIAL_UP_HEALTH).abs() < 1e-6, "{health} of {max}");
+    assert!((health - max * ESSENTIAL_AGAIN_HEALTH).abs() < 1e-6, "{health} of {max}");
     assert_eq!(ask(&mut g, HERO_REF, GET_KNOCKED_STATE, &[]), 0.0);
     assert_eq!(ask(&mut g, HERO_REF, IS_FACING_UP, &[]), 1.0);
 }
@@ -371,11 +371,11 @@ fn damage_actor_value_past_zero_knocks_an_essential_actor_out_and_it_gets_up() {
     // Again while down: nothing new.
     ask(&mut g, HERO_REF, DAMAGE_ACTOR_VALUE, &[av(HEALTH), num(9999.0)]);
     assert_eq!(events(&g, |k| matches!(k, EventKind::KnockedOut { actor, cause: "essential" } if *actor == HERO_REF)), 1);
-    // Up after its time at half its health, however far below zero it was.
+    // Up after its time with 0.3 of its health, however far below zero it was.
     wait(&mut g, ESSENTIAL_DOWN + 1.0);
     assert!(rising(&g, HERO_REF));
     let health = ask(&mut g, HERO_REF, GET_ACTOR_VALUE, &[av(HEALTH)]);
-    assert!((health - max * ESSENTIAL_UP_HEALTH).abs() < 1e-6, "{health} of {max}");
+    assert!((health - max * ESSENTIAL_AGAIN_HEALTH).abs() < 1e-6, "{health} of {max}");
 }
 
 #[test]
