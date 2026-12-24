@@ -1,0 +1,248 @@
+// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+//! Solid surfaces that lie on others: a rug on a floor, a road on the ground. The original's are
+//! a tenth of a unit off what they lie on; cooked places are whole halves of a unit, which leaves
+//! many in the very plane of it, and the two flashed through one another as the view moved (the
+//! Lucky 38's rugs, the user's play of 2026-12-24). Which they are is found once on the PC from the
+//! cooked cells ([`find`]) and kept in one text file ([`FILE`]); the renderer lifts them as it
+//! does decals (`LIFT` in its shader), by [`Batch::lies`](crate::Batch::lies) steps.
+
+use crate::{worldpak, AlphaKind, Batch, CookedCell, Tier, POS_SCALE, VERTEX_BYTES};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+/// `<cell file's name> <its number of batches> <batch>:<steps> ...`, a line for each cell with any.
+pub const FILE: &str = "lying.txt";
+/// The most steps one is lifted by: what lies on what lies on a floor is two.
+pub const MOST: u8 = 3;
+/// Surfaces are compared at points so far apart, units.
+const GRID: f32 = 8.0;
+/// As near as this along the axis they face, two surfaces are in one plane: the rounding of one step.
+const NEAR: f32 = 0.26;
+/// Less surface shared than this is an edge or a corner.
+const SHARED: f32 = 256.0;
+
+/// Two batches in one plane: how much they share, and how far `a` is before `b`, summed over the points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pair {
+    pub a: usize,
+    pub b: usize,
+    pub shared: f32,
+    ahead: f32,
+}
+
+fn corner(vertices: &[u8], i: u16) -> [f32; 3] {
+    let at = i as usize * VERTEX_BYTES;
+    std::array::from_fn(|k| i16::from_le_bytes([vertices[at + k * 2], vertices[at + k * 2 + 1]]) as f32 * POS_SCALE)
+}
+
+/// The pairs of batches of a cell that share a plane, and each batch's whole surface.
+pub fn pairs(c: &CookedCell) -> (Vec<Pair>, Vec<f32>) {
+    // (axis and place on the grid, batch, how high there, the way it faces).
+    let mut at: Vec<([i32; 3], u32, f32, [f32; 3])> = Vec::new();
+    let mut surface = vec![0.0f32; c.batches.len()];
+    for (k, b) in c.batches.iter().enumerate().filter(|(_, b)| b.alpha == AlphaKind::Opaque) {
+        let p = &c.pages[b.page as usize];
+        let span = b.lods[0];
+        for t in p.indices[span.first as usize..][..span.count as usize].chunks_exact(3) {
+            let [p0, p1, p2] = [t[0], t[1], t[2]].map(|i| corner(&p.vertices, i));
+            let (e, f): ([f32; 3], [f32; 3]) = (std::array::from_fn(|i| p1[i] - p0[i]), std::array::from_fn(|i| p2[i] - p0[i]));
+            let n = [e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]];
+            let l = n.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if l < 1.0 {
+                continue;
+            }
+            surface[k] += l * 0.5;
+            let n = n.map(|x| x / l);
+            let axis = (0..3).max_by(|i, j| n[*i].abs().total_cmp(&n[*j].abs())).unwrap_or(2);
+            let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+            let from = |k: usize| (p0[k].min(p1[k]).min(p2[k]) / GRID - 0.5).ceil() as i32;
+            let to = |k: usize| (p0[k].max(p1[k]).max(p2[k]) / GRID - 0.5).floor() as i32;
+            for iu in from(u)..=to(u) {
+                for iw in from(w)..=to(w) {
+                    let (x, y) = ((iu as f32 + 0.5) * GRID, (iw as f32 + 0.5) * GRID);
+                    let side = |p: [f32; 3], q: [f32; 3]| (q[u] - p[u]) * (y - p[w]) - (q[w] - p[w]) * (x - p[u]);
+                    let s = [side(p0, p1), side(p1, p2), side(p2, p0)];
+                    if s.iter().all(|s| *s >= 0.0) || s.iter().all(|s| *s <= 0.0) {
+                        at.push(([axis as i32, iu, iw], k as u32, p0[axis] - (n[u] * (x - p0[u]) + n[w] * (y - p0[w])) / n[axis], n));
+                    }
+                }
+            }
+        }
+    }
+    at.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2)));
+    let mut found: HashMap<(u32, u32), (f32, f32)> = HashMap::new();
+    for l in at.chunk_by(|a, b| a.0 == b.0) {
+        let mut met: Vec<(u32, u32)> = Vec::new();
+        for (i, p) in l.iter().enumerate() {
+            for q in &l[i + 1..] {
+                let alike = (0..3).map(|k| p.3[k] * q.3[k]).sum::<f32>();
+                if p.1 == q.1 || (p.2 - q.2).abs() > NEAR || alike < 0.995 || met.contains(&(p.1, q.1)) {
+                    continue;
+                }
+                met.push((p.1, q.1));
+                let f = found.entry((p.1, q.1)).or_default();
+                f.0 += GRID * GRID;
+                f.1 += (p.2 - q.2) * p.3[l[0].0[0] as usize].signum();
+            }
+        }
+    }
+    let mut out: Vec<Pair> = found.into_iter().filter(|(_, f)| f.0 >= SHARED).map(|((a, b), f)| Pair { a: a as usize, b: b as usize, shared: f.0, ahead: f.1 }).collect();
+    out.sort_unstable_by_key(|p| (p.a, p.b));
+    (out, surface)
+}
+
+/// The batches of a cell that lie on others, and by how many steps to lift each.
+pub fn find(c: &CookedCell) -> Vec<(u16, u8)> {
+    let (pairs, surface) = pairs(c);
+    // The ground is under everything. Else what is before the other by its places; where those say
+    // nothing, the one whose texture covers less of the cell lies on the other.
+    let mut covers: HashMap<u16, f32> = HashMap::new();
+    for (b, s) in c.batches.iter().zip(&surface) {
+        *covers.entry(b.texture).or_default() += s;
+    }
+    let ground = |b: &Batch| b.tier == Tier::TerrainBase;
+    let over: Vec<(usize, usize)> = pairs
+        .iter()
+        .filter(|p| c.batches[p.a].texture != c.batches[p.b].texture)
+        .map(|p| {
+            let (a, b) = (&c.batches[p.a], &c.batches[p.b]);
+            let mean = p.ahead / (p.shared / (GRID * GRID));
+            let a_over = if ground(a) != ground(b) {
+                ground(b)
+            } else if mean.abs() > 0.02 {
+                mean > 0.0
+            } else {
+                (covers[&a.texture], a.texture) < (covers[&b.texture], b.texture)
+            };
+            if a_over { (p.a, p.b) } else { (p.b, p.a) }
+        })
+        .collect();
+    let mut steps = vec![0u8; c.batches.len()];
+    for _ in 0..MOST {
+        for &(a, b) in &over {
+            steps[a] = steps[a].max((steps[b] + 1).min(MOST));
+        }
+    }
+    steps.iter().enumerate().filter(|(_, s)| **s > 0).map(|(i, s)| (i as u16, *s)).collect()
+}
+
+/// Every cooked cell there is: the rooms, and the worldspaces' cells.
+pub fn cells(cooked: &Path) -> Vec<PathBuf> {
+    let rooms = std::fs::read_to_string(cooked.join("interiors/interiors.txt")).ok().and_then(|t| crate::interiors::InteriorData::read(&t).ok());
+    let mut out: Vec<PathBuf> = rooms.iter().flat_map(|d| &d.interiors).map(|i| worldpak::interior_files(cooked, i.cell)[0].clone()).collect();
+    // The pack knows its files by hash alone: every place there can be is asked for.
+    for w in crate::worlds::load(cooked) {
+        out.extend((-64..64).flat_map(|x| (-64..64).map(move |y| (x, y))).map(|g| crate::cell_path(cooked, crate::EXTERIOR_DIR, w.id, g)));
+    }
+    out.retain(|p| !worldpak::lacks(cooked, p));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Finds what lies on what in every cell and writes [`FILE`]: cells, and batches to lift.
+pub fn write(cooked: &Path) -> std::io::Result<(usize, usize)> {
+    let next = Mutex::new(cells(cooked).into_iter());
+    let lines = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) {
+            s.spawn(|| loop {
+                let Some(path) = next.lock().unwrap_or_else(|e| e.into_inner()).next() else { break };
+                let Some(c) = worldpak::read(cooked, &path).and_then(|b| CookedCell::from_bytes(&b).ok()) else { continue };
+                let found = find(&c);
+                if !found.is_empty() {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let list: String = found.iter().map(|(i, s)| format!(" {i}:{s}")).collect();
+                    lines.lock().unwrap_or_else(|e| e.into_inner()).push((format!("{name} {}{list}\n", c.batches.len()), found.len()));
+                }
+            });
+        }
+    });
+    let mut lines = lines.into_inner().unwrap_or_else(|e| e.into_inner());
+    lines.sort();
+    std::fs::write(cooked.join(FILE), lines.iter().map(|l| l.0.as_str()).collect::<String>())?;
+    Ok((lines.len(), lines.iter().map(|l| l.1).sum()))
+}
+
+type Lists = HashMap<String, (usize, Vec<(u16, u8)>)>;
+
+fn read(text: &str) -> Lists {
+    let line = |l: &str| {
+        let mut f = l.split_ascii_whitespace();
+        let (name, batches) = (f.next()?.to_string(), f.next()?.parse().ok()?);
+        let list = f.map(|e| e.split_once(':').and_then(|(i, s)| Some((i.parse().ok()?, s.parse::<u8>().ok()?.min(MOST))))).collect::<Option<_>>()?;
+        Some((name, (batches, list)))
+    };
+    text.lines().filter_map(line).collect()
+}
+
+/// Marks what lies on what in a cell read from `path` ([`Batch::lies`]). The list is read once, by
+/// the loader that asks first; without one, or for a cell cooked otherwise since, nothing is marked.
+pub fn mark(cooked: &Path, path: &Path, batches: &mut [Batch]) {
+    static LISTS: OnceLock<Lists> = OnceLock::new();
+    let lists = LISTS.get_or_init(|| read(&std::fs::read_to_string(cooked.join(FILE)).unwrap_or_default()));
+    if let Some((_, list)) = path.file_name().and_then(|n| n.to_str()).and_then(|n| lists.get(n)).filter(|l| l.0 == batches.len()) {
+        for &(i, steps) in list {
+            if let Some(b) = batches.get_mut(i as usize) {
+                b.lies = steps;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{pack_vertex, Page, Span};
+
+    /// Level squares: (texture, half the side, height, tier).
+    fn cell(squares: &[(u16, f32, f32, Tier)]) -> CookedCell {
+        let mut c = CookedCell { pages: vec![Page::default()], ..Default::default() };
+        for &(texture, h, z, tier) in squares {
+            let p = &mut c.pages[0];
+            let (v, first) = ((p.vertices.len() / VERTEX_BYTES) as u16, p.indices.len() as u32);
+            for (x, y) in [(-h, -h), (h, -h), (h, h), (-h, h)] {
+                pack_vertex(&mut p.vertices, [x, y, z], [0.0, 0.0, 1.0], [0.0; 2], 0, [255; 4]);
+            }
+            p.indices.extend([0, 1, 2, 0, 2, 3].map(|i| v + i));
+            c.batches.push(Batch {
+                texture,
+                alpha: AlphaKind::Opaque,
+                alpha_ref: 0,
+                tier,
+                cell: 0,
+                two_sided: false,
+                unlit: false,
+                emit: 0,
+                lies: 0,
+                uv_exp: 0,
+                center: [0.0, 0.0, z],
+                radius: h * 1.5,
+                page: 0,
+                lods: [Span { first, count: 6 }; 4],
+            });
+        }
+        c
+    }
+
+    #[test]
+    fn a_rug_is_lifted_off_the_floor_it_shares_a_plane_with() {
+        use Tier::*;
+        // A tenth of a unit over the floor the cook leaves it in the floor's plane.
+        assert_eq!(find(&cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.1, Small)])), [(1, 1)]);
+        assert_eq!(find(&cell(&[(1, 100.0, 10.1, Small), (0, 512.0, 10.0, Large)])), [(0, 1)]);
+        // Half a unit over it the depth keeps them apart; a table is no rug.
+        assert!(find(&cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.5, Small)])).is_empty());
+        // A mat on the rug, and a road wider than the ground it is on.
+        assert_eq!(find(&cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.0, Small), (2, 40.0, 10.0, Small)])), [(1, 1), (2, 2)]);
+        assert_eq!(find(&cell(&[(0, 100.0, 10.0, TerrainBase), (1, 512.0, 10.0, Large)])), [(1, 1)]);
+    }
+
+    #[test]
+    fn the_list_is_only_for_the_cell_it_was_made_of() {
+        let l = read("A.nvc 3 1:1 2:9\nbroken\nB.nvc 2 x\n");
+        assert_eq!(l.len(), 1);
+        assert_eq!(l["A.nvc"], (3, vec![(1, 1), (2, MOST)]));
+    }
+}

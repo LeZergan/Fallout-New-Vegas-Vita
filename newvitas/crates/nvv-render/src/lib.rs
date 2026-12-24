@@ -83,6 +83,10 @@ varying mediump float v_fog;
 uniform highp vec4 u_fade;
 varying mediump float v_keep;
 #endif
+#ifdef LIES
+// What lies on another surface: (0, 0, 0, the steps it is lifted off it).
+uniform highp vec4 u_fade;
+#endif
 #ifdef FALL
 // A view-angle falloff: (the first angle's cosine, 1 / the way to the last's, the opacity
 // at the first, what the last's adds).
@@ -106,7 +110,7 @@ void main() {
     // units: many came to lie in the wall or behind it, and flashed as the view moved
     // (the user's play, 2026-12-24). Off the surface by more than that rounding, to the side
     // it is seen from, and nearer in depth by some steps of the depth buffer.
-#ifdef FADE
+#if defined(FADE) || defined(LIES)
     highp float lift = u_fade.w;
 #else
     highp float lift = 1.0;
@@ -406,7 +410,7 @@ pub struct Renderer {
     /// [plain, cutout]: without and with `discard`.
     programs: [(glow::Program, Uniforms); 2],
     /// The same two for cooked pages ([`packed`]), and one for what fades in or out.
-    packed_programs: [(glow::Program, Uniforms); 4],
+    packed_programs: [(glow::Program, Uniforms); 5],
     packed: packed::State,
     /// How far off cooked geometry may be drawn from afar, in pixels (`cooked::LOD_PIXELS`).
     pub lod_pixels: f32,
@@ -447,7 +451,7 @@ impl Renderer {
             let prelude = if vita { PRELUDE_VITA } else { PRELUDE_DESKTOP };
             let plain = build_program(&gl, prelude, vita, "")?;
             let cutout = build_program(&gl, prelude, vita, "#define CUTOUT\n")?;
-            let packed_programs = [build_program(&gl, prelude, vita, "#define PACKED\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FADE\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FALL\n#define LIFT\n")?];
+            let packed_programs = [build_program(&gl, prelude, vita, "#define PACKED\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FADE\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FALL\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define LIES\n#define LIFT\n")?];
             let sky = build_sky_program(&gl, prelude, vita)?;
             let mut textures = texture::TextureCache::new(&gl);
             if vita {

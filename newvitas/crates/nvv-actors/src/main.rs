@@ -1313,7 +1313,8 @@ fn dds_mean(bytes: &[u8]) -> Option<[f32; 3]> {
 }
 
 /// The colour factor a FaceGen texture morph (`egt`, with the actor's FGTS) makes of a
-/// texture on average: (mean + mean offset) / mean, per channel, held to 0.4..1.6. An
+/// texture on average: (mean + mean offset) / mean, per channel, held to 0.05..1.6 (by 0.4
+/// 449 of the game's 2,802 people were too pale; over 1 a vertex colour cannot say). An
 /// approximation of adding the offset image to the texture (NVForever `facegen::add_offset`)
 /// until per-actor face textures are cooked.
 fn tone(out: &mut Out, egt_path: &str, texture: Option<&str>, fgts: &[f64]) -> Option<[f32; 3]> {
@@ -1330,16 +1331,18 @@ fn tone(out: &mut Out, egt_path: &str, texture: Option<&str>, fgts: &[f64]) -> O
     if std::env::var("NVV_DEBUG_SKIN").is_ok() {
         eprintln!("tone {egt_path}: texture mean {mean:?}, offset mean {m:?}, {} texels, scale0 {:?}", off.len(), egt.modes.first().map(|m| m.0));
     }
-    Some(std::array::from_fn(|k| ((mean[k] + m[k]) / mean[k].max(1.0)).clamp(0.4, 1.6)))
+    Some(std::array::from_fn(|k| ((mean[k] + m[k]) / mean[k].max(1.0)).clamp(0.05, 1.6)))
 }
 
-/// An NPC's skin textures and tones: its own FGTS. NVForever adds the race's (`skin_fgts(true)`,
-/// actors.md §4.2); with this mean-colour approximation that turns Easy Pete's face almost black
-/// (mean offset −85 against −21…−30 for his own values), so the race's are left out here
-/// (`NVV_SKIN_RACE` puts them back).
+/// An NPC's skin textures and tones: its own FGTS and its race's, as its face's. The game's own
+/// baked colours (`textures\characters\{facemods,bodymods}\falloutnv.esm`, 2,802 people, half the
+/// offset about 128) are this sum within 2 of 255 for the face and the body alike; by their own
+/// values alone the bodies were off by 18, light under dark faces (examples/face_tones.rs, 2026-12-24).
+/// SKIN2000.pso adds the offset and multiplies by four times the detail picture, 62, 65, 62 of 255
+/// unless a face has its own (BSFaceGenManager::BSFaceGenManager @fnv 0x00650ea0): by one.
 pub(crate) fn skin_of(out: &mut Out, a: &fnv_actor::Appearance) -> Skin {
     let mut s = Skin { body_texture: a.body_texture.clone(), hand_texture: a.hand_texture.clone(), ..Default::default() };
-    let Some(fgts) = a.skin_fgts(std::env::var("NVV_SKIN_RACE").is_ok()) else { return s };
+    let Some(fgts) = a.skin_fgts(true) else { return s };
     if let Some(head) = a.parts.iter().find(|p| p.role == "head:head") {
         let egt = head.model.trim_end_matches(".nif").to_string() + ".egt";
         s.head_mul = tone(out, &egt, head.texture.as_deref(), &fgts);
@@ -2461,6 +2464,10 @@ fn main() {
         }
         if let Some(s) = &skin {
             key += &format!("|{:?}{:?}", s.body_texture, s.hand_texture);
+            // The skin shapes of what is worn take the wearer's tone: people of one look and
+            // different tones shared whichever was made first (2026-12-24).
+            let q = |m: Option<[f32; 3]>| m.map(|m| m.map(|v| (v * 50.0).round() as i32));
+            key += &format!("|{:?}{:?}", q(s.body_mul), q(s.hand_mul));
             if let Some(f) = &s.shape {
                 for v in f.fggs.iter().chain(&f.fgga) {
                     key += &format!("|{v:.3}");

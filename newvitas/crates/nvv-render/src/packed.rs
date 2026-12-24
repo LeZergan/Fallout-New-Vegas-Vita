@@ -33,6 +33,8 @@ pub struct Look {
     pub unlit: bool,
     /// What its colour comes from (`nvv_cooked::Batch::emit`).
     pub emit: u16,
+    /// Solid, and lying on another surface (`nvv_cooked::lying`): the steps it is lifted off it.
+    pub lies: u8,
     /// How its opacity follows the angle it is seen at (`nvv_cooked::falloff`), 0: not.
     pub falloff: u8,
     pub uv_scale: f32,
@@ -85,7 +87,7 @@ struct Set {
 }
 
 pub(crate) struct State {
-    given: [Option<Given>; 4],
+    given: [Option<Given>; 5],
     set: Option<Set>,
     /// The frame's.
     light: Lighting,
@@ -176,7 +178,9 @@ impl Renderer {
         let falloff = nvv_cooked::falloff::of(look.falloff).filter(|_| blend.is_some());
         // What is blended lies on something as a cut-out does (`LIFT` in the shader): the falloff's
         // program with none.
-        let program = if blend.is_some() { 3 } else if fade.is_some() { 2 } else { usize::from(tested || !self.split_alpha) };
+        let program = if blend.is_some() { 3 } else if fade.is_some() { 2 } else if look.lies > 0 && !tested { 4 } else { usize::from(tested || !self.split_alpha) };
+        // How far a program that is given it lifts: a cut-out by one step, as its own program does.
+        let lift = if tested { 1.0 } else { look.lies as f32 };
         let texture = look.texture.map_or(self.textures.white(), |i| self.textures.get(i));
         let give = Given {
             model: crate::model_about(model, self.origin).to_cols_array(),
@@ -190,7 +194,7 @@ impl Renderer {
             fade: match falloff {
                 Some([first, last, from, to]) => [first, 1.0 / (last - first), from, to - from],
                 None if blend.is_some() => [0.0, 0.0, 1.0, 0.0],
-                None => fade.map_or([0.0; 4], |(reach, share)| [reach, 1.0 / FADE_BAND, share, if tested { 1.0 } else { 0.0 }]),
+                None => fade.map_or([0.0, 0.0, 0.0, lift], |(reach, share)| [reach, 1.0 / FADE_BAND, share, lift]),
             },
             mood: (look.unlit, Onto::of(look.alpha), look.emit, if look.unlit { crate::lamps::NONE } else { self.packed.lamp }),
         };
@@ -209,7 +213,7 @@ impl Renderer {
                 gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &give.model);
             }
             let cuts = tested || fade.is_some();
-            if (fade.is_some() || blend.is_some()) && differs(&|g| g.fade != give.fade) {
+            if program >= 2 && differs(&|g| g.fade != give.fade) {
                 gl.uniform_4_f32(u.fade.as_ref(), give.fade[0], give.fade[1], give.fade[2], give.fade[3]);
             }
             if cuts && differs(&|g| g.alpha_ref != give.alpha_ref) {

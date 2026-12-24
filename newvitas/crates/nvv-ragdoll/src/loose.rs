@@ -17,7 +17,7 @@
 //! game shows and hides stand fast; the light ones the caller wakes when one in motion
 //! reaches them).
 
-use crate::K;
+use crate::{hold_back, places, K};
 use glam::{Mat4, Quat, Vec3};
 use nvv_cooked::loose::{BodyShape, Part};
 use rapier3d::math::{Pose, Rotation, Vector};
@@ -30,6 +30,12 @@ const STEP: f32 = 1.0 / 60.0;
 /// fall a little slower for that frame. Late frames owed more steps, which made them later
 /// still: cans kicked down a hill held frames of 60 to 97 ms (device, 2026-12-24) [design].
 const STEP_BUDGET_MS: f32 = 7.0;
+/// A step that took this long, milliseconds, makes the next frames take one step of two ticks
+/// where they owe two, until such a one takes less than [`LIGHT_MS`]: five cans on a cave's
+/// floor took two of 5 to 7 ms a frame (device, 2026-12-24) [design, as the corpses' `MAX_H`].
+/// Not with one in the hand, whose pull is reckoned by the tick.
+const DEAR_MS: f32 = 3.0;
+const LIGHT_MS: f32 = 1.5;
 /// Normal step budget. One extra tick is allowed for a missed 30 Hz frame.
 pub const MAX_STEPS: usize = 3;
 /// Objects moving at once; the slowest one not held comes to rest where it is to make room.
@@ -217,6 +223,8 @@ pub struct LooseWorld {
     ground: Option<(ColliderHandle, Vec<Vec3>)>,
     grip: Option<Grip>,
     acc: f32,
+    /// Steps are dear just now: two ticks at once ([`DEAR_MS`]).
+    dear: bool,
 }
 
 impl Default for LooseWorld {
@@ -239,6 +247,26 @@ fn dress(f: &Form, scale: f32, pose: Pose, shape: &SharedShape) -> ColliderBuild
     ColliderBuilder::new(shape.clone()).position(pose).friction(friction).restitution(restitution).contact_skin(shell * scale * K)
 }
 
+/// Ground ready to be laid under those in motion.
+pub struct Ground {
+    mesh: Option<SharedShape>,
+    centres: Vec<Vec3>,
+}
+
+impl Ground {
+    /// Of the triangles `tris` (game units) gathered around `centres`: 10 to 30 ms of the Vita's
+    /// time, so for a worker.
+    pub fn new(tris: &[[Vec3; 3]], centres: Vec<Vec3>) -> Ground {
+        // Two centres near one another gather the same triangles: each once, or everything
+        // lying on them is held up twice over, at twice the work.
+        let mut met = std::collections::HashSet::with_capacity(tris.len());
+        let tris: Vec<[Vec3; 3]> = tris.iter().filter(|t| met.insert(t.map(|p| p.to_array().map(f32::to_bits)))).copied().collect();
+        let verts: Vec<Vector> = tris.iter().flat_map(|t| t.iter().map(|p| v(*p))).collect();
+        let idx: Vec<[u32; 3]> = (0..tris.len() as u32).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+        Ground { mesh: if idx.is_empty() { None } else { SharedShape::trimesh(verts, idx).ok() }, centres }
+    }
+}
+
 impl LooseWorld {
     pub fn new() -> LooseWorld {
         let mut w = PhysicsWorld::new();
@@ -251,7 +279,9 @@ impl LooseWorld {
         w.integration_parameters.num_solver_iterations = 6;
         w.integration_parameters.num_internal_stabilization_iterations = 4;
         w.integration_parameters.normalized_max_corrective_velocity = 0.5;
-        LooseWorld { calmed: HashMap::new(), max: MAX_MOVING, w, moving: HashMap::new(), statics: HashMap::new(), built: HashMap::new(), ground: None, grip: None, acc: 0.0 }
+        // ([`hold_back`] instead.)
+        w.integration_parameters.max_ccd_substeps = 0;
+        LooseWorld { calmed: HashMap::new(), max: MAX_MOVING, w, moving: HashMap::new(), statics: HashMap::new(), built: HashMap::new(), ground: None, grip: None, acc: 0.0, dear: false }
     }
 
     /// A world for more objects in motion at once (the gore of an exploded body).
@@ -317,7 +347,7 @@ impl LooseWorld {
         }
         let c = t + q * (f.centre * scale);
         let calm = self.calmed.remove(&f.id).unwrap_or(0);
-        let body = RigidBodyBuilder::dynamic().pose(Pose::from_parts(v(c), Rotation::from_xyzw(q.x, q.y, q.z, q.w))).linear_damping(LINEAR_DAMPING + CALM_DAMPING * calm as f32).angular_damping(ANGULAR_DAMPING + CALM_DAMPING * calm as f32).ccd_enabled(true).build();
+        let body = RigidBodyBuilder::dynamic().pose(Pose::from_parts(v(c), Rotation::from_xyzw(q.x, q.y, q.z, q.w))).linear_damping(LINEAR_DAMPING + CALM_DAMPING * calm as f32).angular_damping(ANGULAR_DAMPING + CALM_DAMPING * calm as f32).build();
         let h = self.w.insert_body(body);
         // rapier counts a step as still while half the farthest point's way is under the
         // threshold (fnv-phys `PhysWorld::insert_ref`).
@@ -453,24 +483,24 @@ impl LooseWorld {
     /// The ground the moving objects fall on: triangles (game units) gathered around each of
     /// `centres` (objects in motion far apart each need their own), replacing the last.
     pub fn set_ground_around(&mut self, tris: &[[Vec3; 3]], centres: Vec<Vec3>) {
+        self.set_ground_made(Ground::new(tris, centres));
+    }
+
+    /// [`LooseWorld::set_ground_around`], made before (on a worker).
+    pub fn set_ground_made(&mut self, ground: Ground) {
+        self.drop_ground();
+        let Some(mesh) = ground.mesh else { return };
+        let g = self.w.insert_collider(ColliderBuilder::new(mesh).friction(0.8).contact_skin(GROUND_SHELL * K).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::GROUP_1, InteractionTestMode::And)).build(), None);
+        self.ground = Some((g, ground.centres));
+        for m in self.moving.values() {
+            self.w.wake_up(m.body, true);
+        }
+    }
+
+    /// Takes the ground away.
+    pub fn drop_ground(&mut self) {
         if let Some((g, _)) = self.ground.take() {
             self.w.remove_collider(g);
-        }
-        if tris.is_empty() {
-            return;
-        }
-        // Two centres near one another gather the same triangles: each once, or everything
-        // lying on them is held up twice over, at twice the work.
-        let mut met = std::collections::HashSet::with_capacity(tris.len());
-        let tris: Vec<[Vec3; 3]> = tris.iter().filter(|t| met.insert(t.map(|p| p.to_array().map(f32::to_bits)))).copied().collect();
-        let verts: Vec<Vector> = tris.iter().flat_map(|t| t.iter().map(|p| v(*p))).collect();
-        let idx: Vec<[u32; 3]> = (0..tris.len() as u32).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
-        if let Ok(mesh) = SharedShape::trimesh(verts, idx) {
-            let g = self.w.insert_collider(ColliderBuilder::new(mesh).friction(0.8).contact_skin(GROUND_SHELL * K).collision_groups(InteractionGroups::new(Group::GROUP_2, Group::GROUP_1, InteractionTestMode::And)).build(), None);
-            self.ground = Some((g, centres));
-            for m in self.moving.values() {
-                self.w.wake_up(m.body, true);
-            }
         }
     }
 
@@ -659,8 +689,11 @@ impl LooseWorld {
                 self.acc = 0.0;
                 break;
             }
-            self.acc = (self.acc - STEP).max(0.0);
-            stepped += STEP;
+            let h = if self.dear && self.grip.is_none() && self.acc + 1e-7 >= 2.0 * STEP { 2.0 * STEP } else { STEP };
+            self.w.integration_parameters.dt = h;
+            self.acc = (self.acc - h).max(0.0);
+            stepped += h;
+            let one = std::time::Instant::now();
             self.drive();
             // bhkWindListener_SetWind (blk_00c60000_o2.cpp @fnv 0x00c74550)
             // and Update (blk_00c60000_od_o2_nood_variant.cpp @fnv 0x00c74570).
@@ -677,12 +710,21 @@ impl LooseWorld {
                     let strength = (250.0 * speed * (0.75 + 0.5 * phase.cos())).min(250.0);
                     let mut vel = back(b.linvel());
                     let dir = Vec3::new(-angle.sin(), angle.cos(), 0.0);
-                    let dv = (200.0 - vel.dot(dir)).clamp(0.0, strength * STEP / m.mass);
+                    let dv = (200.0 - vel.dot(dir)).clamp(0.0, strength * h / m.mass);
                     vel += dir * dv;
                     b.set_linvel(v(vel), false);
                 }
             }
+            let from = places(&self.w, self.moving.values().map(|m| m.body));
             self.w.step();
+            hold_back(&mut self.w, &from, || self.ground.iter().map(|g| g.0).chain(self.statics.values().flat_map(|s| s.0.iter().copied())));
+            #[cfg(not(test))]
+            {
+                let ms = one.elapsed().as_secs_f32() * 1000.0;
+                self.dear = ms >= if self.dear { LIGHT_MS } else { DEAR_MS };
+            }
+            #[cfg(test)]
+            let _ = one;
         }
         let dt = stepped;
         // Caught on something far from where it is wanted: dropped.
@@ -784,6 +826,49 @@ mod tests {
         let (a, b) = (w.pose(1).unwrap().w_axis.x, w.pose(2).unwrap().w_axis.x);
         assert!(a < b, "the first stays behind the second: {a} {b}");
         assert!(b > 60.0, "the second was pushed on: {b}");
+    }
+
+    #[test]
+    fn nothing_flies_through_the_floor_or_a_wall() {
+        // Small things at speeds of many times their size a step.
+        for (vel, dear) in [Vec3::new(0.0, 0.0, -3000.0), Vec3::new(900.0, 0.0, -2500.0), Vec3::new(3000.0, 0.0, 0.0)].into_iter().flat_map(|v| [(v, false), (v, true)]) {
+            let mut w = LooseWorld::new();
+            w.dear = dear;
+            w.set_ground(&floor(), Vec3::ZERO);
+            w.set_statics(&[Form { id: 9, pose: Mat4::from_translation(Vec3::new(120.0, 0.0, 100.0)), centre: Vec3::ZERO, half: Vec3::new(1.0, 200.0, 100.0), mass: 1.0, radius: None, shape: None }]);
+            assert!(w.wake(7, Mat4::from_translation(Vec3::new(0.0, 0.0, 40.0)), Vec3::ZERO, Vec3::splat(1.5), 1.0));
+            let h = w.moving[&7].body;
+            w.w.bodies.get_mut(h).unwrap().set_linvel(v(vel), true);
+            for _ in 0..60 {
+                w.step(1.0 / 30.0);
+                let at = w.pose(7).unwrap().w_axis;
+                assert!(at.z > -1.0 && at.x < 121.0, "{vel}: at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn dear_steps_come_to_rest_where_the_others_do() {
+        // Dropped and pushed: as long in the air, and at rest on the floor, not in it.
+        let run = |dear: bool| {
+            let mut w = LooseWorld::new();
+            w.dear = dear;
+            w.set_ground(&floor(), Vec3::ZERO);
+            assert!(w.wake(7, Mat4::from_translation(Vec3::new(0.0, 0.0, 60.0)), Vec3::ZERO, Vec3::new(4.0, 4.0, 6.0), 1.0));
+            w.shove(7, Vec3::X * 80.0);
+            let (mut down, mut last, mut still) = (None, Vec3::ZERO, None);
+            for n in 0..300 {
+                let rested = w.step(1.0 / 30.0).0;
+                let Some(at) = w.pose(7) else { break };
+                last = at.w_axis.truncate();
+                if last.z < 8.0 && down.is_none() { down = Some(n) }
+                if rested.contains(&7) { still = Some(n); break }
+            }
+            (down.expect("lands"), last, still.expect("rests"))
+        };
+        let (a, b) = (run(false), run(true));
+        assert!((a.0 as i32 - b.0 as i32).abs() <= 1, "{a:?} {b:?}");
+        assert!(a.1.z > 5.9 && a.1.z < 7.0 && a.1.distance(b.1) < 2.0, "{a:?} {b:?}");
     }
 
     #[test]

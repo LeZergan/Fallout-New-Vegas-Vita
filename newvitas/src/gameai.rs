@@ -445,6 +445,8 @@ pub static AI_NPC_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::at
 impl GameAi {
     /// Reads the pieces' index and the door facts (100 KiB); None without them.
     pub fn load(cooked: &Path) -> Option<GameAi> {
+        // Whose way takes long is said in the log (`World::people_back`).
+        fnv_nav::path::probe::enable();
         let dir = cooked.join("nav");
         let bytes = std::fs::read(dir.join("nvf.idx")).ok()?;
         let (entries, (tele, pos, locks, disabled)): Index = fnv_snap::from_slice(&bytes).ok()?;

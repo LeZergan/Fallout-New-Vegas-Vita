@@ -67,6 +67,14 @@ fn main() {
     // --pools: the placed waters (`water/placed.txt`), and the cells and interiors that hold
     // one cooked again without their bare squares.
     let pools = args.iter().position(|a| a == "--pools").map(|i| args.remove(i)).is_some();
+    // --templates: the interiors whose lighting template changes the light baked into them, and
+    // interiors.txt's line of each; `--also <cell hex>`: that one too.
+    let templates = args.iter().position(|a| a == "--templates").map(|i| args.remove(i)).is_some();
+    let mut also = Vec::new();
+    while let Some(i) = args.iter().position(|a| a == "--also") {
+        args.remove(i);
+        also.push(u32::from_str_radix(&args.remove(i), 16).expect("--also <cell hex>"));
+    }
     // --switched: the interiors with a lamp scripts turn on or off, or one that is out because
     // of its enable parent, baked again without it, for a cook from before `lamp_switch`.
     let switched = args.iter().position(|a| a == "--switched").map(|i| args.remove(i)).is_some();
@@ -296,6 +304,38 @@ fn main() {
             .expect("cook the interiors with placed water");
         let done = |v: &[bool]| v.iter().filter(|r| **r).count();
         println!("placed water: {n} volumes; {} exterior cells and {} interiors cooked again, in {:.1} s", done(&cells), done(&rooms), t.elapsed().as_secs_f32());
+    }
+    if templates {
+        let t = Instant::now();
+        let list = out.join("interiors").join("interiors.txt");
+        let mut data = nvv_cooked::interiors::InteriorData::read(&std::fs::read_to_string(&list).expect("interiors.txt")).expect("interiors.txt");
+        let ids: Vec<u32> = data.interiors.iter().map(|i| i.cell).collect();
+        let rooms = cooker
+            .fan_out(&ids, |c, &id| {
+                let Some(cell) = c.store.cell(id) else { return Ok(None) };
+                let scene = c.store.load_scene_cell(cell)?;
+                let (own, l) = (scene.info.lighting, c.room_light(cell, &scene)?);
+                let baked = |l: Option<nvv_esm::typed::CellLighting>| l.map(|l| (l.ambient, l.directional, l.directional_rotation_xy, l.directional_rotation_z));
+                if l == own && !also.contains(&id) {
+                    return Ok(None);
+                }
+                // (Only the fog's: the room's line, not its geometry.)
+                let light = baked(l) != baked(own) || also.contains(&id);
+                let made = c.bake_interior(id, cell, &scene, &mut nvv_cook::InteriorStats::default())?;
+                if !light {
+                    std::fs::remove_file(c.out.join("interiors").join(nvv_cooked::interiors::file_name(id)))?;
+                }
+                Ok(Some((made, light)))
+            })
+            .expect("cook the interiors with a lighting template");
+        let mut n = (0, 0);
+        for (made, light) in rooms.into_iter().flatten() {
+            n = (n.0 + light as usize, n.1 + 1);
+            let at = data.interiors.iter().position(|i| i.cell == made.cell).expect("listed");
+            data.interiors[at] = made;
+        }
+        std::fs::write(&list, data.write()).expect("interiors.txt");
+        println!("lighting templates: {} interiors cooked again, {} lines changed, in {:.1} s", n.0, n.1, t.elapsed().as_secs_f32());
     }
     if switched {
         let t = Instant::now();

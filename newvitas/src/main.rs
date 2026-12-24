@@ -203,8 +203,13 @@ fn small_files() -> std::path::PathBuf {
     std::path::Path::new(config::play_data_dir()).join("small.pack")
 }
 
+/// The folder and its list of weapons, not the build: a new build's first start read them one
+/// by one (16-45 s on the Vita), and held frames for 100-340 ms where it asked for one meanwhile.
+/// What changed on the card without its list is still found by `small::keep`, the same start.
 fn small_stamp() -> String {
-    format!("{} {}", env!("NVV_BUILD"), config::cooked_dir())
+    let list = std::fs::metadata(std::path::Path::new(config::cooked_dir()).join("weapon/list.txt")).ok();
+    let when = list.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    format!("1 {} {} {when}", config::cooked_dir(), list.map_or(0, |m| m.len()))
 }
 
 fn main() {

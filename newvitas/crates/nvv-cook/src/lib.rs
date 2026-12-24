@@ -2002,6 +2002,18 @@ impl<'a> Cooker<'a> {
         (by_script, at.initially_disabled() ^ flip)
     }
 
+    /// An interior's light: its own (XCLL) under its lighting template (LTMP, LNAM). 204 of the
+    /// base game's 388 rooms take a different ambient or directional light from their template.
+    pub fn room_light(&self, cell: &nvv_esm::Cell, scene: &nvv_esm::SceneCell) -> std::io::Result<Option<nvv_esm::typed::CellLighting>> {
+        let Some(own) = scene.info.lighting else { return Ok(None) };
+        let rec = self.store.read(&cell.record)?;
+        let Some((id, flags)) = nvv_esm::typed::cell_template(&rec, &self.store.remapper(rec.plugin)) else { return Ok(Some(own)) };
+        Ok(Some(match self.store.get(id)?.and_then(|r| nvv_esm::typed::light_template(&r)) {
+            Some(t) => own.under(&t, flags),
+            None => own,
+        }))
+    }
+
     /// Bakes interior `id` (its geometry with its lights baked in, `interiors/<id>.nvc`)
     /// and returns its entry for `interiors.txt`.
     pub fn bake_interior(&mut self, id: u32, cell: &nvv_esm::Cell, scene: &nvv_esm::SceneCell, stats: &mut InteriorStats) -> std::io::Result<nvv_cooked::interiors::Interior> {
@@ -2016,7 +2028,7 @@ impl<'a> Cooker<'a> {
             }
         }
         let origin = if shown.is_empty() { [0.0; 3] } else { std::array::from_fn(|k| ((lo[k] + hi[k]) * 0.5).round()) };
-        let l = scene.info.lighting;
+        let l = self.room_light(cell, scene)?;
         let rec = self.store.read(&cell.record)?;
         let grade = nvv_esm::sky::cell_image_space(&rec, &self.store.remapper(rec.plugin))
             .and_then(|id| self.store.get(id).ok().flatten())

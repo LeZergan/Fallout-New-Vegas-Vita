@@ -261,7 +261,7 @@ pub fn land(r: &RecordData, remap: &dyn Fn(u32) -> u32) -> Option<Land> {
     Some(land)
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CellLighting {
     pub ambient: [u8; 3],
     pub directional: [u8; 3],
@@ -274,6 +274,52 @@ pub struct CellLighting {
     pub directional_rotation_z: i32,
 }
 
+impl CellLighting {
+    /// An XCLL or a lighting template's DATA (the same layout).
+    fn parse(d: &[u8]) -> Option<CellLighting> {
+        (d.len() >= 28).then(|| CellLighting {
+            ambient: [d[0], d[1], d[2]],
+            directional: [d[4], d[5], d[6]],
+            fog: [d[8], d[9], d[10]],
+            fog_near: f32_at(d, 12),
+            fog_far: f32_at(d, 16),
+            fog_power: if d.len() >= 40 { f32_at(d, 36) } else { 1.0 },
+            directional_rotation_xy: i32_at(d, 20),
+            directional_rotation_z: i32_at(d, 24),
+        })
+    }
+
+    /// The cell's light with what it takes from its lighting `template` (LTMP), field by field
+    /// as its inherit flags (LNAM) say: TESObjectCELL::GetDataAmbient @fnv 0x00544750 (1),
+    /// directional 0x00544830 (2), GetDataDirectionalXY 0x00544910 and Z 0x00544970 (0x20),
+    /// GetDataFog 0x005449d0 (4), near 0x00544ab0 (8) (fallout_shared/tesobjectcell.cpp); the
+    /// fog's far end and power by the flags xEdit names (0x10, 0x100).
+    pub fn under(self, t: &CellLighting, flags: u32) -> CellLighting {
+        let of = |bit: u32| flags & bit != 0;
+        CellLighting {
+            ambient: if of(1) { t.ambient } else { self.ambient },
+            directional: if of(2) { t.directional } else { self.directional },
+            fog: if of(4) { t.fog } else { self.fog },
+            fog_near: if of(8) { t.fog_near } else { self.fog_near },
+            fog_far: if of(0x10) { t.fog_far } else { self.fog_far },
+            fog_power: if of(0x100) { t.fog_power } else { self.fog_power },
+            directional_rotation_xy: if of(0x20) { t.directional_rotation_xy } else { self.directional_rotation_xy },
+            directional_rotation_z: if of(0x20) { t.directional_rotation_z } else { self.directional_rotation_z },
+        }
+    }
+}
+
+/// A lighting template's light (LGTM DATA).
+pub fn light_template(r: &RecordData) -> Option<CellLighting> {
+    (&r.header.sig == b"LGTM").then(|| r.find(b"DATA")).flatten().and_then(|d| CellLighting::parse(&d))
+}
+
+/// The lighting template a cell names (LTMP, in the load order) and its inherit flags (LNAM).
+pub fn cell_template(r: &RecordData, remap: &dyn Fn(u32) -> u32) -> Option<(u32, u32)> {
+    let word = |sig: &[u8; 4]| r.find(sig).filter(|d| d.len() >= 4).map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]));
+    word(b"LTMP").filter(|&t| t != 0).map(|t| (remap(t), word(b"LNAM").unwrap_or(0)))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CellInfo {
     pub edid: Option<String>,
@@ -284,25 +330,15 @@ pub struct CellInfo {
     pub hidden_land: u32,
 }
 
-/// CELL DATA, XCLC, XCLW and XCLL [documented: schemas/fnv/world.json].
+/// CELL DATA, XCLC, XCLW and XCLL [documented: schemas/fnv/world.json]. The light is the
+/// cell's own, without its template's ([`CellLighting::under`]).
 pub fn cell_info(r: &RecordData) -> CellInfo {
     let mut c = CellInfo { edid: r.edid(), ..Default::default() };
     let _ = r.visit(|sig, d| match sig {
         b"DATA" if !d.is_empty() => c.flags = d[0],
         b"XCLC" if d.len() >= 12 => c.hidden_land = u32::from_le_bytes([d[8], d[9], d[10], d[11]]) & 15,
         b"XCLW" if d.len() >= 4 => c.water_height = Some(f32_at(d, 0)),
-        b"XCLL" if d.len() >= 28 => {
-            c.lighting = Some(CellLighting {
-                ambient: [d[0], d[1], d[2]],
-                directional: [d[4], d[5], d[6]],
-                fog: [d[8], d[9], d[10]],
-                fog_near: f32_at(d, 12),
-                fog_far: f32_at(d, 16),
-                fog_power: if d.len() >= 40 { f32_at(d, 36) } else { 1.0 },
-                directional_rotation_xy: i32_at(d, 20),
-                directional_rotation_z: i32_at(d, 24),
-            })
-        }
+        b"XCLL" if d.len() >= 28 => c.lighting = CellLighting::parse(d),
         _ => {}
     });
     c
@@ -354,6 +390,16 @@ pub fn archive_path(raw: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Vikki and Vance (000D7845) under Vault19Template (001403A3) with its flags, 0x99.
+    #[test]
+    fn a_cell_takes_from_its_template_what_its_flags_say() {
+        let own = CellLighting { ambient: [31, 27, 24], directional: [34, 21, 13], fog: [58, 47, 35], fog_near: 64.0, fog_far: 6500.0, fog_power: 1.0, directional_rotation_xy: 0, directional_rotation_z: 0 };
+        let t = CellLighting { ambient: [40, 40, 40], directional: [100, 100, 60], fog: [60, 50, 35], fog_near: 256.0, fog_far: 4200.0, fog_power: 2.0, directional_rotation_xy: 7, directional_rotation_z: 270 };
+        assert_eq!(own.under(&t, 0x99), CellLighting { ambient: [40; 3], fog_near: 256.0, fog_far: 4200.0, ..own });
+        assert_eq!(own.under(&t, 0x22), CellLighting { directional: [100, 100, 60], directional_rotation_xy: 7, directional_rotation_z: 270, ..own });
+        assert_eq!((own.under(&t, 0), own.under(&t, 0x1ff)), (own, t));
+    }
 
     #[test]
     fn heights_integrate_rows_then_columns() {

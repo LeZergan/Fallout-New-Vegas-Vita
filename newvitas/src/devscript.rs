@@ -215,6 +215,12 @@ impl Script {
                 REAR_TAP.store(true, std::sync::atomic::Ordering::Relaxed);
                 true
             }
+            "kick" => {
+                if let Some(w) = world {
+                    crate::info!("Script: kick: {} things", w.dev_kick(num(1, 1.0) as usize));
+                }
+                true
+            }
             "knock" => {
                 if let Some(w) = world {
                     crate::info!("Script: knock: {}", w.dev_knock());

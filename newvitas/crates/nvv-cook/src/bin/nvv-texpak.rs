@@ -12,25 +12,46 @@
 //! `--world-only` packs the world files alone (a recook of the collision, `nvv-cook
 //! --only-collision`, into a cook whose textures are packed already).
 //!
-//! Usage: nvv-texpak [--keep-loose] [--people] [--world-only] <cooked dir>
+//! After the world files it finds which surfaces lie on others (`nvv_cooked::lying`); `--lying`
+//! does only that.
+//!
+//! Usage: nvv-texpak [--keep-loose] [--people] [--world-only] [--lying] <cooked dir>
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let keep_loose = args.iter().any(|a| a == "--keep-loose");
     let Some(dir) = args.iter().find(|a| !a.starts_with('-')) else {
-        eprintln!("usage: nvv-texpak [--keep-loose] [--people] [--world-only] <cooked dir>");
+        eprintln!("usage: nvv-texpak [--keep-loose] [--people] [--world-only] [--lying] <cooked dir>");
         std::process::exit(2);
     };
     let cooked = std::path::Path::new(dir);
     let clean_loose = !keep_loose;
     if args.iter().any(|a| a == "--world-only") {
         world_only(cooked, clean_loose);
+        lying(cooked);
+        return;
+    }
+    if args.iter().any(|a| a == "--lying") {
+        lying(cooked);
         return;
     }
     if !args.iter().any(|a| a == "--people") {
         world_and_textures(cooked, clean_loose);
+        lying(cooked);
     }
     people(cooked, clean_loose);
+}
+
+/// What lies on what in the packed cells, for the renderer to keep apart.
+fn lying(cooked: &std::path::Path) {
+    let t = std::time::Instant::now();
+    match nvv_cooked::lying::write(cooked) {
+        Ok((cells, batches)) => println!("lying: {batches} surfaces in {cells} cells lie on others, in {:.1} s", t.elapsed().as_secs_f32()),
+        Err(e) => {
+            eprintln!("nvv-texpak: {}: {e}", nvv_cooked::lying::FILE);
+            std::process::exit(1);
+        }
+    }
 }
 
 fn world_only(cooked: &std::path::Path, clean_loose: bool) {

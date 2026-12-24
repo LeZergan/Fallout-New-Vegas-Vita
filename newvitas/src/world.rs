@@ -419,6 +419,8 @@ pub struct World {
     gore_groups: HashMap<usize, Vec<nvv_game::gore::Group>>,
     gore_cut: std::collections::HashSet<usize>,
     gore_phys: nvv_ragdoll::loose::LooseWorld,
+    /// Its ground, being made on a worker, and where.
+    gore_ground: Option<(Vec3, std::sync::mpsc::Receiver<nvv_ragdoll::loose::Ground>)>,
     gore_bits: Vec<crate::gamegore::GoreBit>,
     gore_serial: u32,
     gore_next: u32,
@@ -762,6 +764,10 @@ pub struct World {
     loose_place: Option<Place>,
     item: Option<usize>,
     loose_phys: nvv_ragdoll::loose::LooseWorld,
+    /// The ground of those in motion, being made on a worker.
+    loose_ground: Option<std::sync::mpsc::Receiver<nvv_ragdoll::loose::Ground>>,
+    /// The place it is of.
+    loose_ground_in: Option<Place>,
     /// Explosions whose push the loose objects have yet to feel: where, reach, force.
     loose_blasts: Vec<(Vec3, f32, f32)>,
     /// The loose objects near the player as boxes this frame, the triangles of those that
@@ -918,6 +924,8 @@ pub struct World {
     sneak_word: nvv_game::hud::SneakWord,
     sneak_check: f32,
     talk_fov: f32,
+    /// How fast the dialogue camera turns (yaw, pitch) and narrows ([`ease_to`]).
+    talk_speed: [f32; 3],
     /// How long SELECT has been held (held a second: flying and walking).
     select_held: Option<f32>,
     /// The left stick this frame (ahead, right), for the body's legs.
@@ -1215,6 +1223,22 @@ pub struct World {
 pub struct FrameInfo {
     pub draws: u32,
     pub triangles: u64,
+}
+
+/// The dialogue camera's turn takes about three times this, seconds: its 0.6.
+const TALK_TURN: f32 = 0.2;
+
+/// `now` on its way to `goal`, from rest to rest in about three times `time` seconds, `speed` kept
+/// between the frames: a critically damped spring, which takes a goal that moves without a jerk.
+fn ease_to(now: f32, goal: f32, speed: &mut f32, time: f32, dt: f32) -> f32 {
+    if dt <= 0.0 {
+        return now;
+    }
+    let w = 2.0 / time;
+    let (away, fall) = (now - goal, (-w * dt).exp());
+    let k = *speed + w * away;
+    *speed = (*speed - w * k * dt) * fall;
+    goal + (away + k * dt) * fall
 }
 
 impl World {
@@ -2034,6 +2058,7 @@ pub fn load() -> Option<World> {
         gore_groups: HashMap::new(),
         gore_cut: std::collections::HashSet::new(),
         gore_phys: nvv_ragdoll::loose::LooseWorld::with_max(14),
+        gore_ground: None,
         gore_bits: Vec::new(),
         gore_serial: 0,
         gore_next: 0xFD00_0000,
@@ -2272,6 +2297,8 @@ pub fn load() -> Option<World> {
         loose_place: None,
         item: None,
         loose_phys: nvv_ragdoll::loose::LooseWorld::new(),
+        loose_ground: None,
+        loose_ground_in: None,
         loose_blasts: Vec::new(),
         holding: None,
         loose_solids: Vec::new(),
@@ -2369,6 +2396,7 @@ pub fn load() -> Option<World> {
         sneak_word: nvv_game::hud::SneakWord::Hidden,
         sneak_check: 0.0,
         talk_fov: 65.0,
+        talk_speed: [0.0; 3],
         quality: Default::default(),
         select_held: None,
         stick_move: (0.0, 0.0),
@@ -2769,6 +2797,7 @@ fn stick(v: u8) -> f32 {
 impl World {
     pub fn frame(&mut self, pad: &sys::SceCtrlData, touch: Option<(f32, f32)>, back_tap: bool, dt: f32) -> FrameInfo {
         self.frame_from_us = crate::now_us();
+        self.sound.frame();
         let buttons = pad.buttons;
         // The test room's own work (scene reloads, timed lines) timed apart from the game's,
         // so a lab build's late frame names it instead of "untracked".
@@ -3451,15 +3480,28 @@ impl World {
                 let p = &a.placed[i];
                 (p.scale.abs().max(0.1), self.idles.folder_of(&p.skeleton).is_some_and(|f| f.starts_with("characters")))
             });
-            let tall = if self.seated.is_some() { 94.0 } else if human { 60.0 } else { 110.0 } * scale;
+            // A head of 15.5 units fills 0.30 of the picture's height (measured in the original,
+            // NVForever docs/design/dialogue-play.md 8.8), from any distance: the angle there is
+            // atan(head radius * fDlgFocus / distance) with no least (PlayerCharacter::FocusOnActor
+            // @fnv 0x00953060, playercharacter.cpp). Held to 16 degrees, one who calls out from
+            // across a room (Johnson Nash, 1,024 units by his package) stood there whole and small.
+            let tall = if self.seated.is_some() { 94.0 } else if human { 15.5 / 0.30 } else { 110.0 } * scale;
             let dist = (face - self.eye).length().max(20.0);
-            self.talk_fov = (2.0 * (tall * 0.5 / dist).atan()).to_degrees().clamp(16.0, 65.0);
-            let aim = face - Vec3::Z * 0.14 * tall - self.eye;
+            let fov = (2.0 * (tall * 0.5 / dist).atan()).to_degrees().clamp(2.0, 65.0);
+            // The first speaker's view is eased in by `talk_cam`; another's, or one who has moved
+            // on, from the view there is.
+            if talk_before == 0.0 {
+                self.talk_fov = fov;
+                self.talk_speed = [0.0; 3];
+            }
+            self.talk_fov = ease_to(self.talk_fov, fov, &mut self.talk_speed[2], TALK_TURN, real_dt);
+            let aim = face - Vec3::Z * 0.18 * tall - self.eye;
             let (yaw_t, pitch_t) = (aim.y.atan2(aim.x), (aim.z / aim.length().max(1e-3)).clamp(-1.0, 1.0).asin());
-            let k = (real_dt * 7.0).min(1.0);
+            // From rest to rest: a share of what is left every frame began at its fastest, a jump
+            // of a third of the picture in the first frame (filmed on the Vita, 2026-12-24).
             let dy = (yaw_t - self.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-            self.yaw += dy * k;
-            self.pitch += (pitch_t - self.pitch) * k;
+            self.yaw = ease_to(self.yaw, self.yaw + dy, &mut self.talk_speed[0], TALK_TURN, real_dt);
+            self.pitch = ease_to(self.pitch, pitch_t, &mut self.talk_speed[1], TALK_TURN, real_dt);
         }
         // Refresh player mobility, encumbrance, and crippled-limb penalties from NVForever.
         self.mobility_in -= real_dt;
@@ -6648,6 +6690,22 @@ impl World {
         self.game.knock_player()
     }
 
+    /// The test script's `kick <n>`: the `n` nearest light things that lie about are kicked away
+    /// from the player.
+    #[cfg(feature = "devscript")]
+    pub fn dev_kick(&mut self, n: usize) -> usize {
+        let feet = self.body.pos;
+        let mut near: Vec<usize> = self.loose_near.iter().copied().filter(|&k| self.loose.objs[k].mass < nvv_ragdoll::loose::PUSH_MAX && !self.loose.objs[k].taken).collect();
+        near.sort_by(|a, b| self.loose.objs[*a].pos.distance(feet).total_cmp(&self.loose.objs[*b].pos.distance(feet)));
+        near.truncate(n);
+        near.retain(|&k| self.loose_wake(k));
+        for &k in &near {
+            let away = (self.loose.objs[k].pos - feet).truncate().normalize_or(glam::Vec2::Y);
+            self.loose_phys.shove(self.loose.objs[k].form_id, Vec3::new(away.x * 250.0, away.y * 250.0, 120.0));
+        }
+        near.len()
+    }
+
     /// Once play is under way, the face menu's machine is read on a worker, so opening the
     /// menu only gives it to the GPU (reading it there held the frame 470 ms, 2026-12-16).
     fn reflectron_ahead(&mut self) {
@@ -9703,11 +9761,12 @@ impl World {
             None => ["Bip01 Head", "Bip01 Speaker"].iter().find_map(|n| bones.get(a.bone_of(&skel, n)?)).map(|m| m.w_axis.truncate())?,
         };
         // The head's bone sits where the neck meets the skull: the face's centre (the eyes,
-        // halfway from crown to chin) is 22 units above it on a person of scale 1, measured
-        // on Sunny Smiles in the dialogue camera (2026-12-15; 6 put the view on her chin).
+        // halfway from crown to chin) is 12.4 units above it on a person of scale 1, measured on
+        // three people filmed on the Vita (2026-12-24): by the 22 of 2026-12-15, from before
+        // the bones were taken as drawn, faces stood at 0.52 of the view and the answers hid them.
         let scale = a.placed[i].scale.abs().max(0.1);
         let human = self.idles.folder_of(&a.placed[i].skeleton).is_some_and(|f| f.starts_with("characters"));
-        Some(at + Vec3::Z * if human && head.is_some() { 22.0 * scale } else { 6.0 })
+        Some(at + Vec3::Z * if human && head.is_some() { 12.4 * scale } else { 6.0 })
     }
 
     fn posture(&mut self, dt: f32) -> Option<(Vec3, Option<Vec3>)> {
@@ -14033,6 +14092,9 @@ impl World {
             self.people_ahead = Some(lines);
         }
         self.record("npc.aside", us as f32 / 1000.0);
+        if let Some(way) = fnv_nav::path::probe::take_slow() {
+            crate::info!("Slow way: {way}");
+        }
         self.record("npc.wait", crate::now_us().saturating_sub(t) as f32 / 1000.0);
     }
 
@@ -14941,7 +15003,27 @@ impl World {
             // off it). Around their average only, one far from the others had none and fell
             // through the land (device log 2026-12-02: 9,684 units down).
             let poses: Vec<Vec3> = self.loose_phys.ids().iter().filter_map(|id| self.loose_phys.pose(*id)).map(|m| m.w_axis.truncate()).collect();
-            if poses.iter().any(|p| !self.loose_phys.ground_near(*p, 250.0)) {
+            // Made on a worker (10 to 30 ms of it, in the frame before): what has none at all yet
+            // waits for it a frame or two where it is; the rest go on over the last.
+            // (Another place's lies at the same numbers.)
+            if self.loose_ground_in != Some(place) {
+                self.loose_ground_in = Some(place);
+                self.loose_ground = None;
+                self.loose_phys.drop_ground();
+            }
+            let mut fresh = false;
+            match self.loose_ground.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(made)) => {
+                    self.loose_ground = None;
+                    self.loose_phys.set_ground_made(made);
+                    // (With nothing to stand on there at all it falls, and is put back.)
+                    fresh = true;
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.loose_ground = None,
+                _ => {}
+            }
+            let bare = !fresh && poses.iter().any(|p| !self.loose_phys.ground_near(*p, 330.0));
+            if self.loose_ground.is_none() && poses.iter().any(|p| !self.loose_phys.ground_near(*p, 250.0)) {
                 let mut centres: Vec<Vec3> = Vec::new();
                 // (Nearer together than a centre serves, or two in motion had theirs gathered
                 // again, and were woken, every frame.)
@@ -14954,14 +15036,20 @@ impl World {
                 for c in &centres {
                     tris.extend(self.ground_around(*c, Vec3::new(450.0, 450.0, 350.0)));
                 }
-                self.loose_phys.set_ground_around(&tris, centres);
+                let (tx, rx) = std::sync::mpsc::channel();
+                crate::jobs::spawn_first(Box::new(move || {
+                    let _ = tx.send(nvv_ragdoll::loose::Ground::new(&tris, centres));
+                }));
+                self.loose_ground = Some(rx);
             }
             self.part("loose.ground", t_ground);
-            let t_step = crate::now_us();
+            let t_beside = crate::now_us();
             self.loose_neighbours();
+            self.part("loose.beside", t_beside);
+            let t_step = crate::now_us();
             let speed = self.weather_sys.as_ref().map_or(0.0, |ws|
                 self.loose.wind.speed(matches!(place, Place::Exterior(_)), ws.current, ws.previous, ws.fade));
-            let (rested, dropped) = self.loose_phys.step_wind(dt, speed);
+            let (rested, dropped) = if bare { Default::default() } else { self.loose_phys.step_wind(dt, speed) };
             self.part("loose.step", t_step);
             // One whose middle went under the land from above it is set back on it: the wind
             // pressed tumbleweeds between Goodsprings' rocks through it, and they came back
@@ -15083,8 +15171,6 @@ impl World {
         if !self.loose_wake(k) {
             return;
         }
-        let tris = self.ground_around(at, Vec3::new(450.0, 450.0, 350.0));
-        self.loose_phys.set_ground(&tris, at);
         let Some(mass) = self.loose_phys.grab(ob.form_id, at, nvv_ragdoll::loose::HoldParams::default()) else { return };
         // From the crosshair the hold stays on the view's ray; from a finger, on its ray.
         let dist = if centre { t.max(MIN_HOLD) } else { t.max(MIN_HOLD - (o - self.eye).length()).max(10.0) };
@@ -15094,9 +15180,8 @@ impl World {
         }
         let (_, grabbed) = self.game.set_player_grab(Some(ob.form_id));
         crate::info!(
-            "Grab: {name} ({:08X}, {mass:.1} kg) held by a finger at ({x:.0}, {y:.0}), {t:.0} units ahead, {} ground triangles{}",
+            "Grab: {name} ({:08X}, {mass:.1} kg) held by a finger at ({x:.0}, {y:.0}), {t:.0} units ahead{}",
             ob.form_id,
-            tris.len(),
             if grabbed { "; its OnGrab ran" } else { "" }
         );
     }
@@ -15770,6 +15855,17 @@ impl World {
         fights.filter(|&w| w != fists || self.combat.fighting(r)).or_else(|| self.game.equipped_gun(r, &self.combat.arms.guns))
     }
 
+    /// Whether weapon `id`'s file is in memory (or known not to be there); asked of a worker
+    /// if not. With more asked for than the worker is given, it is read in place as before.
+    fn weapon_file_ahead(&mut self, id: u32) -> bool {
+        if self.npc_weapons.contains_key(&id) || self.weapon_ahead.full() {
+            return true;
+        }
+        let dir = std::path::PathBuf::from(config::cooked_dir());
+        self.weapon_ahead.ask(id, false, |j| crate::jobs::spawn(j), move |w| nvv_game::weapon::WeaponDef::load_id(&dir, w));
+        false
+    }
+
     /// People near carry their weapon as the game does: on the back or at the hip until they
     /// are alarmed, fight or are told to have it out; then drawn, held ready between shots
     /// and with nobody in sight, and put away after [NVForever engine alert.rs `show`,
@@ -15783,7 +15879,14 @@ impl World {
             return;
         }
         let here = self.here();
-        self.register_npc_weapon(nvv_game::weapon::FISTS_ID);
+        // Each new weapon's file is read on a worker first, and what is new is taken in for a
+        // few milliseconds a frame: all of a town's at once held the first frame after a load
+        // for 157-341 ms (the user's play on the Vita, 2026-12-24).
+        const NEW_MS: u64 = 3;
+        let t_new = crate::now_us();
+        if self.weapon_file_ahead(nvv_game::weapon::FISTS_ID) {
+            self.register_npc_weapon(nvv_game::weapon::FISTS_ID);
+        }
         let Some(actors) = self.actors.as_ref() else { return };
         let near: Vec<(usize, u32, String)> = {
             let a = actors.borrow();
@@ -15810,8 +15913,14 @@ impl World {
             });
             if look {
                 let Some(gun) = self.weapon_in_use(r) else { continue };
-                if self.carries.get(&i).is_none_or(|c| c.gun != gun) && !self.register_npc_weapon(gun) {
-                    continue;
+                if self.carries.get(&i).is_none_or(|c| c.gun != gun) {
+                    let known = self.combat.arms.guns.get(&gun).is_some_and(|g| g.paced);
+                    if !known && (!self.weapon_file_ahead(gun) || crate::now_us() - t_new > NEW_MS * 1000) {
+                        continue;
+                    }
+                    if !self.register_npc_weapon(gun) {
+                        continue;
+                    }
                 }
                 let (want, hidden) = self.game.weapon_wanted(r);
                 let c = self.carries.entry(i).or_insert_with(|| Carried { r, gun, carry: Carry::at_once(want), want, hidden, look_in: 0.0, shown: None, laid: false });
@@ -23504,7 +23613,16 @@ impl World {
             self.gore_check = 1.5;
             self.gore_restore();
         }
-        if !self.gore_phys.is_empty() {
+        // (The pieces hang where they came off until their ground is made, a frame or two.)
+        match self.gore_ground.as_ref().map(|g| g.1.try_recv()) {
+            Some(Ok(made)) => {
+                self.gore_ground = None;
+                self.gore_phys.set_ground_made(made);
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.gore_ground = None,
+            _ => {}
+        }
+        if !self.gore_phys.is_empty() && self.gore_ground.is_none() {
             let (rested, _) = self.gore_phys.step(dt);
             for id in rested {
                 if let Some(m) = self.gore_phys.pose(id) {
@@ -23795,10 +23913,15 @@ impl World {
             return;
         }
         // The ground under it, gathered once for the pieces thrown about the same place.
-        if self.gore_phys.ground_centre().is_none_or(|g| g.distance(sp.at) > 200.0) {
+        let near = |g: Vec3| g.distance(sp.at) <= 200.0;
+        if !self.gore_ground.as_ref().map_or_else(|| self.gore_phys.ground_centre().is_some_and(near), |g| near(g.0)) {
             let outside = self.inside.is_none();
             let tris = Self::ragdoll_ground(&mut self.collision, &self.scene, outside, sp.at);
-            self.gore_phys.set_ground(&tris, sp.at);
+            let (at, (tx, rx)) = (sp.at, std::sync::mpsc::channel());
+            crate::jobs::spawn_first(Box::new(move || {
+                let _ = tx.send(nvv_ragdoll::loose::Ground::new(&tris, vec![at]));
+            }));
+            self.gore_ground = Some((at, rx));
         }
         self.gore_phys.shove(id, sp.vel);
         self.gore_phys.spin(id, spin);
@@ -24274,6 +24397,39 @@ fn may_head_track(from: Vec3, rot_z: f32, to: Vec3, player: bool) -> bool {
     away <= 400.0 && (player || away >= 100.0) && aside.abs() <= 120f32.to_radians()
 }
 
+
+#[cfg(test)]
+mod ease_tests {
+    use super::*;
+
+    /// The dialogue camera starts and ends its turn softly, never past its goal, on any frame rate.
+    #[test]
+    fn a_turn_starts_and_ends_at_rest() {
+        for fps in [20.0f32, 30.0, 60.0] {
+            let dt = 1.0 / fps;
+            let (mut now, mut speed, mut steps) = (0.0f32, 0.0f32, Vec::new());
+            for _ in 0..(fps * 1.2) as usize {
+                let next = ease_to(now, 1.0, &mut speed, TALK_TURN, dt);
+                steps.push(next - now);
+                now = next;
+            }
+            assert!(steps.iter().all(|s| *s >= -1e-5), "back and forth: {steps:?}");
+            assert!((now - 1.0).abs() < 0.01, "{fps}: ends at {now}");
+            let most = steps.iter().cloned().fold(0.0, f32::max);
+            assert!(most / dt < 4.2, "{fps}: {} of the way a second", most / dt);
+            assert!(fps < 30.0 || steps[0] < most, "{fps}: starts at its fastest");
+        }
+        // The same place after the same time, whatever the frames were.
+        let run = |n: usize| {
+            let (mut now, mut speed) = (0.0, 0.0);
+            for _ in 0..n {
+                now = ease_to(now, 1.0, &mut speed, TALK_TURN, 0.4 / n as f32);
+            }
+            now
+        };
+        assert!((run(8) - run(24)).abs() < 1e-3);
+    }
+}
 
 #[cfg(test)]
 mod head_track_tests {

@@ -246,6 +246,7 @@ fn place_batches(cell: &mut Cell, cooked: &CookedCell, tex_ids: &[Option<usize>]
             layer: b.tier == Tier::TerrainLayer,
             unlit: b.unlit,
             emit: b.emit,
+            lies: b.lies,
             falloff: if matches!(b.alpha, AlphaKind::Blend | AlphaKind::Add | AlphaKind::Multiply) { b.alpha_ref } else { 0 },
             uv_scale: b.uv_scale(),
         };
@@ -466,7 +467,8 @@ impl Pieces {
 fn read_room(dir: &Path, path: &Path, grid: (i32, i32), known: Option<&Mutex<HashSet<String>>>) -> Option<CellLoad> {
     let t = Instant::now();
     let bytes = nvv_cooked::worldpak::shared(dir, path)?;
-    let Some((cooked, counts, file)) = CookedCell::open_paged(&bytes).ok()? else { return read_path(dir, path, grid, known) };
+    let Some((mut cooked, counts, file)) = CookedCell::open_paged(&bytes).ok()? else { return read_path(dir, path, grid, known) };
+    nvv_cooked::lying::mark(dir, path, &mut cooked.batches);
     let names: Vec<String> = {
         let known = known.map(|k| k.lock().unwrap_or_else(|e| e.into_inner()));
         cooked.textures.iter().filter(|n| !known.as_ref().is_some_and(|k| k.contains(*n))).cloned().collect()
@@ -554,7 +556,8 @@ fn read_textures(dir: &Path, mut names: Vec<String>) -> Vec<(String, TextureFile
 fn read_path(dir: &Path, path: &Path, grid: (i32, i32), known: Option<&Mutex<HashSet<String>>>) -> Option<CellLoad> {
     let t = Instant::now();
     let bytes = nvv_cooked::worldpak::shared(dir, path)?;
-    let cooked = CookedCell::from_bytes(&bytes).ok()?;
+    let mut cooked = CookedCell::from_bytes(&bytes).ok()?;
+    nvv_cooked::lying::mark(dir, path, &mut cooked.batches);
     let names: Vec<String> = {
         let known = known.map(|k| k.lock().unwrap_or_else(|e| e.into_inner()));
         cooked.textures.iter().filter(|n| !known.as_ref().is_some_and(|k| k.contains(*n))).cloned().collect()
@@ -1123,9 +1126,8 @@ impl CookedWorld {
                 // Textures on the GPU when the cell was read and evicted since: read again on
                 // a worker, not here.
                 let gone: Vec<String> = {
-                    let known = self.known_textures.lock().unwrap_or_else(|e| e.into_inner());
                     let coming = |n: &String| load.pieces.as_ref().is_some_and(|p| p.names.contains(n));
-                    load.cooked.textures.iter().filter(|n| !known.contains(*n) && !coming(n) && !load.textures.iter().any(|(name, _)| name == *n)).cloned().collect()
+                    load.cooked.textures.iter().filter(|n| r.textures.lookup_shared(n).is_none() && !coming(n) && !load.textures.iter().any(|(name, _)| name == *n)).cloned().collect()
                 };
                 if let Some(p) = &mut load.pieces {
                     p.names.extend(gone);
@@ -1148,7 +1150,12 @@ impl CookedWorld {
                     }));
                     continue;
                 }
-                let cell = new_cell(&load.cooked);
+                let mut cell = new_cell(&load.cooked);
+                // Those there already stay until the cell is whole: evicted while its others
+                // came in, they were read again here, 20-190 ms on the main thread (Vita,
+                // 2026-12-24).
+                let there: Vec<Option<usize>> = load.cooked.textures.iter().map(|n| r.textures.lookup_shared(n).flatten()).collect();
+                cell.tex_ids = retain_cell_textures(r, &there);
                 let tex_ids = Vec::with_capacity(load.cooked.textures.len());
                 self.uploading = Some(Uploading { load, cell, tex_ids, at: 0, pieces: VecDeque::new(), counts: None, indexed: 0, reading: false, full: false });
                 continue;
@@ -1846,7 +1853,7 @@ mod streaming_tests {
     /// Batches of 30 indices a level, the first levels side by side, then the second.
     fn row(textures: &[usize]) -> Vec<Batch> {
         let n = textures.len() as u32;
-        let look = |t: usize| Look { texture: Some(t), alpha: Alpha::Opaque, two_sided: false, layer: false, unlit: false, emit: 0, falloff: 0, uv_scale: 1.0 };
+        let look = |t: usize| Look { texture: Some(t), alpha: Alpha::Opaque, two_sided: false, layer: false, unlit: false, emit: 0, lies: 0, falloff: 0, uv_scale: 1.0 };
         let span = |i: u32, l: u32| Span { first: (l * n + i) * 30, count: 30 };
         (0..n)
             .map(|i| Batch { look: look(textures[i as usize]), page: 0, lods: [span(i, 0), span(i, 1), span(i, 1), span(i, 1)], tier: Tier::Large, cell: i as u8, center: Vec3::ZERO, radius: 1.0 })
@@ -1862,7 +1869,7 @@ mod streaming_tests {
         let vp = proj * look;
         let planes = frustum_planes(&vp);
         let view = View::new(&vp, &planes, Vec3::new(-71680.0, 300.0, 8400.0), [60000.0, 9000.0, 3000.0], [1.0; 4], 2.5);
-        let look_of = Look { texture: None, alpha: Alpha::Opaque, two_sided: false, layer: false, unlit: false, emit: 0, falloff: 0, uv_scale: 1.0 };
+        let look_of = Look { texture: None, alpha: Alpha::Opaque, two_sided: false, layer: false, unlit: false, emit: 0, lies: 0, falloff: 0, uv_scale: 1.0 };
         let span = Span { first: 0, count: 3 };
         let (mut over, mut kept) = (0, 0);
         for g in 0..400u32 {

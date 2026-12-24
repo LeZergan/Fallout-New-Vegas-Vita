@@ -11,6 +11,7 @@ use glam::Vec3;
 use nvv_audio::{Mixer, Shared, Sound, Volume};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 /// A creature sound of one kind: attenuation distances and the files picked from at random.
@@ -132,10 +133,18 @@ impl SoundCache {
     }
 }
 
+/// A file a worker has decoded.
+enum Decoded {
+    /// An effect: its file, whether it is kept, and how it is played now if it was wanted at once.
+    Effect(String, Option<Arc<Sound>>, bool, Option<(f32, f32, Volume)>),
+    /// The voice of this generation.
+    Voice(u32, Option<Arc<Sound>>),
+}
+
 pub struct GameSound {
     pub mixer: Shared,
     dir: PathBuf,
-    cache: Arc<Mutex<SoundCache>>,
+    cache: Mutex<SoundCache>,
     /// Runs decoding jobs on a worker; None decodes here (the PC examples).
     pub spawn: Option<fn(Box<dyn FnOnce() + Send>)>,
     /// Writes a line to the app's log (from any thread; its time stamps it).
@@ -157,7 +166,11 @@ pub struct GameSound {
     doors: HashMap<u32, u32>,
     /// The explosions' SOUNs by EXPL (`sound/script_sounds.txt`).
     blasts: HashMap<u32, Vec<u32>>,
-    voice: Arc<Mutex<VoiceState>>,
+    voice: Mutex<VoiceState>,
+    /// What the workers have decoded, filed and begun by the thread that plays ([`GameSound::frame`]).
+    /// They took the locks of the effects and of the mixer themselves, were put off their core
+    /// by threads ahead of them, and the frame waited: 30 and 50 ms at a ghoul's blow (2026-12-24).
+    done: (Sender<Decoded>, Mutex<Receiver<Decoded>>),
     generation: u32,
     rng: u32,
 }
@@ -246,7 +259,7 @@ impl GameSound {
                 scripted.insert(id, Kind { min, max, files: files.split(',').map(|s| format!("sound/{s}")).collect() });
             }
         }
-        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, note: None, creatures, footsteps, feet, creature_feet, scripted, items, item_generic, doors, blasts, voice: Arc::new(Mutex::new(VoiceState::None)), generation: 0, rng: 0x1234_5678 }
+        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, note: None, creatures, footsteps, feet, creature_feet, scripted, items, item_generic, doors, blasts, voice: Mutex::new(VoiceState::None), done: { let (tx, rx) = channel(); (tx, Mutex::new(rx)) }, generation: 0, rng: 0x1234_5678 }
     }
 
     /// Gives reference `new` the creature sounds cooked for `like` (a spawn template: the
@@ -300,6 +313,7 @@ impl GameSound {
         let n = self.scripted.get(&id)?.files.len();
         let k = self.random(n);
         let rel = self.scripted.get(&id)?.files.get(k)?.clone();
+        self.frame();
         let known = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(&rel);
         match known {
             Some(Some(snd)) => Some(self.mixer().play_on(snd, gain, pan, false, Volume::Effects)),
@@ -355,6 +369,7 @@ impl GameSound {
     /// being decoded (asked again, it starts once it is) or when it was not cooked.
     pub fn scripted_loop(&mut self, id: u32, gain: f32) -> Option<u32> {
         let rel = self.scripted.get(&id)?.files.first()?.clone();
+        self.frame();
         let known = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(&rel);
         match known {
             Some(Some(snd)) => Some(self.mixer().play_on(snd, gain, 0.0, true, Volume::Effects)),
@@ -439,6 +454,31 @@ impl GameSound {
         self.rng as usize % n.max(1)
     }
 
+    /// Files what the workers have decoded and begins what was wanted: once a frame.
+    pub fn frame(&self) {
+        let rx = self.done.1.lock().unwrap_or_else(|p| p.into_inner());
+        while let Ok(d) = rx.try_recv() {
+            match d {
+                Decoded::Effect(rel, snd, kept, play) => {
+                    if let (Some(x), Some((gain, pan, volume))) = (&snd, play) {
+                        self.mixer().play_on(x.clone(), gain, pan, false, volume);
+                    }
+                    self.cache.lock().unwrap_or_else(|p| p.into_inner()).put(rel, snd, kept);
+                }
+                Decoded::Voice(gen, snd) => {
+                    let mut st = self.voice.lock().unwrap_or_else(|p| p.into_inner());
+                    // (Another line by now otherwise.)
+                    if *st == VoiceState::Decoding(gen) {
+                        *st = match snd {
+                            Some(s) => VoiceState::Playing(self.mixer().play_on(s, VOICE_GAIN, 0.0, false, Volume::Voice)),
+                            None => VoiceState::Failed,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     fn decode(dir: &Path, rel: &str) -> Option<Arc<Sound>> {
         let ext = rel.rsplit('.').next().unwrap_or("wav").to_string();
         nvv_audio::decode_file(&dir.join(rel), &ext).ok().map(Arc::new)
@@ -477,12 +517,12 @@ impl GameSound {
         if wanted.is_empty() {
             return;
         }
-        let (dir, cache, note, many) = (self.dir.clone(), self.cache.clone(), self.note, wanted.len() > 4);
+        let (dir, done, note, many) = (self.dir.clone(), self.done.0.clone(), self.note, wanted.len() > 4);
         let job = move || {
             for rel in &wanted {
                 let snd = Self::decode(&dir, rel);
                 // Asked for with others at once (the player's own, at boot): kept.
-                cache.lock().unwrap_or_else(|p| p.into_inner()).put(rel.clone(), snd, many);
+                let _ = done.send(Decoded::Effect(rel.clone(), snd, many, None));
             }
             if let Some(note) = note {
                 note(format!("Sound: the {} sounds asked for together are decoded", wanted.len()));
@@ -515,6 +555,7 @@ impl GameSound {
     /// Plays a short sound (path relative to the cooked folder): now if it is decoded, else
     /// once a worker has decoded it.
     fn play(&mut self, rel: &str, gain: f32, pan: f32, volume: Volume) {
+        self.frame();
         let known = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(rel);
         match known {
             Some(Some(snd)) => {
@@ -523,17 +564,17 @@ impl GameSound {
             Some(None) => {} // missing, or being decoded
             None => {
                 self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(rel.to_string(), None);
-                let (dir, rel, cache, mixer) = (self.dir.clone(), rel.to_string(), self.cache.clone(), self.mixer.clone());
+                let (dir, rel, done) = (self.dir.clone(), rel.to_string(), self.done.0.clone());
                 let job = move || {
                     let snd = Self::decode(&dir, &rel);
-                    if let Some(x) = &snd {
-                        mixer.lock().unwrap_or_else(|p| p.into_inner()).play_on(x.clone(), gain, pan, false, volume);
-                    }
-                    cache.lock().unwrap_or_else(|p| p.into_inner()).insert(rel, snd);
+                    let _ = done.send(Decoded::Effect(rel, snd, false, Some((gain, pan, volume))));
                 };
                 match self.spawn {
                     Some(spawn) => spawn(Box::new(job)),
-                    None => job(),
+                    None => {
+                        job();
+                        self.frame();
+                    }
                 }
             }
         }
@@ -669,21 +710,14 @@ impl GameSound {
             Some((part, ..)) => self.dir.join("voice").join(format!("voices.{part:03}")),
             None => self.dir.join(rel),
         };
-        let (state, mixer) = (self.voice.clone(), self.mixer.clone());
+        let done = self.done.0.clone();
         spawn(Box::new(move || {
             let bytes = match slice {
                 Some((_, off, len)) => read_slice(&path, off, len),
                 None => std::fs::read(&path).ok(),
             };
             let sound = bytes.and_then(|b| nvv_audio::decode(b, "ogg").ok());
-            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
-            if *st != VoiceState::Decoding(gen) {
-                return; // another line by now
-            }
-            *st = match sound {
-                Some(s) => VoiceState::Playing(mixer.lock().unwrap_or_else(|p| p.into_inner()).play_on(Arc::new(s), VOICE_GAIN, 0.0, false, Volume::Voice)),
-                None => VoiceState::Failed,
-            };
+            let _ = done.send(Decoded::Voice(gen, sound.map(Arc::new)));
         }));
     }
 

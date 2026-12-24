@@ -114,6 +114,8 @@ pub struct Batch {
     pub unlit: bool,
     /// What an unlit batch takes its colour from (`emittance`), 0: nothing, as it is.
     pub emit: u16,
+    /// How many steps it is lifted off what it lies on ([`lying::mark`]); not in the file.
+    pub lies: u8,
     /// The stored texture coordinates count steps of `UV_STEP * 2^uv_exp`.
     pub uv_exp: u8,
     pub center: [f32; 3],
@@ -490,7 +492,7 @@ impl CookedCell {
                     return Err(bad("cooked cell: batch out of its page"));
                 }
             }
-            cell.batches.push(Batch { texture, alpha, alpha_ref, tier, cell: cell_index, two_sided: seen & 1 != 0, unlit: seen & 2 != 0, emit, uv_exp, center, radius, page, lods });
+            cell.batches.push(Batch { texture, alpha, alpha_ref, tier, cell: cell_index, two_sided: seen & 1 != 0, unlit: seen & 2 != 0, emit, lies: 0, uv_exp, center, radius, page, lods });
         }
         Ok((cell, counts))
     }
@@ -584,6 +586,7 @@ pub fn read_textures(dir: &std::path::Path, names: &[String]) -> Vec<Option<Vec<
 }
 
 pub mod codec;
+pub mod lying;
 pub mod falloff;
 pub mod gputex;
 pub mod keep;
@@ -632,6 +635,7 @@ mod tests {
             cell: 7,
             two_sided: true,
             unlit: true,
+            lies: 0,
             emit: 300,
             uv_exp: 2,
             center: [1.0, 2.0, 3.0],

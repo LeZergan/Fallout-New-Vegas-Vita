@@ -32,6 +32,8 @@ struct Tri {
     id: u32,
     p: [Vec3; 3],
     next: [u32; 3],
+    /// `next` as indices in this cell; [`NONE`] where there is none or it lies in another cell.
+    here: [u32; 3],
     centre: Vec3,
     /// Which edges have cover beyond them.
     cover: [bool; 3],
@@ -44,16 +46,36 @@ pub struct NavCell {
     cols: usize,
     rows: usize,
     buckets: Vec<Vec<u32>>,
+    /// Which triangles of the cell are joined within it: a number each, below `parts`.
+    part: Vec<u32>,
+    parts: u32,
+    /// The cell's edges into other cells: a triangle's index here and the other's id.
+    outward: Vec<(u32, u32)>,
+}
+
+/// The one `a` stands under in a forest of numbers.
+fn root(up: &mut [u32], mut a: u32) -> u32 {
+    while up[a as usize] != a {
+        up[a as usize] = up[up[a as usize] as usize];
+        a = up[a as usize];
+    }
+    a
+}
+
+/// Joins the two in a forest of numbers.
+fn join(up: &mut [u32], a: u32, b: u32) {
+    let (a, b) = (root(up, a), root(up, b));
+    up[a.max(b) as usize] = a.min(b);
 }
 
 impl NavCell {
     fn build(f: &NavFile) -> NavCell {
-        let tris: Vec<Tri> = f
+        let mut tris: Vec<Tri> = f
             .tris
             .iter()
             .map(|t| {
                 let p = t.v.map(|v| Vec3::from(f.vertices[v as usize]));
-                Tri { id: t.id, p, next: t.next, centre: (p[0] + p[1] + p[2]) / 3.0, cover: COVER_EDGE.map(|b| t.flags & b != 0) }
+                Tri { id: t.id, p, next: t.next, here: [NONE; 3], centre: (p[0] + p[1] + p[2]) / 3.0, cover: COVER_EDGE.map(|b| t.flags & b != 0) }
             })
             .collect();
         let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
@@ -82,7 +104,31 @@ impl NavCell {
                 }
             }
         }
-        NavCell { tris, origin: lo, cols, rows, buckets }
+        // Who joins whom, worked out here on the worker: a search asks it of every triangle.
+        let by_id: HashMap<u32, u32> = tris.iter().enumerate().map(|(i, t)| (t.id, i as u32)).collect();
+        let mut up: Vec<u32> = (0..tris.len() as u32).collect();
+        let mut outward = Vec::new();
+        for i in 0..tris.len() {
+            for k in 0..3 {
+                let n = tris[i].next[k];
+                match by_id.get(&n) {
+                    _ if n == NONE => {}
+                    Some(&j) => {
+                        tris[i].here[k] = j;
+                        join(&mut up, i as u32, j);
+                    }
+                    None => outward.push((i as u32, n)),
+                }
+            }
+        }
+        let mut numbers: HashMap<u32, u32> = HashMap::new();
+        let part = (0..tris.len() as u32)
+            .map(|i| {
+                let (r, n) = (root(&mut up, i), numbers.len() as u32);
+                *numbers.entry(r).or_insert(n)
+            })
+            .collect();
+        NavCell { tris, origin: lo, cols, rows, buckets, part, parts: numbers.len() as u32, outward }
     }
 
     fn bucket(&self, p: Vec2) -> Option<&[u32]> {
@@ -123,6 +169,9 @@ pub struct NavWorld {
     cells: HashMap<Key, NavCell>,
     /// Triangle id → (cell, index in it).
     index: HashMap<u32, (Key, u32)>,
+    /// Each cell's parts as numbers over all the cells: two triangles of different ones have
+    /// no way between them.
+    islands: HashMap<Key, Vec<u32>>,
     pending: HashSet<Key>,
     missing: HashSet<Key>,
     tx: Sender<Loaded>,
@@ -134,6 +183,22 @@ pub struct NavWorld {
 /// What A* found: waypoints from the start to the goal (the start left out).
 pub type Waypoints = Vec<Vec3>;
 
+/// A triangle to look at (its cell's place in the search's row and its index there), the one
+/// with the least way first.
+#[derive(PartialEq)]
+struct Open(f32, (u32, u32));
+impl Eq for Open {}
+impl PartialOrd for Open {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Open {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        o.0.total_cmp(&self.0)
+    }
+}
+
 /// How far off the mesh the start and the goal of a way may lie.
 const START_OFF: f32 = 128.0;
 const GOAL_OFF: f32 = 300.0;
@@ -141,7 +206,7 @@ const GOAL_OFF: f32 = 300.0;
 impl NavWorld {
     pub fn new(dir: &Path) -> NavWorld {
         let (tx, rx) = channel();
-        NavWorld { dir: dir.to_path_buf(), cells: HashMap::new(), index: HashMap::new(), pending: HashSet::new(), missing: HashSet::new(), tx, rx, sync: false }
+        NavWorld { dir: dir.to_path_buf(), cells: HashMap::new(), index: HashMap::new(), islands: HashMap::new(), pending: HashSet::new(), missing: HashSet::new(), tx, rx, sync: false }
     }
 
     /// Whether any navmesh was cooked.
@@ -181,11 +246,38 @@ impl NavWorld {
         }
     }
 
+    /// Numbers the parts of the cells anew, joined over the cells' borders.
+    fn join_cells(&mut self) {
+        let mut first: HashMap<Key, u32> = HashMap::new();
+        let mut n = 0;
+        for (k, c) in &self.cells {
+            first.insert(*k, n);
+            n += c.parts;
+        }
+        let mut up: Vec<u32> = (0..n).collect();
+        for (k, c) in &self.cells {
+            for &(i, to) in &c.outward {
+                let Some(&(l, j)) = self.index.get(&to) else { continue };
+                let Some(other) = self.cells.get(&l) else { continue };
+                join(&mut up, first[k] + c.part[i as usize], first[&l] + other.part[j as usize]);
+            }
+        }
+        self.islands = self.cells.iter().map(|(k, c)| (*k, (0..c.parts).map(|p| root(&mut up, first[k] + p)).collect())).collect();
+    }
+
+    /// The number of the part of the mesh a triangle belongs to.
+    fn island(&self, id: u32) -> Option<u32> {
+        let (k, i) = self.index.get(&id)?;
+        self.islands.get(k)?.get(*self.cells.get(k)?.part.get(*i as usize)? as usize).copied()
+    }
+
     /// Keeps the cells around `pos` in `place` (3×3 outside, the interior inside) and frees
     /// the others; new ones are read with `spawn` (or here when `sync`).
     pub fn update(&mut self, place: Place, pos: Vec3, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
+        let mut changed = false;
         while let Ok((k, c)) = self.rx.try_recv() {
             self.insert(k, c);
+            changed = true;
         }
         let want: Vec<Key> = match place {
             Place::Interior(c) => vec![Key::Int(c)],
@@ -197,6 +289,7 @@ impl NavWorld {
         let gone: Vec<Key> = self.cells.keys().copied().filter(|k| !want.contains(k)).collect();
         for k in gone {
             if let Some(c) = self.cells.remove(&k) {
+                changed = true;
                 for t in &c.tris {
                     self.index.remove(&t.id);
                 }
@@ -210,6 +303,7 @@ impl NavWorld {
             if self.sync {
                 let c = Self::read(&self.dir, k);
                 self.insert(k, c);
+                changed = true;
             } else {
                 self.pending.insert(k);
                 let (dir, tx) = (self.dir.clone(), self.tx.clone());
@@ -217,6 +311,9 @@ impl NavWorld {
                     let _ = tx.send((k, Self::read(&dir, k)));
                 }));
             }
+        }
+        if changed {
+            self.join_cells();
         }
     }
 
@@ -345,34 +442,43 @@ impl NavWorld {
         Some(way)
     }
 
-    /// A* over triangles (cost and estimate: distances between centres).
+    /// A* over triangles (cost and estimate: distances between centres). One with no way to
+    /// its goal asked twice a second: 17 ms each time on the Vita, all it could reach opened
+    /// through hash maps (2026-12-24); parts of the mesh nothing joins are known before, and
+    /// the search goes by the cells' own indices.
     fn astar(&self, start: u32, goal: u32, to: Vec3) -> Option<Vec<u32>> {
-        #[derive(PartialEq)]
-        struct Open(f32, u32);
-        impl Eq for Open {}
-        impl PartialOrd for Open {
-            fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(o))
+        if let (Some(a), Some(b)) = (self.island(start), self.island(goal)) {
+            if a != b {
+                return None;
             }
         }
-        impl Ord for Open {
-            fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-                o.0.total_cmp(&self.0)
-            }
+        // The triangles of all the cells in one row, each cell's from `base` on.
+        let mut cells: Vec<(Key, &NavCell, u32)> = Vec::with_capacity(self.cells.len());
+        let mut n = 0u32;
+        for (k, c) in &self.cells {
+            cells.push((*k, c, n));
+            n += c.tris.len() as u32;
         }
+        let at = |id: u32| {
+            let (k, i) = self.index.get(&id)?;
+            cells.iter().position(|c| c.0 == *k).map(|c| (c as u32, *i))
+        };
+        let (Some(first), Some(last)) = (at(start), at(goal)) else { return None };
+        let row = |(c, i): (u32, u32)| (cells[c as usize].2 + i) as usize;
+        let mut came: Vec<(u32, u32)> = vec![(NONE, NONE); n as usize];
+        let mut cost: Vec<f32> = vec![f32::INFINITY; n as usize];
         let mut open = BinaryHeap::new();
-        let mut came: HashMap<u32, u32> = HashMap::new();
-        let mut cost: HashMap<u32, f32> = HashMap::new();
-        cost.insert(start, 0.0);
-        open.push(Open(0.0, start));
+        cost[row(first)] = 0.0;
+        open.push(Open(0.0, first));
         let mut opened = 0;
         while let Some(Open(_, cur)) = open.pop() {
-            if cur == goal {
+            if cur == last {
+                let id = |(c, i): (u32, u32)| cells[c as usize].1.tris[i as usize].id;
                 let mut out = vec![goal];
-                let mut c = goal;
-                while let Some(&p) = came.get(&c) {
-                    out.push(p);
-                    c = p;
+                let mut c = came[row(cur)];
+                while c.0 != NONE {
+                    out.push(id(c));
+                    c = came[row(c)];
                 }
                 out.reverse();
                 return Some(out);
@@ -381,18 +487,24 @@ impl NavWorld {
             if opened > MAX_OPEN {
                 return None;
             }
-            let Some(t) = self.tri(cur) else { continue };
-            let g = cost[&cur];
-            for &n in &t.next {
-                if n == NONE {
-                    continue;
-                }
-                let Some(nt) = self.tri(n) else { continue };
-                let ng = g + t.centre.distance(nt.centre);
-                if cost.get(&n).is_none_or(|&c| ng < c) {
-                    cost.insert(n, ng);
-                    came.insert(n, cur);
-                    open.push(Open(ng + nt.centre.distance(to), n));
+            let t = &cells[cur.0 as usize].1.tris[cur.1 as usize];
+            let g = cost[row(cur)];
+            for k in 0..3 {
+                let next = match t.here[k] {
+                    _ if t.next[k] == NONE => continue,
+                    NONE => match at(t.next[k]) {
+                        Some(next) => next,
+                        None => continue,
+                    },
+                    i => (cur.0, i),
+                };
+                let centre = cells[next.0 as usize].1.tris[next.1 as usize].centre;
+                let ng = g + t.centre.distance(centre);
+                let r = row(next);
+                if ng < cost[r] {
+                    cost[r] = ng;
+                    came[r] = cur;
+                    open.push(Open(ng + centre.distance(to), next));
                 }
             }
         }
@@ -472,6 +584,7 @@ impl NavWorld {
         for (k, f) in files.iter().enumerate() {
             w.insert(Key::Int(k as u32), Some(NavCell::build(f)));
         }
+        w.join_cells();
         w
     }
 }
@@ -570,5 +683,116 @@ mod tests {
         assert_eq!(*way.last().unwrap(), Vec3::new(390.0, 350.0, 10.0));
         let way = nav.path(Vec3::new(50.0, 50.0, 10.0), Vec3::new(50.0, 430.0, 10.0)).expect("a way");
         assert_eq!(*way.last().unwrap(), Vec3::new(50.0, 400.0, 10.0), "to the walkable point nearest the goal");
+    }
+
+    /// The search as it was before 2026-12-24, by hash maps: what the quick one must find.
+    fn plain_astar(w: &NavWorld, start: u32, goal: u32, to: Vec3) -> Option<Vec<u32>> {
+        #[derive(PartialEq)]
+        struct Open(f32, u32);
+        impl Eq for Open {}
+        impl PartialOrd for Open {
+            fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(o))
+            }
+        }
+        impl Ord for Open {
+            fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+                o.0.total_cmp(&self.0)
+            }
+        }
+        let mut open = BinaryHeap::new();
+        let mut came: HashMap<u32, u32> = HashMap::new();
+        let mut cost: HashMap<u32, f32> = HashMap::new();
+        cost.insert(start, 0.0);
+        open.push(Open(0.0, start));
+        let mut opened = 0;
+        while let Some(Open(_, cur)) = open.pop() {
+            if cur == goal {
+                let mut out = vec![goal];
+                let mut c = goal;
+                while let Some(&p) = came.get(&c) {
+                    out.push(p);
+                    c = p;
+                }
+                out.reverse();
+                return Some(out);
+            }
+            opened += 1;
+            if opened > MAX_OPEN {
+                return None;
+            }
+            let Some(t) = w.tri(cur) else { continue };
+            let g = cost[&cur];
+            for &n in &t.next {
+                if n == NONE {
+                    continue;
+                }
+                let Some(nt) = w.tri(n) else { continue };
+                let ng = g + t.centre.distance(nt.centre);
+                if cost.get(&n).is_none_or(|&c| ng < c) {
+                    cost.insert(n, ng);
+                    came.insert(n, cur);
+                    open.push(Open(ng + nt.centre.distance(to), n));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn what_nothing_joins_has_no_way_and_cells_join_over_their_border() {
+        // Two Ls apart: no way; the second joined to the first's end: one.
+        let mut far = ell();
+        let n = far.tris.len() as u32;
+        for v in &mut far.vertices { v[0] += 400.0; v[1] += 300.0; }
+        for t in &mut far.tris { t.id += n; for k in &mut t.next { if *k != NONE { *k += n } } }
+        let (from, to) = (Vec3::new(50.0, 50.0, 10.0), Vec3::new(450.0, 650.0, 10.0));
+        let w = NavWorld::from_files(vec![ell(), far.clone()]);
+        assert!(w.island(0) != w.island(n) && w.path(from, to).is_none());
+        let mut near = ell();
+        let edge = |t: &[u32; 3]| t.iter().position(|x| *x == NONE).unwrap();
+        let k = edge(&near.tris[n as usize - 2].next);
+        near.tris[n as usize - 2].next[k] = n + 1;
+        let k = edge(&far.tris[1].next);
+        far.tris[1].next[k] = n - 2;
+        let w = NavWorld::from_files(vec![near, far]);
+        assert_eq!(w.island(0), w.island(n));
+        assert!(w.path(from, to).is_some());
+    }
+
+    /// On the cooked navmeshes (`NVV_COOKED`): the quick search's ways are the plain one's, and
+    /// what both take.
+    #[test]
+    #[ignore = "needs the cooked game"]
+    fn the_quick_search_finds_the_plain_ones_ways() {
+        let dir = std::env::var("NVV_COOKED").expect("NVV_COOKED");
+        for (what, place, at) in [("the Strip", Place::Exterior(0x13B308), Vec3::new(-640.0, 2560.0, 1010.0)), ("Goodsprings", Place::Exterior(0xDA726), Vec3::new(-67000.0, 3000.0, 8400.0)), ("the Tops", Place::Interior(0x10D2D4), Vec3::new(4609.0, 2808.0, 8064.0))] {
+            let mut w = NavWorld::new(Path::new(&dir));
+            w.sync = true;
+            w.update(place, at, &|f| f());
+            let mut ids: Vec<u32> = w.index.keys().copied().collect();
+            ids.sort();
+            assert!(!ids.is_empty(), "{what}");
+            let (mut found, mut none, mut apart, mut quick, mut plain) = (0, 0, 0, [0.0f64; 2], [0.0f64; 2]);
+            let mut x = 12345u32;
+            let mut pick = || { x = x.wrapping_mul(1664525).wrapping_add(1013904223); ids[(x >> 8) as usize % ids.len()] };
+            for _ in 0..600 {
+                let (a, b) = (pick(), pick());
+                let to = w.tri(b).unwrap().centre;
+                let t = std::time::Instant::now();
+                let q = w.astar(a, b, to);
+                let tq = t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                let p = plain_astar(&w, a, b, to);
+                let tp = t.elapsed().as_secs_f64();
+                assert_eq!(q, p, "{what} {a} {b}");
+                let k = q.is_none() as usize;
+                quick[k] += tq;
+                plain[k] += tp;
+                if q.is_some() { found += 1 } else { none += 1; apart += (w.island(a) != w.island(b)) as u32 }
+            }
+            let us = |s: f64, n: u32| s * 1e6 / n.max(1) as f64;
+            println!("{what}: {} triangles, {found} ways {:.0} us (was {:.0}), {none} without {:.1} us (was {:.0}), {apart} known apart", ids.len(), us(quick[0], found), us(plain[0], found), us(quick[1], none), us(plain[1], none));
+        }
     }
 }

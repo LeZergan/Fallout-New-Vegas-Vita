@@ -441,6 +441,41 @@ impl RagdollWorld {
     }
 }
 
+/// Where the middles of those of `bodies` awake are.
+fn places(w: &PhysicsWorld, bodies: impl Iterator<Item = RigidBodyHandle>) -> Vec<(RigidBodyHandle, Vector)> {
+    bodies.filter_map(|h| w.bodies.get(h).filter(|b| !b.is_sleeping()).map(|b| (h, b.position().translation))).collect()
+}
+
+/// No middle goes through what is `solid` in a step: it is set back from where it was led `from`
+/// to where its way met it, on the side it came from, and goes on along it; what of it is in the
+/// solid then the solver takes out. In place of rapier's continuous collision, which this version
+/// runs for every moving body unless `max_ccd_substeps` is 0 and which sweeps the whole shape past
+/// every triangle near: three quarters of a step's time, and nine tenths of the worst one's (12 ms
+/// a frame for one thing kicked, 38 for five, on the Vita, 2026-12-24) [design].
+fn hold_back<I: Iterator<Item = ColliderHandle>>(w: &mut PhysicsWorld, from: &[(RigidBodyHandle, Vector)], solid: impl Fn() -> I) {
+    /// Off what it met, game units.
+    const OFF: f32 = 0.5;
+    for &(h, a) in from {
+        let Some(to) = w.bodies.get(h).map(|b| b.position().translation) else { continue };
+        let way = to - a;
+        let len = way.length();
+        if !(len > 0.1 * K) {
+            continue;
+        }
+        let ray = Ray::new(a.into(), way / len);
+        let met = solid()
+            .filter_map(|c| w.colliders.get(c))
+            .filter_map(|c| c.shape().cast_ray_and_get_normal(c.position(), &ray, len, false))
+            .filter(|m| m.normal.dot(way) < 0.0)
+            .min_by(|m, n| m.time_of_impact.total_cmp(&n.time_of_impact));
+        let Some(m) = met else { continue };
+        let Some(b) = w.bodies.get_mut(h) else { continue };
+        b.set_translation(a + way / len * (m.time_of_impact - OFF * K).max(0.0), true);
+        let vel = b.linvel();
+        b.set_linvel(vel - m.normal * vel.dot(m.normal).min(0.0), true);
+    }
+}
+
 /// A hold on one body of a ragdoll.
 struct Grip {
     id: u32,

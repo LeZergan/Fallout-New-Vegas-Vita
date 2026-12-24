@@ -22,7 +22,6 @@ static WORK: Work = Work(core::cell::UnsafeCell::new([0; 4]));
 
 /// Nobody is lifted (a test's comparison, `crate::blackbox::lab`).
 pub static LIFT_OFF: AtomicBool = AtomicBool::new(false);
-static LIFTING: AtomicBool = AtomicBool::new(false);
 static WAITS: AtomicU32 = AtomicU32::new(0);
 static LIFTS: AtomicU32 = AtomicU32::new(0);
 static WORST_US: AtomicU32 = AtomicU32::new(0);
@@ -78,8 +77,11 @@ fn holder() -> Option<(c_int, c_int)> {
 #[inline(never)]
 fn wait_and_lift() {
     let began = crate::now_us();
-    // One thread at a time lifts: another's lift would be taken for the holder's own place.
-    let mine = !LIFT_OFF.load(Relaxed) && !LIFTING.swap(true, std::sync::atomic::Ordering::Acquire);
+    // Every one that waits lifts. (One at a time did: a background thread that waited, and got
+    // the lock, was stopped by busier ones before it gave the lifting up, and the main thread
+    // stood 110-170 ms behind it, 128 in the user's play of 2026-12-24.) A holder another has
+    // lifted already has the lifted priority and is left alone, so its own is never mistaken.
+    let lift = !LIFT_OFF.load(Relaxed);
     let mut lifted: Option<(c_int, c_int)> = None;
     let settle = |l: &mut Option<(c_int, c_int)>| {
         if let Some((id, own)) = l.take() {
@@ -87,7 +89,7 @@ fn wait_and_lift() {
         }
     };
     loop {
-        if mine {
+        if lift {
             if let Some((id, priority)) = holder().filter(|h| lifted.is_none_or(|l| l.0 != h.0)) {
                 settle(&mut lifted);
                 if priority > LIFTED && unsafe { crate::sys::sceKernelChangeThreadPriority(id, LIFTED) } >= 0 {
@@ -102,9 +104,6 @@ fn wait_and_lift() {
         }
     }
     settle(&mut lifted);
-    if mine {
-        LIFTING.store(false, std::sync::atomic::Ordering::Release);
-    }
     WAITS.fetch_add(1, Relaxed);
     #[cfg(feature = "devscript")]
     crate::waits::heap((crate::now_us() - began) as u32 + PATIENCE_US);

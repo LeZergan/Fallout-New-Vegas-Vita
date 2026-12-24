@@ -1303,6 +1303,11 @@ impl WeaponAhead {
         self.asked.contains(&id)
     }
 
+    /// No more is asked for: what is missing is read in place.
+    pub fn full(&self) -> bool {
+        self.asked.len() >= Self::MAX_ASKED
+    }
+
     /// The files read since: kept in `into` unless read there meanwhile (that one stays).
     pub fn collect(&mut self, into: &mut std::collections::HashMap<u32, Option<nvv_game::weapon::WeaponDef>>) -> usize {
         let mut n = 0;

@@ -204,6 +204,7 @@ impl Builder {
             two_sided: k.two_sided,
             unlit: k.unlit,
             emit: k.emit,
+            lies: 0,
             uv_exp: k.uv_exp,
             center,
             radius,
