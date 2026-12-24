@@ -172,6 +172,38 @@ pub(crate) struct Uniforms {
     look_uv: Option<glow::UniformLocation>,
 }
 
+/// What the actor shader's programs were last given ([`draw_model_skin`], which alone sets
+/// their uniforms): the camera and the light are one for a whole crowd, given to each program
+/// once and not with every model.
+#[derive(Default)]
+pub(crate) struct Given {
+    /// The view, the camera and the place's light ([`Lighting::numbers`]).
+    frame: Option<(Mat4, Vec3, [f32; 26])>,
+    programs: [GivenOne; PROGRAMS],
+}
+
+#[derive(Clone, Copy)]
+struct GivenOne {
+    /// It has `Given::frame`.
+    frame: bool,
+    /// Unlit, and how it is put on the picture.
+    put: Option<(bool, Alpha)>,
+    shine: [f32; 3],
+    edge: f32,
+    fall: u8,
+    ambient: Option<Vec3>,
+    /// The point light and its colour.
+    point: Option<([f32; 4], Vec3)>,
+    /// The marked bones, their colour, the skin's tint, the opacity.
+    body: [f32; 13],
+}
+
+impl Default for GivenOne {
+    fn default() -> Self {
+        GivenOne { frame: false, put: None, ambient: None, point: None, shine: [f32::NAN; 3], edge: f32::NAN, fall: 0, body: [f32::NAN; 13] }
+    }
+}
+
 /// The actor shader's variants: plain, cut out, with a view-angle falloff, with a look a
 /// sequence drives (all of these at once).
 pub(crate) const PROGRAMS: usize = 4;
@@ -712,7 +744,7 @@ impl ActorSet {
     /// cooked file with no upload (as [`upload_model`] works them out). False without it.
     #[doc(hidden)]
     pub fn headless_model(&mut self, name: &str) -> bool {
-        let Some((f, _)) = Self::read_model(&self.dir, name) else { return false };
+        let Some((f, _)) = Self::read_model(&self.dir, name, None) else { return false };
         let (lo, hi) = (Vec3::from(f.min), Vec3::from(f.max));
         let m = ModelRt { palette: Vec::new(), batches: Vec::new(), tex_ids: Vec::new(), custom: false, file_index: Vec::new(), levels: Vec::new(),
             unlit: Vec::new(), skin: Vec::new(), shine: Vec::new(), falloff: Vec::new(), looks: Vec::new(), center: (lo + hi) * 0.5, radius: (hi - lo).length() * 0.5,
@@ -1831,7 +1863,7 @@ impl ActorSet {
 
     /// A model's file and textures read (any thread).
     pub fn read_model_file(dir: &Path, name: &str) -> ModelRead {
-        Self::read_model(dir, name)
+        Self::read_model(dir, name, None)
     }
 
     /// A model read by [`ActorSet::read_model_file`] is uploaded and kept.
@@ -1873,7 +1905,8 @@ impl ActorSet {
         }
     }
 
-    fn read_model(dir: &Path, name: &str) -> Option<(ModelFile, Vec<(String, Option<Vec<u8>>)>)> {
+    /// `known`: the textures on the GPU already, left out (None beside their names).
+    fn read_model(dir: &Path, name: &str, known: Option<&std::sync::Mutex<HashSet<String>>>) -> Option<(ModelFile, Vec<(String, Option<Vec<u8>>)>)> {
         use std::sync::atomic::Ordering::Relaxed;
         let t = std::time::Instant::now();
         let bytes = nvv_cooked::texpak::read_actor_file(dir, "models", name)?;
@@ -1881,11 +1914,17 @@ impl ActorSet {
         let mut f = ModelFile::from_bytes(&bytes).ok()?;
         sockets::fit(&mut f);
         let t2 = t.elapsed().as_micros() as u64;
-        let tex: Vec<(String, Option<Vec<u8>>)> = f.textures.iter().cloned().zip(nvv_cooked::read_textures(dir, &f.textures)).collect();
+        let wanted: Vec<String> = {
+            let known = known.map(|k| k.lock().unwrap_or_else(|e| e.into_inner()));
+            f.textures.iter().filter(|n| !known.as_ref().is_some_and(|k| k.contains(*n))).cloned().collect()
+        };
+        let mut read: HashMap<String, Option<Vec<u8>>> = wanted.iter().cloned().zip(nvv_cooked::read_textures(dir, &wanted)).collect();
+        let tex: Vec<(String, Option<Vec<u8>>)> = f.textures.iter().map(|n| (n.clone(), read.remove(n).flatten())).collect();
         let t3 = t.elapsed().as_micros() as u64;
         MODEL_READ_US[0].fetch_add(t1, Relaxed);
         MODEL_READ_US[1].fetch_add(t2 - t1, Relaxed);
         MODEL_READ_US[2].fetch_add(t3 - t2, Relaxed);
+        MODELS_READ.fetch_add(1, Relaxed);
         MODEL_READ_US[3].fetch_add((bytes.len() + tex.iter().map(|x| x.1.as_ref().map_or(0, |b| b.len())).sum::<usize>()) as u64 / 1024, Relaxed);
         Some((f, tex))
     }
@@ -1897,7 +1936,7 @@ impl ActorSet {
         }
         if self.sync {
             let t = std::time::Instant::now();
-            let load = Self::read_model(&self.dir, name);
+            let load = Self::read_model(&self.dir, name, None);
             let read = t.elapsed().as_micros() as u64;
             let out = self.upload(r, name, load);
             SYNC_LOAD_US[0].fetch_add(read, std::sync::atomic::Ordering::Relaxed);
@@ -1909,8 +1948,9 @@ impl ActorSet {
         if !self.pending.contains(name) && self.pending.len() < if self.loading { LOADING_MODEL_READS } else { MAX_MODEL_READS } {
             self.pending.insert(name.to_string());
             let (dir, n, tx) = (self.dir.clone(), name.to_string(), self.tx.clone());
+            let known = r.textures.resident_set();
             spawn(Box::new(move || {
-                let load = Self::read_model(&dir, &n);
+                let load = Self::read_model(&dir, &n, Some(&known));
                 let _ = tx.send((n, load));
             }));
         }
@@ -2114,6 +2154,10 @@ impl ActorSet {
         // Poses kept only for those still near (in order: `near` rises).
         self.pose_kept.retain(|k, _| near.binary_search(k).is_ok());
         self.pal_kept.retain(|k, _| near.binary_search(k).is_ok());
+        // Behind a loading picture the nearest are asked for first.
+        if self.loading {
+            near.sort_by(|a, b| self.states[*a].pos.distance_squared(camera).total_cmp(&self.states[*b].pos.distance_squared(camera)));
+        }
         // Three steps, so that a crowd's poses are made on every core (24 people in the Tops:
         // 10.3 ms of the main thread, 2026-12-24): who is drawn and from what; the poses and
         // the palettes, on the frame's helpers; the draws. No step of one actor reads another's.
@@ -2979,6 +3023,8 @@ impl PoseJob<'_> {
 }
 
 /// Uploads a cooked model and the textures it names that are not up yet.
+/// Models read since the last stats line.
+pub static MODELS_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Where reading models went since the start, microseconds: the file read, its unpacking and
 /// parsing, its textures' reads; and the KiB read.
 pub static MODEL_READ_US: [std::sync::atomic::AtomicU64; 4] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
@@ -3021,7 +3067,7 @@ impl FileJob {
         if self.clip {
             FileRead::Clip(read_clip(&self.dir, &self.name))
         } else {
-            FileRead::Model(ActorSet::read_model(&self.dir, &self.name))
+            FileRead::Model(ActorSet::read_model(&self.dir, &self.name, None))
         }
     }
 }
@@ -3279,19 +3325,34 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             }
         }
     }
+    // The solid parts first, then the cut-out ones, then the see-through in their own order: each
+    // change of program has vitaGL copy all the bones again.
+    items.sort_by_key(|i| match i.0.alpha {
+        Alpha::Opaque | Alpha::Test(_) if i.6.is_some() => 2,
+        Alpha::Opaque => 0,
+        Alpha::Test(_) => 1,
+        _ => 3,
+    });
     // What is the same for every batch is given to each program once (a vitaGL draw copies all
     // the uniforms of a stage anew when one of them was set: the bones alone are 3 KiB).
-    let mut given = [None; PROGRAMS];
+    let mut known = r.actor_given.take().unwrap_or_default();
+    let gl = &r.gl;
+    let frame = (*viewproj, camera, light.numbers());
+    if known.frame != Some(frame) {
+        *known = Given { frame: Some(frame), ..Default::default() };
+    }
+    // The model's place and bones, given to these programs already.
+    let mut placed = [false; PROGRAMS];
     let mut current = None;
     // Set only when it changes, per program (each keeps its own uniforms), and the blend
     // and depth state likewise: as the user's Rust port's draw loop keeps the last mode, cut,
     // texture and matrices (native/nvv_render.c `nvv_render_frame`, `bound_cut`,
     // `nvv_texture_cache_bind`). The opacity is a vertex uniform: set per batch, it had vitaGL
     // copy the 3 KiB of bones again for every batch. The same state at every draw.
-    let mut given_opacity = [false; PROGRAMS];
-    let mut given_shine = [[f32::NAN; 3]; PROGRAMS];
-    let mut given_ref = [f32::NAN; PROGRAMS];
-    let mut given_fall = 0;
+    let opacity = (1.0 - look.fade).clamp(0.0, 1.0);
+    let (mask, c) = look.glow.unwrap_or_default();
+    let tint = look.tint.map_or([0.0; 4], |c| [c[0], c[1], c[2], 1.0]);
+    let body = [mask[0], mask[1], mask[2], mask[3], c[0], c[1], c[2], c[3], tint[0], tint[1], tint[2], tint[3], opacity];
     let mut given_blend: Option<(bool, (u32, u32), bool)> = None;
     let mut given_tex: Option<glow::Texture> = None;
     for (part, unlit, skin_kind, (first, count), shine, mark, state) in items {
@@ -3301,6 +3362,7 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         let fall = nvv_cooked::falloff::of(mark).filter(|_| !cut);
         let p = if state.is_some() { 3 } else if fall.is_some() { 2 } else { cut as usize };
         let (program, u) = &programs[p];
+        let given = &mut known.programs[p];
         if current != Some(p) {
             gl.use_program(Some(*program));
             current = Some(p);
@@ -3310,25 +3372,25 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             gl.uniform_4_f32(u.look_uv.as_ref(), s.shift[0], s.shift[1], s.scale[0], s.scale[1]);
             let [a, b, c, d] = fall.map_or([0.0, 0.0, 1.0, 0.0], |[first, last, from, to]| [first, 1.0 / (last - first), from, to - from]);
             gl.uniform_4_f32(u.fall.as_ref(), a, b, c, d);
-        } else if let Some([first, last, from, to]) = fall.filter(|_| given_fall != mark) {
+        } else if let Some([first, last, from, to]) = fall.filter(|_| given.fall != mark) {
             gl.uniform_4_f32(u.fall.as_ref(), first, 1.0 / (last - first), from, to - from);
-            given_fall = mark;
+            given.fall = mark;
         }
         // How it is put on the picture: the whole model added (a muzzle flash) or this batch's own.
         let onto = if m.additive { Alpha::Add } else if part.alpha.blended() { part.alpha } else { Alpha::Opaque };
         let adds = matches!(onto, Alpha::Add | Alpha::Multiply);
-        if given[p] != Some((unlit, onto)) {
+        if given.put != Some((unlit, onto)) {
+            given.put = Some((unlit, onto));
             // An unlit batch shows its texture as it is: no sun, full ambient.
-            let (sun, ambient) = if unlit { (Vec3::ZERO, Vec3::ONE) } else { (light.sun_col, light.ambient) };
+            let sun = if unlit { Vec3::ZERO } else { light.sun_col };
             gl.uniform_3_f32(u.sun_col.as_ref(), sun.x, sun.y, sun.z);
-            gl.uniform_3_f32(u.ambient.as_ref(), ambient.x, ambient.y, ambient.z);
             let (fog, grade) = crate::blended_look(onto, light.fog_col, &light.grade);
             gl.uniform_3_f32(u.fog_col.as_ref(), fog.x, fog.y, fog.z);
             crate::set_grade(gl, &u.grade, &grade);
         }
-        if given[p].replace((unlit, onto)).is_none() {
+        if !given.frame {
+            given.frame = true;
             gl.uniform_matrix_4_f32_slice(u.viewproj.as_ref(), false, &crate::about_origin(viewproj, camera).to_cols_array());
-            gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &crate::model_about(&world_m, camera).to_cols_array());
             gl.uniform_3_f32(u.origin.as_ref(), camera.x, camera.y, camera.z);
             gl.uniform_3_f32(u.camera.as_ref(), camera.x, camera.y, camera.z);
             gl.uniform_3_f32(u.sun_dir.as_ref(), light.sun_dir.x, light.sun_dir.y, light.sun_dir.z);
@@ -3336,13 +3398,27 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             gl.uniform_1_f32(u.fog_far.as_ref(), light.fog_far);
             crate::set_haze(gl, &u.haze, light);
             gl.uniform_1_i32(u.tex.as_ref(), 0);
-            crate::set_point(gl, &u.point, &u.point_col, light);
-            gl.uniform_4_f32_slice(u.pal.as_ref(), pal);
             gl.uniform_1_f32(u.tex_alpha.as_ref(), 1.0);
-            let (mask, c) = look.glow.unwrap_or_default();
+        }
+        let ambient = if unlit { Vec3::ONE } else { light.ambient };
+        if given.ambient != Some(ambient) {
+            given.ambient = Some(ambient);
+            gl.uniform_3_f32(u.ambient.as_ref(), ambient.x, ambient.y, ambient.z);
+        }
+        if given.point != Some((light.point, light.point_col)) {
+            given.point = Some((light.point, light.point_col));
+            crate::set_point(gl, &u.point, &u.point_col, light);
+        }
+        if !placed[p] {
+            placed[p] = true;
+            gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &crate::model_about(&world_m, camera).to_cols_array());
+            gl.uniform_4_f32_slice(u.pal.as_ref(), pal);
+        }
+        if given.body != body {
+            given.body = body;
             gl.uniform_4_f32(u.hl.as_ref(), mask[0], mask[1], mask[2], mask[3]);
             gl.uniform_4_f32(u.hlcol.as_ref(), c[0], c[1], c[2], c[3]);
-            let tint = look.tint.map_or([0.0; 4], |c| [c[0], c[1], c[2], 1.0]);
+            gl.uniform_1_f32(u.opacity.as_ref(), opacity);
             gl.uniform_4_f32(u.skin_tint.as_ref(), tint[0], tint[1], tint[2], tint[3]);
         }
         let alpha_ref = match part.alpha {
@@ -3350,23 +3426,18 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             _ if branches => 0.12,
             _ => -1.0,
         };
-        let opacity = (1.0 - look.fade).clamp(0.0, 1.0);
-        if !given_opacity[p] {
-            gl.uniform_1_f32(u.opacity.as_ref(), opacity);
-            given_opacity[p] = true;
-        }
         // No shine on what has no light on it or is added light.
         // The wearer's skin on a worn model: the skin's own faint sheen.
         let shine = if unlit || adds { [0.0, 0.0, 18.0] } else if skin_kind != 0 { [0.12, 0.0, 14.0] } else { shine };
-        if given_shine[p] != shine {
+        if given.shine != shine {
             gl.uniform_3_f32(u.shine.as_ref(), shine[0], shine[1], shine[2]);
-            given_shine[p] = shine;
+            given.shine = shine;
         }
         // A cut-out's edge where it was, the alpha being lowered with the rest.
         let edge = if alpha_ref > 0.0 { alpha_ref * opacity } else { alpha_ref };
-        if given_ref[p] != edge {
+        if given.edge != edge {
             gl.uniform_1_f32(u.alpha_ref.as_ref(), edge);
-            given_ref[p] = edge;
+            given.edge = edge;
         }
         // (blend on, its destination factor, depth written)
         let blend = if (opacity < 1.0 || state.is_some_and(|s| s.alpha < 0.996)) && !part.alpha.blended() {
@@ -3406,6 +3477,7 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         r.stats.triangles += count as u64 / 3;
         tris += count as u64 / 3;
     }
+    r.actor_given = Some(known);
     tris
 }
 
@@ -3423,7 +3495,7 @@ const ONE_BONE: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1
 impl ViewModel {
     /// Reads `actors/models/<name>` under the cooked folder `dir` and uploads it.
     pub fn load(r: &mut Renderer, dir: &Path, name: &str) -> Result<ViewModel, String> {
-        let (f, tex) = ActorSet::read_model(dir, name).ok_or_else(|| format!("cannot read model {name}"))?;
+        let (f, tex) = ActorSet::read_model(dir, name, None).ok_or_else(|| format!("cannot read model {name}"))?;
         let programs = shared_programs(r)?;
         let model = upload_model(r, Some(dir), &f, &tex, false, false);
         let triangles = model.batches.iter().map(|b| b.triangles() as u64).sum();
@@ -3433,7 +3505,7 @@ impl ViewModel {
     /// Replaces the held weapon model while reusing the compiled shader programs and freeing
     /// the previous model's vertex/index buffers.
     pub fn set_model(&mut self, r: &mut Renderer, dir: &Path, name: &str) -> Result<(), String> {
-        let (f, tex) = ActorSet::read_model(dir, name).ok_or_else(|| format!("cannot read model {name}"))?;
+        let (f, tex) = ActorSet::read_model(dir, name, None).ok_or_else(|| format!("cannot read model {name}"))?;
         let next = upload_model(r, Some(dir), &f, &tex, false, false);
         let triangles = next.batches.iter().map(|b| b.triangles() as u64).sum();
         let old = std::mem::replace(&mut self.model, next);
@@ -3476,7 +3548,7 @@ impl PosedView {
     /// the cooked folder `dir` and uploads the model.
     pub fn load(r: &mut Renderer, dir: &Path, skeleton: &str, model: &str, clips: &[(String, String, f32)]) -> Result<PosedView, String> {
         let sk = nvv_cooked::texpak::read_actor_file(dir, "skeletons", skeleton).and_then(|b| SkeletonFile::from_bytes(&b).ok()).ok_or_else(|| format!("cannot read skeleton {skeleton}"))?;
-        let (f, tex) = ActorSet::read_model(dir, model).ok_or_else(|| format!("cannot read model {model}"))?;
+        let (f, tex) = ActorSet::read_model(dir, model, None).ok_or_else(|| format!("cannot read model {model}"))?;
         let programs = shared_programs(r)?;
         let model = upload_model(r, Some(dir), &f, &tex, false, false);
         let clips = clips
@@ -3836,7 +3908,7 @@ mod tests {
         names.dedup();
         let (mut models, mut empty) = (0, std::collections::BTreeMap::<String, usize>::new());
         for n in &names {
-            let Some((_, tex)) = ActorSet::read_model(&dir, n) else { continue };
+            let Some((_, tex)) = ActorSet::read_model(&dir, n, None) else { continue };
             models += 1;
             for (t, _) in tex.iter().filter(|t| t.1.is_none()) {
                 *empty.entry(t.clone()).or_default() += 1;

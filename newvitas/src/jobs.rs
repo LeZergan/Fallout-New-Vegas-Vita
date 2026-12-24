@@ -185,6 +185,41 @@ pub fn start_first() {
     crate::info!("Jobs: {started} threads for the places around the player");
 }
 
+/// One thread for the sounds asked for ahead of their need, behind everything else.
+pub fn spawn_sound(job: Box<dyn FnOnce() + Send>) {
+    static QUEUE: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let spawned = std::thread::Builder::new().name("nv_sounds_ahead".into()).stack_size(512 * 1024).spawn(move || {
+            cpu::background();
+            for job in rx {
+                let t0 = crate::now_us();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                add_busy(crate::now_us() - t0);
+            }
+        });
+        spawned.is_ok().then(|| std::sync::Mutex::new(tx))
+    });
+    let left = match queue {
+        Some(tx) => tx.lock().unwrap_or_else(|p| p.into_inner()).send(job).err().map(|e| e.0),
+        None => Some(job),
+    };
+    if let Some(job) = left {
+        spawn(job);
+    }
+}
+
+/// For a place's people behind its loading picture, once the place itself is in: on the
+/// workers and on the places' own threads in turn, which have nothing left to do.
+pub fn spawn_people(job: Box<dyn FnOnce() + Send>) {
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    if TURN.fetch_add(1, Ordering::Relaxed) % 2 == 0 {
+        spawn_first(job);
+    } else {
+        spawn(job);
+    }
+}
+
 /// Runs `job` ahead of the workers' queue ([`start_first`]; on a worker without it).
 pub fn spawn_first(job: Box<dyn FnOnce() + Send>) {
     let left = match FIRST.get() {

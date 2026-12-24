@@ -1151,6 +1151,8 @@ pub struct World {
     /// The cooked trigger volumes (`actors/triggers.txt`: reference, place, centre, turn
     /// about z, half extents) and the (trigger, actor) pairs touching them.
     triggers: Vec<(u32, Place, Vec3, f32, Vec3)>,
+    /// Those of the place the player is in (indices into `triggers`).
+    triggers_here: Option<(Place, Vec<usize>)>,
     inside_triggers: std::collections::BTreeSet<(u32, u32)>,
     /// Merchants' containers (`actors/vendors.txt`: merchant reference, container) and the
     /// trade under way (phase 9).
@@ -1163,6 +1165,11 @@ pub struct World {
     progress: nvv_game::xp::Progress,
     /// Longest main-thread time of each system since the last report (ms).
     prof: Vec<(&'static str, f32, f32, u32)>,
+    /// Where the next part's row is likely to be.
+    prof_at: usize,
+    /// Whether this frame looks for the things the crosshair is on, and where it last did.
+    find_turn: bool,
+    find_place: Option<Place>,
     /// This frame's own timed parts (ms), kept to name what made a late frame late
     /// (`log_spike`); filled only up to its capacity, so recording allocates nothing.
     frame_parts: Vec<(&'static str, f32)>,
@@ -1345,7 +1352,11 @@ impl World {
         if self.frame_parts.len() < FRAME_PARTS {
             self.frame_parts.push((name, ms));
         }
-        match self.prof.iter_mut().find(|p| p.0 == name) {
+        // The parts come in the same order every frame: looked for from after the last one.
+        let (n, from) = (self.prof.len(), self.prof_at);
+        let found = (0..n).map(|k| if from + k < n { from + k } else { from + k - n }).find(|&k| self.prof[k].0 == name);
+        self.prof_at = found.map_or(0, |k| if k + 1 < n { k + 1 } else { 0 });
+        match found.map(|k| &mut self.prof[k]) {
             Some(p) => {
                 p.1 = p.1.max(ms);
                 p.2 += ms;
@@ -1358,6 +1369,7 @@ impl World {
     /// The systems' longest times and the audio thread's mixing since the last call.
     pub fn profile_report(&mut self) -> String {
         let mut s = String::from("sys max/avg ms:");
+        self.prof_at = 0;
         for (n, ms, sum, k) in self.prof.drain(..) {
             s += &format!(" {n} {ms:.1}/{:.1}", sum / k.max(1) as f32);
         }
@@ -1377,7 +1389,7 @@ impl World {
     /// Shares out what the heap has over ([`crate::mem::balance`]) and lets the sound effects go
     /// that have no room.
     pub fn balance_memory(&self) {
-        crate::mem::balance(self.sound.fit());
+        crate::mem::balance(self.sound.fit(), self.loading_was);
         self.sound.fit();
     }
 
@@ -1439,6 +1451,12 @@ impl World {
         if let Some(p) = nvv_render::actors::ActorSet::take_parts() {
             let parts: Vec<String> = nvv_render::actors::ACTOR_PARTS.iter().zip(p).filter(|(_, ms)| *ms >= 0.1).map(|(n, ms)| format!("{n} {ms:.1}")).collect();
             line += &format!(" | actors draw ms: {}", parts.join(", "));
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                let m: Vec<u64> = nvv_render::actors::MODEL_READ_US.iter().map(|a| a.swap(0, Relaxed)).collect();
+                let c: Vec<u64> = nvv_cooked::texpak::CARD_US.iter().map(|a| a.swap(0, Relaxed) / 1000).collect();
+                line += &format!(" | READS {} models: file {} ms, parse {}, textures {} ms, {} KiB; packs opened {} ms, read {} ms", nvv_render::actors::MODELS_READ.swap(0, Relaxed), m[0] / 1000, m[1] / 1000, m[2] / 1000, m[3], c[0], c[1]);
+            }
         }
         if let (Some(sky), Some(w)) = (&self.sky, self.weather) {
             let h = self.hour;
@@ -2588,6 +2606,7 @@ pub fn load() -> Option<World> {
         still_room: false,
         slide_shown: None,
         door_ahead: Default::default(),
+        triggers_here: None,
         triggers: {
             let t: Vec<(u32, Place, Vec3, f32, Vec3)> = std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("triggers.txt"))
                 .unwrap_or_default()
@@ -2637,6 +2656,9 @@ pub fn load() -> Option<World> {
         },
         progress: Default::default(),
         prof: Vec::new(),
+        prof_at: 0,
+        find_turn: false,
+        find_place: None,
         frame_parts: Vec::with_capacity(FRAME_PARTS),
         noted_ms: 0.0,
         nav: {
@@ -3097,7 +3119,9 @@ impl World {
         }
         // The player where New Vitas has them (its cell loads there: scripts, actors' AI).
         let interior = self.inside.as_ref().map(|i| i.0);
+        let t_p = crate::now_us();
         let (line, moved) = self.game.sync_player(interior, self.world, self.body.pos, self.yaw);
+        self.record("nv.sync", crate::now_us().saturating_sub(t_p) as f32 / 1000.0);
         if let Some(l) = line {
             crate::info!("{l}");
         }
@@ -3121,7 +3145,9 @@ impl World {
         // still needs its normal frame to place the player before that cell starts loading.
         let hold = self.travel_loading.is_some() || self.inside.as_ref().is_some_and(|i| !i.3);
         if !paused && !hold && self.talk.is_none() && self.game.game_mut().is_some_and(|g| !g.paused()) {
+            let t_p = crate::now_us();
             self.trigger_frame();
+            self.record("nv.trigger", crate::now_us().saturating_sub(t_p) as f32 / 1000.0);
         }
         // The Sleep / Wait menu holds the world, but the game's scripts run their MenuMode
         // blocks under it (a bed's script needs IsPCSleeping there); so do they under the
@@ -3132,7 +3158,10 @@ impl World {
         // This frame's step may have run beside the last one's drawing already.
         let ahead = std::mem::take(&mut self.rules_ahead);
         let step_ahead = !paused && !hold;
-        if let Some(l) = self.game.frame(tick && !ahead, hold, if dt > 0.0 { dt } else { frame_dt }) {
+        let t_p = crate::now_us();
+        let framed = self.game.frame(tick && !ahead, hold, if dt > 0.0 { dt } else { frame_dt });
+        self.record("nv.frame", crate::now_us().saturating_sub(t_p) as f32 / 1000.0);
+        if let Some(l) = framed {
             crate::info!("{l}");
             let (running, shown) = self.game.quest_counts();
             crate::info!("Game layer: {running} quests running, {shown} with an objective shown (the Pip-Boy's Quests page)");
@@ -3401,9 +3430,13 @@ impl World {
         for (k, name) in AI_NPC_PARTS.iter().enumerate() {
             self.record(name, AI_NPC_US[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
         }
+        let t_p = crate::now_us();
         self.idles_frame(dt);
+        self.record("idl.idles", crate::now_us().saturating_sub(t_p) as f32 / 1000.0);
+        let t_p = crate::now_us();
         self.weapon_uses_frame(dt);
         self.carry_frame(dt);
+        self.record("idl.uses", crate::now_us().saturating_sub(t_p) as f32 / 1000.0);
         self.script_alpha_frame(real_dt);
         let t = self.ai_part("ai.idles", "idles", t);
         self.spawns_frame(dt);
@@ -3982,8 +4015,15 @@ impl World {
         self.find_npc();
         self.note("find.npc", t_find);
         let t_find = crate::now_us();
-        self.find_corpse();
-        self.find_loose();
+        // Every second frame: a name under the crosshair comes a frame later at most, and a press
+        // always looks first, so what is used is what is there. At once in another place.
+        let here = self.here();
+        self.find_turn = !self.find_turn;
+        if self.find_turn || pressed != 0 || self.find_place != Some(here) {
+            self.find_place = Some(here);
+            self.find_corpse();
+            self.find_loose();
+        }
         self.note("find.things", t_find);
         let cross_now = pressed & SCE_CTRL_CROSS != 0;
         if cross_now {
@@ -4568,7 +4608,7 @@ impl World {
                 if let Some(a) = &self.actors {
                     let planes = nvv_render::cooked::frustum_planes(&viewproj);
                     let al = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i)));
-                    a.borrow_mut().draw(&mut self.renderer, Place::Interior(*cell), &viewproj, &planes, cam, &al, self.seconds, &spawn_job);
+                    a.borrow_mut().draw(&mut self.renderer, Place::Interior(*cell), &viewproj, &planes, cam, &al, self.seconds, if self.loading_was && self.shown_after.is_some() { &crate::jobs::spawn_people } else { &spawn_job });
                     self.renderer.end();
                 }
                 let al = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i)));
@@ -4657,6 +4697,7 @@ impl World {
             let uploading = self.travel_loading.is_some() || self.loading_was;
             let spent = crate::now_us().saturating_sub(self.frame_from_us) as f32 / 1000.0;
             w.set_upload_budget(if uploading { config::LOADING_UPLOAD_BUDGET_MS } else { config::upload_budget(spent, self.after_uploads) });
+            w.loading = self.travel_loading.is_some();
             w.update(&mut self.renderer, self.eye, &crate::jobs::spawn_first);
             if let Some(l) = lod {
                 l.update(&mut self.renderer, self.eye, &crate::jobs::spawn_first);
@@ -4717,7 +4758,7 @@ impl World {
                     sky: self.sky.as_ref().zip(sky_frame.as_ref()).filter(|_| underwater.is_none()),
                     water: self.water.as_ref(),
                     actors: self.actors.as_ref().map(|a| (a, Place::Exterior(self.world))),
-                    spawn: Some(&spawn_job),
+                    spawn: Some(if self.loading_was && self.shown_after.is_some() { &crate::jobs::spawn_people } else { &spawn_job }),
                     seconds: self.seconds,
                 },
             ),
@@ -6980,7 +7021,7 @@ impl World {
             if !first {
                 let near = &self.nearby.actors;
                 let m = near.len();
-                let mut budget = ATTACK_CHECKS;
+                let mut budget = attack_checks(m);
                 let mut looked = 0;
                 while budget > 0 && looked < m {
                     let i = near[self.attack_next % m];
@@ -9376,10 +9417,14 @@ impl World {
         let mut now = std::collections::BTreeSet::new();
         let actors = self.actors.as_ref().map(|a| a.borrow());
         let p = self.body.pos + Vec3::Z * (nvv_phys::HEIGHT * 0.5);
-        for (id, place, c, rz, h) in &self.triggers {
-            if *place != here {
-                continue;
-            }
+        // The place's own triggers, listed as it is entered; and each actor's capsule, worked
+        // out once however many volumes it is tested against.
+        if self.triggers_here.as_ref().is_none_or(|t| t.0 != here) {
+            self.triggers_here = Some((here, (0..self.triggers.len()).filter(|&k| self.triggers[k].1 == here).collect()));
+        }
+        let listed = self.triggers_here.as_ref().map_or(&[][..], |t| t.1.as_slice());
+        let mut people: Option<Vec<(u32, [f32; 3], [f32; 2])>> = None;
+        for (id, _, c, rz, h) in listed.iter().map(|&k| &self.triggers[k]) {
             let distance2 = (p - *c).length_squared();
             let nearby = distance2 <= 3000.0 * 3000.0;
             if (!nearby && distance2 > (h.length() + 200.0).powi(2)) || !g.present(fnv_sim::FormId(*id)) {
@@ -9393,14 +9438,16 @@ impl World {
             }
             // Scripted OnTrigger <actor> blocks also listen for nearby NPCs.
             let Some(a) = actors.as_ref().filter(|_| nearby) else { continue };
-            for &i in &self.nearby.actors {
-                let Some(st) = a.states.get(i) else { continue };
-                if st.dead || a.hidden.contains(&i) || a.placed[i].place != here {
-                    continue;
-                }
-                let actor = fnv_sim::FormId(a.placed[i].form_id);
-                if volume.overlaps_actor(g, actor, st.pos.to_array()) {
-                    now.insert((*id, actor.0));
+            let people = people.get_or_insert_with(|| {
+                self.nearby.actors.iter().filter_map(|&i| {
+                    let st = a.states.get(i).filter(|st| !st.dead && !a.hidden.contains(&i) && a.placed[i].place == here)?;
+                    let id = a.placed[i].form_id;
+                    Some((id, st.pos.to_array(), TriggerVolume::actor_capsule(g, fnv_sim::FormId(id))))
+                }).collect()
+            });
+            for (actor, feet, capsule) in people.iter() {
+                if volume.overlaps_capsule(*feet, *capsule) {
+                    now.insert((*id, *actor));
                 }
             }
         }
@@ -18352,7 +18399,9 @@ impl World {
         }
         use nvv_render::ui::{Align, AMBER};
         // Target and health first (the borrows of the actors end before the UI's).
+        let t_p = crate::now_us();
         let compass_marks = self.compass_marks(dt);
+        self.record("hud.marks", crate::now_us().saturating_sub(t_p) as f32 / 1000.0);
         self.hud_needs_in -= dt;
         if self.hud_needs_in <= 0.0 {
             self.hud_needs_in = 0.25;
@@ -18364,7 +18413,10 @@ impl World {
             }
             self.hud_needs = now;
         }
+        let t_p = crate::now_us();
         let enemy_view = self.enemy_bar_view(dt);
+        self.record("hud.enemy", crate::now_us().saturating_sub(t_p) as f32 / 1000.0);
+        let t_prep = crate::now_us();
         if self.sneaking {
             self.sneak_check -= dt;
             if self.sneak_check <= 0.0 {
@@ -18500,6 +18552,8 @@ impl World {
         }
         self.local_map();
         let loaded = self.ammo_type();
+        self.record("hud.prep", crate::now_us().saturating_sub(t_prep) as f32 / 1000.0);
+        let t_build = crate::now_us();
         let Some(ui) = self.ui.as_mut() else { return };
         if self.imod_fade[3] > 0.003 {
             ui.rect(0.0, 0.0, 960.0, 544.0, self.imod_fade);
@@ -19083,7 +19137,10 @@ impl World {
             // said where a tester sees it.
             ui.text(1, 480.0, 18.0, 0.7, [1.0, 0.35, 0.3, 1.0], Align::Center, &format!("Game data off: {why}. Re-cook with this version's cooker."));
         }
+        let t_gl = crate::now_us();
         ui.draw(&mut self.renderer);
+        self.record("hud.build", t_gl.saturating_sub(t_build) as f32 / 1000.0);
+        self.record("hud.gl", crate::now_us().saturating_sub(t_gl) as f32 / 1000.0);
     }
 }
 
@@ -20119,6 +20176,7 @@ impl World {
     /// Stimpak); the rest decode on workers when first wanted.
     fn preload_sounds(&mut self) {
         self.sound.spawn = Some(spawn_job);
+        self.sound.quiet = Some(crate::jobs::spawn_sound);
         self.sound.note = Some(|l| crate::info!("{l}"));
         let t = crate::now_us();
         let mut files: Vec<String> = self.gun.def.sounds.values().flatten().cloned().collect();
@@ -23372,6 +23430,12 @@ const NEAR_MOVE: f32 = 400.0;
 /// seconds), and would-attack checks a frame among those near (within ATTACK_RANGE).
 const STATUS_BATCH: usize = 120;
 const ATTACK_CHECKS: usize = 6;
+/// The would-attack checks this frame for `near` actors: each is asked about every sixth of
+/// a second at 30 frames a second, as one of a crowd of 30 always was, and no oftener with
+/// fewer about (six people were each asked every frame, 1 ms of it on the Vita).
+fn attack_checks(near: usize) -> usize {
+    near.div_ceil(5).clamp(1, ATTACK_CHECKS)
+}
 /// Frames between reads of the near actors' legs (about a quarter second at 30 frames a
 /// second, NVForever limping.rs's interval) [design].
 const LEG_CHECK_FRAMES: u32 = 8;

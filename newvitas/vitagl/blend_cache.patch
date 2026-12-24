@@ -1,0 +1,63 @@
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -223,7 +223,21 @@
+ 	if ((p->blend_info.raw != blend_info.raw) || (is_fbo_float != p->is_fbo_float)) { \
+ 		p->is_fbo_float = is_fbo_float; \
+ 		p->blend_info.raw = blend_info.raw; \
+-		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4); \
++		int nvv_i = 0; \
++		while (nvv_i < p->nvv_blend_num && (p->nvv_blends[nvv_i].blend != blend_info.raw || p->nvv_blends[nvv_i].is_float != is_fbo_float || p->nvv_blends[nvv_i].msaa != msaa_mode)) \
++			nvv_i++; \
++		if (nvv_i < p->nvv_blend_num) { \
++			p->fprog = p->nvv_blends[nvv_i].fprog; \
++		} else { \
++			rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4); \
++			if (nvv_i < NVV_BLENDS) { \
++				p->nvv_blends[nvv_i].blend = blend_info.raw; \
++				p->nvv_blends[nvv_i].msaa = msaa_mode; \
++				p->nvv_blends[nvv_i].is_float = is_fbo_float; \
++				p->nvv_blends[nvv_i].fprog = p->fprog; \
++				p->nvv_blend_num++; \
++			} \
++		} \
+ 	} \
+ 	sceGxmSetFragmentProgram(gxm_context, p->fprog);
+ 	
+@@ -331,8 +345,20 @@
+ } attrib_mode;
+ #endif
+ 
++// New Vitas: the fragment programs a program was given for each blend state, so that going
++// back to one asks nothing of the shader patcher (which counts one more use of it each time).
++#define NVV_BLENDS 8
++typedef struct {
++	uint32_t blend;
++	uint32_t msaa;
++	GLboolean is_float;
++	SceGxmFragmentProgram *fprog;
++} nvv_blend;
++
+ // Program struct holding vertex/fragment shader info
+ typedef struct {
++	nvv_blend nvv_blends[NVV_BLENDS];
++	int nvv_blend_num;
+ 	shader *vshader;
+ 	shader *fshader;
+ 	uint8_t status;
+@@ -2149,6 +2175,7 @@
+ 			progs[i].num_glsl_attr = 0;
+ 			progs[i].glsl_attr_map = NULL;
+ 			progs[i].is_fbo_float = 0xFF;
++			progs[i].nvv_blend_num = 0;
+ 			for (j = 0; j < VERTEX_ATTRIBS_NUM; j++) {
+ 				progs[i].attr[j].regIndex = 0xDEAD;
+ 			}
+@@ -2361,6 +2388,8 @@
+ 
+ 	// Grabbing passed program
+ 	program *p = &progs[progr - 1];
++	p->nvv_blend_num = 0;
++	p->is_fbo_float = 0xFF;
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	p->vertex_layout_version = ++vertex_program_layout_current_ver;
+ #endif

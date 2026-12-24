@@ -1,0 +1,92 @@
+diff -u --binary -r a/source/buffers.c b/source/buffers.c
+--- a/source/buffers.c	2026-12-25 01:54:08.469487700 +0300
++++ b/source/buffers.c	2026-12-25 01:54:08.898104400 +0300
+@@ -50,6 +50,7 @@
+ void reset_vao(vao *v) {
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	v->vertex_layout_version = ++vertex_layout_cur_ver;
++	v->vertex_vbo_version = vertex_layout_cur_ver;
+ #endif
+ 	vgl_memset(v->vertex_attrib_offsets, 0, sizeof(uint32_t) * VERTEX_ATTRIBS_NUM);
+ 	vgl_memset(v->vertex_attrib_vbo, 0, sizeof(uint32_t) * VERTEX_ATTRIBS_NUM);
+diff -u --binary -r a/source/custom_shaders.c b/source/custom_shaders.c
+--- a/source/custom_shaders.c	2026-12-25 01:54:08.490572800 +0300
++++ b/source/custom_shaders.c	2026-12-25 01:54:08.946702700 +0300
+@@ -413,6 +413,7 @@
+ 	vao *vao;
+ 	uint32_t prog_version;
+ 	uint32_t vao_version;
++	uint32_t vbo_version;
+ 	uint8_t type;
+ 	uint8_t variant;
+ 	GLboolean is_packed;
+@@ -427,10 +428,28 @@
+ static vertex_layout_cache_entry vertex_layout_cache[VERTEX_LAYOUT_CACHE_ENTRIES] = {};
+ static uint8_t vertex_layout_cache_id = 0;
+ 
++// A layout read whole from one buffer holds for any other buffer read the same way: the vertex
++// program knows offsets and strides only, the buffer's address goes with the stream.
++static inline __attribute__((always_inline)) GLboolean vertex_layout_fits_vbos(program *p, vertex_layout_cache_entry *entry) {
++	if (entry->vbo_version == cur_vao->vertex_vbo_version)
++		return GL_TRUE;
++	if (!entry->is_packed || !entry->is_full_vbo)
++		return GL_FALSE;
++	uint32_t first_vbo = cur_vao->vertex_attrib_vbo[p->attr_map[0]];
++	if (!first_vbo)
++		return GL_FALSE;
++	for (int i = 1; i < p->attr_num; i++) {
++		if (cur_vao->vertex_attrib_vbo[p->attr_map[i]] != first_vbo)
++			return GL_FALSE;
++	}
++	entry->vbo_version = cur_vao->vertex_vbo_version;
++	return GL_TRUE;
++}
++
+ static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_layout_lookup(program *p, uint8_t type, uint8_t variant) {
+ 	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_ENTRIES; i++) {
+ 		vertex_layout_cache_entry *entry = &vertex_layout_cache[i];
+-		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version && entry->variant == variant) {
++		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version && entry->variant == variant && vertex_layout_fits_vbos(p, entry)) {
+ 			return entry;
+ 		}
+ 	}
+@@ -440,7 +459,7 @@
+ static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_layout_lookup_simple(program *p, uint8_t type) {
+ 	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_ENTRIES; i++) {
+ 		vertex_layout_cache_entry *entry = &vertex_layout_cache[i];
+-		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version) {
++		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version && vertex_layout_fits_vbos(p, entry)) {
+ 			return entry;
+ 		}
+ 	}
+@@ -455,6 +474,7 @@
+ 	entry->vao = cur_vao;
+ 	entry->prog_version = p->vertex_layout_version;
+ 	entry->vao_version = cur_vao->vertex_layout_version;
++	entry->vbo_version = cur_vao->vertex_vbo_version;
+ 	entry->type = type;
+ 	entry->variant = variant;
+ 	entry->is_packed = is_packed;
+@@ -3317,7 +3337,10 @@
+ 	attributes->componentCount = size;
+ 	streams->stride = stride ? stride : bpe * size;
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	if (old_offset != cur_vao->vertex_attrib_offsets[index] || old_vbo != cur_vao->vertex_attrib_vbo[index] || old_format != attributes->format || old_component_count != attributes->componentCount || old_stride != streams->stride) {
++	if (old_vbo != cur_vao->vertex_attrib_vbo[index]) {
++		cur_vao->vertex_vbo_version = ++vertex_layout_cur_ver;
++	}
++	if (old_offset != cur_vao->vertex_attrib_offsets[index] || old_format != attributes->format || old_component_count != attributes->componentCount || old_stride != streams->stride) {
+ 		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+ 	}
+ #endif
+diff -u --binary -r a/source/shared.h b/source/shared.h
+--- a/source/shared.h	2026-12-25 01:54:08.448447700 +0300
++++ b/source/shared.h	2026-12-25 01:54:08.856477300 +0300
+@@ -680,6 +680,7 @@
+ 	uint32_t index_array_unit;
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	uint32_t vertex_layout_version;
++	uint32_t vertex_vbo_version; // Changes when only the buffers behind the attributes do
+ #endif
+ 	uint8_t vertex_attrib_size[VERTEX_ATTRIBS_NUM];
+ 	uint32_t vertex_attrib_offsets[VERTEX_ATTRIBS_NUM];

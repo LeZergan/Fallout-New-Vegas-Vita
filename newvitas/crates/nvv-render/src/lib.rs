@@ -306,6 +306,21 @@ pub struct Lighting {
 }
 
 impl Lighting {
+    /// All its numbers but the ambient and the point light's, to tell whether it is the one a program was given
+    /// last (lamps change those two for each person, the rest is the place's).
+    pub(crate) fn numbers(&self) -> [f32; 26] {
+        let mut n = [0.0; 26];
+        let vectors = [self.sun_dir, self.sun_col, self.fog_col];
+        for (to, v) in n.chunks_exact_mut(3).zip(vectors) {
+            to.copy_from_slice(&v.to_array());
+        }
+        n[9..12].copy_from_slice(&self.haze);
+        n[12..24].copy_from_slice(&self.grade);
+        n[24] = self.fog_near;
+        n[25] = self.fog_far;
+        n
+    }
+
     /// The share of fog colour at distance `d`, as the shaders have it ([`FOG`]).
     pub fn fog_share(&self, d: f32) -> f32 {
         let [near, far, power] = self.haze;
@@ -427,6 +442,8 @@ pub struct Renderer {
     sky_grade: [f32; 12],
     /// Shared compiled skinning shader programs (plain, cutout) reused by actor rigs/models.
     pub(crate) actor_programs: Option<[(glow::Program, actors::Uniforms); actors::PROGRAMS]>,
+    /// What those programs were last given, from model to model.
+    pub(crate) actor_given: Option<Box<actors::Given>>,
     /// The actors' shadows (None: not drawn).
     pub shadows: Option<Box<shadows::Shadows>>,
     /// Built for vitaGL (shader prelude, texture path).
@@ -459,7 +476,7 @@ impl Renderer {
                 textures.gxm_direct = true; // full DXT mip chains through gxm_tex
                 textures.budget_bytes = 38 * 1024 * 1024;
             }
-            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, lamps: Vec::new(), split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, shadows: None, vita, textures, stats: FrameStats::default(), origin: Vec3::ZERO })
+            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, lamps: Vec::new(), split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, actor_given: None, shadows: None, vita, textures, stats: FrameStats::default(), origin: Vec3::ZERO })
         }
     }
 

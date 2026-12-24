@@ -811,6 +811,9 @@ pub struct CookedWorld {
     piece_rx: Receiver<(Box<Pieces>, Option<Piece>)>,
     motion: Motion,
     reads_ahead: Ahead,
+    /// Behind a loading picture: nothing beyond the place is read ahead, its people wait for
+    /// the card.
+    pub loading: bool,
     settled_grids: Option<((i32, i32), (i32, i32))>,
     /// What freed cells still hold on the GPU, given back within the frame's budget.
     dying: Vec<Cell>,
@@ -863,6 +866,7 @@ impl CookedWorld {
             piece_rx,
             motion: Motion::default(),
             reads_ahead: Ahead::default(),
+            loading: false,
             settled_grids: None,
             dying: Vec::new(),
             stats: StreamStats::default(),
@@ -950,8 +954,8 @@ impl CookedWorld {
     /// Reads the nearest cell beyond those loaded into memory, toward where the camera goes.
     fn read_ahead(&mut self, centre: (i32, i32), going: Vec3, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
         let a = &mut self.reads_ahead;
-        a.hurry.store(false, Ordering::Relaxed);
-        if a.busy.load(Ordering::Acquire) {
+        a.hurry.store(self.loading, Ordering::Relaxed);
+        if self.loading || a.busy.load(Ordering::Acquire) {
             return;
         }
         if a.since.is_none_or(|t| t.elapsed().as_secs_f32() > AHEAD_AGAIN) {

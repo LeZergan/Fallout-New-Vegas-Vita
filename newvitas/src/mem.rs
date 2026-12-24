@@ -205,7 +205,9 @@ pub static KEEP_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// that may go) are held within what is left over too, never under [`config::SOUNDS_LEAST`]: 18 MiB
 /// of them stayed while the heap ran out at Gomorrah's door (run92, 2026-12-23). Every few seconds
 /// and at every door: the count walks the free chunks.
-pub fn balance(sounds: usize) {
+/// `loading`: behind a loading picture. What is kept goes when the room for it shrinks, so it
+/// does not shrink there while the heap has some left (`keep::release` still frees it in need).
+pub fn balance(sounds: usize, loading: bool) {
     use nvv_cooked::keep;
     let used = unsafe { sys::mallinfo() }.uordblks;
     let free = (config::NEWLIB_HEAP as usize).saturating_sub(used);
@@ -214,6 +216,9 @@ pub fn balance(sounds: usize) {
     #[cfg(feature = "devscript")]
     let budget = if KEEP_OFF.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { budget };
     let was = keep::budget();
+    if loading && budget < was && free > config::HEAP_RESERVE / 2 {
+        return;
+    }
     keep::set_budget(budget);
     let budget = keep::budget();
     if was != budget {

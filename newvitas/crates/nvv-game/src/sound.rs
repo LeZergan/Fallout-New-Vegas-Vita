@@ -147,6 +147,9 @@ pub struct GameSound {
     cache: Mutex<SoundCache>,
     /// Runs decoding jobs on a worker; None decodes here (the PC examples).
     pub spawn: Option<fn(Box<dyn FnOnce() + Send>)>,
+    /// Where sounds asked for ahead of their need are decoded (loops, a region's), when not on
+    /// the workers: a minute of music there kept a place's people waiting behind it.
+    pub quiet: Option<fn(Box<dyn FnOnce() + Send>)>,
     /// Writes a line to the app's log (from any thread; its time stamps it).
     pub note: Option<fn(String)>,
     creatures: HashMap<u32, HashMap<String, Kind>>,
@@ -259,7 +262,7 @@ impl GameSound {
                 scripted.insert(id, Kind { min, max, files: files.split(',').map(|s| format!("sound/{s}")).collect() });
             }
         }
-        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, note: None, creatures, footsteps, feet, creature_feet, scripted, items, item_generic, doors, blasts, voice: Mutex::new(VoiceState::None), done: { let (tx, rx) = channel(); (tx, Mutex::new(rx)) }, generation: 0, rng: 0x1234_5678 }
+        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, quiet: None, note: None, creatures, footsteps, feet, creature_feet, scripted, items, item_generic, doors, blasts, voice: Mutex::new(VoiceState::None), done: { let (tx, rx) = channel(); (tx, Mutex::new(rx)) }, generation: 0, rng: 0x1234_5678 }
     }
 
     /// Gives reference `new` the creature sounds cooked for `like` (a spawn template: the
@@ -498,7 +501,7 @@ impl GameSound {
     /// Decodes `files` on workers (with `spawn` set; else here): each is ready when its job
     /// ends, and a sound wanted before plays once it is.
     pub fn preload_async(&mut self, files: &[String]) {
-        let Some(spawn) = self.spawn else {
+        let Some(spawn) = self.quiet.or(self.spawn) else {
             self.preload(files);
             return;
         };

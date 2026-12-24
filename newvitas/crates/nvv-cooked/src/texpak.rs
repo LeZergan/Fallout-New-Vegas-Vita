@@ -125,6 +125,10 @@ pub fn runs(entries: &[Entry]) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// Microseconds the readers of packs waited for a part to be open and for its bytes, all
+/// threads' together.
+pub static CARD_US: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// An open pack: its index in memory and a bounded LRU pool of open part file handles.
 pub struct Pack {
     /// Its number in [`crate::keep`].
@@ -218,9 +222,13 @@ impl Pack {
     /// A run of entries ([`runs`]) in one read, each kept if there is room for it.
     pub fn read_run(&self, run: &[Entry]) -> Option<Vec<Arc<Vec<u8>>>> {
         let (a, b) = (run.first()?, run.last()?);
+        let t = std::time::Instant::now();
         let file = self.part(a.part)?;
+        CARD_US[0].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         let mut all = vec![0u8; (b.offset + b.len - a.offset) as usize];
+        let t = std::time::Instant::now();
         read_at(&file, &mut all, a.offset as u64).ok()?;
+        CARD_US[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         crate::keep::count_read(all.len());
         let out: Vec<Arc<Vec<u8>>> = match run {
             [_] => vec![Arc::new(all)],

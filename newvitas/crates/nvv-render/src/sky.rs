@@ -373,13 +373,19 @@ pub fn interior_light(i: &nvv_cooked::interiors::Interior) -> (Lighting, [f32; 4
     cell_light(i, i.baked)
 }
 
+/// A room's fog as [`Lighting::haze`]: near, far and power, none where its ends are not apart.
+fn room_haze(near: f32, far: f32, power: f32) -> [f32; 3] {
+    if far > near + 1.0 { [near, far, if power > 0.0 { power } else { 1.0 }] } else { crate::NO_HAZE }
+}
+
 fn cell_light(i: &nvv_cooked::interiors::Interior, baked: bool) -> (Lighting, [f32; 4]) {
     let c = |v: [u8; 3]| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32) / 255.0;
     let (yaw, pitch) = ((i.rotation_xy as f32).to_radians(), (i.rotation_z as f32).to_radians());
     let dir = Vec3::new(pitch.cos() * yaw.sin(), pitch.cos() * yaw.cos(), pitch.sin().abs().max(0.2)).normalize();
     let fog = c(i.fog);
-    // No fog indoors (user, 2026-12-14), though the original has it (XCLL, kept in `i`).
-    let haze = crate::NO_HAZE;
+    // The room's own faint fog (XCLL under its template), as the original draws it: back in on
+    // the user's word of 2026-12-25 ("look as close to pc as possible").
+    let haze = room_haze(i.fog_near, i.fog_far, i.fog_power);
     let (near, far) = (1.0e6, 2.0e6);
     let grade = i.grade.map_or(crate::NO_GRADE, |g| g.affine());
     let light = if baked {
@@ -440,5 +446,18 @@ mod tests {
         assert_eq!((actor.ambient, actor.sun_col), (Vec3::Y, Vec3::X));
         let world = interior_light(&i).0;
         assert_eq!((world.ambient, world.sun_col), (Vec3::splat(2.0), Vec3::ZERO));
+    }
+
+    #[test]
+    fn a_room_has_its_own_fog_for_places_and_people() {
+        // The Goodsprings store's (its template's far end): faint, and never whole.
+        let i = nvv_cooked::interiors::Interior { baked: true, fog_near: 128.0, fog_far: 10000.0, fog_power: 0.6, ..Default::default() };
+        for l in [interior_light(&i).0, interior_actor_light(&i)] {
+            assert_eq!(l.fog_share(100.0), l.fog_share(128.0));
+            assert!(l.fog_share(128.0) < 0.01);
+            assert!((l.fog_share(1000.0) - 0.233).abs() < 0.01, "{}", l.fog_share(1000.0));
+        }
+        let none = nvv_cooked::interiors::Interior::default();
+        assert!(interior_light(&none).0.fog_share(3000.0) < 0.01);
     }
 }
