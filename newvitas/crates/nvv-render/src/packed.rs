@@ -171,7 +171,9 @@ impl Renderer {
         let blend = look.alpha.blended().then_some(Onto::of(look.alpha));
         let fade = self.packed.fade.filter(|_| blend.is_none());
         let falloff = nvv_cooked::falloff::of(look.falloff).filter(|_| blend.is_some());
-        let program = if falloff.is_some() { 3 } else if fade.is_some() { 2 } else { usize::from(tested || !self.split_alpha) };
+        // What is blended lies on something as a cut-out does (`LIFT` in the shader): the falloff's
+        // program with none.
+        let program = if blend.is_some() { 3 } else if fade.is_some() { 2 } else { usize::from(tested || !self.split_alpha) };
         let texture = look.texture.map_or(self.textures.white(), |i| self.textures.get(i));
         let give = Given {
             model: crate::model_about(model, self.origin).to_cols_array(),
@@ -184,7 +186,8 @@ impl Renderer {
             uv_scale: look.uv_scale,
             fade: match falloff {
                 Some([first, last, from, to]) => [first, 1.0 / (last - first), from, to - from],
-                None => fade.map_or([0.0; 4], |(reach, share)| [reach, 1.0 / FADE_BAND, share, if tested { 0.001 } else { 0.0 }]),
+                None if blend.is_some() => [0.0, 0.0, 1.0, 0.0],
+                None => fade.map_or([0.0; 4], |(reach, share)| [reach, 1.0 / FADE_BAND, share, if tested { 1.0 } else { 0.0 }]),
             },
             mood: (look.unlit, Onto::of(look.alpha), look.emit, if look.unlit { crate::lamps::NONE } else { self.packed.lamp }),
         };
@@ -203,7 +206,7 @@ impl Renderer {
                 gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &give.model);
             }
             let cuts = tested || fade.is_some();
-            if (fade.is_some() || falloff.is_some()) && differs(&|g| g.fade != give.fade) {
+            if (fade.is_some() || blend.is_some()) && differs(&|g| g.fade != give.fade) {
                 gl.uniform_4_f32(u.fade.as_ref(), give.fade[0], give.fade[1], give.fade[2], give.fade[3]);
             }
             if cuts && differs(&|g| g.alpha_ref != give.alpha_ref) {

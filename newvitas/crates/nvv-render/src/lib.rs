@@ -78,7 +78,7 @@ varying mediump float v_point;
 varying mediump float v_fog;
 #ifdef FADE
 // What comes or goes: (how far it is drawn, 1 / the band it fades over, the share of a
-// cell just loaded that shows, the depth taken off a cutout as below).
+// cell just loaded that shows, 1 for a cutout: lifted as below).
 uniform highp vec4 u_fade;
 varying mediump float v_keep;
 #endif
@@ -91,21 +91,6 @@ void main() {
     // About the origin (`about_origin`): small numbers, so near surfaces keep their order
     // in depth; `wp` is the world place for the light and fog.
     highp vec4 rp = u_model * vec4(a_pos, 1.0);
-    highp vec4 wp = rp + vec4(u_origin, 0.0);
-    // Distant terrain under the loaded cells sinks out of sight (u_sink is 0 for the rest).
-    highp float inside = step(u_sink_rect.x, wp.x) * step(wp.x, u_sink_rect.z) * step(u_sink_rect.y, wp.y) * step(wp.y, u_sink_rect.w);
-    wp.z -= u_sink * inside;
-    rp.z -= u_sink * inside;
-    gl_Position = u_viewproj * rp;
-#ifdef FADE
-    gl_Position.z -= u_fade.w;
-#endif
-#ifdef PACKED
-#ifdef CUTOUT
-    // Keep wall and floor cutouts in front of coplanar opaque backing.
-    gl_Position.z -= 0.001;
-#endif
-#endif
 #ifdef PACKED
     mediump vec3 nrm = vec3(a_nrm, 1.0 - abs(a_nrm.x) - abs(a_nrm.y));
     mediump float under = max(-nrm.z, 0.0);
@@ -114,6 +99,28 @@ void main() {
     mediump vec3 nrm = a_nrm;
 #endif
     mediump vec3 n = normalize((u_model * vec4(nrm, 0.0)).xyz);
+#ifdef LIFT
+    // What lies on a floor or a wall (stains, signs, cut-outs) is modelled 0.05 to 0.3 units
+    // off it (NVForever nif.md, "Decal flags"), and a cooked place is a whole number of half
+    // units: many came to lie in the wall or behind it, and flashed as the view moved
+    // (the user's play, 2026-12-24). Off the surface by more than that rounding, to the side
+    // it is seen from, and nearer in depth by some steps of the depth buffer.
+#ifdef FADE
+    highp float lift = u_fade.w;
+#else
+    highp float lift = 1.0;
+#endif
+    rp.xyz -= n * (sign(dot(n, rp.xyz)) * 0.75 * lift);
+#endif
+    highp vec4 wp = rp + vec4(u_origin, 0.0);
+    // Distant terrain under the loaded cells sinks out of sight (u_sink is 0 for the rest).
+    highp float inside = step(u_sink_rect.x, wp.x) * step(wp.x, u_sink_rect.z) * step(u_sink_rect.y, wp.y) * step(wp.y, u_sink_rect.w);
+    wp.z -= u_sink * inside;
+    rp.z -= u_sink * inside;
+    gl_Position = u_viewproj * rp;
+#ifdef LIFT
+    gl_Position.z -= (0.001 + 0.0000015 * gl_Position.w) * lift;
+#endif
     v_light = max(dot(n, u_sun_dir), 0.0);
     // The point light: half-Lambert (so a face turned a little away still catches it) by
     // a fall-off to its radius; none at radius 0.
@@ -439,7 +446,7 @@ impl Renderer {
             let prelude = if vita { PRELUDE_VITA } else { PRELUDE_DESKTOP };
             let plain = build_program(&gl, prelude, vita, "")?;
             let cutout = build_program(&gl, prelude, vita, "#define CUTOUT\n")?;
-            let packed_programs = [build_program(&gl, prelude, vita, "#define PACKED\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FADE\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FALL\n")?];
+            let packed_programs = [build_program(&gl, prelude, vita, "#define PACKED\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FADE\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FALL\n#define LIFT\n")?];
             let sky = build_sky_program(&gl, prelude, vita)?;
             let mut textures = texture::TextureCache::new(&gl);
             if vita {
@@ -1073,6 +1080,37 @@ mod depth_precision_tests {
             }
         }
         (miss, all)
+    }
+
+    /// `LIFT` in the vertex shader: a piece lying on a floor covers it, near and far, also
+    /// where the cook's rounding put it in the floor or half a unit under it.
+    #[test]
+    fn what_lies_on_a_floor_covers_it_near_and_far() {
+        let proj = Mat4::perspective_rh_gl(65f32.to_radians(), 960.0 / 544.0, 10.0, 302_000.0);
+        let eye = Vec3::new(0.0, 0.0, 60.0);
+        for away in [100.0f32, 400.0, 1_000.0, 3_000.0, 5_000.0] {
+            let look = (Vec3::new(away, 0.0, 0.0) - eye).normalize();
+            let vp = super::about_origin(&(proj * Mat4::look_to_rh(eye, look, Vec3::Z)), eye);
+            for across in -40..40 {
+                let floor = Vec3::new(away, across as f32 * away * 0.01, 0.0) - eye;
+                let under = depth(vp, Mat4::IDENTITY, floor).unwrap();
+                let lies = |gap: f32, lifted: bool| {
+                    let mut p = floor + Vec3::Z * gap;
+                    if lifted {
+                        p -= Vec3::Z * (Vec3::Z.dot(p).signum() * 0.75);
+                    }
+                    let mut c = vp * p.extend(1.0);
+                    if lifted {
+                        c.z -= 0.001 + 0.0000015 * c.w;
+                    }
+                    ((c.z / c.w * 0.5 + 0.5) as f64 * ((1u32 << 24) - 1) as f64).round() as u32
+                };
+                assert!(lies(-0.5, false) >= under, "without the lift the floor wins");
+                for gap in [-0.5, 0.0, 0.05, 0.3] {
+                    assert!(lies(gap, true) < under, "{gap} at {away}, {across}");
+                }
+            }
+        }
     }
 
     #[test]

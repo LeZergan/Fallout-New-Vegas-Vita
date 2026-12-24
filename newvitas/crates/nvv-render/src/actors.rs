@@ -1666,8 +1666,13 @@ impl ActorSet {
     /// leg its skeleton's limping ones where cooked (the walk falls back to its usual
     /// walk), else its walk and none.
     fn moves(&self, i: usize) -> (Option<String>, Option<String>) {
+        self.placed.get(i).map_or_else(Default::default, |p| self.moves_of(i, p))
+    }
+
+    /// [`Self::moves`] of actor `i`, whose record is `p`.
+    fn moves_of(&self, i: usize, p: &Placed) -> (Option<String>, Option<String>) {
         let walk = self.walk.get(i).cloned().flatten();
-        let hurt = if self.limping.contains_key(&i) { self.placed.get(i).and_then(|p| self.hurt.get(&p.skeleton)) } else { None };
+        let hurt = if self.limping.contains_key(&i) { self.hurt.get(&p.skeleton) } else { None };
         match (hurt, self.armed.get(&i)) {
             (Some(h), _) => (h.walk.clone().or(walk), h.run.clone()),
             // Its weapon out: that weapon's walk and run (actors.md §9.4).
@@ -2109,15 +2114,20 @@ impl ActorSet {
         // Poses kept only for those still near (in order: `near` rises).
         self.pose_kept.retain(|k, _| near.binary_search(k).is_ok());
         self.pal_kept.retain(|k, _| near.binary_search(k).is_ok());
+        // Three steps, so that a crowd's poses are made on every core (24 people in the Tops:
+        // 10.3 ms of the main thread, 2026-12-24): who is drawn and from what; the poses and
+        // the palettes, on the frame's helpers; the draws. No step of one actor reads another's.
+        // Borrowed for the loop, not copied: a record is five to eight strings.
+        let placed = std::mem::take(&mut self.placed);
+        let layers = std::mem::take(&mut self.layers);
+        let mut shown: Vec<Shown> = Vec::with_capacity(near.len());
+        let t_prep = std::time::Instant::now();
         for i in near {
-            let t_one = std::time::Instant::now();
-            let p = self.placed[i].clone();
+            let p = &placed[i];
             let st = self.states[i];
-            // Lit at the chest.
-            let light = &crate::lamps::lit(room_light, &lamps, st.pos + Vec3::Z * 80.0 * p.scale);
             let (Some(sk), Some(m)) = (self.draw_rig(&p.skeleton, spawn), self.model(r, &p.model, spawn)) else { continue };
             // In layers: each layer's model (all in before it is drawn so), and the skins.
-            let layered: Option<(Vec<Rc<ModelRt>>, [Option<usize>; 2], Vec<Option<[f32; 3]>>)> = self.layers.get(&i).cloned().and_then(|l| {
+            let layered: Option<(Vec<Rc<ModelRt>>, [Option<usize>; 2], Vec<Option<[f32; 3]>>)> = layers.get(&i).and_then(|l| {
                 let ms: Vec<Option<Rc<ModelRt>>> = l.models.iter().map(|n| self.model(r, n, spawn)).collect();
                 // The skin texture of the body (hands) layer: its batch marked as skin (the
                 // race upper body's underwear is a batch of its own), else its first.
@@ -2130,12 +2140,12 @@ impl ActorSet {
                 let skins = [skin_of(self, &l.body, 1), skin_of(self, &l.hands, 2)];
                 ms.into_iter().collect::<Option<Vec<_>>>().map(|v| (v, skins, l.tints.clone()))
             });
-            let (walk, run) = self.moves(i);
+            let (walk, run) = self.moves_of(i, p);
             let sit = if st.clip == Clip::Sit { self.seat_clip.get(&i).or_else(|| self.sit.get(&p.skeleton)).cloned() } else { None };
             let turn = self.turning.get(&i).filter(|_| st.clip == Clip::Idle).cloned();
             let clip_name = match &turn {
                 Some((c, _)) => Some(c.as_str()),
-                None => sit.as_deref().or(clip_file(&p, walk.as_ref(), run.as_ref(), st.clip)),
+                None => sit.as_deref().or(clip_file(p, walk.as_ref(), run.as_ref(), st.clip)),
             };
             let base_t = turn.as_ref().map_or(st.anim_t, |t| t.1);
             // A clip still being read: the idle one meanwhile. The walk and fight clips are
@@ -2153,7 +2163,7 @@ impl ActorSet {
             let drawn_clip = if anim.is_some() { clip_name.map(str::to_string) } else { None };
             // A ragdoll lies where its bodies are: no falling over on top.
             let ragdolled = self.ragdoll.contains_key(&i);
-            let world_m = if ragdolled { state_matrix(&p, &ActorState { fall: 0.0, ..st }) } else { state_matrix(&p, &st) };
+            let world_m = if ragdolled { state_matrix(p, &ActorState { fall: 0.0, ..st }) } else { state_matrix(p, &st) };
             let world_m = self.adjust.get(&i).map_or(world_m, |a| world_m * *a);
             let c = world_m.transform_point3(m.center);
             let rad = m.radius * p.scale.abs();
@@ -2164,8 +2174,8 @@ impl ActorSet {
             if timed && !st.dead && !ragdolled && st.fall == 0.0 && st.pos.distance(camera) < SKIN_EVERY_FRAME_WITHIN {
                 crate::motion::WORLD.with_borrow_mut(|m| m.drawn(i, seconds, st.pos, st.rot_z));
             }
-            let t_pose = std::time::Instant::now();
-            prep_us += (t_pose - t_one).as_micros() as u64;
+            // Lit at the chest.
+            let light = crate::lamps::lit(room_light, &lamps, st.pos + Vec3::Z * 80.0 * p.scale);
             let level = level(viewproj, camera, c, rad, p.scale.abs());
             let over = self.overlay.get(&i).cloned().and_then(|(c, t)| Some((self.anim_async(&c, spawn)?, c, t)));
             let whole = self.overlay_whole.contains(&i);
@@ -2206,62 +2216,22 @@ impl ActorSet {
             let keep_pose = seconds > 0.0 && still && away > SKIN_EVERY_FRAME_WITHIN && skip;
             let kept = if keep_pose || (ragdolled && st.dead) { self.pose_kept.get(&i).cloned() } else { None };
             let reused = kept.is_some();
-            let world: Rc<Vec<Affine3A>> = match kept {
-                Some(world) => world,
-                None => {
-                    let mut local = pose_locals(&sk, anim.as_deref(), base_t, over.as_ref().map(|(a, _, t)| (a.as_ref(), *t, whole)));
-                    if let (Some((a, _, t, w)), false) = (&idle, st.dead) {
-                        layer_idle(&mut local, a, *t, *w, sk.accum);
+            if !reused {
+                // A new clip blends in from the pose shown before it, when this set's clock runs:
+                // the player's rigs draw with no time (`seconds` 0), and a blend that never moved
+                // on held the old weapon's pose on the new one (the 9mm drawn in the Varmint
+                // Rifle's hands, 2026-11-30).
+                if changed && self.no_fade.remove(&i) {
+                    self.fading.remove(&i);
+                } else if changed && !ragdolled && seconds > 0.0 {
+                    if let Some((_, before)) = self.shown.get(&i) {
+                        self.fading.insert(i, (before.clone(), 0.0));
                     }
-                    // A new clip blends in from the pose shown before it, when this set's clock runs:
-                    // the player's rigs draw with no time (`seconds` 0), and a blend that never moved
-                    // on held the old weapon's pose on the new one (the 9mm drawn in the Varmint
-                    // Rifle's hands, 2026-11-30).
-                    if changed && self.no_fade.remove(&i) {
-                        self.fading.remove(&i);
-                    } else if changed && !ragdolled && seconds > 0.0 {
-                        if let Some((_, before)) = self.shown.get(&i) {
-                            self.fading.insert(i, (before.clone(), 0.0));
-                        }
-                    }
-                    if let Some((from, age)) = self.fading.get_mut(&i) {
-                        *age += dt;
-                        if !blend_locals(&mut local, from, *age) {
-                            self.fading.remove(&i);
-                        }
-                    }
-                    let mut world = compose(&sk, &local);
-                    self.shown.insert(i, (drawn_clip, local));
-                    if let Some(rag) = self.ragdoll.get(&i) {
-                        apply_ragdoll(&sk, &mut world, rag, &world_m);
-                    } else if !st.dead {
-                        // The head turned toward what it looks at, eased.
-                        let want = self.look_at.get(&i).map(|t| Affine3A::from_mat4(world_m.inverse()).transform_point3(*t));
-                        let now = self.look_now.get(&i).copied().unwrap_or(glam::Quat::IDENTITY);
-                        let goal = want.and_then(|t| look_rotation(&sk, &world, t)).unwrap_or(glam::Quat::IDENTITY);
-                        let eased = now.slerp(goal, 1.0 - (-dt * 5.0).exp());
-                        if eased.angle_between(glam::Quat::IDENTITY) > 0.002 {
-                            turn_head(&sk, &mut world, eased);
-                            self.look_now.insert(i, eased);
-                        } else {
-                            self.look_now.remove(&i);
-                        }
-                        if let Some(n) = self.nod.get(&i).copied() {
-                            nod_head(&sk, &mut world, n);
-                        }
-                    }
-                    let world = Rc::new(world);
-                    if (ragdolled && st.dead) || (away > SKIN_EVERY_FRAME_WITHIN && seconds > 0.0) {
-                        self.pose_kept.insert(i, world.clone());
-                    } else {
-                        self.pose_kept.remove(&i);
-                    }
-                    // A new pose: the palettes made from the old one are of no use.
-                    self.pal_kept.remove(&i);
-                    world
                 }
-            };
-            pose_us += t_pose.elapsed().as_micros() as u64;
+                if let Some((_, age)) = self.fading.get_mut(&i) {
+                    *age += dt;
+                }
+            }
             // The palettes of the models drawn (the layers', else the one model's): those made
             // from this same kept pose for these same models when the pose is kept, else made
             // now (and kept with the pose).
@@ -2269,20 +2239,104 @@ impl ActorSet {
                 Some((ms, ..)) => ms.iter().map(|lm| Rc::as_ptr(lm) as usize).collect(),
                 None => vec![Rc::as_ptr(&m) as usize],
             };
-            let pals: Rc<Vec<Vec<f32>>> = match self.pal_kept.get(&i).filter(|(ids, _)| reused && *ids == drawn_models) {
-                Some((_, pals)) => pals.clone(),
-                None => {
-                    let pals: Vec<Vec<f32>> = match &layered {
-                        Some((ms, ..)) => ms.iter().map(|lm| bone_palette(&world, &sk, lm)).collect(),
-                        None => vec![bone_palette(&world, &sk, &m)],
-                    };
-                    let pals = Rc::new(pals);
-                    if self.pose_kept.get(&i).is_some_and(|k| Rc::ptr_eq(k, &world)) {
-                        self.pal_kept.insert(i, (drawn_models, pals.clone()));
-                    }
-                    pals
+            let pals = self.pal_kept.get(&i).filter(|(ids, _)| reused && *ids == drawn_models).map(|(_, pals)| pals.clone());
+            shown.push(Shown {
+                i,
+                st,
+                sk,
+                m,
+                layered,
+                clip_name: clip_name.map(str::to_string),
+                base_t,
+                world_m,
+                light,
+                level,
+                anim,
+                over: over.map(|(a, _, t)| (a, t, whole)),
+                idle,
+                drawn_clip,
+                keep: (ragdolled && st.dead) || (away > SKIN_EVERY_FRAME_WITHIN && seconds > 0.0),
+                drawn_models,
+                world: kept,
+                pals,
+            });
+        }
+        prep_us += t_prep.elapsed().as_micros() as u64;
+        let t_pose = std::time::Instant::now();
+        let made = {
+            let mut jobs: Vec<PoseJob> = Vec::with_capacity(shown.len());
+            let mut fallen: Vec<PoseJob> = Vec::new();
+            for (k, a) in shown.iter().enumerate().filter(|(_, a)| a.pals.is_none()) {
+                let rag = self.ragdoll.get(&a.i).map(Vec::as_slice);
+                let palettes: Vec<&[usize]> = match &a.layered {
+                    Some((ms, ..)) => ms.iter().map(|lm| lm.palette.as_slice()).collect(),
+                    None => vec![a.m.palette.as_slice()],
+                };
+                let job = PoseJob {
+                    k,
+                    sk: &a.sk,
+                    kept: a.world.as_deref().map(Vec::as_slice),
+                    anim: a.anim.as_deref(),
+                    base_t: a.base_t,
+                    over: a.over.as_ref().map(|(o, t, whole)| (o.as_ref(), *t, *whole)),
+                    idle: a.idle.as_ref().filter(|_| !a.st.dead).map(|(o, _, t, w)| (o.as_ref(), *t, *w)),
+                    from: self.fading.get(&a.i).map(|(from, age)| (from.as_slice(), *age)),
+                    rag,
+                    world_m: &a.world_m,
+                    head: (rag.is_none() && !a.st.dead).then(|| Head {
+                        want: self.look_at.get(&a.i).copied(),
+                        now: self.look_now.get(&a.i).copied().unwrap_or(glam::Quat::IDENTITY),
+                        nod: self.nod.get(&a.i).copied(),
+                    }),
+                    dt,
+                    // The room for all of it, from this thread: the helpers take no memory (the
+                    // heap has one lock, and three threads at it were slower than one alone).
+                    local: Vec::with_capacity(a.sk.bind_local.len()),
+                    world: Vec::with_capacity(a.sk.bind_local.len()),
+                    pals: palettes.iter().map(|p| Vec::with_capacity(p.len() * 12)).collect(),
+                    palettes,
+                    faded: false,
+                    eased: None,
+                };
+                // A ragdoll's pose takes memory as it is made: here.
+                if rag.is_some() { fallen.push(job) } else { jobs.push(job) }
+            }
+            crate::par::chunks_mut_with(&mut jobs, 1, |_, js| js.iter_mut().for_each(PoseJob::run), || fallen.iter_mut().for_each(PoseJob::run));
+            jobs.into_iter().chain(fallen).map(|j| PoseMade { k: j.k, local: j.local, world: j.world, pals: j.pals, faded: j.faded, eased: j.eased, headed: j.head.is_some() }).collect::<Vec<_>>()
+        };
+        for j in made {
+            let a = &mut shown[j.k];
+            if a.world.is_none() {
+                if j.faded {
+                    self.fading.remove(&a.i);
                 }
-            };
+                self.shown.insert(a.i, (a.drawn_clip.take(), j.local));
+                if j.headed {
+                    match j.eased {
+                        Some(q) => self.look_now.insert(a.i, q),
+                        None => self.look_now.remove(&a.i),
+                    };
+                }
+                let world = Rc::new(j.world);
+                if a.keep {
+                    self.pose_kept.insert(a.i, world.clone());
+                } else {
+                    self.pose_kept.remove(&a.i);
+                }
+                // A new pose: the palettes made from the old one are of no use.
+                self.pal_kept.remove(&a.i);
+                a.world = Some(world);
+            }
+            let pals = Rc::new(j.pals);
+            if self.pose_kept.get(&a.i).zip(a.world.as_ref()).is_some_and(|(k, w)| Rc::ptr_eq(k, w)) {
+                self.pal_kept.insert(a.i, (std::mem::take(&mut a.drawn_models), pals.clone()));
+            }
+            a.pals = Some(pals);
+        }
+        pose_us += t_pose.elapsed().as_micros() as u64;
+        for Shown { i, st, sk, m, layered, clip_name, base_t, world_m, light, level, idle, world, pals, .. } in shown {
+            let (Some(world), Some(pals)) = (world, pals) else { continue };
+            let (p, light, clip_name) = (&placed[i], &light, clip_name.as_deref());
             if !drew_any {
                 unsafe { begin(r) };
                 drew_any = true;
@@ -2303,7 +2357,7 @@ impl ActorSet {
             let cuts = self.cut.get(&i);
             match &layered {
                 Some((ms, skins, tints)) => {
-                    let names = self.layers.get(&i).map(|l| l.models.clone()).unwrap_or_default();
+                    let names = layers.get(&i).map(|l| l.models.as_slice()).unwrap_or_default();
                     for (k, lm) in ms.iter().enumerate() {
                         let lpal = &pals[k];
                         let f = if k == 0 { face } else { None };
@@ -2342,6 +2396,8 @@ impl ActorSet {
             }
             self.stats.drawn += 1;
         }
+        self.placed = placed;
+        self.layers = layers;
         if timed {
             ACTOR_US[8].fetch_add(prep_us, std::sync::atomic::Ordering::Relaxed);
             ACTOR_US[9].fetch_add(pose_us, std::sync::atomic::Ordering::Relaxed);
@@ -2786,19 +2842,29 @@ fn pose_over(sk: &SkelRt, anim: Option<&AnimRt>, t: f32, over: Option<(&AnimRt, 
 
 /// The bones of a clip at `t` (with `over` laid over the upper body) in their parents' space.
 fn pose_locals(sk: &SkelRt, anim: Option<&AnimRt>, t: f32, over: Option<(&AnimRt, f32, bool)>) -> Vec<Affine3A> {
-    let mut local = sk.bind_local.clone();
+    let mut local = Vec::with_capacity(sk.bind_local.len());
+    pose_locals_into(&mut local, sk, anim, t, over);
+    local
+}
+
+fn pose_locals_into(local: &mut Vec<Affine3A>, sk: &SkelRt, anim: Option<&AnimRt>, t: f32, over: Option<(&AnimRt, f32, bool)>) {
+    local.extend_from_slice(&sk.bind_local);
     if let Some(a) = anim {
-        sample_into(&mut local, a, t, None, sk.accum);
+        sample_into(local, a, t, None, sk.accum);
     }
     if let Some((a, t2, whole)) = over {
-        sample_into(&mut local, a, t2, (!whole).then_some(sk.upper.as_slice()), sk.accum);
+        sample_into(local, a, t2, (!whole).then_some(sk.upper.as_slice()), sk.accum);
     }
-    local
 }
 
 /// Bones in their parents' space composed down the skeleton into the actor's space.
 fn compose(sk: &SkelRt, local: &[Affine3A]) -> Vec<Affine3A> {
     let mut world: Vec<Affine3A> = Vec::with_capacity(local.len());
+    compose_into(&mut world, sk, local);
+    world
+}
+
+fn compose_into(world: &mut Vec<Affine3A>, sk: &SkelRt, local: &[Affine3A]) {
     for (b, l) in local.iter().enumerate() {
         let w = match sk.parents[b] {
             Some(par) if par < b => world[par] * *l,
@@ -2806,7 +2872,110 @@ fn compose(sk: &SkelRt, local: &[Affine3A]) -> Vec<Affine3A> {
         };
         world.push(w);
     }
-    world
+}
+
+/// An actor this frame draws, between the steps of [`ActorSet::draw_after`].
+struct Shown {
+    i: usize,
+    st: ActorState,
+    sk: Rc<SkelRt>,
+    m: Rc<ModelRt>,
+    layered: Option<(Vec<Rc<ModelRt>>, [Option<usize>; 2], Vec<Option<[f32; 3]>>)>,
+    clip_name: Option<String>,
+    base_t: f32,
+    world_m: Mat4,
+    light: Lighting,
+    level: usize,
+    anim: Option<Rc<AnimRt>>,
+    over: Option<(Rc<AnimRt>, f32, bool)>,
+    idle: Option<(Rc<AnimRt>, String, f32, f32)>,
+    drawn_clip: Option<String>,
+    /// Its pose is kept for the frames that do not make a new one.
+    keep: bool,
+    drawn_models: Vec<usize>,
+    /// Its pose and palettes: kept ones, else made in the second step.
+    world: Option<Rc<Vec<Affine3A>>>,
+    pals: Option<Rc<Vec<Vec<f32>>>>,
+}
+
+/// Where a living actor's head goes: what it looks at, its turn so far, its nod.
+struct Head {
+    want: Option<Vec3>,
+    now: glam::Quat,
+    nod: Option<[f32; 3]>,
+}
+
+/// One actor's pose and palettes to make, on any thread. Everything it writes has its room
+/// already; with no ragdoll it takes no memory.
+struct PoseJob<'a> {
+    k: usize,
+    sk: &'a SkelRt,
+    /// The pose as it was, when only the palettes are to be made.
+    kept: Option<&'a [Affine3A]>,
+    anim: Option<&'a AnimRt>,
+    base_t: f32,
+    over: Option<(&'a AnimRt, f32, bool)>,
+    idle: Option<(&'a AnimRt, f32, f32)>,
+    /// The pose it blends from, and for how long it has.
+    from: Option<(&'a [Affine3A], f32)>,
+    rag: Option<&'a [(usize, Mat4)]>,
+    world_m: &'a Mat4,
+    head: Option<Head>,
+    dt: f32,
+    palettes: Vec<&'a [usize]>,
+    local: Vec<Affine3A>,
+    world: Vec<Affine3A>,
+    pals: Vec<Vec<f32>>,
+    /// The blend is over.
+    faded: bool,
+    /// The head's turn now, while it is turned.
+    eased: Option<glam::Quat>,
+}
+
+/// What a [`PoseJob`] made.
+struct PoseMade {
+    k: usize,
+    local: Vec<Affine3A>,
+    world: Vec<Affine3A>,
+    pals: Vec<Vec<f32>>,
+    faded: bool,
+    eased: Option<glam::Quat>,
+    headed: bool,
+}
+
+impl PoseJob<'_> {
+    fn run(&mut self) {
+        let sk = self.sk;
+        if self.kept.is_none() {
+            pose_locals_into(&mut self.local, sk, self.anim, self.base_t, self.over);
+            if let Some((a, t, w)) = self.idle {
+                layer_idle(&mut self.local, a, t, w, sk.accum);
+            }
+            if let Some((from, age)) = self.from {
+                self.faded = !blend_locals(&mut self.local, from, age);
+            }
+            compose_into(&mut self.world, sk, &self.local);
+            if let Some(rag) = self.rag {
+                apply_ragdoll(sk, &mut self.world, rag, self.world_m);
+            } else if let Some(h) = &self.head {
+                // The head turned toward what it looks at, eased.
+                let want = h.want.map(|t| Affine3A::from_mat4(self.world_m.inverse()).transform_point3(t));
+                let goal = want.and_then(|t| look_rotation(sk, &self.world, t)).unwrap_or(glam::Quat::IDENTITY);
+                let eased = h.now.slerp(goal, 1.0 - (-self.dt * 5.0).exp());
+                if eased.angle_between(glam::Quat::IDENTITY) > 0.002 {
+                    turn_head(sk, &mut self.world, eased);
+                    self.eased = Some(eased);
+                }
+                if let Some(n) = h.nod {
+                    nod_head(sk, &mut self.world, n);
+                }
+            }
+        }
+        let world = self.kept.unwrap_or(&self.world);
+        for (pal, palette) in self.pals.iter_mut().zip(&self.palettes) {
+            bone_palette_into(pal, world, sk, palette);
+        }
+    }
 }
 
 /// Uploads a cooked model and the textures it names that are not up yet.
@@ -3063,7 +3232,12 @@ fn weapon_palette(palette: &mut [f32], motion: &AnimRt, time: f32) {
 
 fn bone_palette(world: &[Affine3A], sk: &SkelRt, m: &ModelRt) -> Vec<f32> {
     let mut pal = Vec::with_capacity(m.palette.len() * 12);
-    for &b in &m.palette {
+    bone_palette_into(&mut pal, world, sk, &m.palette);
+    pal
+}
+
+fn bone_palette_into(pal: &mut Vec<f32>, world: &[Affine3A], sk: &SkelRt, palette: &[usize]) {
+    for &b in palette {
         let k = world.get(b).copied().unwrap_or(Affine3A::IDENTITY) * sk.inv_bind_world.get(b).copied().unwrap_or(Affine3A::IDENTITY);
         let mm = Mat4::from(k);
         for row in 0..3 {
@@ -3071,7 +3245,6 @@ fn bone_palette(world: &[Affine3A], sk: &SkelRt, m: &ModelRt) -> Vec<f32> {
             pal.extend_from_slice(&[r4.x, r4.y, r4.z, r4.w]);
         }
     }
-    pal
 }
 
 unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms); PROGRAMS], m: &ModelRt, pal: &[f32], viewproj: &Mat4, world_m: &Mat4, camera: Vec3, light: &Lighting, tex_override: Option<glow::Texture>, look: &SkinLook, face: Option<&[(usize, GpuPart)]>, skins: [Option<usize>; 2], cut_set: Option<&CutSet>, level: usize) -> u64 {
@@ -3388,10 +3561,7 @@ impl PosedView {
 /// World matrix of an actor where the game has it: its placement's x and y rotation, its
 /// current z rotation and position, tipped over sideways as it falls dead.
 fn state_matrix(p: &Placed, st: &ActorState) -> Mat4 {
-    let mut q = p.clone();
-    q.pos = st.pos.to_array();
-    q.rot[2] = st.rot_z;
-    let m = placement(&q);
+    let m = placement_at(st.pos.to_array(), [p.rot[0], p.rot[1], st.rot_z], p.scale);
     if st.fall > 0.0 {
         let a = st.fall * std::f32::consts::FRAC_PI_2;
         Mat4::from_translation(st.pos) * Mat4::from_rotation_z(-st.rot_z) * Mat4::from_rotation_y(a) * Mat4::from_rotation_z(st.rot_z) * Mat4::from_translation(-st.pos) * m
@@ -3403,14 +3573,18 @@ fn state_matrix(p: &Placed, st: &ActorState) -> Mat4 {
 /// World matrix of a placed actor: translation, rotation `Rx(−x)·Ry(−y)·Rz(−z)`, uniform scale
 /// (as `crate::placement_matrix`).
 fn placement(p: &Placed) -> Mat4 {
-    let (sx, cx) = (-p.rot[0]).sin_cos();
-    let (sy, cy) = (-p.rot[1]).sin_cos();
-    let (sz, cz) = (-p.rot[2]).sin_cos();
+    placement_at(p.pos, p.rot, p.scale)
+}
+
+fn placement_at(pos: [f32; 3], rot: [f32; 3], scale: f32) -> Mat4 {
+    let (sx, cx) = (-rot[0]).sin_cos();
+    let (sy, cy) = (-rot[1]).sin_cos();
+    let (sz, cz) = (-rot[2]).sin_cos();
     let rx = glam::Mat3::from_cols(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, cx, sx), Vec3::new(0.0, -sx, cx));
     let ry = glam::Mat3::from_cols(Vec3::new(cy, 0.0, -sy), Vec3::new(0.0, 1.0, 0.0), Vec3::new(sy, 0.0, cy));
     let rz = glam::Mat3::from_cols(Vec3::new(cz, sz, 0.0), Vec3::new(-sz, cz, 0.0), Vec3::new(0.0, 0.0, 1.0));
-    let r = rx * ry * rz * p.scale;
-    Mat4::from_cols(r.x_axis.extend(0.0), r.y_axis.extend(0.0), r.z_axis.extend(0.0), Vec3::from(p.pos).extend(1.0))
+    let r = rx * ry * rz * scale;
+    Mat4::from_cols(r.x_axis.extend(0.0), r.y_axis.extend(0.0), r.z_axis.extend(0.0), Vec3::from(pos).extend(1.0))
 }
 
 /// Compiles the pair of actor skinning shaders once per [`Renderer`] and reuses it across
@@ -4051,6 +4225,76 @@ mod tests {
             blend_locals(&mut end, &start, step as f32 * BLEND / 10.);
             assert!((end[1].translation.x - end[0].translation.x - 1.).abs() < 1e-5);
         }
+    }
+
+    /// A crowd's poses made on the frame's helpers are, to the bit, those made one after
+    /// another by the steps the draw took before (2026-12-24), and take no memory there.
+    #[test]
+    fn poses_made_apart_are_the_ones_made_in_a_row() {
+        let names = ["Bip01", "Bip01 Pelvis", "Bip01 Spine", "Bip01 Neck1", "Bip01 Head", "Hat", "Bip01 R Hand", "Weapon"];
+        let parents = vec![None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(2), Some(6)];
+        let turn = |k: f32| Quat::from_euler(glam::EulerRot::XYZ, 0.13 * k, -0.07 * k, 0.21 * k).normalize();
+        let bind: Vec<Affine3A> = (0..8).map(|k| Affine3A::from_rotation_translation(turn(k as f32), Vec3::new(1.0, 0.5 * k as f32, 9.0))).collect();
+        let world = |sk: &SkelRt| compose(sk, &sk.bind_local);
+        let mut sk = SkelRt {
+            parents, bind_local: bind.clone(), orig_bind_local: bind, inv_bind_world: Vec::new(), weapon_bone: Some(7),
+            names: names.map(str::to_string).to_vec(), upper: vec![false, false, true, true, true, true, true, true], accum: Some(0),
+        };
+        sk.inv_bind_world = world(&sk).iter().map(|w| w.inverse()).collect();
+        let clip = |seed: f32, bones: Vec<usize>| AnimRt {
+            fps: 15.0,
+            frames: (0..9).map(|f| bones.iter().map(|&b| {
+                let q = turn(seed + b as f32 + 0.3 * f as f32);
+                Pose { t: [seed + f as f32, b as f32, 8.0 + 0.1 * f as f32], q: [q.w, q.x, q.y, q.z], s: 1.0 }
+            }).collect()).collect(),
+            bones,
+        };
+        let (walk, arms, idle) = (clip(0.4, (0..7).collect()), clip(1.7, vec![2, 3, 6, 7]), clip(2.9, vec![3, 4]));
+        let from = pose_locals(&sk, Some(&idle), 0.2, None);
+        let palettes: [&[usize]; 2] = [&[4, 2, 0, 7], &[5, 1, 3]];
+        let world_m = Mat4::from_translation(Vec3::new(50.0, -20.0, 3.0));
+        let dt = 1.0 / 30.0;
+        // Every mix of the layers, each at its own time.
+        let mixes: Vec<(f32, bool, bool, bool, bool, bool)> = (0..64u32).map(|n| (0.037 * n as f32, n & 1 != 0, n & 2 != 0, n & 4 != 0, n & 8 != 0, n & 16 != 0)).collect();
+        let in_a_row: Vec<(Vec<Affine3A>, Vec<Affine3A>, Vec<Vec<f32>>, bool, Option<Quat>)> = mixes.iter().map(|&(t, o, whole, l, b, h)| {
+            let mut local = pose_locals(&sk, Some(&walk), t, o.then_some((&arms, t * 1.3, whole)));
+            if l { layer_idle(&mut local, &idle, t, 0.6, sk.accum); }
+            let faded = b && !blend_locals(&mut local, &from, t * 0.2);
+            let mut world = compose(&sk, &local);
+            let mut kept = None;
+            if h {
+                let want = Affine3A::from_mat4(world_m.inverse()).transform_point3(Vec3::new(60.0, 90.0, 40.0));
+                let goal = look_rotation(&sk, &world, want).unwrap_or(Quat::IDENTITY);
+                let eased = Quat::from_rotation_z(0.2).slerp(goal, 1.0 - (-dt * 5.0f32).exp());
+                if eased.angle_between(Quat::IDENTITY) > 0.002 { turn_head(&sk, &mut world, eased); kept = Some(eased); }
+                nod_head(&sk, &mut world, [0.1, 0.05, -0.08]);
+            }
+            let pals = palettes.iter().map(|p| p.iter().flat_map(|&b| {
+                let m = Mat4::from(world[b] * sk.inv_bind_world[b]);
+                (0..3).flat_map(move |r| m.row(r).to_array())
+            }).collect()).collect();
+            (local, world, pals, faded, kept)
+        }).collect();
+        std::thread::spawn(|| crate::par::helper_main());
+        while crate::par::helpers() == 0 { std::thread::yield_now(); }
+        let mut jobs: Vec<PoseJob> = mixes.iter().enumerate().map(|(k, &(t, o, whole, l, b, h))| PoseJob {
+            k, sk: &sk, kept: None, anim: Some(&walk), base_t: t, over: o.then_some((&arms, t * 1.3, whole)), idle: l.then_some((&idle, t, 0.6)),
+            from: b.then_some((from.as_slice(), t * 0.2)), rag: None, world_m: &world_m,
+            head: h.then(|| Head { want: Some(Vec3::new(60.0, 90.0, 40.0)), now: Quat::from_rotation_z(0.2), nod: Some([0.1, 0.05, -0.08]) }),
+            dt, palettes: palettes.to_vec(), local: Vec::with_capacity(8), world: Vec::with_capacity(8),
+            pals: palettes.iter().map(|p| Vec::with_capacity(p.len() * 12)).collect(), faded: false, eased: None,
+        }).collect();
+        let rooms: Vec<_> = jobs.iter().map(|j| (j.local.as_ptr(), j.world.as_ptr(), j.pals[0].as_ptr())).collect();
+        crate::par::chunks_mut_with(&mut jobs, 1, |_, js| js.iter_mut().for_each(PoseJob::run), || {});
+        for ((j, want), room) in jobs.iter().zip(&in_a_row).zip(rooms) {
+            assert_eq!((&j.local, &j.world, &j.pals, j.faded, j.eased), (&want.0, &want.1, &want.2, want.3, want.4), "mix {}", j.k);
+            assert_eq!((j.local.as_ptr(), j.world.as_ptr(), j.pals[0].as_ptr()), room, "mix {} took more memory", j.k);
+        }
+        // Palettes alone, of a kept pose.
+        let (_, world, pals, ..) = &in_a_row[21];
+        let mut j = PoseJob { kept: Some(world), pals: vec![Vec::new(), Vec::new()], local: Vec::new(), world: Vec::new(), ..jobs.swap_remove(21) };
+        j.run();
+        assert!(j.local.is_empty() && j.world.is_empty() && j.pals == *pals);
     }
 
     #[test]

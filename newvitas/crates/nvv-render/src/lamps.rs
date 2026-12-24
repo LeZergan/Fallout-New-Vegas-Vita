@@ -76,6 +76,21 @@ pub const NONE: u8 = u8::MAX;
 /// How many lamps outdoors light the world at once, the nearest [design].
 pub const MOST_OUTDOORS: usize = 16;
 
+/// Over how far a lamp dims before it is out of the lit ones ([design]).
+const DIMS_OVER: f32 = 1200.0;
+
+/// The lamps outdoors that light the world now, of all with how far the eye is from what
+/// each reaches: the nearest [`MOST_OUTDOORS`], none beyond `far`. One about to be left out
+/// has dimmed to nothing by then: the pieces of wall and road under it flashed on and off
+/// as the player walked, 4,400 units ahead on the Strip.
+pub fn nearest(mut all: Vec<(f32, Lamp)>, far: f32) -> Vec<Lamp> {
+    all.retain(|(d, _)| *d < far);
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let edge = all.get(MOST_OUTDOORS).map_or(far, |l| l.0);
+    all.truncate(MOST_OUTDOORS);
+    all.into_iter().map(|(d, l)| Lamp { colour: l.colour * ((edge - d) / DIMS_OVER).clamp(0.0, 1.0), ..l }).collect()
+}
+
 /// Which of `lamps` (a bit each) reach the sphere `at`, `size`.
 pub(crate) fn reaching(lamps: &[Lamp], at: Vec3, size: f32) -> u32 {
     lamps.iter().take(MOST_OUTDOORS).enumerate().filter(|(_, l)| l.at.distance_squared(at) < (l.radius + size).powi(2)).fold(0, |m, (i, _)| m | 1 << i)
@@ -162,6 +177,27 @@ mod tests {
         let of = |x: f32, size: f32| strongest(&two, 3, Vec3::new(x, 0.0, 0.0), size);
         assert_eq!((of(40.0, 10.0), of(280.0, 10.0), of(150.0, 10.0)), (0, 1, NONE));
         assert_eq!((of(140.0, 100.0), of(160.0, 100.0)), (0, 1), "between them: the nearer one");
+    }
+
+    #[test]
+    fn a_lamp_dims_before_it_is_left_out() {
+        // A street of lamps 300 apart, walked along: no lamp's light jumps between two looks.
+        let seen = |eye: f32| -> HashMap<i32, f32> {
+            let all = (-40..40).map(|i| ((i as f32 * 300.0 - eye).abs() - 100.0, lamp(i as f32 * 300.0, 1.0))).collect();
+            let lit = nearest(all, 9000.0);
+            assert!(lit.len() <= MOST_OUTDOORS);
+            lit.into_iter().map(|l| (l.at.x as i32, l.colour.x)).collect()
+        };
+        let mut was = seen(0.0);
+        assert_eq!(was[&0], 1.0, "the near ones shine in full");
+        for step in 1..200 {
+            let now = seen(step as f32 * 10.0);
+            for x in was.keys().chain(now.keys()) {
+                let (a, b) = (was.get(x).copied().unwrap_or(0.0), now.get(x).copied().unwrap_or(0.0));
+                assert!((a - b).abs() < 0.02, "lamp {x}: {a} to {b}");
+            }
+            was = now;
+        }
     }
 
     #[test]

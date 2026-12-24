@@ -558,7 +558,32 @@ impl GameLayer {
     /// Whether reference `r` is a door.
     pub fn is_door(&self, r: u32) -> bool {
         let GameLayer::Running(g, ..) = self else { return false };
-        self.ref_base(r).and_then(|b| g.data.sig(FormId(b))).as_ref() == Some(b"DOOR")
+        self.base_or_placed(r).and_then(|b| g.data.sig(FormId(b))).as_ref() == Some(b"DOOR")
+    }
+
+    /// What `r` is of: a reference nothing has touched yet has no state in the simulation
+    /// (`ref_base` knows nothing of it), and is as it was placed.
+    fn base_or_placed(&self, r: u32) -> Option<u32> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        self.ref_base(r).or_else(|| g.world.placed.get(FormId(r)).map(|p| p.base.0))
+    }
+
+    /// Whether the player may use `r`, if it is a door [NVForever nvf-play activate.rs
+    /// `describe`; docs/spec-notes/cells-refs.md §2]: one without a name that leads nowhere
+    /// and has no prompt of its own is for scripts and other people alone (the Lucky 38's
+    /// outer door, opened by Victor's), one marked Inaccessible (header bit 8) shows it.
+    pub fn door_use(&self, r: u32) -> DoorUse {
+        let GameLayer::Running(g, ..) = self else { return DoorUse::Free };
+        if !self.is_door(r) {
+            return DoorUse::Free;
+        }
+        let placed = g.world.placed.get(FormId(r));
+        let base = self.base_or_placed(r).and_then(|b| g.world.forms.get(FormId(b)));
+        door_use(
+            placed.map_or(0, |p| p.flags),
+            base.and_then(|b| b.name.as_deref()),
+            placed.is_some_and(|p| p.teleport.is_some() || p.prompt.is_some()) || base.is_some_and(|b| b.prompt.is_some()),
+        )
     }
 
     /// An actor opens door `r`, unless it is locked. Whether it was closed.
@@ -1355,5 +1380,40 @@ mod open_tests {
         assert_eq!(opened(r, Some(*b"TACT"), &talk), Some(Open::Talk(r.0)));
         let body = serde_json::to_value(fnv_sim::world::Outcome::OpenedContainer { container: r }).unwrap();
         assert_eq!(opened(FormId(1), None, &body), Some(Open::Container(r.0)));
+    }
+}
+
+/// What a door is to the player ([`GameLayer::door_use`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoorUse {
+    Free,
+    /// Shown as such; CROSS does nothing.
+    Inaccessible,
+    /// Passed by.
+    None,
+}
+
+/// `offered`: it leads somewhere or has an Activation Prompt.
+fn door_use(flags: u32, name: Option<&str>, offered: bool) -> DoorUse {
+    if flags & fnv_sim::refs::INACCESSIBLE != 0 {
+        DoorUse::Inaccessible
+    } else if !offered && name.is_none_or(|n| n.trim().is_empty()) {
+        DoorUse::None
+    } else {
+        DoorUse::Free
+    }
+}
+
+#[cfg(test)]
+mod door_use_tests {
+    use super::{door_use, DoorUse};
+
+    #[test]
+    fn a_nameless_door_is_not_the_players_unless_it_leads_somewhere_or_has_a_prompt() {
+        assert_eq!(door_use(0, None, false), DoorUse::None);
+        assert_eq!(door_use(0, Some(" "), false), DoorUse::None);
+        assert_eq!(door_use(0, None, true), DoorUse::Free);
+        assert_eq!(door_use(0, Some("Door"), false), DoorUse::Free);
+        assert_eq!(door_use(0x100, Some("Door"), true), DoorUse::Inaccessible);
     }
 }

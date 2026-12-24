@@ -50,7 +50,7 @@ mod streaming_tests {
             }),
             area: None, pending: None, ready: None, nav: NavGraph::default(), away: None,
             route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(),
-            linked: BTreeSet::new(), arrivals: Default::default(), owed: 0.0, notes: Vec::new(), markers: Vec::new(), viewer: None, level_check: 0.0,
+            linked: BTreeSet::new(), arrivals: Default::default(), entered: false, turns: Default::default(), owed: 0.0, notes: Vec::new(), markers: Vec::new(), viewer: None, level_check: 0.0,
             ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default(),
         }
     }
@@ -354,6 +354,12 @@ pub struct GameAi {
     /// Those new here on a trip of the player's, still to be put where their package's walk
     /// ends, the nearest first ([`GameAi::place_arrivals`]).
     arrivals: std::collections::VecDeque<FormId>,
+    /// Those here whose turn to take up their package on the graph in use is still to come, the
+    /// nearest first; for those who were on the one before, where the game had them as the
+    /// graph changed ([`GameAi::step`]).
+    turns: std::collections::VecDeque<(FormId, Option<[f32; 3]>)>,
+    /// An area was taken up since the last step ([`GameAi::enter`]).
+    entered: bool,
     /// Seconds to the next look at who is where (process levels).
     level_check: f32,
     /// Seconds of walking owed for hours waited or slept.
@@ -450,7 +456,7 @@ impl GameAi {
             locks,
             disabled,
         };
-        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), arrivals: Default::default(), away: None, route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default() })
+        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), arrivals: Default::default(), entered: false, turns: Default::default(), away: None, route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default() })
     }
 
     /// The graph's doors as the game has them now: a lock a script or a pick changed or one
@@ -650,10 +656,7 @@ impl GameAi {
         let (NavRequest { area, route }, (nav, pieces, ms_nav)) = self.ready.take()?;
         let tris = nav.tris.len();
         self.nav = nav;
-        if !self.markers.is_empty() {
-            let facts = Markers::of(g, std::mem::take(&mut self.markers));
-            self.ai.set_furniture_facts(std::sync::Arc::new(facts));
-        }
+        self.furniture_facts(g);
         self.ai.graph_replaced();
         self.doors_in_line(g);
         self.area = Some(area);
@@ -684,23 +687,22 @@ impl GameAi {
         part(1);
         let mut added = 0;
         let mut new_ones = Vec::new();
+        let mut turns: Vec<(FormId, Option<[f32; 3]>)> = Vec::new();
         for &r in &here {
             let id = FormId(r);
-            if let Some(a) = self.ai.agents.get(&id) {
-                // The graph changed under it: on from where it stands. Its walk is written
-                // into the world first: `relocate` starts from the world's place, which the
-                // AI does not write every step (the NPCs jumped back a few steps at each new
-                // area, 2026-11-28).
-                let (feet, heading) = (a.walker.feet, a.walker.heading);
-                // In the place it walks in (the actors behind the area's doors walk too: all
-                // of them were put in the new area's cell, Easy Pete in the saloon at his
-                // porch's coordinates, device log 2026-11-30).
-                let cell = match a.walker.space {
-                    Space::Interior(c) => Some(FormId(c)),
-                    Space::World(w) => g.world.placed.world_cell_at(FormId(w), feet).or_else(|| g.world.peek(id).and_then(|s| s.cell)),
-                };
-                let _ = g.set_actor_place(id, cell, feet, heading);
-                self.ai.relocate(g, id);
+            if self.ai.agents.contains_key(&id) {
+                // The graph changed under it: its way is planned again in its turn
+                // ([`GameAi::plan_again`]); what it does, its seat too, it goes on with till
+                // then. One behind a door plans nothing until it is updated there: at once.
+                let a = self.ai.agents.get_mut(&id).expect("listed");
+                (a.walker.tri, a.walker.follower, a.walker.turning, a.walker.moving) = (fnv_nav::graph::NONE, None, false, false);
+                if self.ai.loaded().is_some_and(|l| l.holds(self.ai.agents[&id].walker.space, self.ai.agents[&id].walker.feet)) {
+                    self.write_walk(g, id);
+                    turns.push((id, g.world.peek(id).map(|s| s.pos)));
+                } else {
+                    self.write_walk(g, id);
+                    self.ai.relocate(g, id);
+                }
             } else if self.ai.add(g, id).is_ok() {
                 added += 1;
                 if self.cannot_walk.contains(&r) {
@@ -715,20 +717,27 @@ impl GameAi {
         if let Some((_, eye)) = self.viewer {
             let far = |id: &FormId| actors.iter().find(|a| a.0 == id.0).map_or(f32::INFINITY, |a| (0..3).map(|k| (a.1[k] - eye[k]).powi(2)).sum());
             new_ones.sort_by(|a, b| far(a).total_cmp(&far(b)));
+            turns.extend(new_ones.iter().map(|id| (*id, None)));
+            turns.sort_by(|a, b| far(&a.0).total_cmp(&far(&b.0)));
+        } else {
+            turns.extend(new_ones.iter().map(|id| (*id, None)));
         }
-        // Already where their package has them, on a trip of the player's: as many as this
-        // frame has time for, the others in the next ones ([`GameAi::place_arrivals`]).
+        // Already where their package has them, on a trip of the player's: from the next frame
+        // on, as many as each has time for ([`GameAi::place_arrivals`]). This one has the
+        // graph and the list of people to pay for (41 ms in one frame at Nipton, then the
+        // step on top of it: 81 ms on the Vita, 2026-12-24).
         self.arrivals = if arriving { new_ones.iter().copied().collect() } else { Default::default() };
-        let arrived = self.place_arrivals(g);
+        let arrived = self.arrivals.len();
+        self.entered = true;
         part(3);
-        // Their first packages and ways, one a frame.
-        self.ai.queue_first_steps(new_ones);
+        // Their packages and ways, one a frame ([`GameAi::step`]).
+        self.turns = turns.into();
         let _ = self.levels(g);
         self.level_check = 0.5;
         part(4);
         let split = parts.map(|p| format!("{:.1}", p as f32 / 1000.0)).join(" ");
         Some(format!(
-            "NPC AI: area {area:?}: {pieces} navmesh pieces ({} behind its doors, {} for travel), {tris} triangles, {} doors (assembled on a thread in {ms_nav:.0} ms); {} actors walk ({added} new, {arrived} already at their package's place, {} let go), in {:.0} ms on the main thread ({split}: graph, let go, taken on, placed, levels)",
+            "NPC AI: area {area:?}: {pieces} navmesh pieces ({} behind its doors, {} for travel), {tris} triangles, {} doors (assembled on a thread in {ms_nav:.0} ms); {} actors walk ({added} new, {arrived} to be put at their package's place, {} let go), in {:.0} ms on the main thread ({split}: graph, let go, taken on, placed, levels)",
             self.linked.len(),
             self.route.len(),
             self.nav.stats.doors,
@@ -736,6 +745,43 @@ impl GameAi {
             gone.len(),
             (crate::now_us() - t) as f32 / 1000.0
         ))
+    }
+
+    /// `id`, who walked on the graph before this one, takes up its package on this one from
+    /// where it stands; `was`: where the game had it as the graph changed. Put somewhere else
+    /// in the game since (a script's MoveTo), it goes on from there.
+    fn plan_again(&mut self, g: &mut fnv_game::Game<'static>, id: FormId, was: [f32; 3]) {
+        if !self.ai.agents.contains_key(&id) {
+            return;
+        }
+        if g.world.peek(id).is_some_and(|s| s.pos == was) {
+            self.write_walk(g, id);
+        }
+        self.ai.relocate(g, id);
+    }
+
+    /// `id`'s walk so far written into the world: `Ai::relocate` starts from the world's place,
+    /// which the AI does not write every step (the NPCs jumped back a few steps at each new
+    /// area, 2026-11-28).
+    fn write_walk(&self, g: &mut fnv_game::Game<'static>, id: FormId) {
+        let Some(a) = self.ai.agents.get(&id) else { return };
+        let (feet, heading) = (a.walker.feet, a.walker.heading);
+        // In the place it walks in (the actors behind the area's doors walk too: all of them
+        // were put in the new area's cell, Easy Pete in the saloon at his porch's coordinates,
+        // device log 2026-11-30).
+        let cell = match a.walker.space {
+            Space::Interior(c) => Some(FormId(c)),
+            Space::World(w) => g.world.placed.world_cell_at(FormId(w), feet).or_else(|| g.world.peek(id).and_then(|s| s.cell)),
+        };
+        let _ = g.set_actor_place(id, cell, feet, heading);
+    }
+
+    /// The markers of the furniture bases, worked out once from the cooked list.
+    fn furniture_facts(&mut self, g: &fnv_game::Game<'static>) {
+        if !self.markers.is_empty() {
+            let facts = Markers::of(g, std::mem::take(&mut self.markers));
+            self.ai.set_furniture_facts(std::sync::Arc::new(facts));
+        }
     }
 
     /// Puts those who wait for it where their package's walk ends, until [`ARRIVE_US`] of the
@@ -883,6 +929,14 @@ impl GameAi {
     /// Walks what is owed for at most `ms`; it ends when nobody is on the way (`Ai::
     /// pass_time`; NVForever residents.rs `pass_hours`). True once nothing is owed.
     pub fn pass_owed(&mut self, g: &mut fnv_game::Game<'static>, ms: u64) -> bool {
+        // Everyone has a way on this graph first.
+        if self.owed > 0.0 {
+            while let Some((id, kept)) = self.turns.pop_front() {
+                if let Some(was) = kept {
+                    self.plan_again(g, id, was);
+                }
+            }
+        }
         let until = crate::now_us() + ms * 1000;
         while self.owed > 0.0 && crate::now_us() < until {
             self.owed -= PASS_CHUNK;
@@ -915,7 +969,13 @@ impl GameAi {
 
     /// One update of the AI (its packages carried out, the walks taken a step).
     pub fn step(&mut self, g: &mut fnv_game::Game<'static>, dt: f32) -> Vec<String> {
+        // The frame before the first area is in has time for this.
+        self.furniture_facts(g);
         let Some(area) = self.area else { return Vec::new() };
+        // The people go on in the frame after the one that took up a new area.
+        if std::mem::take(&mut self.entered) {
+            return Vec::new();
+        }
         // Where the step's time goes (`World::npc_ai`, the frame's parts 3 on).
         let t = crate::now_us();
         self.plan_travel(g);
@@ -925,6 +985,17 @@ impl GameAi {
         // Let the worker finish before asking the AI to run a package outside the graph: those
         // whose way it is sit this step out.
         let mut out = Vec::new();
+        if self.wanted_route == self.route {
+            self.place_arrivals(g);
+            self.after_hour_jump(g);
+            // One a frame takes up its package on this graph, the others stand meanwhile. All
+            // those of an area that stayed did in one step, at each cell the player walked into
+            // and each door: 40 to 90 ms (the user's play, 2026-12-24).
+            if let Some((id, Some(was))) = self.turns.pop_front() {
+                self.plan_again(g, id, was);
+            }
+        }
+        out.extend(self.turns.iter().filter_map(|(id, _)| self.ai.agents.remove_entry(id)));
         if self.wanted_route != self.route {
             out.extend(self.waiting.iter().filter_map(|id| self.ai.agents.remove_entry(id)));
         } else {
@@ -942,7 +1013,6 @@ impl GameAi {
             AI_NPC_US[k].fetch_add(now.saturating_sub(t), std::sync::atomic::Ordering::Relaxed);
             t = now;
         };
-        self.place_arrivals(g);
         self.level_check -= dt;
         let mut lines = if self.level_check <= 0.0 {
             self.level_check = 0.5;
@@ -951,7 +1021,6 @@ impl GameAi {
             Vec::new()
         };
         self.doors_in_line(g);
-        self.after_hour_jump(g);
         // One talking, greeted or waiting to be talked to stands where it is (NVForever
         // residents.rs `held_by_talk`).
         let held = self.ai.agents.keys().copied().filter(|&id| {

@@ -9406,6 +9406,7 @@ impl World {
             n.seats = self.seats.iter().enumerate().filter(|(_, t)| t.1 == here && near(t.2)).map(|(i, _)| i).collect();
             n.terminals = self.terminals.iter().enumerate().filter(|(_, t)| t.1 == here && near(t.2)).map(|(i, _)| i).collect();
             n.at = feet;
+            n.reach_left = 0;
         }
         // The load doors by where their models stand: the Lucky 38's lies 1,000 units from
         // the point it is placed by.
@@ -9973,6 +9974,9 @@ impl World {
         }
         let Some(k) = self.activator.filter(|_| free && pressed & SCE_CTRL_CROSS != 0) else { return pressed };
         let (id, name) = (self.activators[k].0, self.activators[k].3.clone());
+        if self.game.door_use(id) != crate::gamelayer::DoorUse::Free {
+            return pressed & !SCE_CTRL_CROSS;
+        }
         match self.game.activate_ref(id) {
             Ok(r) if r.contains("\"locked\"") => {
                 // Locked without its key: the lock to pick (a door that opens in place).
@@ -10578,8 +10582,8 @@ impl World {
             .filter(|&i| i < a.placed.len())
             .filter(|&i| {
                 let (p, s) = (&a.placed[i], &a.states[i]);
-                p.place == here && !s.dead && talkers.contains(&p.form_id)
-                    && self.combat.may_greet(p.form_id, s.pos.z - self.body.pos.z, self.inside.is_some()) && !a.hidden.contains(&i) && (s.pos - eye).length() < PICK_REACH + 300.0
+                (s.pos - eye).length() < PICK_REACH + 300.0 && p.place == here && !s.dead && talkers.contains(&p.form_id)
+                    && self.combat.may_greet(p.form_id, s.pos.z - self.body.pos.z, self.inside.is_some()) && !a.hidden.contains(&i)
             })
             .filter_map(|i| {
                 let feet = a.states[i].pos;
@@ -14062,15 +14066,14 @@ impl World {
             Some(cell) => self.switched_lamps.get(&cell),
             None => self.outdoor_lamps.get(&self.world),
         };
-        let mut near: Vec<(f32, nvv_render::lamps::Lamp)> = here
+        let near: Vec<(f32, nvv_render::lamps::Lamp)> = here
             .into_iter()
             .flatten()
             .map(|o| (o.lamp.at.distance(eye) - o.lamp.radius, o))
             .filter(|(d, o)| *d < FAR && (if running { self.game.ref_shown(o.reference) } else { None }).unwrap_or(!o.disabled))
             .map(|(d, o)| (d, o.lamp))
             .collect();
-        near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        self.renderer.lamps = near.into_iter().take(nvv_render::lamps::MOST_OUTDOORS).map(|n| n.1).collect();
+        self.renderer.lamps = nvv_render::lamps::nearest(near, FAR);
     }
 
     /// One of the interface's sounds (`nvv_game::uisounds`), not placed; 0 is none.
@@ -18316,6 +18319,8 @@ impl World {
         let door_xato = door_id.filter(|_| door_lock.is_none()).and_then(|id| self.game.activation_prompt(id));
         let activator_door = self.activator.and_then(|k| self.activators.get(k)).map(|t| t.0).filter(|&r| self.game.is_door(r));
         let activator_lock = activator_door.and_then(|r| self.hover_owner_lock(r).1);
+        let shut_off = activator_door.or(door_id).is_some_and(|r| self.game.door_use(r) == crate::gamelayer::DoorUse::Inaccessible);
+        let (activator_lock, door_lock) = (activator_lock.filter(|_| !shut_off), door_lock.filter(|_| !shut_off));
         let activator_open = activator_door.is_some_and(|r| self.game.ref_open(r, false));
         let body_id = self.corpse.and_then(|i| Some(self.actors.as_ref()?.borrow().placed[i].form_id));
         let note = match (body_id.or(chest_id), door_id.or(activator_door)) {
@@ -18915,6 +18920,7 @@ impl World {
             let own = activator_xato.is_some() && !mine && activator_lock.is_none();
             let name = if own { String::new() } else { name };
             let verb = match activator_xato.filter(|_| !mine) {
+                None if shut_off => ui.own("Inaccessible"),
                 _ if activator_lock.is_some() => ui.string("sLocked").to_string(),
                 Some(p) => p,
                 None if activator_door.is_some() && activator_open => ui.own("Close"),
@@ -18927,6 +18933,7 @@ impl World {
         } else if let Some(name) = door_name {
             let own = door_xato.is_some();
             let verb = match door_lock {
+                None if shut_off && door_xato.is_none() => ui.own("Inaccessible"),
                 Some(_) => ui.string("sLocked").to_string(),
                 None => door_xato.unwrap_or_else(|| ui.string("sTargetTypeOpenDoor").to_string()),
             };
@@ -20334,20 +20341,44 @@ impl World {
         if near.is_none() && self.walking && self.talk.is_none() {
             // The box of the reference, else an upright one about where it was placed.
             let shape = |r: u32, at: Vec3, half: f32, tall: f32| self.game.ref_shape(r).unwrap_or_else(|| nvv_game::pick::Shape::upright(at, half, tall));
+            // The pick reaches 166 units, a thing's origin may lie 700 from its shape: all those
+            // within 700 were asked about every frame (4.6 ms with a casino's chairs and
+            // machines). Which of them have their shape anywhere near is looked at every
+            // `REACH_EVERY`, and after a step of the eye; those few are asked every frame.
+            if self.nearby.reach_left <= 0 || self.nearby.reach_at.distance_squared(eye) > REACH_STEP * REACH_STEP {
+                let near = |r: u32, at: Vec3, half: f32, tall: f32| {
+                    at.distance_squared(eye) < 700.0 * 700.0 && shape(r, at, half, tall).closest(eye).distance_squared(eye) < REACH_NEAR * REACH_NEAR
+                };
+                let n = &self.nearby;
+                let reach = [
+                    n.containers.iter().copied().filter(|&k| self.loot.containers.get(k).is_some_and(|c| near(c.id, c.pos, 30.0, 70.0))).collect(),
+                    n.terminals.iter().copied().filter(|&k| near(self.terminals[k].0, self.terminals[k].2, 25.0, 110.0)).collect(),
+                    // One that moves has its leaves where its clip has them: always asked.
+                    n.activators.iter().copied().filter(|&k| near(self.activators[k].0, self.activators[k].2, 35.0, 90.0) || self.objects.has(self.activators[k].0))
+                        .filter(|&k| self.game.door_use(self.activators[k].0) != crate::gamelayer::DoorUse::None).collect(),
+                    n.seats.iter().copied().filter(|&k| near(self.seats[k].0, self.seats[k].2, 30.0, 125.0)).collect(),
+                ];
+                self.nearby.reach = reach;
+                self.nearby.reach_at = eye;
+                self.nearby.reach_left = REACH_EVERY;
+            }
+            self.nearby.reach_left -= 1;
+            let shape = |r: u32, at: Vec3, half: f32, tall: f32| self.game.ref_shape(r).unwrap_or_else(|| nvv_game::pick::Shape::upright(at, half, tall));
             let close = |p: Vec3| p.distance_squared(eye) < 700.0 * 700.0;
-            for &k in &self.nearby.containers {
+            let [containers, terminals, activators, seats] = &self.nearby.reach;
+            for &k in containers {
                 if let Some(c) = self.loot.containers.get(k).filter(|c| c.place == here && close(c.pos) && self.loot.has(c.id) && (!running || self.game.ref_enabled(c.id))) {
                     things.push((Thing::Chest(k), shape(c.id, c.pos, 30.0, 70.0)));
                 }
             }
             if running {
-                for &k in &self.nearby.terminals {
+                for &k in terminals {
                     let t = &self.terminals[k];
                     if t.1 == here && close(t.2) && self.game.ref_enabled(t.0) {
                         things.push((Thing::Terminal(k), shape(t.0, t.2, 25.0, 110.0)));
                     }
                 }
-                for &k in &self.nearby.activators {
+                for &k in activators {
                     let t = &self.activators[k];
                     if t.1 == here && close(t.2) && self.game.ref_enabled(t.0) {
                         if self.objects.has(t.0) {
@@ -20362,7 +20393,7 @@ impl World {
                     }
                 }
                 if self.seated.is_none() {
-                    for &k in &self.nearby.seats {
+                    for &k in seats {
                         let t = &self.seats[k];
                         if t.1 == here && close(t.2) && self.game.ref_enabled(t.0) && !self.npc_seats.values().any(|n| n.k == k) && !self.game.seat_taken(t.0) {
                             things.push((Thing::Seat(k), shape(t.0, t.2, 30.0, 125.0).seat()));
@@ -22048,7 +22079,7 @@ impl World {
             }
             self.door = near;
         }
-        if let (true, Some(i)) = (open, near) {
+        if let (true, Some(i)) = (open, near.filter(|&i| self.game.door_use(data.doors[i].form_id) == crate::gamelayer::DoorUse::Free)) {
             let d = data.doors[i].clone();
             if self.game.running() {
                 // The game uses the door: its script runs (GSDocMitchellDoorScript notes the
@@ -23255,6 +23286,13 @@ struct Shadowed {
     ground: std::rc::Rc<Vec<[Vec3; 3]>>,
 }
 
+/// How often (frames) the things about in reach are chosen anew, how far the eye may go
+/// before they are at once, and how near a shape is to be one: the pick's 166 units
+/// (`nvv_game::pick`: its reach and its sphere), that step, and room for what moves meanwhile.
+const REACH_EVERY: i32 = 8;
+const REACH_STEP: f32 = 50.0;
+const REACH_NEAR: f32 = nvv_game::pick::PICK_REACH + nvv_game::pick::PICK_RADIUS + REACH_STEP + 84.0;
+
 /// What lies near the player (`World::refresh_nearby`): indices into the actors, the
 /// loot's containers, the activators, the seats and the terminals.
 #[derive(Default)]
@@ -23267,6 +23305,11 @@ struct Nearby {
     activators: Vec<usize>,
     seats: Vec<usize>,
     terminals: Vec<usize>,
+    /// Of the containers, terminals, activators and seats those about in reach of the hand,
+    /// where the eye was when they were chosen, and the frames they hold for.
+    reach: [Vec<usize>; 4],
+    reach_at: Vec3,
+    reach_left: i32,
     /// The doors to other places, with the box each is picked by.
     doors: Vec<(usize, nvv_game::pick::Shape)>,
     doors_running: bool,
