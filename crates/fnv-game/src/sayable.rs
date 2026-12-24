@@ -65,14 +65,13 @@ pub(crate) struct Kept {
     by_speaker: HashMap<(FormId, Option<FormId>, Option<FormId>), Arc<Sayable>>,
     lines: usize,
     by_topic: HashMap<FormId, Arc<TopicLines>>,
+    nothing: Arc<Sayable>,
 }
-
-/// A topic of at least so many lines is kept in the order it is tried ([`TopicLines`]).
-const LONG_TOPIC: usize = 200;
 
 /// All the lines of a topic, and for each the one base form its conditions let say it
 /// (0: not one alone). Greeting somebody for the first time asked each of the thousands of
-/// GREETING's lines who it is for, 50 ms of a PlayStation Vita's frame.
+/// GREETING's lines who it is for, 50 ms of a PlayStation Vita's frame; the first list of
+/// choices asked it of all 2281 top-level topics, 66 ms.
 #[derive(Debug)]
 struct TopicLines {
     all: Sayable,
@@ -88,13 +87,17 @@ impl Game<'_> {
             return Arc::new(Sayable::of(&self.dialogue_view(), self.data.lines_tried(topic)));
         }
         let base = crate::functions::base_of(self, speaker);
+        let kept = self.topic_lines(topic);
+        // Every line another's: most topics are one person's.
+        if kept.only.iter().all(|&one| one.0 != 0 && Some(one) != base && one != speaker) {
+            return Arc::clone(&self.sayable_kept.nothing);
+        }
         let voice = self.voice_type_of(speaker);
         let key = (topic, base, voice);
         let edited = |g: &Self, s: &Sayable| s.lists.iter().any(|l| g.list_edits.contains_key(l) || g.form_lists.contains_key(l));
         if let Some(s) = self.sayable_kept.by_speaker.get(&key).filter(|s| !edited(self, s)) {
             return Arc::clone(s);
         }
-        let kept = self.topic_lines(topic);
         let (all, only) = (&kept.all, &kept.only);
         let mut out = Sayable::default();
         let mut quests: HashMap<FormId, (bool, bool)> = HashMap::new();
@@ -137,25 +140,26 @@ impl Game<'_> {
         out
     }
 
-    /// Makes the [`TopicLines`] of the long topics ahead of the first who speaks (while a
+    /// Makes the [`TopicLines`] of every topic ahead of the first who speaks (while a
     /// game loads), and says how many.
     pub fn prepare_lines(&mut self) -> usize {
         if !self.dialogue_edits.is_empty() {
             return 0;
         }
-        let mut long: Vec<FormId> = self.data.topics.iter().filter(|(_, l)| l.len() >= LONG_TOPIC).map(|(t, _)| *t).collect();
-        long.sort_unstable();
-        for &t in &long {
+        let data = self.data;
+        for &t in data.topics.keys().chain(data.shared_lines.keys()) {
             self.topic_lines(t);
         }
-        long.len()
+        self.sayable_kept.by_topic.len()
     }
 
     fn topic_lines(&mut self, topic: FormId) -> Arc<TopicLines> {
         if let Some(t) = self.sayable_kept.by_topic.get(&topic) {
             return Arc::clone(t);
         }
-        let all = Sayable::of(&self.dialogue_view(), self.data.lines_tried(topic));
+        let mut all = Sayable::of(&self.dialogue_view(), self.data.lines_tried(topic));
+        all.lines.shrink_to_fit();
+        all.ends.shrink_to_fit();
         let mut quests: HashMap<FormId, (FormId, bool)> = HashMap::new();
         let only = all.lines.iter().map(|line| {
             let Some(def) = self.data.infos.get(line) else { return FormId(0) };
@@ -168,9 +172,7 @@ impl Game<'_> {
             if one.0 != 0 || draws { one } else { self.only_speaker(&def.conditions) }
         }).collect();
         let t = Arc::new(TopicLines { all, only });
-        if t.all.lines.len() >= LONG_TOPIC {
-            self.sayable_kept.by_topic.insert(topic, Arc::clone(&t));
-        }
+        self.sayable_kept.by_topic.insert(topic, Arc::clone(&t));
         t
     }
 
