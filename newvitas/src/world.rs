@@ -802,6 +802,9 @@ pub struct World {
     /// A weapon asked for, its files being read on a worker: its id, the worker's answer
     /// (files read, microseconds), when it was asked.
     pending_equip: Option<(u32, std::sync::mpsc::Receiver<(usize, u64)>, u64)>,
+    /// The second step of a change: its rigs' files being unpacked on workers, and those that came.
+    equip_unpacks: Option<std::sync::mpsc::Receiver<EquipFiles>>,
+    equip_files: EquipFiles,
     /// A save's mines and shots that wait for the combat rules to be read.
     shots_waiting: Vec<nvv_game::save::ShotSave>,
     /// A thrown explosive lit in the hand: seconds its fuse has burnt; then what it had
@@ -1414,6 +1417,20 @@ impl World {
         }
         Some(line)
     }
+}
+
+/// A weapon's files for the player's rigs, read and unpacked.
+type EquipFiles = HashMap<nvv_render::actors::FileJob, nvv_render::actors::FileRead>;
+
+/// Each file both rigs ask for, once.
+fn unique_jobs(fp: &[nvv_render::actors::FileJob], tp: &[nvv_render::actors::FileJob]) -> Vec<nvv_render::actors::FileJob> {
+    let mut out: Vec<nvv_render::actors::FileJob> = Vec::new();
+    for j in fp.iter().chain(tp) {
+        if !out.contains(j) {
+            out.push(j.clone());
+        }
+    }
+    out
 }
 
 fn renderer() -> Option<Renderer> {
@@ -2269,6 +2286,8 @@ pub fn load() -> Option<World> {
         cine: false,
         vats_cam: None,
         pending_equip: None,
+        equip_unpacks: None,
+        equip_files: Default::default(),
         shots_waiting: Vec::new(),
         cook: None,
         throw_cooked: None,
@@ -20434,6 +20453,7 @@ impl World {
         });
         crate::info!("Weapon: {} asked for; its files are read on a worker, the held one stays meanwhile", def.name);
         self.pending_equip = Some((id, rx, crate::now_us()));
+        self.equip_unpacks = None;
     }
 
     /// A weapon asked for whose files are read: in hand now.
@@ -20457,15 +20477,49 @@ impl World {
             }
         }
         let Some((id, rx, since)) = self.pending_equip.take() else { return };
+        if let Some(unpacks) = self.equip_unpacks.take() {
+            match unpacks.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.equip_unpacks = Some(unpacks);
+                    self.pending_equip = Some((id, rx, since));
+                }
+                files => {
+                    self.equip_files = files.unwrap_or_default();
+                    self.equip_now(id);
+                    self.equip_files = Default::default();
+                    nvv_cooked::texpak::clear_prefetched();
+                }
+            }
+            return;
+        }
         match rx.try_recv() {
             Ok((files, read_us)) => {
                 crate::info!("Weapon: {files} files read ahead in {:.0} ms (asked {:.0} ms ago)", read_us as f32 / 1000.0, (crate::now_us() - since) as f32 / 1000.0);
-                self.equip_now(id);
-                nvv_cooked::texpak::clear_prefetched();
+                // In memory, but unpacking them for both rigs held the frame 638 ms (device
+                // 2026-12-24): on workers too, the held weapon staying until they are done.
+                let jobs = nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), id).map(|mut def| {
+                    def.fit(self.game.weapon_mods_on(id));
+                    let (fp, tp) = self.equip_jobs(&def);
+                    unique_jobs(&fp, &tp)
+                });
+                let (tx, unpacks) = std::sync::mpsc::channel();
+                rayon::spawn(move || {
+                    use rayon::prelude::*;
+                    let _ = tx.send(jobs.unwrap_or_default().into_par_iter().map(|j| { let f = j.read(); (j, f) }).collect());
+                });
+                self.equip_unpacks = Some(unpacks);
+                self.pending_equip = Some((id, rx, since));
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => self.pending_equip = Some((id, rx, since)),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.equip_now(id),
         }
+    }
+
+    /// The files both rigs lack for weapon `def`: the first-person hands', the body's.
+    fn equip_jobs(&self, def: &nvv_game::weapon::WeaponDef) -> (Vec<nvv_render::actors::FileJob>, Vec<nvv_render::actors::FileJob>) {
+        let fp = self.hands.as_ref().map(|h| h.weapon_jobs(def.in_view(0).as_deref(), &def.clips)).unwrap_or_default();
+        let tp = self.player_body.as_ref().map(|b| b.weapon_jobs(def.model.as_deref(), &def.clips)).unwrap_or_default();
+        (fp, tp)
     }
 
     fn equip_now(&mut self, id: u32) {
@@ -20538,18 +20592,15 @@ impl World {
         // once on workers, each file once, then handed to the rigs: read one rig after the
         // other here, the swap held the frame 628 ms + 761 ms on the Vita.
         let t_read = crate::now_us();
-        let fp_jobs = self.hands.as_ref().map(|h| h.weapon_jobs(view.as_deref(), &g.def.clips)).unwrap_or_default();
-        let tp_jobs = self.player_body.as_ref().map(|b| b.weapon_jobs(model.as_deref(), &g.def.clips)).unwrap_or_default();
-        let mut unique: Vec<nvv_render::actors::FileJob> = Vec::new();
-        for j in fp_jobs.iter().chain(&tp_jobs) {
-            if !unique.contains(j) {
-                unique.push(j.clone());
-            }
-        }
-        let mut read: HashMap<nvv_render::actors::FileJob, nvv_render::actors::FileRead> = {
+        let (fp_jobs, tp_jobs) = self.equip_jobs(&g.def);
+        // Those unpacked ahead (`equip_frame`), the rest here.
+        let mut read = std::mem::take(&mut self.equip_files);
+        let mut unique = unique_jobs(&fp_jobs, &tp_jobs);
+        unique.retain(|j| !read.contains_key(j));
+        if !unique.is_empty() {
             use rayon::prelude::*;
-            unique.par_iter().map(|j| (j.clone(), j.read())).collect()
-        };
+            read.par_extend(unique.par_iter().map(|j| (j.clone(), j.read())));
+        }
         // A file both rigs read (the weapon's model) is copied for the first.
         let fp_files: Vec<_> = fp_jobs.into_iter().filter_map(|j| {
             let f = if tp_jobs.contains(&j) { read.get(&j)?.clone() } else { read.remove(&j)? };
@@ -20570,7 +20621,7 @@ impl World {
             b.set_weapon(&mut self.renderer, model.as_deref(), &g.def.clips);
         }
         let t_body = crate::now_us() - t_body;
-        crate::info!("Weapon: swap took model {:.0} ms, files read {:.0} ms ({} files on workers), first-person {:.0} ms, third-person {:.0} ms", t_model as f32 / 1000.0, t_read as f32 / 1000.0, unique.len(), t_hands as f32 / 1000.0, t_body as f32 / 1000.0);
+        crate::info!("Weapon: swap took model {:.0} ms, files read {:.0} ms ({} files not unpacked ahead), first-person {:.0} ms, third-person {:.0} ms", t_model as f32 / 1000.0, t_read as f32 / 1000.0, unique.len(), t_hands as f32 / 1000.0, t_body as f32 / 1000.0);
         let files: Vec<String> = g.def.sounds.values().flatten().cloned().collect();
         self.sound.preload_async(&files);
         // Its impacts' pictures now: the first shot read one in its frame, 233 ms (device
