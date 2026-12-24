@@ -47,6 +47,16 @@ pub const CALM_TIME: f32 = 0.75;
 pub const CALM_WINDOW: f32 = 0.25;
 /// The motion damped out over this long before a ragdoll is frozen, seconds [design].
 pub const SETTLE: f32 = 0.45;
+/// A body is down when its weight as a whole moves slower than this over a window, game
+/// units a second (a fall from standing passes it in its first window), and off again past
+/// twice it (sliding or rolling down a slope) [design].
+pub const LANDED_SPEED: f32 = 40.0;
+/// Once it is down its limbs are damped more and more over this long, then it settles: a
+/// creature's small bodies on many joints never come to rest by themselves (geckos twitched
+/// for seconds after death: the user, 2026-12-24) [design].
+pub const LANDED_TIME: f32 = 1.0;
+/// The damping added by then, per second [design].
+const LANDED_DAMPING: f32 = 10.0;
 /// The share of the shot's shove the bodies it did not strike get [design].
 pub const SHOVE_REST: f32 = 0.25;
 const STEP: f32 = 1.0 / 60.0;
@@ -337,6 +347,8 @@ struct Active {
     window: f32,
     calm: f32,
     settling: Option<f32>,
+    /// Its age when it was down ([`LANDED_SPEED`]).
+    landed: Option<f32>,
     /// The bodies' own damping, to settle from.
     damping: Vec<(f32, f32)>,
 }
@@ -589,7 +601,7 @@ impl RagdollWorld {
         }
         let n = handles.len();
         let marks = handles.iter().map(|(_, h, _)| self.body_at(*h)).collect();
-        self.active.insert(id, Active { slot, bodies: handles, age: 0.0, marks, window: 0.0, calm: 0.0, settling: None, damping });
+        self.active.insert(id, Active { slot, bodies: handles, age: 0.0, marks, window: 0.0, calm: 0.0, settling: None, landed: None, damping });
         n
     }
 
@@ -640,6 +652,7 @@ impl RagdollWorld {
             // The bones' net motion over the window just ended.
             let mut calm_now = None;
             let mut quiet = false;
+            let mut whole = None;
             if window >= CALM_WINDOW {
                 let now: Vec<(Vec3, Quat)> = a.bodies.iter().map(|(_, h, _)| self.body_at(*h)).collect();
                 let (mut fast, mut spin) = (0.0f32, 0.0f32);
@@ -647,6 +660,12 @@ impl RagdollWorld {
                     fast = fast.max((p.0 - q.0).length() / window);
                     spin = spin.max(p.1.angle_between(q.1) / window);
                 }
+                let mut moved = (Vec3::ZERO, 0.0f32);
+                for ((_, h, _), (p, q)) in a.bodies.iter().zip(now.iter().zip(&a.marks)) {
+                    let mass = self.w.bodies.get(*h).map_or(0.0, |b| b.mass());
+                    moved = (moved.0 + (p.0 - q.0) * mass, moved.1 + mass);
+                }
+                whole = Some(moved.0.length() / moved.1.max(1e-3) / window);
                 calm_now = Some((fast < CALM_SPEED && spin < CALM_SPIN, now));
                 quiet = fast < CALM_SPEED * 0.25 && spin < CALM_SPIN * 0.25;
             }
@@ -659,26 +678,33 @@ impl RagdollWorld {
                 a.marks = now;
                 a.window = 0.0;
             }
-            // Calm long enough (or nearly still), or old: the motion dies out, then it is
+            if let Some(speed) = whole {
+                if held || speed > 2.0 * LANDED_SPEED {
+                    a.landed = None;
+                } else if a.landed.is_none() && speed < LANDED_SPEED && a.age > 2.0 * CALM_WINDOW {
+                    a.landed = Some(a.age);
+                }
+            }
+            let down = a.landed.map_or(0.0, |t| ((a.age - t) / LANDED_TIME).clamp(0.0, 1.0));
+            // Calm long enough (or nearly still), down for a while, or old: the motion dies out, then it is
             // frozen.
-            if a.settling.is_none() && ((a.calm >= CALM_TIME && a.age > 1.0) || a.age > MAX_SECONDS - SETTLE) {
+            if a.settling.is_none() && ((a.calm >= CALM_TIME && a.age > 1.0) || down >= 1.0 || a.age > MAX_SECONDS - SETTLE) {
                 if quiet && a.calm >= CALM_TIME {
                     done.push(id);
                     continue;
                 }
                 a.settling = Some(a.age);
             }
-            if let Some(t0) = a.settling {
-                let k = ((a.age - t0) / SETTLE).clamp(0.0, 1.0);
-                if k >= 1.0 {
-                    done.push(id);
-                    continue;
-                }
-                for (&(_, h, _), &(lin, ang)) in a.bodies.iter().zip(&a.damping) {
-                    if let Some(b) = self.w.bodies.get_mut(h) {
-                        b.set_linear_damping(lin + 12.0 * k);
-                        b.set_angular_damping(ang + 12.0 * k);
-                    }
+            let k = a.settling.map_or(0.0, |t0| ((a.age - t0) / SETTLE).clamp(0.0, 1.0));
+            if k >= 1.0 {
+                done.push(id);
+                continue;
+            }
+            let more = (12.0 * k).max(LANDED_DAMPING * down);
+            for (&(_, h, _), &(lin, ang)) in a.bodies.iter().zip(&a.damping) {
+                if let Some(b) = self.w.bodies.get_mut(h) {
+                    b.set_linear_damping(lin + more);
+                    b.set_angular_damping(ang + more);
                 }
             }
         }
@@ -716,6 +742,7 @@ impl RagdollWorld {
         a.age = a.age.min(1.0);
         a.calm = 0.0;
         a.settling = None;
+        a.landed = None;
         let bodies: Vec<(RigidBodyHandle, (f32, f32))> = a.bodies.iter().zip(&a.damping).map(|((_, h, _), d)| (*h, *d)).collect();
         for (h, (lin, ang)) in bodies {
             if let Some(b) = self.w.bodies.get_mut(h) {
@@ -1114,6 +1141,26 @@ joint 1 0 0 0 0 30 0 0 ball\n";
         assert!(drop_ref > 200.0, "fell {drop_ref}");
         // Was: 3 ticks a job, a third of the time.
         assert!(age > 0.9);
+    }
+
+    #[test]
+    fn a_body_that_is_down_lies_still_soon() {
+        let d = RagdollDef::parse(TWO);
+        let g = 500.0;
+        let ground = [[Vec3::new(-g, -g, 0.0), Vec3::new(g, -g, 0.0), Vec3::new(g, g, 0.0)], [Vec3::new(-g, -g, 0.0), Vec3::new(g, g, 0.0), Vec3::new(-g, g, 0.0)]];
+        for dispatch in [1.0 / 30.0, 0.12, 0.15] {
+            let mut w = RagdollWorld::new();
+            w.spawn(7, &d, &[Mat4::from_translation(Vec3::Z * 60.0), Mat4::from_translation(Vec3::new(30.0, 0.0, 60.0))], Vec3::ZERO, &ground);
+            let mut t = 0.0;
+            while w.is_active(7) {
+                // Never at rest by itself: a limb kept twitching.
+                let h = w.active[&7].bodies[1].1;
+                w.w.bodies.get_mut(h).unwrap().set_angvel(Vector::new(0.0, 0.0, 6.0), true);
+                w.update(dispatch);
+                t += dispatch;
+                assert!(t < 3.5, "still moving after {t} s at {dispatch} s a job");
+            }
+        }
     }
 
     #[test]

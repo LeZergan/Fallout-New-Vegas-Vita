@@ -934,13 +934,11 @@ impl PipBoy {
         }
     }
 
-    /// The active quest's place in the Quests list: the one chosen while it runs, else the
-    /// first running one.
+    /// The active quest's place in the Quests list, while it runs.
     pub fn active_index(&self) -> Option<usize> {
         self.active_quest
             .as_deref()
             .and_then(|a| self.quests.iter().position(|q| !q.2 && q.0 == a))
-            .or_else(|| self.quests.iter().position(|q| !q.2))
     }
 
     /// The S.P.E.C.I.A.L., skill or perk the STATS lists have selected, as the record kind

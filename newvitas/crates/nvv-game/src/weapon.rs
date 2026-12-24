@@ -373,6 +373,8 @@ pub enum GunEvent {
     Jammed,
     /// Reload sound `n` (1-based) is due.
     ReloadSound(usize),
+    /// The shot's clip passes its sound `n` (1-based): the bolt, lever or pump being worked.
+    ActionSound(usize),
     ReloadDone,
 }
 
@@ -599,6 +601,15 @@ impl Gun {
         }
     }
 
+    /// Which of a clip's sounds (`key`: their times, comma separated) are due from `from` up
+    /// to `to` seconds of it, 1-based.
+    fn clip_sounds(&self, key: &str, from: f32, to: f32) -> Vec<usize> {
+        let Some(times) = self.def.clips.get(key) else { return Vec::new() };
+        times.split(',').enumerate()
+            .filter(|(_, t)| t.trim().parse::<f32>().is_ok_and(|t| (from..to).contains(&t)))
+            .map(|(k, _)| k + 1).collect()
+    }
+
     /// Whether the last shot's clip has played to its end.
     fn attack_clip_done(&self) -> bool {
         match (self.since_shot, self.attack_clip) {
@@ -781,7 +792,16 @@ impl Gun {
             Draw::Unequipping(t) => Draw::Unequipping(t + draw_dt),
             d => d,
         };
-        self.since_shot = self.since_shot.map(|t| t + dt);
+        if let Some(t) = self.since_shot {
+            // By the clip's clock, as [`Self::hands`] shows it. Not once a reload took the arms.
+            let speed = self.attack_clip_speed() * self.effective_attack_rate();
+            if self.reloading.is_none() && self.draw == Draw::Out {
+                for n in self.clip_sounds("fp_attack_sounds", t * speed, (t + dt) * speed) {
+                    ev.push(GunEvent::ActionSound(n));
+                }
+            }
+            self.since_shot = Some(t + dt);
+        }
         let moving = (speed / 400.0).clamp(0.0, 1.0);
         self.sway_amount += (moving - self.sway_amount) * (dt * 6.0).min(1.0);
         self.sway += dt * (4.0 + 6.0 * moving);
@@ -793,11 +813,17 @@ impl Gun {
                     let before = *elapsed;
                     *elapsed += dt;
                     let after = *elapsed;
-                    for (k, at) in RELOAD_SOUND_AT.iter().enumerate() {
+                    // The clip's own keys; a manifest cooked before they were known: spaced over it.
+                    if let Some(len) = self.reload_clip.filter(|_| self.def.clips.contains_key("fp_reload_sounds")) {
+                        let k = len / total.max(0.01);
+                        for n in self.clip_sounds("fp_reload_sounds", before * k, after * k) {
+                            ev.push(GunEvent::ReloadSound(n));
+                        }
+                    } else { for (k, at) in RELOAD_SOUND_AT.iter().enumerate() {
                         if before < at * *total && after >= at * *total && self.def.sounds.contains_key(&format!("reload{}", k + 1)) {
                             ev.push(GunEvent::ReloadSound(k + 1));
                         }
-                    }
+                    } }
                     if after >= *total {
                         ev.push(GunEvent::ReloadDone);
                     } else {
@@ -1407,5 +1433,36 @@ mod tests {
         // The barrel points ahead.
         let b = m.transform_vector3(Vec3::X);
         assert!(b.y > 0.9, "{b}");
+    }
+
+    /// A bolt action's bolt sounds as the shot's clip passes its key, by the clip's clock, and
+    /// the reload's sounds at their keys, each once.
+    #[test]
+    fn clip_sounds_are_due_at_their_keys() {
+        let def = WeaponDef::parse("clip 5\ndelay 1.0\nsound attack1 a.wav\nsound reload1 b.wav\nfp_attack_sounds 0.600\nfp_reload_sounds 0.500,1.000\n");
+        let mut g = Gun::new(def);
+        g.ready_for_vats();
+        g.attack_clip = Some(1.333);
+        g.reload_clip = Some(2.0);
+        g.clip_speed = 2.0;
+        let dt = 1.0 / 30.0;
+        assert_eq!(g.update(true, false, true, 0.0, dt).iter().filter(|e| matches!(e, GunEvent::Shot)).count(), 1);
+        let mut at = Vec::new();
+        for f in 1..=40 {
+            for e in g.update(false, false, true, 0.0, dt) {
+                if let GunEvent::ActionSound(n) = e { at.push((n, f as f32 * dt)); }
+            }
+        }
+        assert_eq!(at.len(), 1);
+        assert!((at[0].1 - 0.3).abs() < 0.07, "{at:?}");
+        g.reload_rate = 2.0;
+        let mut due = Vec::new();
+        for f in 0..60 {
+            for e in g.update(false, f == 0, true, 0.0, dt) {
+                if let GunEvent::ReloadSound(n) = e { due.push((n, f as f32 * dt)); }
+            }
+        }
+        assert_eq!(due.iter().map(|d| d.0).collect::<Vec<_>>(), [1, 2]);
+        assert!((due[0].1 - 0.25).abs() < 0.07 && (due[1].1 - 0.5).abs() < 0.07, "{due:?}");
     }
 }

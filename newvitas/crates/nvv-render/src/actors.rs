@@ -1542,10 +1542,12 @@ impl ActorSet {
     pub(crate) fn weapon_motion_files(model: Option<&str>, clips: &HashMap<String, String>, view: &str) -> (Vec<String>, Vec<String>) {
         let Some(model) = model else { return (Vec::new(), Vec::new()) };
         let Some(rig_file) = clips.get(&format!("fp_rig_{model}")) else { return (Vec::new(), Vec::new()) };
-        let parts: Vec<String> = ["reload", "reloadstart"]
+        let mut parts: Vec<String> = nvv_cooked::actors::WEAPON_MOTIONS
             .iter()
             .filter_map(|action| clips.get(&format!("{view}_parts_{model}_{}", clips.get(&format!("{view}_{action}"))?)).cloned())
             .collect();
+        parts.sort_unstable();
+        parts.dedup();
         (if parts.is_empty() { Vec::new() } else { vec![rig_file.clone()] }, parts)
     }
 
@@ -1570,7 +1572,7 @@ impl ActorSet {
         }
         let Some(model) = model else { return };
         let Some(rig_file) = clips.get(&format!("fp_rig_{model}")) else { return };
-        for action in ["reload", "reloadstart"] {
+        for action in nvv_cooked::actors::WEAPON_MOTIONS {
             let Some(clip) = clips.get(&format!("{view}_{action}")) else { continue };
             let Some(file) = clips.get(&format!("{view}_parts_{model}_{clip}")) else { continue };
             let Some(anim) = self.anim(file) else { continue };

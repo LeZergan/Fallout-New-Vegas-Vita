@@ -26,6 +26,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const STEP: f32 = 1.0 / 60.0;
+/// No further step begins in a frame that spent this long stepping, milliseconds: the things
+/// fall a little slower for that frame. Late frames owed more steps, which made them later
+/// still: cans kicked down a hill held frames of 60 to 97 ms (device, 2026-12-24) [design].
+const STEP_BUDGET_MS: f32 = 7.0;
 /// Normal step budget. One extra tick is allowed for a missed 30 Hz frame.
 pub const MAX_STEPS: usize = 3;
 /// Objects moving at once; the slowest one not held comes to rest where it is to make room.
@@ -455,6 +459,10 @@ impl LooseWorld {
         if tris.is_empty() {
             return;
         }
+        // Two centres near one another gather the same triangles: each once, or everything
+        // lying on them is held up twice over, at twice the work.
+        let mut met = std::collections::HashSet::with_capacity(tris.len());
+        let tris: Vec<[Vec3; 3]> = tris.iter().filter(|t| met.insert(t.map(|p| p.to_array().map(f32::to_bits)))).copied().collect();
         let verts: Vec<Vector> = tris.iter().flat_map(|t| t.iter().map(|p| v(*p))).collect();
         let idx: Vec<[u32; 3]> = (0..tris.len() as u32).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
         if let Ok(mesh) = SharedShape::trimesh(verts, idx) {
@@ -644,8 +652,13 @@ impl LooseWorld {
         self.acc = (self.acc + dt).min(STEP * limit as f32);
         // The time simulated (a long frame counts as its steps only).
         let mut stepped = 0.0;
+        let begun = std::time::Instant::now();
         for _ in 0..limit {
             if self.acc + 1e-7 < STEP { break; }
+            if stepped > 0.0 && begun.elapsed().as_secs_f32() * 1000.0 >= STEP_BUDGET_MS {
+                self.acc = 0.0;
+                break;
+            }
             self.acc = (self.acc - STEP).max(0.0);
             stepped += STEP;
             self.drive();
@@ -771,6 +784,16 @@ mod tests {
         let (a, b) = (w.pose(1).unwrap().w_axis.x, w.pose(2).unwrap().w_axis.x);
         assert!(a < b, "the first stays behind the second: {a} {b}");
         assert!(b > 60.0, "the second was pushed on: {b}");
+    }
+
+    #[test]
+    fn ground_gathered_twice_is_there_once() {
+        let mut w = LooseWorld::new();
+        let twice: Vec<[Vec3; 3]> = floor().into_iter().chain(floor()).collect();
+        w.set_ground_around(&twice, vec![Vec3::ZERO, Vec3::X * 210.0]);
+        let g = w.ground.as_ref().unwrap().0;
+        let mesh = w.w.colliders.get(g).unwrap().shape().as_trimesh().unwrap();
+        assert_eq!(mesh.indices().len(), floor().len());
     }
 
     #[test]

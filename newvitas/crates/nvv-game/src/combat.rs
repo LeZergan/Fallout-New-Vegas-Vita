@@ -31,8 +31,19 @@ struct Chase {
     /// led there.
     to: Option<Vec3>,
     failed: bool,
+    /// Seconds no way has led to where its target stands (up on a rock, behind a fence).
+    out: f32,
+    kept_out: bool,
     // A blocked pursuit still owns movement while the body stands idle.
     blocked: bool,
+}
+
+/// Whether the way from `from` ends where one who strikes `reach` far does not reach a target
+/// at `feet` (up on a rock, behind a fence). Not known off the mesh: no.
+fn out_of_reach(nav: &NavWorld, from: Vec3, feet: Vec3, reach: f32, way: Option<&[Vec3]>) -> bool {
+    let Some(end) = way.and_then(|w| w.last()) else { return nav.height_at(from).is_some() && nav.footing(feet, reach).is_none() };
+    let ground = nav.height_at(*end).unwrap_or(end.z);
+    end.truncate().distance(feet.truncate()) > reach || (ground - feet.z).abs() > STRIKE_HEIGHT
 }
 
 /// Follow the donor actor_physics.rs movement invariant: resolve static
@@ -317,7 +328,11 @@ pub fn shot_point(muzzle: Vec3, body: ShotBody, cone_deg: f32, u1: f32, u2: f32,
 
 fn walk_around(state: &mut ActorState, creature: Option<f32>, way: Vec2, dt: f32, speed: f32, slot: usize, bodies: &mut [Option<Body>], nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, solid_clear: &mut dyn FnMut(Vec3, Vec3) -> bool) -> f32 {
     let from = state.pos;
-    let step = way.normalize_or_zero() * (speed * dt).min(way.length());
+    // An animal goes where its body points and slows down while it comes round: at full
+    // speed any way it slid sideways through a third of its run after a player walking round
+    // it, and one behind another of its pack went to and fro each frame.
+    let pace = creature.map_or(1.0, |_| heading_off(state.rot_z, way).cos().clamp(TURNING_PACE, 1.0));
+    let step = way.normalize_or_zero() * (speed * pace * dt).min(way.length());
     let body = bodies[slot];
     let clipped = body.map_or(step, |body| body_spacing::clip(body, step, bodies));
     let to = if let Some(body) = body.filter(|_| (clipped - step).length_squared() > 1e-5) {
@@ -343,14 +358,17 @@ fn walk_around(state: &mut ActorState, creature: Option<f32>, way: Vec2, dt: f32
         to.z = nav.and_then(|n| n.height_at(to + Vec3::Z * 40.0)).or_else(|| ground(to)).unwrap_or(from.z);
         if walk_clear(from, to, body.map_or(128.0, |b| b.height), solid_clear) { to } else { from }
     };
+    let moved = (to - from).truncate();
+    let aside = creature.is_some() && moved.length_squared() > 0.01 && heading_off(state.rot_z, moved).abs() > GOES_AHEAD;
+    let to = if aside { from + (to - from) * (TURNING_PACE / pace).min(1.0) } else { to };
     state.pos = to;
     if let Some(body) = &mut bodies[slot] {
         body.feet = to;
     }
-    let moved = (to - from).truncate();
     if moved.length_squared() > 0.01 {
         turn_to(state, moved, creature, dt);
     }
+    let moved = (to - from).truncate();
     moved.length()
 }
 
@@ -422,6 +440,19 @@ impl WeaponAttack {
 
 /// A waypoint counts as reached this near (horizontally).
 const REACHED: f32 = 30.0;
+/// The least share of its speed an animal keeps while it turns to its way.
+const TURNING_PACE: f32 = 0.1;
+/// How far off its body's heading (radians) it goes at its pace.
+const GOES_AHEAD: f32 = 0.6;
+/// Seconds without a way to its target until one who fights up close gives up going there
+/// (CombatProcedureAttackMelee::Update, combatprocedureattackmelee.cpp: 2.0 s of failed
+/// paths, then CombatState::SetLocationUnreachable @fnv 0x009cc490), how far off it then
+/// watches it from [design; the original has it avoid the threat], and from how far.
+const NO_WAY: f32 = 2.0;
+const WATCH_FROM: f32 = 800.0;
+const WATCH_WITHIN: f32 = 1500.0;
+/// How much higher or lower than itself the tallest strikes at (the swing's own limit).
+const STRIKE_HEIGHT: f32 = 76.0;
 /// A gunman stands and fires within this part of its gun's range (and 1,500 units).
 const STAND_OFF: f32 = 0.85;
 /// Only for a gun whose record the game's rules have not given (`NpcGun::paced`): its
@@ -2030,14 +2061,45 @@ impl Combat {
                     go.map_or(feet, |p| p.at)
                 };
                 let mut target = goal;
-                if let Some(nav) = nav {
+                if let Some(c) = self.chases.get_mut(&i) {
+                    c.out = if c.kept_out { c.out + dt } else { 0.0 };
+                    // Under a target out of its reach it stands and looks up at it; then it
+                    // backs off and watches from there, until there is a way again. Before,
+                    // the pack ran back and forth below.
+                    let away = c.out >= NO_WAY && dist < WATCH_FROM;
+                    if c.kept_out && !away && (dist <= reach || c.out >= NO_WAY) {
+                        c.repath -= dt;
+                        if c.repath <= 0.0 {
+                            if let Some(nav) = nav {
+                                c.repath = 0.5;
+                                c.kept_out = out_of_reach(nav, s.pos, feet, reach, nav.path(s.pos, feet).as_deref());
+                            }
+                        }
+                        c.blocked = true;
+                        if s.clip != Clip::Idle {
+                            s.clip = Clip::Idle;
+                            s.anim_t = 0.0;
+                        }
+                        s.anim_t += dt;
+                        continue;
+                    }
+                    if away {
+                        let back = (s.pos - feet).with_z(0.0).normalize_or(Vec3::Y);
+                        target = nav.and_then(|n| n.footing(s.pos + back * 200.0, 200.0)).unwrap_or(s.pos + back * 200.0);
+                    }
+                }
+                let backs_off = target != goal;
+                if let Some(nav) = nav.filter(|_| !backs_off || self.chases.get(&i).is_some_and(|c| c.repath <= 0.0)) {
                     let c = self.chases.entry(i).or_default();
                     c.repath -= dt;
                     let to = go.map(|p| p.at);
                     if c.repath <= 0.0 || c.to != to {
                         c.repath = 0.5 + (i % 7) as f32 * 0.04;
                         (c.to, c.failed) = (to, false);
-                        match nav.path(s.pos, goal) {
+                        let way = nav.path(s.pos, goal);
+                        c.kept_out = go.is_none() && !retreat && (gun.is_none() || special.is_some()) && dist < WATCH_WITHIN
+                            && out_of_reach(nav, s.pos, feet, reach, way.as_deref());
+                        match way {
                             Some(w) => {
                                 c.way = w;
                                 self.paths.0 += 1;
@@ -2052,7 +2114,7 @@ impl Combat {
                     while c.way.len() > 1 && c.way[0].truncate().distance(s.pos.truncate()) < REACHED {
                         c.way.remove(0);
                     }
-                    if let Some(w) = c.way.first() {
+                    if let Some(w) = c.way.first().filter(|_| !backs_off) {
                         // A moving target may already have left the last path
                         // point. Do not wait there until the next path query.
                         if c.way.len() > 1 || w.truncate().distance(s.pos.truncate()) > speed * dt {
@@ -2551,6 +2613,79 @@ mod attack_tests {
         }
         assert!(s.pos.truncate().length() >= 38.0, "not into it: {:?}", s.pos);
         assert!(s.pos.truncate().normalize().dot(side) > 0.99, "not round it: {:?}", s.pos);
+    }
+
+    /// Four Goodsprings geckos after the player on the real ground, the player standing,
+    /// circling, running off and up out of reach: how they go about it.
+    #[test]
+    #[ignore = "requires NVV_COOKED actors"]
+    fn a_pack_hunts_the_player_without_skating_or_milling() {
+        let root = std::path::PathBuf::from(std::env::var_os("NVV_COOKED").unwrap());
+        for (case, name) in ["stands", "circles", "runs", "above"].into_iter().enumerate() {
+            let mut a = ActorSet::headless(&root).unwrap();
+            let pack: Vec<usize> = [0x164a37, 0x164a39, 0x159627, 0x16518d].iter().filter_map(|r| a.placed.iter().position(|p| p.form_id == *r)).collect();
+            assert!(pack.len() >= 3, "{pack:?}");
+            let place = a.placed[pack[0]].place;
+            a.hidden = (0..a.placed.len()).filter(|k| !pack.contains(k)).collect();
+            for &i in &pack {
+                let model = a.placed[i].model.clone();
+                assert!(a.headless_model(&model));
+            }
+            let mut nav = NavWorld::new(&root);
+            nav.sync = true;
+            let home = a.states[pack[0]].pos;
+            nav.update(place, home, &|_| {});
+            let centre = nav.footing(home + Vec3::new(500.0, 300.0, 40.0), 600.0).expect("ground by the den");
+            let mut c = Combat::new();
+            c.creature_catalogue = Catalogue::load(&root);
+            c.rules_decide = true;
+            c.detect_live = true;
+            for (k, &i) in pack.iter().enumerate() {
+                let turn = k as f32 * 1.6;
+                a.states[i].pos = nav.footing(centre + Vec3::new(turn.cos() * 700.0, turn.sin() * 700.0, 40.0), 500.0).unwrap_or(centre);
+                let r = a.placed[i].form_id;
+                c.natural_attacks.insert(r, NaturalAttack { damage: 5.0, reach: 110.0, power_chance: 0.1 });
+                c.track_player_fight(r);
+            }
+            let mut feet = centre;
+            let (mut bites, mut moving, mut flips, mut frames) = (0, 0usize, 0usize, 0usize);
+            let (mut run, mut aside) = (0.0f32, 0.0f32);
+            let mut clip = vec![(Clip::Idle, 0usize); pack.len()];
+            for frame in 0..600usize {
+                let t = frame as f32 / 30.0;
+                let want = match name {
+                    "circles" => centre + Vec3::new((t * 1.2).cos() * 160.0, (t * 1.2).sin() * 160.0, 0.0),
+                    "runs" => feet + Vec3::new((t * 0.4).cos(), (t * 0.4).sin(), 0.0) * (300.0 / 30.0),
+                    _ => centre,
+                };
+                if let Some(z) = nav.height_at(want + Vec3::Z * 60.0) { feet = want.with_z(z); }
+                let at = if case == 3 { feet + Vec3::Z * 160.0 } else { feet };
+                let before: Vec<Vec3> = pack.iter().map(|&i| a.states[i].pos).collect();
+                for &i in &pack { c.detect.insert(a.placed[i].form_id, 2); }
+                bites += c.update(&mut a, place, at + Vec3::Z * 110.0, Vec3::Y, at, None, 1.0 / 30.0,
+                    &|_, _| Some(centre.z), Some(&nav), &mut |_, _| true, &mut |_, _| true).bites.len();
+                c.health = 100.0;
+                for (k, &i) in pack.iter().enumerate() {
+                    let s = &a.states[i];
+                    let d = (s.pos - before[k]).truncate();
+                    frames += 1;
+                    if d.length() > 0.5 && s.clip != Clip::Attack && s.clip != Clip::Idle {
+                        moving += 1;
+                        run += d.length();
+                        let off = heading_off(s.rot_z, d).abs();
+                        aside += if off > 0.6 { d.length() } else { 0.0 };
+                    }
+                    if s.clip != clip[k].0 {
+                        flips += usize::from(frame - clip[k].1 < 6);
+                        clip[k] = (s.clip, frame);
+                    }
+                }
+            }
+            eprintln!("{name}: {bites} bites, moving {moving} of {frames}, {run:.0} run, {aside:.0} sideways, clip changes under 0.2 s {flips}, paths {:?}", c.paths);
+            assert!(aside <= run * 0.12, "{name}: {aside} of {run} sideways");
+            assert!(flips <= 24, "{name}: {flips} quick clip changes");
+            assert!(if case == 3 { moving < frames / 4 } else { bites >= 25 }, "{name}");
+        }
     }
 
     #[test]

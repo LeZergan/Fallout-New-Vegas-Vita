@@ -37,6 +37,7 @@ mod termscreen;
 mod gamebarter;
 mod gamecraft;
 mod gamehud;
+mod teleport;
 mod gamerepair;
 mod gamestatus;
 mod gamegeneral;

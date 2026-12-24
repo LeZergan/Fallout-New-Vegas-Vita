@@ -147,7 +147,8 @@ struct Out {
     models: HashMap<String, Option<String>>,
     anims: HashMap<String, Option<String>>,
     weapon_rigs: HashMap<String, weapon_motion::Rig>,
-    reload_paths: HashMap<String, String>,
+    /// Where a cooked clip came from, by cooked name (the weapon's own parts are baked from it).
+    clip_paths: HashMap<String, String>,
     /// A cooked clip's length and text keys (seconds from its start), by cooked name.
     clip_keys: HashMap<String, (f32, Vec<(f32, String)>)>,
     /// A cooked clip's own speed over the ground (units a second): how far its accumulation
@@ -246,7 +247,7 @@ impl Out {
             models: HashMap::new(),
             anims: HashMap::new(),
             weapon_rigs: HashMap::new(),
-            reload_paths: HashMap::new(),
+            clip_paths: HashMap::new(),
             clip_keys: HashMap::new(),
             speeds: HashMap::new(),
             forward: HashMap::new(),
@@ -705,7 +706,11 @@ impl Out {
             let len = (seq.stop_time - seq.start_time).max(0.0);
             // Preserve the actual reload duration and last key. 15 Hz
             // rounding could cut the end off a 30 Hz insert or closing motion.
-            let reload = c.to_ascii_lowercase().contains("reload") && len.is_finite() && len > 0.001;
+            let low = c.to_ascii_lowercase();
+            // The player's own shots too: a kick is over in two or three frames of 30, which
+            // 15 a second blunted. Under a name of its own (`|30`): people's clips keep theirs.
+            let shot = low.contains(r"\_1stperson\") && low.contains("attack");
+            let reload = (low.contains("reload") || shot) && len.is_finite() && len > 0.001;
             let rate = if reload { 30.0 } else { FPS };
             if !len.is_finite() || len * rate > 65534.0 { continue; }
             let n = ((len * rate).round() as usize).max(1) + 1;
@@ -727,9 +732,9 @@ impl Out {
                         .collect(),
                 );
             }
-            let name = format!("{}.nvk", short_hash(c));
+            let name = format!("{}.nvk", if shot { short_hash(&format!("{c}|30")) } else { short_hash(c) });
             self.write("anims", &name, &AnimFile { fps, bones, frames }.to_packed());
-            if reload { self.reload_paths.insert(name.clone(), c.clone()); }
+            self.clip_paths.insert(name.clone(), c.clone());
             let root = seq.tracks.iter().find(|t| t.node_name.is_some() && t.node_name == seq.accum_root_name).and_then(|t| match &t.data {
                 fnv_nif::anim::TrackData::Transform(tt) => {
                     let (a, b) = (tt.translation.sample(seq.start_time)?, tt.translation.sample(seq.stop_time)?);
@@ -2031,6 +2036,13 @@ fn main() {
                         reload_sounds += &weapon::cook_throw_sound(&lo, &mut out, &attack, &soun_edids, &listing);
                     }
                     let worn = firstperson::weapon_addon_layer(&actor_forms, &resolver, &mut out, id.0).map_or(String::new(), |m| format!("fp_worn {m}\n"));
+                    // The bolt, lever or pump worked after the shot (a melee swing's own sound is
+                    // its `fire`).
+                    if !clips_text.lines().any(|l| l.starts_with("melee ")) && !thrown {
+                        if let Some(c) = clips_text.lines().find_map(|l| l.strip_prefix("fp_attack ")) {
+                            reload_sounds += &weapon::cook_clip_sounds(&lo, &mut out, c, "attack", &soun_edids, &listing);
+                        }
+                    }
                     let motion = weapon_motion::cook(&mut out, &t, &clips_text);
                     let text = t + &motion + &reload_sounds + &format!("vats {ap:.1} {cone:.3}\n") + &clips_text + &worn + &weapon::weapon_fx(&lo, &combat, &fx, &mut out, id, w, &modl, &listing);
                     let name = text.lines().find_map(|l| l.strip_prefix("name ")).unwrap_or("?").to_string();

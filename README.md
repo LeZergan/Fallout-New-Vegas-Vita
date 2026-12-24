@@ -70,7 +70,7 @@ nvv-cooker.exe --profile MyMods --mods "ModA.esp,ModB.esm"
 
 Copy `profiles/MyMods/cooked` to `ux0:data/newvitas/profiles/MyMods/cooked` on your memory card. Once at least one profile is on the card, a **MODS** entry appears on the Vita's main menu so you can switch between vanilla and any mod profile (each profile keeps its own saves).
 
-Mods made of plugins, quests, and assets (`Data` loose files + `.esp`/`.esm`) work. Mods that need PC `.dll` engine plugins or ENB won't load, though many script-extender functions (xNVSE / JIP / JohnnyGuitar) built into NVForever's clean-room script VM still run.
+**Experimental:** the profiles are built, but no mod has been tested in play yet. Small `.esp`/`.esm` edits are the likeliest to work. Known gaps: of a mod's archives only `Name.bsa`, `Name - Main.bsa` and `Name - Sounds.bsa` are read (unpack any other, such as `Name - Textures.bsa`, into `Data`), loose files without a plugin have no effect, and a changed mod needs its profile cooked again by hand. Mods that need PC `.dll` engine plugins (NVSE plugins), UI XML mods and ENB won't load.
 
 ### Bringing over a PC save (`.fos`)
 Drop any vanilla/DLC PC `.fos` save (and its `.nvse` co-save, if it has one) into `ux0:data/newvitas/import/` on your Vita — an **IMPORT** option will show up on the main menu to convert and load it right on the console. You can also convert saves on PC ahead of time:

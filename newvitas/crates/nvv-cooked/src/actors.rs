@@ -14,6 +14,10 @@
 
 use std::io;
 
+/// The clips of a held weapon (`fp_…`, `tp_…` in its `weapon/<id>.txt`) that move its own
+/// parts: the bolt, lever or pump worked in the shot and the reload, the hammer held cocked.
+pub const WEAPON_MOTIONS: [&str; 8] = ["aim", "aimis", "attack", "attackis", "reload", "reloadstart", "equip", "unequip"];
+
 pub const ACTOR_DIR: &str = "actors";
 pub const VERTEX_BYTES: usize = 36;
 /// How far a batch's shorter index lists may lie off it, in units ([`ModelFile::levels`]).

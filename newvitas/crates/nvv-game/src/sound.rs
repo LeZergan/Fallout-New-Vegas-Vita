@@ -624,6 +624,7 @@ impl GameSound {
             GunEvent::Drawn => ("equip".to_string(), 1.4),
             GunEvent::Holstering => ("unequip".to_string(), 1.4),
             GunEvent::ReloadSound(n) => (format!("reload{n}"), 1.4),
+            GunEvent::ActionSound(n) => (format!("attack{n}"), 1.4),
             GunEvent::ReloadStart if def.sounds.contains_key("reload") => ("reload".to_string(), 1.4),
             GunEvent::ReloadStart | GunEvent::ReloadDone => return,
         };

@@ -84,6 +84,12 @@ fn bake(rig: &Rig, bytes: &[u8], schema: &fnv_nif::schema::Schema) -> Option<Ani
     Some(AnimFile { bones: bindings.iter().map(|b| b.0).collect(), frames, fps })
 }
 
+/// Whether every part stays at its place in the model for the whole clip: the rigid model
+/// then does (one bone, no palette to pose).
+fn still(a: &AnimFile) -> bool {
+    a.frames.iter().flatten().all(|p| p.t.iter().all(|v| v.abs() < 0.01) && p.q[0].abs() > 0.999_99)
+}
+
 // Folder packs index a 16-digit hex basename. Keep the rig and rigid
 // model distinct even after loose files are packed.
 pub fn model_file(model: &str) -> String {
@@ -108,13 +114,15 @@ pub fn cook(out: &mut Out, models: &str, clips: &str) -> String {
     for (model, fp, tp) in seen {
         let Some(rig) = out.weapon_rigs.get(model) else { continue };
         text += &format!("fp_rig_{model} {}\n", model_file(model));
-        for (key, clip) in clips.lines().filter_map(|l| l.split_once(' ')).filter(|(k, _)| (k.ends_with("reload") || k.ends_with("reloadstart")) && if k.starts_with("fp_") { fp } else { tp }).take(8) {
-            let Some(path) = out.reload_paths.get(clip) else { continue };
+        for (key, clip) in clips.lines().filter_map(|l| l.split_once(' ')).filter(|(k, _)| nvv_cooked::actors::WEAPON_MOTIONS.iter().any(|m| k.get(3..) == Some(*m)) && if k.starts_with("fp_") { fp } else { tp }) {
+            let Some(path) = out.clip_paths.get(clip) else { continue };
             let Some(bytes) = out.vfs.read(path) else { continue };
             let Some(anim) = bake(rig, &bytes, &out.schema) else { continue };
+            if still(&anim) { continue; }
             let name = format!("{}.nvk", short_hash(&format!("joint|{model}|{clip}")));
             out.write("anims", &name, &anim.to_packed());
-            text += &format!("{}_parts_{model}_{clip} {name}\n", &key[..2]);
+            let line = format!("{}_parts_{model}_{clip} {name}\n", &key[..2]);
+            if !text.contains(&line) { text += &line; }
         }
     }
     text

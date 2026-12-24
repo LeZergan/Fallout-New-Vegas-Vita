@@ -17,6 +17,61 @@ impl GameLayer {
         g.data.quests.get(&g.ui.active_quest?)?.name.clone().filter(|n| !n.trim().is_empty())
     }
 
+    /// God mode, set when `to` says so (test travel).
+    pub fn god_mode(&mut self, to: Option<bool>) -> bool {
+        let GameLayer::Running(g, ..) = self else { return false };
+        if let Some(on) = to {
+            g.toggles.god_mode = on;
+        }
+        g.toggles.god_mode
+    }
+
+    /// Health back, stimpaks, caps and rounds `ammo` (test travel).
+    pub fn test_supplies(&mut self, ammo: Option<u32>) {
+        let GameLayer::Running(g, ..) = self else { return };
+        let ctx = || fnv_game::game::RunCtx { self_ref: Some(FormId::PLAYER_REF), action_ref: None, quest: None };
+        let mut lines = vec!["player.RestoreAV Health 9999".to_string(), "player.AddItem Stimpak 10".into(), "player.AddItem Caps001 1000".into()];
+        let name = ammo.and_then(|a| Some((g.data.name(FormId(a)), a)));
+        lines.extend(name.map(|(n, _)| format!("player.AddItem {n} 200")));
+        for l in lines {
+            if let Err(e) = g.run_source(&l, ctx()) {
+                crate::warn!("Test travel: {l}: {e}");
+            }
+        }
+    }
+
+    /// Where quest `name`'s first marked target is: whether in a room, the room or worldspace,
+    /// and the place there (test travel).
+    pub fn quest_goal(&mut self, name: &str) -> Option<(bool, u32, [f32; 3])> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let quest = g.quests.iter().filter(|(_, st)| st.running && !st.completed).map(|(id, _)| *id).find(|id| g.data.quests.get(id).and_then(|q| q.name.as_deref()) == Some(name))?;
+        let refs = g.world.placed;
+        g.check_quest_targets(quest).into_iter().filter(|c| c.shown).find_map(|c| {
+            let (cell, pos) = match g.world.peek(c.target) {
+                Some(s) if s.cell.is_some() => (s.cell?, s.pos),
+                _ => refs.get(c.target).and_then(|p| Some((p.cell?, p.pos)))?,
+            };
+            Some(match QuestPlace::of_cell(refs, cell) {
+                QuestPlace::Interior(c) => (true, c.0, pos),
+                QuestPlace::World(w) => (false, w.0, pos),
+            })
+        })
+    }
+
+    /// The quest to follow in a save that names none (made before the game chose one by
+    /// itself): the first running with an objective to do, by name.
+    pub fn first_quest(&self) -> Option<String> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        g.quests.iter()
+            .filter(|(_, st)| st.running && !st.completed && st.objectives.values().any(|o| o.displayed && !o.completed))
+            .filter_map(|(id, _)| g.data.quests.get(id)?.name.clone()).filter(|n| !n.trim().is_empty()).min()
+    }
+
+    /// Whether the rules know an active quest (none in a game just loaded: [`Self::picked_quest`]).
+    pub fn knows_active_quest(&self) -> bool {
+        matches!(self, GameLayer::Running(g, ..) if g.ui.active_quest.is_some())
+    }
+
     /// The player's own pick on the Pip-Boy, for the scripts that ask (GetActiveQuest).
     pub fn picked_quest(&mut self, name: &str) {
         let GameLayer::Running(g, ..) = self else { return };
@@ -41,7 +96,7 @@ impl GameLayer {
     /// (`interior`, else the Mojave): a target here where it is, one elsewhere at the first
     /// door of the shortest way to it. The active quest is the Pip-Boy's (the first running
     /// one with an objective shown, by name); `doors` keeps the door graph between calls.
-    pub fn quest_marks(&mut self, interior: Option<u32>, world: u32, active: Option<&str>, doors: &mut Option<DoorGraph>) -> Vec<[f32; 3]> {
+    pub fn quest_marks(&mut self, interior: Option<u32>, world: u32, active: Option<&str>, feet: [f32; 3], doors: &mut Option<DoorGraph>) -> Vec<[f32; 3]> {
         let GameLayer::Running(g, ..) = self else { return Vec::new() };
         let mut running: Vec<(String, FormId)> = g
             .quests
@@ -51,8 +106,9 @@ impl GameLayer {
             .filter(|(n, _)| !n.trim().is_empty())
             .collect();
         running.sort();
-        // The one the player made active while it runs, else the first.
-        let Some(&(_, quest)) = active.and_then(|a| running.iter().find(|(n, _)| n == a)).or_else(|| running.first()) else { return Vec::new() };
+        // The active one; none is active after one completes, until another shows an
+        // objective or the player picks one (as the original).
+        let Some(&(_, quest)) = active.and_then(|a| running.iter().find(|(n, _)| n == a)) else { return Vec::new() };
         let checks = g.check_quest_targets(quest);
         let here = match interior {
             Some(c) => QuestPlace::Interior(FormId(c)),
@@ -63,8 +119,8 @@ impl GameLayer {
         let mut out = Vec::new();
         for c in checks.iter().filter(|c| c.shown) {
             let at = match g.world.peek(c.target) {
-                Some(s) => s.cell.map(|cell| (cell, s.pos)),
-                None => refs.get(c.target).and_then(|p| Some((p.cell?, p.pos))),
+                Some(s) if s.cell.is_some() => s.cell.map(|cell| (cell, s.pos)),
+                _ => refs.get(c.target).and_then(|p| Some((p.cell?, p.pos))),
             };
             let Some((cell, pos)) = at else { continue };
             let there = QuestPlace::of_cell(refs, cell);
@@ -72,7 +128,7 @@ impl GameLayer {
                 out.push(pos);
                 continue;
             }
-            if let Some(door) = graph.first_door(&g.world, here, there, c.ignores_locks) {
+            if let Some(door) = graph.first_door(&g.world, here, there, c.ignores_locks).map(|d| graph.nearest_beside(&g.world, here, d, feet, c.ignores_locks)) {
                 if let Some(p) = g.world.peek(door).map(|s| s.pos).or_else(|| refs.get(door).map(|d| d.pos)) {
                     out.push(p);
                 }

@@ -160,28 +160,28 @@ pub fn build_soun_index(lo: &LoadOrder) -> HashMap<String, u32> {
 
 /// Extracts `sound reload<n>` lines directly from `Sound:` text keys in the cooked reload clip.
 pub fn cook_reload_sounds_from_clip(lo: &LoadOrder, out: &mut Out, reload_clip: &str, soun_edids: &HashMap<String, u32>, listing: &[String]) -> String {
-    let mut keys = out.clip_sound_keys(reload_clip);
-    if keys.is_empty() {
-        return String::new();
-    }
+    cook_clip_sounds(lo, out, reload_clip, "reload", soun_edids, listing)
+}
+
+/// The sounds clip `clip` names in its `Sound:` text keys, as `sound <kind><n>` lines, and
+/// when they are due, `fp_<kind>_sounds <t1>,<t2>` in seconds of the clip: the engine plays
+/// them as the clip passes the keys (fallout/ai/animation.cpp, the `Sound:` keys).
+pub fn cook_clip_sounds(lo: &LoadOrder, out: &mut Out, clip: &str, kind: &str, soun_edids: &HashMap<String, u32>, listing: &[String]) -> String {
+    let mut keys = out.clip_sound_keys(clip);
     keys.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut cache = HashMap::new();
     let mut text = String::new();
-    let mut idx = 1usize;
-    for (_, name) in keys {
-        let low = name.to_ascii_lowercase();
-        let Some(&g) = soun_edids.get(&low) else { continue };
-        if let Some(files) = sound_files(lo, out, g, &mut cache, listing) {
-            let files = files.splitn(3, ' ').nth(2).unwrap_or("");
-            if !files.is_empty() {
-                text += &format!("sound reload{idx} {files}\n");
-                idx += 1;
-                if idx > 4 {
-                    break;
-                }
-            }
-        }
+    let mut times: Vec<String> = Vec::new();
+    for (t, name) in keys {
+        let Some(&g) = soun_edids.get(&name.to_ascii_lowercase()) else { continue };
+        let Some(files) = sound_files(lo, out, g, &mut cache, listing) else { continue };
+        let files = files.splitn(3, ' ').nth(2).unwrap_or("");
+        if files.is_empty() { continue; }
+        times.push(format!("{t:.3}"));
+        text += &format!("sound {kind}{} {files}\n", times.len());
+        if times.len() == 4 { break; }
     }
+    if !times.is_empty() { text += &format!("fp_{kind}_sounds {}\n", times.join(",")); }
     text
 }
 

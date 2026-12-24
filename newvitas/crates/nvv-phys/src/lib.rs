@@ -472,6 +472,12 @@ pub struct Character {
     pub vel: Vec3,
     pub on_ground: bool,
     pub swimming: bool,
+    /// Seconds in the air without falling.
+    hung: f32,
+    /// Seconds off the ground.
+    air: f32,
+    /// Which way the edge it touched last step sends it.
+    slip: Vec2,
     step_lift: StepLift,
 }
 
@@ -542,6 +548,15 @@ pub const SNAP: f32 = 24.0;
 pub const STEP_UP: f32 = 30.0;
 /// Faces whose normal rises more than this (z) are ground; steeper ones are walls.
 const GROUND_NZ: f32 = 0.65;
+/// Coming down on an edge, it has to be this much below the foot to be stood on.
+const LANDING_NZ: f32 = 0.85;
+/// How far a contact with a sheer face's top edge moves the capsule off it each time.
+const SLIP: f32 = 1.5;
+/// Hanging in the air this long without falling (wedged between edges, nowhere to slip to),
+/// what holds the capsule is ground after all, so that it can walk and jump out.
+const HUNG_SECONDS: f32 = 0.4;
+/// Off the ground no longer than this is a hop up a stair or over a kerb, not a fall.
+const HOP_SECONDS: f32 = 0.2;
 
 /// The capsule's spheres, as heights of their centres above the feet.
 pub const SPHERES: [f32; 3] = [RADIUS, HEIGHT * 0.5, HEIGHT - RADIUS];
@@ -587,8 +602,13 @@ pub fn box_closest(p: Vec3, centre: Vec3, axes: [Vec3; 3]) -> Vec3 {
 /// Pushes the capsule out of the triangles: ground faces lift it (and stop its fall), walls
 /// and steep faces push it only sideways or down, taking the velocity into them away.
 /// Returns the contacts.
-fn resolve(pos: &mut Vec3, tris: &[[Vec3; 3]], vel: &mut Vec3, on_ground: &mut bool) -> u32 {
+///
+/// `landing`: in the air. A capsule touching the edge of a sheer face, or the rim of a ledge
+/// narrower than its foot, is then not standing on it: it slips off, the way given here. Before, any edge brushed
+/// in a jump was a floor, so the player could stay up on the trim of a wall (2026-12-24).
+fn resolve(pos: &mut Vec3, tris: &[[Vec3; 3]], vel: &mut Vec3, on_ground: &mut bool, landing: Option<&mut Vec2>) -> u32 {
     let mut contacts = 0;
+    let mut perch = Vec2::ZERO;
     for _ in 0..3 {
         let mut pushed = false;
         for z in SPHERES {
@@ -603,7 +623,20 @@ fn resolve(pos: &mut Vec3, tris: &[[Vec3; 3]], vel: &mut Vec3, on_ground: &mut b
                 let n = d / dist;
                 contacts += 1;
                 pushed = true;
-                if n.z > GROUND_NZ {
+                let ground = n.z > GROUND_NZ;
+                if ground && landing.is_some() {
+                    let face = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+                    let stands = face.z.abs() > GROUND_NZ && (n.z > LANDING_NZ || n.dot(face).abs() > 0.98);
+                    if !stands {
+                        // Held up, but on its way off it (between two such edges: neither way).
+                        *pos += n * (RADIUS - dist);
+                        vel.z = vel.z.max(0.0);
+                        let out = n.truncate();
+                        perch += if out.length_squared() > 1e-4 { out.normalize() } else { face.truncate().normalize_or_zero() };
+                        continue;
+                    }
+                }
+                if ground {
                     *pos += n * (RADIUS - dist);
                     *on_ground = true;
                     vel.z = vel.z.max(0.0);
@@ -613,7 +646,12 @@ fn resolve(pos: &mut Vec3, tris: &[[Vec3; 3]], vel: &mut Vec3, on_ground: &mut b
                     *pos += corr;
                     let into = vel.dot(n);
                     if into < 0.0 {
-                        *vel -= n * into;
+                        // A steep face slows a fall along it, but in the air running at one is
+                        // no lift: the push forward turned upwards carried the player up walls.
+                        let falling = (vel.z * n.z).min(0.0);
+                        vel.x -= n.x * into;
+                        vel.y -= n.y * into;
+                        vel.z -= n.z * if n.z > 0.0 && landing.is_some() { falling } else { into };
                     }
                 }
             }
@@ -621,6 +659,10 @@ fn resolve(pos: &mut Vec3, tris: &[[Vec3; 3]], vel: &mut Vec3, on_ground: &mut b
         if !pushed {
             break;
         }
+    }
+    if let Some(slip) = landing {
+        *slip = if *on_ground { Vec2::ZERO } else { perch.normalize_or_zero() };
+        *pos += (*slip * SLIP).extend(0.0);
     }
     contacts
 }
@@ -640,7 +682,7 @@ fn support_below(from: Vec3, drop: f32, tris: &[[Vec3; 3]], terrain: &dyn Fn(f32
         let mut feet = from - Vec3::Z * (drop * k as f32 / probes as f32);
         let mut grounded = false;
         let mut velocity = Vec3::ZERO;
-        resolve(&mut feet, tris, &mut velocity, &mut grounded);
+        resolve(&mut feet, tris, &mut velocity, &mut grounded, None);
         if let Some(z) = terrain(feet.x, feet.y).filter(|&z| z <= from.z && feet.z <= z) {
             feet.z = z;
             grounded = true;
@@ -674,7 +716,7 @@ fn walled_in(feet: Vec3, tris: &[[Vec3; 3]]) -> bool {
 
 impl Character {
     pub fn new(feet: Vec3) -> Character {
-        Character { pos: feet, vel: Vec3::ZERO, on_ground: false, swimming: false, step_lift: StepLift::default() }
+        Character { pos: feet, vel: Vec3::ZERO, on_ground: false, swimming: false, step_lift: StepLift::default(), hung: 0.0, air: 0.0, slip: Vec2::ZERO }
     }
 
     pub fn eye(&self) -> Vec3 {
@@ -752,6 +794,13 @@ impl Character {
             self.vel.z -= GRAVITY * dt;
         }
         let was_on_ground = self.on_ground && !self.swimming;
+        let landing = !was_on_ground && !self.swimming && self.air > HOP_SECONDS && self.hung < HUNG_SECONDS;
+        // Slipping off an edge, it cannot be steered back onto it.
+        if landing {
+            let back = self.vel.truncate().dot(self.slip).min(0.0);
+            self.vel -= (self.slip * back).extend(0.0);
+        }
+        let (mut slip, mut slid) = (Vec2::ZERO, Vec2::ZERO);
         let travel = self.vel * dt;
         let steps = ((travel.length() / (RADIUS * 0.5)).ceil() as usize).clamp(1, 16);
         // Triangles around the whole move.
@@ -774,7 +823,7 @@ impl Character {
                 p = start;
             }
             let mut v = self.vel;
-            info.contacts += resolve(&mut p, &tris, &mut v, &mut self.on_ground);
+            info.contacts += resolve(&mut p, &tris, &mut v, &mut self.on_ground, landing.then_some(&mut slip));
             let along = (p - start).dot(hstep);
             if was_on_ground && hstep.length_squared() > 0.01 && along < 0.5 * hstep.length_squared() {
                 let raised = start + Vec3::Z * STEP_UP;
@@ -795,7 +844,8 @@ impl Character {
             self.vel = v;
             // Down (or up): ground holds it, steep faces let it slide.
             self.pos.z += vstep;
-            info.contacts += resolve(&mut self.pos, &tris, &mut self.vel, &mut self.on_ground);
+            info.contacts += resolve(&mut self.pos, &tris, &mut self.vel, &mut self.on_ground, landing.then_some(&mut slip));
+            slid = if slip == Vec2::ZERO { slid } else { slip };
             if let Some(h) = terrain(self.pos.x, self.pos.y) {
                 if self.pos.z <= h {
                     self.pos.z = h;
@@ -824,6 +874,11 @@ impl Character {
             self.vel = Vec3::new(0.0, 0.0, self.vel.z.max(0.0));
             self.on_ground = was_on_ground;
         }
+        // Until it lands: a push back at the edge each other frame kept it hanging there.
+        self.slip = if self.on_ground || self.swimming { Vec2::ZERO } else if slid != Vec2::ZERO { slid } else { self.slip };
+        let still = !self.on_ground && !self.swimming && (self.pos.z - before.z).abs() < 0.5;
+        self.air = if self.on_ground || self.swimming { 0.0 } else { self.air + dt };
+        self.hung = if still { self.hung + dt } else { 0.0 };
         self.step_lift.update(self.pos - before, !self.swimming && was_on_ground && self.on_ground, dt);
         world.scratch = tris;
         info
@@ -1139,6 +1194,72 @@ mod tests {
             c.step_with_water(&mut w, &[], &terrain, &water, Vec2::X * 140.0, false, forward, 1.0 / 30.0);
         }
         assert!(c.pos.x > 300.0 && c.on_ground && !c.swimming, "{:?}", c.pos);
+    }
+
+    fn space_of(triangles: Vec<[[f32; 3]; 3]>) -> CollisionWorld {
+        let n = triangles.len();
+        let f = CollisionFile { origin: [0.0; 3], triangles, see_through: 0, materials: vec![0; n] };
+        let mut w = CollisionWorld::new(Path::new("."), Space::Interior(1));
+        w.cells.insert((0, 0), Some(Arc::new(Mesh::from_file(&f))));
+        w
+    }
+
+    fn quad(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> [[[f32; 3]; 3]; 2] {
+        [[a, b, c], [a, c, d]]
+    }
+
+    fn fall(w: &mut CollisionWorld, from: Vec3, want: Vec2, frames: u32) -> Character {
+        let mut c = Character::new(from);
+        for _ in 0..frames {
+            c.step(w, &|_, _| None, want, false, 1.0 / 30.0);
+        }
+        c
+    }
+
+    /// A wall with a trim 6 units deep 60 up, and a sheer panel's bare top edge 80 up: neither
+    /// holds a player who comes down on it. A shelf 30 deep and a step do.
+    #[test]
+    fn a_walls_trim_is_no_place_to_stand() {
+        let floor = quad([-300.0, -300.0, 0.0], [300.0, -300.0, 0.0], [300.0, 300.0, 0.0], [-300.0, 300.0, 0.0]);
+        let ledge = |deep: f32| {
+            let mut t = floor.to_vec();
+            t.extend(quad([100.0, -300.0, 0.0], [100.0, 300.0, 0.0], [100.0, 300.0, 300.0], [100.0, -300.0, 300.0]));
+            t.extend(quad([100.0 - deep, -300.0, 60.0], [100.0, -300.0, 60.0], [100.0, 300.0, 60.0], [100.0 - deep, 300.0, 60.0]));
+            t.extend(quad([100.0 - deep, -300.0, 50.0], [100.0 - deep, 300.0, 50.0], [100.0 - deep, 300.0, 60.0], [100.0 - deep, -300.0, 60.0]));
+            space_of(t)
+        };
+        for want in [Vec2::ZERO, Vec2::new(200.0, 0.0)] {
+            let c = fall(&mut ledge(6.0), Vec3::new(79.5, 0.0, 110.0), want, 60);
+            assert!(c.on_ground && c.pos.z < 1.0, "trim, {want}: {:?}", c.pos);
+            let c = fall(&mut ledge(30.0), Vec3::new(79.0, 0.0, 110.0), want, 60);
+            assert!(c.on_ground && (c.pos.z - 60.0).abs() < 1.0, "shelf, {want}: {:?}", c.pos);
+        }
+        let mut t = floor.to_vec();
+        t.extend(quad([0.0, -300.0, 0.0], [0.0, 300.0, 0.0], [0.0, 300.0, 80.0], [0.0, -300.0, 80.0]));
+        for x in [0.0, 4.0, -9.0] {
+            let c = fall(&mut space_of(t.clone()), Vec3::new(x, 0.0, 130.0), Vec2::ZERO, 90);
+            assert!(c.on_ground && c.pos.z < 1.0 && c.pos.x.abs() > 19.0, "edge from {x}: {:?}", c.pos);
+        }
+    }
+
+    /// Wedged between two edges with nowhere to slip, the player stands after a moment and
+    /// can jump out.
+    #[test]
+    fn a_wedged_player_can_jump_again() {
+        let mut t = Vec::new();
+        for x in [-14.0f32, 14.0] {
+            t.extend(quad([x, -300.0, 0.0], [x, 300.0, 0.0], [x, 300.0, 80.0], [x, -300.0, 80.0]));
+        }
+        let mut w = space_of(t);
+        let mut c = fall(&mut w, Vec3::new(0.0, 0.0, 130.0), Vec2::ZERO, 60);
+        assert!(c.pos.z > 40.0, "{:?}", c.pos);
+        let z = c.pos.z;
+        let mut top = z;
+        for k in 0..30 {
+            c.step(&mut w, &|_, _| None, Vec2::ZERO, k < 15, 1.0 / 30.0);
+            top = top.max(c.pos.z);
+        }
+        assert!(top > z + 15.0, "{z} to {top}");
     }
 
     #[test]

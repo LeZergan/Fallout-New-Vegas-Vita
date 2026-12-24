@@ -885,6 +885,8 @@ pub struct World {
     quest_marks: Vec<[f32; 3]>,
     /// The game's active quests taken so far (`GameLayer::forced_quest`).
     quest_forced: u64,
+    /// The rules were told the save's active quest ([`Self::compass_marks`]).
+    quest_known: bool,
     mag_saved: Option<u32>,
     /// The reputations' titles as last shown, and seconds of play since the last fight.
     standings: crate::gamecrime::Standings,
@@ -956,6 +958,9 @@ pub struct World {
     looting: Option<crate::gameloot::LootSession>,
     /// The recipe menu (a workbench's, a campfire's) while open.
     craft: Option<crate::gamecraft::CraftSession>,
+    /// Test travel's list while up, and whether it was used in this game (no autosaves then).
+    tester: Option<crate::teleport::Tester>,
+    tested: bool,
     /// Weapons of NVForever's inventory with no cooked file (not looked for again), and
     /// seconds to the next look at the inventory.
     not_cooked: std::collections::HashSet<u32>,
@@ -2345,6 +2350,7 @@ pub fn load() -> Option<World> {
         talk_face: None,
         quest_marks: Vec::new(),
         quest_forced: 0,
+        quest_known: false,
         mag_saved: None,
         standings: Default::default(),
         quiet: f32::INFINITY,
@@ -2385,6 +2391,8 @@ pub fn load() -> Option<World> {
         carried: carried0,
         looting: None,
         craft: None,
+        tester: None,
+        tested: false,
         not_cooked: Default::default(),
         carried_check: 0.0,
         carried_ahead: None,
@@ -2893,6 +2901,7 @@ impl World {
         let pressed = self.barter_frame(pressed, touch);
         let pressed = self.loot_frame(pressed, touch);
         let pressed = self.craft_frame(pressed, touch);
+        let pressed = self.tester_frame(pressed);
         if self.hotkey_wheel.is_none()
             && pressed & SCE_CTRL_UP != 0
             && self.walking
@@ -2929,7 +2938,7 @@ impl World {
             // A menu took this press (Take All, Accept): its release is not a reload.
             self.ready_button.swallow();
         }
-        let paused = self.hotkey_wheel.is_some() || self.wheel.is_some() || self.casino.is_some() || self.caravan.is_some() || self.repair_svc.is_some() || self.act_menu.is_some() || self.wait.is_some() || self.pause.is_some() || self.barter.is_some() || self.looting.is_some() || self.craft.is_some() || self.term.is_some() || self.pipboy.open || self.rig.as_ref().is_some_and(|r| r.visible()) || self.vats.mode == nvv_game::vats::Mode::Aiming || self.picking.is_some() || self.level_up.is_some() || self.nv_menu.is_some() || self.game.script_answer_pending() || self.chargen.is_some() || self.race_menu.is_some();
+        let paused = self.tester.is_some() || self.hotkey_wheel.is_some() || self.wheel.is_some() || self.casino.is_some() || self.caravan.is_some() || self.repair_svc.is_some() || self.act_menu.is_some() || self.wait.is_some() || self.pause.is_some() || self.barter.is_some() || self.looting.is_some() || self.craft.is_some() || self.term.is_some() || self.pipboy.open || self.rig.as_ref().is_some_and(|r| r.visible()) || self.vats.mode == nvv_game::vats::Mode::Aiming || self.picking.is_some() || self.level_up.is_some() || self.nv_menu.is_some() || self.game.script_answer_pending() || self.chargen.is_some() || self.race_menu.is_some();
         self.pipboy_sounds();
         if !restoring_sim {
             self.radio_found(dt);
@@ -4681,8 +4690,18 @@ impl World {
         let t_body = crate::now_us();
         let lit = nvv_render::lamps::lit(&light, &self.renderer.lamps, self.eye);
         self.draw_marks(&viewproj, cam, &light);
+        let t_marked = crate::now_us();
+        let in_place = || nvv_render::actors::SYNC_LOAD_US.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<u64>>();
+        let before = in_place();
         self.draw_body(&viewproj, cam, &lit, dt);
         let t_fx = crate::now_us();
+        // What a slow first picture of the player's body waited for (225 ms at the first
+        // V.A.T.S. shot of the user's play, 2026-12-24).
+        if t_fx.saturating_sub(t_body) > 30_000 {
+            let d: Vec<u64> = in_place().iter().zip(&before).map(|(a, b)| a - b).collect();
+            crate::info!("Player: the body took {} ms to draw (marks {} ms): {} files read in place, models read {} ms, uploaded {} ms, clips {} ms",
+                (t_fx - t_marked) / 1000, (t_marked - t_body) / 1000, d[3], d[0] / 1000, d[1] / 1000, d[2] / 1000);
+        }
         self.note_span("body.player", t_body, t_fx);
         self.placed_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, cam, &light);
         self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
@@ -10388,7 +10407,7 @@ impl World {
         // Outdoors the targets where they are, from a room by the way outside.
         let spots = match self.inside {
             None => self.quest_marks.clone(),
-            Some(_) => self.game.quest_marks(None, self.world, self.pipboy.active_quest.as_deref(), &mut self.quest_doors),
+            Some(_) => self.game.quest_marks(None, self.world, self.pipboy.active_quest.as_deref(), self.outside.to_array(), &mut self.quest_doors),
         };
         self.pipboy.targets = spots.into_iter().map(|p| self.to_mojave(self.world, Vec3::from(p))).collect();
         let family = self.family();
@@ -10446,9 +10465,18 @@ impl World {
             if let Some(q) = self.game.forced_quest(&mut self.quest_forced) {
                 crate::info!("Quest: the game makes {q} the active quest");
                 self.pipboy.active_quest = Some(q);
+            } else if !self.quest_known && self.game.running() {
+                // A game loaded: the rules learn which quest the player followed.
+                self.quest_known = true;
+                if self.pipboy.active_quest.is_none() {
+                    self.pipboy.active_quest = self.game.first_quest();
+                }
+                if let Some(q) = self.pipboy.active_quest.clone().filter(|_| !self.game.knows_active_quest()) {
+                    self.game.picked_quest(&q);
+                }
             }
             let interior = self.inside.as_ref().map(|i| i.0);
-            let marks = self.game.quest_marks(interior, self.world, self.pipboy.active_quest.as_deref(), &mut self.quest_doors);
+            let marks = self.game.quest_marks(interior, self.world, self.pipboy.active_quest.as_deref(), feet.to_array(), &mut self.quest_doors);
             if marks.len() != self.quest_marks.len() {
                 crate::info!("HUD: {} quest target(s) on the compass", marks.len());
             }
@@ -18640,6 +18668,11 @@ impl World {
             ui.draw(&mut self.renderer);
             return;
         }
+        if let Some(t) = &self.tester {
+            draw_tester(ui, &self.hud_art, t);
+            ui.draw(&mut self.renderer);
+            return;
+        }
         if let Some(s) = &self.craft {
             let shown = s.view.shown(s.filter);
             let sel = s.sel.min(shown.len().saturating_sub(1));
@@ -19154,7 +19187,8 @@ impl World {
             self.system_save = false;
             return;
         }
-        if self.autosaves.tick(dt, self.settings.save_every_minute, ready)
+        // A game gone round by test travel leaves the autosave of the real one alone.
+        if self.autosaves.tick(dt, self.settings.save_every_minute, ready && !self.tested) && !self.tested
             && !self.write_slot(nvv_game::saves::Kind::Auto, true, None) {
             self.autosaves.queue();
         }
@@ -19313,6 +19347,81 @@ impl World {
         Some(row)
     }
 
+    /// Test travel's list ([`crate::teleport`]): UP/DOWN a row, LEFT/RIGHT ten, CROSS goes.
+    fn tester_frame(&mut self, pressed: u32) -> u32 {
+        use crate::teleport::Does;
+        let Some(mut t) = self.tester.take() else { return pressed };
+        if pressed & (SCE_CTRL_CIRCLE | SCE_CTRL_START) != 0 {
+            self.sound.player("menu_cancel", 1, 0.6);
+            return 0;
+        }
+        for (key, by) in [(SCE_CTRL_UP, -1), (SCE_CTRL_DOWN, 1), (SCE_CTRL_LEFT | SCE_CTRL_LTRIGGER, -10), (SCE_CTRL_RIGHT | SCE_CTRL_RTRIGGER, 10)] {
+            if pressed & key != 0 {
+                t.step(by);
+                self.sound.player("menu_focus", 1, 0.4);
+            }
+        }
+        if pressed & SCE_CTRL_CROSS == 0 {
+            self.tester = Some(t);
+            return 0;
+        }
+        self.sound.player("menu_ok", 1, 0.6);
+        self.tested = true;
+        let (name, does) = t.rows[t.sel].clone();
+        crate::info!("Test travel: {name}");
+        match does {
+            Does::God => {
+                let on = !self.game.god_mode(None);
+                self.game.god_mode(Some(on));
+                t.show_god(on);
+                self.tester = Some(t);
+            }
+            Does::Supplies => {
+                let ammo = self.gun.def.ammo_ids.first().copied();
+                self.game.test_supplies(ammo);
+                self.combat.health = self.combat.max_health;
+                self.refresh_carried();
+                self.tester = Some(t);
+            }
+            Does::Marker(k) => {
+                let m = self.pipboy.markers[k].clone();
+                let arrival = self.game.travel_arrival(m.world, m.pos.to_array());
+                let (at, turn) = arrival.map_or((m.pos, 0.0), |(p, r)| (Vec3::from(p), r));
+                self.test_go(Place::Exterior(m.world), at, turn);
+            }
+            Does::Door(k) => self.test_door(k),
+            Does::Quest => {
+                let goal = self.pipboy.active_quest.clone().and_then(|q| self.game.quest_goal(&q));
+                let Some((room, id, at)) = goal else {
+                    self.toast = Some(("No quest target".into(), 3.0));
+                    return 0;
+                };
+                let to = if room { Place::Interior(id) } else { Place::Exterior(id) };
+                // Into another room by its door; there already, to the target itself.
+                let door = self.interiors.as_ref().filter(|_| room && to != self.here()).and_then(|r| crate::teleport::door_into(r, id));
+                match door {
+                    Some(k) => self.test_door(k),
+                    None => self.test_go(to, Vec3::from(at), 0.0),
+                }
+            }
+        }
+        0
+    }
+
+    fn test_door(&mut self, k: usize) {
+        let Some(d) = self.interiors.as_ref().and_then(|r| r.doors.get(k)).cloned() else { return };
+        self.test_go(d.to, Vec3::from(d.dest_pos), d.dest_rot_z);
+        if let Place::Exterior(w) = d.at {
+            self.outside = self.to_mojave(w, Vec3::from(d.pos));
+        }
+    }
+
+    fn test_go(&mut self, to: Place, at: Vec3, turn: f32) {
+        self.enter(to, at + Vec3::Z * if matches!(to, Place::Exterior(_)) { 40.0 } else { 4.0 }, turn);
+        self.land_on_ground = matches!(to, Place::Exterior(_));
+        self.door = None;
+    }
+
     /// The pause menu (START, as the game's): RESUME, SAVE (a new numbered save), LOAD (the
     /// saves, the app started again into the one taken), MAIN MENU (the autosave, then the
     /// main menu), QUIT (the autosave, then out). Returns the buttons left.
@@ -19332,7 +19441,7 @@ impl World {
             }
         }
         if self.pause.is_none() {
-            let free = self.casino.is_none() && self.caravan.is_none() && self.repair_svc.is_none() && self.act_menu.is_none() && self.wheel.is_none() && self.chargen.is_none() && self.race_menu.is_none() && self.live.is_none() && self.talk.is_none() && self.term.is_none() && self.barter.is_none() && self.looting.is_none() && self.craft.is_none() && self.picking.is_none() && self.level_up.is_none() && self.nv_menu.is_none() && !self.pipboy.open && self.vats.mode == nvv_game::vats::Mode::Off && self.combat.dead_for.is_none();
+            let free = self.tester.is_none() && self.casino.is_none() && self.caravan.is_none() && self.repair_svc.is_none() && self.act_menu.is_none() && self.wheel.is_none() && self.chargen.is_none() && self.race_menu.is_none() && self.live.is_none() && self.talk.is_none() && self.term.is_none() && self.barter.is_none() && self.looting.is_none() && self.craft.is_none() && self.picking.is_none() && self.level_up.is_none() && self.nv_menu.is_none() && !self.pipboy.open && self.vats.mode == nvv_game::vats::Mode::Off && self.combat.dead_for.is_none();
             if free && pressed & SCE_CTRL_START != 0 {
                 self.pause = Some(Pause { load: None, save: None, next_save: 1, quit_unsaved: false, ask: None, sel: 0, msg: String::new(), quit: None, settings: None });
                 self.sound.player("menu_ok", 1, 0.6);
@@ -19340,6 +19449,18 @@ impl World {
                 return 0;
             }
             return pressed;
+        }
+        if self.settings.test_mode && !self.save_job.busy() && self.pause.as_ref().is_some_and(|p| p.ask.is_none() && p.save.is_none() && p.load.is_none() && p.settings.is_none() && p.quit.is_none()) {
+            if pressed & SCE_CTRL_TRIANGLE != 0 && self.game.running() {
+                self.pause = None;
+                let quest = self.pipboy.active_quest.clone().filter(|_| !self.quest_marks.is_empty());
+                self.tester = Some(crate::teleport::Tester::new(&self.pipboy.markers, self.interiors.as_ref(), quest.as_deref(), self.game.god_mode(None)));
+                self.sound.player("menu_ok", 1, 0.6);
+                return 0;
+            }
+            if let Some(p) = self.pause.as_mut().filter(|p| p.msg.is_empty()) {
+                p.msg = "TRIANGLE: Test Travel".into();
+            }
         }
         // Avoid opening a list, deleting a slot or issuing another save
         // while the first snapshot is queued or being written.
@@ -19774,6 +19895,8 @@ impl World {
         self.combat.kills = sv.kills;
         self.pipboy.set_found(&sv.found);
         self.pipboy.active_quest = sv.active_quest.clone();
+        self.quest_known = false;
+        self.tested = false;
         self.game.set_custom_marker(sv.marker.map(|(w, x, y)| (w, Vec3::new(x, y, 0.0))));
         self.shots_back(&sv.shots);
         if let (Some(ws), Some(w)) = (self.weather_sys.as_mut(), self.game.shown_weather()) {
@@ -20406,7 +20529,7 @@ impl World {
         for (tag, model) in [("fp", def.in_view(0)), ("tp", def.model.clone())] {
             let Some(model) = model else { continue };
             let before = clips.len();
-            for action in ["reload", "reloadstart"] {
+            for action in nvv_cooked::actors::WEAPON_MOTIONS {
                 if let Some(c) = def.clips.get(&format!("{tag}_{action}")) {
                     clips.extend(def.clips.get(&format!("{tag}_parts_{model}_{c}")).cloned());
                 }
@@ -20834,7 +20957,7 @@ impl World {
             }
             // Only with the Pip-Boy on the wrist (ARMO 00015038: the opening takes it off and
             // Doc Mitchell gives it back as he says goodbye, INFO 001057E4).
-            let other_menu = self.hotkey_wheel.is_some() || self.wheel.is_some() || self.casino.is_some() || self.caravan.is_some() || self.repair_svc.is_some() || self.act_menu.is_some() || self.live.is_some() || self.looting.is_some() || self.craft.is_some() || self.barter.is_some() || self.term.is_some() || self.picking.is_some() || self.pause.is_some() || self.level_up.is_some() || self.nv_menu.is_some() || self.chargen.is_some() || self.race_menu.is_some()
+            let other_menu = self.tester.is_some() || self.hotkey_wheel.is_some() || self.wheel.is_some() || self.casino.is_some() || self.caravan.is_some() || self.repair_svc.is_some() || self.act_menu.is_some() || self.live.is_some() || self.looting.is_some() || self.craft.is_some() || self.barter.is_some() || self.term.is_some() || self.picking.is_some() || self.pause.is_some() || self.level_up.is_some() || self.nv_menu.is_some() || self.chargen.is_some() || self.race_menu.is_some()
                 // The Wait menu's CIRCLE closes it (2026-12-02: counted out here, the press
                 // opened the Pip-Boy and never reached `wait_frame`).
                 || self.wait.is_some() || self.wait_asked;
@@ -22747,6 +22870,19 @@ fn a_chaser_opens_the_door_ahead_and_no_other() {
 /// The recipe menu as the original lays it out (`nvv_game::menus::draw_recipe_menu`): the
 /// recipes (dimmer when they cannot be made now), the chosen one's skill and ingredients,
 /// its output's picture and figures, Accept and Exit, the quantity prompt over it all.
+/// Test travel's list, in the recipe menu's frame.
+fn draw_tester(ui: &mut nvv_render::ui::Ui, art: &nvv_game::hud::HudArt, t: &crate::teleport::Tester) {
+    use nvv_game::menus::{draw_recipe_menu, Pad, RecipeMenu, Row};
+    let rows: Vec<Row> = t.rows.iter().map(|(name, _)| Row { name: name.clone(), count: 1, price: None, equipped: false, offered: false, dim: false }).collect();
+    let help = [("LEFT / RIGHT: ten rows".to_string(), true), ("No autosaves after a jump".to_string(), true)];
+    draw_recipe_menu(ui, art, &RecipeMenu {
+        title: "TEST TRAVEL", rows: &rows, sel: Some(t.sel), scroll: &t.scroll,
+        made_word: &format!("{} / {}", t.sel + 1, rows.len()), made_at: &t.rows[t.sel].0,
+        skill_word: "", ingredients_word: "", skill: Some((String::new(), true)), ingredients: &help, card: None,
+        buttons: [("Accept", Pad::Cross, true), ("Exit", Pad::Circle, true)], subtitle: "",
+    });
+}
+
 fn draw_craft(ui: &mut nvv_render::ui::Ui, art: &nvv_game::hud::HudArt, s: &crate::gamecraft::CraftSession, shown: &[&crate::gamecraft::RecipeRow], picked: Option<&crate::gamecraft::RecipeRow>, card: Option<&nvv_game::menus::Card>) {
     use nvv_game::menus::{draw_quantity, draw_recipe_menu, Pad, RecipeMenu, Row};
     let word = |ui: &nvv_render::ui::Ui, key: &str, default: &str| -> String {

@@ -104,9 +104,14 @@ fn has_weapon_motion(out: &Path) -> bool {
     list.lines().take(4096).any(|line| {
         let Some((id, _)) = line.split_once(' ') else { return false };
         if id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { return false; }
-        read(&dir.join(format!("{id}.txt"))).is_some_and(|text| text.lines().any(|l| {
-            (l.starts_with("fp_parts_") || l.starts_with("tp_parts_")) && l.ends_with(".nvk")
-        }))
+        read(&dir.join(format!("{id}.txt"))).is_some_and(|text| {
+            // The parts of a shot (bolt, pump, lever): data cooked before 2026-12-24 has a
+            // reload's alone.
+            let shots: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("fp_attack ")).collect();
+            text.lines().filter_map(|l| l.strip_prefix("fp_parts_")?.split_once(' ')).any(|(key, file)| {
+                file.ends_with(".nvk") && shots.iter().any(|clip| key.strip_suffix(clip).is_some_and(|k| k.ends_with('_')))
+            })
+        })
     })
 }
 
@@ -956,9 +961,15 @@ mod tests {
         assert!(!done.join("weapons").exists() && !done.join("texpak").exists());
         assert_eq!(jobs[1].after, [0]);
 
+        // Moving parts for the reload alone: cooked before the shots had them.
+        mark();
+        std::fs::write(&weapon, "fp_attack shot.nvk\nfp_reload arm.nvk\nfp_parts_a.nvm_arm.nvk moving.nvk\n").unwrap();
+        let mut jobs = parse_steps(steps).unwrap();
+        assert!(schedule(&mut jobs, &out, &done, None, None).unwrap().0 == [State::Waiting, State::Waiting]);
+
         // A current cook missing only ammo effects keeps the packed files.
         mark();
-        std::fs::write(&weapon, "fp_parts_a.nvm_arm.nvk moving.nvk\n").unwrap();
+        std::fs::write(&weapon, "fp_attack shot.nvk\nfp_reload arm.nvk\nfp_parts_a.nvm_shot.nvk moving.nvk\n").unwrap();
         let (state, _) = schedule(&mut jobs, &out, &done, None, None).unwrap();
         assert!(state == [State::Waiting, State::Done]);
         assert_eq!(jobs[0].args, ["--ammo-effects"]);
@@ -1027,9 +1038,13 @@ mod step_tests {
     #[test]
     fn the_built_in_list_is_sound() {
         let steps = parse_steps(STEPS).unwrap();
-        // 43, then placedfx (1e09d182f) and air (the HUD's breath meter).
-        assert_eq!(steps.len(), 45);
+        // 43, then placedfx (1e09d182f), air (the HUD's breath meter), ambient (6163a739c), pools
+        // (94528252d) and marks (5588fb1f9).
+        assert_eq!(steps.len(), 48);
         let k = |n: &str| steps.iter().position(|s| s.name == n).unwrap();
+        for n in ["placedfx", "air", "ambient", "pools", "marks"] {
+            k(n);
+        }
         // Every step waits only for steps above it, so every one gets its turn.
         assert!(steps.iter().enumerate().all(|(i, s)| s.after.iter().all(|&a| a < i)));
         assert_eq!(steps[k("gamesnap")].after, [k("logic")]);

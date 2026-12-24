@@ -50,7 +50,7 @@ mod streaming_tests {
             }),
             area: None, pending: None, ready: None, nav: NavGraph::default(), away: None,
             route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(),
-            linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: Vec::new(), viewer: None, level_check: 0.0,
+            linked: BTreeSet::new(), arrivals: Default::default(), owed: 0.0, notes: Vec::new(), markers: Vec::new(), viewer: None, level_check: 0.0,
             ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default(),
         }
     }
@@ -142,6 +142,8 @@ mod streaming_tests {
 
 /// Cells loaded around the player's: uGridsToLoad 5 (two on each side).
 const GRID_REACH: i32 = 2;
+/// How long a frame puts people at their package's place, microseconds [design].
+const ARRIVE_US: u64 = 8_000;
 /// Extra pieces for short Travel packages that leave the loaded area.
 const ROUTE_PIECES: usize = 16;
 const ROUTE_REACH: i32 = 6;
@@ -349,6 +351,9 @@ pub struct GameAi {
     waiting: BTreeSet<FormId>,
     /// The places behind the area's doors (piece keys, [`Pieces::linked`]).
     linked: BTreeSet<Key>,
+    /// Those new here on a trip of the player's, still to be put where their package's walk
+    /// ends, the nearest first ([`GameAi::place_arrivals`]).
+    arrivals: std::collections::VecDeque<FormId>,
     /// Seconds to the next look at who is where (process levels).
     level_check: f32,
     /// Seconds of walking owed for hours waited or slept.
@@ -445,7 +450,7 @@ impl GameAi {
             locks,
             disabled,
         };
-        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), away: None, route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default() })
+        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), arrivals: Default::default(), away: None, route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default() })
     }
 
     /// The graph's doors as the game has them now: a lock a script or a pick changed or one
@@ -706,35 +711,17 @@ impl GameAi {
             }
         }
         part(2);
-        // Already where their package has them, on a trip of the player's.
-        let mut arrived = 0;
-        if arriving {
-            let linked = self.linked.clone();
-            let loaded = fnv_ai::LoadedArea { space, cells: match area {
-                Area::Int(_) => Default::default(),
-                Area::Ext(_, x, y) => (-GRID_REACH..=GRID_REACH).flat_map(|dx| (-GRID_REACH..=GRID_REACH).map(move |dy| (x + dx, y + dy))).collect(),
-            } };
-            let near = |p: fnv_nav::Place| {
-                loaded.holds(p.space, p.pos) || match p.space {
-                    Space::Interior(c) => linked.contains(&(0, 0, 0, c)),
-                    Space::World(w) => {
-                        let (x, y) = cell_of(p.pos);
-                        linked.contains(&(w, x, y, 0))
-                    }
-                }
-            };
-            for &id in &new_ones {
-                if self.ai.arrive(g, &self.nav, id, &near).is_some() {
-                    arrived += 1;
-                }
-            }
-        }
-        part(3);
-        // Their first packages and ways, the nearest first and a couple a frame.
+        // The nearest first.
         if let Some((_, eye)) = self.viewer {
             let far = |id: &FormId| actors.iter().find(|a| a.0 == id.0).map_or(f32::INFINITY, |a| (0..3).map(|k| (a.1[k] - eye[k]).powi(2)).sum());
             new_ones.sort_by(|a, b| far(a).total_cmp(&far(b)));
         }
+        // Already where their package has them, on a trip of the player's: as many as this
+        // frame has time for, the others in the next ones ([`GameAi::place_arrivals`]).
+        self.arrivals = if arriving { new_ones.iter().copied().collect() } else { Default::default() };
+        let arrived = self.place_arrivals(g);
+        part(3);
+        // Their first packages and ways, one a frame.
         self.ai.queue_first_steps(new_ones);
         let _ = self.levels(g);
         self.level_check = 0.5;
@@ -749,6 +736,31 @@ impl GameAi {
             gone.len(),
             (crate::now_us() - t) as f32 / 1000.0
         ))
+    }
+
+    /// Puts those who wait for it where their package's walk ends, until [`ARRIVE_US`] of the
+    /// frame are gone (22 people of Primm in one frame: 78 ms on the Vita, the user's play of
+    /// 2026-12-24). Returns how many were put somewhere.
+    fn place_arrivals(&mut self, g: &mut fnv_game::Game<'static>) -> usize {
+        let Some(area) = self.area.filter(|_| !self.arrivals.is_empty()) else { return 0 };
+        let t = crate::now_us();
+        let linked = &self.linked;
+        let near = |p: fnv_nav::Place| match (p.space, area) {
+            (Space::Interior(c), Area::Int(a)) if c == a => true,
+            (Space::Interior(c), _) => linked.contains(&(0, 0, 0, c)),
+            (Space::World(w), _) => {
+                let (x, y) = cell_of(p.pos);
+                matches!(area, Area::Ext(aw, ax, ay) if aw == w && (x - ax).abs() <= GRID_REACH && (y - ay).abs() <= GRID_REACH) || linked.contains(&(w, x, y, 0))
+            }
+        };
+        let mut put = 0;
+        while let Some(id) = self.arrivals.pop_front() {
+            put += usize::from(self.ai.arrive(g, &self.nav, id, &near).is_some());
+            if crate::now_us().saturating_sub(t) >= ARRIVE_US {
+                break;
+            }
+        }
+        put
     }
 
     /// Those out of the player's surroundings with a way still to go (one sent home, a
@@ -930,6 +942,7 @@ impl GameAi {
             AI_NPC_US[k].fetch_add(now.saturating_sub(t), std::sync::atomic::Ordering::Relaxed);
             t = now;
         };
+        self.place_arrivals(g);
         self.level_check -= dt;
         let mut lines = if self.level_check <= 0.0 {
             self.level_check = 0.5;
