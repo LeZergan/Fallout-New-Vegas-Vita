@@ -1213,6 +1213,7 @@ fn main() {
                             CompassMark { bearing: h + 120.0, kind: MarkKind::Quest },
                         ];
                         let v = nvv_game::hud::HudView {
+                            shielded: false,
                             health: 0.8,
                             ap: 0.6,
                             ap_queued: 0.0,

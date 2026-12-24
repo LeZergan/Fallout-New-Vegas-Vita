@@ -10,7 +10,7 @@ const HEAD: usize = 12 + 257 * 4;
 const ROW: usize = 20;
 const MAGIC: &[u8] = b"NVT1";
 
-fn checksum(bytes: &[u8]) -> u64 {
+pub(crate) fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     })

@@ -17,6 +17,7 @@ fn main() {
     println!("cargo:rustc-env=NVV_BUILD={y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rest / 3600, rest % 3600 / 60);
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rustc-check-cfg=cfg(for_emulator)");
+    println!("cargo:rustc-check-cfg=cfg(shader_pack)");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("vita") {
         return; // host builds (cargo check/test on the PC) link nothing of the Vita
     }
@@ -27,6 +28,10 @@ fn main() {
         // The emulator's own vitaGL: a package for the emulator.
         if own.ends_with("vita3k") {
             println!("cargo:rustc-cfg=for_emulator");
+        }
+        // A vitaGL built with vitagl/nvv_shader_pack.c.
+        if std::path::Path::new(&own).join("build/source/nvv_shader_pack.c").exists() {
+            println!("cargo:rustc-cfg=shader_pack");
         }
         println!("cargo:rerun-if-changed={own}/libvitaGL.a");
         println!("cargo:rustc-link-search=native={own}");
@@ -47,6 +52,11 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_DEVSCRIPT").is_some() {
         println!("cargo:rustc-link-arg=-Wl,--wrap=sceGxmDisplayQueueAddEntry");
         println!("cargo:rustc-link-arg=-Wl,--wrap=sceGxmEndScene");
+        // What the main thread waits for (src/waits.rs).
+        for f in ["sceIoOpen", "sceIoRead", "sceIoPread", "sceIoGetstat", "sceIoDopen", "sceIoClose", "sceKernelWaitSema", "sceKernelLockMutex", "sceGxmFinish",
+            "sceGxmNotificationWait", "sceGxmMapMemory", "sceKernelAllocMemBlock", "sceKernelDelayThread", "sceGxmShaderPatcherCreateFragmentProgram"] {
+            println!("cargo:rustc-link-arg=-Wl,--wrap={f}");
+        }
     }
     // Order matters for static archives: users first, their dependencies after.
     for lib in [

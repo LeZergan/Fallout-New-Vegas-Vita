@@ -1,0 +1,63 @@
+--- a/source/custom_shaders.c	2026-12-24 04:29:05.248294600 +0300
++++ b/source/custom_shaders.c	2026-12-24 04:29:10.007600300 +0300
+@@ -35,6 +35,7 @@
+ #include "utils/xxhash_utils.h"
+ #ifdef HAVE_SHADER_CACHE
+ char vgl_shader_cache_path[256];
++void *nvv_shader_read(const char *fname, char kind, uint64_t hash, size_t *size); // nvv_shader_pack.c
+ #endif
+ #ifdef HAVE_TEX_CACHE
+ char vgl_file_cache_path[256];
+@@ -2005,15 +2006,11 @@
+ 	uint64_t hash = XXH3_64bits(s->source, s->size);
+ 	uint8_t subdir_hash = hash >> 56;
+ 	int fname_len = sprintf(fname, "%s/%s/%02X/%016llX.gxp", vgl_shader_cache_path, s->type == GL_VERTEX_SHADER ? "v" : "f", subdir_hash, hash);
+-	SceUID f = sceIoOpen(fname, SCE_O_RDONLY, 0777);
+-	if (f >= 0) {
++	size_t sz;
++	void *buf = nvv_shader_read(fname, s->type == GL_VERTEX_SHADER ? 'v' : 'f', hash, &sz);
++	if (buf) {
+ 		vgl_free(s->source);
+ 		s->source = NULL;
+-		size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+-		sceIoLseek(f, 0, SCE_SEEK_SET);
+-		void *buf = vglMalloc(sz);
+-		sceIoRead(f, buf, sz);
+-		sceIoClose(f);
+ 		unserialize_shader(buf, sz, s, GL_FALSE);
+ 		vgl_free(buf);
+ 		return;
+@@ -2392,13 +2389,9 @@
+ 			uint64_t hash = XXH3_64bits(p->vshader->source, p->vshader->size);
+ 			uint8_t subdir_hash = hash >> 56;
+ 			fname_len = sprintf(vert_fname, "%s/v/%02X/%016llX.gxp", vgl_shader_cache_path, subdir_hash, hash);
+-			SceUID f = sceIoOpen(vert_fname, SCE_O_RDONLY, 0777);
+-			if (f >= 0) {
+-				size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+-				sceIoLseek(f, 0, SCE_SEEK_SET);
+-				void *buf = vglMalloc(sz);
+-				sceIoRead(f, buf, sz);
+-				sceIoClose(f);
++			size_t sz;
++			void *buf = nvv_shader_read(vert_fname, 'v', hash, &sz);
++			if (buf) {
+ 				unserialize_shader(buf, sz, p->vshader, GL_TRUE);
+ 				vgl_free(buf);
+ 			}
+@@ -2407,13 +2400,9 @@
+ 			uint64_t hash = XXH3_64bits(p->fshader->source, p->fshader->size);
+ 			uint8_t subdir_hash = hash >> 56;
+ 			fname_len = sprintf(frag_fname, "%s/f/%02X/%016llX.gxp", vgl_shader_cache_path, subdir_hash, hash);
+-			SceUID f = sceIoOpen(frag_fname, SCE_O_RDONLY, 0777);
+-			if (f >= 0) {
+-				size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+-				sceIoLseek(f, 0, SCE_SEEK_SET);
+-				void *buf = vglMalloc(sz);
+-				sceIoRead(f, buf, sz);
+-				sceIoClose(f);
++			size_t sz;
++			void *buf = nvv_shader_read(frag_fname, 'f', hash, &sz);
++			if (buf) {
+ 				unserialize_shader(buf, sz, p->fshader, GL_TRUE);
+ 				vgl_free(buf);
+ 			}

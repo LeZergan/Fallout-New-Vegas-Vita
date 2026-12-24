@@ -22,9 +22,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// The `.000`... parts kept open per [`Pack`] (the Vita has 256 file handles for all): every part
-/// of the textures, and of the world those around the player and its rooms.
-const MAX_OPEN_PARTS: usize = 16;
+/// The `.000`... parts kept open by all packs together. The Vita refused opens (0x80010018, no
+/// file handle left) while 51 parts could stand open, 16 a pack, beside the sounds, the music
+/// and the log: a weapon's file "missing", people's textures read again in the frame
+/// (2026-12-24). The parts asked for longest ago are closed for others.
+const MAX_OPEN_PARTS: usize = 32;
+
+/// Parts that stand open: whose ([`Pack::id`]), which, and the handle, the latest used last.
+type OpenParts = Mutex<VecDeque<(u32, u16, Arc<File>)>>;
+static OPEN_PARTS: OnceLock<Arc<OpenParts>> = OnceLock::new();
 /// Files this near each other in a part are read in one go: 32 KiB take the card less than three
 /// milliseconds, about what asking it again does [design; not measured on the device].
 const GAP: u32 = 32 << 10;
@@ -129,7 +135,8 @@ pub struct Pack {
     any_ext: bool,
     entries: Vec<Entry>,
     part_count: usize,
-    pool: Mutex<VecDeque<(u16, Arc<File>)>>,
+    /// All packs' ([`OPEN_PARTS`]).
+    pool: Arc<OpenParts>,
     // Serialize cold opens only. A hit never waits on the card under the pool lock.
     opening: Mutex<()>,
 }
@@ -153,7 +160,7 @@ impl Pack {
             any_ext,
             entries,
             part_count,
-            pool: Mutex::new(VecDeque::with_capacity(MAX_OPEN_PARTS)),
+            pool: OPEN_PARTS.get_or_init(Default::default).clone(),
             opening: Mutex::new(()),
         })
     }
@@ -242,9 +249,10 @@ impl Pack {
 
     fn cached_part(&self, part: u16) -> Option<Arc<File>> {
         let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
-        let index = pool.iter().rposition(|(p, _)| *p == part)?;
-        let (_, file) = pool.remove(index)?;
-        pool.push_back((part, file.clone()));
+        let index = pool.iter().rposition(|(id, p, _)| *id == self.id && *p == part)?;
+        let open = pool.remove(index)?;
+        let file = open.2.clone();
+        pool.push_back(open);
         Some(file)
     }
 
@@ -269,10 +277,17 @@ impl Pack {
         if let Some(hit) = self.cached_part(part) {
             return Some(hit);
         }
+        // The oldest is closed before another is opened, so that there is a handle for it.
+        let evicted = {
+            let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+            if pool.len() >= MAX_OPEN_PARTS { pool.pop_front() } else { None }
+        };
+        drop(evicted);
         let file = Arc::new(open()?);
         let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
-        let evicted = if pool.len() == MAX_OPEN_PARTS { pool.pop_front() } else { None };
-        pool.push_back((part, file.clone()));
+        // Another pack may have opened one meanwhile.
+        let evicted = if pool.len() >= MAX_OPEN_PARTS { pool.pop_front() } else { None };
+        pool.push_back((self.id, part, file.clone()));
         drop(pool);
         drop(evicted);
         Some(file)
@@ -841,7 +856,7 @@ mod tests {
         let pack = Pack {
             id: 0, dir: PathBuf::new(), stem: String::new(), any_ext: false,
             entries: Vec::new(), part_count: 2,
-            pool: Mutex::new(VecDeque::with_capacity(MAX_OPEN_PARTS)), opening: Mutex::new(()),
+            pool: Default::default(), opening: Mutex::new(()),
         };
         let open = || File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).ok();
         assert!(pack.part_with(2, || panic!("bad part")).is_none());

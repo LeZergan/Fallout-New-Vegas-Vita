@@ -587,6 +587,7 @@ pub mod codec;
 pub mod falloff;
 pub mod gputex;
 pub mod keep;
+pub mod small;
 pub mod wanted;
 pub mod worldpak;
 pub mod actors;

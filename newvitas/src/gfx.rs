@@ -91,7 +91,15 @@ pub fn init() -> Option<Gfx> {
     // or a texture: frames of 100-690 ms, the main thread asleep (the user's session,
     // 2026-12-22). Ahead of all but the sound's mix, on any core but the main thread's.
     unsafe {
-        sys::vglSetupGarbageCollector(90, cpu::other_cores());
+        #[cfg(feature = "devscript")]
+        let old = crate::blackbox::lab("oldgc");
+        #[cfg(not(feature = "devscript"))]
+        let old = false;
+        if old {
+            sys::vglSetupGarbageCollector(0x1000_0101, cpu::core_mask(2));
+        } else {
+            sys::vglSetupGarbageCollector(90, cpu::other_cores());
+        }
         sys::vglSetCircularPoolSize(config::GL_CIRCULAR_POOL);
     }
 

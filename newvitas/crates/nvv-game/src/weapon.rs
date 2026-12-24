@@ -320,16 +320,16 @@ impl WeaponDef {
     /// Reads weapon `id`'s `weapon/<id>.txt` (`nvv-actors --weapons`); falls back to `Fists` for [`FISTS_ID`],
     /// borrowing cooked `h2h` animations/impacts from an existing fist weapon when `000001F4.txt` is absent.
     pub fn load_id(dir: &Path, id: u32) -> Option<WeaponDef> {
-        match std::fs::read_to_string(dir.join("weapon").join(format!("{id:08X}.txt"))) {
-            Ok(text) => {
+        match nvv_cooked::small::text(dir, "weapon", &format!("{id:08X}.txt")) {
+            Some(text) => {
                 let mut w = WeaponDef::parse(&text);
                 w.id = id;
                 Some(w)
             }
-            Err(_) if id == FISTS_ID => {
+            None if id == FISTS_ID => {
                 let mut w = WeaponDef::fists();
                 for donor_id in [0x000E_5391u32, 0x0000_4347] {
-                    if let Ok(text) = std::fs::read_to_string(dir.join("weapon").join(format!("{donor_id:08X}.txt"))) {
+                    if let Some(text) = nvv_cooked::small::text(dir, "weapon", &format!("{donor_id:08X}.txt")) {
                         let donor = WeaponDef::parse(&text);
                         w.clips = donor.clips;
                         w.impacts = donor.impacts;
@@ -342,7 +342,7 @@ impl WeaponDef {
                 }
                 Some(w)
             }
-            Err(_) => None,
+            None => None,
         }
     }
 

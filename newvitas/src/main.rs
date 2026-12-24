@@ -10,8 +10,12 @@ mod devscript;
 mod display_trace;
 #[cfg(feature = "devscript")]
 mod stallwatch;
+#[cfg(feature = "devscript")]
+mod blackbox;
 #[cfg(target_os = "vita")]
 mod heap_lock;
+#[cfg(all(feature = "devscript", target_os = "vita"))]
+mod waits;
 mod snap_pool;
 mod formats;
 mod gameachievements;
@@ -77,7 +81,7 @@ mod mem;
 #[cfg(feature = "devscript")]
 mod memwho;
 mod small_cache;
-#[cfg(target_os = "vita")]
+#[cfg(all(target_os = "vita", feature = "devscript"))]
 mod storage;
 mod rulesaside;
 mod sys;
@@ -193,6 +197,15 @@ fn begin_again(old: world::World) -> Option<world::World> {
     world
 }
 
+/// Where the last start's small files are kept (`nvv_cooked::small`), and what they must be of.
+fn small_files() -> std::path::PathBuf {
+    std::path::Path::new(config::play_data_dir()).join("small.pack")
+}
+
+fn small_stamp() -> String {
+    format!("{} {}", env!("NVV_BUILD"), config::cooked_dir())
+}
+
 fn main() {
     log::init(config::DATA_DIR, config::LOG_FILE);
     info!("New Vitas {}, target {} FPS", env!("CARGO_PKG_VERSION"), config::TARGET_FPS);
@@ -211,6 +224,11 @@ fn main() {
     info!("Build: {} (install this VPK to run it)", env!("NVV_BUILD"));
     // NVForever's game layer is linked in (brought to the Vita): its build hook is unset.
     info!("Game layer: NVForever fnv-game linked (build hook set: {})", fnv_game::data::BUILD_LAP_HOOK.get().is_some());
+    #[cfg(all(feature = "devscript", target_os = "vita"))]
+    if blackbox::lab("nolift") {
+        heap_lock::LIFT_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+        info!("Lab: the heap's lock lifts nobody");
+    }
     cpu::pin_main();
     let _ = nvv_render::par::PLACE_BACKGROUND.set(cpu::background);
 
@@ -230,7 +248,7 @@ fn main() {
     cpu::set_clocks();
     cpu::report_clocks();
     let core3 = cpu::probe_core3();
-    #[cfg(target_os = "vita")]
+    #[cfg(all(target_os = "vita", feature = "devscript"))]
     if !gameos::on() {
         storage::start();
     }
@@ -270,6 +288,12 @@ fn main() {
         Some(p) => info!("Textures: the pack indexes {} textures in {} parts", p.len(), p.parts()),
         None => info!("Textures: no pack, textures.idx (loose files only)"),
     }
+    jobs::spawn(|| {
+        let t = now_us();
+        if let Some((files, bytes)) = nvv_cooked::small::recall(&small_files(), &small_stamp()) {
+            info!("Small files of the last start: {files} ({} KiB) in {} ms on a worker", bytes / 1024, (now_us() - t) / 1000);
+        }
+    });
     let mut world = world::load();
     if world.is_none() {
         log::booted();
@@ -279,6 +303,21 @@ fn main() {
         return;
     }
     mem::report("boot", arena_size, gfx.ram_pool, gfx.vram_pool);
+
+    jobs::spawn(|| {
+        let t = now_us();
+        let (files, bytes, differed) = nvv_cooked::small::keep(std::path::Path::new(config::cooked_dir()), &small_files(), &small_stamp());
+        info!("Small files kept in memory: {files} ({} KiB), read in {} ms on a worker{}", bytes / 1024, (now_us() - t) / 1000, if differed { ", written anew" } else { "" });
+    });
+
+    #[cfg(shader_pack)]
+    {
+        let t = now_us();
+        let (mut packed, mut own) = (0, 0);
+        // SAFETY: vitaGL's own memory, on the thread that draws (vitagl/nvv_shader_pack.c).
+        unsafe { sys::nvv_shader_pack_done(&mut packed, &mut own) };
+        info!("Shaders of this start: {packed} from the pack, {own} from files of their own; {} ms to keep them", (now_us() - t) / 1000);
+    }
 
     // Booted: the log's lines go to its writer thread again, its boot watch stops.
     log::booted();
@@ -319,6 +358,16 @@ fn main() {
     log::mark_main_thread();
     #[cfg(feature = "devscript")]
     stallwatch::start(main_tid);
+    #[cfg(all(feature = "devscript", target_os = "vita"))]
+    {
+        // Its threads take from the kernel's partition too, which is what ran out.
+        if blackbox::lab("box") {
+            blackbox::start(main_tid);
+        }
+        waits::start(main_tid);
+    }
+    #[cfg(feature = "devscript")]
+    let mut waited = String::new();
     loop {
         #[cfg(feature = "devscript")]
         stallwatch::beat();
@@ -346,6 +395,7 @@ fn main() {
                 #[cfg(feature = "devscript")]
                 let run = {
                     let mut line = samples.map(|(a, b)| b.report(a)).unwrap_or_default();
+                    line.push_str(&waited);
                     display_trace::append(&mut line);
                     nvv_render::cooked::plan_trace::append(&mut line);
                     line
@@ -471,7 +521,14 @@ fn main() {
         }
         let cpu = now_us() - start;
         #[cfg(feature = "devscript")]
-        { samples = run_start.zip(cpu::RunSample::read(main_tid)); }
+        {
+            samples = run_start.zip(cpu::RunSample::read(main_tid));
+            #[cfg(target_os = "vita")]
+            {
+                waited = waits::take();
+                waits::report_refused();
+            }
+        }
         last_cpu = cpu;
         jobs::add_main_busy(cpu);
         #[cfg(feature = "devscript")]

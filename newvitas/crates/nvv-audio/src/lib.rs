@@ -41,7 +41,89 @@ pub const RATE: u32 = 48_000;
 pub struct Sound {
     pub rate: u32,
     pub channels: u16,
-    pub data: Vec<i16>,
+    pub data: Samples,
+}
+
+/// Samples in a piece of [`Samples`]: 32 KiB.
+const PIECE: usize = 1 << 14;
+
+/// A decoded sound's samples in pieces of one size (the last as long as what is left). In one
+/// block each, the effects decoded again and again cut the Vita's heap to pieces: after 29
+/// minutes on the Strip 3.6 MB were refused with 55 MiB free (device log 2026-12-22, 1726.8 s).
+#[derive(Default)]
+pub struct Samples {
+    pieces: Vec<Box<[i16]>>,
+    len: usize,
+}
+
+impl Samples {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub fn at(&self, i: usize) -> i16 {
+        self.pieces[i / PIECE][i % PIECE]
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = i16> + '_ {
+        self.pieces.iter().flat_map(|p| p.iter().copied())
+    }
+
+    /// Bytes the pieces take.
+    pub fn bytes(&self) -> usize {
+        self.pieces.iter().map(|p| p.len() * 2).sum()
+    }
+}
+
+/// Makes [`Samples`] out of packets.
+struct Cutter {
+    done: Samples,
+    piece: Vec<i16>,
+}
+
+impl Cutter {
+    fn new() -> Cutter {
+        Cutter { done: Samples::default(), piece: Vec::with_capacity(PIECE) }
+    }
+
+    fn add(&mut self, mut s: &[i16]) {
+        while !s.is_empty() {
+            let n = s.len().min(PIECE - self.piece.len());
+            self.piece.extend_from_slice(&s[..n]);
+            s = &s[n..];
+            if self.piece.len() == PIECE {
+                self.cut();
+            }
+        }
+    }
+
+    /// The piece as it is: a block of just its length, the room to fill kept.
+    fn cut(&mut self) {
+        self.done.len += self.piece.len();
+        self.done.pieces.push(self.piece.as_slice().into());
+        self.piece.clear();
+    }
+
+    fn end(mut self) -> Samples {
+        if !self.piece.is_empty() {
+            self.cut();
+        }
+        self.done.pieces.shrink_to_fit();
+        self.done
+    }
+}
+
+impl From<Vec<i16>> for Samples {
+    fn from(v: Vec<i16>) -> Samples {
+        let mut c = Cutter::new();
+        c.add(&v);
+        c.end()
+    }
 }
 
 impl Sound {
@@ -63,8 +145,6 @@ struct Reader {
     /// The last packet's conversion buffer, kept (its capacity, channels): one allocation
     /// per packet less.
     sb: Option<(u64, usize, SampleBuffer<i16>)>,
-    /// Frames the file says it holds, when it says (WAV always, Ogg usually).
-    frames: Option<u64>,
 }
 
 fn open(bytes: Arc<[u8]>, ext: &str) -> Result<Reader, String> {
@@ -121,8 +201,7 @@ fn open_source(source: Box<dyn MediaSource>, ext: &str) -> Result<Reader, String
     let decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| e.to_string())?;
     let rate = track.codec_params.sample_rate.ok_or("no sample rate")?;
     let channels = track.codec_params.channels.map_or(1, |c| c.count()) as u16;
-    let frames = track.codec_params.n_frames;
-    Ok(Reader { track: track.id, format, decoder, rate, channels, sb: None, frames })
+    Ok(Reader { track: track.id, format, decoder, rate, channels, sb: None })
 }
 
 impl Reader {
@@ -178,16 +257,23 @@ pub fn duration(bytes: Arc<[u8]>, ext: &str) -> Option<f32> {
 
 /// Decodes a whole sound file; `ext` (`ogg`, `wav`, `mp3`) is a hint for the format.
 pub fn decode(bytes: Vec<u8>, ext: &str) -> Result<Sound, String> {
-    let mut r = open(bytes.into(), ext)?;
-    // Sized from the header: grown by doubling, a sound kept in memory held up to twice its
-    // samples and its last growth asked for a block three times as large at once (a 3 MiB
-    // block refused after a door, codex-crash-20261218 517.8 s). A header that lies only
-    // costs a growth; 64 Mi samples at most are reserved from it.
-    let mut data = Vec::with_capacity(r.frames.map_or(0, |f| (f.saturating_mul(r.channels as u64)).min(64 << 20) as usize));
-    while r.next(&mut data).is_some() {}
-    if data.capacity() > data.len() + data.len() / 8 {
-        data.shrink_to_fit();
+    whole(open(bytes.into(), ext)?)
+}
+
+/// As [`decode`], the file read as it is decoded: never whole in memory.
+pub fn decode_file(path: &std::path::Path, ext: &str) -> Result<Sound, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    whole(Source::File(TrackFile(Arc::new(file), len)).reader(ext)?)
+}
+
+fn whole(mut r: Reader) -> Result<Sound, String> {
+    let (mut cutter, mut packet) = (Cutter::new(), Vec::new());
+    while r.next(&mut packet).is_some() {
+        cutter.add(&packet);
+        packet.clear();
     }
+    let data = cutter.end();
     if data.is_empty() {
         return Err("no samples".into());
     }
@@ -629,8 +715,9 @@ impl Mixer {
             let (g0, g1) = (p.current, p.target.map(|x| x * volume));
             let alive_after;
             let mut short = false;
+            let whole = if let Body::Clip(s) = &p.body { Some(s.clone()) } else { None };
             let data: &[i16] = match &mut p.body {
-                Body::Clip(s) => &s.data,
+                Body::Clip(_) => &[],
                 Body::Inline(s) => {
                     if g0 == [0.0; 2] && g1 == [0.0; 2] {
                         let to = p.pos + step * frames as f64;
@@ -663,7 +750,7 @@ impl Mixer {
                     &q.pcm[q.consumed..]
                 }
             };
-            let total = data.len() / channels.max(1);
+            let total = whole.as_ref().map_or(data.len(), |s| s.data.len()) / channels.max(1);
             if total == 0 {
                 self.starved |= short && frames > 0;
                 return short;
@@ -689,8 +776,11 @@ impl Mixer {
                 let gl = g0[0] + (g1[0] - g0[0]) * t;
                 let gr = g0[1] + (g1[1] - g0[1]) * t;
                 let sample = |c: usize| {
-                    let a = data[i * channels + c] as f32;
-                    let b = data[j * channels + c] as f32;
+                    let (i, j) = (i * channels + c, j * channels + c);
+                    let (a, b) = match &whole {
+                        Some(s) => (s.data.at(i) as f32, s.data.at(j) as f32),
+                        None => (data[i] as f32, data[j] as f32),
+                    };
                     a + (b - a) * frac
                 };
                 let (l, r) = if channels >= 2 { (sample(0), sample(1)) } else { let m = sample(0); (m, m) };
@@ -778,9 +868,10 @@ mod tests {
         for n in [1usize, 1000, 100_003, 400_000] {
             let s = decode(wav(n), "wav").expect("decodes");
             assert_eq!(s.data.len(), n);
-            assert!(s.data.capacity() <= n + n / 8, "{n}: capacity {}", s.data.capacity());
+            assert_eq!(s.data.bytes(), n * 2, "{n}: more held than the samples");
+            assert!(s.data.pieces.iter().all(|p| p.len() <= PIECE), "{n}: a piece too long");
             if n > 299 {
-                assert_eq!(s.data[299], 149);
+                assert_eq!(s.data.at(299), 149);
             }
         }
     }
@@ -789,7 +880,7 @@ mod tests {
 
     fn tone(rate: u32, seconds: f32) -> Sound {
         let n = (rate as f32 * seconds) as usize;
-        Sound { rate, channels: 1, data: (0..n).map(|i| ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 10000.0) as i16).collect() }
+        Sound { rate, channels: 1, data: (0..n).map(|i| ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 10000.0) as i16).collect::<Vec<_>>().into() }
     }
 
     #[test]
@@ -1013,9 +1104,16 @@ mod tests {
 
     #[test]
     fn wav_round_trip() {
-        let s: Vec<i16> = (0..9600).map(|i| (i % 200) as i16 * 100).collect();
+        let s: Vec<i16> = (0..48_000).map(|i| (i % 200) as i16 * 100).collect();
         let d = decode(wav_bytes(&s), "wav").unwrap();
         assert_eq!((d.rate, d.channels, d.data.len()), (RATE, 2, s.len()));
-        assert_eq!(&d.data[..10], &s[..10]);
+        assert!(d.data.iter().eq(s.iter().copied()));
+        // Read as it goes, the same samples; as one block, the same place for each.
+        let f = std::env::temp_dir().join(format!("nvv-audio-pieces-{}.wav", std::process::id()));
+        std::fs::write(&f, wav_bytes(&s)).unwrap();
+        let g = decode_file(&f, "wav").unwrap();
+        let _ = std::fs::remove_file(&f);
+        assert!(g.data.iter().eq(s.iter().copied()));
+        assert!((0..s.len()).all(|i| g.data.at(i) == s[i]));
     }
 }

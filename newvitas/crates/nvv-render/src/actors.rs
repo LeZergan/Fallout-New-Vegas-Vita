@@ -19,6 +19,8 @@ use std::time::Instant;
 
 /// Model files read at once on the workers, at most.
 const MAX_MODEL_READS: usize = 2;
+/// Times a worker asks again for textures of a model that came back empty.
+const READS_AGAIN: u8 = 3;
 /// As many at once, and that long on uploads a frame, behind a loading picture.
 const LOADING_MODEL_READS: usize = 6;
 const LOADING_UPLOAD_MS: f32 = 16.0;
@@ -631,6 +633,8 @@ pub struct ActorSet {
     clip_tx: Sender<(String, Option<AnimFile>)>,
     clip_rx: Receiver<(String, Option<AnimFile>)>,
     clips_pending: std::collections::HashSet<String>,
+    /// How often a model's empty textures were asked for again ([`READS_AGAIN`] at most).
+    read_again: HashMap<String, u8>,
     /// Longest main-thread upload in one frame since the last `take_upload_ms`.
     upload_ms_max: f32,
 }
@@ -867,6 +871,7 @@ impl ActorSet {
             clip_tx,
             clip_rx,
             clips_pending: Default::default(),
+            read_again: Default::default(),
             rigs: RigReads::new(), rigs_wanted: Vec::new(),
             upload_ms_max: 0.0,
         }))
@@ -949,6 +954,7 @@ impl ActorSet {
             clip_tx,
             clip_rx,
             clips_pending: Default::default(),
+            read_again: Default::default(),
             rigs: RigReads::new(), rigs_wanted: Vec::new(),
             upload_ms_max: 0.0,
         })
@@ -1939,7 +1945,7 @@ impl ActorSet {
     }
 
     /// Uploads models the workers read, within the frame budget.
-    fn collect(&mut self, r: &mut Renderer) {
+    fn collect(&mut self, r: &mut Renderer, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
         self.rigs.collect(&mut self.skeletons);
         while let Ok((name, a)) = self.clip_rx.try_recv() {
             self.clips_pending.remove(&name);
@@ -1949,6 +1955,28 @@ impl ActorSet {
         let t = Instant::now();
         while t.elapsed().as_secs_f32() * 1000.0 < if self.loading { LOADING_UPLOAD_MS } else { UPLOAD_BUDGET_MS } {
             let Ok((name, load)) = self.rx.try_recv() else { break };
+            // A texture the worker could not read (the card refuses a file now and then on the
+            // Vita): asked for again on a worker. The upload below would read it here, 77-276 ms
+            // of a frame (2026-12-24).
+            let missing = |load: &ModelRead| load.as_ref().is_some_and(|(_, tex)| tex.iter().any(|(n, b)| b.is_none() && r.textures.lookup_shared(n).is_none()));
+            if !self.sync && missing(&load) {
+                let again = self.read_again.entry(name.clone()).or_default();
+                if *again < READS_AGAIN {
+                    *again += 1;
+                    let (dir, tx) = (self.dir.clone(), self.tx.clone());
+                    spawn(Box::new(move || {
+                        let load = load.map(|(f, mut tex)| {
+                            for (n, b) in tex.iter_mut().filter(|t| t.1.is_none()) {
+                                *b = nvv_cooked::read_texture(&dir, n);
+                            }
+                            (f, tex)
+                        });
+                        let _ = tx.send((name, load));
+                    }));
+                    continue;
+                }
+            }
+            self.read_again.remove(&name);
             self.pending.remove(&name);
             self.upload(r, &name, load);
         }
@@ -2051,7 +2079,7 @@ impl ActorSet {
             r.shadows = Some(sh);
         }
         mark(0, &mut t);
-        self.collect(r);
+        self.collect(r, spawn);
         // The skeletons something asked for since the last draw.
         let mut wanted = std::mem::take(&mut self.rigs_wanted);
         wanted.retain(|n| !self.skeletons.contains_key(n));
@@ -3612,6 +3640,31 @@ mod tests {
         for slot in 0..64 {
             assert_eq!(hl_at_cpu(all, slot as f32), 1.0, "all-ones slot {slot}");
         }
+    }
+
+    /// Every model of the cooked folder as a worker reads it: a texture that comes back empty
+    /// is asked for again on the main thread, on the frame the model goes up.
+    #[test]
+    #[ignore = "needs the cooked data (NVV_COOKED)"]
+    fn workers_bring_every_texture_of_a_model() {
+        let dir = std::path::PathBuf::from(std::env::var("NVV_COOKED").unwrap());
+        let mut names: Vec<String> = std::fs::read_dir(dir.join(fmt::ACTOR_DIR).join("models")).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        for sub in ["actors.txt", "loose.txt"] {
+            let text = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join(sub)).unwrap_or_default();
+            names.extend(text.split(|c: char| c.is_whitespace() || ",;|=".contains(c)).filter(|w| w.ends_with(".nvm")).map(str::to_string));
+        }
+        names.sort_unstable();
+        names.dedup();
+        let (mut models, mut empty) = (0, std::collections::BTreeMap::<String, usize>::new());
+        for n in &names {
+            let Some((_, tex)) = ActorSet::read_model(&dir, n) else { continue };
+            models += 1;
+            for (t, _) in tex.iter().filter(|t| t.1.is_none()) {
+                *empty.entry(t.clone()).or_default() += 1;
+            }
+        }
+        println!("{models} models of {} names; textures that came back empty: {} {:?}", names.len(), empty.len(), empty.iter().take(12).collect::<Vec<_>>());
+        assert!(models > 0 && empty.is_empty());
     }
 
     #[test]

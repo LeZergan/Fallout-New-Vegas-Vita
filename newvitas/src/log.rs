@@ -205,7 +205,7 @@ pub fn set_last_part(name: &'static str) {
     LAST_PART_LEN.store(name.len(), Ordering::Release);
 }
 
-fn last_part() -> &'static str {
+pub fn last_part() -> &'static str {
     let n = LAST_PART_LEN.load(Ordering::Acquire);
     let p = LAST_PART.load(Ordering::Relaxed);
     if p.is_null() || n == 0 {

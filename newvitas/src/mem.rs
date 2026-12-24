@@ -159,6 +159,8 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
         mib(f.cdram as u64),
         mib(f.phycont as u64),
     );
+    #[cfg(all(target_os = "vita", feature = "devscript"))]
+    crate::info!("MEM largest block of the heap to be had: {:.1} MiB", mib(largest() as u64));
     #[cfg(target_os = "vita")]
     {
         let (waits, lifts, worst) = crate::heap_lock::take_waits();
@@ -174,6 +176,25 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
     }
 }
 
+
+/// The largest block the heap has to give, to 256 KiB (asked for and given back).
+#[cfg(all(target_os = "vita", feature = "devscript"))]
+fn largest() -> usize {
+    let (mut yes, mut no) = (0usize, 512usize);
+    while no - yes > 1 {
+        let n = (yes + no) / 2;
+        let l = std::alloc::Layout::from_size_align(n << 18, 8).unwrap();
+        // SAFETY: a plain block, freed at once.
+        let p = unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, l) };
+        if p.is_null() {
+            no = n;
+        } else {
+            unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, p, l) };
+            yes = n;
+        }
+    }
+    yes << 18
+}
 
 /// Nothing is kept (a test's comparison).
 #[cfg(feature = "devscript")]
@@ -208,6 +229,11 @@ pub fn report_kept() {
         "CARD waited for {} reads, {:.1} MiB; ahead {} reads, {:.1} MiB; {} parts opened | from memory {} files, {:.1} MiB | kept {:.1} of {:.1} MiB",
         s.reads - s.ahead, mib(s.read_bytes - s.ahead_bytes), s.ahead, mib(s.ahead_bytes), s.opens, s.hits, mib(s.hit_bytes), mib(keep::held() as u64), mib(keep::budget() as u64)
     );
+    #[cfg(all(target_os = "vita", feature = "devscript"))]
+    {
+        let (now, most) = crate::waits::open_files();
+        crate::info!("CARD files open {now}, {most} at most");
+    }
 }
 
 /// The system allocator: when it has no memory to give, the files kept in memory go and it is

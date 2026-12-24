@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Optional app-bundled reader. Same boot marker convention as VitaPlatformBoost.h.
-//! Runs once before the asset workers. No tai config edits or module unload.
+//! Test builds only, and only where `ux0:data/newvitas/storage.on` exists: the kernel module that
+//! speeds the card's large reads up. It takes 256 to 512 KiB of the kernel's own partition
+//! (ScePhyMemPartKD) for as long as the console runs. With 432 KiB free there at the game's start
+//! (console output of 2026-12-24) it left 176, the rest of the start used those up, and at 0 the
+//! console stood still. No player's build has or loads it.
+//! Same boot marker convention as VitaPlatformBoost.h. No tai config edits or module unload.
 use std::io::{Read, Write};
 
 #[link(name = "taihen_stub_weak", kind = "static")]
@@ -16,7 +20,7 @@ extern "C" {
 pub fn start() {
     const MODULE: &str = "ux0:app/NVTS00001/module/nvv_storage.skprx";
     const MARKER: &str = "ux0:data/newvitas/storage.boot";
-    if !std::path::Path::new("app0:module/nvv_storage.skprx").is_file() || std::path::Path::new("ux0:data/newvitas/storage.off").exists() {
+    if !std::path::Path::new("ux0:data/newvitas/storage.on").exists() || !std::path::Path::new("app0:module/nvv_storage.skprx").is_file() {
         crate::info!("Storage: standard reads");
         return;
     }

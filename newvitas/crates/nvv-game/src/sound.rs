@@ -68,7 +68,7 @@ pub struct SoundCache {
 }
 
 fn sound_bytes(s: &Option<Arc<Sound>>) -> usize {
-    s.as_ref().map_or(0, |s| s.data.len() * 2)
+    s.as_ref().map_or(0, |s| s.data.bytes())
 }
 
 impl SoundCache {
@@ -441,7 +441,7 @@ impl GameSound {
 
     fn decode(dir: &Path, rel: &str) -> Option<Arc<Sound>> {
         let ext = rel.rsplit('.').next().unwrap_or("wav").to_string();
-        std::fs::read(dir.join(rel)).ok().and_then(|b| nvv_audio::decode(b, &ext).ok()).map(Arc::new)
+        nvv_audio::decode_file(&dir.join(rel), &ext).ok().map(Arc::new)
     }
 
     /// Decodes `files` now (the sounds the player makes, at boot); how many decoded.
@@ -750,7 +750,7 @@ mod cache_tests {
     use super::*;
 
     fn snd(bytes: usize) -> Option<Arc<Sound>> {
-        Some(Arc::new(Sound { rate: 22050, channels: 1, data: vec![0; bytes / 2] }))
+        Some(Arc::new(Sound { rate: 22050, channels: 1, data: vec![0; bytes / 2].into() }))
     }
 
     #[test]

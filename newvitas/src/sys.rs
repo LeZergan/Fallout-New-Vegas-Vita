@@ -198,6 +198,9 @@ extern "C" {
     pub fn sceAppMgrGrowMemory(size: c_uint, kill_mini_apps: c_int) -> c_int;
     /// Ends this process and starts `path` in its place (the app again, to load a save).
     pub fn sceAppMgrLoadExec(path: *const c_char, argv: *const *const c_char, opt: *const c_void) -> c_int;
+    /// vitagl/nvv_shader_pack.c, in our vitaGL.
+    #[cfg(shader_pack)]
+    pub fn nvv_shader_pack_done(from_pack: *mut c_int, from_files: *mut c_int);
     pub fn sceKernelAllocMemBlock(name: *const c_char, ty: c_uint, size: c_uint, opt: *mut c_void) -> SceUID;
     pub fn sceKernelGetMemBlockBase(uid: SceUID, base: *mut *mut c_void) -> c_int;
     pub fn sceKernelFreeMemBlock(uid: SceUID) -> c_int;
@@ -293,6 +296,7 @@ extern "C" {
     /// libshacccg.suprx cannot be loaded.
     pub fn start_shader_compiler() -> u8;
     pub fn vglAlloc(size: c_uint, ty: c_uint) -> *mut c_void;
+    pub fn sceDisplayGetFrameBuf(buf: *mut SceDisplayFrameBuf, sync: c_int) -> c_int;
     pub fn sceDisplaySetFrameBuf(buf: *const SceDisplayFrameBuf, sync: c_int) -> c_int;
     pub fn glClearColor(r: f32, g: f32, b: f32, a: f32);
     pub fn glClear(mask: c_uint);

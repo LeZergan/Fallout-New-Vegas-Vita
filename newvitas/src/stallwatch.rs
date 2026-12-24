@@ -7,7 +7,7 @@ use crate::cpu::RunSample;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-const MOST: usize = 48;
+pub const MOST: usize = 48;
 static THREADS: [AtomicI32; MOST] = [const { AtomicI32::new(0) }; MOST];
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 /// When the main thread began its frame (µs).
@@ -31,8 +31,14 @@ pub fn join() {
     }
 }
 
+/// The `k`th thread that joined (0: none).
+pub fn thread_at(k: usize) -> i32 {
+    if k < COUNT.load(Relaxed).min(MOST) { THREADS[k].load(Relaxed) } else { 0 }
+}
+
 /// The main thread begins a frame.
 pub fn beat() {
+    crate::blackbox::beat();
     BEAT.store(if ON.load(Relaxed) { crate::now_us() } else { 0 }, Relaxed);
 }
 

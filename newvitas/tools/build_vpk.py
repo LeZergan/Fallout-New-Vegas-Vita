@@ -33,8 +33,11 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=0)
     ap.add_argument("--cargo-prefix", default="", help="words put before `cargo` (a build lock)")
     ap.add_argument("--storage-source", default=os.environ.get("NVV_STORAGE_SOURCE"),
-                    help="directory containing the supplied Bloxicon storage sources")
+                    help="test builds only: directory containing the supplied Bloxicon storage sources")
     a = ap.parse_args()
+    if a.storage_source and "devscript" not in a.features:
+        # It takes the kernel's own memory, and the console with it (src/storage.rs).
+        ap.error("no kernel module in a player's package: --storage-source goes with --features devscript")
     if not a.sdk:
         ap.error("name the VitaSDK with --sdk or $VITASDK")
     sdk = pathlib.Path(a.sdk).resolve()

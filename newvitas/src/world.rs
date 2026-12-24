@@ -1636,6 +1636,7 @@ pub fn load() -> Option<World> {
     loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, 0.05);
     // After the picture is up: the particles take some 5 s on the Vita.
     let blast_fx = crate::blastfx::BlastFx::load(&mut r, Path::new(config::cooked_dir()), blast_ahead.take());
+    let mark_draw = nvv_render::marks::Marks::new(&r).map_err(|e| crate::warn!("Marks: {e}")).ok();
     let placed_fx = crate::blastfx::PlacedFx::load(&mut r, Path::new(config::cooked_dir()), placed_ahead.take());
     loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, 0.2);
     let cx = GOODSPRINGS.0 as f32 * 4096.0 + 2048.0;
@@ -1944,7 +1945,9 @@ pub fn load() -> Option<World> {
         mark_kinds: None,
         marks: Default::default(),
         mark_casts: Vec::new(),
-        mark_draw: None,
+        // Its program is made here: made at the first shot or blast it held that frame 0.6 s
+        // on the Vita (2026-12-24).
+        mark_draw,
         npc_steps: Default::default(),
         last_viewproj: Mat4::IDENTITY,
         imads: crate::imods::Imads::load(Path::new(config::cooked_dir())),
@@ -2376,6 +2379,9 @@ pub fn load() -> Option<World> {
         vats_aim: Vec::new(),
         vats_whole_targets: Vec::new(),
         game: game_layer,
+        #[cfg(feature = "devscript")]
+        rules_aside: if crate::blackbox::lab("norules") { None } else { crate::rulesaside::RulesAside::start() },
+        #[cfg(not(feature = "devscript"))]
         rules_aside: crate::rulesaside::RulesAside::start(),
         rules_lent: None,
         rules_ahead: false,
@@ -7898,6 +7904,8 @@ impl World {
     fn level_up_frame(&mut self, pressed: u32, held: u32, touch: Option<(f32, f32)>, dt: f32) -> u32 {
         let Some(mut lu) = self.level_up.take() else {
             let free = self.walking && !self.pipboy.open && self.live.is_none() && self.picking.is_none() && self.chargen.is_none() && self.nv_menu.is_none() && self.combat.dead_for.is_none() && self.combat.engaged == 0;
+            #[cfg(feature = "devscript")]
+            let free = free && !crate::blackbox::lab("nolevel");
             if free {
                 self.level_up = self.game.begin_level_up(self.xp_meter.menu_ready());
                 if let Some(lu) = &self.level_up {
@@ -21774,7 +21782,7 @@ impl World {
     fn apply_climate(&mut self, w: u32) {
         if let Some(sky) = self.sky.as_mut() {
             let mojave = self.mojave_climate.get_or_insert_with(|| (sky.data.sunrise, sky.data.sunset, sky.data.climate.clone())).clone();
-            let own = std::fs::read_to_string(Path::new(config::cooked_dir()).join("sky").join(format!("climate_{w:08X}.txt"))).ok().and_then(|t| nvv_cooked::sky::SkyData::read(&t).ok());
+            let own = nvv_cooked::small::text(Path::new(config::cooked_dir()), "sky", &format!("climate_{w:08X}.txt")).and_then(|t| nvv_cooked::sky::SkyData::read(&t).ok());
             match own.filter(|d| !d.climate.is_empty()) {
                 Some(d) => {
                     sky.data.sunrise = d.sunrise;

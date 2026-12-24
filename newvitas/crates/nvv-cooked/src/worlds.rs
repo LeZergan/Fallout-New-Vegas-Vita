@@ -87,7 +87,7 @@ pub const DISTANT_FILE: &str = "distant_worlds.txt";
 /// Of each worldspace of [`DISTANT_FILE`], how far its distant squares stand from whole
 /// multiples of their size, in cells: Freeside's begin at cell -10, the Mojave's at -64.
 pub fn load_distant(dir: &std::path::Path) -> Vec<(u32, (i32, i32))> {
-    read_distant(&std::fs::read_to_string(dir.join(DISTANT_FILE)).unwrap_or_default())
+    read_distant(&crate::small::text(dir, "", DISTANT_FILE).unwrap_or_default())
 }
 
 fn read_distant(text: &str) -> Vec<(u32, (i32, i32))> {

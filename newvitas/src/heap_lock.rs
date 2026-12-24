@@ -20,6 +20,8 @@ struct Work(core::cell::UnsafeCell<[i64; 4]>);
 unsafe impl Sync for Work {}
 static WORK: Work = Work(core::cell::UnsafeCell::new([0; 4]));
 
+/// Nobody is lifted (a test's comparison, `crate::blackbox::lab`).
+pub static LIFT_OFF: AtomicBool = AtomicBool::new(false);
 static LIFTING: AtomicBool = AtomicBool::new(false);
 static WAITS: AtomicU32 = AtomicU32::new(0);
 static LIFTS: AtomicU32 = AtomicU32::new(0);
@@ -77,7 +79,7 @@ fn holder() -> Option<(c_int, c_int)> {
 fn wait_and_lift() {
     let began = crate::now_us();
     // One thread at a time lifts: another's lift would be taken for the holder's own place.
-    let mine = !LIFTING.swap(true, std::sync::atomic::Ordering::Acquire);
+    let mine = !LIFT_OFF.load(Relaxed) && !LIFTING.swap(true, std::sync::atomic::Ordering::Acquire);
     let mut lifted: Option<(c_int, c_int)> = None;
     let settle = |l: &mut Option<(c_int, c_int)>| {
         if let Some((id, own)) = l.take() {
@@ -104,6 +106,8 @@ fn wait_and_lift() {
         LIFTING.store(false, std::sync::atomic::Ordering::Release);
     }
     WAITS.fetch_add(1, Relaxed);
+    #[cfg(feature = "devscript")]
+    crate::waits::heap((crate::now_us() - began) as u32 + PATIENCE_US);
     WORST_US.fetch_max((crate::now_us() - began) as u32 + PATIENCE_US, Relaxed);
 }
 

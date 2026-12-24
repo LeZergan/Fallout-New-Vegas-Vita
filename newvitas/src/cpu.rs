@@ -217,6 +217,11 @@ impl RunSample {
         let _ = write!(out, " {id:x} s{} p{} c{}/{:x} w{:x}:{:x} run {}]", h[11], h[16], h[20], h[18] >> 16, h[21], h[22], self.clocks / 1000);
     }
 
+    /// The time it has run (µs).
+    pub fn ran(&self) -> u64 {
+        self.clocks
+    }
+
     pub fn report(self, before: Self) -> String {
         format!(" | run {} irq {} preempt {} release {} prio {}",
             self.clocks.wrapping_sub(before.clocks),
