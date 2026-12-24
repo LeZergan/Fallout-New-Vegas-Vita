@@ -21244,7 +21244,9 @@ impl World {
         }
         // A detection round every DETECT_EVERY seconds (NVForever's engine measures every
         // 0.25 s): its actors measure the player DETECT_SLICE a frame, then it settles. A hit
-        // settles at once, on the measures kept, or when none are kept measures all at once.
+        // waits for the end of the round that heard its shot, DETECT_SLICE_HIT a frame
+        // (measuring everyone for each shot that struck held the frame 25 ms on the Strip,
+        // the user's log of 2026-12-24); with no measures kept everyone at once.
         self.detect_in -= self.last_dt;
         if !self.game.running() {
             return;
@@ -21259,9 +21261,8 @@ impl World {
         // A round's measures, then its settling on a frame of its own (the one after its
         // last measures), unless a hit wants it all at once.
         let measuring = self.detect_done < self.detect_people.len() || !self.detect_settled;
-        let (start, all) = nvv_game::combat::detection_work(
-            measuring, self.detect_in <= 0.0, hit, stale, self.shot_noise, self.detect_shot,
-        );
+        let nvv_game::combat::DetectWork { start, all, wait, next } =
+            nvv_game::combat::detection_work(measuring, self.detect_in <= 0.0, hit, stale, self.shot_noise, self.detect_shot);
         if !measuring && !start && !hit {
             return;
         }
@@ -21272,7 +21273,7 @@ impl World {
         }
         let mut finished = false;
         if self.detect_done < self.detect_people.len() {
-            self.detect_slice(if all { DETECT_MAX } else { DETECT_SLICE });
+            self.detect_slice(if all { DETECT_MAX } else if hit { DETECT_SLICE_HIT } else { DETECT_SLICE });
             finished = all;
         } else if !self.detect_settled {
             finished = true;
@@ -21286,15 +21287,17 @@ impl World {
         }
         // One left over: no step of the rules took it (a menu, a pause).
         let left = self.settle_due.take();
+        let late = left.is_some();
+        let mut hits = if all || !wait || (finished && !next) { std::mem::take(&mut self.hits_to_react) } else { Vec::new() };
         if let Some(s) = left {
             self.flee_checks = s.checks;
-        } else if !(finished || hit) {
+            hits.extend(s.hits);
+        } else if !finished && hits.is_empty() {
             return;
         }
         if finished {
             self.hear_noises();
         }
-        let mut hits = std::mem::take(&mut self.hits_to_react);
         // Those that reached their flee spot, for `hitrules::still_flees`.
         if let Some(g) = self.game.game_mut() {
             let now = g.time;
@@ -21304,10 +21307,10 @@ impl World {
                 }
             }
         }
-        if !hit && finished && self.rules_aside.is_some() {
-            self.hits_to_react = hits;
+        if !all && !late && self.rules_aside.is_some() {
             self.settle_due = Some(Box::new(crate::rulesaside::Settle {
                 people: self.detect_people.clone(),
+                hits,
                 checks: std::mem::take(&mut self.flee_checks),
                 log: Vec::new(),
                 found: Vec::new(),
@@ -21315,8 +21318,6 @@ impl World {
             return;
         }
         let fighting = self.game.detection_settle(&self.detect_people, &hits, &mut self.flee_checks, &mut self.detect_log);
-        hits.clear();
-        self.hits_to_react = hits;
         self.take_up_fights(fighting);
     }
 
@@ -23397,6 +23398,8 @@ const DETECT_MAX: usize = 24;
 /// settling a ninth, within DETECT_EVERY at 30 FPS [design: the whole round in one frame
 /// took 12-54 ms at 500 MHz, six a frame still 13 ms, device logs 2026-12-02].
 const DETECT_SLICE: usize = 3;
+/// The same while hits wait for the round.
+const DETECT_SLICE_HIT: usize = 6;
 /// A hit settles at once on the measures kept while a round finished its measures within
 /// this (NVForever forgets them after 1 s); otherwise the hit measures everyone at once.
 const DETECT_KEPT: f32 = 0.9;

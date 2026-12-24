@@ -255,6 +255,9 @@ impl Water {
     /// Draws the blocks within `light.fog_far` and the frustum `planes`. Blended, depth
     /// tested, no depth writes.
     pub fn draw(&self, r: &mut Renderer, viewproj: &Mat4, planes: &[glam::Vec4; 6], camera: Vec3, light: &Lighting, wl: &WaterLight) {
+        if crate::without::left_out(4) {
+            return;
+        }
         let visible = |b: &Block| {
             b.center.distance(camera) - b.radius < light.fog_far && planes.iter().all(|p| p.truncate().dot(b.center) + p.w >= -b.radius * p.truncate().length())
         };

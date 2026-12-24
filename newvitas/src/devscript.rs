@@ -421,6 +421,25 @@ impl Script {
                 }
                 true
             }
+            // The clocks asked for once more, and what they are.
+            "clocks" => {
+                crate::cpu::set_clocks();
+                crate::cpu::report_clocks();
+                true
+            }
+            // The frame held so many milliseconds, as a slow read holds it.
+            "hang" => {
+                std::thread::sleep(std::time::Duration::from_millis(num(1, 400.0) as u64));
+                true
+            }
+            // `without sprites sky`: the picture without them, to see what they cost the
+            // graphics chip (`nvv_render::without::PARTS`); `without` alone: whole again.
+            "without" => {
+                let names: Vec<&str> = words[1..].iter().map(|w| w.as_ref()).collect();
+                nvv_render::without::leave_out(&names);
+                crate::info!("Script: the picture without {names:?}");
+                true
+            }
             // Pixels a level of detail may be off by (`Renderer::lod_pixels`), held: `lodpx`
             // alone gives it back to the quality.
             "lodpx" => {

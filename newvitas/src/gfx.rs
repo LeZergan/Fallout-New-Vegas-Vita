@@ -101,6 +101,15 @@ pub fn init() -> Option<Gfx> {
             sys::vglSetupGarbageCollector(90, cpu::other_cores());
         }
         sys::vglSetCircularPoolSize(config::GL_CIRCULAR_POOL);
+        sys::vglSetParamBufferSize(config::GXM_PARAMETER_BUFFER);
+        // Other sizes, to compare.
+        #[cfg(feature = "devscript")]
+        for mib in [8, 16, 32] {
+            if crate::blackbox::lab(&format!("pb{mib}")) {
+                sys::vglSetParamBufferSize(mib << 20);
+                crate::info!("Lab: a parameter buffer of {mib} MiB");
+            }
+        }
     }
 
     // Leave everything but GL_RAM_POOL of main RAM free, keeping at least KERNEL_USER_RESERVE

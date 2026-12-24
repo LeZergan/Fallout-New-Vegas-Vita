@@ -14,6 +14,7 @@ pub mod scene;
 pub mod shadows;
 pub mod sky;
 pub mod water;
+pub mod without;
 pub mod actors;
 pub mod lamps;
 #[cfg(any(test, feature = "plan-trace"))]
@@ -526,6 +527,12 @@ impl Renderer {
         unsafe {
             gl.clear_color(clear[0], clear[1], clear[2], clear[3]);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            if without::left_out(7) {
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(448, 256, 64, 32);
+            } else if cfg!(feature = "plan-trace") {
+                gl.disable(glow::SCISSOR_TEST);
+            }
             for (program, u) in &self.programs {
                 set_frame(gl, *program, u, viewproj, camera, light);
             }

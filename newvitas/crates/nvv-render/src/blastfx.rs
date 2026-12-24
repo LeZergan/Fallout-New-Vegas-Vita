@@ -133,7 +133,7 @@ impl Billboards {
     /// Sorts what was projected far to near, keeps it within `most_pixels`, makes the corners
     /// (on the helpers when `par`) and draws them.
     fn finish(&mut self, r: &mut Renderer, most_pixels: f32, par: bool) {
-        if self.projected.is_empty() { return; }
+        if self.projected.is_empty() || crate::without::left_out(0) { return; }
         self.projected.sort_by(|a, b| a.depth.total_cmp(&b.depth));
         let mut cost = 0.0;
         self.projected.retain(|p| {

@@ -259,6 +259,7 @@ extern "C" {
     // vitaGL
     pub fn vglSetupGarbageCollector(priority: c_int, affinity: c_int);
     pub fn vglSetCircularPoolSize(size: c_uint);
+    pub fn vglSetParamBufferSize(size: c_uint);
     /// `vitagl/uniform_ring.patch`: uniform bytes of the last whole frame, and those that
     /// did not fit vitaGL's 2 MiB ring beside the frames in flight.
     #[cfg(feature = "devscript")]

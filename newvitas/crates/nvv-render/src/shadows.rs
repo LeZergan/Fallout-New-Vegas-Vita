@@ -347,6 +347,9 @@ impl Shadows {
     /// `bActorSelfShadowing=0`).
     pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, eye: Vec3, light: &Lighting) {
         let casts = std::mem::take(&mut self.casts);
+        if crate::without::left_out(1) {
+            return;
+        }
         for (k, c) in casts.iter().enumerate() {
             self.verts.clear();
             // Fog keeps its own light.

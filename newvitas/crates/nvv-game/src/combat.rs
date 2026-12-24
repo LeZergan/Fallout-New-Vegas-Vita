@@ -2241,11 +2241,28 @@ impl Combat {
 /// records sound and time. Actor::GetDetectionLevelAgainstActor
 /// (actor.cpp @fnv 0x008a0d10) uses the action in detection. Scheduling
 /// the bounded measurement batch is specific to the port.
-pub fn detection_work(measuring: bool, due: bool, hit: bool, stale: bool, pending: f64, current: f64) -> (bool, bool) {
-    let fresh = hit && pending > 0.0;
-    let start = fresh || (!measuring && (due || (hit && stale)));
-    let all = hit && (stale || fresh || (measuring && current > 0.0));
-    (start, all)
+pub fn detection_work(measuring: bool, due: bool, hit: bool, stale: bool, pending: f64, current: f64) -> DetectWork {
+    let loud = hit && pending > 0.0;
+    DetectWork {
+        start: (loud && stale) || (!measuring && (due || (hit && (stale || loud)))),
+        all: hit && stale,
+        wait: hit && !stale && (measuring || loud),
+        next: loud && measuring && !stale && current <= 0.0,
+    }
+}
+
+/// What [`detection_work`] asks of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetectWork {
+    /// A round begins now.
+    pub start: bool,
+    /// The round is measured whole in this frame: a hit with no measures to go by.
+    pub all: bool,
+    /// The hits wait for the round's end, a few frames.
+    pub wait: bool,
+    /// The round under way began before the shot: they wait for the one after it. It is
+    /// never begun anew, or a machine gun's would not end.
+    pub next: bool,
 }
 
 /// Actor::GetShouldAttackActor @fnv 0x008b06d0, fallout/ai/actor.cpp.
@@ -2392,13 +2409,47 @@ mod attack_tests {
 
     #[test]
     fn impact_measures_shot_before_witnesses_are_selected() {
+        let work = |start, all, wait, next| DetectWork { start, all, wait, next };
+        // A round with the shot begins, or the one under way ends first: the hits wait.
+        assert_eq!(detection_work(false, false, true, false, 50.0, 0.0), work(true, false, true, false));
+        assert_eq!(detection_work(true, false, true, false, 50.0, 0.0), work(false, false, true, true));
+        // One that has a shot already serves the next shots' hits too.
+        assert_eq!(detection_work(true, false, true, false, 50.0, 50.0), work(false, false, true, false));
+        assert_eq!(detection_work(true, false, true, false, 0.0, 50.0), work(false, false, true, false));
+        // A silent blow between rounds goes by the measures kept.
+        assert_eq!(detection_work(false, false, true, false, 0.0, 0.0), work(false, false, false, false));
+        assert_eq!(detection_work(false, true, false, false, 50.0, 0.0), work(true, false, false, false));
+        // None kept: everyone at once, the shot with them.
+        assert_eq!(detection_work(false, false, true, true, 0.0, 0.0), work(true, true, false, false));
         for busy in [false, true] {
-            assert_eq!(detection_work(busy, false, true, false, 50.0, 0.0), (true, true));
+            assert_eq!(detection_work(busy, false, true, true, 50.0, 0.0), work(true, true, false, false));
         }
-        assert_eq!(detection_work(true, false, true, false, 0.0, 50.0), (false, true));
-        assert_eq!(detection_work(false, false, true, false, 0.0, 0.0), (false, false));
-        assert_eq!(detection_work(false, true, false, false, 50.0, 0.0), (true, false));
-        assert_eq!(detection_work(false, false, true, true, 0.0, 0.0), (true, true));
+    }
+
+    /// Shots that strike every frame, as an automatic's: rounds still end, and no hit
+    /// waits longer than two of them.
+    #[test]
+    fn a_machine_guns_hits_are_settled_in_time() {
+        let (mut left, mut pending, mut current, mut hits, mut oldest) = (0u32, 0.0, 0.0, 0u32, 0u32);
+        let mut settled = 0;
+        for _ in 0..200 {
+            pending = 50.0;
+            hits += 1;
+            let w = detection_work(left > 0, false, true, false, pending, current);
+            if w.start {
+                (left, current, pending) = (5, pending, 0.0);
+            }
+            assert!(!w.all && w.wait);
+            left -= 1;
+            if left == 0 && !w.next {
+                (hits, oldest) = (0, 0);
+                settled += 1;
+            } else {
+                oldest += 1;
+                assert!(oldest <= 10);
+            }
+        }
+        assert!(settled >= 20 && hits <= 10 && pending > 0.0);
     }
 
     #[test]

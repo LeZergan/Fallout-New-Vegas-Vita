@@ -125,15 +125,20 @@ pub fn keep_awake() {
     unsafe { sys::sceKernelPowerTick(1) };
 }
 
-pub fn report_clocks() {
-    let (arm, bus, gpu, xbar) = unsafe {
-        (
+/// The CPU's, the bus's, the graphics chip's and its crossbar's clocks now, MHz.
+pub fn clocks() -> [i32; 4] {
+    unsafe {
+        [
             sys::scePowerGetArmClockFrequency(),
             sys::scePowerGetBusClockFrequency(),
             sys::scePowerGetGpuClockFrequency(),
             sys::scePowerGetGpuXbarClockFrequency(),
-        )
-    };
+        ]
+    }
+}
+
+pub fn report_clocks() {
+    let [arm, bus, gpu, xbar] = clocks();
     // scePowerGetGpuClockFrequency reads 0 from a game app on 3.65 [observed on the user's Vita].
     let gpu_text = if gpu > 0 { format!("{gpu} MHz") } else { "not reported".to_string() };
     crate::info!("Clocks: CPU {arm} MHz, bus {bus} MHz, GPU {gpu_text}, GPU xbar {xbar} MHz");

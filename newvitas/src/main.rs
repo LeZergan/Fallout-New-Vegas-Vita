@@ -143,8 +143,8 @@ impl FrameStats {
         let scene = if self.draws > 0 { format!(" | {} draws, {}k tris", self.draws, self.tris / 1000) } else { String::new() };
         // As scePower reports them: PSVshell's overclock does not show here (observed: 333/111
         // read while the frame rate clearly rose with the overclock on).
-        let (arm, xbar) = unsafe { (sys::scePowerGetArmClockFrequency(), sys::scePowerGetGpuXbarClockFrequency()) };
-        let scene = format!("{scene} | scePower CPU {arm} MHz, xbar {xbar} MHz");
+        let [arm, bus, gpu, xbar] = cpu::clocks();
+        let scene = format!("{scene} | scePower CPU {arm} MHz, bus {bus}, GPU {gpu}, xbar {xbar} MHz");
         let load: String = jobs::sample_load()
             .iter()
             .enumerate()

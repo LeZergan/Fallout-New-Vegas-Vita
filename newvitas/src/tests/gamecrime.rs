@@ -166,12 +166,16 @@ fn the_lines_actors_choose() {
     let mut actors: Vec<_> = s.1.refs.iter().filter(|(_, p)| g.data.actors.contains_key(&p.base)).map(|(r, _)| *r).collect();
     actors.sort();
     let actors: Vec<_> = actors.into_iter().step_by(23).collect();
+    let made = std::time::Instant::now();
+    println!("{} long topics made ready in {:?}", g.prepare_lines(), made.elapsed());
+    let mut slowest = (0, 0, 0);
     let (mut digest, mut said, mut silent, mut silent_us) = (0xcbf29ce484222325u64, 0, 0, 0u128);
     let start = std::time::Instant::now();
     for &a in &actors {
         for &t in &topics {
             let at = std::time::Instant::now();
             let line = g.select_line(a, Some(fnv_sim::FormId::PLAYER_REF), t);
+            slowest = slowest.max((at.elapsed().as_micros(), a.0, t.0));
             match line {
                 Some(_) => said += 1,
                 None => {
@@ -183,6 +187,7 @@ fn the_lines_actors_choose() {
         }
     }
     println!("{} actors, {} topics: {said} lines, {silent} without; digest {digest:016x}; {:?} in all, {silent_us} us on the silent", actors.len(), topics.len(), start.elapsed());
+    println!("the slowest: {} us, {:08X} for {:08X}", slowest.0, slowest.1, slowest.2);
     let again = std::time::Instant::now();
     for &a in &actors[..40] {
         for &t in &topics {

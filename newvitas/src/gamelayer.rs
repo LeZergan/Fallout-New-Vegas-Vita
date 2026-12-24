@@ -352,6 +352,7 @@ impl GameLayer {
                         let mut g = fnv_game::Game::new(&state.2, world(), cfg());
                         g.voice = Some(voices.clone());
                         g.new_game();
+                        g.prepare_lines();
                         // The game's own opening: the player in Doc Mitchell's house at the
                         // start marker (VCG00 stage 0 moves the player there [observed by
                         // NVForever, runner.rs NEW_GAME_START]), and the character-
@@ -1313,7 +1314,8 @@ fn make_saved(file: &std::path::Path, checksum: Option<u32>, wanted: impl Fn() -
     // clock back at 12:00, the inventory as new; found 2026-11-29 by the save probe).
     let made = fnv_sim::World::restore(&state.0, &state.1, &snap.sim).and_then(|w| {
         let t_world = crate::now_us();
-        let g = fnv_game::Game::restore(&state.2, w, cfg(), &snap)?;
+        let mut g = fnv_game::Game::restore(&state.2, w, cfg(), &snap)?;
+        g.prepare_lines();
         let ms = |a: u64, b: u64| (b - a) as f32 / 1000.0;
         Ok((Box::new(g), format!("save read {:.0} ms, waited for the data {:.0}, world {:.0}, game {:.0}", ms(t, t_read), ms(t_read, t_state), ms(t_state, t_world), ms(t_world, crate::now_us()))))
     });

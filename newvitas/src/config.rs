@@ -65,6 +65,12 @@ pub const TEXTURE_BUDGET_BYTES: usize = 38 * MIB as usize;
 pub const GAMEOS_TEXTURE_BUDGET_BYTES: usize = 52 * MIB as usize;
 pub const ARENA_MARGIN: u32 = 24 * MIB;
 pub const CDRAM_MARGIN: u32 = MIB;
+/// Video memory for the triangles of the frames being drawn (sceGxm's parameter buffer; its
+/// own default is 16 MiB). Two heavy frames overlapping do not fit in 16 (280k triangles on
+/// the Strip): the GPU then draws each in parts, falls behind, and so keeps overlapping, 21
+/// FPS until the view gets lighter. Vita, 2026-12-24, the same route: 8 MiB 19 FPS, 16 MiB
+/// 30 or, after a hitch, 21 for good, 32 MiB 30 again after each hitch.
+pub const GXM_PARAMETER_BUFFER: u32 = 24 * MIB;
 pub const PHYCONT_MARGIN: u32 = MIB;
 
 /// The intro film before a new game (`intro.rs`). The system's AvPlayer never decoded a picture on

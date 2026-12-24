@@ -302,6 +302,9 @@ impl Sky {
     /// plane. Call after the opaque world (`cooked::draw_world` does). `seconds` real ones move
     /// the clouds.
     pub fn draw(&self, r: &mut Renderer, f: &SkyFrame, camera: Vec3, far: f32, seconds: f32) {
+        if crate::without::left_out(3) {
+            return;
+        }
         let scale = far * 0.5 / self.radius;
         let model = Mat4::from_scale_rotation_translation(Vec3::splat(scale), Quat::IDENTITY, camera);
         for (cell, part) in &self.parts {

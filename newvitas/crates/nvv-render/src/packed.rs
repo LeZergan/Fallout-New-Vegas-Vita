@@ -168,6 +168,9 @@ impl Renderer {
         if tested && look.texture.is_none() {
             return;
         }
+        if (look.alpha.blended() && crate::without::left_out(5)) || (tested && crate::without::left_out(6)) {
+            return;
+        }
         let blend = look.alpha.blended().then_some(Onto::of(look.alpha));
         let fade = self.packed.fade.filter(|_| blend.is_none());
         let falloff = nvv_cooked::falloff::of(look.falloff).filter(|_| blend.is_some());

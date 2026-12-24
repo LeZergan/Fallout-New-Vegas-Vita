@@ -24,11 +24,13 @@ pub enum Step {
     People(Box<crate::gameai::GameAi>, f32),
 }
 
-/// The settling of a detection round no hit waits for (`npcsense::settle_round`): 6 to 8 ms
+/// The settling of a detection round, or of hits between two (`npcsense::settle_round`): 6 to 8 ms
 /// of the main thread every 0.4 s before. The world takes up what it `found` in its next
 /// frame.
 pub struct Settle {
     pub people: Vec<crate::gamecombat::Seen>,
+    /// Who was hit, by whom, and where that one stood.
+    pub hits: Vec<(u32, u32, [f32; 3])>,
     pub checks: crate::gamecombat::FleeChecks,
     pub log: Vec<String>,
     pub found: Vec<(u32, u32, bool)>,
@@ -115,7 +117,7 @@ impl RulesAside {
                             crate::gamequestevents::frame(&mut game, true, false, seconds, &mut None);
                             settled = settle;
                             if let Some(s) = settled.as_mut() {
-                                s.found = crate::gamecombat::settle(&mut game, &s.people, &[], &mut s.checks, &mut s.log);
+                                s.found = crate::gamecombat::settle(&mut game, &s.people, &s.hits, &mut s.checks, &mut s.log);
                             }
                             None
                         }

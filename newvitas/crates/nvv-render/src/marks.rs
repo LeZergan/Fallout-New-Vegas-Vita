@@ -86,6 +86,9 @@ impl Marks {
 
     /// Draws `quads` (those of one texture next to each other) after the opaque world.
     pub fn draw<'a>(&mut self, r: &mut Renderer, viewproj: &Mat4, camera: Vec3, light: &Lighting, quads: impl Iterator<Item = Quad<'a>>) {
+        if crate::without::left_out(2) {
+            return;
+        }
         self.verts.clear();
         self.batches.clear();
         for q in quads {
