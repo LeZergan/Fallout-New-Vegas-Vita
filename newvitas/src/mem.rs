@@ -233,6 +233,11 @@ pub fn report_kept() {
     {
         let (now, most) = crate::waits::open_files();
         crate::info!("CARD files open {now}, {most} at most");
+        let w = nvv_render::motion::WORLD.with_borrow_mut(|m| m.take());
+        crate::info!(
+            "WALKERS drawn {} times, {} frames of walking: {} halts, {} leaps (worst {:.1} units too far), {} sharp turns, {} put elsewhere",
+            w.seen, w.steps, w.halts, w.leaps, w.worst, w.snaps, w.placed
+        );
     }
 }
 

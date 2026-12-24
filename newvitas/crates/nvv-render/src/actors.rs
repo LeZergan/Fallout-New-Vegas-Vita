@@ -2158,7 +2158,10 @@ impl ActorSet {
             if !planes.iter().all(|pl| pl.truncate().dot(c) + pl.w >= -rad * pl.truncate().length()) {
                 continue;
             }
-            let _ = seconds;
+            #[cfg(feature = "plan-trace")]
+            if timed && !st.dead && !ragdolled && st.fall == 0.0 && st.pos.distance(camera) < SKIN_EVERY_FRAME_WITHIN {
+                crate::motion::WORLD.with_borrow_mut(|m| m.drawn(i, seconds, st.pos, st.rot_z));
+            }
             let t_pose = std::time::Instant::now();
             prep_us += (t_pose - t_one).as_micros() as u64;
             let level = level(viewproj, camera, c, rad, p.scale.abs());

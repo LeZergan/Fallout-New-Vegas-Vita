@@ -16,6 +16,8 @@ pub mod sky;
 pub mod water;
 pub mod actors;
 pub mod lamps;
+#[cfg(any(test, feature = "plan-trace"))]
+pub mod motion;
 pub mod pipboy;
 pub mod reflectron;
 pub mod firstperson;
