@@ -5570,7 +5570,7 @@ impl World {
                 // The layers' models not in yet are read by the workers at once, then uploaded.
                 if let Some(l) = &layers {
                     use rayon::prelude::*;
-                    let (dir, missing) = b.set_mut().missing_models(&l.models);
+                    let (dir, missing) = b.set_mut().missing_models(&layer_files(&l.models, &l.body, &l.hands));
                     if !missing.is_empty() {
                         let t = crate::now_us();
                         let before: Vec<u64> = nvv_render::actors::MODEL_READ_US.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
@@ -5610,7 +5610,7 @@ impl World {
         let Some(p) = pick else { return needs };
         let Some(d) = self.creator.layers(p, armour) else { return needs };
         if let Some(b) = self.player_body.as_mut() {
-            needs.extend(b.set_mut().missing_models(&d.models).1.into_iter().map(LookFile::Model));
+            needs.extend(b.set_mut().missing_models(&layer_files(&d.models, &d.body, &d.hands)).1.into_iter().map(LookFile::Model));
         }
         let Some(pre) = self.creator.preset(p).cloned() else { return needs };
         let creator_face = |name: String| LookFile::Raw { key: format!("fgm:{name}"), actor: None, path: Some(Path::new(config::cooked_dir()).join("actors").join("creator_face").join(name)) };
@@ -23321,6 +23321,19 @@ fn clock_text(h: f32) -> String {
 /// A melee strike's reach is measured from the eye; the body it strikes from stands about
 /// this far behind the eye's reach [design].
 const MELEE_EYE_MARGIN: f32 = 30.0;
+
+/// The model files a body in layers is drawn from: the layers', and the bare body and hands its
+/// skin is taken from even when armour covers them (read in the frame of the first look at the
+/// body before: 95 ms on the Vita, 225 ms in the user's play, 2026-12-24).
+fn layer_files(models: &[String], body: &Option<String>, hands: &Option<String>) -> Vec<String> {
+    let mut all = models.to_vec();
+    for n in body.iter().chain(hands) {
+        if !all.contains(n) {
+            all.push(n.clone());
+        }
+    }
+    all
+}
 
 /// The arms' pose for a swing clip kind (`attack`, `attackleft`, `attackpower`).
 fn swing_pose(kind: &str) -> nvv_render::firstperson::Pose {
