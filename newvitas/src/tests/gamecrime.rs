@@ -167,7 +167,7 @@ fn the_lines_actors_choose() {
     actors.sort();
     let actors: Vec<_> = actors.into_iter().step_by(23).collect();
     let made = std::time::Instant::now();
-    println!("{} long topics made ready in {:?}", g.prepare_lines(), made.elapsed());
+    println!("{} topics made ready in {:?}", g.prepare_lines(), made.elapsed());
     let mut slowest = (0, 0, 0);
     let (mut digest, mut said, mut silent, mut silent_us) = (0xcbf29ce484222325u64, 0, 0, 0u128);
     let start = std::time::Instant::now();
@@ -188,6 +188,18 @@ fn the_lines_actors_choose() {
     }
     println!("{} actors, {} topics: {said} lines, {silent} without; digest {digest:016x}; {:?} in all, {silent_us} us on the silent", actors.len(), topics.len(), start.elapsed());
     println!("the slowest: {} us, {:08X} for {:08X}", slowest.0, slowest.1, slowest.2);
+    // The topics offered in a conversation: every top-level one is asked of who is spoken to.
+    let (top, mut first, mut offered) = (g.data.top_level.clone(), Vec::new(), 0xcbf29ce484222325u64);
+    for &a in actors.iter().step_by(9) {
+        let at = std::time::Instant::now();
+        for &t in &top {
+            let line = g.select_line(a, Some(fnv_sim::FormId::PLAYER_REF), t);
+            offered = (offered ^ u64::from(line.map_or(0, |l| l.0))).wrapping_mul(0x100000001b3);
+        }
+        first.push(at.elapsed().as_micros());
+    }
+    first.sort_unstable();
+    println!("{} topics offered to {} people: {} us half the time, {} at most; digest {offered:016x}", top.len(), first.len(), first[first.len() / 2], first[first.len() - 1]);
     let again = std::time::Instant::now();
     for &a in &actors[..40] {
         for &t in &topics {
