@@ -4283,6 +4283,14 @@ impl<'a> Game<'a> {
         if displayed.is_some() && d0 != d1 {
             self.emit(EventKind::ObjectiveDisplayed { quest: q, index, on: d1 });
         }
+        // The first quest to show an objective while none is active becomes the active one
+        // (fallout_shared/bgsquestobjective.cpp BGSQuestObjective::SetState @fnv 0x005ec5d0).
+        // One that completed or failed is no longer active (TESQuestStageItem, tesqueststage.cpp).
+        let held = self.ui.active_quest.is_some_and(|a| self.quests.get(&a).is_some_and(|s| s.running && !s.completed && !s.failed));
+        if d1 && !d0 && !held && !self.quest(q).completed {
+            self.ui.active_quest = Some(q);
+            self.ui.active_quest_count += 1;
+        }
         if c0 != c1 {
             // The message shows only for an objective on display of a quest not yet
             // completed [documented: GECK wiki SetObjectiveCompleted notes, "If the quest

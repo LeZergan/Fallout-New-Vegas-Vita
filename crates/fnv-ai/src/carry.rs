@@ -854,7 +854,8 @@ struct Stall {
 }
 
 /// How many queued actors take their first step in one update ([`Ai::queue_first_steps`]).
-const QUEUE_TURNS: usize = 2;
+/// One on the Vita: two first ways planned in one step held a frame 50 to 80 ms.
+const QUEUE_TURNS: usize = 1;
 
 /// Reverse index of navmesh doors and obstacles (plus their enable-parent ancestor chains)
 /// keyed by the graph/world topology snapshot [design].

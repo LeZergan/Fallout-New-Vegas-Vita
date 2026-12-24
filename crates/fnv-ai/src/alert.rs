@@ -170,7 +170,11 @@ pub const NO_WAY_RETRY_SPREAD: f64 = 0.5;
 /// the player on a rock it could not climb ran to the 400,000 (its safe drops opened the
 /// whole Mojave's navmesh to the search), 230 to 380 ms each, one per gecko of the pack,
 /// chasing it and, out of sight, searching at it].
-pub const ALERT_MAX_EXPANDED: usize = 8192;
+///
+/// 2048 on the Vita (8192 before): a gecko that noticed the player held everybody's step for
+/// 70 to 80 ms while its search ran to the end (the player's run of 2026-12-24, 516.7 s,
+/// 552.5 s, 731.2 s). A fight's or a search's ways are a few hundred triangles.
+pub const ALERT_MAX_EXPANDED: usize = 2048;
 
 /// The factor, 1 to 1 + [`NO_WAY_RETRY_SPREAD`], that `actor`'s waits after no way was
 /// found are drawn out by: the same for an actor every time, different between actors.

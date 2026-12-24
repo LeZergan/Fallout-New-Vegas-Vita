@@ -225,6 +225,21 @@ impl DoorGraph {
         self.search(from, to, |d| door_there(world, d))
     }
 
+    /// Of the doors of `from` into the same place as `door` (a building's front and back, the
+    /// Strip's gates), the one nearest `at`; a locked one only when `door` itself is or
+    /// `ignores_locks`.
+    pub fn nearest_beside(&self, world: &World, from: Place, door: FormId, at: [f32; 3], ignores_locks: bool) -> FormId {
+        let Some(edges) = self.edges.get(&from) else { return door };
+        let Some(&(_, next)) = edges.iter().find(|e| e.0 == door) else { return door };
+        let any = ignores_locks || door_locked(world, door);
+        let far = |d: FormId| {
+            let p = world.peek(d).map(|s| s.pos).or_else(|| world.placed.get(d).map(|r| r.pos)).unwrap_or([f32::MAX; 3]);
+            (0..3).map(|k| (p[k] - at[k]).powi(2)).sum::<f32>()
+        };
+        edges.iter().filter(|e| e.1 == next && (e.0 == door || door_there(world, e.0) && (any || !door_locked(world, e.0))))
+            .map(|e| e.0).min_by(|a, b| far(*a).total_cmp(&far(*b))).unwrap_or(door)
+    }
+
     /// Breadth-first over the places from `from`: the first door of the shortest way to
     /// `to` through doors that `open` allows; doors in FormID order, so ties go to the
     /// lowest.

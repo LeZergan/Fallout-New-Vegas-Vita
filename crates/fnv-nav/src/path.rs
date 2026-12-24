@@ -263,6 +263,27 @@ struct Node {
     closed: bool,
 }
 
+/// Triangle numbers hashed by one multiplication: they are the program's own, so the
+/// default hasher's guard against chosen keys only costs time (a search looks one up some ten
+/// times a triangle). Nothing walks these tables in their order, so no way changes.
+#[derive(Default, Clone, Copy)]
+struct TriHasher(u64);
+impl std::hash::Hasher for TriHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(u32::from(b));
+        }
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0 ^ u64::from(v)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+    }
+}
+type TriHash = std::hash::BuildHasherDefault<TriHasher>;
+type Nodes = HashMap<u32, Node, TriHash>;
+
 /// A float with a total order (for heaps).
 #[derive(PartialEq, Clone, Copy)]
 struct OrdF(f32);
@@ -764,7 +785,7 @@ impl NavGraph {
     /// before. A few thousand triangles here stand in for A*'s 400,000 when the goal sits on
     /// an island (#2870).
     pub(crate) fn cannot_reach_from_behind(&self, start: u32, goal: u32, p: &PathParams, doors: bool, door_endpoints: &[u32], cap: usize) -> bool {
-        let mut seen: HashSet<u32> = HashSet::with_capacity(cap.min(4_096));
+        let mut seen: HashSet<u32, TriHash> = HashSet::with_capacity_and_hasher(cap.min(4_096), TriHash::default());
         let mut queue: Vec<u32> = Vec::with_capacity(cap.min(4_096));
         seen.insert(goal);
         queue.push(goal);
@@ -777,7 +798,7 @@ impl NavGraph {
             }
             // Already-seen triangles are skipped before any edge work: most neighbours of
             // a triangle are seen, and `back_step` is the expensive part.
-            let push = |u: u32, seen: &mut HashSet<u32>, queue: &mut Vec<u32>| {
+            let push = |u: u32, seen: &mut HashSet<u32, TriHash>, queue: &mut Vec<u32>| {
                 if !seen.contains(&u) && seen.len() < cap && seen.insert(u) {
                     queue.push(u);
                 }
@@ -838,7 +859,7 @@ impl NavGraph {
                 0.0
             }
         };
-        let mut nodes: HashMap<u32, Node> = HashMap::new();
+        let mut nodes: Nodes = Nodes::default();
         let mut open = BinaryHeap::new();
         nodes.insert(start, Node { g: 0.0, via: Via::Start, at: s_at, closed: false });
         open.push(Open(h(start, s_at), start));
@@ -873,7 +894,7 @@ impl NavGraph {
                 }
             }
             let factor = self.cost_factor(t, p);
-            let mut relax = |n: u32, via: Via, at: [f32; 3], step: f32, nodes: &mut HashMap<u32, Node>| {
+            let mut relax = |n: u32, via: Via, at: [f32; 3], step: f32, nodes: &mut Nodes| {
                 let g = node.g + step;
                 let better = nodes.get(&n).is_none_or(|o| !o.closed && g < o.g);
                 if better {
