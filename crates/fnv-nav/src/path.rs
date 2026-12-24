@@ -36,6 +36,22 @@ pub mod probe {
         ON.store(true, Relaxed);
     }
 
+    static SLOW: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    /// Keeps what a search of some milliseconds was for, for a log without tracing.
+    pub(crate) fn slow(ms: f64, what: impl FnOnce() -> String) {
+        if ON.load(Relaxed) && ms >= 6.0 {
+            if let Ok(mut s) = SLOW.try_lock() {
+                *s = Some(what());
+            }
+        }
+    }
+
+    /// The last slow search, once.
+    pub fn take_slow() -> Option<String> {
+        SLOW.try_lock().ok()?.take()
+    }
+
     /// (searches, searches that found a path) so far.
     pub fn searches() -> (u64, u64) {
         (SEARCHES.load(Relaxed), FOUND.load(Relaxed))
@@ -668,6 +684,13 @@ impl NavGraph {
         // unreachable place) is said at debug level with its ends and outcome, so a caller
         // repeating one can be found (#3785).
         let ms = t0.elapsed().as_secs_f64() * 1e3;
+        probe::slow(ms, || {
+            let end = match &found {
+                Ok(path) => format!("found, {:.0} units, {} triangles", path.length, path.expanded),
+                Err(e) => e.to_string(),
+            };
+            format!("{:?} {:.0?} to {:?} {:.0?}: {ms:.1} ms, {end}", from.space, from.pos, to.space, to.pos)
+        });
         if ms >= SLOW_SEARCH_MS {
             let outcome = match &found {
                 Ok(path) => format!("found, {:.0} units, {} triangles searched", path.length, path.expanded),
