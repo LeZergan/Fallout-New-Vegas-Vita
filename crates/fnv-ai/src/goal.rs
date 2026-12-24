@@ -340,14 +340,30 @@ impl TriggerVolume {
         Self { pos, rot_m: fnv_world::transform::ref_rotation([0.0, 0.0, yaw]), scale: 1.0, sphere: false, bounds }
     }
 
+    /// The capsule `overlaps_actor` tests for an actor other than the player: its radius
+    /// and height at the actor's scale. For callers that test one actor against many volumes.
+    pub fn actor_capsule(game: &Game, actor: FormId) -> [f32; 2] {
+        let k = (fnv_game::functions::scale_of(game, actor) as f32).max(0.0);
+        [ACTOR_CAPSULE_RADIUS * k, ACTOR_CAPSULE_HEIGHT * k]
+    }
+
+    /// Whether a capsule standing at `feet` overlaps the volume; the same answer as the full
+    /// test, which one out of the reach of the volume's bounding sphere never gets to.
+    pub fn overlaps_capsule(&self, feet: [f32; 3], [radius, height]: [f32; 2]) -> bool {
+        let half = if self.sphere { self.bounds[0].abs() } else { self.bounds.iter().map(|v| v * v).sum::<f32>().sqrt() };
+        let reach = half * self.scale + radius.max(0.0) + height.abs() + 1.0;
+        let d2: f32 = (0..3).map(|i| (feet[i] - self.pos[i]).powi(2)).sum();
+        d2 <= reach * reach && self.overlaps(feet, radius, height)
+    }
+
     pub fn overlaps_actor(&self, game: &Game, actor: FormId, feet: [f32; 3]) -> bool {
         if actor == FormId::PLAYER_REF {
             if let Some([r, h]) = game.player.live_capsule {
                 return self.overlaps(feet, r, h);
             }
         }
-        let k = (fnv_game::functions::scale_of(game, actor) as f32).max(0.0);
-        self.overlaps(feet, ACTOR_CAPSULE_RADIUS * k, ACTOR_CAPSULE_HEIGHT * k)
+        let [r, h] = Self::actor_capsule(game, actor);
+        self.overlaps(feet, r, h)
     }
 
     fn overlaps(&self, feet: [f32; 3], radius: f32, height: f32) -> bool {
@@ -422,6 +438,28 @@ mod contact_tests {
         assert!(!touches([0.0, 0.0, -138.1]));
         assert!(touches([0.0, 0.0, 10.0]));
         assert!(!touches([0.0, 0.0, 10.1]));
+    }
+
+    #[test]
+    fn the_quick_reach_test_never_changes_the_answer() {
+        let mut box_ = TriggerVolume::baked_box([10.0, -20.0, 5.0], 0.7, [90.0, 15.0, 40.0]);
+        box_.scale = 1.5;
+        let mut ball = TriggerVolume::baked_box([10.0, -20.0, 5.0], 0.0, [80.0, 80.0, 80.0]);
+        ball.sphere = true;
+        let mut hits = 0;
+        for v in [&box_, &ball] {
+            for x in -14..=14 {
+                for y in -14..=14 {
+                    for z in -14..=14 {
+                        let feet = [x as f32 * 20.0, y as f32 * 20.0, z as f32 * 20.0];
+                        let full = v.overlaps(feet, 20.0, 128.0);
+                        assert_eq!(v.overlaps_capsule(feet, [20.0, 128.0]), full, "{feet:?}");
+                        hits += full as u32;
+                    }
+                }
+            }
+        }
+        assert!(hits > 100);
     }
 
     #[test]
