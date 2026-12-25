@@ -301,9 +301,15 @@ fn main() {
         Some(p) => info!("Textures: the pack indexes {} textures in {} parts", p.len(), p.parts()),
         None => info!("Textures: no pack, textures.idx (loose files only)"),
     }
+    // What every start asks for, read in one go beside it.
+    nvv_cooked::datapack::read_ahead();
+    static SMALL_IN_PACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     jobs::spawn(|| {
         let t = now_us();
-        if let Some((files, bytes)) = nvv_cooked::small::recall(&small_files(), &small_stamp()) {
+        if let Some((files, bytes)) = nvv_cooked::small::from_pack(std::path::Path::new(config::cooked_dir())) {
+            SMALL_IN_PACK.store(true, std::sync::atomic::Ordering::Release);
+            info!("Small files from the pack: {files} ({} KiB) in {} ms on a worker", bytes / 1024, (now_us() - t) / 1000);
+        } else if let Some((files, bytes)) = nvv_cooked::small::recall(&small_files(), &small_stamp()) {
             info!("Small files of the last start: {files} ({} KiB) in {} ms on a worker", bytes / 1024, (now_us() - t) / 1000);
         }
     });
@@ -315,9 +321,16 @@ fn main() {
         unsafe { sys::sceKernelExitProcess(1) };
         return;
     }
+    let ahead = nvv_cooked::datapack::ahead_over();
+    if ahead > 0 {
+        info!("Read ahead for the start: {} KiB in one go", ahead / 1024);
+    }
     mem::report("boot", arena_size, gfx.ram_pool, gfx.vram_pool);
 
     jobs::spawn(|| {
+        if SMALL_IN_PACK.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let t = now_us();
         let (files, bytes, differed) = nvv_cooked::small::keep(std::path::Path::new(config::cooked_dir()), &small_files(), &small_stamp());
         info!("Small files kept in memory: {files} ({} KiB), read in {} ms on a worker{}", bytes / 1024, (now_us() - t) / 1000, if differed { ", written anew" } else { "" });

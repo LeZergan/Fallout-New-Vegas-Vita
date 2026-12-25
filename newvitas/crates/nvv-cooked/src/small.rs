@@ -121,6 +121,22 @@ fn parse(b: &[u8], stamp: &str) -> Option<Small> {
     Some(s)
 }
 
+/// Takes them all from the cooked folder's pack (`crate::datapack`), where they are among what a
+/// start reads ahead: no file of the last start's is needed, and nothing is read a second time.
+/// None without a pack, and with mods as a layer, whose files lie loose.
+pub fn from_pack(cooked: &Path) -> Option<(usize, usize)> {
+    if files::stamp() != 0 || !matches!(crate::datapack::find(&cooked.join("weapon/list.txt")), crate::datapack::Found::In(..)) {
+        return None;
+    }
+    let s = read(cooked);
+    if s.files.is_empty() {
+        return None;
+    }
+    let n = sizes(&s);
+    *SMALL.write().unwrap_or_else(|p| p.into_inner()) = Some(s);
+    Some(n)
+}
+
 /// The last start's files out of `at`, when the same build made it from the same folder
 /// (`stamp`): how many and how many bytes.
 pub fn recall(at: &Path, stamp: &str) -> Option<(usize, usize)> {
@@ -183,6 +199,21 @@ fn find(s: &Small, sub: &str, name: &str) -> Known {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pack_gives_them_all_and_a_loose_folder_is_left_to_the_last_start() {
+        let dir = std::env::temp_dir().join(format!("nvv-small-pack-{}", std::process::id()));
+        for (f, t) in [("weapon/list.txt", "1"), ("weapon/00000001.txt", "gun"), ("sky/climate_1.txt", "sun"), ("actors/x.txt", "x")] {
+            std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(f), t).unwrap();
+        }
+        assert!(from_pack(&dir).is_none());
+        let loose = read(&dir);
+        crate::datapack::write(&dir, &dir, true).unwrap().unwrap();
+        assert!(crate::datapack::mount(&dir));
+        assert!(read(&dir) == loose && loose.files.len() == 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn kept_files_are_the_cards_and_a_missing_one_is_known() {

@@ -626,7 +626,7 @@ fn pack(out: &Path, to: Option<&Path>) {
                 std::fs::copy(out.join(f), &at)?;
             }
         }
-        println!("{} files put into {} ({:.0} MiB, {} big lists as tables, {} kept once for several names), in {}: {}", m.files, m.parts + 1, m.bytes as f64 / f64::from(1 << 20), m.tables, m.twins, duration(start.elapsed().as_secs_f32()), to.display());
+        println!("{} files put into {} ({:.0} MiB, {} big lists as tables, {} packed, {} kept once for several names), in {}: {}", m.files, m.parts + 1, m.bytes as f64 / f64::from(1 << 20), m.tables, m.packed, m.twins, duration(start.elapsed().as_secs_f32()), to.display());
         Ok(())
     };
     done().unwrap_or_else(|e| fail(&e.to_string()));

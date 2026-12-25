@@ -357,7 +357,7 @@ pub struct Cooked(Is);
 enum Is {
     File(File),
     Part { file: Arc<File>, start: u64, len: u64, at: u64, modified: Option<SystemTime> },
-    /// A list kept as a table, as its text.
+    /// A list kept as a table, as its text; a packed file, unpacked.
     Text(io::Cursor<Vec<u8>>, Option<SystemTime>),
 }
 
@@ -417,7 +417,7 @@ pub fn open(path: impl AsRef<Path>) -> io::Result<Cooked> {
     let path = at(path.as_ref());
     Ok(Cooked(match packed(&path)? {
         None => Is::File(File::open(&path)?),
-        Some((pack, e)) if e.table => Is::Text(io::Cursor::new(pack.read(e)?), pack.modified),
+        Some((pack, e)) if e.table || e.packed => Is::Text(io::Cursor::new(pack.read(e)?), pack.modified),
         Some((pack, e)) => Is::Part { file: pack.part(e.part)?, start: u64::from(e.offset), len: u64::from(e.len), at: 0, modified: pack.modified },
     }))
 }
@@ -461,7 +461,7 @@ pub fn metadata(path: impl AsRef<Path>) -> io::Result<Meta> {
     let path = at(path.as_ref());
     match packed(&path)? {
         None => std::fs::metadata(&path).map(|m| Meta::of(&m)),
-        Some((pack, e)) => Ok(Meta { len: u64::from(e.len), modified: pack.modified }),
+        Some((pack, e)) => Ok(Meta { len: u64::from(e.whole), modified: pack.modified }),
     }
 }
 

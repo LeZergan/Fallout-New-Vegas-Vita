@@ -8,9 +8,17 @@
 //! packs of the cells, textures, models, voices and lips stay as they are beside it, and so do
 //! the few files named in [`BESIDE`].
 //!
-//! `data.idx`, little endian: `NVDP`, version, number of files, bytes of the names; the files by
-//! key (`worldpak::key` of the path): key u64, part u16, kind u16 (1: a list as a table,
-//! `crate::table`), offset u32, bytes u32, where the name begins u32, its length u32; the names, by path.
+//! What shrinks by a quarter or more is kept packed (`crate::codec`): lists to about a third,
+//! the fonts to a ninth. The card gives 11.7 MiB/s, so less to read is worth the unpacking. Sounds,
+//! music and what is read from its middle lie as they are.
+//!
+//! What every start reads lies together at the front of the first part. It is read in one go by a
+//! thread of its own ([`read_ahead`]) and served from memory until the start is over.
+//!
+//! `data.idx`, little endian: `NVDP`, version, number of files, bytes of the names, bytes of the
+//! front; the files by key (`worldpak::key` of the path): key u64, part u16, kind u16 (bit 0: a
+//! list as a table, `crate::table`; bit 1: packed), offset u32, bytes u32, where the name begins
+//! u32, its length u32, bytes once unpacked u32; the names, by path.
 
 use crate::table::{self, Table};
 use crate::worldpak::key;
@@ -18,7 +26,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::SystemTime;
 
 pub const DIR: &str = "data";
@@ -26,9 +34,9 @@ const INDEX: &str = "data.idx";
 /// The index of a pack that is whole but not yet in place.
 const INDEX_NEW: &str = "data.idx.new";
 const MAGIC: &[u8; 4] = b"NVDP";
-const VERSION: u32 = 1;
-const HEAD: usize = 16;
-const ROW: usize = 28;
+const VERSION: u32 = 2;
+const HEAD: usize = 20;
+const ROW: usize = 32;
 /// The largest index that is read.
 const LARGEST_INDEX: usize = 16 << 20;
 /// Parts that stand open, the latest used last (a song that plays holds its own besides). With
@@ -60,8 +68,13 @@ pub struct Entry {
     pub part: u16,
     /// Kept as a table: its file is a text.
     pub table: bool,
+    /// Kept packed (`crate::codec`).
+    pub packed: bool,
     pub offset: u32,
+    /// Bytes in the part.
     pub len: u32,
+    /// Bytes once unpacked.
+    pub whole: u32,
     name: (u32, u32),
 }
 
@@ -75,6 +88,57 @@ pub struct DataPack {
     /// in a folder named here is not there, and the card is not asked.
     beside: HashSet<String>,
     open: Mutex<VecDeque<(u16, Arc<File>)>>,
+    ahead: Mutex<Option<Arc<Ahead>>>,
+}
+
+/// The front of the first part, as far as it is read: its bytes, and whether no more will come.
+struct Ahead {
+    read: Mutex<(Vec<u8>, bool)>,
+    more: Condvar,
+}
+
+/// The largest front, and how much of it is read at a time.
+const FRONT: u64 = 8 << 20;
+const PIECE: usize = 256 << 10;
+/// Who wants something further on than this is not kept waiting for it.
+const NEAR: usize = 1 << 20;
+
+impl Ahead {
+    /// Reads the front into memory; stops when nobody wants it any more.
+    fn fill(&self, file: &File, front: usize) {
+        let mut piece = vec![0; PIECE];
+        let mut at = 0;
+        while at < front {
+            let n = PIECE.min(front - at);
+            let read = crate::texpak::read_at(file, &mut piece[..n], at as u64).is_ok();
+            let mut to = self.read.lock().unwrap_or_else(|p| p.into_inner());
+            if !read || to.1 {
+                break;
+            }
+            to.0.extend_from_slice(&piece[..n]);
+            at += n;
+            drop(to);
+            self.more.notify_all();
+        }
+        self.end();
+    }
+
+    fn end(&self) {
+        self.read.lock().unwrap_or_else(|p| p.into_inner()).1 = true;
+        self.more.notify_all();
+    }
+
+    /// The bytes there, waited for when they are about to come.
+    fn get(&self, at: usize, len: usize) -> Option<Vec<u8>> {
+        let mut read = self.read.lock().unwrap_or_else(|p| p.into_inner());
+        while read.0.len() < at + len {
+            if read.1 || at > read.0.len() + NEAR {
+                return None;
+            }
+            read = self.more.wait(read).unwrap_or_else(|p| p.into_inner());
+        }
+        Some(read.0[at..at + len].to_vec())
+    }
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -105,7 +169,7 @@ impl DataPack {
     pub fn open(root: &Path) -> Option<DataPack> {
         let at = root.join(DIR).join(INDEX);
         let index = std::fs::read(&at).ok()?;
-        let mut pack = DataPack { root: root.to_path_buf(), count: check(&index)?, index, modified: std::fs::metadata(&at).and_then(|m| m.modified()).ok(), beside: HashSet::new(), open: Default::default() };
+        let mut pack = DataPack { root: root.to_path_buf(), count: check(&index)?, index, modified: std::fs::metadata(&at).and_then(|m| m.modified()).ok(), beside: HashSet::new(), open: Default::default(), ahead: Default::default() };
         pack.beside = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect();
         Some(pack)
     }
@@ -120,7 +184,7 @@ impl DataPack {
 
     fn row(&self, k: usize) -> (u64, Entry) {
         let r = &self.index[HEAD + k * ROW..][..ROW];
-        let e = Entry { part: u16::from_le_bytes([r[8], r[9]]), table: r[10] == 1, offset: u32_at(r, 12), len: u32_at(r, 16), name: (u32_at(r, 20), u32_at(r, 24)) };
+        let e = Entry { part: u16::from_le_bytes([r[8], r[9]]), table: r[10] & 1 != 0, packed: r[10] & 2 != 0, offset: u32_at(r, 12), len: u32_at(r, 16), name: (u32_at(r, 20), u32_at(r, 24)), whole: u32_at(r, 28) };
         (u64::from_le_bytes(r[..8].try_into().expect("eight bytes")), e)
     }
 
@@ -200,13 +264,33 @@ impl DataPack {
         Ok(file)
     }
 
-    /// The bytes as they lie in the pack: a list's are its table.
+    /// The bytes of the file; a list's are its table.
     pub fn stored(&self, e: Entry) -> io::Result<Vec<u8>> {
+        let lie = self.lie(e)?;
+        if !e.packed {
+            return Ok(lie);
+        }
+        unpacked(&lie, e.whole).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{}: damaged", self.name(e))))
+    }
+
+    /// The bytes as they lie in the part.
+    fn lie(&self, e: Entry) -> io::Result<Vec<u8>> {
+        if e.part == 0 && e.offset as usize + e.len as usize <= self.front() {
+            let ahead = self.ahead.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(b) = ahead.and_then(|a| a.get(e.offset as usize, e.len as usize)) {
+                return Ok(b);
+            }
+        }
         let mut out = Vec::new();
         out.try_reserve_exact(e.len as usize).map_err(|_| io::ErrorKind::OutOfMemory)?;
         out.resize(e.len as usize, 0);
         crate::texpak::read_at(&*self.part(e.part)?, &mut out, u64::from(e.offset))?;
         Ok(out)
+    }
+
+    /// Bytes at the beginning of the first part that every start reads.
+    fn front(&self) -> usize {
+        u32_at(&self.index, 16) as usize
     }
 
     pub fn table(&self, e: Entry) -> io::Result<Table> {
@@ -223,13 +307,21 @@ impl DataPack {
     }
 }
 
+fn unpacked(lie: &[u8], whole: u32) -> Option<Vec<u8>> {
+    let (filter, len, payload) = crate::codec::open(lie).ok()??;
+    if len != whole as usize {
+        return None;
+    }
+    crate::codec::unfilter(filter, len, payload).ok().filter(|b| b.len() == len)
+}
+
 /// The number of files in an index that is sound.
 fn check(b: &[u8]) -> Option<usize> {
     if b.len() < HEAD || b.len() > LARGEST_INDEX || &b[..4] != MAGIC || u32_at(b, 4) != VERSION {
         return None;
     }
     let (n, names) = (u32_at(b, 8) as usize, u32_at(b, 12) as usize);
-    if n.checked_mul(ROW)?.checked_add(HEAD)?.checked_add(names)? != b.len() {
+    if n.checked_mul(ROW)?.checked_add(HEAD)?.checked_add(names)? != b.len() || u64::from(u32_at(b, 16)) > FRONT {
         return None;
     }
     let mut last = None;
@@ -256,6 +348,35 @@ pub fn mount(root: &Path) -> bool {
     let there = pack.is_some();
     all.extend(pack);
     there
+}
+
+/// Begins to read what every start asks for, of every folder mounted. The reading has a thread of its own.
+pub fn read_ahead() {
+    for pack in MOUNTED.read().unwrap_or_else(|p| p.into_inner()).iter() {
+        let front = pack.front();
+        let Some(file) = Some(front).filter(|f| *f > 0).and_then(|_| pack.part(0).ok()) else { continue };
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(front).is_err() {
+            continue;
+        }
+        let ahead = Arc::new(Ahead { read: Mutex::new((bytes, false)), more: Condvar::new() });
+        let to = ahead.clone();
+        if std::thread::Builder::new().name("nv_ahead".into()).stack_size(64 * 1024).spawn(move || to.fill(&file, front)).is_ok() {
+            *pack.ahead.lock().unwrap_or_else(|p| p.into_inner()) = Some(ahead);
+        }
+    }
+}
+
+/// The start is over: its memory is given back. How many bytes were read ahead.
+pub fn ahead_over() -> usize {
+    let mut n = 0;
+    for pack in MOUNTED.read().unwrap_or_else(|p| p.into_inner()).iter() {
+        if let Some(a) = pack.ahead.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            n += a.read.lock().unwrap_or_else(|p| p.into_inner()).0.len();
+            a.end();
+        }
+    }
+    n
 }
 
 /// Reads the folder's files from the card again.
@@ -297,8 +418,37 @@ pub struct Made {
     pub parts: usize,
     pub bytes: u64,
     pub tables: usize,
+    /// Files kept packed.
+    pub packed: usize,
     /// Files that are the same as another, kept once.
     pub twins: usize,
+}
+
+/// The pictures and fonts of every start, in the order they are asked for.
+const FIRST: [&str; 7] = ["ui/fonts/", "ui/strings.txt", "ui/lock_material.dds", "ui/hud/", "ui/icons/index.txt", "ui/menu_", "ui/loading/"];
+
+/// Whether a start reads it, before the player may do anything.
+fn start(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    match low.strip_prefix("ui/fonts/font") {
+        // `Ui::load` takes these five.
+        Some(font) => font.starts_with(['1', '2', '3', '6', '7']),
+        // One of the loading pictures only, and not known which.
+        None => !low.starts_with("ui/loading/screen") && (FIRST.iter().any(|f| low.starts_with(f)) || rank(rel) == 0),
+    }
+}
+
+/// Where in the pack it lies: the start's in the order of [`FIRST`], then by [`rank`].
+fn place(rel: &str) -> (bool, usize, u8) {
+    let low = rel.to_ascii_lowercase();
+    (!start(rel), FIRST.iter().position(|f| low.starts_with(f)).unwrap_or(FIRST.len()), rank(rel))
+}
+
+/// Whether the file may be kept packed: it is read whole, and is not packed in itself. The largest
+/// stay as they are, so that no more memory is held while one is read.
+fn may_pack(rel: &str, len: usize) -> bool {
+    let end = rel.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
+    (64..=4 << 20).contains(&len) && !["wav", "ogg", "mp3", "jpg", "jpeg", "mjpg", "nvj", "gz", "bin"].contains(&end.as_str())
 }
 
 /// In what order they lie: what a start reads first and together, what plays for long last.
@@ -426,7 +576,7 @@ fn pack(from: &Path, to: &Path, clean: bool, with_old: bool) -> io::Result<Optio
         all.insert(key(n), (n.clone(), None));
     }
     let mut all: Vec<(u64, String, Option<Entry>)> = all.into_iter().map(|(k, (n, e))| (k, n, e)).collect();
-    all.sort_by_cached_key(|(_, n, _)| (rank(n), n.to_lowercase()));
+    all.sort_by_cached_key(|(_, n, _)| (place(n), n.to_lowercase()));
     let source = |n: &str, e: Option<Entry>| match (e, &old) {
         (Some(e), Some(p)) => p.read(e),
         _ => std::fs::read(from.join(n)),
@@ -439,44 +589,62 @@ fn pack(from: &Path, to: &Path, clean: bool, with_old: bool) -> io::Result<Optio
     let mut had: HashMap<(usize, u64, u64), (u16, u32)> = HashMap::new();
     let mut rows: Vec<(u64, Entry, String)> = Vec::with_capacity(all.len());
     let mut part: Option<(u16, u64, io::BufWriter<File>)> = None;
-    for (k, n, e) in &all {
-        let mut bytes = source(n, *e)?;
-        let list = if table::LISTS.contains(&n.to_ascii_lowercase().as_str()) { std::str::from_utf8(&bytes).ok().and_then(table::make) } else { None };
-        let is_table = list.is_some();
-        if let Some(t) = list {
-            made.tables += 1;
-            bytes = t;
-        }
-        let len = u32::try_from(bytes.len()).map_err(|_| wrong(format!("{n}: too large")))?;
-        // Two hashes that do not go together; what is read back is compared besides.
-        let other = bytes.iter().fold(len as u64, |h, b| h.rotate_left(5).wrapping_add(u64::from(*b)).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let same = (bytes.len(), crate::voice_times::checksum(&bytes), other);
-        let at = match had.get(&same) {
-            Some(at) => {
-                made.twins += 1;
-                *at
+    // Packing is slow and is shared out; what comes of it is written in order, some at a time.
+    let hands = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 12));
+    let mut front = 0;
+    for some in all.chunks(hands * 16) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let ready: Vec<Mutex<Option<io::Result<(Vec<u8>, bool, bool, u32)>>>> = some.iter().map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..hands.min(some.len()) {
+                s.spawn(|| {
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((_, n, e)) = some.get(k) else { break };
+                        *ready[k].lock().unwrap_or_else(|p| p.into_inner()) = Some(source(n, *e).and_then(|b| prepared(n, b)));
+                    }
+                });
             }
-            None => {
-                if part.as_ref().is_none_or(|p| p.1 > 0 && p.1 + u64::from(len) > crate::texpak::PART_BYTES) {
-                    let number = match part.take() {
-                        Some((number, _, mut file)) => {
-                            file.flush()?;
-                            number + 1
-                        }
-                        None => 0,
-                    };
-                    part = Some((number, 0, io::BufWriter::with_capacity(1 << 20, File::create(new(number))?)));
+        });
+        for ((k, n, _), ready) in some.iter().zip(ready) {
+            let (bytes, is_table, is_packed, whole) = ready.into_inner().unwrap_or_else(|p| p.into_inner()).expect("every one was made")?;
+            made.tables += usize::from(is_table);
+            made.packed += usize::from(is_packed);
+            let len = u32::try_from(bytes.len()).map_err(|_| wrong(format!("{n}: too large")))?;
+            // Two hashes that do not go together; what is read back is compared besides.
+            let other = bytes.iter().fold(len as u64, |h, b| h.rotate_left(5).wrapping_add(u64::from(*b)).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let same = (bytes.len(), crate::voice_times::checksum(&bytes), other);
+            let at = match had.get(&same) {
+                Some(at) => {
+                    made.twins += 1;
+                    *at
                 }
-                let (number, end, file) = part.as_mut().expect("just begun");
-                file.write_all(&bytes)?;
-                let at = (*number, u32::try_from(*end).map_err(|_| wrong(format!("{n}: too large")))?);
-                *end += u64::from(len);
-                made.bytes += u64::from(len);
-                had.insert(same, at);
-                at
+                None => {
+                    if part.as_ref().is_none_or(|p| p.1 > 0 && p.1 + u64::from(len) > crate::texpak::PART_BYTES) {
+                        let number = match part.take() {
+                            Some((number, _, mut file)) => {
+                                file.flush()?;
+                                number + 1
+                            }
+                            None => 0,
+                        };
+                        part = Some((number, 0, io::BufWriter::with_capacity(1 << 20, File::create(new(number))?)));
+                    }
+                    let (number, end, file) = part.as_mut().expect("just begun");
+                    file.write_all(&bytes)?;
+                    let at = (*number, u32::try_from(*end).map_err(|_| wrong(format!("{n}: too large")))?);
+                    *end += u64::from(len);
+                    made.bytes += u64::from(len);
+                    had.insert(same, at);
+                    at
+                }
+            };
+            rows.push((*k, Entry { part: at.0, table: is_table, packed: is_packed, offset: at.1, len, whole, name: (0, 0) }, n.clone()));
+            let end = u64::from(at.1) + u64::from(len);
+            if at.0 == 0 && end <= FRONT && start(n) {
+                front = front.max(end as u32);
             }
-        };
-        rows.push((*k, Entry { part: at.0, table: is_table, offset: at.1, len, name: (0, 0) }, n.clone()));
+        }
     }
     made.parts = part.as_ref().map_or(0, |p| p.0 as usize + 1);
     if let Some((_, _, mut file)) = part.take() {
@@ -492,6 +660,7 @@ fn pack(from: &Path, to: &Path, clean: bool, with_old: bool) -> io::Result<Optio
         let mut b = vec![0; at.len as usize];
         crate::texpak::read_at(&open.as_ref().expect("just opened").1, &mut b, u64::from(at.offset))?;
         let was = source(n, *e)?;
+        let b = if at.packed { unpacked(&b, at.whole).ok_or_else(|| wrong(format!("{n}: does not unpack")))? } else { b };
         let whole = if at.table {
             Table::read(b).is_some_and(|t| std::str::from_utf8(&was).is_ok_and(|w| t.text() == w && table::alike(&t, w)))
         } else {
@@ -512,14 +681,14 @@ fn pack(from: &Path, to: &Path, clean: bool, with_old: bool) -> io::Result<Optio
     }
     rows.sort_by_key(|r| r.0);
     let mut idx = MAGIC.to_vec();
-    for v in [VERSION, rows.len() as u32, names.len() as u32] {
+    for v in [VERSION, rows.len() as u32, names.len() as u32, front] {
         idx.extend(v.to_le_bytes());
     }
     for (k, e, _) in &rows {
         idx.extend(k.to_le_bytes());
         idx.extend(e.part.to_le_bytes());
-        idx.extend(u16::from(e.table).to_le_bytes());
-        for v in [e.offset, e.len, e.name.0, e.name.1] {
+        idx.extend((u16::from(e.table) | u16::from(e.packed) << 1).to_le_bytes());
+        for v in [e.offset, e.len, e.name.0, e.name.1, e.whole] {
             idx.extend(v.to_le_bytes());
         }
     }
@@ -538,6 +707,21 @@ fn pack(from: &Path, to: &Path, clean: bool, with_old: bool) -> io::Result<Optio
         empty_folders(from, &singles);
     }
     Ok(Some(made))
+}
+
+/// A file as it is kept: its bytes, whether as a table, whether packed, and their number unpacked.
+fn prepared(n: &str, bytes: Vec<u8>) -> io::Result<(Vec<u8>, bool, bool, u32)> {
+    let list = if table::LISTS.contains(&n.to_ascii_lowercase().as_str()) { std::str::from_utf8(&bytes).ok().and_then(table::make) } else { None };
+    let is_table = list.is_some();
+    let bytes = list.unwrap_or(bytes);
+    let whole = u32::try_from(bytes.len()).map_err(|_| wrong(format!("{n}: too large")))?;
+    if may_pack(n, bytes.len()) {
+        let packed = crate::codec::pack(&bytes);
+        if packed.len() <= bytes.len() / 4 * 3 {
+            return Ok((packed, is_table, true, whole));
+        }
+    }
+    Ok((bytes, is_table, false, whole))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -689,6 +873,46 @@ mod tests {
         std::fs::write(d.join("data/data.idx"), &whole[..40]).unwrap();
         assert!(!mount(&d) && write(&d, &d, true).is_err());
         assert!(d.join("actors/walk.txt").exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn the_start_is_read_ahead_and_what_shrinks_is_packed() {
+        let d = fresh("ahead");
+        let noise: Vec<u8> = (0..300_000).scan(1u32, |x, _| { *x ^= *x << 13; *x ^= *x >> 17; *x ^= *x << 5; Some(*x as u8) }).collect();
+        for (f, b) in [("ui/fonts/font1.tex", vec![7u8; 700_000]), ("ui/fonts/font8.tex", vec![9; 5000]), ("ui/hud/a.dds", noise.clone()), ("sound/x.wav", vec![0; 9000]), ("sky/a.nvc", vec![1; 900]), ("ui/loading/screen01.dds", vec![2; 900])] {
+            put(&d, f, b);
+        }
+        put(&d, "actors/walk.txt", WALK.repeat(400));
+        let m = write(&d, &d, false).unwrap().unwrap();
+        assert_eq!((m.files, m.packed, m.tables), (7, 5, 1));
+        assert!(mount(&d));
+        let (pack, _) = within(&d.join("x")).unwrap();
+        let last = |f: &str| pack.find(f).map(|e| (e.offset + e.len) as usize).unwrap();
+        assert_eq!(pack.front(), last("actors/walk.txt"));
+        assert!(["ui/fonts/font1.tex", "ui/hud/a.dds"].iter().all(|f| last(f) <= pack.front()) && ["ui/fonts/font8.tex", "ui/loading/screen01.dds", "sound/x.wav"].iter().all(|f| last(f) > pack.front()));
+        let same = || pack.files().iter().all(|(n, _)| files::read(d.join(n)).unwrap() == std::fs::read(d.join(n)).unwrap());
+        assert!(same());
+        assert_eq!(files::metadata(d.join("ui/fonts/font1.tex")).unwrap().len(), 700_000);
+        // From many threads at once while the front comes in, and after it is given back.
+        for _ in 0..20 {
+            read_ahead();
+            std::thread::scope(|s| (0..6).for_each(|_| drop(s.spawn(|| assert!(same())))));
+            // This pack's own: the other tests' are mounted at the same time.
+            let mine = pack.ahead.lock().unwrap().clone().unwrap();
+            assert!(mine.read.lock().unwrap().0.len() <= pack.front());
+            ahead_over();
+            assert!(pack.ahead.lock().unwrap().is_none() && mine.read.lock().unwrap().1);
+            assert!(same());
+        }
+        // A front that breaks off keeps nobody waiting.
+        let a = Ahead { read: Mutex::new((vec![1; 10], false)), more: Condvar::new() };
+        assert_eq!(a.get(2, 3), Some(vec![1; 3]));
+        assert_eq!(a.get(NEAR + 11, 3), None);
+        a.end();
+        assert_eq!(a.get(9, 3), None);
+        drop(pack);
+        unmount(&d);
         std::fs::remove_dir_all(d).unwrap();
     }
 }
