@@ -18307,6 +18307,8 @@ impl World {
                     let scale = if melee_reach.is_some() && !ph.vats { self.strike_scale } else { 1.0 };
                     let (weapon, loaded) = ph.source.unwrap_or((self.gun.def.id, loaded));
                     let mut last = None;
+                    // My side of the formula, worked out for the shot's first pellet.
+                    let mut by = None;
                     let (mut guard_broken, mut crippled_now) = (false, false);
                     for pellet in 0..ph.landed {
                         let roll = rolls[(k + pellet as usize) % rolls.len()];
@@ -18324,7 +18326,7 @@ impl World {
                                 h
                             })
                         } else {
-                            self.game.rules_hit(0x14, weapon, loaded, r, &ph.part, ph.mult, ph.projectiles, ph.sneak, ph.vats, roll, ph.unaware, scale)
+                            self.game.rules_pellet_of_player(weapon, loaded, r, &ph.part, ph.mult, ph.projectiles, ph.sneak, ph.vats, roll, ph.unaware, scale, &mut by)
                         };
                         let Some(h) = h else { break };
                         if pellet == 0 {

@@ -493,6 +493,13 @@ impl GameLayer {
         self.rules_hit_by(attacker_ref, weapon, None, 0x14, part, part_mult, projectiles, false, false, roll, false, scale, false, false, false, by).map(|(v, _, _)| v)
     }
 
+    /// A pellet of the player's shot at `target`, as [`Self::rules_hit`]; `by` as for
+    /// [`Self::rules_pellet_on_player`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn rules_pellet_of_player(&mut self, weapon: u32, ammo: Option<u32>, target: u32, part: &str, part_mult: f32, projectiles: u32, sneak: bool, in_vats: bool, roll: f32, unaware: bool, scale: f32, by: &mut Option<fnv_combat::damage::Attacker>) -> Option<HitResultView> {
+        self.rules_hit_by(0x14, weapon, ammo, target, part, part_mult, projectiles, sneak, in_vats, roll, unaware, scale, false, false, false, by).map(|(v, _, _)| v)
+    }
+
     /// Close-quarters NPC weapon strike against the player, applying active block mitigation
     /// when `blocking && from_front`. Returns `(hit_view, blocked, staggered)`.
     #[allow(clippy::too_many_arguments)]
