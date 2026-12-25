@@ -281,11 +281,15 @@ impl FirstPersonRig {
 
     /// The files [`Self::set_weapon`] reads for this weapon that are not in yet, as jobs for
     /// workers ([`crate::actors::FileJob::read`]); give the results to
-    /// [`Self::take_weapon_files`] before `set_weapon`, which then reads nothing.
-    pub fn weapon_jobs(&self, model: Option<&str>, clips: &std::collections::HashMap<String, String>) -> Vec<crate::actors::FileJob> {
+    /// [`Self::take_weapon_files`] before `set_weapon`, which then reads nothing. The flash's
+    /// model `muzzle` ([`Self::set_muzzle`]) with them: its pictures read at the swap held the
+    /// Gauss rifle's frame 116 ms on the Vita (2026-12-25).
+    pub fn weapon_jobs(&self, model: Option<&str>, clips: &std::collections::HashMap<String, String>, muzzle: Option<&str>) -> Vec<crate::actors::FileJob> {
         let mut names: Vec<String> = self.defaults.iter().enumerate().map(|(i, d)| weapon_clip(clips, i, d).to_owned()).collect();
         names.extend(clips.get("fp_equip").cloned());
-        self.set.weapon_jobs(model, clips, "fp", hand_models(model, clips), names)
+        let mut models = hand_models(model, clips);
+        models.extend(muzzle.map(str::to_string));
+        self.set.weapon_jobs(model, clips, "fp", models, names)
     }
 
     /// Takes in the files read for [`Self::weapon_jobs`].

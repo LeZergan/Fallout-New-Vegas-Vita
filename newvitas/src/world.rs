@@ -311,6 +311,8 @@ pub struct World {
     /// Impacts to place: an actor struck (where), or a line that missed (from, along).
     /// Impacts to place: where, and for a shot that struck nobody its way and how far it goes.
     impact_queue: Vec<(Vec3, crate::gamegore::Struck)>,
+    /// The time rate the sounds were last given.
+    sound_speed: Option<f32>,
     /// Gunmen's shots that went by: from where, along what, with which weapon.
     npc_misses: Vec<(Vec3, Vec3, u32)>,
     /// The marks of shots and blasts (`nvv_game::marks`): their table once read, those laid,
@@ -2019,6 +2021,7 @@ pub fn load() -> Option<World> {
         placed_fx,
         rag_blast: HashMap::new(),
         impact_queue: Vec::new(),
+        sound_speed: None,
         npc_misses: Vec::new(),
         mark_kinds: None,
         marks: Default::default(),
@@ -3071,7 +3074,13 @@ impl World {
         // The world's sounds slow and drop with its time, as the original's slow motion
         // (V.A.T.S., the death camera, Turbo); the music and the radio keep theirs.
         if !paused && frame_dt > 0.0 {
-            self.sound.set_speed(dt / frame_dt);
+            let speed = dt / frame_dt;
+            // Only a new one: the mixer's lock, asked for every frame, once held the frame 66 ms
+            // (the Vita, 2026-12-25).
+            if self.sound_speed != Some(speed) {
+                self.sound_speed = Some(speed);
+                self.sound.set_speed(speed);
+            }
         }
         self.vats_frame(real_dt, !paused && self.live.is_none() && self.talk.is_none());
         if !paused && self.game.running() {
@@ -20940,7 +20949,8 @@ impl World {
 
     /// The files both rigs lack for weapon `def`: the first-person hands', the body's.
     fn equip_jobs(&self, def: &nvv_game::weapon::WeaponDef) -> (Vec<nvv_render::actors::FileJob>, Vec<nvv_render::actors::FileJob>) {
-        let fp = self.hands.as_ref().map(|h| h.weapon_jobs(def.in_view(0).as_deref(), &def.clips)).unwrap_or_default();
+        let muzzle = def.muzzle.as_ref().map(|m| m.0.as_str());
+        let fp = self.hands.as_ref().map(|h| h.weapon_jobs(def.in_view(0).as_deref(), &def.clips, muzzle)).unwrap_or_default();
         let tp = self.player_body.as_ref().map(|b| b.weapon_jobs(def.model.as_deref(), &def.clips)).unwrap_or_default();
         (fp, tp)
     }
