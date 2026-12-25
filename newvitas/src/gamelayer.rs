@@ -1416,6 +1416,16 @@ fn door_use(flags: u32, name: Option<&str>, offered: bool) -> DoorUse {
     }
 }
 
+impl GameLayer {
+    /// The game's word for `key`, else `english`.
+    pub fn word_of(&self, key: &str, english: &str) -> String {
+        match self {
+            GameLayer::Running(g, ..) => crate::gamewords::said(g, key, english),
+            _ => english.to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod door_use_tests {
     use super::{door_use, DoorUse};

@@ -46,16 +46,6 @@ pub fn page_only(line: &str) -> bool {
     ["{Equipped %s|", "{Took off %s|", "{Dropped %s|", "{Used} "].iter().any(|s| line.starts_with(s)) || line.contains(": {healing over time}") || line.ends_with(" {HP}")
 }
 
-impl crate::gamelayer::GameLayer {
-    /// The game's word for `key`, else `english`.
-    pub fn word_of(&self, key: &str, english: &str) -> String {
-        match self {
-            crate::gamelayer::GameLayer::Running(g, ..) => said(g, key, english),
-            _ => english.to_string(),
-        }
-    }
-}
-
 /// `template` with its `%d`s filled in order.
 pub fn counted(template: &str, numbers: &[i32]) -> String {
     let mut out = String::with_capacity(template.len() + 4);

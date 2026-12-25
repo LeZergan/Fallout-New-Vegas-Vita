@@ -818,6 +818,7 @@ pub struct CookedWorld {
     cells: HashMap<(i32, i32), Cell>,
     pending: HashSet<(i32, i32)>,
     missing: HashSet<(i32, i32)>,
+    again: nvv_cooked::again::Again<(i32, i32)>,
     known_textures: Arc<Mutex<HashSet<String>>>,
     tx: Sender<((i32, i32), Option<CellLoad>)>,
     rx: Receiver<((i32, i32), Option<CellLoad>)>,
@@ -874,6 +875,7 @@ impl CookedWorld {
             cells: HashMap::new(),
             pending: HashSet::new(),
             missing: HashSet::new(),
+            again: Default::default(),
             known_textures: Arc::new(Mutex::new(HashSet::new())),
             tx,
             rx,
@@ -1047,12 +1049,13 @@ impl CookedWorld {
         let in_flight = self.pending.len() + self.queue.len() + usize::from(self.uploading.is_some());
         let room = self.cfg.max_in_flight.saturating_sub(in_flight);
         let mut requests: Vec<(i32, i32)> = Vec::new();
+        let now = Instant::now();
         for &g in &order {
             if requests.len() >= room {
                 break;
             }
             let busy = self.uploading.as_ref().is_some_and(|u| u.load.grid == g) || self.queue.iter().any(|l| l.grid == g);
-            if self.cells.contains_key(&g) || self.pending.contains(&g) || self.missing.contains(&g) || busy {
+            if self.cells.contains_key(&g) || self.pending.contains(&g) || self.missing.contains(&g) || busy || self.again.waits(&g, now) {
                 continue;
             }
             // One the pack lacks is known now, not a worker's turn later: most of the horizon's
@@ -1072,7 +1075,8 @@ impl CookedWorld {
                 self.reads_ahead.hurry.store(true, Ordering::Relaxed);
             }
         }
-        if in_flight == 0 && requests.is_empty() && self.cfg.max_in_flight > 0 {
+        self.again.retain(|g| order.contains(g));
+        if in_flight == 0 && requests.is_empty() && self.cfg.max_in_flight > 0 && self.again.is_empty() {
             self.settled_grids = Some((centre, ahead));
         }
         for g in requests {
@@ -1080,10 +1084,7 @@ impl CookedWorld {
             self.stats.requested += 1;
             let (dir, world, tx, known) = (self.dir.clone(), self.world, self.tx.clone(), self.known_textures.clone());
             let folder = self.kind.folder();
-            let path = match self.kind {
-                Kind::Interior(cell) => dir.join(folder).join(nvv_cooked::interiors::file_name(cell)),
-                _ => nvv_cooked::cell_path(&dir, folder, world, g),
-            };
+            let path = self.file(g);
             let (cell, room) = (self.kind == Kind::Cells, matches!(self.kind, Kind::Interior(_)));
             spawn(Box::new(move || {
                 if cell && nvv_cooked::keep::budget() > 0 {
@@ -1100,10 +1101,12 @@ impl CookedWorld {
             self.pending.remove(&g);
             match load {
                 Some(mut l) => {
+                    self.again.done(&g);
                     self.stats.read_ms_max = self.stats.read_ms_max.max(l.read_ms);
                     self.stats.totals.file_bytes += std::mem::take(&mut l.file_bytes);
                     self.queue.push_back(l);
                 }
+                None if nvv_cooked::worldpak::holds(&self.dir, &self.file(g)) && self.again.failed(g, Instant::now()) => {}
                 None => {
                     self.missing.insert(g);
                     self.stats.missing += 1;
@@ -1264,6 +1267,14 @@ impl CookedWorld {
                 self.cells.contains_key(&g) || self.missing.contains(&g)
             })
         })
+    }
+
+    /// The cooked file of a square (or the room's).
+    fn file(&self, g: (i32, i32)) -> PathBuf {
+        match self.kind {
+            Kind::Interior(cell) => self.dir.join(self.kind.folder()).join(nvv_cooked::interiors::file_name(cell)),
+            _ => nvv_cooked::cell_path(&self.dir, self.kind.folder(), self.world, g),
+        }
     }
 
     /// What [`Self::settled`] still waits for around `camera`, for the log.

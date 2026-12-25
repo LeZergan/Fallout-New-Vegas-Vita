@@ -4,6 +4,12 @@
 //!
 //! Usage: nvv-gamemem <Data dir> <ESM schema dir> <plugin>...
 
+/// The game's log line (`newvitas/src/log.rs`), here on the console.
+#[macro_export]
+macro_rules! info {
+    ($($t:tt)*) => { eprintln!($($t)*) };
+}
+
 #[path = "../../../../src/gameai.rs"]
 mod gameai;
 
@@ -175,7 +181,7 @@ fn main() {
         let list: Vec<(u32, [f32; 3], bool)> = refs.refs.values().filter(|p| p.cell == Some(cell)).filter(|p| fnv_game::ai::is_actor_base(forms, p.base)).map(|p| (p.id.0, p.pos, false)).collect();
         println!("  actors in the house: {:?}", list.iter().map(|(id, _, _)| gd.name(FormId(*id))).collect::<Vec<_>>());
         let mut gai = gameai::GameAi::load(std::path::Path::new("cooked")).expect("pieces");
-        gai.want(gameai::Area::Int(cell.0));
+        gai.want(gameai::Area::Int(cell.0), false);
         let mut entered = false;
         let q = |e: &str| gd.quests.iter().find(|(_, d)| d.edid.as_deref() == Some(e)).map(|(id, _)| *id);
         for f in 0..30 * 120 {
@@ -183,7 +189,7 @@ fn main() {
             if !entered {
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 // As the Vita each frame: the area asked for until its graph is ready.
-                gai.want(gameai::Area::Int(cell.0));
+                gai.want(gameai::Area::Int(cell.0), false);
                 if let Some(l) = gai.enter(&mut g, &list, false) {
                     println!("  {l}");
                     entered = true;
@@ -254,7 +260,7 @@ fn main() {
         }
         let mut gai = gameai::GameAi::load(std::path::Path::new("cooked")).expect("pieces");
         let list: Vec<(u32, [f32; 3], bool)> = actors.iter().filter_map(|a| refs.get(*a).map(|p| (a.0, p.pos, false))).collect();
-        gai.want(gameai::Area::Ext(wasteland.0, cx, cy));
+        gai.want(gameai::Area::Ext(wasteland.0, cx, cy), false);
         let mut entered = None;
         for _ in 0..600 {
             entered = gai.enter(&mut g, &list, false);

@@ -212,6 +212,7 @@ pub struct CollisionWorld {
     space: Space,
     cells: HashMap<(i32, i32), Option<Arc<Mesh>>>,
     pending: HashSet<(i32, i32)>,
+    again: nvv_cooked::again::Again<(i32, i32)>,
     tx: Sender<(u64, Load)>,
     rx: Receiver<(u64, Load)>,
     /// Bumped on every space change: loads for an old space are dropped.
@@ -222,7 +223,7 @@ pub struct CollisionWorld {
 impl CollisionWorld {
     pub fn new(dir: &Path, space: Space) -> CollisionWorld {
         let (tx, rx) = channel();
-        CollisionWorld { dir: dir.to_path_buf(), space, cells: HashMap::new(), pending: HashSet::new(), tx, rx, epoch: 0, scratch: Vec::new() }
+        CollisionWorld { dir: dir.to_path_buf(), space, cells: HashMap::new(), pending: HashSet::new(), again: Default::default(), tx, rx, epoch: 0, scratch: Vec::new() }
     }
 
     pub fn space(&self) -> Space {
@@ -235,6 +236,7 @@ impl CollisionWorld {
             self.space = space;
             self.cells.clear();
             self.pending.clear();
+            self.again.clear();
             self.epoch += 1;
         }
     }
@@ -246,6 +248,13 @@ impl CollisionWorld {
         }
     }
 
+    fn file(&self, g: (i32, i32)) -> PathBuf {
+        match self.space {
+            Space::Exterior(w) => nvv_cooked::collision::cell_path(&self.dir, w, g),
+            Space::Interior(cell) => nvv_cooked::collision::interior_path(&self.dir, cell),
+        }
+    }
+
     /// Whether the collision where `p` stands is in (or known to be empty).
     pub fn ready(&self, p: Vec3) -> bool {
         self.cells.contains_key(&self.key(p))
@@ -254,9 +263,14 @@ impl CollisionWorld {
     /// Asks for the cells around `p` (3 × 3 outside, the interior inside) and takes in the
     /// ones read since; frees the far ones. `spawn` runs a job on a worker.
     pub fn update(&mut self, p: Vec3, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
+        let now = std::time::Instant::now();
         while let Ok((epoch, (g, mesh))) = self.rx.try_recv() {
             if epoch == self.epoch {
                 self.pending.remove(&g);
+                if mesh.is_none() && nvv_cooked::worldpak::holds(&self.dir, &self.file(g)) && self.again.failed(g, now) {
+                    continue;
+                }
+                self.again.done(&g);
                 self.cells.insert(g, mesh.map(Arc::new));
             }
         }
@@ -266,14 +280,11 @@ impl CollisionWorld {
         for dy in -reach..=reach {
             for dx in -reach..=reach {
                 let g = (c.0 + dx, c.1 + dy);
-                if self.cells.contains_key(&g) || self.pending.contains(&g) {
+                if self.cells.contains_key(&g) || self.pending.contains(&g) || self.again.waits(&g, now) {
                     continue;
                 }
                 self.pending.insert(g);
-                let path = match self.space {
-                    Space::Exterior(w) => nvv_cooked::collision::cell_path(&self.dir, w, g),
-                    Space::Interior(cell) => nvv_cooked::collision::interior_path(&self.dir, cell),
-                };
+                let path = self.file(g);
                 let (dir, tx, epoch) = (self.dir.clone(), self.tx.clone(), self.epoch);
                 spawn(Box::new(move || {
                     let mesh = nvv_cooked::worldpak::shared(&dir, &path).and_then(|b| CollisionFile::from_bytes(&b).ok()).map(|f| Mesh::from_file(&f));

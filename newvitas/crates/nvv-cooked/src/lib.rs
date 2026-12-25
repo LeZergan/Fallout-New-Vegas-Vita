@@ -585,6 +585,7 @@ pub fn read_textures(dir: &std::path::Path, names: &[String]) -> Vec<Option<Vec<
     out
 }
 
+pub mod again;
 pub mod codec;
 pub mod lying;
 pub mod falloff;

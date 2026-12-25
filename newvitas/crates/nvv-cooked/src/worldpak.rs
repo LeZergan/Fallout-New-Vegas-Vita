@@ -122,6 +122,12 @@ pub fn lacks(cooked: &Path, path: &Path) -> bool {
     pack(cooked).zip(relative(cooked, path)).is_some_and(|(p, rel)| p.find(key(&rel)).is_none())
 }
 
+/// Whether the world pack has `path`: one that then cannot be read is worth another go
+/// ([`crate::again`]).
+pub fn holds(cooked: &Path, path: &Path) -> bool {
+    pack(cooked).zip(relative(cooked, path)).is_some_and(|(p, rel)| p.find(key(&rel)).is_some())
+}
+
 /// Whether the cooked folder has files of `sub` (`exterior`, `nav`...), packed or loose.
 pub fn has(cooked: &Path, sub: &str) -> bool {
     // The folders' own order is the packing order, so each is there if the pack is: an empty
@@ -265,6 +271,7 @@ mod tests {
         }
         assert_eq!(read(&dir, &room).as_deref(), Some(&b"room"[..]));
         assert_eq!(read(&dir, &cell(9, 9)), None);
+        assert!(holds(&dir, &cell(0, 0)) && !holds(&dir, &cell(9, 9)));
         // (0, 0) and (1, 0) are neighbours on the curve, each place whole, the room last.
         let k = |p: PathBuf| key(&relative(&dir, &p).unwrap());
         let lie: Vec<u64> = entries(&dir).iter().map(|e| e.key).collect();

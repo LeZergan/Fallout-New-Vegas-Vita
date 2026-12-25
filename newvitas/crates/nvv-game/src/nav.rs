@@ -13,6 +13,7 @@ use nvv_cooked::nav::{exterior_path, interior_path, NavFile, COVER_EDGE, NONE};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Instant;
 
 const CELL: f32 = 4096.0;
 const BUCKET: f32 = 512.0;
@@ -174,6 +175,7 @@ pub struct NavWorld {
     islands: HashMap<Key, Vec<u32>>,
     pending: HashSet<Key>,
     missing: HashSet<Key>,
+    again: nvv_cooked::again::Again<Key>,
     tx: Sender<Loaded>,
     rx: Receiver<Loaded>,
     /// Read on the calling thread (tests, the PC examples).
@@ -206,7 +208,7 @@ const GOAL_OFF: f32 = 300.0;
 impl NavWorld {
     pub fn new(dir: &Path) -> NavWorld {
         let (tx, rx) = channel();
-        NavWorld { dir: dir.to_path_buf(), cells: HashMap::new(), index: HashMap::new(), islands: HashMap::new(), pending: HashSet::new(), missing: HashSet::new(), tx, rx, sync: false }
+        NavWorld { dir: dir.to_path_buf(), cells: HashMap::new(), index: HashMap::new(), islands: HashMap::new(), pending: HashSet::new(), missing: HashSet::new(), again: Default::default(), tx, rx, sync: false }
     }
 
     /// Whether any navmesh was cooked.
@@ -222,12 +224,15 @@ impl NavWorld {
         self.cells.len()
     }
 
-    fn read(dir: &Path, key: Key) -> Option<NavCell> {
-        let rel = match key {
+    fn file(dir: &Path, key: Key) -> PathBuf {
+        dir.join(match key {
             Key::Ext(w, x, y) => exterior_path(w, x, y),
             Key::Int(c) => interior_path(c),
-        };
-        let bytes = nvv_cooked::worldpak::read(dir, &dir.join(rel))?;
+        })
+    }
+
+    fn read(dir: &Path, key: Key) -> Option<NavCell> {
+        let bytes = nvv_cooked::worldpak::read(dir, &Self::file(dir, key))?;
         NavFile::from_bytes(&bytes).ok().map(|f| NavCell::build(&f))
     }
 
@@ -235,11 +240,13 @@ impl NavWorld {
         self.pending.remove(&key);
         match cell {
             Some(c) => {
+                self.again.done(&key);
                 for (i, t) in c.tris.iter().enumerate() {
                     self.index.insert(t.id, (key, i as u32));
                 }
                 self.cells.insert(key, c);
             }
+            None if nvv_cooked::worldpak::holds(&self.dir, &Self::file(&self.dir, key)) && self.again.failed(key, Instant::now()) => {}
             None => {
                 self.missing.insert(key);
             }
@@ -296,8 +303,10 @@ impl NavWorld {
             }
         }
         self.missing.retain(|k| want.contains(k));
+        self.again.retain(|k| want.contains(k));
+        let now = Instant::now();
         for k in want {
-            if self.cells.contains_key(&k) || self.pending.contains(&k) || self.missing.contains(&k) {
+            if self.cells.contains_key(&k) || self.pending.contains(&k) || self.missing.contains(&k) || self.again.waits(&k, now) {
                 continue;
             }
             if self.sync {
