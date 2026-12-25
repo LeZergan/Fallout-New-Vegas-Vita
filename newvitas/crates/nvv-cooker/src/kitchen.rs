@@ -121,6 +121,9 @@ impl Kitchen {
         let list = out.join(files::PLUGINS_FILE);
         std::fs::write(&list, plugins.iter().map(|p| format!("{p}\n")).collect::<String>()).map_err(said(&list))?;
 
+        if !self.finer && only.is_none() && leave_out_finer(out)? {
+            println!("The GameOS textures of the last cook were taken away.");
+        }
         let mut steps = parse_steps(&self.steps)?;
         let (mut state, deferred) = schedule(&mut steps, out, &done_dir, only, from).map_err(said(&done_dir))?;
         for (s, st) in steps.iter().zip(&mut state) {
@@ -166,7 +169,9 @@ impl Kitchen {
         let old = std::fs::read_to_string(out.join("cook-manifest.txt")).unwrap_or_default();
         let other = crate::another_copy(&old, &manifest_text(&self.data, plugins, self.page));
         let state: Vec<State> = steps.iter().map(|s| if s.name == "pictures" || s.name == "finer" && !self.finer || s.optional || (!other && done.join(&s.name).is_file()) { State::Done } else { State::Waiting }).collect();
-        let ready = state.iter().all(|s| *s == State::Done) && out.join(files::COOK_ID_FILE).is_file();
+        // (Clean: not while those of a cook for GameOS are there.)
+        let clean = self.finer || layer::finer_files(out).is_empty();
+        let ready = clean && state.iter().all(|s| *s == State::Done) && out.join(files::COOK_ID_FILE).is_file();
         let times = report::Times::read(&self.here, "game");
         Ok((ready, report::Pace::new().left(&steps, &state, &first(&steps), &times, self.jobs), other))
     }
@@ -177,7 +182,7 @@ impl Kitchen {
         let (to, private) = (dir.join("cooked"), dir.join(layer::WORK));
         let base_id = std::fs::read_to_string(base.join(files::COOK_ID_FILE)).map_err(said(base))?.trim().to_string();
         let page = self.page_with(own, set);
-        let stamp = format!("format {FORMAT}\nover {base_id}\ntext {}\n{}", page.number(), set.stamp(&self.data));
+        let stamp = format!("format {FORMAT}\nover {base_id}\ntext {}\n{}{}", page.number(), if self.finer { "for gameos\n" } else { "" }, set.stamp(&self.data));
         let kept = private.join("stamp.txt");
         if to.join(files::LAYER_FILE).is_file() && std::fs::read_to_string(&kept).is_ok_and(|s| s == stamp) {
             println!("\nThe mods are cooked already: {}", to.display());
@@ -272,6 +277,16 @@ fn clear(out: &Path) {
         let _ = std::fs::remove_dir_all(out.join(d));
     }
     let _ = std::fs::remove_file(out.join(files::COOK_ID_FILE));
+}
+
+/// Takes the larger textures out of a cook, and the mark that they were made; whether there were any.
+pub fn leave_out_finer(out: &Path) -> Result<bool, String> {
+    let there = layer::finer_files(out);
+    for f in &there {
+        std::fs::remove_file(f).map_err(said(f))?;
+    }
+    let _ = std::fs::remove_file(out.join(layer::WORK).join("done").join("finer"));
+    Ok(!there.is_empty())
 }
 
 /// One line of progress for the window: seconds gone and left, steps, what the tools have used, their names.

@@ -82,6 +82,12 @@ impl Whole<'_> {
     }
 }
 
+/// The files of the larger textures (`nvv_cooked::fine`) in the cooked folder `dir`.
+pub fn finer_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(all) = std::fs::read_dir(dir.join("textures")) else { return Vec::new() };
+    all.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("fine.")).map(|f| f.path()).collect()
+}
+
 /// Which cook of the plain game `out` holds: the same for the same data, another when a pack or a list differs.
 /// (The pack of its single files does not count, but what is in it. Nor do the larger textures: a level of theirs
 /// goes with one picture alone, `nvv_cooked::fine`, and mods cooked before them stay good.)

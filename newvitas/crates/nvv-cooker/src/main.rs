@@ -23,7 +23,8 @@
 //!   --no-mods             the plain game alone
 //!   --copy | --card <X:> | --no-copy   copy to the Vita without asking, to that drive, or never
 //!   --code-page <1252|1251|1250|936>   the language of the text, if it is guessed wrongly
-//!   --no-finer            without the larger textures of the higher Quality settings (some 450 MB)
+//!   --for <gameos|clean>  gameos: with the sharper textures GameOS has the memory for (some 450 MB); clean: the
+//!                         game alone, no additions, and those of an earlier cook are taken away. Else gameos
 //!   --jobs <n>            steps side by side (else as many as the PC's memory allows)
 //!   --verbose             everything the tools say, on the screen too (it is in cook-log.txt)
 //!   --ui, --look          for the window over it (New Vitas Cooker.exe)
@@ -199,7 +200,7 @@ fn parse_steps(text: &str) -> Result<Vec<Step>, String> {
 }
 
 /// The options that take a value.
-const VALUED: [&str; 12] = ["--pack-to", "--steps", "--game", "--out", "--from", "--only", "--profile", "--mods", "--mods-folder", "--code-page", "--jobs", "--card"];
+const VALUED: [&str; 13] = ["--for", "--pack-to", "--steps", "--game", "--out", "--from", "--only", "--profile", "--mods", "--mods-folder", "--code-page", "--jobs", "--card"];
 
 /// What was dropped on the cooker's icon or named without an option.
 fn dropped(args: &[String]) -> Vec<PathBuf> {
@@ -234,7 +235,7 @@ fn main() {
         println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
         return;
     }
-    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-finer", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look", "--pack"].contains(&a.as_str())) {
+    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look", "--pack"].contains(&a.as_str())) {
         fail(&format!("{a}: no such option (nvv-cooker --help shows them)"));
     }
     if has("--pack") {
@@ -310,7 +311,7 @@ fn main() {
         page,
         fixed,
         verbose: has("--verbose"),
-        finer: !has("--no-finer"),
+        finer: for_gameos(opt("--for").as_deref()).unwrap_or_else(|e| fail(&e)),
     };
     if has("--look") {
         // For the window: how things stand. Nothing is written but the mods folder and its list.
@@ -364,6 +365,15 @@ fn main() {
         println!("On the Vita, choose the mods in the main menu's MODS screen.");
     }
     wait_if_own_window();
+}
+
+/// The player's one choice: whether the data is for GameOS, with its additions, or clean.
+fn for_gameos(given: Option<&str>) -> Result<bool, String> {
+    match given {
+        None | Some("gameos") => Ok(true),
+        Some("clean") => Ok(false),
+        Some(other) => Err(format!("--for {other}: gameos or clean")),
+    }
 }
 
 /// A profile's name as given, if it is one: 1 to 24 letters, digits, `-` or `_` (it names a
@@ -579,6 +589,7 @@ fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> bool {
                 }
             }
             tidy_card(out, Path::new(&dest));
+            tidy_finer(out, Path::new(&dest));
             println!("Copied to the Vita ({dest}).");
             true
         }
@@ -590,6 +601,14 @@ fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> bool {
             println!("robocopy did not run ({e}); copy the folder by hand.");
             false
         }
+    }
+}
+
+/// Takes the larger textures off the card when the cook has none any more.
+fn tidy_finer(out: &Path, dest: &Path) {
+    let (made, there) = (layer::finer_files(out), layer::finer_files(dest));
+    if made.is_empty() && there.iter().filter(|f| std::fs::remove_file(f).is_ok()).count() > 0 {
+        println!("The GameOS textures of an earlier copy were removed from the card.");
     }
 }
 
@@ -907,6 +926,30 @@ mod step_tests {
         assert!(!another_copy(old, new) && !another_copy(new, new));
         assert!(!another_copy(new, &new.replace("data D", "data E:/moved")));
         assert!(another_copy(new, &new.replace("archive 9", "archive 8")) && another_copy(old, &new.replace("a 5", "a 6")));
+    }
+
+    #[test]
+    fn the_player_has_two_choices_and_clean_leaves_no_larger_textures() {
+        assert_eq!((for_gameos(None), for_gameos(Some("gameos")), for_gameos(Some("clean"))), (Ok(true), Ok(true), Ok(false)));
+        assert!(for_gameos(Some("both")).is_err());
+        let d = std::env::temp_dir().join(format!("nvv-two-{}", std::process::id()));
+        let (out, card) = (d.join("out"), d.join("card"));
+        for f in [&out, &card] {
+            std::fs::create_dir_all(f.join("textures")).unwrap();
+            std::fs::create_dir_all(f.join("_work/done")).unwrap();
+            for n in ["textures/fine.idx", "textures/fine.0.pak", "textures/near.pak", "_work/done/finer", "_work/done/texpak"] {
+                std::fs::write(f.join(n), "x").unwrap();
+            }
+        }
+        tidy_finer(&out, &card);
+        assert_eq!(layer::finer_files(&card).len(), 2, "a cook for GameOS keeps them on the card");
+        assert!(kitchen::leave_out_finer(&out).unwrap());
+        assert!(layer::finer_files(&out).is_empty() && !out.join("_work/done/finer").exists());
+        assert!(out.join("textures/near.pak").is_file() && out.join("_work/done/texpak").is_file());
+        assert!(!kitchen::leave_out_finer(&out).unwrap(), "nothing left to take");
+        tidy_finer(&out, &card);
+        assert!(layer::finer_files(&card).is_empty() && card.join("textures/near.pak").is_file());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

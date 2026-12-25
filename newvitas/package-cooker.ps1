@@ -100,9 +100,10 @@ for your own use only: do not share it. The tools need nothing else installed.
 
 nvv-cooker.exe --help shows the options.
 
-Sharper textures (about 450 MB more, --no-finer leaves them out): people, clothes and walls at
-up to four times the detail. The game uses them by itself under GameOS, which has the memory;
-without GameOS choose Settings, Display, Quality: High (people alone). Standard turns them off.
+The cooker asks one thing, what the data is for:
+   GameOS  sharper people, clothes and walls (about 450 MB more), used by the game by itself.
+   Clean   the game alone, no additions. What an earlier cook for GameOS added is taken away.
+In nvv-cooker.exe: --for gameos (without a word too) or --for clean.
 
 Bringing a save of the original (vanilla + add-ons; not one made with mods) to the Vita:
     nvv-fosimport.exe "<Documents>\My Games\FalloutNV\Saves\Save 12 ... .fos" cooked

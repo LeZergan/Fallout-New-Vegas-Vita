@@ -74,24 +74,24 @@ pub struct Cooker {
     run: Option<(Child, Receiver<String>, tie::Job)>,
 }
 
-/// What the window remembers: the data's folder, and on a line of its own [`PLAIN`] when it is chosen.
+/// What the window remembers: the data's folder, and on a line of its own [`CLEAN`] when it is chosen.
 const KEPT: &str = "cooker-window.txt";
-/// The cooker's option for no larger textures.
-const PLAIN: &str = "--no-finer";
+/// The second of the two choices (`--for clean`), as it is kept.
+const CLEAN: &str = "clean";
 
-/// The folder and whether [`PLAIN`] in what was kept.
+/// The folder and whether [`CLEAN`] in what was kept.
 fn kept(text: &str) -> (Option<PathBuf>, bool) {
     let mut lines = text.lines().map(str::trim);
-    (lines.next().map(PathBuf::from).filter(|p| p.is_absolute()), lines.any(|l| l == PLAIN))
+    (lines.next().map(PathBuf::from).filter(|p| p.is_absolute()), lines.any(|l| l == CLEAN))
 }
 
 impl Cooker {
     pub fn new(here: PathBuf, given: Vec<String>) -> Cooker {
         let named = given.iter().position(|a| a == "--out").and_then(|i| given.get(i + 1)).map(PathBuf::from);
-        let (folder, plain) = kept(&std::fs::read_to_string(here.join(KEPT)).unwrap_or_default());
+        let (folder, clean) = kept(&std::fs::read_to_string(here.join(KEPT)).unwrap_or_default());
         let mut given = given;
-        if plain && !given.iter().any(|a| a == PLAIN) {
-            given.push(PLAIN.to_string());
+        if clean && !given.iter().any(|a| a == "--for") {
+            given.extend(["--for".to_string(), CLEAN.to_string()]);
         }
         let out = named.or(folder).unwrap_or_else(|| here.join("cooked"));
         Cooker {
@@ -264,18 +264,20 @@ impl Cooker {
     }
 
     fn keep(&self) {
-        let _ = std::fs::write(self.here.join(KEPT), format!("{}\n{}", self.out.display(), if self.finer() { "" } else { PLAIN }));
+        let _ = std::fs::write(self.here.join(KEPT), format!("{}\n{}", self.out.display(), if self.gameos() { "" } else { CLEAN }));
     }
 
-    /// Whether the larger textures are made too.
-    pub fn finer(&self) -> bool {
-        !self.given.iter().any(|a| a == PLAIN)
+    /// The player's choice: for GameOS, else clean.
+    pub fn gameos(&self) -> bool {
+        !self.given.windows(2).any(|a| a[0] == "--for" && a[1] == CLEAN)
     }
 
-    pub fn set_finer(&mut self, on: bool) {
-        self.given.retain(|a| a != PLAIN);
+    pub fn set_gameos(&mut self, on: bool) {
+        if let Some(i) = self.given.iter().position(|a| a == "--for") {
+            self.given.drain(i..(i + 2).min(self.given.len()));
+        }
         if !on {
-            self.given.push(PLAIN.to_string());
+            self.given.extend(["--for".to_string(), CLEAN.to_string()]);
         }
         self.keep();
         self.look(None);
@@ -564,9 +566,9 @@ mod tests {
     }
 
     #[test]
-    fn the_window_remembers_the_folder_and_the_textures() {
+    fn the_window_remembers_the_folder_and_the_choice() {
         assert_eq!(kept("C:\\Data\\cooked"), (Some(PathBuf::from("C:\\Data\\cooked")), false));
-        assert_eq!(kept("C:\\Data\r\n--no-finer"), (Some(PathBuf::from("C:\\Data")), true));
+        assert_eq!(kept("C:\\Data\r\nclean"), (Some(PathBuf::from("C:\\Data")), true));
         assert_eq!(kept(""), (None, false));
     }
 

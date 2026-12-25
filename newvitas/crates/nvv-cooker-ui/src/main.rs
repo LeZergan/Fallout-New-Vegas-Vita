@@ -249,9 +249,14 @@ impl App {
         }
 
         ui.add_space(8.0);
-        let mut finer = k.finer();
-        let sharper = ui.add(egui::Checkbox::new(&mut finer, "Sharper textures (about 450 MB more)"));
-        let sharper = sharper.on_hover_text("People, clothes and walls at up to four times the detail.\nFor GameOS, or Quality: High in the game's settings.").changed();
+        let (was, mut gameos) = (k.gameos(), k.gameos());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("For").color(l.dim));
+            ui.radio_value(&mut gameos, true, "GameOS");
+            ui.radio_value(&mut gameos, false, "Clean");
+        });
+        let what = if gameos { "Sharper people, clothes and walls. About 450 MB more." } else { "The game alone, for a Vita without GameOS. No additions." };
+        ui.label(RichText::new(what).size(13.0).color(l.dim));
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -325,8 +330,8 @@ impl App {
         if let Some(p) = open {
             cooker::show(&p);
         }
-        if sharper {
-            self.cooker.set_finer(finer);
+        if gameos != was {
+            self.cooker.set_gameos(gameos);
         }
         if let Some((i, on)) = switch {
             self.cooker.switch(i, on);
