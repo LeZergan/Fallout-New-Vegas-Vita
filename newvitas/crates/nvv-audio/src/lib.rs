@@ -496,11 +496,85 @@ pub struct Mixer {
     /// Streams started from now on are decoded ahead by the app's thread.
     ahead: Option<Ahead>,
     starved: bool,
+    /// The sounds a [`Desk`] has out to mix without the lock, and what was asked of them since.
+    away: Vec<Away>,
+}
+
+/// A sound out on the [`Desk`]: the gains asked for and whether it was stopped meanwhile.
+struct Away {
+    id: u32,
+    target: Option<[f32; 2]>,
+    stopped: bool,
+}
+
+/// Mixes a shared mixer with its lock held only at the start and the end. A mix of 40 to 50
+/// sounds takes 8 ms of each 10.7 ms buffer on the Vita, and a frame that began or moved a
+/// sound waited for all of it (`input` and `player` 5-9 ms in every fight, 2026-12-25). The
+/// decoded sounds are taken out by [`Desk::begin`], mixed by [`Desk::mix`] and given back by
+/// [`Desk::end`]; the few streams are mixed in `begin` (a stopped one goes back to whoever
+/// stopped it, [`Mixer::take`]). What is asked meanwhile holds from the next buffer, as it
+/// did when the asker waited.
+#[derive(Default)]
+pub struct Desk {
+    clips: Vec<Playing>,
+    streams: Vec<Playing>,
+    stopped: Vec<Playing>,
+    acc: Vec<f32>,
+    volumes: [f32; Volume::ALL.len()],
+    speed: f32,
+}
+
+impl Desk {
+    /// Takes the decoded sounds out of `m` for a buffer of `frames`; mixes its streams.
+    pub fn begin(&mut self, m: &mut Mixer, frames: usize) {
+        self.volumes = m.volumes;
+        self.speed = m.speed;
+        self.acc.clear();
+        self.acc.resize(frames * 2, 0.0);
+        m.away.clear();
+        for p in m.playing.drain(..) {
+            if matches!(p.body, Body::Clip(_)) {
+                m.away.push(Away { id: p.id, target: None, stopped: false });
+                self.clips.push(p);
+            } else {
+                self.streams.push(p);
+            }
+        }
+        std::mem::swap(&mut m.playing, &mut self.streams);
+        m.starved = mix_all(&mut m.playing, &mut self.acc, &self.volumes, self.speed);
+    }
+
+    /// Mixes the sounds taken and writes the buffer (`frames` of [`Desk::begin`], stereo).
+    pub fn mix(&mut self, out: &mut [i16]) {
+        mix_all(&mut self.clips, &mut self.acc, &self.volumes, self.speed);
+        write_out(&self.acc, out);
+    }
+
+    /// Gives the sounds still playing back to `m`, with what was asked of them meanwhile.
+    pub fn end(&mut self, m: &mut Mixer) {
+        for mut p in self.clips.drain(..) {
+            match m.away.iter().find(|a| a.id == p.id) {
+                Some(a) if a.stopped => self.stopped.push(p),
+                a => {
+                    if let Some(t) = a.and_then(|a| a.target) {
+                        p.target = t;
+                    }
+                    m.playing.push(p);
+                }
+            }
+        }
+        m.away.clear();
+    }
+
+    /// Lets go of the sounds stopped meanwhile: after the lock is given back.
+    pub fn tidy(&mut self) {
+        self.stopped.clear();
+    }
 }
 
 impl Default for Mixer {
     fn default() -> Self {
-        Self { playing: Vec::new(), next_id: 1, volumes: [1.0; Volume::ALL.len()], acc: Vec::new(), speed: 1.0, ahead: None, starved: false }
+        Self { playing: Vec::new(), next_id: 1, volumes: [1.0; Volume::ALL.len()], acc: Vec::new(), speed: 1.0, ahead: None, starved: false, away: Vec::new() }
     }
 }
 
@@ -651,17 +725,28 @@ impl Mixer {
     pub fn set(&mut self, id: u32, gain: f32, pan: f32) {
         if let Some(p) = self.playing.iter_mut().find(|p| p.id == id) {
             p.target = sides(gain, pan);
+        } else if let Some(a) = self.away.iter_mut().find(|a| a.id == id) {
+            a.target = Some(sides(gain, pan));
         }
     }
 
     pub fn stop(&mut self, id: u32) {
         self.playing.retain(|p| p.id != id);
+        self.stop_away(id);
+    }
+
+    /// Marks a sound out on the [`Desk`] as stopped.
+    fn stop_away(&mut self, id: u32) {
+        if let Some(a) = self.away.iter_mut().find(|a| a.id == id) {
+            a.stopped = true;
+        }
     }
 
     /// As [`Mixer::stop`], handing the stream back instead of dropping it here: dropping a
     /// streamed track closes its file and frees its decoder, which made 107-265 ms frames
     /// on the Vita when the music of the place faded out (lab runs 2 and 3, 2026-12-21).
-    /// Drop the result on a worker.
+    /// Drop the result on a worker. (A decoded sound out on the [`Desk`] is only stopped: it
+    /// has no file to close.)
     pub fn take(&mut self, id: u32) -> Stopped {
         let mut gone = Vec::new();
         let mut k = 0;
@@ -672,15 +757,16 @@ impl Mixer {
                 k += 1;
             }
         }
+        self.stop_away(id);
         Stopped(gone)
     }
 
     pub fn is_playing(&self, id: u32) -> bool {
-        self.playing.iter().any(|p| p.id == id)
+        self.playing.iter().any(|p| p.id == id) || self.away.iter().any(|a| a.id == id && !a.stopped)
     }
 
     pub fn count(&self) -> usize {
-        self.playing.len()
+        self.playing.len() + self.away.iter().filter(|a| !a.stopped).count()
     }
 
     /// True if an audible stream ran out of ready samples in the last
@@ -691,118 +777,184 @@ impl Mixer {
 
     /// Mixes the next `out.len() / 2` frames (interleaved stereo at [`RATE`]).
     pub fn mix(&mut self, out: &mut [i16]) {
-        self.starved = false;
-        let frames = out.len() / 2;
         self.acc.clear();
-        self.acc.resize(frames * 2, 0.0);
-        let acc = &mut self.acc;
-        let volumes = self.volumes;
-        let speed = self.speed as f64;
-        let inv_frames = 1.0 / frames as f32;
-        self.playing.retain_mut(|p| {
-            let clip = matches!(p.body, Body::Clip(_));
-            let mut guard;
-            let (rate, channels) = match &p.body {
-                Body::Clip(s) => (s.rate, s.channels as usize),
-                Body::Inline(s) => (s.reader.rate, s.reader.channels as usize),
-                Body::Buffered { rate, channels, .. } => (*rate, *channels),
-            };
-            let slowed = !matches!(p.volume, Volume::Music | Volume::Radio);
-            let step = rate as f64 / RATE as f64 * if slowed { speed } else { 1.0 };
-            // The source frames this call reads: from the play point to past the last.
-            let need = (p.pos + step * frames as f64).ceil() as usize + 2;
-            let volume = volumes[Volume::Master as usize] * volumes[p.volume as usize];
-            let (g0, g1) = (p.current, p.target.map(|x| x * volume));
-            let alive_after;
-            let mut short = false;
-            let whole = if let Body::Clip(s) = &p.body { Some(s.clone()) } else { None };
-            let data: &[i16] = match &mut p.body {
-                Body::Clip(_) => &[],
-                Body::Inline(s) => {
-                    if g0 == [0.0; 2] && g1 == [0.0; 2] {
-                        let to = p.pos + step * frames as f64;
-                        let n = to.floor() as usize;
-                        p.pos = to - n as f64;
-                        let alive = s.skip(n, p.looping);
-                        s.buf.drain(..s.start * channels);
-                        s.start = 0;
-                        return alive;
-                    }
-                    let skip = p.pos as usize;
-                    s.start = skip;
-                    p.pos -= skip as f64;
-                    s.fill(need - skip, p.looping);
-                    &s.buf
+        self.acc.resize(out.len() / 2 * 2, 0.0);
+        self.starved = mix_all(&mut self.playing, &mut self.acc, &self.volumes, self.speed);
+        write_out(&self.acc, out);
+    }
+}
+
+/// Adds the next `acc.len() / 2` frames of all `playing` to `acc` and lets go of those that
+/// ended. True when an audible stream had too few samples ready.
+fn mix_all(playing: &mut Vec<Playing>, acc: &mut [f32], volumes: &[f32; Volume::ALL.len()], speed: f32) -> bool {
+    let mut starved = false;
+    let frames = acc.len() / 2;
+    let speed = speed as f64;
+    let inv_frames = 1.0 / frames as f32;
+    playing.retain_mut(|p| {
+        let clip = matches!(p.body, Body::Clip(_));
+        let mut guard;
+        let (rate, channels) = match &p.body {
+            Body::Clip(s) => (s.rate, s.channels as usize),
+            Body::Inline(s) => (s.reader.rate, s.reader.channels as usize),
+            Body::Buffered { rate, channels, .. } => (*rate, *channels),
+        };
+        let slowed = !matches!(p.volume, Volume::Music | Volume::Radio);
+        let step = rate as f64 / RATE as f64 * if slowed { speed } else { 1.0 };
+        // The source frames this call reads: from the play point to past the last.
+        let need = (p.pos + step * frames as f64).ceil() as usize + 2;
+        let volume = volumes[Volume::Master as usize] * volumes[p.volume as usize];
+        let (g0, g1) = (p.current, p.target.map(|x| x * volume));
+        let alive_after;
+        let mut short = false;
+        let whole = if let Body::Clip(s) = &p.body { Some(s.clone()) } else { None };
+        let data: &[i16] = match &mut p.body {
+            Body::Clip(_) => &[],
+            Body::Inline(s) => {
+                if g0 == [0.0; 2] && g1 == [0.0; 2] {
+                    let to = p.pos + step * frames as f64;
+                    let n = to.floor() as usize;
+                    p.pos = to - n as f64;
+                    let alive = s.skip(n, p.looping);
+                    s.buf.drain(..s.start * channels);
+                    s.start = 0;
+                    return alive;
                 }
-                Body::Buffered { queue, .. } => {
-                    guard = queue.lock().unwrap_or_else(|e| e.into_inner());
-                    let q = &mut *guard;
-                    // Advance muted stems through the same window. Never seek or
-                    // decode on the output thread, including during a fade.
-                    let skip = (p.pos as usize).min((q.pcm.len() - q.consumed) / channels);
-                    q.consumed += skip * channels;
-                    p.pos -= skip as f64;
-                    short = !q.ended;
-                    if g0 == [0.0; 2] && g1 == [0.0; 2] {
-                        p.pos += step * frames as f64;
-                        return short || p.pos <= ((q.pcm.len() - q.consumed) / channels) as f64;
-                    }
-                    &q.pcm[q.consumed..]
-                }
-            };
-            let total = whole.as_ref().map_or(data.len(), |s| s.data.len()) / channels.max(1);
-            if total == 0 {
-                self.starved |= short && frames > 0;
-                return short;
+                let skip = p.pos as usize;
+                s.start = skip;
+                p.pos -= skip as f64;
+                s.fill(need - skip, p.looping);
+                &s.buf
             }
-            let mut pos = p.pos;
-            let mut ended = false;
-            for f in 0..frames {
-                // pos >= 0, so `as` is its floor (no libm call per frame on the Vita).
-                let mut i = pos as usize;
-                if i >= total {
-                    if clip && p.looping {
-                        pos -= total as f64;
-                        i = pos as usize;
-                    } else {
-                        self.starved |= short;
-                        ended = !short;
-                        break;
-                    }
+            Body::Buffered { queue, .. } => {
+                guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                let q = &mut *guard;
+                // Advance muted stems through the same window. Never seek or
+                // decode on the output thread, including during a fade.
+                let skip = (p.pos as usize).min((q.pcm.len() - q.consumed) / channels);
+                q.consumed += skip * channels;
+                p.pos -= skip as f64;
+                short = !q.ended;
+                if g0 == [0.0; 2] && g1 == [0.0; 2] {
+                    p.pos += step * frames as f64;
+                    return short || p.pos <= ((q.pcm.len() - q.consumed) / channels) as f64;
                 }
-                let frac = (pos - i as f64) as f32;
-                let j = if i + 1 < total { i + 1 } else if clip && p.looping { 0 } else { i };
-                let t = f as f32 * inv_frames;
-                let gl = g0[0] + (g1[0] - g0[0]) * t;
-                let gr = g0[1] + (g1[1] - g0[1]) * t;
-                let sample = |c: usize| {
-                    let (i, j) = (i * channels + c, j * channels + c);
-                    let (a, b) = match &whole {
-                        Some(s) => (s.data.at(i) as f32, s.data.at(j) as f32),
-                        None => (data[i] as f32, data[j] as f32),
-                    };
-                    a + (b - a) * frac
-                };
-                let (l, r) = if channels >= 2 { (sample(0), sample(1)) } else { let m = sample(0); (m, m) };
-                acc[f * 2] += l * gl;
-                acc[f * 2 + 1] += r * gr;
-                pos += step;
+                &q.pcm[q.consumed..]
             }
-            p.pos = pos;
-            p.current = g1;
-            alive_after = !ended;
-            alive_after
-        });
-        for (o, a) in out.iter_mut().zip(self.acc.iter()) {
-            // Soft knee above 3/4 of full scale, so sounds that pile up do not clip: past it
-            // the level bends smoothly toward full scale and never reaches it (a hard clip
-            // is heard as crackling).
-            let x = *a;
-            let knee = 24_576.0;
-            let room = 32_767.0 - knee;
-            let y = if x.abs() <= knee { x } else { x.signum() * (knee + room * ((x.abs() - knee) / room).tanh()) };
-            *o = y.clamp(-32768.0, 32767.0) as i16;
+        };
+        let total = whole.as_ref().map_or(data.len(), |s| s.data.len()) / channels.max(1);
+        if total == 0 {
+            starved |= short && frames > 0;
+            return short;
         }
+        let mut pos = p.pos;
+        let mut ended = false;
+        let mut f = 0;
+        while f < frames {
+            // All but the frames at a piece's end: the same sums with fewer look-ups.
+            let i = pos as usize;
+            let (piece, base) = match &whole {
+                Some(s) => {
+                    let per = PIECE / channels.max(1);
+                    (s.data.pieces.get(i / per).map_or(&[] as &[i16], |p| &p[..]), i / per * per)
+                }
+                None => (data, 0),
+            };
+            match channels {
+                1 => mix_run::<1>(piece, base, acc, &mut f, &mut pos, step, g0, g1, inv_frames),
+                2 => mix_run::<2>(piece, base, acc, &mut f, &mut pos, step, g0, g1, inv_frames),
+                _ => {}
+            }
+            if f >= frames {
+                break;
+            }
+            // pos >= 0, so `as` is its floor (no libm call per frame on the Vita).
+            let mut i = pos as usize;
+            if i >= total {
+                if clip && p.looping {
+                    pos -= total as f64;
+                    i = pos as usize;
+                } else {
+                    starved |= short;
+                    ended = !short;
+                    break;
+                }
+            }
+            let frac = (pos - i as f64) as f32;
+            let j = if i + 1 < total { i + 1 } else if clip && p.looping { 0 } else { i };
+            let t = f as f32 * inv_frames;
+            let gl = g0[0] + (g1[0] - g0[0]) * t;
+            let gr = g0[1] + (g1[1] - g0[1]) * t;
+            let sample = |c: usize| {
+                let (i, j) = (i * channels + c, j * channels + c);
+                let (a, b) = match &whole {
+                    Some(s) => (s.data.at(i) as f32, s.data.at(j) as f32),
+                    None => (data[i] as f32, data[j] as f32),
+                };
+                a + (b - a) * frac
+            };
+            let (l, r) = if channels >= 2 { (sample(0), sample(1)) } else { let m = sample(0); (m, m) };
+            acc[f * 2] += l * gl;
+            acc[f * 2 + 1] += r * gr;
+            pos += step;
+            f += 1;
+        }
+        p.pos = pos;
+        p.current = g1;
+        alive_after = !ended;
+        alive_after
+    });
+    starved
+}
+
+/// Adds frames `*f..` of a sound of `CH` channels to `acc` for as long as the source frame and
+/// the one after it lie in `piece`, whose first is frame `base`: the sums of [`mix_all`]'s own
+/// loop, without its look-up of the piece for every sample.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn mix_run<const CH: usize>(piece: &[i16], base: usize, acc: &mut [f32], f: &mut usize, pos: &mut f64, step: f64, g0: [f32; 2], g1: [f32; 2], inv_frames: f32) {
+    let last = (piece.len() / CH).saturating_sub(1);
+    // (A gain that stays: g0 + 0 * t.)
+    let steady = g0 == g1;
+    let (mut at, mut n) = (*pos, *f);
+    for out in acc[n * 2..].chunks_exact_mut(2) {
+        let i = at as usize;
+        let k = i - base;
+        if k >= last {
+            break;
+        }
+        let frac = (at - i as f64) as f32;
+        let s = &piece[k * CH..(k + 2) * CH];
+        let sample = |c: usize| {
+            let (a, b) = (s[c] as f32, s[c + CH] as f32);
+            a + (b - a) * frac
+        };
+        let (l, r) = if CH == 2 { (sample(0), sample(1)) } else { let m = sample(0); (m, m) };
+        let (gl, gr) = if steady {
+            (g0[0], g0[1])
+        } else {
+            let t = n as f32 * inv_frames;
+            (g0[0] + (g1[0] - g0[0]) * t, g0[1] + (g1[1] - g0[1]) * t)
+        };
+        out[0] += l * gl;
+        out[1] += r * gr;
+        at += step;
+        n += 1;
+    }
+    (*pos, *f) = (at, n);
+}
+
+/// The mix as the port's samples.
+fn write_out(acc: &[f32], out: &mut [i16]) {
+    for (o, a) in out.iter_mut().zip(acc.iter()) {
+        // Soft knee above 3/4 of full scale, so sounds that pile up do not clip: past it
+        // the level bends smoothly toward full scale and never reaches it (a hard clip
+        // is heard as crackling).
+        let x = *a;
+        let knee = 24_576.0;
+        let room = 32_767.0 - knee;
+        let y = if x.abs() <= knee { x } else { x.signum() * (knee + room * ((x.abs() - knee) / room).tanh()) };
+        *o = y.clamp(-32768.0, 32767.0) as i16;
     }
 }
 
@@ -897,6 +1049,105 @@ mod tests {
         mixer.mix(&mut buffer);
         assert!(buffer.iter().any(|&s| s != 0), "the other sound still plays");
         std::thread::spawn(move || drop(gone)).join().expect("dropped on another thread");
+    }
+
+    /// The frames of one sound as the mix's plain loop makes them: each sample looked up.
+    fn plainly(s: &Sound, pos: &mut f64, step: f64, looping: bool, g0: [f32; 2], g1: [f32; 2], acc: &mut [f32]) {
+        let (ch, frames) = (s.channels as usize, acc.len() / 2);
+        let total = s.data.len() / ch;
+        for f in 0..frames {
+            let mut i = *pos as usize;
+            if i >= total {
+                if !looping {
+                    break;
+                }
+                *pos -= total as f64;
+                i = *pos as usize;
+            }
+            let frac = (*pos - i as f64) as f32;
+            let j = if i + 1 < total { i + 1 } else if looping { 0 } else { i };
+            let t = f as f32 * (1.0 / frames as f32);
+            for side in 0..2 {
+                let c = side.min(ch - 1);
+                let (a, b) = (s.data.at(i * ch + c) as f32, s.data.at(j * ch + c) as f32);
+                acc[f * 2 + side] += (a + (b - a) * frac) * (g0[side] + (g1[side] - g0[side]) * t);
+            }
+            *pos += step;
+        }
+    }
+
+    #[test]
+    fn the_quick_runs_make_the_plain_loops_samples() {
+        for channels in [1u16, 2] {
+            for (rate, looping) in [(22_050, false), (44_100, true), (48_000, true)] {
+                // Across several pieces, over its end.
+                let n = (PIECE * 2 + 700) * channels as usize;
+                let sound = Arc::new(Sound { rate, channels, data: (0..n).map(|i| ((i * 7919) % 20_011) as i16 - 10_000).collect::<Vec<_>>().into() });
+                let mut m = Mixer::new();
+                let id = m.play(sound.clone(), 0.2, 0.3, looping);
+                let (mut pos, mut g0) = (0.0, sides(0.2, 0.3));
+                for call in 0..200 {
+                    let target = if call % 7 < 3 { (0.2, 0.3) } else { (0.35, -0.6) };
+                    m.set(id, target.0, target.1);
+                    let g1 = sides(target.0, target.1);
+                    let mut acc = vec![0.0; 1024];
+                    plainly(&sound, &mut pos, rate as f64 / RATE as f64, looping, g0, g1, &mut acc);
+                    g0 = g1;
+                    let (mut want, mut got) = ([0; 1024], [0; 1024]);
+                    write_out(&acc, &mut want);
+                    m.mix(&mut got);
+                    assert_eq!(got, want, "{channels} channels at {rate}, buffer {call}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_desk_mixes_one_sound_as_the_mixer_does() {
+        let sound = Arc::new(tone(22_050, 0.3));
+        let (mut plain, mut shared, mut desk) = (Mixer::new(), Mixer::new(), Desk::default());
+        let a = plain.play(sound.clone(), 0.5, 0.2, false);
+        let b = shared.play(sound, 0.5, 0.2, false);
+        for call in 0..40 {
+            let (mut x, mut y) = ([0; 1024], [0; 1024]);
+            plain.mix(&mut x);
+            desk.begin(&mut shared, 512);
+            assert_eq!(shared.count(), desk.clips.len());
+            desk.mix(&mut y);
+            desk.end(&mut shared);
+            desk.tidy();
+            assert_eq!(x, y, "buffer {call}");
+            assert_eq!(plain.is_playing(a), shared.is_playing(b), "buffer {call}");
+        }
+        assert_eq!(shared.count(), 0);
+    }
+
+    #[test]
+    fn what_is_asked_while_the_desk_mixes_holds_from_the_next_buffer() {
+        let sound = Arc::new(tone(RATE, 1.0));
+        let (mut m, mut desk) = (Mixer::new(), Desk::default());
+        let (kept, stopped) = (m.play(sound.clone(), 0.5, 0.0, true), m.play(sound.clone(), 0.5, 0.0, true));
+        let stream = m.play_stream(Arc::from(wav(4000)), "wav", 0.5, true).expect("plays");
+        let mut out = [0; 1024];
+        desk.begin(&mut m, 512);
+        assert_eq!(m.count(), 3);
+        assert!(m.is_playing(kept) && m.is_playing(stopped) && m.is_playing(stream));
+        m.set(kept, 0.0, 0.0);
+        m.stop(stopped);
+        assert!(!m.is_playing(stopped));
+        assert!(!m.take(stream).is_empty(), "a stream comes back to who stops it");
+        let new = m.play(sound, 0.0, 0.0, true);
+        desk.mix(&mut out);
+        assert!(out.iter().any(|&s| s != 0));
+        desk.end(&mut m);
+        desk.tidy();
+        assert_eq!(m.count(), 2);
+        assert!(m.is_playing(kept) && m.is_playing(new) && !m.is_playing(stopped));
+        // Fades out over the next buffer, then silent.
+        m.mix(&mut out);
+        assert!(out.iter().any(|&s| s != 0));
+        m.mix(&mut out);
+        assert!(out.iter().all(|&s| s == 0));
     }
 
     #[test]

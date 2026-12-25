@@ -117,6 +117,7 @@ pub fn start(mixer: nvv_audio::Shared) {
         // buffers taken in turn].
         let mut bufs = vec![vec![0i16; GRAIN * 2]; BUFFERS];
         let mut next = 0;
+        let mut desk = nvv_audio::Desk::default();
         let budget_us = (GRAIN as u64 * 1_000_000 / nvv_audio::RATE as u64) as u32;
         while PLAYING.load(Ordering::Relaxed) {
             let t = crate::now_us();
@@ -125,12 +126,19 @@ pub fn start(mixer: nvv_audio::Shared) {
             {
                 let mut m = mixer.lock().unwrap_or_else(|p| p.into_inner());
                 LOCK_MAX_US.fetch_max((crate::now_us() - t) as u32, Ordering::Relaxed);
-                m.mix(buf);
+                desk.begin(&mut m, GRAIN);
                 if m.starved() {
                     STARVED.fetch_add(1, Ordering::Relaxed);
                 }
+            }
+            // The lock is free here: a frame that begins or moves a sound does not wait.
+            desk.mix(buf);
+            {
+                let mut m = mixer.lock().unwrap_or_else(|p| p.into_inner());
+                desk.end(&mut m);
                 SOUNDS.store(m.count() as u32, Ordering::Relaxed);
             }
+            desk.tidy();
             let us = (crate::now_us() - t) as u32;
             MIXED.fetch_add(1, Ordering::Relaxed);
             MIX_US.fetch_add(us, Ordering::Relaxed);
