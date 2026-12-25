@@ -46,7 +46,8 @@ pub struct Sync {
     /// What the HUD shows in its corner (phase 8): quests added and completed, new
     /// objectives, items added or removed, XP, reputation, a script's notification.
     /// With each its sound (`nvv_game::uisounds`; 0 none) and its picture.
-    pub notices: Vec<(String, u32, Face)>,
+    /// The line, its sound, its picture and the seconds it stays (0: the usual ones).
+    pub notices: Vec<(String, u32, Face, f32)>,
     /// What is said of the quests, at the left of the view (`nvv_game::questlines`).
     quest_lines: Vec<nvv_game::questlines::Said>,
     /// What the player's activations open ([`Open`]), a script's `Activate` among them.
@@ -963,10 +964,10 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
                     let crippled = crate::gamewords::word(g, "sPartCrippledByPlayerMessage", "crippled");
                     crate::hitrules::limb_name(g, *actor, *condition).map_or(crippled.clone(), |n| format!("{n} {crippled}"))
                 };
-                Some(format!("{} {what}", g.data.name(*actor)))
+                Some(crate::gamewords::about(g, *actor, &what))
             }
             // [NVForever nvf-play script_events.rs; docs/spec-notes/unconscious.md §4.]
-            E::KnockedOut { actor, cause: "essential" } | E::TalkedToUnconscious { actor } => Some(format!("{} {}", g.data.name(*actor), crate::gamewords::word(g, "sNoTalkUnConscious", "is unconscious.").trim())),
+            E::KnockedOut { actor, cause: "essential" } | E::TalkedToUnconscious { actor } => Some(crate::gamewords::about(g, *actor, &crate::gamewords::word(g, "sNoTalkUnConscious", "is unconscious."))),
             E::NoteShown { text, .. } if !text.trim().is_empty() => Some(text.clone()),
             E::MessageShown { message, text: Some(t), buttons, .. } if buttons.is_empty() && !g.data.messages.get(message).is_some_and(|d| d.message_box) && !t.trim().is_empty() => Some(message_text(g, *message, t)),
             _ => None,
@@ -983,9 +984,18 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
             let face = match &e.kind {
                 E::Addicted { .. } | E::LimbCrippled { .. } => Face::Glad,
                 E::NoteShown { icon: Some(i), .. } => Face::of_icon(i),
+                // The message's own Menu Icon (the Vault Boy in pain of the Hardcore needs).
+                E::MessageShown { message, .. } => g.data.messages.get(message).and_then(|d| g.data.menu_icons.get(&d.icon?)).map_or(Face::Neutral, |i| Face::of_icon(i)),
                 _ => Face::Neutral,
             };
-            sync.notices.push((l, sound, face));
+            // Its own Display Time: 10 s for the lessons, 1 to 15 for the others [NVForever
+            // corner-messages.md §3, §5; HUDMainMenu::ShowMessage @fnv 0x00775380, afShowSeconds].
+            let seconds = match &e.kind {
+                E::MessageShown { message, .. } => g.message_seconds(*message).map_or(0.0, |s| s as f32),
+                E::NoteShown { seconds, .. } => *seconds,
+                _ => 0.0,
+            };
+            sync.notices.push((l, sound, face, seconds));
         }
         run = item_event.filter(|_| pushed).map(|(added, item, count)| (added, item, count, sync.notices.len() - 1));
     }
@@ -1001,7 +1011,7 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
             Notice::Completed { challenge } => format!("{}: {}", said(g, "sChallengeComplete", "Challenge completed"), title(challenge)),
         };
         crate::info!("Challenge: {text}");
-        sync.notices.push((text, 0, Face::Neutral));
+        sync.notices.push((text, 0, Face::Neutral, 0.0));
     }
     sync.reputation.changes(g, |id, axis, delta| {
         let name = &g.data.reputation_names[&id];
@@ -1012,7 +1022,7 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
             (_, false) => crate::gamewords::word(g, "sRepNegativeLoss", "Infamy Reduced"),
         };
         crate::info!("Reputation: {name} {axis} {delta:+}");
-        sync.notices.push((format!("{name}: {said}"), 0, Face::Neutral));
+        sync.notices.push((format!("{name}: {said}"), 0, Face::Neutral, 0.0));
     });
 }
 
@@ -1024,7 +1034,7 @@ fn script_issue(sync: &mut Sync, unit: &str, detail: String) {
     }
 }
 
-fn crime_notices(g: &mut fnv_game::Game, notices: &mut Vec<(String, u32, Face)>) {
+fn crime_notices(g: &mut fnv_game::Game, notices: &mut Vec<(String, u32, Face, f32)>) {
     use fnv_game::crime::Note;
     use nvv_game::uisounds;
     for note in g.crimes.take_notes() {
@@ -1049,16 +1059,16 @@ fn crime_notices(g: &mut fnv_game::Game, notices: &mut Vec<(String, u32, Face)>)
                     (false, true) => Face::KarmaEvil,
                     (false, false) => Face::KarmaBad,
                 };
-                notices.push((text.to_string(), if change > 0.0 { uisounds::KARMA_UP } else { uisounds::KARMA_DOWN }, face));
+                notices.push((text.to_string(), if change > 0.0 { uisounds::KARMA_UP } else { uisounds::KARMA_DOWN }, face, 0.0));
             }
             Note::Karma { .. } | Note::Infamy { .. } => {}
             Note::Crime { kind, victim, seen_by, hostile } => {
                 crate::info!("Crime: {} against {victim:?}, witnesses {seen_by:?}, hostile {hostile:?}", kind.name());
             }
             Note::Warned { actor, level } => {
-                let name = g.data.name(actor);
-                crate::info!("Crime: {name} warned the player about trespassing ({level})");
-                notices.push((format!("{name}: {{leave this place!}}"), 0, Face::Neutral));
+                let name = crate::gamewords::shown_name(g, actor).unwrap_or_default();
+                crate::info!("Crime: {} warned the player about trespassing ({level})", g.data.name(actor));
+                notices.push((if name.is_empty() { "{leave this place!}".to_string() } else { format!("{name}: {{leave this place!}}") }, 0, Face::Neutral, 0.0));
             }
             note => crate::info!("Crime: {note:?}"),
         }
@@ -1075,7 +1085,7 @@ impl GameLayer {
     }
 
     /// The notices gathered since the last call.
-    pub fn take_notices(&mut self) -> Vec<(String, u32, Face)> {
+    pub fn take_notices(&mut self) -> Vec<(String, u32, Face, f32)> {
         match self {
             GameLayer::Running(_, sync, _) => std::mem::take(&mut sync.notices),
             _ => Vec::new(),

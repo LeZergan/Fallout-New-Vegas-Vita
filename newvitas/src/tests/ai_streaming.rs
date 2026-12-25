@@ -73,7 +73,7 @@ fn a_follower_moved_into_the_loaded_area_walks_on_at_once() {
     let mut ai = gameai::GameAi::load(&cooked).expect("Vita navmesh");
     let (cx, cy) = fnv_world::cell_of(bottles.pos[0], bottles.pos[1]);
     let start = std::time::Instant::now();
-    while !ai.want(gameai::Area::Ext(worldspace.0, cx, cy)) {
+    while !ai.want(gameai::Area::Ext(worldspace.0, cx, cy), false) {
         assert!(start.elapsed() < std::time::Duration::from_secs(10), "Vita nav area did not load");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -135,7 +135,7 @@ fn check_sunny_route(
     let (cx, cy) = player_cell(bottles.pos);
     let area = gameai::Area::Ext(worldspace.0, cx, cy);
     let start = std::time::Instant::now();
-    while !ai.want(area) {
+    while !ai.want(area, false) {
         assert!(start.elapsed() < std::time::Duration::from_secs(10), "Vita nav area did not load");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -161,7 +161,7 @@ fn check_sunny_route(
         } else {
             let p = game.world.peek(player).unwrap().pos;
             let (px, py) = player_cell(p);
-            if ai.want(gameai::Area::Ext(worldspace.0, px, py)) {
+            if ai.want(gameai::Area::Ext(worldspace.0, px, py), false) {
                 roster[0].1 = ai.feet(sunny.0).unwrap().0;
                 eprintln!("{}", ai.enter(&mut game, &roster, false).unwrap());
             }

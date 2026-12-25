@@ -145,7 +145,7 @@ impl GameLayer {
         if let Some(m) = missing.first() {
             return Err(match m {
                 crafting::Missing::Skill(av, have, need) => format!("{} {have}/{need}", fnv_game::chargen::skill_name(g, *av)),
-                crafting::Missing::Ingredient(id, have, need) => format!("{} {have}/{need}", g.data.name(*id)),
+                crafting::Missing::Ingredient(id, have, need) => format!("{} {have}/{need}", crate::gamewords::shown_name(g, *id).unwrap_or_default()),
             });
         }
         for &(id, n) in &r.ingredients {
@@ -161,7 +161,7 @@ impl GameLayer {
             if k > 0 && g.world.add_item(FormId::PLAYER_REF, id, k).is_ok() {
                 crate::gamecrime::gained(g, id);
                 let name = forms.get(id).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(id));
-                lines.push(if k > 1 { format!("{name} ({k}) added") } else { format!("{name} added") });
+                lines.push(crate::gamewords::counted_item(&name, k, &crate::gamewords::said(g, "sAddItemtoInventory", "added")));
             }
         }
         g.count_stat(fnv_game::misc_stats::ITEMS_CRAFTED, f64::from(times));

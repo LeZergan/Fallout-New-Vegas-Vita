@@ -42,6 +42,12 @@ pub fn take_counts() -> (u64, u64) {
 /// thread runs only where the thread that made it may; see newvitas `cpu::background`).
 pub static PLACE_BACKGROUND: OnceLock<fn()> = OnceLock::new();
 
+/// Set by the app: called once by a caller that has waited [`LATE_US`] for a helper's piece
+/// (a helper ready to run but standing behind another thread on its core).
+pub static LATE: OnceLock<fn()> = OnceLock::new();
+/// The longest pieces run about 2 ms on the Vita.
+const LATE_US: u128 = 2500;
+
 /// Called first by a thread that is neither the main thread nor a frame helper.
 pub fn background_thread() {
     if let Some(place) = PLACE_BACKGROUND.get() {
@@ -200,11 +206,17 @@ fn for_each_with(count: usize, f: &(dyn Fn(usize) + Sync), caller: impl FnOnce()
     // The pieces the helpers took: short, so waited out spinning, then yielding.
     let mut spins = 0u32;
     let waited = (job.done.load(Ordering::Acquire) < count).then(std::time::Instant::now);
+    let mut late = LATE.get();
     while job.done.load(Ordering::Acquire) < count {
         spins = spins.saturating_add(1);
         if spins < 2000 {
             std::hint::spin_loop();
         } else {
+            if late.is_some() && waited.is_some_and(|t| t.elapsed().as_micros() > LATE_US) {
+                if let Some(help) = late.take() {
+                    help();
+                }
+            }
             std::thread::yield_now();
         }
     }

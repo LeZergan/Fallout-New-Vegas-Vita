@@ -377,6 +377,8 @@ fn main() {
     loop {
         #[cfg(feature = "devscript")]
         stallwatch::beat();
+        #[cfg(feature = "devscript")]
+        jobs::report_late();
         let early = if gfx::timer_pacing() { next_start.saturating_sub(now_us()) } else { 0 };
         let waited_us = early;
         if early > 0 {

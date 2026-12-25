@@ -3,7 +3,7 @@
 //! pinned threads. Lane 0 stays with the main thread (simulation + render submission).
 
 use crate::cpu;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 static BUSY_US: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static LAST_SAMPLE: AtomicU64 = AtomicU64::new(0);
@@ -40,6 +40,52 @@ pub fn init(use_core3: bool) -> usize {
 /// them (a frame's piece waits for no read), behind the sound (64, 80). They sleep on a
 /// condition variable between jobs: no core is held when the frame has nothing to split.
 const HELPER_PRIORITY: i32 = 96;
+static HELPER_IDS: [AtomicI32; 3] = [const { AtomicI32::new(0) }; 3];
+/// Sent off a core, and to go back to all of them.
+static HELPER_SENT: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+/// Helpers found standing in line, and the state of the last late ones for the lab's log.
+static HELPERS_MOVED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "devscript")]
+static LATE_SEEN: std::sync::Mutex<[Option<(i32, cpu::RunSample)>; 3]> = std::sync::Mutex::new([None; 3]);
+
+/// The main thread has waited too long for a helper: one that is ready to run but stands
+/// behind another thread on its core is sent to the other cores. A piece of 1 ms came
+/// 17 ms late so, some four times a minute (the Vita, 2026-12-25). Allocates nothing: what
+/// the helper waits for may be the heap's lock.
+fn helpers_late() {
+    for (k, id) in HELPER_IDS.iter().enumerate() {
+        let id = id.load(Ordering::Relaxed);
+        if id == 0 {
+            continue;
+        }
+        let Some((ready, core)) = cpu::ready_on(id) else { continue };
+        #[cfg(feature = "devscript")]
+        if let (Ok(mut seen), Some(s)) = (LATE_SEEN.try_lock(), cpu::RunSample::read(id)) {
+            seen[k] = Some((id, s));
+        }
+        if ready && cpu::move_off(id, core) {
+            HELPER_SENT[k].store(true, Ordering::Relaxed);
+            HELPERS_MOVED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What [`helpers_late`] saw since the last call (the lab's log, once a frame).
+#[cfg(feature = "devscript")]
+pub fn report_late() {
+    let seen = match LATE_SEEN.try_lock() {
+        Ok(mut s) => std::mem::take(&mut *s),
+        Err(_) => return,
+    };
+    if seen.iter().all(Option::is_none) {
+        return;
+    }
+    let mut line = String::new();
+    for (id, s) in seen.iter().flatten() {
+        s.describe(*id, &mut line);
+    }
+    crate::info!("Late helper ({} moved so far):{line}", HELPERS_MOVED.load(Ordering::Relaxed));
+}
 
 pub fn start_frame_helpers(use_core3: bool) -> usize {
     let cores = [cpu::physical(1), 2, 3];
@@ -54,10 +100,14 @@ pub fn start_frame_helpers(use_core3: bool) -> usize {
             }
             unsafe {
                 crate::sys::sceKernelChangeThreadPriority(0, HELPER_PRIORITY);
+                HELPER_IDS[i].store(crate::sys::sceKernelGetThreadId(), Ordering::Relaxed);
             }
             nvv_render::par::helper_reporting(|us| {
                 let core = cpu::current_core();
                 BUSY_US[core].fetch_add(us, Ordering::Relaxed);
+                if HELPER_SENT[i].swap(false, Ordering::Relaxed) {
+                    cpu::allow_cores();
+                }
             })
         });
         match spawned {
@@ -65,6 +115,7 @@ pub fn start_frame_helpers(use_core3: bool) -> usize {
             Err(e) => crate::warn!("Frame helper for core {core} not started: {e}"),
         }
     }
+    let _ = nvv_render::par::LATE.set(helpers_late);
     crate::info!("Frame helpers: {started} on cores {cores:?}, the main thread on core {} working with them", cpu::current_core());
     started
 }
@@ -154,7 +205,7 @@ pub fn check_spread() {
 /// cell came 7 s after the door, 2 s of it its own reading (the user's session, 2026-12-22).
 static FIRST: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
 /// Behind the frame's helpers, the sound and the rules, ahead of the workers.
-const FIRST_PRIORITY: i32 = 150;
+pub const FIRST_PRIORITY: i32 = 150;
 const FIRST_THREADS: usize = 2;
 
 pub fn start_first() {

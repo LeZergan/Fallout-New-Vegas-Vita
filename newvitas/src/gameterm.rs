@@ -561,9 +561,9 @@ impl GameLayer {
         match terminal::opening(g, reference, base, sci) {
             Some(Opening::Menu) => Ok(TermSession { reference: r, name: name.to_string(), stack: vec![base], result: String::new(), note: None, sel: 0, first: 0, page: 0, hack: None }),
             Some(Opening::Hack { difficulty, words }) => {
-                let dict = dictionary().ok_or_else(|| "Locked: no word list (ui/falloutdict.txt)".to_string())?;
+                let dict = dictionary().ok_or_else(|| { crate::warn!("Terminal: no word list (ui/falloutdict.txt)"); "Terminal locked".to_string() })?;
                 let mut rng = Xor((crate::now_us() as u64 ^ 0x9E37_79B9_7F4A_7C15) | 1);
-                let mut puzzle = fnv_game::hacking::Puzzle::new(dict, difficulty, words, &mut rng).ok_or_else(|| format!("Locked ({}): no words to make the puzzle", difficulty.name()))?;
+                let mut puzzle = fnv_game::hacking::Puzzle::new(dict, difficulty, words, &mut rng).ok_or_else(|| { crate::warn!("Terminal ({}): no words to make the puzzle", difficulty.name()); "Terminal locked".to_string() })?;
                 puzzle.rules = fnv_game::hacking::HackRules::from_tweaks(&g.tweaks);
                 {
                     use crate::gamewords::word;

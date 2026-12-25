@@ -12,6 +12,11 @@
 const WINDOW: u32 = 60;
 /// So many late ones in a window are a place too heavy, not a read or a save.
 const TOO_MANY: u32 = 9;
+/// Behind a loading picture nothing has been seen yet: for so many frames of a new place, so
+/// many late ones are enough, and what is drawn follows at once. The Tops took three seconds of
+/// 20 frames a second to come down two steps (the Vita, 2026-12-25).
+const FRESH: u32 = 60;
+const TOO_MANY_FRESH: u32 = 4;
 /// A window with at most so many is a good one.
 const FEW: u32 = 1;
 /// A step down, and up.
@@ -59,13 +64,15 @@ pub struct Quality {
     patience: u32,
     /// Windows since the last step up.
     since_up: u32,
+    /// Frames left of a new place's first ([`FRESH`]).
+    fresh: u32,
     /// Held where it is (tests).
     pub held: bool,
 }
 
 impl Default for Quality {
     fn default() -> Self {
-        Quality { at: 1.0, shown: 1.0, frames: 0, late: 0, good: 0, patience: PATIENCE, since_up: u32::MAX, held: false }
+        Quality { at: 1.0, shown: 1.0, frames: 0, late: 0, good: 0, patience: PATIENCE, since_up: u32::MAX, fresh: 0, held: false }
     }
 }
 
@@ -86,11 +93,13 @@ impl Quality {
         if self.held {
             return false;
         }
-        self.shown = if self.shown < self.at { (self.shown + GLIDE).min(self.at) } else { (self.shown - GLIDE).max(self.at) };
+        let fresh = self.fresh > 0;
+        self.fresh = self.fresh.saturating_sub(1);
+        self.shown = if fresh { self.at } else if self.shown < self.at { (self.shown + GLIDE).min(self.at) } else { (self.shown - GLIDE).max(self.at) };
         self.frames += 1;
         self.late += late as u32;
         // Too many already: not waited for the window's end.
-        if self.late >= TOO_MANY {
+        if self.late >= if fresh { TOO_MANY_FRESH } else { TOO_MANY } {
             (self.frames, self.late, self.good) = (0, 0, 0);
             if self.since_up <= PATIENCE {
                 self.patience = (self.patience * 2).min(MOST_PATIENCE);
@@ -114,6 +123,7 @@ impl Quality {
     /// Another place: what was learned of the last one is forgotten, what is drawn stays.
     pub fn moved(&mut self) {
         (self.frames, self.late, self.good, self.patience, self.since_up) = (0, 0, 0, PATIENCE, u32::MAX);
+        self.fresh = FRESH;
     }
 
     fn step(&mut self, by: f32) -> bool {
@@ -166,6 +176,21 @@ mod tests {
         q.moved();
         play(&mut q, 80, 1.0);
         assert_eq!(q.at(), 1.0);
+    }
+
+    #[test]
+    fn a_new_place_too_heavy_is_light_enough_at_once() {
+        let mut q = Quality::default();
+        q.moved();
+        // Two steps in eight late frames, drawn at once.
+        for _ in 0..9 {
+            q.frame(q.at() > 0.5);
+        }
+        assert_eq!((q.at(), q.reach().small), (0.5, 2750.0));
+        // A late frame or two of a new place's first change nothing.
+        let mut q = Quality::default();
+        q.moved();
+        assert!(!(0..90).any(|i| q.frame(i < 3)));
     }
 
     #[test]

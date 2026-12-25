@@ -310,7 +310,7 @@ pub struct World {
     rag_blast: HashMap<usize, Vec3>,
     /// Impacts to place: an actor struck (where), or a line that missed (from, along).
     /// Impacts to place: where, and for a shot that struck nobody its way and how far it goes.
-    impact_queue: Vec<(Vec3, Option<(Vec3, f32)>)>,
+    impact_queue: Vec<(Vec3, crate::gamegore::Struck)>,
     /// Gunmen's shots that went by: from where, along what, with which weapon.
     npc_misses: Vec<(Vec3, Vec3, u32)>,
     /// The marks of shots and blasts (`nvv_game::marks`): their table once read, those laid,
@@ -376,6 +376,8 @@ pub struct World {
     mine_ids: std::collections::HashSet<u32>,
     mine_items: std::collections::HashSet<u32>,
     mines_off_count: u64,
+    /// Whose turn it is among the placed mines nobody is near, and where the player was then.
+    mine_turn: (usize, Option<Place>, Vec3),
     mine_skill: (f32, f32, bool),
     mine_hits: Vec<(usize, Option<u32>)>,
     blast_points: Vec<(Vec3, f32, f32)>,
@@ -835,6 +837,8 @@ pub struct World {
     /// each with its seconds left.
     /// each with its time left and the sound it comes up with (0 none, or played) and its picture.
     notices: std::collections::VecDeque<(String, f32, u32, Face)>,
+    /// How long the first of them has been shown.
+    notice_age: f32,
     achievement_notices: std::collections::VecDeque<AchievementToast>,
     /// A menu NVForever has open (a script's message box, a tutorial), with the button
     /// picked.
@@ -1675,8 +1679,17 @@ pub fn load() -> Option<World> {
     crate::info!("Text: {page}");
     // The interface first: the loading screen shows from here on (vitaGL's splash ends with
     // the first frame presented).
-    let ui = match nvv_render::ui::Ui::load(&mut r, Path::new(config::cooked_dir())) {
-        Some(Ok(u)) => {
+    // Its picture before the fonts: reading those beside the game's data took 9 s, and a save
+    // loaded in play showed nothing for 22 s (the Vita, 2026-12-25).
+    let mut loading_art = LoadingArt::load(&mut r);
+    loading_art.pick(&mut r, (crate::now_us() / 1000) as usize);
+    let ui = match nvv_render::ui::Ui::bare(&mut r, Path::new(config::cooked_dir())) {
+        Some(Ok(mut u)) => {
+            if loading_art.ready() {
+                loading_screen(&mut r, Some(&mut u), &MenuArt::default(), &mut loading_art, 0.02);
+                crate::info!("Loading picture: up");
+            }
+            u.read(&mut r, Path::new(config::cooked_dir()));
             crate::info!("UI: {} fonts, {} strings, {} Chinese characters", u.font_count(), u.strings.len(), u.cjk_count());
             Some(u)
         }
@@ -1698,8 +1711,6 @@ pub fn load() -> Option<World> {
     let item_icons = nvv_game::menus::ItemIcons::load(Path::new(config::cooked_dir()));
     crate::info!("Item pictures: {} items, {} S.P.E.C.I.A.L., skills and perks (ui/icons)", item_icons.len(), item_icons.named_len());
     let menu_art = MenuArt::load(&mut r);
-    let mut loading_art = LoadingArt::load(&mut r);
-    loading_art.pick(&mut r, (crate::now_us() / 1000) as usize);
     loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, 0.05);
     // After the picture is up: the particles take some 5 s on the Vita.
     let blast_fx = crate::blastfx::BlastFx::load(&mut r, Path::new(config::cooked_dir()), blast_ahead.take());
@@ -2048,6 +2059,7 @@ pub fn load() -> Option<World> {
         mine_ids: std::collections::HashSet::new(),
         mine_items: std::collections::HashSet::new(),
         mines_off_count: 0,
+        mine_turn: (0, None, Vec3::ZERO),
         mine_skill: (0.0, 50.0, false),
         mine_hits: Vec::new(),
         blast_points: Vec::new(),
@@ -2352,6 +2364,7 @@ pub fn load() -> Option<World> {
         throw_r_was: false,
         vats_damage: None,
         notices: Default::default(),
+        notice_age: 0.0,
         quest_lines: Default::default(),
         place_name: Default::default(),
         place_in: None,
@@ -3353,7 +3366,7 @@ impl World {
         for said in self.game.take_quest_lines() {
             self.quest_lines.say(said);
         }
-        for (n, mut sound, face) in self.game.take_notices() {
+        for (n, mut sound, face, seconds) in self.game.take_notices() {
             crate::info!("Notice: {n}");
             // One the same as the last waiting is left out; at most 64 wait [NVForever
             // corner-messages.md §5].
@@ -3366,7 +3379,7 @@ impl World {
                 self.ui_sound(sound);
                 sound = 0;
             }
-            self.notices.push_back((n, NOTICE_TIME, sound, face));
+            self.notices.push_back((n, if seconds > 0.0 { seconds + 2.0 * NOTICE_FADE } else { NOTICE_TIME }, sound, face));
         }
         for notice in self.game.take_achievement_notices() {
             self.achievement_notices.push_back(AchievementToast {
@@ -3400,12 +3413,14 @@ impl World {
         } else if !hud_hidden {
             let sound = self.notices.front_mut().map_or(0, |n| {
                 n.1 -= real_dt;
+                self.notice_age += real_dt;
                 std::mem::take(&mut n.2)
             });
             self.ui_sound(sound);
         }
-        if self.notices.front().is_some_and(|n| n.1 <= 0.0) {
+        if self.notices.front().is_none_or(|n| n.1 <= 0.0) {
             self.notices.pop_front();
+            self.notice_age = 0.0;
         }
         // A conversation NVForever started itself (an NPC walking up to the player to talk,
         // a Dialogue package): the box comes up as for the player's own (2026-11-28: Sunny
@@ -7230,7 +7245,9 @@ impl World {
                     None => (fnv_combat::dismember::OnHit::Normal, None, false),
                 };
                 self.gore_events.push(crate::gamegore::GoreEvent { actor: i, part, bone: None, corpse: false, on_hit, dir, scripted: None, by_player });
-                self.decal_casts.push(nvv_game::decals::Cast { at: pos, dir: Vec3::ZERO, marks: 1, size: 90.0 });
+                if self.game.flesh_of(rf).bleeds {
+                    self.decal_casts.push(nvv_game::decals::Cast { at: pos, dir: Vec3::ZERO, marks: 1, size: 90.0 });
+                }
                 if let Some(ai) = self.gai.as_mut() {
                     ai.drop_actor(actors.borrow().placed[i].form_id);
                 }
@@ -7307,7 +7324,7 @@ impl World {
         };
         // Who is there in one frame, the change itself in the next: both in one took 21-25 ms of
         // it, a late frame at every change of area (the Vita, 2026-12-25).
-        if !gai.want(area) {
+        if !gai.want(area, self.loading_was) {
             self.area_people = None;
         } else if let Some((_, list)) = self.area_people.take().filter(|p| p.0 == area) {
             if let Some(l) = gai.enter(g, &list, self.trip) {
@@ -8714,7 +8731,7 @@ impl World {
             self.game.set_player_weapon_out(true);
         } else {
             if let Some(msg) = self.use_item_heard(id, None) {
-                self.toast = Some((msg, 1.5));
+                self.item_said(msg);
             }
             self.refresh_player_layers(false);
             self.mobility_in = 0.0;
@@ -8722,6 +8739,13 @@ impl World {
         crate::info!("Hotkey {}: {name} ({id:08X})", k + 1);
         self.sound.player("menu_ok", 1, 0.6);
         Ok(())
+    }
+
+    /// The corner message for what became of an item, unless it is the Pip-Boy page's alone.
+    fn item_said(&mut self, line: String) {
+        if !crate::gamewords::page_only(&line) {
+            self.toast = Some((line, 1.5));
+        }
     }
 
     /// `GameLayer::use_item_on`, and an aid item used up plays its record's consume sound
@@ -15597,7 +15621,7 @@ impl World {
         let (heard, shown) = (def.impact_sounds.get(mat).cloned(), def.impacts.get(mat).cloned());
         // Its sound (the IPCT's), once for the pellets of one shot; not on flesh, which has
         // the hit's own sound.
-        if mat != "organic" && self.seconds - self.impact_heard > 0.05 {
+        if !mat.starts_with("organic") && self.seconds - self.impact_heard > 0.05 {
             if let Some((min, max, files)) = heard {
                 self.impact_heard = self.seconds;
                 crate::info!("Impact: {mat} at ({:.0}, {:.0}, {:.0}), its sound", at.x, at.y, at.z);
@@ -15629,6 +15653,7 @@ impl World {
         // spray of blood about a hand across [design: the effect's particles are not drawn].
         let (size, tint) = match mat {
             "organic" => (22.0, [0.55, 0.06, 0.04]),
+            "organic_bug" => (22.0, [0.45, 0.47, 0.12]),
             "metal" => (14.0, [1.0, 0.85, 0.55]),
             _ => (26.0, [0.78, 0.71, 0.6]),
         };
@@ -15795,7 +15820,8 @@ impl World {
         if let Some((target, at)) = struck {
             let r = self.game.rules_hit(from, weapon, None, target, "", 1.0, 1, false, false, roll, false, 1.0);
             crate::info!("FireWeapon: {from:08X} fires {name} and strikes {target:08X}{}", r.map_or(String::new(), |r| format!(" ({:.0} damage)", r.dealt)));
-            self.add_impact("organic", at + Vec3::Z * 60.0);
+            let material = self.game.flesh_of(target).material;
+            self.add_impact(material, at + Vec3::Z * 60.0);
         } else if player_hit {
             let r = self.game.rules_hit(from, weapon, None, 0x14, "", 1.0, 1, false, false, roll, false, 1.0);
             crate::info!("FireWeapon: {from:08X} fires {name} and strikes the player{}", r.map_or(String::new(), |r| format!(" ({:.0} damage)", r.dealt)));
@@ -16733,8 +16759,22 @@ impl World {
         let rules = MineRules::from_forms(&cd.forms);
         let mut drawn = Vec::new();
         let mut beeps: Vec<(u32, Vec3)> = Vec::new();
+        // Whether the game still has a mine is asked every frame for those somebody is near, that
+        // burn, or when something went off; for the others in turn, an eighth a frame: they only
+        // lie there. Asked of Primm's all, it took 3.2 ms of each frame (the Vita, 2026-12-25).
+        const MINE_TURNS: usize = 8;
+        const MINE_CLOSE: f32 = 800.0;
+        let all = off_now || !hits.is_empty() || !blasts.is_empty() || self.mine_turn.1 != Some(place) || self.mine_turn.2.distance(feet) > MINE_CLOSE;
+        self.mine_turn = (self.mine_turn.0.wrapping_add(1), Some(place), feet);
         for &i in &near {
             let m = &mut mines[i];
+            let model = |m: &crate::gamemines::MapMine| self.props.get(&m.base).map(|(model, s)| nvv_render::actors::SwapObject { place, world: nvv_game::loose::placement(m.pos.into(), m.rot, *s), model: model.clone(), texture: None, shown: true });
+            if !all && !m.lit() && (i + self.mine_turn.0) % MINE_TURNS != 0 && !bodies.iter().any(|b| b.1.distance_squared(m.pos) < MINE_CLOSE * MINE_CLOSE) {
+                if m.live {
+                    drawn.extend(model(m));
+                }
+                continue;
+            }
             let alive = self.game.mine_present(m.r);
             if !alive {
                 m.live = false;
@@ -16778,9 +16818,7 @@ impl World {
                 }
                 MineStep::Quiet => {}
             }
-            if let Some((model, s)) = self.props.get(&m.base) {
-                drawn.push(nvv_render::actors::SwapObject { place, world: nvv_game::loose::placement(m.pos.into(), m.rot, *s), model: model.clone(), texture: None, shown: true });
-            }
+            drawn.extend(model(m));
         }
         if !drawn.is_empty() {
             actors.borrow_mut().objects.extend(drawn);
@@ -16908,8 +16946,14 @@ impl World {
     fn bodies_near(at: &[Vec3], place: Place, me: Vec3, a: &nvv_render::actors::ActorSet, here_list: &[usize], dest: &[usize], loose: &nvv_game::loose::LooseSet, game: &crate::gamelayer::GameLayer, map_mines: &[crate::gamemines::MapMine]) -> Vec<nvv_game::projectiles::Body> {
         use nvv_game::projectiles::{Body, PLAYER};
         let mut bodies = vec![Body { id: PLAYER, centre: me + Vec3::Z * 60.0, radius: 36.0 }];
+        // The box the points lie in, first: the wasteland's thousands of actors were each asked
+        // for their distance to every shot (3.7 ms a frame on the Vita, 2026-12-25).
+        let far = Vec3::splat(5000.0);
+        let (lo, hi) = at.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        let (lo, hi) = (lo - far, hi + far);
+        let close = |c: Vec3| c.cmpge(lo).all() && c.cmple(hi).all() && at.iter().any(|p| p.distance(c) < 5000.0);
         for &i in here_list {
-            if a.placed[i].place != place || a.states[i].dead || a.hidden.contains(&i) || !at.iter().any(|p| p.distance(a.states[i].pos) < 5000.0) {
+            if !close(a.states[i].pos) || a.placed[i].place != place || a.states[i].dead || a.hidden.contains(&i) {
                 continue;
             }
             let (c, r) = a.bounds(i).unwrap_or((a.states[i].pos + Vec3::Z * 60.0, 48.0));
@@ -16923,7 +16967,7 @@ impl World {
                 continue;
             }
             let (c, r) = loose.hit_sphere(k);
-            if at.iter().any(|p| p.distance(c) < 5000.0) && game.ref_enabled(o.form_id) {
+            if close(c) && game.ref_enabled(o.form_id) {
                 bodies.push(Body { id: DEST_BODY + k as u64, centre: c, radius: r });
                 taken += 1;
                 if taken >= 24 {
@@ -16933,7 +16977,7 @@ impl World {
         }
         // The mines the plugins placed are small bodies of their own.
         for (k, m) in map_mines.iter().enumerate() {
-            if m.live && m.place == place && at.iter().any(|p| p.distance(m.pos) < 5000.0) {
+            if m.live && m.place == place && close(m.pos) {
                 bodies.push(Body { id: MINE_BODY + k as u64, centre: m.pos + Vec3::Z * 8.0, radius: 14.0 });
             }
         }
@@ -17169,7 +17213,7 @@ impl World {
         drop(view);
         let running = self.game.running();
         let mut world_impacts: Vec<(Vec3, Vec3, u32)> = Vec::new();
-        let mut struck_flesh: Vec<Vec3> = Vec::new();
+        let mut struck_flesh: Vec<(Vec3, &'static str)> = Vec::new();
         for (k, before, e) in &events {
             if let ProjEvent::Hit { actor, point, normal, .. } = e {
                 let at = Vec3::from(*point);
@@ -17201,10 +17245,11 @@ impl World {
                             let done = self.game.rules_hit(shooter, weapon, None, 0x14, &part, 1.0, n, false, false, roll, false, 1.0);
                             crate::info!("A flying shot strikes the player{}", done.map_or(String::new(), |d| format!(": -{:.0}", d.dealt)));
                             self.combat.hit_flash = self.combat.hit_flash.max(0.25);
-                            struck_flesh.push(at);
+                            struck_flesh.push((at, "organic"));
                         }
                         Some(a) => {
-                            struck_flesh.push(at);
+                            let form = actor_of(*a).and_then(|i| actors.borrow().placed.get(i).map(|p| p.form_id));
+                            struck_flesh.push((at, form.map_or("organic", |f| self.game.flesh_of(f).material)));
                             if let (Some(target), Some(&attacker)) = (actor_of(*a), self.ai_index.get(&shooter)) {
                                 let fl = &self.flights[*k];
                                 let d = (at - *before).normalize_or(Vec3::from(fl.p.vel).normalize_or(dir));
@@ -17234,7 +17279,7 @@ impl World {
                         let damage = self.gun.def.damage * mult;
                         crate::info!("Shot strikes {} ({})", a.placed[i].name, if part.is_empty() { "body" } else { &part });
                         self.combat.queued_parts.push((damage, nvv_game::combat::PartHit { actor: i, part, mult, sneak, unaware, vats: false, projectiles: n, landed: 1, source: None }));
-                        struck_flesh.push(at);
+                        struck_flesh.push((at, self.game.flesh_of(a.placed[i].form_id).material));
                     }
                     None => world_impacts.push((at, Vec3::from(*normal), self.flights[*k].weapon)),
                 }
@@ -17283,6 +17328,8 @@ impl World {
                 crate::info!("Explosion: its image space modifier {} plays (the eye within its IS radius)", self.imads.name(m));
             }
         }
+        probe("ends.hits", &mut pt);
+        let mut fired = false;
         for (explosion, k, at, hits) in blasts {
             // A script's explosion has no weapon; its fireball and sound are not cooked (its
             // damage is the rules').
@@ -17327,11 +17374,9 @@ impl World {
                 Some(b) if b.texture.is_some() => (b.texture.clone(), b.radius, b.grid),
                 _ => (Some(FALLBACK_FIREBALL.to_string()), 400.0, (2, 2)),
             };
+            probe("ends.sound", &mut pt);
             let particles = self.blast_fx.play(explosion, at);
-            if particles {
-                // Advance one emitter quantum so sample-0 burst particles spawn immediately.
-                self.blast_fx.step(1.0 / 30.0);
-            }
+            fired |= particles;
             if let Some(tex) = (!particles && self.fireballs.len() < 12).then(|| tex_name.as_ref()).flatten()
                 .and_then(|t| Self::effect_texture(&mut self.impact_tex, &mut self.renderer, t)) {
                 let size = (radius * 0.7).clamp(160.0, 900.0);
@@ -17346,6 +17391,7 @@ impl World {
                     crate::info!("{l}");
                 }
             }
+            probe("ends.fire", &mut pt);
             for h in hits.into_iter().filter(|h| h.actor < MINE_BODY) {
                 let push = Vec3::from(h.push);
                 match actor_of(h.actor) {
@@ -17426,6 +17472,13 @@ impl World {
                 }
             }
         }
+        probe("ends.caught", &mut pt);
+        if fired {
+            // Advance one emitter quantum so sample-0 burst particles spawn immediately: once
+            // for all of the frame's blasts (each one's step ran every other fire on as well).
+            self.blast_fx.step(1.0 / 30.0);
+        }
+        probe("ends.fire", &mut pt);
         // The flights that ended: a mine that came to rest is laid, the rest are gone.
         let mut kept = Vec::new();
         for (k, f) in std::mem::take(&mut self.flights).into_iter().enumerate() {
@@ -17449,8 +17502,8 @@ impl World {
                 }
             }
         }
-        for at in struck_flesh {
-            self.add_impact("organic", at);
+        for (at, material) in struck_flesh {
+            self.add_impact(material, at);
         }
         for (at, normal, weapon) in world_impacts {
             let mat = self.surface_material(at + normal * 2.0);
@@ -17507,13 +17560,14 @@ impl World {
         }
         self.impacts.retain(|x| x.2 < x.3);
         for (at, miss) in std::mem::take(&mut self.impact_queue) {
+            use crate::gamegore::Struck;
             use fnv_game::awareness::EventType;
             match miss {
-                None => {
+                Struck::Actor(material) => {
                     self.noise(at, 0x14, self.shot_level, EventType::Bullet);
-                    self.add_impact("organic", at)
+                    self.add_impact(material, at)
                 }
-                Some((d, far)) => {
+                Struck::World(d, far) => {
                     if let Some(p) = self.ray_hit(at, d, far) {
                         self.noise(p, 0x14, self.shot_level, EventType::Bullet);
                         let mat = self.surface_material(p);
@@ -17816,7 +17870,9 @@ impl World {
                         actor: h.target, part: Some(part.clone()), bone: None, corpse: false, on_hit,
                         dir: direction.normalize_or_zero(), scripted: None, by_player: false,
                     });
-                    self.decal_casts.push(nvv_game::decals::Cast { at: pos, dir: Vec3::ZERO, marks: 1, size: 90.0 });
+                    if self.game.flesh_of(target).bleeds {
+                        self.decal_casts.push(nvv_game::decals::Cast { at: pos, dir: Vec3::ZERO, marks: 1, size: 90.0 });
+                    }
                 }
                 // Keep the real aggressor for retaliation and requests for help.
                 self.hits_to_react.extend(h.reaction(target, attacker, at, r.died));
@@ -17984,7 +18040,9 @@ impl World {
                 if dead != was_dead || h.died {
                     if dead && !was_dead {
                         self.combat.kills += 1;
-                        self.decal_casts.push(nvv_game::decals::Cast { at: a.states[i].pos, dir: Vec3::ZERO, marks: 1, size: 90.0 });
+                        if self.game.flesh_of(a.placed[i].form_id).bleeds {
+                            self.decal_casts.push(nvv_game::decals::Cast { at: a.states[i].pos, dir: Vec3::ZERO, marks: 1, size: 90.0 });
+                        }
                     }
                     for x in ev.hit_actors.iter_mut().filter(|x| x.0 == i) {
                         x.1 = dead;
@@ -18173,18 +18231,20 @@ impl World {
         // The shots' impacts: blood where an actor was struck, dust or sparks where the
         // world was.
         {
-            let spots: Vec<Vec3> = {
+            use crate::gamegore::Struck;
+            let spots: Vec<(Vec3, Struck)> = {
                 let mut a = actors.borrow_mut();
                 ev.struck
                     .iter()
                     .filter_map(|&(i, bone)| {
                         let bw = bone.and_then(|b| a.bones_world(i).and_then(|(_, bones)| bones.get(b).map(|m| m.w_axis.truncate())));
-                        bw.or_else(|| a.bounds(i).map(|x| x.0))
+                        let at = bw.or_else(|| a.bounds(i).map(|x| x.0))?;
+                        Some((at, Struck::Actor(self.game.flesh_of(a.placed[i].form_id).material)))
                     })
                     .collect()
             };
             // Placed at the next frame's fight (the actors are borrowed here).
-            self.impact_queue.extend(spots.into_iter().map(|at| (at, None)));
+            self.impact_queue.extend(spots);
             // A shot that struck no actor may strike a loose object first (nothing solid
             // before it): the game hears of it (its OnHit / OnHitWith blocks: the
             // sarsaparilla bottles of Back in the Saddle), and one that moves is knocked
@@ -18202,7 +18262,7 @@ impl World {
                     None => world_misses.push(d),
                 }
             }
-            self.impact_queue.extend(world_misses.into_iter().map(|d| (self.eye, Some((d, blow.unwrap_or(3000.0))))));
+            self.impact_queue.extend(world_misses.into_iter().map(|d| (self.eye, Struck::World(d, blow.unwrap_or(3000.0)))));
         }
         // A game without the damage rules still reports the final death flag here.
         if !self.game.running() || crate::gamecombat::data().is_none() {
@@ -18892,12 +18952,13 @@ impl World {
             };
             // A tap on the band goes on while a line is said; on a choice, picks it.
             let hits = nvv_game::dialogue::draw_shown(ui, &name, &shown);
+            let mut down = 0.0;
             if let Some((text, left, _, face)) = self.notices.front() {
-                let alpha = ((NOTICE_TIME - left) / NOTICE_FADE).min(left / NOTICE_FADE).clamp(0.0, 1.0);
+                let alpha = (self.notice_age / NOTICE_FADE).min(left / NOTICE_FADE).clamp(0.0, 1.0);
                 let text = ui.phrase(text);
-                nvv_game::hud::draw_notice(ui, &self.hud_art, &text, *face, alpha);
+                down = nvv_game::hud::draw_notice(ui, &self.hud_art, &text, *face, alpha);
             }
-            self.quest_lines.draw(ui, &self.hud_art, 1.0);
+            self.quest_lines.draw(ui, &self.hud_art, 1.0, down);
             ui.draw(&mut self.renderer);
             if let Some(lt) = self.live.as_mut() {
                 lt.hits = hits;
@@ -18917,6 +18978,7 @@ impl World {
         }
         // The corner message, top left, as the original's (its bracket, the Vault Boy,
         // the words), fading in and out over a quarter second.
+        let mut down = 0.0;
         if let Some(achievement) = self.achievement_notices.front_mut() {
             let left = achievement.left;
             let alpha = ((NOTICE_TIME - left) / NOTICE_FADE).min(left / NOTICE_FADE).clamp(0.0, 1.0);
@@ -18927,11 +18989,11 @@ impl World {
                 achievement.logged = true;
             }
         } else if let Some((text, left, _, face)) = self.notices.front() {
-            let alpha = ((NOTICE_TIME - left) / NOTICE_FADE).min(left / NOTICE_FADE).clamp(0.0, 1.0);
+            let alpha = (self.notice_age / NOTICE_FADE).min(left / NOTICE_FADE).clamp(0.0, 1.0);
             let text = ui.phrase(text);
-            nvv_game::hud::draw_notice(ui, &self.hud_art, &text, *face, alpha);
+            down = nvv_game::hud::draw_notice(ui, &self.hud_art, &text, *face, alpha);
         }
-        self.quest_lines.draw(ui, &self.hud_art, 1.0);
+        self.quest_lines.draw(ui, &self.hud_art, 1.0, down);
         self.place_name.draw(ui, f32::from(self.settings.hud_opacity) * 0.01);
         // Scoped weapon lens overlay (under HUD brackets, hiding crosshair and 1st-person gun).
         // The weapon's own picture (MOD3) when it was cooked, else the plain lens.
@@ -20765,6 +20827,40 @@ impl World {
         crate::info!("Weapon: {} asked for; its files are read on a worker, the held one stays meanwhile", def.name);
         self.pending_equip = Some((id, rx, crate::now_us()));
         self.equip_unpacks = None;
+        self.equip_files = Default::default();
+    }
+
+    /// Sends the pictures of the weapon asked for to the GPU, `EQUIP_PICTURES_MS` a frame; true
+    /// when all are there. One pruned before the weapon takes it is sent again with the model.
+    fn equip_pictures(&mut self) -> bool {
+        const EQUIP_PICTURES_MS: u64 = 5;
+        let t = crate::now_us();
+        let mut sent = false;
+        for read in self.equip_files.values() {
+            let nvv_render::actors::FileRead::Model(Some((_, pictures))) = read else { continue };
+            for (name, bytes) in pictures {
+                let Some(bytes) = bytes else { continue };
+                if self.renderer.textures.lookup_shared(name).is_some() {
+                    continue;
+                }
+                if crate::now_us() - t > EQUIP_PICTURES_MS * 1000 {
+                    return false;
+                }
+                let one = crate::now_us();
+                let there = self.renderer.textures.load_dds_streamed(&self.renderer.gl, name, bytes, 0).is_some();
+                let one = crate::now_us() - one;
+                if one > 6000 {
+                    crate::info!("Slow: a weapon's picture {name}, {} KiB, {} ms to the GPU", bytes.len() / 1024, one / 1000);
+                }
+                if !there {
+                    // No room now: the model asks for it itself.
+                    return true;
+                }
+                sent = true;
+            }
+        }
+        // The change itself (12 to 22 ms on the Vita) has the next frame.
+        !sent
     }
 
     /// A weapon asked for whose files are read: in hand now.
@@ -20787,7 +20883,18 @@ impl World {
                 return;
             }
         }
+        // Unpacked: its pictures go to the GPU first, some a frame while the hands are empty. All in
+        // one frame a big gun held it 50 to 85 ms (the Vita, 2026-12-25).
+        if self.pending_equip.is_some() && !self.equip_files.is_empty() && !self.equip_pictures() {
+            return;
+        }
         let Some((id, rx, since)) = self.pending_equip.take() else { return };
+        if !self.equip_files.is_empty() {
+            self.equip_now(id);
+            self.equip_files = Default::default();
+            nvv_cooked::texpak::clear_prefetched();
+            return;
+        }
         if let Some(unpacks) = self.equip_unpacks.take() {
             match unpacks.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -20796,9 +20903,12 @@ impl World {
                 }
                 files => {
                     self.equip_files = files.unwrap_or_default();
-                    self.equip_now(id);
-                    self.equip_files = Default::default();
-                    nvv_cooked::texpak::clear_prefetched();
+                    if self.equip_files.is_empty() {
+                        self.equip_now(id);
+                        nvv_cooked::texpak::clear_prefetched();
+                    } else {
+                        self.pending_equip = Some((id, rx, since));
+                    }
                 }
             }
             return;
@@ -20808,11 +20918,13 @@ impl World {
                 crate::info!("Weapon: {files} files read ahead in {:.0} ms (asked {:.0} ms ago)", read_us as f32 / 1000.0, (crate::now_us() - since) as f32 / 1000.0);
                 // In memory, but unpacking them for both rigs held the frame 638 ms (device
                 // 2026-12-24): on workers too, the held weapon staying until they are done.
+                let listed = crate::now_us();
                 let jobs = nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), id).map(|mut def| {
                     def.fit(self.game.weapon_mods_on(id));
                     let (fp, tp) = self.equip_jobs(&def);
                     unique_jobs(&fp, &tp)
                 });
+                slow_step("a weapon's list of files", listed);
                 let (tx, unpacks) = std::sync::mpsc::channel();
                 rayon::spawn(move || {
                     use rayon::prelude::*;
@@ -20993,11 +21105,14 @@ impl World {
                 self.toast = Some(("{Stimpak}: 0".to_string(), 1.5));
             } else if let Some(l) = self.use_item_heard(STIMPAK, limb.map(|k| 25 + k as u16)) {
                 let l = match limb {
-                    Some(k) => format!("{l} ({})", nvv_game::pipboy::LIMB_NAMES[k]),
+                    Some(k) => {
+                        crate::info!("Stimpak on: {}", nvv_game::pipboy::LIMB_NAMES[k]);
+                        l
+                    }
                     None => l,
                 };
                 crate::info!("{l}");
-                self.toast = Some((l, 1.5));
+                self.item_said(l);
             }
             return;
         }
@@ -21108,7 +21223,7 @@ impl World {
             Ok((msg, made)) => {
                 crate::info!("Pip-Boy: {msg}");
                 self.pipboy.msg = msg.clone();
-                self.toast = Some((msg, 1.5));
+                self.item_said(msg);
                 at = crate::now_us();
                 self.made_items(&made);
                 self.part("drop.made", at);
@@ -21333,7 +21448,7 @@ impl World {
                 if let Some(l) = line {
                     crate::info!("Pip-Boy: {l}");
                     self.pipboy.msg = l.clone();
-                    self.toast = Some((l, 1.5));
+                    self.item_said(l);
                 }
                 // A gun New Vitas has cooked, now held in NVForever's inventory: in hand; or unequipped -> Fists.
                 if self.game.is_equipped(id) && cooked_weapon_names().contains_key(&id) {
@@ -21939,6 +22054,7 @@ impl World {
         }
         crate::info!("Fast travel to {} ({:.0}, {:.0}{}), {:.1} h on the road", m.name, at.x, at.y, if arrival.is_some() { ", its arrival marker" } else { "" }, hours);
         self.travel_loading = Some(std::time::Instant::now());
+        self.shown_after = None;
     }
 
     /// Every half second outside: map markers near the player are found.
@@ -22200,6 +22316,7 @@ impl World {
         }
         self.renderer.textures.prune_all_unused(&self.renderer.gl);
         self.travel_loading = Some(std::time::Instant::now());
+        self.shown_after = None;
         self.apply_climate(w);
     }
 
@@ -22386,6 +22503,9 @@ impl World {
         match to {
             Place::Interior(cell) => {
                 self.travel_loading = None;
+                // Left while the last place's people were waited for: this one has its own wait
+                // (its picture went before its people were in).
+                self.shown_after = None;
                 let dir = Path::new(config::cooked_dir());
                 let size = nvv_cooked::worldpak::size(dir, &dir.join("interiors").join(nvv_cooked::interiors::file_name(cell))).unwrap_or(0);
                 if size > BIG_INTERIOR_BYTES {
@@ -22426,6 +22546,7 @@ impl World {
                 // to cells and people not in yet. With everything in the picture goes before
                 // it is drawn once.
                 self.travel_loading = Some(std::time::Instant::now());
+                self.shown_after = None;
                 crate::info!("{} in {:.0} ms", if other { format!("Out into {}", self.world_name(w)) } else { "Back outside".to_string() }, t.elapsed().as_secs_f32() * 1000.0);
             }
         }
@@ -23716,10 +23837,13 @@ impl World {
             self.gore_events.clear();
             return;
         }
+        let mut pt = crate::now_us();
         for ev in std::mem::take(&mut self.gore_events) {
             self.gore_resolve(ev);
         }
+        probe("gore.told", &mut pt);
         self.gore_cuts_frame();
+        probe("gore.cuts", &mut pt);
         self.gore_check -= dt;
         if self.gore_check <= 0.0 {
             self.gore_check = 1.5;
@@ -23745,6 +23869,7 @@ impl World {
                 self.gore_phys.remove(id);
             }
         }
+        probe("gore.phys", &mut pt);
     }
 
     /// One hit or kill: whether it takes a part (NVForever's rule on the actor's body part
@@ -23906,6 +24031,7 @@ impl World {
             return Some(true);
         }
         let place = actors.borrow().placed[i].place;
+        let flesh = self.game.flesh_of(actors.borrow().placed[i].form_id);
         let mut seed = self.vats_rng ^ (i as u32).wrapping_mul(2_654_435_761) | 1;
         let mut rnd = move || {
             seed ^= seed << 13;
@@ -23986,15 +24112,17 @@ impl World {
         for at in burst {
             for k in 0..5 {
                 let o = Vec3::new((k as f32 - 2.0) * 9.0, (2.0 - k as f32) * 6.0, (k % 3) as f32 * 8.0);
-                self.impact_queue.push((at + o, None));
+                self.impact_queue.push((at + o, crate::gamegore::Struck::Actor(flesh.material)));
             }
         }
         // The blood: sprays about the cuts, and marks on the floor and the wall.
         for at in blood {
-            self.decal_casts.push(nvv_game::decals::Cast { at, dir: flat, marks: 3, size: 70.0 });
+            if flesh.bleeds {
+                self.decal_casts.push(nvv_game::decals::Cast { at, dir: flat, marks: 3, size: 70.0 });
+            }
             for k in 0..3 {
                 let o = Vec3::new((k as f32 - 1.0) * 6.0, (k as f32 - 1.0) * -4.0, k as f32 * 5.0);
-                self.impact_queue.push((at + o, None));
+                self.impact_queue.push((at + o, crate::gamegore::Struck::Actor(flesh.material)));
             }
         }
         Some(true)

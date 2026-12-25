@@ -97,20 +97,28 @@ mod streaming_tests {
     }
 
     #[test]
+    fn neighbouring_pieces_are_read_together() {
+        // Asked for out of order: two neighbours, one a little farther, one far off, one too big to join.
+        let wanted = [(1000, 10), (0, 900), (60_000, 100), (10 << 20, 5), ((10 << 20) + 5, 600 << 10)];
+        assert_eq!(super::runs(&wanted), vec![vec![1, 0, 2], vec![3], vec![4]]);
+        assert!(super::runs(&[]).is_empty());
+    }
+
+    #[test]
     fn cell_changes_keep_the_inflight_worker() {
         let mut ai = idle();
         let (tx, rx) = std::sync::mpsc::channel();
         let first = Area::Ext(1, 0, 0);
         ai.pending = Some((NavRequest { area: first, route: BTreeSet::new() }, rx));
         for x in 1..20 {
-            assert!(!ai.want(Area::Ext(1, x, 0)));
+            assert!(!ai.want(Area::Ext(1, x, 0), false));
             assert_eq!(ai.pending.as_ref().unwrap().0.area, first);
         }
         // The requested result becomes usable without launching a duplicate worker.
         tx.send((NavGraph::default(), 0, 0.0)).unwrap();
-        assert!(ai.want(first));
+        assert!(ai.want(first, false));
         assert!(ai.pending.is_none());
-        assert!(ai.want(first));
+        assert!(ai.want(first, false));
         assert!(ai.pending.is_none());
     }
 
@@ -122,7 +130,7 @@ mod streaming_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         ai.pending = Some((NavRequest { area: Area::Int(2), route: BTreeSet::new() }, rx));
         tx.send((NavGraph::default(), 0, 0.0)).unwrap();
-        assert!(!ai.want(home));
+        assert!(!ai.want(home, false));
         assert!(ai.ready.is_none());
         assert!(ai.pending.is_none());
         assert_eq!(ai.area, Some(home));
@@ -134,7 +142,7 @@ mod streaming_tests {
         ai.ready = Some((NavRequest { area: Area::Int(2), route: BTreeSet::new() }, (NavGraph::default(), 0, 0.0)));
         let (_tx, rx) = std::sync::mpsc::channel();
         ai.pending = Some((NavRequest { area: Area::Int(3), route: BTreeSet::new() }, rx));
-        assert!(!ai.want(Area::Int(3)));
+        assert!(!ai.want(Area::Int(3), false));
         assert!(ai.ready.is_none());
         assert_eq!(ai.pending.as_ref().unwrap().0.area, Area::Int(3));
     }
@@ -156,6 +164,31 @@ struct Pieces {
     positions: HashMap<u32, [f32; 3]>,
     locks: Vec<(u32, fnv_nav::graph::DoorLock)>,
     disabled: Vec<u32>,
+}
+
+/// What is read with its neighbours though nobody asked for it, at most, and one read at most.
+const READ_GAP: u64 = 64 << 10;
+const READ_MOST: u64 = 512 << 10;
+
+/// Pieces (offset, length) in the file's order, those near one another together: which to read
+/// in one go.
+fn runs(wanted: &[(u64, u32)]) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..wanted.len()).collect();
+    order.sort_by_key(|&i| wanted[i].0);
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let (mut from, mut end) = (0, 0);
+    for i in order {
+        let (at, len) = (wanted[i].0, u64::from(wanted[i].1));
+        match out.last_mut() {
+            Some(run) if at <= end + READ_GAP && at + len - from <= READ_MOST => run.push(i),
+            _ => {
+                out.push(vec![i]);
+                (from, end) = (at, at);
+            }
+        }
+        end = end.max(at + len);
+    }
+    out
 }
 
 /// The most interiors taken in behind an area's doors (memory on the Vita) [design].
@@ -230,23 +263,38 @@ impl Pieces {
         }
         keys.extend(request.route.iter().copied());
         let Ok(mut f) = std::fs::File::open(&self.bin) else { return Vec::new() };
-        let mut out = Vec::new();
-        for k in keys {
-            let Some(&(off, len)) = self.index.get(&k) else { continue };
-            let mut buf = vec![0u8; len as usize];
-            if f.seek(SeekFrom::Start(off)).is_err() || f.read_exact(&mut buf).is_err() {
+        // In the file's order, neighbours in one read: each piece on its own waited for the card
+        // behind the loaders, 160 ms apiece, 4.5 s for 28 of them (the Vita, 2026-12-25).
+        let wanted: Vec<(u64, u32)> = keys.iter().filter_map(|k| self.index.get(k).copied()).collect();
+        let mut out: Vec<Option<Piece>> = wanted.iter().map(|_| None).collect();
+        let mut buf = Vec::new();
+        let (mut reads, mut card) = (0, 0);
+        for run in runs(&wanted) {
+            let from = wanted[run[0]].0;
+            let to = run.iter().map(|&i| wanted[i].0 + u64::from(wanted[i].1)).max().unwrap_or(from);
+            buf.clear();
+            buf.resize((to - from) as usize, 0u8);
+            let t = crate::now_us();
+            let bad = f.seek(SeekFrom::Start(from)).is_err() || f.read_exact(&mut buf).is_err();
+            (reads, card) = (reads + 1, card + crate::now_us() - t);
+            if bad {
                 continue;
             }
-            if let Ok(p) = fnv_snap::from_slice::<Piece>(&buf) {
-                out.push(p);
+            for i in run {
+                let at = (wanted[i].0 - from) as usize;
+                out[i] = fnv_snap::from_slice::<Piece>(&buf[at..at + wanted[i].1 as usize]).ok();
             }
         }
-        out
+        crate::info!("NPC AI: {reads} reads, {:.0} ms of the card", card as f32 / 1000.0);
+        // As asked for: the graph numbers its meshes by it.
+        out.into_iter().flatten().collect()
     }
 
     /// The nav graph of an area: its pieces assembled, doors joined and placed, locks.
     fn assemble(&self, request: &NavRequest) -> (NavGraph, usize) {
+        let t = crate::now_us();
         let pieces = self.read(request);
+        let read = crate::now_us() - t;
         let input: Vec<(&NavMeshRecord, Option<u32>, Option<Space>)> = pieces.iter().flatten().map(|(r, c, s)| (r, *c, *s)).collect();
         let mut nav = NavGraph::assemble(&input);
         nav.join_doors(&input, |d| self.teleports.get(&d).copied());
@@ -255,6 +303,7 @@ impl Pieces {
             nav.door_locks.insert(d, l);
         }
         nav.disabled_doors = self.disabled.iter().copied().collect();
+        crate::info!("NPC AI: {} pieces read in {:.0} ms, joined in {:.0} ms", pieces.len(), read as f32 / 1000.0, (crate::now_us() - t - read) as f32 / 1000.0);
         (nav, pieces.len())
     }
 }
@@ -582,8 +631,10 @@ impl GameAi {
 
     /// The player is in `area`: its graph is assembled on a thread of its own when it is
     /// not the one in use or on its way. Returns whether one is ready to put in use
-    /// ([`GameAi::enter`]).
-    pub fn want(&mut self, area: Area) -> bool {
+    /// ([`GameAi::enter`]). `behind_picture`: a loading picture is up, so the thread goes ahead of
+    /// the loaders: behind them it took 2 to 7 s, and everyone stood still that long after an
+    /// arrival (the Vita, 2026-12-25).
+    pub fn want(&mut self, area: Area, behind_picture: bool) -> bool {
         // Drain the current worker before starting another. Dropping its receiver
         // does not stop it: rapid cell changes used to build several graphs at once.
         self.take_ready();
@@ -602,7 +653,11 @@ impl GameAi {
             let worker_request = request.clone();
             let spawned = std::thread::Builder::new().name("nv_navarea".into()).stack_size(512 * 1024).spawn(move || {
                 #[cfg(target_os = "vita")]
-                crate::cpu::background();
+                if behind_picture {
+                    crate::cpu::ahead_of_loaders();
+                } else {
+                    crate::cpu::background();
+                }
                 let t = crate::now_us();
                 let (nav, n) = pieces.assemble(&worker_request);
                 let _ = tx.send((nav, n, (crate::now_us() - t) as f32 / 1000.0));
@@ -982,7 +1037,7 @@ impl GameAi {
         let t = crate::now_us();
         self.plan_travel(g);
         if self.wanted_route != self.route && self.pending.is_none() && self.ready.is_none() {
-            self.want(area);
+            self.want(area, false);
         }
         // Let the worker finish before asking the AI to run a package outside the graph: those
         // whose way it is sit this step out.

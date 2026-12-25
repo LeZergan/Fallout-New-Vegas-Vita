@@ -143,7 +143,7 @@ impl GameLayer {
     /// The display name of a reference's base.
     pub fn ref_name(&self, r: u32) -> String {
         let GameLayer::Running(g, ..) = self else { return String::new() };
-        g.world.peek(FormId(r)).and_then(|s| g.world.forms.get(s.base)).and_then(|f| f.name.clone()).unwrap_or_else(|| g.data.name(FormId(r)))
+        crate::gamewords::shown_name(g, FormId(r)).unwrap_or_default()
     }
 
     /// The price multipliers (to buy, to sell) for the player now.

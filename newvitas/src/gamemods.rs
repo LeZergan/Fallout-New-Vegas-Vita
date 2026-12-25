@@ -101,13 +101,13 @@ impl GameLayer {
                 return None;
             }
             inv.add(FormId(item), 1);
-            Some(format!("{name} removed"))
+            Some(format!("{{%s: taken off the weapon|{name}}}"))
         } else {
             if inv.count(FormId(item)) < 1 || !inv.set_mods_one(FormId(weapon), unit, unit.mods | flag) {
                 return None;
             }
             inv.remove(FormId(item), 1);
-            Some(format!("{name} attached"))
+            Some(format!("{{%s: put on the weapon|{name}}}"))
         }
     }
 

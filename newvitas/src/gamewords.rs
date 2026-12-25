@@ -5,6 +5,7 @@
 //! [observed: the Russian `FalloutNV_lang.esp`, `sLevelUpTitleText`, `sDone`, ...].
 
 use fnv_game::Game;
+use fnv_sim::FormId;
 
 /// The text of the string setting `key` in this load order, else `english`.
 pub fn word(g: &Game, key: &str, english: &str) -> String {
@@ -12,6 +13,37 @@ pub fn word(g: &Game, key: &str, english: &str) -> String {
         Some(fnv_sim::settings::Setting::Str(s)) if !s.trim().is_empty() => s.clone(),
         _ => english.to_string(),
     }
+}
+
+/// The name the player reads for `id`, a form or a placed reference (TESForm::GetFullName, as
+/// Actor::ConditionModifiedCallback @fnv 0x008b9240 names the one hit): the player's own, the
+/// base's, or that of the template or leveled pick the base takes its data from (the ghouls and
+/// raiders placed as `Lvl...` have none themselves). Never an editor ID or a number, which is
+/// what `GameData::name` gives.
+pub fn shown_name(g: &Game, id: FormId) -> Option<String> {
+    if id == FormId::PLAYER_REF {
+        if let Some(n) = g.player.name.clone().filter(|n| !n.trim().is_empty()) {
+            return Some(n);
+        }
+    }
+    let named = |x: FormId| g.forms.saved_names.get(&x).or_else(|| g.data.full_names.get(&g.unclone(x))).filter(|n| !n.trim().is_empty()).map(|n| n.trim().to_string());
+    let base = g.world.peek(id).map_or(id, |s| s.base);
+    let source = || g.data.template_source_at(base, id, g.leveled_at(id), |d| d.template_base).and_then(|(b, _)| named(b));
+    named(base).or_else(source)
+}
+
+/// "<who> <what>" for a corner message; what alone when the one it is about has no name.
+pub fn about(g: &Game, who: FormId, what: &str) -> String {
+    let what = what.split_whitespace().collect::<Vec<_>>().join(" ");
+    shown_name(g, who).map_or(what.clone(), |n| format!("{n} {what}"))
+}
+
+/// Whether a line about an item used belongs to the Pip-Boy's own page alone: the original says
+/// nothing in the corner of what was put on, taken off, dropped, eaten or injected
+/// (InventoryMenu::DoClick @fnv 0x00780140). Kept there they came up one after another once the
+/// Pip-Boy was closed.
+pub fn page_only(line: &str) -> bool {
+    ["{Equipped %s|", "{Took off %s|", "{Dropped %s|", "{Used} "].iter().any(|s| line.starts_with(s)) || line.contains(": {healing over time}") || line.ends_with(" {HP}")
 }
 
 impl crate::gamelayer::GameLayer {
@@ -70,5 +102,15 @@ mod tests {
     fn an_items_line_takes_the_games_word() {
         assert_eq!(counted_item("Стимулятор", 2, bare(" - добавлено")), "Стимулятор (2) добавлено");
         assert_eq!(counted_item("Stimpak", 1, bare("added")), "Stimpak added");
+    }
+
+    #[test]
+    fn what_was_worn_or_eaten_stays_on_the_pip_boys_page() {
+        for l in ["{Equipped %s|Leather Armor}", "{Took off %s|9mm Pistol}", "{Dropped %s|Tin Can (3)}", "{Used} Jet", "Stimpak: {healing over time} (6)", "Nuka-Cola: +12 {HP}"] {
+            assert!(page_only(l), "{l}");
+        }
+        for l in ["Broken equipment cannot be used.", "Guns increased by 3", "{%s: poisoned with %s|Machete|Bleak Venom}", "{Stimpak}: 0"] {
+            assert!(!page_only(l), "{l}");
+        }
     }
 }

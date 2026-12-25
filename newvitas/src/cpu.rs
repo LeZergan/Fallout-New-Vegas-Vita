@@ -59,6 +59,32 @@ pub fn other_cores() -> i32 {
     core_mask(physical(1)) | core_mask(2) | if core3 { core_mask(3) } else { 0 }
 }
 
+/// Whether thread `id` is ready to run but not running, and the core it stands on
+/// (SceKernelThreadInfo's status and currentCpuId; VitaSDK psp2common/kernel/threadmgr.h).
+pub fn ready_on(id: i32) -> Option<(bool, usize)> {
+    let mut info = [0u64; 16];
+    let words = info.as_mut_ptr().cast::<u32>();
+    let (status, core) = unsafe {
+        *words = 0x80;
+        if sys::sceKernelGetThreadInfo(id, words.cast()) < 0 {
+            return None;
+        }
+        (*words.add(11), *words.add(20))
+    };
+    Some((status == 2, (core & 3) as usize))
+}
+
+/// Sends thread `id` from `core` to the workers' other cores. It frees itself for all of them
+/// again later ([`allow_cores`]): given back from here at once, the change was refused at times.
+pub fn move_off(id: i32, core: usize) -> bool {
+    let all = other_cores();
+    let rest = all & !core_mask(core);
+    if rest == 0 || rest == all {
+        return false;
+    }
+    unsafe { sys::sceKernelChangeThreadCpuAffinityMask(id, rest) >= 0 }
+}
+
 /// Whether core 3 is ours (CapUnlocker), from [`probe_core3`].
 static CORE3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -83,6 +109,15 @@ pub fn background() {
         // Below the main thread (160) and the frame's helpers and sound, as the port's loading
         // helpers were (cpu_workers.rs `tune_loader_helper`, STREAM_PRIORITY 0xB0).
         sys::sceKernelChangeThreadPriority(0, BACKGROUND_PRIORITY);
+    }
+}
+
+/// For a thread whose work the player waits for behind a loading picture: on any of the workers'
+/// cores, as urgent as the places' own threads (jobs.rs `FIRST_PRIORITY`).
+pub fn ahead_of_loaders() {
+    allow_cores();
+    unsafe {
+        sys::sceKernelChangeThreadPriority(0, crate::jobs::FIRST_PRIORITY);
     }
 }
 

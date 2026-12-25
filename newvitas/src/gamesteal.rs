@@ -30,7 +30,7 @@ impl GameLayer {
     pub fn caught_before(&mut self, r: u32) -> Option<String> {
         let GameLayer::Running(g, ..) = self else { return None };
         (g.pickpocket_refusal(FormId(r)) == Some(fnv_game::pickpocket::Refusal::CaughtBefore))
-            .then(|| format!("{} {}", g.data.name(FormId(r)), crate::gamewords::said(g, "sNoPickPocketAgain", "has already caught you.")))
+            .then(|| crate::gamewords::about(g, FormId(r), &crate::gamewords::said(g, "sNoPickPocketAgain", "has already caught you.")))
     }
 
     /// The chance (percent) of taking or placing `count` of `item` on `victim`.
@@ -47,8 +47,8 @@ impl GameLayer {
         let (v, i) = (FormId(victim), FormId(item));
         if (roll * 100.0) as i32 >= chance {
             let turned = g.pickpocket_caught(v);
-            let name = g.world.peek(v).and_then(|s| g.world.forms.get(s.base)).and_then(|f| f.name.clone()).unwrap_or_else(|| g.data.name(v));
-            return Steal::Caught(format!("{name} caught you{}", if turned { "" } else { " (no crime)" }));
+            crate::info!("Pickpocket: {} caught the player{}", g.data.name(v), if turned { "" } else { " (no crime)" });
+            return Steal::Caught(crate::gamewords::said(g, "sPickpocketFail", "You have been caught pickpocketing."));
         }
         let (from, to) = if take { (v, FormId::PLAYER_REF) } else { (FormId::PLAYER_REF, v) };
         let moved = crate::gamecrime::hand_over(g, from, to, i, count, crate::gamebarter::pick(lot));

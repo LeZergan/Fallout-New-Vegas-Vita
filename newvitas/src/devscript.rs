@@ -542,7 +542,9 @@ impl Script {
         px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
         let dir = format!("{}/shots", config::DATA_DIR);
         let _ = std::fs::create_dir_all(&dir);
-        if let Err(e) = std::fs::File::create(format!("{dir}/{name}.tga")).and_then(|mut f| f.write_all(&head).and_then(|_| f.write_all(&px))) {
+        // `name.data`: the same picture under a name VitaLab lets through.
+        let file = if name.contains('.') { name.to_string() } else { format!("{name}.tga") };
+        if let Err(e) = std::fs::File::create(format!("{dir}/{file}")).and_then(|mut f| f.write_all(&head).and_then(|_| f.write_all(&px))) {
             warn!("Script: {name} not written: {e}");
         }
     }

@@ -141,6 +141,20 @@ pub fn write(tag: Tag, msg: std::fmt::Arguments<'_>) {
     }
 }
 
+/// The log file for a run's last line: the writer often has it just then (the lines of the frame
+/// that failed), so it is waited for, 300 ms at most (the thread ending may hold it itself). Asked
+/// once, a crash at Primm left neither line nor dump (the Vita, 2026-12-25).
+fn last_words() -> Option<std::sync::MutexGuard<'static, Option<File>>> {
+    for _ in 0..300 {
+        match FILE.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+    None
+}
+
 /// An allocation the heap could not give (the run is about to abort: Rust's allocation
 /// failure ends the process without a panic, and the queued lines with it): one line
 /// written straight into the log file without allocating, the heap's use with it. Only the
@@ -175,7 +189,7 @@ pub fn out_of_memory(bytes: usize) {
             if ON_MAIN.with(|m| m.get()) { last_part() } else { "(not followed on helpers)" },
         ),
     );
-    if let Ok(mut g) = FILE.try_lock() {
+    if let Some(mut g) = last_words() {
         if let Some(f) = g.as_mut() {
             let _ = f.write_all(&buf.b[..buf.n]);
             let _ = f.flush();
@@ -221,7 +235,7 @@ pub fn last_part() -> &'static str {
 /// crash dump 2026-11-29 19:08).
 pub fn panicked(text: &str) {
     let line = format!("{:9.3} [error] PANIC: {text}\n", crate::now_us() as f64 / 1e6);
-    if let Ok(mut g) = FILE.try_lock() {
+    if let Some(mut g) = last_words() {
         if let Some(f) = g.as_mut() {
             let _ = f.write_all(line.as_bytes());
             let _ = f.flush();
@@ -235,7 +249,7 @@ pub fn panicked(text: &str) {
 pub fn after_shutdown(text: &str) {
     let line = format!("{:9.3} [error] {text}
 ", crate::now_us() as f64 / 1e6);
-    if let Ok(mut g) = FILE.try_lock() {
+    if let Some(mut g) = last_words() {
         if let Some(f) = g.as_mut() {
             let _ = f.write_all(line.as_bytes());
             let _ = f.flush();
@@ -357,7 +371,7 @@ pub extern "C" fn abort() -> ! {
     if !TOLD.swap(true, Ordering::Relaxed) {
         let here = 0usize;
         let sp = &here as *const usize;
-        if let Ok(mut g) = FILE.try_lock() {
+        if let Some(mut g) = last_words() {
             if let Some(f) = g.as_mut() {
                 let _ = write!(f, "{:9.3} [error] ABORT: stack {:p}, abort at {:x}; calls:", crate::now_us() as f64 / 1e6, sp, abort as *const () as usize);
                 let mut found = 0;

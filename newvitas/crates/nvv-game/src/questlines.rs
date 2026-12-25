@@ -124,7 +124,8 @@ impl Lines {
         })
     }
 
-    pub fn draw(&self, ui: &mut Ui, _art: &HudArt, opacity: f32) {
+    /// `down`: how far a long corner message reaches into their room; they stand under it.
+    pub fn draw(&self, ui: &mut Ui, _art: &HudArt, opacity: f32, down: f32) {
         let (Some((e, _)), Some(t)) = (self.waiting.front(), self.shown) else { return };
         let a = (t / FADE).min((Self::lasts(e) - t) / FADE).clamp(0.0, 1.0) * opacity;
         let px = |v: f32| v * UNIT;
@@ -132,12 +133,12 @@ impl Lines {
         match e {
             Entry::Banner { label, name } => {
                 let label = ui.phrase(label);
-                ui.text(TEXT_FONT, px(X), px(LABEL_BASE) - ui.baseline(TEXT_FONT, UNIT), UNIT, col(1.0), Align::Left, &label);
+                ui.text(TEXT_FONT, px(X), px(LABEL_BASE + down) - ui.baseline(TEXT_FONT, UNIT), UNIT, col(1.0), Align::Left, &label);
                 // The name comes letter by letter; one too long for the view is set smaller.
                 let name = name.to_uppercase();
                 let room = 960.0 - px(X) * 2.0;
                 let scale = UNIT * (room / ui.measure(NAME_FONT, UNIT, &name).max(1.0)).min(1.0);
-                let y = px(NAME_BASE) - ui.baseline(NAME_FONT, scale);
+                let y = px(NAME_BASE + down) - ui.baseline(NAME_FONT, scale);
                 let count = name.chars().count().max(1) as f32;
                 if t >= SPELL + FADE {
                     ui.text(NAME_FONT, px(X), y, scale, col(1.0), Align::Left, &name);
@@ -155,7 +156,7 @@ impl Lines {
             }
             Entry::List { lines, .. } => {
                 let up = ui.baseline(TEXT_FONT, UNIT);
-                let mut base = LIST_BASE;
+                let mut base = LIST_BASE + down;
                 for (_, text, done) in lines {
                     let (x, y, s, w) = (px(SQUARE_X), px(base - SQUARE_UP), px(SQUARE), px(2.0).max(1.0));
                     if *done {

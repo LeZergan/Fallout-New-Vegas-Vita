@@ -175,8 +175,8 @@ impl GameLayer {
                     let _ = g.world.add_item(FormId::PLAYER_REF, item, 1);
                 }
                 Some(match used {
-                    PoisonUse::Applied { weapon } => format!("{} poisoned with {name}", g.data.name(weapon)),
-                    PoisonUse::Asks { weapon } => format!("Use {name} again to poison your {}", g.data.name(weapon)),
+                    PoisonUse::Applied { weapon } => format!("{{%s: poisoned with %s|{}|{name}}}", crate::gamewords::shown_name(g, weapon).unwrap_or_default()),
+                    PoisonUse::Asks { weapon } => format!("{} {}? ({name})", crate::gamewords::word(g, "sPoisonConfirmMessage", "Do you want to poison your").trim().trim_end_matches(':'), crate::gamewords::shown_name(g, weapon).unwrap_or_default()),
                     PoisonUse::NoWeapon => match g.world.setting_value("sPoisonNoWeaponMessage") {
                         Some(fnv_sim::settings::Setting::Str(s)) if !s.trim().is_empty() => s.trim().to_string(),
                         _ => "Equip a weapon that can be poisoned first.".to_string(),
@@ -191,10 +191,13 @@ impl GameLayer {
                 let hp_before = g.health_of(player).0;
                 let effects = match g.consume_on(player, item, limb) {
                     Ok(effects) => effects,
-                    Err(e) => return Some(format!("{name} not used ({e})")),
+                    Err(e) => {
+                        crate::info!("Pip-Boy: {name} not used ({e})");
+                        return Some(crate::gamewords::said(g, "sCantEquipGeneric", "You cannot use this item."));
+                    }
                 };
                 if effects.is_empty() && g.world.item_count(player, item).unwrap_or(0) >= count {
-                    return Some(format!("{name} not used"));
+                    return Some(crate::gamewords::said(g, "sCantEquipGeneric", "You cannot use this item."));
                 }
                 let gained = g.health_of(player).0 - hp_before;
                 let healing = g.effects.iter().filter_map(|e| {
@@ -217,14 +220,16 @@ impl GameLayer {
             Book => {
                 let skill = g.book_skill(item)?;
                 if g.book_refused(item) {
-                    return Some(format!("{name}: you know all it teaches"));
+                    return Some(format!("{name}: {{you know all it teaches}}"));
                 }
                 if g.world.remove_item(FormId::PLAYER_REF, item, 1).unwrap_or(0) < 1 {
                     return None;
                 }
                 let r = g.read_book(FormId::PLAYER_REF, item)?;
                 let skill_name = g.data.actor_value_info(skill).map(|i| i.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| g.av_short_name(skill));
-                Some(format!("{skill_name} increased by {:.0} ({name})", r.points))
+                // sSkillIncreasedNum: "%s increased by %d".
+                let words = crate::gamewords::word(g, "sSkillIncreasedNum", "%s increased by %d");
+                Some(words.replacen("%s", &skill_name, 1).replacen("%d", &format!("{:.0}", r.points), 1))
             }
             Weapon | Armor => {
                 let on = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.equipped().contains(&item));
@@ -238,7 +243,10 @@ impl GameLayer {
                 let ctx = fnv_game::game::RunCtx { self_ref: Some(FormId::PLAYER_REF), action_ref: None, quest: None };
                 match g.run_source(&format!("player.{verb} {edid}"), ctx) {
                     Ok(_) => Some(format!("{{{}|{name}}}", if on { "Took off %s" } else { "Equipped %s" })),
-                    Err(e) => Some(format!("{name}: {verb} refused ({e})")),
+                    Err(e) => {
+                        crate::info!("Pip-Boy: {name}: {verb} refused ({e})");
+                        Some(if on { crate::gamewords::said(g, "sCantUnequipGeneric", "You cannot remove this item.") } else { crate::gamewords::said(g, "sCantEquipGeneric", "You cannot use this item.") })
+                    }
                 }
             }
             _ => None,
@@ -257,10 +265,13 @@ impl GameLayer {
             Ok(e) => e,
             Err(fnv_sim::world::SimError::NoPowerArmorTraining(_)) => {
                 fnv_game::functions::refuse_power_armor(g);
-                return Some(format!("{name}: refused"));
+                return Some(crate::gamewords::said(g, "sCantEquipPowerArmor", "You need Power Armor Training to use this item."));
             }
             Err(fnv_sim::world::SimError::Broken(_)) => return Some(crate::gamewords::said(g, "sCantEquipBrokenItem", "Broken equipment cannot be used.")),
-            Err(e) => return Some(format!("{name}: {e}")),
+            Err(e) => {
+                crate::info!("Pip-Boy: {name}: {e}");
+                return Some(crate::gamewords::said(g, "sCantEquipGeneric", "You cannot use this item."));
+            }
         };
         for &off in &e.unequipped {
             g.item_event(me, off, event::ON_UNEQUIP, Some(fnv_script::vm::Value::Ref(me.0)));

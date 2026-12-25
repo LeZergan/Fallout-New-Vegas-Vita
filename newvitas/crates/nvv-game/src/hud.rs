@@ -364,20 +364,21 @@ impl Face {
     }
 }
 
-/// One corner message at `alpha` (it fades in and out over a quarter second).
-pub fn draw_notice(ui: &mut Ui, art: &HudArt, text: &str, face: Face, alpha: f32) {
-    draw_corner_notice(ui, art, text, face, alpha, false);
+/// One corner message at `alpha` (it fades in and out over a quarter second). How far a long
+/// one reaches past its bracket (in the interface's units), for what stands under it.
+pub fn draw_notice(ui: &mut Ui, art: &HudArt, text: &str, face: Face, alpha: f32) -> f32 {
+    draw_corner_notice(ui, art, text, face, alpha, false).1
 }
 
 /// Draws the achievement in the same corner with its own icon.
 pub fn draw_achievement_notice(ui: &mut Ui, art: &HudArt, text: &str, alpha: f32) -> bool {
-    draw_corner_notice(ui, art, text, Face::Neutral, alpha, true)
+    draw_corner_notice(ui, art, text, Face::Neutral, alpha, true).0
 }
 
-fn draw_corner_notice(ui: &mut Ui, art: &HudArt, text: &str, face: Face, alpha: f32, achievement: bool) -> bool {
+fn draw_corner_notice(ui: &mut Ui, art: &HudArt, text: &str, face: Face, alpha: f32, achievement: bool) -> (bool, f32) {
     let a = alpha.clamp(0.0, 1.0);
     if a <= 0.0 {
-        return false;
+        return (false, 0.0);
     }
     if let Some(t) = art.message_bracket {
         let k = 0.65;
@@ -392,10 +393,17 @@ fn draw_corner_notice(ui: &mut Ui, art: &HudArt, text: &str, face: Face, alpha: 
     let lines = crate::dialogue::wrap(ui, FONT, UNIT, px(330.0), text);
     // Font 7's letters stand 24 under its text's top [NVForever fonts.md §3.1].
     let top = px(MESSAGE_Y + 30.0 - 24.0) + px(24.0) - ui.baseline(FONT, UNIT);
-    for (k, l) in lines.iter().take(4).enumerate() {
+    // A long text runs on below the bracket [NVForever corner-messages.md §4]: cut after four
+    // lines, a fifth of the Russian copy's messages lost their end.
+    for (k, l) in lines.iter().enumerate() {
         ui.text(FONT, px(MESSAGE_X + 130.0), top + px(38.0 * k as f32), UNIT, [AMBER[0], AMBER[1], AMBER[2], a], Align::Left, l);
     }
-    trophy.is_some()
+    (trophy.is_some(), notice_past(lines.len()))
+}
+
+/// How far a message of so many lines reaches past the room above the quest lines (five).
+fn notice_past(lines: usize) -> f32 {
+    38.0 * lines.saturating_sub(5) as f32
 }
 
 /// What the HUD shows.

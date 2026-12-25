@@ -47,6 +47,47 @@ pub struct GoreBit {
     pub reach: f32,
 }
 
+/// What an actor is made of, for the hits on it: a weapon's impact goes by the struck one's
+/// material (NAM4, the Impact Material Type) and an actor may be marked No Blood Spray or No
+/// Blood Decal (ACBS bits 11, 12) [NVForever actor-flags.md §2]. All 246 creatures of type Robot
+/// but one in FalloutNV.esm are of metal, those of type Mutated Insect are Organic Bug: read by
+/// the type. Robots bled as people do before (the Vita, 2026-12-25).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flesh {
+    /// The weapon's impact shown; "" for none.
+    pub material: &'static str,
+    /// It leaves blood on the floor and the walls.
+    pub bleeds: bool,
+}
+
+impl Default for Flesh {
+    fn default() -> Self {
+        Flesh { material: "organic", bleeds: true }
+    }
+}
+
+impl Flesh {
+    /// Of a creature type (CREA DATA: 2 Mutated Insect, 6 Robot; none: a person) and the flags
+    /// (no spray, no decal).
+    fn new(kind: Option<i64>, (no_spray, no_decal): (bool, bool)) -> Self {
+        let material = match kind {
+            Some(6) => "metal",
+            Some(2) => "organic_bug",
+            _ => "organic",
+        };
+        Flesh { material: if no_spray { "" } else { material }, bleeds: material != "metal" && !no_decal }
+    }
+}
+
+/// What a shot met, its impact yet to be shown.
+#[derive(Clone, Copy, Debug)]
+pub enum Struck {
+    /// An actor, at the point, of this material.
+    Actor(&'static str),
+    /// The world, along this way from the point, so far at most.
+    World(Vec3, f32),
+}
+
 impl GameLayer {
     /// The base of reference `r` in NVForever's world.
     pub fn ref_base(&self, r: u32) -> Option<u32> {
@@ -101,6 +142,13 @@ impl GameLayer {
     pub fn dismember(&mut self, r: u32, parts: &[(i32, bool)], by_player: bool) -> Vec<(i32, bool)> {
         let GameLayer::Running(g, ..) = self else { return Vec::new() };
         g.dismember(FormId(r), parts, by_player.then_some(FormId::PLAYER_REF))
+    }
+
+    /// What a hit on actor `r` shows and leaves ([`Flesh`]).
+    pub fn flesh_of(&self, r: u32) -> Flesh {
+        let crate::gamelayer::GameLayer::Running(g, ..) = self else { return Flesh::default() };
+        let r = FormId(r);
+        Flesh::new(g.creature_type(r), g.no_blood(r))
     }
 
     /// Whether the player has Bloody Mess.
@@ -392,5 +440,20 @@ mod cut_read_tests {
         let mut again = false;
         assert!(matches!(r.files(3, &other, 5, |_| again = true, |_, _| None), CutFiles::Waiting));
         assert!(again);
+    }
+}
+
+#[cfg(test)]
+mod flesh_tests {
+    use super::Flesh;
+
+    #[test]
+    fn robots_do_not_bleed_and_marked_ones_leave_nothing() {
+        assert_eq!(Flesh::new(None, (false, false)), Flesh::default());
+        assert_eq!(Flesh::new(Some(0), (false, false)), Flesh::default());
+        assert_eq!(Flesh::new(Some(6), (false, false)), Flesh { material: "metal", bleeds: false });
+        assert_eq!(Flesh::new(Some(2), (false, false)), Flesh { material: "organic_bug", bleeds: true });
+        assert_eq!(Flesh::new(Some(2), (true, true)), Flesh { material: "", bleeds: false });
+        assert_eq!(Flesh::new(Some(0), (false, true)), Flesh { material: "organic", bleeds: false });
     }
 }

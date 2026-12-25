@@ -131,12 +131,12 @@ pub const BUTTON_HINTS: [(&str, &str); 16] = [
     ("LEFT/RIGHT)", "dpad_lr"),
     ("TRIANGLE)", "triangle"),
     ("UP/DOWN)", "dpad_ud"),
-    ("RSTICK)", "stick"),
+    ("RSTICK)", "rstick"),
     ("SELECT)", "select"),
     ("D-PAD)", "dpad"),
     ("START)", "start"),
     ("TOUCH)", "reartouch"),
-    ("PAD)", "stick"),
+    ("PAD)", "lstick"),
     ("L/R)", "lr"),
     ("[])", "square"),
     ("/\\)", "triangle"),
@@ -244,33 +244,22 @@ impl Ui {
 
     /// Loads fonts 1-3, 6 and 7 and the strings from `dir/ui`; None when there is no `ui` folder.
     pub fn load(r: &mut Renderer, dir: &Path) -> Option<Result<Ui, String>> {
-        let ui_dir = dir.join("ui");
-        if !ui_dir.is_dir() {
+        Some(match Ui::bare(r, dir)? {
+            Ok(mut ui) => {
+                ui.read(r, dir);
+                Ok(ui)
+            }
+            Err(e) => Err(e),
+        })
+    }
+
+    /// The interface without its fonts, strings and buttons ([`Ui::read`]): it draws pictures
+    /// and rectangles, no text. The boot's loading picture comes with it: with the fonts first
+    /// the screen stayed black for 22 s after a save was loaded in play (the Vita, 2026-12-25).
+    pub fn bare(r: &mut Renderer, dir: &Path) -> Option<Result<Ui, String>> {
+        if !dir.join("ui").is_dir() {
             return None;
         }
-        let mut fonts = HashMap::new();
-        let mut pictures = HashMap::new();
-        for n in [1u32, 2, 3, 6, 7] {
-            let Ok(fnt) = std::fs::read(ui_dir.join("fonts").join(format!("font{n}.fnt"))) else { continue };
-            let Ok(font) = fnv_font::Font::parse(&fnt) else { continue };
-            let tex = std::fs::read(ui_dir.join("fonts").join(format!("font{n}.tex")))
-                .ok()
-                .and_then(|b| fnv_font::Tex::parse(&b).ok())
-                .and_then(|t| {
-                    let gl = &r.gl;
-                    // The buttons' labels in the menus' font, else in the first there is.
-                    if n == BUTTON_FONT || pictures.is_empty() {
-                        pictures = button_pictures(&font, &t);
-                    }
-                    r.textures.load_rgba(gl, &format!("ui font {n}"), t.width, t.height, &t.rgba)
-                });
-            fonts.insert(n, (font, tex));
-        }
-        let strings = std::fs::read_to_string(ui_dir.join("strings.txt"))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
-            .collect();
         let built = unsafe {
             let gl = &r.gl;
             let prelude = if r.vita { crate::PRELUDE_VITA } else { crate::PRELUDE_DESKTOP };
@@ -292,13 +281,40 @@ impl Ui {
                 }
             }
         };
-        let (buttons, button_shape) = load_buttons(r, &pictures);
-        let cjk = std::fs::File::open(dir.join(nvv_cooked::cjk::FILE)).ok().and_then(|f| nvv_cooked::cjk::Atlas::read(&mut std::io::BufReader::new(f)).ok()).map(|mut atlas| {
+        Some(Ok(Ui { fonts: HashMap::new(), strings: HashMap::new(), program: built.0, tex_loc: built.1, half_loc: built.3, vbo: built.2, batches: Vec::new(), spare: Vec::new(), all: Vec::new(), tint: None, opacity: 1.0, screen_fx: None, screen_copy: None, buttons: Default::default(), button_shape: Default::default(), button_size: 1.0, cjk: None }))
+    }
+
+    /// The fonts, strings, buttons' pictures and Chinese characters of `dir`.
+    pub fn read(&mut self, r: &mut Renderer, dir: &Path) {
+        let ui_dir = dir.join("ui");
+        let mut pictures = HashMap::new();
+        for n in [1u32, 2, 3, 6, 7] {
+            let Ok(fnt) = std::fs::read(ui_dir.join("fonts").join(format!("font{n}.fnt"))) else { continue };
+            let Ok(font) = fnv_font::Font::parse(&fnt) else { continue };
+            let tex = std::fs::read(ui_dir.join("fonts").join(format!("font{n}.tex")))
+                .ok()
+                .and_then(|b| fnv_font::Tex::parse(&b).ok())
+                .and_then(|t| {
+                    let gl = &r.gl;
+                    // The buttons' labels in the menus' font, else in the first there is.
+                    if n == BUTTON_FONT || pictures.is_empty() {
+                        pictures = button_pictures(&font, &t);
+                    }
+                    r.textures.load_rgba(gl, &format!("ui font {n}"), t.width, t.height, &t.rgba)
+                });
+            self.fonts.insert(n, (font, tex));
+        }
+        self.strings = std::fs::read_to_string(ui_dir.join("strings.txt"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect();
+        (self.buttons, self.button_shape) = load_buttons(r, &pictures);
+        self.cjk = std::fs::File::open(dir.join(nvv_cooked::cjk::FILE)).ok().and_then(|f| nvv_cooked::cjk::Atlas::read(&mut std::io::BufReader::new(f)).ok()).map(|mut atlas| {
             let alpha = std::mem::take(&mut atlas.alpha);
             let tex = r.textures.load_mask(&r.gl, "ui cjk glyphs", atlas.width, atlas.height, &alpha);
             Cjk { atlas, tex }
         });
-        Some(Ok(Ui { fonts, strings, program: built.0, tex_loc: built.1, half_loc: built.3, vbo: built.2, batches: Vec::new(), spare: Vec::new(), all: Vec::new(), tint: None, opacity: 1.0, screen_fx: None, screen_copy: None, buttons, button_shape, button_size: 1.0, cjk }))
     }
 
     /// Font `n`, else the nearest there is: text in another font is better than none.
@@ -528,9 +544,13 @@ impl Ui {
         if self.buttons.is_empty() {
             return words(text);
         }
-        self.runs(text).iter().map(|r| match r {
+        let runs = self.runs(text);
+        runs.iter().enumerate().map(|(k, r)| match r {
             Run::Words(t) => words(t),
-            Run::Button(b) => self.button_box(*b, f.size * scale).0 + BUTTON_GAP * scale,
+            Run::Button(b) => {
+                let (w, h) = self.button_box(*b, f.size * scale);
+                w + after_button(runs.get(k + 1), h, scale)
+            }
         }).sum()
     }
 
@@ -554,6 +574,15 @@ impl Ui {
         let (wide, share) = self.button_shape.get(&tex).copied().unwrap_or((1.0, 1.0));
         let h = size * share * self.button_size;
         (h * wide, h)
+    }
+}
+
+/// The room between a button `h` tall and the run after it. A stop, a comma or a colon stands
+/// at the button itself: the picture has a rim for its halo, which looked like a space there.
+fn after_button(next: Option<&Run>, h: f32, scale: f32) -> f32 {
+    match next {
+        Some(Run::Words(t)) if t.starts_with(['.', ',', ':']) => -0.12 * h,
+        _ => BUTTON_GAP * scale,
     }
 }
 
@@ -636,12 +665,13 @@ impl Ui {
             Align::Center => x - width * 0.5,
             Align::Right => x - width,
         };
-        let runs: Vec<(Option<String>, Option<usize>)> = self
-            .runs(text)
-            .into_iter()
-            .map(|r| match r {
+        let runs = self.runs(text);
+        let runs: Vec<(Option<String>, Option<(usize, f32)>)> = runs
+            .iter()
+            .enumerate()
+            .map(|(k, r)| match r {
                 Run::Words(t) => (Some(t.to_string()), None),
-                Run::Button(b) => (None, Some(b)),
+                Run::Button(b) => (None, Some((*b, after_button(runs.get(k + 1), self.button_box(*b, size * scale).1, scale)))),
             })
             .collect();
         let middle = y + base - size * scale * 0.33;
@@ -652,10 +682,10 @@ impl Ui {
                 self.text(font, pen, y, scale, color, Align::Left, &t);
                 self.buttons = saved;
                 pen += w;
-            } else if let Some(b) = button {
+            } else if let Some((b, after)) = button {
                 let (w, h) = self.button_box(b, size * scale);
                 self.quad(Some(b), pen, middle - h * 0.5, pen + w, middle + h * 0.5, [0.0, 0.0, 1.0, 1.0], color);
-                pen += w + BUTTON_GAP * scale;
+                pen += w + after;
             }
         }
     }

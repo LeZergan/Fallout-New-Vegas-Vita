@@ -25,6 +25,13 @@ pub struct Mesh {
     keys: Vec<(i32, i32)>,
     starts: Vec<u32>,
     items: Vec<u32>,
+    /// Beside each of `items`, the triangle's rough box in that bucket ([`Rough`]): most of a
+    /// bucket is turned down by it without its triangles being read from all over the memory.
+    /// A building's bucket holds thousands: a bullet's mark took 18 ms, a gatling laser's burst
+    /// held the frames at 45 to 74 ms (the Vita, 2026-12-25).
+    rough: Vec<u32>,
+    /// The meshes' lowest height and the rough steps a unit up.
+    rise: (f32, f32),
     /// The lowest and highest bucket along each axis.
     span: ((i32, i32), (i32, i32)),
 }
@@ -32,6 +39,33 @@ pub struct Mesh {
 /// The bucket a coordinate is in.
 fn bucket_of(v: f32) -> i32 {
     (v / BUCKET).floor() as i32
+}
+
+/// A box in rough steps: 16 along each side of a bucket (4 bits a bound), 256 over the mesh's
+/// height (8 bits). A bound is rounded down and held to the bucket on both sides of a
+/// comparison, so two boxes that touch never look apart.
+struct Rough {
+    x: (u32, u32),
+    y: (u32, u32),
+    z: (u32, u32),
+}
+
+impl Rough {
+    fn of(lo: Vec3, hi: Vec3, bucket: (i32, i32), rise: (f32, f32)) -> Rough {
+        let flat = |v: f32, b: i32| ((v / BUCKET - b as f32) * 16.0).clamp(0.0, 15.0) as u32;
+        let up = |v: f32| ((v - rise.0) * rise.1).clamp(0.0, 255.0) as u32;
+        Rough { x: (flat(lo.x, bucket.0), flat(hi.x, bucket.0)), y: (flat(lo.y, bucket.1), flat(hi.y, bucket.1)), z: (up(lo.z), up(hi.z)) }
+    }
+
+    fn packed(&self) -> u32 {
+        self.z.0 | self.z.1 << 8 | self.x.0 << 16 | self.x.1 << 20 | self.y.0 << 24 | self.y.1 << 28
+    }
+
+    /// Whether the packed box `p` may touch this one.
+    #[inline(always)]
+    fn near(&self, p: u32) -> bool {
+        (p & 255) <= self.z.1 && (p >> 8 & 255) >= self.z.0 && (p >> 16 & 15) <= self.x.1 && (p >> 20 & 15) >= self.x.0 && (p >> 24 & 15) <= self.y.1 && p >> 28 >= self.y.0
+    }
 }
 
 impl Mesh {
@@ -58,6 +92,9 @@ impl Mesh {
         filed.sort_unstable();
         let (mut keys, mut starts, mut items) = (Vec::new(), Vec::new(), Vec::with_capacity(filed.len()));
         let mut span = ((i32::MAX, i32::MAX), (i32::MIN, i32::MIN));
+        let (low, high) = tris.iter().flatten().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.z), b.max(p.z)));
+        let rise = (low, 256.0 / (high - low).max(1.0));
+        let mut rough = Vec::with_capacity(filed.len());
         for (key, i) in filed {
             if keys.last() != Some(&key) {
                 keys.push(key);
@@ -65,14 +102,17 @@ impl Mesh {
                 span = ((span.0 .0.min(key.0), span.0 .1.min(key.1)), (span.1 .0.max(key.0), span.1 .1.max(key.1)));
             }
             items.push(i);
+            let t = &tris[i as usize];
+            rough.push(Rough::of(t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]), key, rise).packed());
         }
         starts.push(items.len() as u32);
         keys.shrink_to_fit();
         starts.shrink_to_fit();
-        Mesh { tris, solid, mats, keys, starts, items, span }
+        Mesh { tris, solid, mats, keys, starts, items, rough, rise, span }
     }
 
     /// The triangles of a bucket.
+    #[cfg(test)]
     fn bucket(&self, x: i32, y: i32) -> &[u32] {
         match self.keys.binary_search(&(x, y)) {
             Ok(k) => &self.items[self.starts[k] as usize..self.starts[k + 1] as usize],
@@ -80,14 +120,21 @@ impl Mesh {
         }
     }
 
+    /// The triangles of a bucket that may touch the box `lo`..`hi`, in the bucket's order.
+    fn bucket_near(&self, bucket: (i32, i32), lo: Vec3, hi: Vec3) -> impl Iterator<Item = u32> + '_ {
+        let of = self.keys.binary_search(&bucket).map_or(0..0, |k| self.starts[k] as usize..self.starts[k + 1] as usize);
+        let want = Rough::of(lo, hi, bucket, self.rise);
+        self.rough[of.clone()].iter().zip(&self.items[of]).filter(move |(p, _)| want.near(**p)).map(|(_, i)| *i)
+    }
+
     /// The material code and distance of the solid triangle nearest `p`, within `reach`.
     fn nearest_material(&self, p: Vec3, reach: f32) -> Option<(f32, u8)> {
         if self.mats.is_empty() {
             return None;
         }
-        let b = self.bucket(bucket_of(p.x), bucket_of(p.y));
+        let b = self.bucket_near((bucket_of(p.x), bucket_of(p.y)), p - Vec3::splat(reach + 1.0), p + Vec3::splat(reach + 1.0));
         let mut best: Option<(f32, u8)> = None;
-        for &i in b.iter().filter(|&&i| i < self.solid) {
+        for i in b.filter(|&i| i < self.solid) {
             let t = self.tris[i as usize];
             let d = closest_on_triangle(p, t[0], t[1], t[2]).distance(p);
             if d <= reach && best.is_none_or(|x| d < x.0) {
@@ -109,7 +156,7 @@ impl Mesh {
     /// Of these triangles alone, all solid (tests).
     pub fn from_triangles(tris: Vec<[Vec3; 3]>) -> Mesh {
         let solid = tris.len() as u32;
-        Mesh { tris, solid, mats: Vec::new(), keys: Vec::new(), starts: vec![0], items: Vec::new(), span: ((0, 0), (0, 0)) }
+        Mesh { tris, solid, mats: Vec::new(), keys: Vec::new(), starts: vec![0], items: Vec::new(), rough: Vec::new(), rise: (0.0, 1.0), span: ((0, 0), (0, 0)) }
     }
 
     /// Each triangle whose buckets and box overlap the box, once, in the order of its first
@@ -124,7 +171,7 @@ impl Mesh {
         let to = (bucket_of(hi.x).min(self.span.1 .0), bucket_of(hi.y).min(self.span.1 .1));
         for x in from.0.max(self.span.0 .0)..=to.0 {
             for y in from.1.max(self.span.0 .1)..=to.1 {
-                for &i in self.bucket(x, y) {
+                for i in self.bucket_near((x, y), lo, hi) {
                     if sight && i >= self.solid {
                         break; // the see-through ones are the last
                     }
@@ -962,6 +1009,60 @@ mod tests {
             }
         }
         assert!(found > 1000, "{found}");
+    }
+
+    #[test]
+    fn the_rough_boxes_never_part_what_touches() {
+        let rise = (-300.0, 256.0 / 900.0);
+        let b = (-1, 2);
+        // Bounds on the steps, just off them, outside the bucket and the mesh.
+        let at = [-400.0f32, -256.0, -240.0, -239.999, -16.0, -0.001, 0.0, 30.0];
+        let up = [-900.0f32, -300.0, -296.485, -10.0, 0.0, 599.9, 600.0, 900.0];
+        for (i, &a) in at.iter().enumerate() {
+            for (j, &c) in at.iter().enumerate().skip(i) {
+                let t = Rough::of(Vec3::new(a, 520.0, up[i]), Vec3::new(c, 530.0, up[j]), b, rise).packed();
+                for (k, &d) in at.iter().enumerate() {
+                    for (l, &e) in at.iter().enumerate().skip(k) {
+                        if d <= c && e >= a && up[k] <= up[j] && up[l] >= up[i] {
+                            assert!(Rough::of(Vec3::new(d, 530.0, up[k]), Vec3::new(e, 700.0, up[l]), b, rise).near(t), "{a} {c} {d} {e}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!Rough::of(Vec3::new(-250.0, 520.0, 0.0), Vec3::new(-245.0, 521.0, 9.0), b, rise).near(Rough::of(Vec3::new(-100.0, 520.0, 0.0), Vec3::new(-90.0, 521.0, 9.0), b, rise).packed()));
+    }
+
+    #[test]
+    fn the_nearest_material_is_the_same_as_of_all_the_bucket() {
+        let mut seed = 11u32;
+        let mut r = |k: f32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / 16777216.0 - 0.5) * 2.0 * k
+        };
+        let triangles: Vec<[[f32; 3]; 3]> = (0..1500)
+            .map(|_| {
+                let c = [r(500.0), r(500.0), r(200.0)];
+                [0, 1, 2].map(|_| [c[0] + r(60.0), c[1] + r(60.0), c[2] + r(60.0)])
+            })
+            .collect();
+        let materials: Vec<u8> = (0..1500).map(|n| (n % 251) as u8).collect();
+        let m = Mesh::from_file(&CollisionFile { origin: [3.0, -7.0, 1.0], triangles, see_through: 100, materials });
+        let mut found = 0;
+        for _ in 0..600 {
+            let p = Vec3::new(r(550.0), r(550.0), r(250.0));
+            let mut all: Option<(f32, u8)> = None;
+            for &i in m.bucket(bucket_of(p.x), bucket_of(p.y)).iter().filter(|&&i| i < m.solid) {
+                let t = m.tris[i as usize];
+                let d = closest_on_triangle(p, t[0], t[1], t[2]).distance(p);
+                if d <= 8.0 && all.is_none_or(|x| d < x.0) {
+                    all = Some((d, m.mats[i as usize]));
+                }
+            }
+            found += all.is_some() as u32;
+            assert_eq!(m.nearest_material(p, 8.0), all);
+        }
+        assert!(found > 50, "{found}");
     }
 
     #[test]

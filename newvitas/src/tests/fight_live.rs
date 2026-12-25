@@ -192,7 +192,7 @@ pub fn live_fight(cooked: &Path, game: &mut fnv_game::Game<'static>, ai: &mut ga
         // Her packages walk her while she is not fighting (the AI's area follows the player).
         if !combat.fighting(sunny.0) && !actors.states[si].dead {
             let (px, py) = fnv_world::cell_of(player.x, player.y);
-            if ai.want(gameai::Area::Ext(worldspace, px, py)) {
+            if ai.want(gameai::Area::Ext(worldspace, px, py), false) {
                 roster[0].1 = ai.feet(sunny.0).map_or(roster[0].1, |f| f.0);
                 ai.enter(game, &roster, false).unwrap();
             }

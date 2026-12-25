@@ -85,7 +85,6 @@ fn sign(name: &str, p: P) -> Option<f32> {
         "dpad" => pad(),
         "dpad_lr" => pad().min(arm(0.52, 0.0)),
         "dpad_ud" => pad().min(arm(0.0, 0.52)),
-        "stick" => ring(p, OUTER, STROKE * 0.8).min(len(p) - 0.32),
         "reartouch" => rect(p, (0.74, 0.52), 0.18).max(-rect(p, (0.604, 0.384), 0.044)).min(len(p) - 0.2),
         _ => return None,
     })
@@ -94,6 +93,10 @@ fn sign(name: &str, p: P) -> Option<f32> {
 /// The picture of button `name` (`crate::ui::BUTTON_HINTS`), its label in `font`.
 pub fn picture(name: &str, font: &Font, tex: &Tex) -> Option<Picture> {
     let label = match name {
+        // A stick from above, with its letter, as on the pad: a dot in a ring was the same
+        // picture for both ("Для движения используйте" and "Поворачивайтесь с помощью").
+        "lstick" => return Some(labelled("L", font, tex, true)),
+        "rstick" => return Some(labelled("R", font, tex, true)),
         "l" => "L",
         "r" => "R",
         "select" => "SELECT",
@@ -122,22 +125,31 @@ pub fn picture(name: &str, font: &Font, tex: &Tex) -> Option<Picture> {
 
 /// `label` in a capsule (pad.rs `labeled_image`, `composite_label`).
 fn capsule(label: &str, font: &Font, tex: &Tex) -> Picture {
+    labelled(label, font, tex, false)
+}
+
+/// `label` in a capsule, or in a ring (`round`).
+fn labelled(label: &str, font: &Font, tex: &Tex, round: bool) -> Picture {
     let half = TALL as f32 * 0.5;
     let glyphs: Vec<fnv_font::Glyph> = label.bytes().map(|c| *font.glyph(c)).collect();
     let drawn = || glyphs.iter().filter(|g| g.drawn());
     let rise = drawn().map(|g| g.ascent).fold(0.0, f32::max);
     let depth = drawn().map(|g| g.height - g.ascent).fold(0.0, f32::max);
-    // The label about 0.45 of the picture's height.
-    let scale = if rise + depth > 0.0 { 0.45 * TALL as f32 / (rise + depth) } else { 1.0 };
+    // The label about 0.45 of the picture's height, 0.4 in a ring.
+    let scale = if rise + depth > 0.0 { (if round { 0.4 } else { 0.45 }) * TALL as f32 / (rise + depth) } else { 1.0 };
     let long = (glyphs.iter().map(|g| g.advance()).sum::<f32>() - glyphs.last().map_or(0.0, |g| g.after)) * scale;
     let body = (long / half * 0.5 + PAD_X + STROKE).max(OUTER * LEAST_ASPECT);
-    let w = ((body + HALO) * 2.0 * half).ceil() as u32;
+    let w = if round { TALL } else { ((body + HALO) * 2.0 * half).ceil() as u32 };
     let mid = w as f32 * 0.5;
     let mut alpha = Vec::with_capacity((w * TALL) as usize);
     for y in 0..TALL {
         for x in 0..w {
             let p = ((x as f32 + 0.5 - mid) / half, (y as f32 + 0.5) / half - 1.0);
-            let d = rect(p, (body, OUTER), CORNER).max(-rect(p, (body - STROKE, OUTER - STROKE), CORNER - STROKE));
+            let d = if round {
+                ring(p, OUTER + 0.06, STROKE * 0.7)
+            } else {
+                rect(p, (body, OUTER), CORNER).max(-rect(p, (body - STROKE, OUTER - STROKE), CORNER - STROKE))
+            };
             alpha.push((cover(d) * 255.0).round() as u8);
         }
     }
