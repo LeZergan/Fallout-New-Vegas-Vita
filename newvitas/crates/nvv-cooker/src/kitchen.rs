@@ -2,7 +2,7 @@
 //! Runs the steps: the plain game's cook, and a set of mods' over it.
 
 use crate::mods::Set;
-use crate::{achievements, duration, find::free_bytes, full_weapons, has_weapon_motion, layer, logic, manifest_text, parse_steps, schedule, speed, State, Step};
+use crate::{achievements, duration, find::free_bytes, full_weapons, has_weapon_motion, layer, logic, manifest_text, parse_steps, report, schedule, speed, State, Step};
 use nvv_cooked::{files, lists};
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// About how much room the plain cook takes (bytes), its work files besides.
-const ROOM_NEEDED: u64 = 14 << 30;
+pub const ROOM_NEEDED: u64 = 14 << 30;
 /// Goes up when mods have to be cooked again though they are the same.
 const FORMAT: u32 = 2;
 
@@ -153,6 +153,19 @@ impl Kitchen {
         Ok(true)
     }
 
+    /// For the window, before anything is cooked: whether the game is cooked in `out` already, about how long
+    /// what is missing takes, and whether the data there is of another copy.
+    pub fn look(&self, out: &Path, plugins: &[&str]) -> Result<(bool, f32, bool), String> {
+        let steps = parse_steps(&self.steps)?;
+        let done = out.join(layer::WORK).join("done");
+        let old = std::fs::read_to_string(out.join("cook-manifest.txt")).unwrap_or_default();
+        let other = crate::another_copy(&old, &manifest_text(&self.data, plugins, self.page));
+        let state: Vec<State> = steps.iter().map(|s| if s.name == "pictures" || s.optional || (!other && done.join(&s.name).is_file()) { State::Done } else { State::Waiting }).collect();
+        let ready = state.iter().all(|s| *s == State::Done) && out.join(files::COOK_ID_FILE).is_file();
+        let times = report::Times::read(&self.here, "game");
+        Ok((ready, report::Pace::new().left(&steps, &state, &first(&steps), &times, self.jobs), other))
+    }
+
     /// Cooks `set` over the plain game's cook in `base` into `dir` (its `cooked`).
     pub fn mods(&self, base: &Path, dir: &Path, own: &[&str], set: &Set) -> Result<(), String> {
         let t = Instant::now();
@@ -228,6 +241,13 @@ impl Kitchen {
     }
 }
 
+/// The steps in the order they are begun.
+fn first(steps: &[Step]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..steps.len()).collect();
+    order.sort_by_key(|&k| FIRST.iter().position(|f| *f == steps[k].name).unwrap_or(FIRST.len()));
+    order
+}
+
 /// Removes what a cook wrote into `out`, and nothing else there.
 fn clear(out: &Path) {
     let made = [
@@ -240,6 +260,12 @@ fn clear(out: &Path) {
     let _ = std::fs::remove_file(out.join(files::COOK_ID_FILE));
 }
 
+/// One line of progress for the window: seconds gone and left, steps, what the tools have used, their names.
+pub fn progress(u: speed::Used, gone: f32, left: f32, done: usize, whole: usize, names: &[&str]) {
+    let values = [format!("{gone:.1}"), format!("{left:.1}"), done.to_string(), whole.to_string(), u.read.to_string(), u.written.to_string(), format!("{:.2}", u.processor), u.memory.to_string(), names.join(",")];
+    report::tell("at", &values.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
 fn log(dir: &Path) -> Mutex<Option<std::fs::File>> {
     Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("cook-log.txt")).ok())
 }
@@ -248,10 +274,13 @@ impl Cook<'_> {
     /// Runs the steps waiting, side by side as far as they do not need each other.
     fn run(&self, steps: &[Step], mut state: Vec<State>, done_dir: Option<&Path>) -> Result<(), String> {
         let whole = state.iter().filter(|s| **s == State::Waiting).count();
-        let mut order: Vec<usize> = (0..steps.len()).collect();
-        order.sort_by_key(|&k| FIRST.iter().position(|f| *f == steps[k].name).unwrap_or(FIRST.len()));
+        let order = first(steps);
         let logic_dir = self.out.join(layer::WORK).join("logic");
         let live = std::io::stdout().is_terminal();
+        let mut times = report::Times::read(&self.k.here, if self.under.is_some() { "mods" } else { "game" });
+        let mut pace = report::Pace::new();
+        let mut told = Instant::now();
+        report::tell("cook", &[if self.under.is_some() { "mods" } else { "game" }]);
         let (start, mut running) = (Instant::now(), Vec::<usize>::new());
         let mut failed: Option<(usize, String)> = None;
         let mut without = Vec::new();
@@ -273,6 +302,7 @@ impl Cook<'_> {
                     }
                     state[k] = State::Running;
                     running.push(k);
+                    pace.running.push((k, Instant::now()));
                     let tx = tx.clone();
                     scope.spawn(move || {
                         let t = Instant::now();
@@ -281,6 +311,13 @@ impl Cook<'_> {
                 }
                 if running.is_empty() {
                     break;
+                }
+                if report::on() && (told.elapsed() >= Duration::from_millis(900) || pace.running.len() != running.len() || told < start) {
+                    told = Instant::now();
+                    let names: Vec<&str> = running.iter().map(|&k| steps[k].name.as_str()).collect();
+                    let left = pace.left(steps, &state, &order, &times, self.k.jobs);
+                    let done = whole - state.iter().filter(|st| **st != State::Done).count();
+                    progress(speed::used(), start.elapsed().as_secs_f32(), left, done, whole, &names);
                 }
                 let (k, result, secs) = match rx.recv_timeout(Duration::from_secs(1)) {
                     Ok(r) => r,
@@ -296,6 +333,7 @@ impl Cook<'_> {
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
                 running.retain(|r| *r != k);
+                pace.done(k, times.of(&steps[k].name), secs);
                 state[k] = State::Done;
                 let s = &steps[k];
                 let done = whole - state.iter().filter(|st| **st != State::Done).count();
@@ -304,6 +342,8 @@ impl Cook<'_> {
                 }
                 match result {
                     Ok(()) => {
+                        times.took(&s.name, secs);
+                        times.keep();
                         if let Some(d) = done_dir {
                             let _ = std::fs::write(d.join(&s.name), format!("{secs:.0} s\n"));
                         }
@@ -405,6 +445,7 @@ impl Cook<'_> {
         let mut child = command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{tool} did not start: {e}"))?;
         speed::tool(&child);
         let (out, err) = (child.stdout.take(), child.stderr.take());
+        let watched = speed::watch(&child);
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let streams = [out.map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), err.map(|e| Box::new(e) as Box<dyn std::io::Read + Send>)];
         let mut last: VecDeque<String> = VecDeque::new();
@@ -430,6 +471,7 @@ impl Cook<'_> {
                 }
             }
         });
+        drop(watched);
         let ended = child.wait().map_err(|e| format!("{tool}: {e}"))?;
         if ended.success() {
             return Ok(());

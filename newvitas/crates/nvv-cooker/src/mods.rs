@@ -294,6 +294,22 @@ What cannot: anything that needs NVSE, JIP, xNVSE or ENB, which are PC programs.
 
 const ORDER: &str = "order.txt";
 
+/// The mods of the folder as the window lists them, in their order: on or off, and the name.
+pub fn listed(folder: &Path) -> Vec<(bool, String)> {
+    let on = ordered(folder);
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let on: Vec<String> = on.iter().map(|p| name(p)).collect();
+    let mut left: Vec<String> = sources(folder).iter().map(|p| name(p)).collect();
+    let mut out = Vec::new();
+    for l in std::fs::read_to_string(folder.join(ORDER)).unwrap_or_default().lines().map(str::trim) {
+        if let Some(i) = left.iter().position(|n| n == l || l.strip_prefix('-').is_some_and(|r| r.trim() == n)) {
+            let n = left.remove(i);
+            out.push((on.contains(&n), n));
+        }
+    }
+    out
+}
+
 /// What lies in the player's mods folder in the order of its `order.txt`, which is brought up to date: mods new
 /// there go last.
 pub fn ordered(folder: &Path) -> Vec<PathBuf> {
@@ -520,6 +536,7 @@ mod tests {
         let kept = std::fs::read_to_string(d.join("order.txt")).unwrap();
         assert!(kept.ends_with("B mod\r\n- A mod\r\n-odd\r\n"), "{kept}");
         assert_eq!(names(ordered(&d)), ["B mod", "-odd"]);
+        assert_eq!(listed(&d), [(true, "B mod".to_string()), (false, "A mod".to_string()), (true, "-odd".to_string())]);
         std::fs::remove_dir_all(d).unwrap();
     }
 }

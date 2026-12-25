@@ -29,6 +29,9 @@ $args = @("build", "--release", "--target", $triple)
 foreach ($b in $bins) { $args += @("-p", $b[0], "--bin", $b[1]) }
 & cargo @args
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+# The window over it: a workspace of its own.
+& cargo build --release --target $triple --manifest-path crates\nvv-cooker-ui\Cargo.toml --target-dir $(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" })
+if ($LASTEXITCODE -ne 0) { throw "cargo build of the window failed" }
 Remove-Item Env:\CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
 
 # Only a folder this script made before is replaced, and never one that holds a cook or mods.
@@ -47,6 +50,9 @@ foreach ($b in $bins) {
     $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes((Resolve-Path $exe)))
     if ($text -match "VCRUNTIME140") { throw "$($b[1]).exe still needs VCRUNTIME140.dll" }
 }
+$window = "$target\$triple\release\nvv-cooker-ui.exe"
+if ([System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes((Resolve-Path $window))) -match "VCRUNTIME140") { throw "the window still needs VCRUNTIME140.dll" }
+Copy-Item $window "$Out\New Vitas Cooker.exe"
 # NVForever's schemas (GPL-3.0, its clean-room format descriptions), read by the tools.
 New-Item -ItemType Directory -Force "$Out\schemas" | Out-Null
 Copy-Item "..\nvforever\schemas\fnv" "$Out\schemas\fnv" -Recurse
@@ -62,8 +68,9 @@ Makes the data New Vitas needs on the PS Vita from YOUR OWN copy of Fallout: New
 (Steam, GOG or Epic Games). Nothing of the game comes with New Vitas; the data you make is
 for your own use only: do not share it. The tools need nothing else installed.
 
-1. Double-click nvv-cooker.exe. It finds the game by itself; if not, drop the game's folder
-   onto its icon. The data goes to the "cooked" folder here. It needs about 14 GiB free while
+1. Double-click "New Vitas Cooker.exe" and press Cook. It finds the game by itself; if not,
+   choose the game's folder. It shows how far it is, the speed and about how long is left.
+   (nvv-cooker.exe is the same without a window of buttons.) The data goes to the "cooked" folder here. It needs about 14 GiB free while
    cooking (an estimate); what is left is about 5 GB, more with the add-ons. If it stops, run
    it again: it goes on from where it was, and later runs do only what changed.
    Mods: put them in the "mods" folder here, just as you downloaded them (.zip, .7z, .rar,

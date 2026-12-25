@@ -25,6 +25,7 @@
 //!   --code-page <1252|1251|1250|936>   the language of the text, if it is guessed wrongly
 //!   --jobs <n>            steps side by side (else as many as the PC's memory allows)
 //!   --verbose             everything the tools say, on the screen too (it is in cook-log.txt)
+//!   --ui, --look          for the window over it (New Vitas Cooker.exe)
 //!   --list, --only <step>, --from <step>, --steps <file>   for work on the cooker itself
 //!
 //! Translations: a Russian copy's language plugins (`<master>_lang.esp`) are loaded after the
@@ -43,6 +44,7 @@ mod kitchen;
 mod layer;
 mod logic;
 mod mods;
+mod report;
 mod speed;
 mod unzip;
 
@@ -231,8 +233,11 @@ fn main() {
         println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
         return;
     }
-    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-mods", "--copy", "--no-copy", "--verbose"].contains(&a.as_str())) {
+    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look"].contains(&a.as_str())) {
         fail(&format!("{a}: no such option (nvv-cooker --help shows them)"));
+    }
+    if has("--ui") {
+        report::turn_on();
     }
     speed::own();
     println!("New Vitas cooker {}", env!("CARGO_PKG_VERSION"));
@@ -280,16 +285,17 @@ fn main() {
         std::env::set_var(fnv_vfs::layers::LOOSE_ENV, "1");
     }
 
+    report::tell("game", &[&data.to_string_lossy()]);
+    report::tell("text", &[&page.number().to_string(), if langs.is_empty() { "" } else { "translated" }]);
+    report::tell("addons", &[&base.iter().filter(|p| !p.eq_ignore_ascii_case("FalloutNV.esm")).count().to_string(), &(LOAD_ORDER.len() - 1).to_string()]);
+
     // Where the tools and NVForever's schemas are: next to this program.
     let schemas = [here.join("schemas"), here.join("..").join("schemas"), here.join("../../../nvforever/schemas")]
         .into_iter()
         .find(|p| p.join("fnv").is_dir() && p.join("nif").is_dir())
         .unwrap_or_else(|| fail(&format!("NVForever's schemas (schemas/fnv and schemas/nif) are not next to {}", here.display())));
 
-    // The mods.
     let folder = opt("--mods-folder").map_or_else(|| here.join("mods"), PathBuf::from);
-    let set = if has("--no-mods") { None } else { mod_set(&here, &folder, &data, &plugins, &given, opt("--mods"), has("--installed"), opt("--profile")) };
-
     let out = opt("--out").map_or_else(|| here.join("cooked"), PathBuf::from);
     let k = kitchen::Kitchen {
         here: here.clone(),
@@ -301,6 +307,25 @@ fn main() {
         fixed,
         verbose: has("--verbose"),
     };
+    if has("--look") {
+        // For the window: how things stand. Nothing is written but the mods folder and its list.
+        make_mods_folder(&folder);
+        for (on, name) in mods::listed(&folder) {
+            report::tell("mod", &[if on { "1" } else { "0" }, &name]);
+        }
+        let (ready, secs, other) = k.look(&out, &plugins).unwrap_or_else(|e| fail(&e));
+        report::tell("cooked", &[if ready { "1" } else { "0" }, &format!("{secs:.0}"), if other { "1" } else { "0" }]);
+        report::tell("room", &[&kitchen::ROOM_NEEDED.to_string()]);
+        for c in vita_cards() {
+            report::tell("card", &[&c]);
+        }
+        report::tell("looked", &[]);
+        return;
+    }
+
+    // The mods.
+    let set = if has("--no-mods") { None } else { mod_set(&here, &folder, &data, &plugins, &given, opt("--mods"), has("--installed"), opt("--profile")) };
+
     let (from, only) = (opt("--from"), opt("--only"));
     if let Some(n) = from.as_ref().or(only.as_ref()) {
         if !steps.iter().any(|s| &s.name == n) {
@@ -329,6 +354,7 @@ fn main() {
             println!("  {}  ->  ux0:data/newvitas/profiles/{p}/cooked", l.display());
         }
     }
+    report::tell("ready", &[&out.to_string_lossy(), if copied { "copied" } else { "" }]);
     if made.is_some() {
         println!("On the Vita, choose the mods in the main menu's MODS screen.");
     }
@@ -356,14 +382,20 @@ fn profile_id(text: &str) -> String {
     }
 }
 
-/// The mods to cook: those dropped, those in the game's folder when asked, else those of the mods folder.
-#[allow(clippy::too_many_arguments)]
-fn mod_set(here: &Path, folder: &Path, data: &Path, own: &[&str], given: &[PathBuf], named: Option<String>, installed: bool, profile: Option<String>) -> Option<mods::Set> {
+/// Makes the mods folder if there is none; whether it was made.
+fn make_mods_folder(folder: &Path) -> bool {
     let first = !folder.exists();
     if first {
         let _ = std::fs::create_dir_all(folder);
         let _ = std::fs::write(folder.join("PUT MODS HERE.txt"), mods::README);
     }
+    first
+}
+
+/// The mods to cook: those dropped, those in the game's folder when asked, else those of the mods folder.
+#[allow(clippy::too_many_arguments)]
+fn mod_set(here: &Path, folder: &Path, data: &Path, own: &[&str], given: &[PathBuf], named: Option<String>, installed: bool, profile: Option<String>) -> Option<mods::Set> {
+    let first = make_mods_folder(folder);
     let sources = if given.is_empty() { mods::ordered(folder) } else { given.to_vec() };
     let unpacked = here.join("profiles").join(layer::WORK);
     let mut taken = Vec::new();
@@ -440,6 +472,7 @@ enum State {
 
 fn fail(msg: &str) -> ! {
     eprintln!("{msg}");
+    report::tell("failed", &[&msg.trim().replace('\n', " ")]);
     wait_if_own_window();
     std::process::exit(2)
 }
@@ -531,7 +564,7 @@ fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> bool {
     }
     copy.arg("/XD").arg(out.join("_work")).arg(actors.join("models")).arg(actors.join("anims")).arg(actors.join("parts"));
     copy.args(["/XF", "*.bak*", "*.zip", "cook-log.txt"]).args(last);
-    match copy.status().map(|s| s.code().unwrap_or(16)) {
+    match copied(&mut copy, out, Path::new(&dest)).map(|s| s.code().unwrap_or(16)) {
         // robocopy: 0 to 7 are success (what it copied, skipped or found extra).
         Ok(code) if code < 8 => {
             for f in last.iter().filter(|f| out.join(f).is_file()) {
@@ -554,6 +587,30 @@ fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> bool {
     }
 }
 
+/// Runs `copy`, telling the window how far it is.
+fn copied(copy: &mut Command, from: &Path, to: &Path) -> std::io::Result<std::process::ExitStatus> {
+    if !report::on() {
+        return copy.status();
+    }
+    // What has to go: files the card lacks or has in another size (about: one changed in place counts not).
+    let size = |p: PathBuf| std::fs::metadata(p).map(|m| m.len()).ok();
+    let loose = ["actors/models/", "actors/anims/", "actors/parts/"];
+    let whole: u64 = layer::files(from).iter().filter(|f| !loose.iter().any(|l| f.starts_with(l))).filter_map(|f| size(from.join(f)).filter(|s| size(to.join(f)) != Some(*s))).sum();
+    report::tell("copy", &[&whole.to_string()]);
+    let start = Instant::now();
+    let mut child = copy.stdout(std::process::Stdio::null()).spawn()?;
+    loop {
+        if let Some(s) = child.try_wait()? {
+            return Ok(s);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let used = speed::of_child(&child);
+        let (gone, sent) = (start.elapsed().as_secs_f32(), used.written);
+        let left = if sent > 0 { gone * whole.saturating_sub(sent) as f32 / sent as f32 } else { 0.0 };
+        kitchen::progress(used, gone, left, (sent >> 20) as usize, (whole >> 20) as usize, &["copy"]);
+    }
+}
+
 fn wait_if_own_window() {
     if own_console() {
         println!("\nPress Enter to close this window.");
@@ -573,7 +630,7 @@ fn own_console() -> bool {
     let mut ids = [0u32; 4];
     // SAFETY: the list has room for `count` process ids, as the function asks.
     let n = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
-    n == 1
+    n == 1 && !report::on()
 }
 
 #[cfg(not(windows))]

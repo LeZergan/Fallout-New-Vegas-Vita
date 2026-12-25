@@ -63,6 +63,100 @@ mod windows {
         // SAFETY: the child's own handle, held by `child`. BELOW_NORMAL_PRIORITY_CLASS.
         unsafe { SetPriorityClass(h, 0x4000) };
     }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        size: u32,
+        faults: u32,
+        peak: usize,
+        now: usize,
+        rest: [usize; 6],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetProcessIoCounters(process: *mut c_void, out: *mut [u64; 6]) -> i32;
+        fn GetProcessTimes(process: *mut c_void, from: *mut u64, to: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        fn K32GetProcessMemoryInfo(process: *mut c_void, out: *mut Counters, size: u32) -> i32;
+    }
+
+    /// What the process of `handle` (alive or ended, the handle still open) has used.
+    pub fn used(handle: isize) -> super::Used {
+        let h = handle as *mut c_void;
+        let (mut io, mut times) = ([0u64; 6], [0u64; 4]);
+        let size = std::mem::size_of::<Counters>() as u32;
+        let mut memory = Counters { size, ..Counters::default() };
+        let [from, to, kernel, user] = &mut times;
+        // SAFETY: each is given room of the size it asks for; one that fails leaves zeros.
+        unsafe {
+            GetProcessIoCounters(h, &mut io);
+            GetProcessTimes(h, from, to, kernel, user);
+            K32GetProcessMemoryInfo(h, &mut memory, size);
+        }
+        super::Used { read: io[3], written: io[4], processor: (times[2] + times[3]) as f64 / 1e7, memory: memory.now as u64 }
+    }
+}
+
+/// What tools have used: bytes read and written, processor seconds, and the memory they hold now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Used {
+    pub read: u64,
+    pub written: u64,
+    pub processor: f64,
+    pub memory: u64,
+}
+
+/// The tools running (their handles), and what the ended ones used.
+static TOOLS: std::sync::Mutex<(Vec<isize>, Used)> = std::sync::Mutex::new((Vec::new(), Used { read: 0, written: 0, processor: 0.0, memory: 0 }));
+
+fn of(handle: isize) -> Used {
+    #[cfg(windows)]
+    return windows::used(handle);
+    #[cfg(not(windows))]
+    {
+        let _ = handle;
+        Used::default()
+    }
+}
+
+/// Counts a tool in [`used`] as long as it lives; to be dropped before the child is.
+pub struct Watched<'a>(isize, std::marker::PhantomData<&'a std::process::Child>);
+
+fn handle(child: &std::process::Child) -> isize {
+    #[cfg(windows)]
+    return std::os::windows::io::AsRawHandle::as_raw_handle(child) as isize;
+    #[cfg(not(windows))]
+    return child.id() as isize;
+}
+
+/// What one tool has used.
+pub fn of_child(child: &std::process::Child) -> Used {
+    of(handle(child))
+}
+
+pub fn watch(child: &std::process::Child) -> Watched<'_> {
+    let handle = handle(child);
+    TOOLS.lock().unwrap_or_else(|e| e.into_inner()).0.push(handle);
+    Watched(handle, std::marker::PhantomData)
+}
+
+impl Drop for Watched<'_> {
+    fn drop(&mut self) {
+        let mut all = TOOLS.lock().unwrap_or_else(|e| e.into_inner());
+        all.0.retain(|h| *h != self.0);
+        let u = of(self.0);
+        all.1 = Used { read: all.1.read + u.read, written: all.1.written + u.written, processor: all.1.processor + u.processor, memory: 0 };
+    }
+}
+
+/// What all tools have used until now.
+pub fn used() -> Used {
+    let all = TOOLS.lock().unwrap_or_else(|e| e.into_inner());
+    all.0.iter().fold(all.1, |a, h| {
+        let u = of(*h);
+        Used { read: a.read + u.read, written: a.written + u.written, processor: a.processor + u.processor, memory: a.memory + u.memory }
+    })
 }
 
 /// This program, and the PC kept awake while it runs.
@@ -88,4 +182,20 @@ pub fn jobs() -> usize {
     #[cfg(not(windows))]
     let memory = 3;
     (processors / 3).min(memory).clamp(1, 6)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[cfg(windows)]
+    fn a_tool_is_counted_and_an_ended_one_holds_no_memory() {
+        let mut c = std::process::Command::new("cmd").args(["/c", "type C:\\Windows\\win.ini & ping -n 2 127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let w = super::watch(&c);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(super::used().memory > 0);
+        drop(w);
+        c.wait().unwrap();
+        let u = super::used();
+        assert!(u.memory == 0 && u.processor < 60.0, "{u:?}");
+    }
 }

@@ -139,7 +139,7 @@ fn holds(n: &Node, flags: &HashMap<String, String>, plugins: &[&str]) -> bool {
 fn plan<'a>(config: &'a Node, had: &Choices, plugins: &[&str]) -> Plan<'a> {
     let mut out = Plan { install: Vec::new(), choices: String::new(), taken: Vec::new() };
     let mut flags: HashMap<String, String> = HashMap::new();
-    let mut put = |files: Option<&'a Node>, install: &mut Vec<(i32, &'a Node)>| {
+    let put = |files: Option<&'a Node>, install: &mut Vec<(i32, &'a Node)>| {
         install.extend(files.iter().flat_map(|f| &f.inside).map(|f| (f.field("priority").parse().unwrap_or(0), f)));
     };
     put(config.child("requiredInstallFiles"), &mut out.install);
