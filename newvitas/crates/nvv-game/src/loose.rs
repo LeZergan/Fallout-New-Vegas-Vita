@@ -3,7 +3,7 @@
 
 use glam::{Mat3, Mat4, Quat, Vec3};
 use nvv_cooked::interiors::Place;
-use nvv_cooked::loose::{BodyShape, Loose};
+use nvv_cooked::loose::{BodyShape, Row};
 use nvv_ragdoll::loose::Form;
 use std::collections::HashMap;
 use std::path::Path;
@@ -377,30 +377,41 @@ impl LooseSet {
 
     /// Reads `actors/loose.txt` under the cooked folder `dir` (empty without it).
     pub fn read(dir: &Path) -> LooseSet {
-        let text = nvv_cooked::files::read_to_string(dir.join("actors").join("loose.txt")).unwrap_or_default();
+        let list = nvv_cooked::files::lines(dir.join("actors").join("loose.txt")).unwrap_or_default();
         let mut set = LooseSet::default();
         set.wind = WindData::load(dir);
-        let mut model_ix: HashMap<String, u16> = HashMap::new();
-        let mut name_ix: HashMap<String, u16> = HashMap::new();
-        let index = |table: &mut Vec<String>, ix: &mut HashMap<String, u16>, v: String| -> u16 {
-            *ix.entry(v.clone()).or_insert_with(|| {
-                table.push(v);
-                (table.len() - 1) as u16
-            })
+        let (mut models, mut names) = (nvv_cooked::table::Same::<u16>::default(), nvv_cooked::table::Same::<u16>::default());
+        let index = |table: &mut Vec<String>, v: String| {
+            table.push(v);
+            (table.len() - 1) as u16
         };
-        for l in text.lines() {
-            let Some(d) = Loose::parse(l) else { continue };
-            let Some(place) = parse_place(&d.place) else { continue };
-            let Some(model) = d.model else { continue };
+        // Those of a place come together: its list is looked up once.
+        let mut here: Option<(Bucket, Vec<usize>)> = None;
+        let lines = list.lines();
+        set.objs.reserve_exact(lines.size_hint().0 + Self::ROOM);
+        for l in lines {
+            let Some(d) = Row::of(&l) else { continue };
+            let Some(place) = d.place else { continue };
+            if d.model.is_none() {
+                continue;
+            }
             if set.models.len() >= u16::MAX as usize || set.names.len() >= u16::MAX as usize {
                 break;
             }
-            let model = index(&mut set.models, &mut model_ix, model);
-            let name = index(&mut set.names, &mut name_ix, d.name);
+            let model = models.of(&l, 10, |m| index(&mut set.models, m.to_string()));
+            let name = if l.len() == 20 { names.of(&l, 19, |n| index(&mut set.names, n.replace('_', " "))) } else { index(&mut set.names, d.name.replace('_', " ")) };
             let scale = if d.scale.is_finite() && d.scale > 0.0 { d.scale } else { 1.0 };
             let rot = Quat::from_mat3(&rotation(d.rot)).normalize();
             let k = set.objs.len();
-            set.by.entry(bucket(place, Vec3::from(d.pos))).or_default().push(k);
+            let at = bucket(place, Vec3::from(d.pos));
+            match &mut here {
+                Some((b, list)) if *b == at => list.push(k),
+                _ => {
+                    if let Some((b, list)) = here.replace((at, vec![k])) {
+                        set.by.entry(b).or_default().extend(list);
+                    }
+                }
+            }
             set.objs.push(LooseObj {
                 form_id: d.form_id,
                 base: d.base,
@@ -420,14 +431,17 @@ impl LooseSet {
                 taken: false,
             });
         }
+        if let Some((b, list)) = here {
+            set.by.entry(b).or_default().extend(list);
+        }
         set.made_from = set.objs.len();
         set.objs.shrink_to(set.made_from + Self::ROOM);
         let shapes = nvv_cooked::files::read_to_string(dir.join("actors").join(BodyShape::FILE)).unwrap_or_default();
         let mut own: HashMap<String, Arc<BodyShape>> = shapes.lines().filter_map(BodyShape::parse).map(|(m, s)| (m, Arc::new(s))).collect();
         set.shapes = set.models.iter().enumerate().filter_map(|(i, m)| Some((i as u16, own.remove(m)?))).collect();
         set.item_shapes = own;
-        let looks = nvv_cooked::files::read_to_string(dir.join("actors").join(nvv_cooked::loose::ItemLook::FILE)).unwrap_or_default();
-        set.looks = looks.lines().filter_map(nvv_cooked::loose::ItemLook::parse).map(|l| (l.base, l)).collect();
+        let looks = nvv_cooked::files::lines(dir.join("actors").join(nvv_cooked::loose::ItemLook::FILE)).unwrap_or_default();
+        set.looks = looks.lines().filter_map(|l| nvv_cooked::loose::ItemLook::of(&l)).map(|l| (l.base, l)).collect();
         set
     }
 

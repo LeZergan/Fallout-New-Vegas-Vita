@@ -48,7 +48,7 @@ impl Changes {
                 }
             }
         }
-        let animated = std::fs::read_to_string(o.base.join(nvv_cooked::actors::ACTOR_DIR).join("objects.txt")).map(|t| nvv_cooked::objects::Objects::refs(&t)).unwrap_or_default();
+        let animated = nvv_cooked::files::read_to_string(o.base.join(nvv_cooked::actors::ACTOR_DIR).join("objects.txt")).map(|t| nvv_cooked::objects::Objects::refs(&t)).unwrap_or_default();
         Changes { mods, land, trees, moved, animated: animated.into_iter().collect(), scripted: nvv_cooked::loose::ScriptToggled::load(&o.base) }
     }
 
@@ -119,7 +119,7 @@ impl Cooker<'_> {
     fn same_emittance(&self) -> bool {
         let common = self.common.clone();
         common.emittance_same.get((), || {
-            let was = over::over().and_then(|o| std::fs::read_to_string(o.base.join(nvv_cooked::emittance::FILE)).ok());
+            let was = over::over().and_then(|o| nvv_cooked::files::read_to_string(o.base.join(nvv_cooked::emittance::FILE)).ok());
             was.is_some_and(|w| w == nvv_cooked::emittance::write(&self.emittance_sources().0))
         })
     }

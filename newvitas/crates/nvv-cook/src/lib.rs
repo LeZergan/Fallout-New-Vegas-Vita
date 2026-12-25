@@ -901,7 +901,7 @@ impl<'a> Cooker<'a> {
     pub fn cook_pictures(&mut self) -> std::io::Result<(usize, usize)> {
         use nvv_cooked::lists;
         let Some(o) = over::over() else { return Ok((0, 0)) };
-        let read = |f: &str| std::fs::read_to_string(o.base.join(f)).unwrap_or_default();
+        let read = |f: &str| nvv_cooked::files::read_to_string(o.base.join(f)).unwrap_or_default();
         let paths: Vec<String> = o.pictures().into_iter().filter(|p| over::has_picture(&hash_name(p))).collect();
         let shone: std::collections::HashSet<String> = read(lists::SHINE).lines().filter_map(|l| l.split(' ').next().map(str::to_string)).collect();
         let shines = self.fan_out(&paths, |c, path| {

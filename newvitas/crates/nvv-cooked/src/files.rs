@@ -18,13 +18,20 @@
 //! same names as the plain game's. A part asked for by its plain number is the plain game's;
 //! the layer's own are numbered from [`LAYER_PARTS`] on, so that a part's number always says
 //! whose it is.
+//!
+//! The single files of a cook lie in one pack (`crate::datapack`): once a folder's is mounted, its
+//! files are found there, whichever of the two folders it is of, as if they lay in the folder.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io;
-use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
+
+use crate::datapack::{self, Entry, Found};
+use crate::table::Sheet;
 
 pub const LAYER_FILE: &str = "layer.txt";
 /// One line in the plain game's cooked folder: which cook it is.
@@ -123,6 +130,20 @@ impl Layer {
         let mut l = Layer { top: top.to_path_buf(), base: base.to_path_buf(), gone: said.gone, files: HashSet::new(), dirs: HashSet::new(), making: false, stamp: crate::voice_times::checksum(text.as_bytes()) };
         let names = std::fs::read_dir(top).map_err(|_| Refused::Damaged)?;
         l.walk(names, "").map_err(|_| Refused::Damaged)?;
+        // What its pack holds, and the folders of that.
+        if let Some((pack, _)) = datapack::within(&l.top) {
+            for (name, _) in pack.files() {
+                let name = name.to_lowercase();
+                let mut dir = name.as_str();
+                while let Some((d, _)) = dir.rsplit_once('/') {
+                    if !l.dirs.insert(d.to_string()) {
+                        break;
+                    }
+                    dir = d;
+                }
+                l.files.insert(name);
+            }
+        }
         Ok(Some(l))
     }
 
@@ -147,17 +168,7 @@ impl Layer {
 
     /// The path in the cooked folder of `path`; None for one outside of it.
     fn rel(&self, path: &Path) -> Option<String> {
-        let mut parts: Vec<&str> = Vec::new();
-        for c in path.strip_prefix(&self.top).ok()?.components() {
-            match c {
-                Component::Normal(s) => parts.push(s.to_str()?),
-                Component::ParentDir => {
-                    parts.pop()?;
-                }
-                _ => {}
-            }
-        }
-        Some(parts.join("/"))
+        datapack::rel(&self.top, path)
     }
 
     /// Where `path` (as in the layer's folder) lies: the layer's file, else the plain game's. A
@@ -235,13 +246,36 @@ fn part_of(rel: &str) -> Option<(&str, u16)> {
     (n.len() >= 3 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten().map(|n| (stem, n))
 }
 
-/// The names in a folder; with `whole` an entry that does not read is an error, else left out.
+/// The names in a folder, its pack's too; with `whole` an entry that does not read is an error,
+/// else left out.
 fn names(dir: &Path, whole: bool) -> io::Result<Vec<String>> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir(dir)? {
-        match e {
-            Ok(e) => out.push(e.file_name().to_string_lossy().into_owned()),
-            Err(e) if whole => return Err(e),
+    let mut ask = true;
+    if let Some((pack, rel)) = datapack::within(dir) {
+        out = pack.list(&rel).into_iter().map(str::to_string).collect();
+        ask = pack.beside(&rel);
+    }
+    if !ask && out.is_empty() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    if ask {
+        let had: HashSet<String> = out.iter().map(|n| n.to_lowercase()).collect();
+        match std::fs::read_dir(dir) {
+            Ok(entries) => {
+                for e in entries {
+                    match e {
+                        Ok(e) => {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            if had.is_empty() || !had.contains(&name.to_lowercase()) {
+                                out.push(name);
+                            }
+                        }
+                        Err(e) if whole => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(e) if out.is_empty() => return Err(e),
             Err(_) => {}
         }
     }
@@ -261,6 +295,7 @@ pub fn set(layer: Layer) -> bool {
 pub fn make_over_base() {
     let dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
     if let (Some(top), Some(base)) = (dir("NVV_COOK_OUT"), dir("NVV_COOK_BASE")) {
+        datapack::mount(&base);
         set(Layer { top, base, gone: HashSet::new(), files: HashSet::new(), dirs: HashSet::new(), stamp: 0, making: true });
     }
 }
@@ -291,33 +326,169 @@ pub fn layer_has(path: &Path) -> bool {
     LAYER.get().is_some_and(|l| l.has(path))
 }
 
-pub fn open(path: impl AsRef<Path>) -> io::Result<File> {
+/// What is known of a cooked file.
+#[derive(Clone, Copy, Debug)]
+pub struct Meta {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Meta {
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// When it was put there (for a file of the pack: when the pack was).
+    pub fn modified(&self) -> io::Result<SystemTime> {
+        self.modified.ok_or_else(|| io::ErrorKind::Unsupported.into())
+    }
+
+    fn of(m: &std::fs::Metadata) -> Meta {
+        Meta { len: m.len(), modified: m.modified().ok() }
+    }
+}
+
+/// A cooked file, open: one of the card, or its place in the pack.
+#[derive(Debug)]
+pub struct Cooked(Is);
+
+#[derive(Debug)]
+enum Is {
+    File(File),
+    Part { file: Arc<File>, start: u64, len: u64, at: u64, modified: Option<SystemTime> },
+    /// A list kept as a table, as its text.
+    Text(io::Cursor<Vec<u8>>, Option<SystemTime>),
+}
+
+impl Cooked {
+    pub fn metadata(&self) -> io::Result<Meta> {
+        Ok(match &self.0 {
+            Is::File(f) => Meta::of(&f.metadata()?),
+            Is::Part { len, modified, .. } => Meta { len: *len, modified: *modified },
+            Is::Text(t, modified) => Meta { len: t.get_ref().len() as u64, modified: *modified },
+        })
+    }
+}
+
+impl Read for Cooked {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            Is::File(f) => f.read(out),
+            Is::Part { file, start, len, at, .. } => {
+                let n = out.len().min(usize::try_from(len.saturating_sub(*at)).unwrap_or(usize::MAX));
+                crate::texpak::read_at(file, &mut out[..n], *start + *at)?;
+                *at += n as u64;
+                Ok(n)
+            }
+            Is::Text(t, _) => t.read(out),
+        }
+    }
+}
+
+impl Seek for Cooked {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        match &mut self.0 {
+            Is::File(f) => f.seek(to),
+            Is::Part { len, at, .. } => {
+                let to = match to {
+                    SeekFrom::Start(n) => Some(n),
+                    SeekFrom::End(n) => len.checked_add_signed(n),
+                    SeekFrom::Current(n) => at.checked_add_signed(n),
+                };
+                *at = to.ok_or(io::ErrorKind::InvalidInput)?;
+                Ok(*at)
+            }
+            Is::Text(t, _) => t.seek(to),
+        }
+    }
+}
+
+/// `path` in the pack of its folder (None: to be asked of the card), or that it is not there.
+fn packed(path: &Path) -> io::Result<Option<(Arc<datapack::DataPack>, Entry)>> {
+    match datapack::find(path) {
+        Found::In(pack, e) => Ok(Some((pack, e))),
+        Found::Nowhere => Err(io::ErrorKind::NotFound.into()),
+        Found::Card => Ok(None),
+    }
+}
+
+pub fn open(path: impl AsRef<Path>) -> io::Result<Cooked> {
+    let path = at(path.as_ref());
+    Ok(Cooked(match packed(&path)? {
+        None => Is::File(File::open(&path)?),
+        Some((pack, e)) if e.table => Is::Text(io::Cursor::new(pack.read(e)?), pack.modified),
+        Some((pack, e)) => Is::Part { file: pack.part(e.part)?, start: u64::from(e.offset), len: u64::from(e.len), at: 0, modified: pack.modified },
+    }))
+}
+
+/// A file that never lies in the pack of single files: a part of another pack.
+pub fn open_beside(path: impl AsRef<Path>) -> io::Result<File> {
     File::open(at(path.as_ref()))
 }
 
 pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-    std::fs::read(at(path.as_ref()))
+    let path = at(path.as_ref());
+    match packed(&path)? {
+        None => std::fs::read(&path),
+        Some((pack, e)) => pack.read(e),
+    }
 }
 
 pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
-    std::fs::read_to_string(at(path.as_ref()))
+    let path = at(path.as_ref());
+    match packed(&path)? {
+        None => std::fs::read_to_string(&path),
+        Some((pack, e)) => text_of(pack.read(e)?),
+    }
 }
 
-pub fn metadata(path: impl AsRef<Path>) -> io::Result<std::fs::Metadata> {
-    std::fs::metadata(at(path.as_ref()))
+fn text_of(bytes: Vec<u8>) -> io::Result<String> {
+    String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
+}
+
+/// A list, for reading line by line: its table where the pack has one ([`crate::table::LISTS`]).
+pub fn lines(path: impl AsRef<Path>) -> io::Result<Sheet> {
+    let path = at(path.as_ref());
+    match packed(&path)? {
+        None => std::fs::read_to_string(&path).map(Sheet::Text),
+        Some((pack, e)) if e.table => pack.table(e).map(Sheet::Table),
+        Some((pack, e)) => text_of(pack.read(e)?).map(Sheet::Text),
+    }
+}
+
+pub fn metadata(path: impl AsRef<Path>) -> io::Result<Meta> {
+    let path = at(path.as_ref());
+    match packed(&path)? {
+        None => std::fs::metadata(&path).map(|m| Meta::of(&m)),
+        Some((pack, e)) => Ok(Meta { len: u64::from(e.len), modified: pack.modified }),
+    }
 }
 
 /// Whether the file is there.
 pub fn exists(path: impl AsRef<Path>) -> bool {
-    at(path.as_ref()).exists()
+    let path = at(path.as_ref());
+    match datapack::find(&path) {
+        Found::In(..) => true,
+        Found::Nowhere => false,
+        Found::Card => path.exists(),
+    }
 }
 
 /// Whether the folder is there.
 pub fn is_dir(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     match LAYER.get() {
-        None => path.is_dir(),
-        Some(l) => l.has_dir(path) || l.below(path).is_dir(),
+        None => there(path),
+        Some(l) => l.has_dir(path) || there(&l.below(path)),
+    }
+}
+
+fn there(dir: &Path) -> bool {
+    match datapack::within(dir) {
+        Some((pack, rel)) if !pack.list(&rel).is_empty() => true,
+        Some((pack, rel)) if !pack.beside(&rel) => false,
+        _ => dir.is_dir(),
     }
 }
 

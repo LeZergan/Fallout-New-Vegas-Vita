@@ -40,7 +40,7 @@ impl Over {
     fn new(base: PathBuf, files: impl IntoIterator<Item = String>, plugins: Vec<String>) -> Over {
         let files: HashSet<String> = files.into_iter().map(|f| f.to_ascii_lowercase().replace('/', "\\")).collect();
         let pictures = files.iter().flat_map(|f| pictures_of(f)).map(|p| crate::hash_name(&p)).collect();
-        let cutouts = std::fs::read_to_string(base.join(nvv_cooked::lists::CUTOUTS)).ok().map(|t| t.lines().filter_map(|l| Some(format!("{}.dds", l.split(' ').next()?))).collect());
+        let cutouts = nvv_cooked::files::read_to_string(base.join(nvv_cooked::lists::CUTOUTS)).ok().map(|t| t.lines().filter_map(|l| Some(format!("{}.dds", l.split(' ').next()?))).collect());
         Over { base, files, pictures, cutouts, plugins: plugins.into_iter().map(|p| p.to_ascii_lowercase()).collect() }
     }
 

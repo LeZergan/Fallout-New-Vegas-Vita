@@ -192,6 +192,8 @@ fn played() -> &'static Played {
     PLAYED.get_or_init(|| {
         let text = std::fs::read_to_string(PROFILE_FILE).unwrap_or_default();
         let name = text.lines().next().unwrap_or_default().trim();
+        // The plain game's single files lie in one pack.
+        nvv_cooked::datapack::mount(std::path::Path::new(BASE_COOKED_DIR));
         if !is_profile_name(name) {
             return Played::default();
         }
@@ -200,6 +202,7 @@ fn played() -> &'static Played {
             // No longer on the card.
             return Played::default();
         }
+        nvv_cooked::datapack::mount(&cooked);
         let why = match startable(&cooked, base) {
             Ok(()) => match nvv_cooked::files::Layer::open(&cooked, base) {
                 Ok(layer) => {
@@ -410,7 +413,8 @@ mod reader_tests {
         ("src/storage.rs", 3),
         ("src/trophies.rs", 1),
         ("src/world.rs", 10),
-        ("crates/nvv-cooked/src/files.rs", 14),
+        ("crates/nvv-cooked/src/datapack.rs", 20), // The pack behind the resolver: its index, its parts and what lies beside it; the rest writes it (the cooker alone).
+        ("crates/nvv-cooked/src/files.rs", 15), // With `open_beside`, for the parts of the other packs.
         ("crates/nvv-cooked/src/lips.rs", 3), // `names`: nvv-lips alone.
         ("crates/nvv-cooked/src/lists.rs", 4), // The cook tools alone.
         ("crates/nvv-cooked/src/lying.rs", 2), // `cells`, `write`: nvv-texpak alone.

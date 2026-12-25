@@ -1,6 +1,7 @@
 // New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
 //! The mods' layer (nvv_cooked::files): of a cook made over the plain game's, only what differs.
 
+use nvv_cooked::datapack::{self, DataPack};
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -32,15 +33,66 @@ pub fn hash(bytes: &[u8], from: u64) -> u64 {
 }
 pub const HASH: u64 = 0xcbf2_9ce4_8422_2325;
 
+/// A cook's files as the tools wrote them, whether they lie singly or in its pack.
+struct Whole<'a> {
+    dir: &'a Path,
+    pack: Option<DataPack>,
+}
+
+impl Whole<'_> {
+    fn of(dir: &Path) -> Whole<'_> {
+        Whole { dir, pack: DataPack::open(dir) }
+    }
+
+    fn files(&self) -> Vec<String> {
+        let mut out: Vec<String> = files(self.dir).into_iter().filter(|f| !f.starts_with("data/")).collect();
+        out.extend(self.pack.iter().flat_map(DataPack::files).map(|(n, _)| n.to_string()));
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Where in the pack: a single file that is there is the newer one.
+    fn packed(&self, f: &str) -> Option<(&DataPack, datapack::Entry)> {
+        let p = self.pack.as_ref()?;
+        p.find(f).filter(|_| !self.dir.join(f).exists()).map(|e| (p, e))
+    }
+
+    fn read(&self, f: &str) -> io::Result<Vec<u8>> {
+        match self.packed(f) {
+            Some((p, e)) => p.read(e),
+            None => std::fs::read(self.dir.join(f)),
+        }
+    }
+
+    fn len(&self, f: &str) -> io::Result<u64> {
+        match self.packed(f) {
+            Some((_, e)) if !e.table => Ok(u64::from(e.len)),
+            Some((p, e)) => p.read(e).map(|b| b.len() as u64),
+            None => std::fs::metadata(self.dir.join(f)).map(|m| m.len()),
+        }
+    }
+
+    /// Whether `file` is this cook's `f`.
+    fn same(&self, f: &str, file: &Path) -> bool {
+        match self.packed(f) {
+            Some((p, e)) => p.read(e).ok().zip(std::fs::read(file).ok()).is_some_and(|(a, b)| a == b),
+            None => same(file, &self.dir.join(f)),
+        }
+    }
+}
+
 /// Which cook of the plain game `out` holds: the same for the same data, another when a pack or a list differs.
+/// (The pack of its single files does not count, but what is in it.)
 pub fn cook_id(out: &Path) -> io::Result<String> {
     let mut h = HASH;
-    for f in files(out).iter().filter(|f| !PRIVATE.contains(&f.as_str())) {
+    let whole = Whole::of(out);
+    for f in whole.files().iter().filter(|f| !PRIVATE.contains(&f.as_str())) {
         h = hash(f.as_bytes(), h);
-        h = hash(&std::fs::metadata(out.join(f))?.len().to_le_bytes(), h);
+        h = hash(&whole.len(f)?.to_le_bytes(), h);
         // The indexes say what is in the parts; the texts are small.
         if f.ends_with(".idx") || (f.ends_with(".txt") && !f.contains("/dialogue/")) {
-            h = hash(&std::fs::read(out.join(f))?, h);
+            h = hash(&whole.read(f)?, h);
         }
     }
     Ok(format!("{h:016x}"))
@@ -48,11 +100,12 @@ pub fn cook_id(out: &Path) -> io::Result<String> {
 
 /// Copies the plain cook's texts, which the tools read straight from the folder they write, into `work`.
 pub fn seed(base: &Path, work: &Path) -> io::Result<usize> {
-    let texts: Vec<String> = files(base).into_iter().filter(|f| [".txt", ".jsonl", ".json"].iter().any(|e| f.ends_with(e)) && !PRIVATE.contains(&f.as_str())).collect();
+    let whole = Whole::of(base);
+    let texts: Vec<String> = whole.files().into_iter().filter(|f| [".txt", ".jsonl", ".json"].iter().any(|e| f.ends_with(e)) && !PRIVATE.contains(&f.as_str())).collect();
     for f in &texts {
         let to = work.join(f);
         std::fs::create_dir_all(to.parent().unwrap_or(work))?;
-        std::fs::copy(base.join(f), to)?;
+        std::fs::write(to, whole.read(f)?)?;
     }
     Ok(texts.len())
 }
@@ -89,13 +142,14 @@ const PAIRS: [[&str; 2]; 2] = [["nav/nvf.idx", "nvf.bin"], ["voice/voices.idx", 
 /// out what is the same), unless nothing is in them.
 pub fn differing(work: &Path, base: &Path) -> Vec<String> {
     let all = files(work);
+    let base = Whole::of(base);
     let filled: HashSet<&str> = all.iter().filter(|f| !f.ends_with(".idx")).filter_map(|f| pack_of(f)).collect();
     let mut keep: Vec<String> = all
         .iter()
         .filter(|f| !PRIVATE.contains(&f.as_str()))
         .filter(|f| match pack_of(f) {
             Some(stem) => filled.contains(stem),
-            None => !same(&work.join(f), &base.join(f)),
+            None => !base.same(f, &work.join(f)),
         })
         .cloned()
         .collect();
@@ -112,11 +166,12 @@ pub fn differing(work: &Path, base: &Path) -> Vec<String> {
 }
 
 /// Makes `to` the layer: `keep` moved there from `work`, what else it held gone, `layer.txt` last. A file that is
-/// there already as it should be is left alone, so that a copy to the card passes it over. Its size in bytes.
+/// there already as it should be is left alone, so that a copy to the card passes it over. Its single files go
+/// into its pack. Its size in bytes.
 pub fn write(work: &Path, to: &Path, keep: &[String], base_id: &str, texts: &[(&str, String)]) -> io::Result<u64> {
     let _ = std::fs::remove_file(to.join("layer.txt"));
     let wanted: HashSet<String> = keep.iter().map(String::as_str).chain(texts.iter().map(|t| t.0)).map(str::to_lowercase).collect();
-    for f in files(to).iter().filter(|f| !wanted.contains(&f.to_lowercase())) {
+    for f in files(to).iter().filter(|f| !f.starts_with("data/") && !wanted.contains(&f.to_lowercase())) {
         std::fs::remove_file(to.join(f))?;
     }
     let (mut size, mut id) = (0, HASH);
@@ -141,6 +196,7 @@ pub fn write(work: &Path, to: &Path, keep: &[String], base_id: &str, texts: &[(&
         }
         id = hash(t.as_bytes(), id);
     }
+    datapack::write_anew(to)?;
     empty_folders(to);
     std::fs::write(to.join("layer.txt"), format!("NVL1\nbase {base_id}\nid {id:016x}\n"))?;
     Ok(size)
@@ -188,7 +244,22 @@ mod tests {
         assert_eq!(keep, ["actors/b.txt", "nav/nvf.bin", "nav/nvf.idx", "textures/textures.000", "textures/textures.idx"]);
         put("layer/old/gone.txt", "");
         write(&work, &to, &keep, &id, &[("profile.txt", "name Mods\n".into())]).unwrap();
-        assert_eq!(files(&to), ["actors/b.txt", "layer.txt", "nav/nvf.bin", "nav/nvf.idx", "profile.txt", "textures/textures.000", "textures/textures.idx"]);
+        assert_eq!(files(&to), ["data/data.000", "data/data.idx", "layer.txt", "profile.txt", "textures/textures.000", "textures/textures.idx"]);
+        let whole = Whole::of(&to);
+        assert_eq!(whole.files(), ["actors/b.txt", "layer.txt", "nav/nvf.bin", "nav/nvf.idx", "profile.txt", "textures/textures.000", "textures/textures.idx"]);
+        assert_eq!((whole.read("actors/b.txt").unwrap(), whole.read("nav/nvf.bin").unwrap()), (b"TWO".to_vec(), b"2".to_vec()));
+        // The plain cook in its pack is the same cook, and the same differs from it.
+        datapack::write(&base, &base, true).unwrap().unwrap();
+        assert!(!base.join("a.txt").exists());
+        assert_eq!(cook_id(&base).unwrap(), id);
+        put("work/actors/b.txt", "two");
+        put("work/a.txt", "ONE");
+        assert_eq!(differing(&work, &base), ["a.txt"]);
+        assert_eq!(seed(&base, &d.join("seeded")).unwrap(), 2);
+        assert_eq!(std::fs::read_to_string(d.join("seeded/actors/b.txt")).unwrap(), "two");
+        // Another set of mods: nothing of the last one stays.
+        write(&work, &to, &["a.txt".into()], &id, &[]).unwrap();
+        assert_eq!(Whole::of(&to).files(), ["a.txt", "layer.txt"]);
         assert!(std::fs::read_to_string(to.join("layer.txt")).unwrap().starts_with(&format!("NVL1\nbase {id}\n")) && !to.join("old").exists());
         put("base/a.txt", "another");
         assert_ne!(cook_id(&base).unwrap(), id);

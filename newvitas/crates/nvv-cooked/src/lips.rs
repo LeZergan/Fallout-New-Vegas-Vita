@@ -227,7 +227,7 @@ impl LipPack {
             parts.resize_with(part + 1, || None);
         }
         if parts[part].is_none() {
-            parts[part] = crate::files::open(self.dir.join(format!("lips.{:03}", self.first + part))).ok();
+            parts[part] = crate::files::open_beside(self.dir.join(format!("lips.{:03}", self.first + part))).ok();
         }
         let file = parts[part].as_mut()?;
         let mut bytes = vec![0u8; len];

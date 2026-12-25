@@ -504,7 +504,7 @@ fn scan(data: &[u8], comps: &mut [Comp], q: &[[f32; 64]; 4], dc: &[Option<Huff>;
 /// The film file: `NVJ1`, then width, height, frames a second times 1000 and the number of
 /// pictures (each a u32 little endian), then per picture its offset and length, then the JPEGs.
 pub struct Film {
-    file: std::fs::File,
+    file: nvv_cooked::files::Cooked,
     pub w: usize,
     pub h: usize,
     pub fps: f32,

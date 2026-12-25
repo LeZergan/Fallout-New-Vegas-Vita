@@ -180,53 +180,57 @@ impl Objects {
 
     /// Reads the file; lines it cannot read are skipped.
     pub fn read(text: &str) -> Objects {
+        Objects::of(crate::table::lines(text))
+    }
+
+    pub fn of(lines: crate::table::Lines) -> Objects {
         let mut out = Objects::default();
         let mut by_key: HashMap<String, usize> = HashMap::new();
-        for line in text.lines() {
-            let f: Vec<&str> = line.split(' ').collect();
-            let n = |k: usize| f.get(k).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
-            let hex = |k: usize| f.get(k).and_then(|v| u32::from_str_radix(v, 16).ok());
-            match f.first().copied() {
-                Some("model") if f.len() >= 10 => {
+        for l in lines {
+            let n = |k: usize| l.f32(k).filter(|v| v.is_finite());
+            let hex = |k: usize| l.hex(k);
+            let word = |k: usize| l.str(k).into_owned();
+            match &*l.str(0) {
+                "model" if l.len() >= 10 => {
                     let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(g)) = (n(4), n(5), n(6), n(7), n(8), n(9)) else { continue };
-                    by_key.insert(f[1].to_string(), out.models.len());
-                    out.models.push(ObjModel { key: f[1].to_string(), skeleton: f[2].to_string(), model: f[3].to_string(), min: [a, b, c], max: [d, e, g], ..Default::default() });
+                    by_key.insert(word(1), out.models.len());
+                    out.models.push(ObjModel { key: word(1), skeleton: word(2), model: word(3), min: [a, b, c], max: [d, e, g], ..Default::default() });
                 }
-                Some("seq") if f.len() >= 8 => {
-                    let (Some(&m), Some(length)) = (by_key.get(f[1]), n(4)) else { continue };
-                    let moves = if f[6] == "-" { Vec::new() } else { f[6].split(',').filter_map(|b| b.parse().ok()).collect() };
-                    let sounds = if f[7] == "-" {
+                "seq" if l.len() >= 8 => {
+                    let (Some(&m), Some(length)) = (by_key.get(&*l.str(1)), n(4)) else { continue };
+                    let moves = if l.is(6, "-") { Vec::new() } else { l.str(6).split(',').filter_map(|b| b.parse().ok()).collect() };
+                    let sounds = if l.is(7, "-") {
                         Vec::new()
                     } else {
-                        f[7].split(',').filter_map(|s| {
+                        l.str(7).split(',').filter_map(|s| {
                             let (t, id) = s.split_once(':')?;
                             Some((t.parse().ok()?, u32::from_str_radix(id, 16).ok()?))
                         }).collect()
                     };
-                    out.models[m].seqs.push(Seq { name: f[2].replace('_', " "), clip: (f[3] != "-").then(|| f[3].to_string()), length, clamp: f[5] == "c", moves, sounds });
+                    out.models[m].seqs.push(Seq { name: l.str(2).replace('_', " "), clip: l.some(3).map(|c| c.into_owned()), length, clamp: l.is(5, "c"), moves, sounds });
                 }
-                Some("coll") if f.len() >= 12 => {
-                    let (Some(&m), Some(b)) = (by_key.get(f[1]), f[2].parse::<u16>().ok()) else { continue };
-                    let v: Vec<f32> = f[3..].iter().filter_map(|x| x.parse().ok()).collect();
+                "coll" if l.len() >= 12 => {
+                    let (Some(&m), Some(b)) = (by_key.get(&*l.str(1)), l.int::<u16>(2)) else { continue };
+                    let v: Vec<f32> = (3..l.len()).filter_map(|k| l.f32(k)).collect();
                     let tris = v.chunks_exact(9).map(|c| [[c[0], c[1], c[2]], [c[3], c[4], c[5]], [c[6], c[7], c[8]]]).collect();
                     out.models[m].colls.push((b, tris));
                 }
-                Some("obj") if f.len() >= 17 => {
-                    let (Some(form_id), Some(base), Some(&model), Some(kind)) = (hex(1), hex(2), by_key.get(f[11]), Kind::from(f[12])) else { continue };
+                "obj" if l.len() >= 17 => {
+                    let (Some(form_id), Some(base), Some(&model), Some(kind)) = (hex(1), hex(2), by_key.get(&*l.str(11)), Kind::from(&l.str(12))) else { continue };
                     let (Some(x), Some(y), Some(z), Some(rx), Some(ry), Some(rz), Some(scale)) = (n(4), n(5), n(6), n(7), n(8), n(9), n(10)) else { continue };
                     out.objs.push(Obj {
                         form_id,
                         base,
-                        place: f[3].to_string(),
+                        place: word(3),
                         pos: [x, y, z],
                         rot: [rx, ry, rz],
                         scale,
                         model,
                         kind,
-                        flags: f[13].parse().unwrap_or(0),
+                        flags: l.int(13).unwrap_or(0),
                         open_sound: hex(14).unwrap_or(0),
                         close_sound: hex(15).unwrap_or(0),
-                        name: if f[16] == "-" { String::new() } else { f[16..].join(" ").replace('_', " ") },
+                        name: if l.is(16, "-") { String::new() } else { l.rest(16).replace('_', " ") },
                     });
                 }
                 _ => {}
@@ -237,7 +241,7 @@ impl Objects {
 
     /// Reads `actors/objects.txt` under the cooked folder `dir` (empty without it).
     pub fn load(dir: &std::path::Path) -> Objects {
-        crate::files::read_to_string(dir.join(crate::actors::ACTOR_DIR).join("objects.txt")).map(|t| Objects::read(&t)).unwrap_or_default()
+        crate::files::lines(dir.join(crate::actors::ACTOR_DIR).join("objects.txt")).map(|t| Objects::of(t.lines())).unwrap_or_default()
     }
 
     /// The references listed (left out of the cells' bake and collision).

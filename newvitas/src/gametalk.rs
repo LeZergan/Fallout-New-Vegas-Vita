@@ -104,7 +104,7 @@ pub struct Voices {
     own: Option<&'static nvv_cooked::voice_times::Prepared>,
     /// The index kept open, and which parts are on the card: opening and looking for files
     /// on the card at each new line held the frame 34-53 ms (device log 2026-11-30).
-    idx: Mutex<Option<std::fs::File>>,
+    idx: Mutex<Option<nvv_cooked::files::Cooked>>,
     parts_here: Mutex<HashMap<u16, bool>>,
     /// The folders of loose voice files there are; None: ask the card for each file. A line
     /// without a voice asked the card for up to four files that no pack has, on the frame:

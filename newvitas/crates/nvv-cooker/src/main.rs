@@ -198,7 +198,7 @@ fn parse_steps(text: &str) -> Result<Vec<Step>, String> {
 }
 
 /// The options that take a value.
-const VALUED: [&str; 11] = ["--steps", "--game", "--out", "--from", "--only", "--profile", "--mods", "--mods-folder", "--code-page", "--jobs", "--card"];
+const VALUED: [&str; 12] = ["--pack-to", "--steps", "--game", "--out", "--from", "--only", "--profile", "--mods", "--mods-folder", "--code-page", "--jobs", "--card"];
 
 /// What was dropped on the cooker's icon or named without an option.
 fn dropped(args: &[String]) -> Vec<PathBuf> {
@@ -233,8 +233,11 @@ fn main() {
         println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
         return;
     }
-    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look"].contains(&a.as_str())) {
+    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look", "--pack"].contains(&a.as_str())) {
         fail(&format!("{a}: no such option (nvv-cooker --help shows them)"));
+    }
+    if has("--pack") {
+        return pack(opt("--out").as_deref().map(Path::new).unwrap_or_else(|| fail("--pack: which folder? (--out <cooked folder>)")), opt("--pack-to").as_deref().map(Path::new));
     }
     if has("--ui") {
         report::turn_on();
@@ -549,7 +552,7 @@ fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> bool {
         None => format!("{card}\\data\\newvitas\\cooked"),
     };
     println!("\nCopying {} to the Vita: {dest} (only what changed) ...", if profile.is_some() { "the mods" } else { "the game" });
-    let last = ["layer.txt", "cook-id.txt"];
+    let last = ["data/data.idx", "layer.txt", "cook-id.txt"];
     for f in last {
         let (from, to) = (std::fs::read(out.join(f)).ok(), Path::new(&dest).join(f));
         if from.is_none() || std::fs::read(&to).ok() != from {
@@ -563,7 +566,7 @@ fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> bool {
         copy.arg("/PURGE");
     }
     copy.arg("/XD").arg(out.join("_work")).arg(actors.join("models")).arg(actors.join("anims")).arg(actors.join("parts"));
-    copy.args(["/XF", "*.bak*", "*.zip", "cook-log.txt"]).args(last);
+    copy.args(["/XF", "*.bak*", "*.zip", "*.new", "cook-log.txt", "cook-manifest.txt", "data.idx"]).args(&last[1..]);
     match copied(&mut copy, out, Path::new(&dest)).map(|s| s.code().unwrap_or(16)) {
         // robocopy: 0 to 7 are success (what it copied, skipped or found extra).
         Ok(code) if code < 8 => {
@@ -573,6 +576,7 @@ fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> bool {
                     return false;
                 }
             }
+            tidy_card(out, Path::new(&dest));
             println!("Copied to the Vita ({dest}).");
             true
         }
@@ -585,6 +589,47 @@ fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> bool {
             false
         }
     }
+}
+
+/// Takes away the single files an earlier copy put on the card that lie in the pack now. Others there are left.
+fn tidy_card(out: &Path, dest: &Path) {
+    let Some(pack) = nvv_cooked::datapack::DataPack::open(out) else { return };
+    let names: Vec<String> = pack.files().iter().map(|(n, _)| n.to_string()).collect();
+    let gone = names.iter().filter(|n| std::fs::remove_file(dest.join(n)).is_ok()).count();
+    if gone > 0 {
+        nvv_cooked::datapack::empty_folders(dest, &names);
+        println!("{gone} single files of an earlier copy are in the pack now and were removed from the card.");
+    }
+}
+
+/// `--pack`: puts the single files of a cook made before into its pack; with `--pack-to` into a new folder, the
+/// cook left as it is and its big files shared with the new one (hard links) where the disk allows.
+fn pack(out: &Path, to: Option<&Path>) {
+    let Some(to) = to else {
+        return kitchen::together(out).unwrap_or_else(|e| fail(&e));
+    };
+    let done = || -> std::io::Result<()> {
+        if to.exists() && std::fs::read_dir(to)?.next().is_some() {
+            return Err(std::io::Error::other(format!("{} is not empty", to.display())));
+        }
+        let start = Instant::now();
+        std::fs::create_dir_all(to)?;
+        let Some(m) = nvv_cooked::datapack::write(out, to, false)? else {
+            return Err(std::io::Error::other("there is no cook with single files"));
+        };
+        for f in layer::files(out).iter().filter(|f| !nvv_cooked::datapack::takes(f) && !f.starts_with("data/") && !["actors/models/", "actors/anims/", "actors/parts/", "cook-log"].iter().any(|d| f.starts_with(d)) && !f.contains(".bak") && !f.ends_with(".new")) {
+            let at = to.join(f);
+            std::fs::create_dir_all(at.parent().unwrap_or(to))?;
+            // The small ones are written over by later cooks: copies.
+            let big = std::fs::metadata(out.join(f))?.len() > 1 << 20;
+            if !big || std::fs::hard_link(out.join(f), &at).is_err() {
+                std::fs::copy(out.join(f), &at)?;
+            }
+        }
+        println!("{} files put into {} ({:.0} MiB, {} big lists as tables, {} kept once for several names), in {}: {}", m.files, m.parts + 1, m.bytes as f64 / f64::from(1 << 20), m.tables, m.twins, duration(start.elapsed().as_secs_f32()), to.display());
+        Ok(())
+    };
+    done().unwrap_or_else(|e| fail(&e.to_string()));
 }
 
 /// Runs `copy`, telling the window how far it is.

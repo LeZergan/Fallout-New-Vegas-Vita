@@ -118,29 +118,28 @@ impl Loot {
 
     /// Adds the containers of `actors/containers.txt` (`<REF> <W|I><cell> x y z name`, then
     /// `items <kind> <count>...`).
-    pub fn add_containers(&mut self, text: &str) {
+    pub fn add_containers(&mut self, lines: nvv_cooked::table::Lines) {
         let mut last: Option<u32> = None;
-        for l in text.lines() {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            if f.first() == Some(&"lock") {
-                if let (Some(c), Some(l)) = (self.containers.last_mut(), f.get(1).and_then(|x| x.parse().ok())) {
+        for l in lines {
+            if l.is(0, "lock") {
+                if let (Some(c), Some(l)) = (self.containers.last_mut(), l.int(1)) {
                     c.lock = Some(l);
                 }
                 continue;
             }
-            if f.first() == Some(&"items") {
+            if l.is(0, "items") {
                 if let Some(id) = last.take() {
-                    let items = f[1..].chunks(2).filter_map(|c| Some((c.first()?.to_string(), c.get(1)?.parse().ok()?))).collect();
+                    let items = (1..l.len()).step_by(2).filter_map(|k| Some((l.str(k).into_owned(), l.int(k + 1)?))).collect();
                     self.bodies.insert(id, items);
                 }
                 continue;
             }
-            if f.len() < 6 {
+            if l.len() < 6 {
                 continue;
             }
-            let (Some(id), Some(place)) = (u32::from_str_radix(f[0], 16).ok(), place_of(f[1])) else { continue };
-            let n = |i: usize| f[i].parse::<f32>().unwrap_or(0.0);
-            self.containers.push(Container { id, place, pos: Vec3::new(n(2), n(3), n(4)), name: f[5..].join(" ").replace('_', " "), lock: None });
+            let (Some(id), Some(place)) = (l.hex(0), l.place(1)) else { continue };
+            let n = |i: usize| l.f32(i).unwrap_or(0.0);
+            self.containers.push(Container { id, place, pos: Vec3::new(n(2), n(3), n(4)), name: l.rest(5).replace('_', " "), lock: None });
             last = Some(id);
         }
     }
@@ -175,7 +174,7 @@ impl Loot {
     /// Reads `actors/loot.txt` under the cooked folder (an empty table without it).
     pub fn load(dir: &Path) -> Loot {
         let mut l = Loot::parse(&nvv_cooked::files::read_to_string(dir.join("actors").join("loot.txt")).unwrap_or_default());
-        l.add_containers(&nvv_cooked::files::read_to_string(dir.join("actors").join("containers.txt")).unwrap_or_default());
+        l.add_containers(nvv_cooked::files::lines(dir.join("actors").join("containers.txt")).unwrap_or_default().lines());
         l
     }
 
@@ -245,7 +244,7 @@ mod tests {
     #[test]
     fn containers_in_reach_and_searched_once() {
         let mut l = Loot::parse("");
-        l.add_containers("00081DC8 I00081D1F 3421 -70 0 Metal_Box\nitems caps 9\n000822FB I00081D1F 3008 1088 1 Filing_Cabinets\nitems ammo:20ga 3\n");
+        l.add_containers(nvv_cooked::table::lines("00081DC8 I00081D1F 3421 -70 0 Metal_Box\nitems caps 9\n000822FB I00081D1F 3008 1088 1 Filing_Cabinets\nitems ammo:20ga 3\n"));
         assert_eq!(l.containers.len(), 2);
         assert_eq!(l.containers[0].name, "Metal Box");
         let place = Place::Interior(0x0008_1D1F);

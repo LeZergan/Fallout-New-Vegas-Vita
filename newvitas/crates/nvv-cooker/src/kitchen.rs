@@ -136,6 +136,8 @@ impl Kitchen {
                 println!("Warning: {:.1} GiB are free there, and about {:.0} may be needed.", free as f64 / (1u64 << 30) as f64, ROOM_NEEDED as f64 / (1u64 << 30) as f64);
             }
             let _ = std::fs::remove_file(&id);
+            // The tools read and write single files.
+            nvv_cooked::datapack::unpack(out).map_err(said(out))?;
             let cook = Cook { k: self, out, plugins, under: None, log: log(out) };
             cook.run(&steps, state, Some(&done_dir)).map_err(|e| format!("{e}\nRun the cooker again to go on from there (what is done is kept)."))?;
             // The logic copies are work files: dropped once every step is done.
@@ -150,6 +152,7 @@ impl Kitchen {
         if !id.is_file() {
             std::fs::write(&id, format!("{}\n", layer::cook_id(out).map_err(said(out))?)).map_err(said(&id))?;
         }
+        together(out)?;
         Ok(true)
     }
 
@@ -241,6 +244,15 @@ impl Kitchen {
     }
 }
 
+/// Puts the cook's single files into its pack, those that are not in it yet.
+pub fn together(out: &Path) -> Result<(), String> {
+    let t = Instant::now();
+    if let Some(m) = nvv_cooked::datapack::write(out, out, true).map_err(said(out))? {
+        println!("{} files put into {} ({:.0} MiB; {} big lists ready to use), in {}.", m.files, m.parts + 1, m.bytes as f64 / f64::from(1 << 20), m.tables, duration(t.elapsed().as_secs_f32()));
+    }
+    Ok(())
+}
+
 /// The steps in the order they are begun.
 fn first(steps: &[Step]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..steps.len()).collect();
@@ -251,7 +263,7 @@ fn first(steps: &[Step]) -> Vec<usize> {
 /// Removes what a cook wrote into `out`, and nothing else there.
 fn clear(out: &Path) {
     let made = [
-        "_work/done", "_work/lists", "_work/logic", "actors", "collision", "combat", "dialogue", "distant", "exterior", "interiors", "lips", "map", "music", "nav", "packs", "radio", "sky", "sound",
+        "_work/done", "_work/lists", "_work/logic", "actors", "collision", "combat", "data", "dialogue", "distant", "exterior", "interiors", "lips", "map", "music", "nav", "packs", "radio", "sky", "sound",
         "textures", "ui", "voice", "water", "weapon", "world",
     ];
     for d in made {

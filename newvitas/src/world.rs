@@ -1658,7 +1658,7 @@ pub fn load() -> Option<World> {
         Some(rx)
     };
     let talkers_ahead = ahead(|| nvv_game::dialogue::scan(Path::new(config::cooked_dir())));
-    let ambient_ahead = ahead(|| nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("sound").join("ambient.txt")).map(|t| nvv_game::ambient::Ambient::read(&t)).unwrap_or_default());
+    let ambient_ahead = ahead(|| nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("sound").join("ambient.txt")).map(|t| nvv_game::ambient::Ambient::of(t.lines())).unwrap_or_default());
     let ragdolls_ahead = ahead(preload_ragdolls);
     let gore_ahead = ahead(|| nvv_game::gore::GoreData::load(Path::new(config::cooked_dir())));
     let objects_ahead = ahead(|| crate::gameobjects::ObjectDriver::load(Path::new(config::cooked_dir())));
@@ -2219,21 +2219,21 @@ pub fn load() -> Option<World> {
         dev_combo_was: false,
         dev_god: false,
         dev_later: Vec::new(),
-        outdoor_lamps: nvv_render::lamps::read_outdoor(&nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("world").join("lights.txt")).unwrap_or_default()),
+        outdoor_lamps: nvv_render::lamps::read_outdoor(nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("world").join("lights.txt")).unwrap_or_default().lines()),
         outdoor_lamps_in: 0.0,
-        switched_lamps: nvv_render::lamps::read_outdoor(&nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("interiors").join("switched.txt")).unwrap_or_default()),
+        switched_lamps: nvv_render::lamps::read_outdoor(nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("interiors").join("switched.txt")).unwrap_or_default().lines()),
         fades_in: Vec::new(),
         fading: false,
         unseen_walls: {
-            let w = nvv_game::unseen::Walls::read(&nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("world").join("walls.txt")).unwrap_or_default());
+            let w = nvv_game::unseen::Walls::of(nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("world").join("walls.txt")).unwrap_or_default().lines());
             crate::info!("Invisible walls: {}", w.len());
             w
         },
         lamps: {
             let mut m: HashMap<u32, Vec<(Vec3, f32, f32)>> = HashMap::new();
-            for l in nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("interiors").join("lights.txt")).unwrap_or_default().lines() {
-                let f: Vec<f32> = l.split(' ').skip(1).filter_map(|v| v.parse().ok()).collect();
-                let Some(cell) = l.split(' ').next().and_then(|c| u32::from_str_radix(c, 16).ok()) else { continue };
+            for l in nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("interiors").join("lights.txt")).unwrap_or_default().lines() {
+                let f: Vec<f32> = (1..l.len()).filter_map(|k| l.f32(k)).collect();
+                let Some(cell) = l.hex(0) else { continue };
                 if f.len() >= 5 {
                     m.entry(cell).or_default().push((Vec3::new(f[0], f[1], f[2]), f[3], f[4]));
                 }
@@ -2293,13 +2293,10 @@ pub fn load() -> Option<World> {
         blocked_at: -100.0,
         wait: None,
         wait_asked: false,
-        seat_beds: nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("actors").join("furniture.txt"))
+        seat_beds: nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("actors").join("furniture.txt"))
             .unwrap_or_default()
             .lines()
-            .filter_map(|l| {
-                let f: Vec<&str> = l.split_whitespace().collect();
-                (f.len() >= 9 && f[7] == "b").then(|| u32::from_str_radix(f[0], 16).ok()).flatten()
-            })
+            .filter_map(|l| (l.len() >= 9 && l.is(7, "b")).then(|| l.hex(0)).flatten())
             .collect(),
         sleep_fade: 0.0,
         // Read on a worker (1.1 s on the Vita, 2026-11-29): boot does not wait for it.
@@ -2546,24 +2543,7 @@ pub fn load() -> Option<World> {
         corpse: None,
         chest: None,
         terminals: {
-            let t: Vec<(u32, Place, Vec3, String)> = nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("actors").join("terminals.txt"))
-                .unwrap_or_default()
-                .lines()
-                .filter_map(|l| {
-                    let f: Vec<&str> = l.split_whitespace().collect();
-                    if f.len() < 6 {
-                        return None;
-                    }
-                    let id = u32::from_str_radix(f[0], 16).ok()?;
-                    let place = match f[1].split_at(1) {
-                        ("W", h) => Place::Exterior(u32::from_str_radix(h, 16).ok()?),
-                        ("I", h) => Place::Interior(u32::from_str_radix(h, 16).ok()?),
-                        _ => return None,
-                    };
-                    let pos = Vec3::new(f[2].parse().ok()?, f[3].parse().ok()?, f[4].parse().ok()?);
-                    Some((id, place, pos, f[5..].join(" ").replace('_', " ")))
-                })
-                .collect();
+            let t = read_placed_list("terminals.txt");
             crate::info!("Terminals: {} cooked", t.len());
             t
         },
@@ -2577,22 +2557,14 @@ pub fn load() -> Option<World> {
         },
         activator: None,
         seats: {
-            let s: Vec<(u32, Place, Vec3, f32, u8, String)> = nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("actors").join("furniture.txt"))
+            let s: Vec<(u32, Place, Vec3, f32, u8, String)> = nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("actors").join("furniture.txt"))
                 .unwrap_or_default()
                 .lines()
                 .filter_map(|l| {
-                    let f: Vec<&str> = l.split_whitespace().collect();
-                    if f.len() < 9 || (f[7] != "s" && f[7] != "b") {
+                    if l.len() < 9 || !(l.is(7, "s") || l.is(7, "b")) {
                         return None;
                     }
-                    let id = u32::from_str_radix(f[0], 16).ok()?;
-                    let place = match f[1].split_at(1) {
-                        ("W", h) => Place::Exterior(u32::from_str_radix(h, 16).ok()?),
-                        ("I", h) => Place::Interior(u32::from_str_radix(h, 16).ok()?),
-                        _ => return None,
-                    };
-                    let pos = Vec3::new(f[2].parse().ok()?, f[3].parse().ok()?, f[4].parse().ok()?);
-                    Some((id, place, pos, f[5].parse().ok()?, f[6].parse().ok()?, f[8..].join(" ").replace('_', " ")))
+                    Some((l.hex(0)?, l.place(1)?, Vec3::new(l.f32(2)?, l.f32(3)?, l.f32(4)?), l.f32(5)?, l.int(6)?, l.rest(8).replace('_', " ")))
                 })
                 .collect();
             crate::info!("Seats: {} entry points cooked", s.len());
@@ -2614,22 +2586,15 @@ pub fn load() -> Option<World> {
         door_ahead: Default::default(),
         triggers_here: None,
         triggers: {
-            let t: Vec<(u32, Place, Vec3, f32, Vec3)> = nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("actors").join("triggers.txt"))
+            let t: Vec<(u32, Place, Vec3, f32, Vec3)> = nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("actors").join("triggers.txt"))
                 .unwrap_or_default()
                 .lines()
                 .filter_map(|l| {
-                    let f: Vec<&str> = l.split_whitespace().collect();
-                    if f.len() < 9 {
+                    if l.len() < 9 {
                         return None;
                     }
-                    let id = u32::from_str_radix(f[0], 16).ok()?;
-                    let place = match f[1].split_at(1) {
-                        ("W", h) => Place::Exterior(u32::from_str_radix(h, 16).ok()?),
-                        ("I", h) => Place::Interior(u32::from_str_radix(h, 16).ok()?),
-                        _ => return None,
-                    };
-                    let n = |k: usize| f[k].parse::<f32>().ok();
-                    Some((id, place, Vec3::new(n(2)?, n(3)?, n(4)?), n(5)?, Vec3::new(n(6)?, n(7)?, n(8)?)))
+                    let n = |k: usize| l.f32(k);
+                    Some((l.hex(0)?, l.place(1)?, Vec3::new(n(2)?, n(3)?, n(4)?), n(5)?, Vec3::new(n(6)?, n(7)?, n(8)?)))
                 })
                 .collect();
             crate::info!("Trigger volumes: {} cooked", t.len());
@@ -22704,23 +22669,11 @@ fn loading_screen(r: &mut Renderer, ui: Option<&mut nvv_render::ui::Ui>, art: &M
 /// A cooked list of placed references (`actors/<file>`: `<REF> <W|I><space> <x> <y> <z>
 /// <name>` a line, as `nvv-actors --loot` writes the terminals and activators).
 fn read_placed_list(file: &str) -> Vec<(u32, Place, Vec3, String)> {
-    nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("actors").join(file))
+    nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("actors").join(file))
         .unwrap_or_default()
         .lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            if f.len() < 6 {
-                return None;
-            }
-            let id = u32::from_str_radix(f[0], 16).ok()?;
-            let place = match f[1].split_at(1) {
-                ("W", h) => Place::Exterior(u32::from_str_radix(h, 16).ok()?),
-                ("I", h) => Place::Interior(u32::from_str_radix(h, 16).ok()?),
-                _ => return None,
-            };
-            let pos = Vec3::new(f[2].parse().ok()?, f[3].parse().ok()?, f[4].parse().ok()?);
-            Some((id, place, pos, f[5..].join(" ").replace('_', " ")))
-        })
+        .filter(|l| l.len() >= 6)
+        .filter_map(|l| Some((l.hex(0)?, l.place(1)?, Vec3::new(l.f32(2)?, l.f32(3)?, l.f32(4)?), l.rest(5).replace('_', " "))))
         .collect()
 }
 
@@ -23410,25 +23363,24 @@ type CorpsePose = (Vec3, [f32; 3], f32, Vec<([f32; 3], [f32; 3], String)>);
 /// Reads `actors/poses.txt` (`nvv-actors`): `pose <REF> x y z ax ay az scale`, then a
 /// `body x y z ax ay az <node name>` line a body.
 fn read_corpse_poses() -> HashMap<u32, CorpsePose> {
-    let text = nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("actors").join("poses.txt")).unwrap_or_default();
+    let list = nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("actors").join("poses.txt")).unwrap_or_default();
     let mut out: HashMap<u32, CorpsePose> = HashMap::new();
     let mut cur: Option<u32> = None;
-    for l in text.lines() {
-        let f: Vec<&str> = l.splitn(8, ' ').collect();
-        let n = |k: usize| f.get(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
-        match f.first().copied() {
-            Some("pose") if f.len() >= 8 => {
-                let Ok(r) = u32::from_str_radix(f[1], 16) else { continue };
-                let rest: Vec<f32> = l.split_whitespace().skip(2).filter_map(|v| v.parse().ok()).collect();
+    for l in list.lines() {
+        let n = |k: usize| l.f32(k).unwrap_or(0.0);
+        match &*l.str(0) {
+            "pose" if l.len() >= 8 => {
+                let Some(r) = l.hex(1) else { continue };
+                let rest: Vec<f32> = (2..l.len()).filter_map(|k| l.f32(k)).collect();
                 if rest.len() < 7 {
                     continue;
                 }
                 out.insert(r, (Vec3::new(rest[0], rest[1], rest[2]), [rest[3], rest[4], rest[5]], rest[6], Vec::new()));
                 cur = Some(r);
             }
-            Some("body") if f.len() >= 8 => {
+            "body" if l.len() >= 8 => {
                 if let Some(p) = cur.and_then(|r| out.get_mut(&r)) {
-                    p.3.push(([n(1), n(2), n(3)], [n(4), n(5), n(6)], f[7].to_string()));
+                    p.3.push(([n(1), n(2), n(3)], [n(4), n(5), n(6)], l.rest(7)));
                 }
             }
             _ => {}

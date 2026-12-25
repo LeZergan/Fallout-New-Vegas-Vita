@@ -149,7 +149,7 @@ struct Progress {
 }
 
 impl Progress {
-    fn new(mut file: std::fs::File, size: u64) -> Progress {
+    fn new(mut file: nvv_cooked::files::Cooked, size: u64) -> Progress {
         let (tx, pieces) = std::sync::mpsc::sync_channel(AHEAD_PIECES);
         let spawned = std::thread::Builder::new().name("nv_gamesnap_read".into()).stack_size(64 * 1024).spawn(move || {
             crate::cpu::background();

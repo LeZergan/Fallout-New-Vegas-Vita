@@ -19,6 +19,9 @@
 //! scripts' Enable and Disable show and hide it; never taken, held or pushed), `-` for
 //! none, and the name (spaces as `_`).
 
+use crate::table::Line;
+use std::borrow::Cow;
+
 /// The base types picked up into the inventory by Activate.
 pub const ITEM_SIGS: [[u8; 4]; 12] = [*b"ALCH", *b"AMMO", *b"ARMO", *b"BOOK", *b"CCRD", *b"CHIP", *b"CMNY", *b"IMOD", *b"KEYM", *b"MISC", *b"NOTE", *b"WEAP"];
 
@@ -154,9 +157,12 @@ impl ItemLook {
     }
 
     pub fn parse(l: &str) -> Option<ItemLook> {
-        let f: Vec<&str> = l.splitn(9, ' ').collect();
-        let n = |k: usize| f.get(k)?.parse::<f32>().ok().filter(|v| v.is_finite());
-        Some(ItemLook { base: u32::from_str_radix(f.first()?, 16).ok()?, model: f.get(8).filter(|m| !m.is_empty())?.to_string(), mass: n(1)?, centre: [n(2)?, n(3)?, n(4)?], half: [n(5)?, n(6)?, n(7)?] })
+        ItemLook::of(&crate::table::line(l))
+    }
+
+    pub fn of(l: &Line) -> Option<ItemLook> {
+        let n = |k: usize| l.f32(k).filter(|v| v.is_finite());
+        Some(ItemLook { base: l.hex(0)?, model: Some(l.rest(8)).filter(|m| !m.is_empty())?, mass: n(1)?, centre: [n(2)?, n(3)?, n(4)?], half: [n(5)?, n(6)?, n(7)?] })
     }
 }
 
@@ -260,28 +266,72 @@ impl Loose {
     }
 
     pub fn parse(l: &str) -> Option<Loose> {
-        let f: Vec<&str> = l.splitn(20, ' ').collect();
-        if f.len() < 20 {
+        let l = crate::table::line(l);
+        let r = Row::of(&l)?;
+        Some(Loose {
+            form_id: r.form_id,
+            base: r.base,
+            place: l.str(2).into_owned(),
+            pos: r.pos,
+            rot: r.rot,
+            scale: r.scale,
+            model: r.model.map(|m| m.into_owned()),
+            mass: r.mass,
+            centre: r.centre,
+            half: r.half,
+            item: r.item,
+            holdable: r.holdable,
+            disabled: r.disabled,
+            fixed: r.fixed,
+            name: r.name.replace('_', " "),
+        })
+    }
+}
+
+/// A line of `actors/loose.txt` as it lies in its table: nothing copied (the game reads 32,000).
+pub struct Row<'a> {
+    pub form_id: u32,
+    pub base: u32,
+    /// None for one written wrongly.
+    pub place: Option<crate::interiors::Place>,
+    pub pos: [f32; 3],
+    pub rot: [f32; 3],
+    pub scale: f32,
+    pub model: Option<Cow<'a, str>>,
+    pub mass: f32,
+    pub centre: [f32; 3],
+    pub half: [f32; 3],
+    pub item: bool,
+    pub holdable: bool,
+    pub disabled: bool,
+    pub fixed: bool,
+    /// Its spaces as `_`.
+    pub name: Cow<'a, str>,
+}
+
+impl<'a> Row<'a> {
+    pub fn of(l: &Line<'a>) -> Option<Row<'a>> {
+        if l.len() < 20 {
             return None;
         }
-        let n = |k: usize| f[k].parse::<f32>().ok().filter(|v| v.is_finite());
-        let hex = |k: usize| u32::from_str_radix(f[k], 16).ok();
-        Some(Loose {
-            form_id: hex(0)?,
-            base: hex(1)?,
-            place: f[2].to_string(),
+        let n = |k: usize| l.f32(k).filter(|v| v.is_finite());
+        let flags = l.str(18);
+        Some(Row {
+            form_id: l.hex(0)?,
+            base: l.hex(1)?,
+            place: l.place(2),
             pos: [n(3)?, n(4)?, n(5)?],
             rot: [n(6)?, n(7)?, n(8)?],
             scale: n(9)?,
-            model: (f[10] != "-").then(|| f[10].to_string()),
+            model: l.some(10),
             mass: n(11)?,
             centre: [n(12)?, n(13)?, n(14)?],
             half: [n(15)?, n(16)?, n(17)?],
-            item: f[18].contains('t'),
-            holdable: f[18].contains('h'),
-            disabled: f[18].contains('d'),
-            fixed: f[18].contains('f'),
-            name: f[19].replace('_', " "),
+            item: flags.contains('t'),
+            holdable: flags.contains('h'),
+            disabled: flags.contains('d'),
+            fixed: flags.contains('f'),
+            name: if l.len() == 20 { l.str(19) } else { Cow::Owned(l.rest(19)) },
         })
     }
 }

@@ -31,12 +31,16 @@ pub struct FaceRigs {
 impl FaceRigs {
     pub fn load(cooked: &Path) -> FaceRigs {
         let mut rigs = FaceRigs::default();
-        let Ok(text) = crate::files::read_to_string(cooked.join(crate::actors::ACTOR_DIR).join("faces.txt")) else { return rigs };
-        for line in text.lines() {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            if let [model, batch, first, count, set] = f.as_slice() {
-                let (Ok(batch), Ok(first), Ok(count)) = (batch.parse(), first.parse(), count.parse()) else { continue };
-                rigs.by_model.entry(model.to_string()).or_default().push(FacePart { batch, first, count, set: set.to_string() });
+        let Ok(list) = crate::files::lines(cooked.join(crate::actors::ACTOR_DIR).join("faces.txt")) else { return rigs };
+        for l in list.lines().filter(|l| l.len() == 5) {
+            let (Some(batch), Some(first), Some(count)) = (l.int(1), l.int(2), l.int(3)) else { continue };
+            let (model, part) = (l.str(0), FacePart { batch, first, count, set: l.str(4).into_owned() });
+            // A model's lines come together: its name is copied once.
+            match rigs.by_model.get_mut(&*model) {
+                Some(parts) => parts.push(part),
+                None => {
+                    rigs.by_model.insert(model.into_owned(), vec![part]);
+                }
             }
         }
         rigs

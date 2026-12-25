@@ -133,30 +133,24 @@ fn square(at: Vec3) -> (i32, i32) {
     ((at.x / CELL).floor() as i32, (at.y / CELL).floor() as i32)
 }
 
-fn hex(w: Option<&&str>) -> Option<u32> {
-    w.and_then(|w| u32::from_str_radix(w, 16).ok())
-}
-
 impl Ambient {
     pub fn read(text: &str) -> Ambient {
+        Ambient::of(nvv_cooked::table::lines(text))
+    }
+
+    pub fn of(lines: nvv_cooked::table::Lines) -> Ambient {
         let mut a = Ambient { rng: 0x9E37_79B9, ..Default::default() };
-        for l in text.lines() {
-            let f: Vec<&str> = l.split(' ').collect();
-            let num = |i: usize| f.get(i).and_then(|v| v.parse::<f32>().ok());
-            match f.first() {
-                Some(&"flags") => {
-                    if let (Some(s), Some(flags), Some(chance), Some(start), Some(stop)) = (hex(f.get(1)), f.get(2).and_then(|v| v.parse().ok()), num(3), num(4), num(5)) {
+        for l in lines {
+            let (num, hex) = (|i: usize| l.f32(i), |i: usize| l.hex(i));
+            match &*l.str(0) {
+                "flags" => {
+                    if let (Some(s), Some(flags), Some(chance), Some(start), Some(stop)) = (hex(1), l.int(2), num(3), num(4), num(5)) {
                         a.data.insert(s, SoundData { flags, chance, start, stop });
                     }
                 }
-                Some(&kind @ ("mark" | "once")) => {
-                    let place = match f.get(2).map(|p| p.split_at(1)) {
-                        Some(("W", id)) => u32::from_str_radix(id, 16).ok().map(Place::Exterior),
-                        Some(("I", id)) => u32::from_str_radix(id, 16).ok().map(Place::Interior),
-                        _ => None,
-                    };
-                    if let (Some(reference), Some(place), Some(x), Some(y), Some(z), Some(sound)) = (hex(f.get(1)), place, num(3), num(4), num(5), hex(f.get(6))) {
-                        let m = Marker { reference, place, pos: Vec3::new(x, y, z), sound, disabled: f.get(7) == Some(&"1") };
+                kind @ ("mark" | "once") => {
+                    if let (Some(reference), Some(place), Some(x), Some(y), Some(z), Some(sound)) = (hex(1), l.place(2), num(3), num(4), num(5), hex(6)) {
+                        let m = Marker { reference, place, pos: Vec3::new(x, y, z), sound, disabled: l.is(7, "1") };
                         if kind == "once" {
                             a.once.push((m, None));
                         } else {
@@ -164,58 +158,58 @@ impl Ambient {
                         }
                     }
                 }
-                Some(&"space") => {
-                    if let Some(s) = hex(f.get(1)) {
-                        a.spaces.insert(s, [hex(f.get(2)), hex(f.get(3)), hex(f.get(4)), hex(f.get(5))]);
+                "space" => {
+                    if let Some(s) = hex(1) {
+                        a.spaces.insert(s, [hex(2), hex(3), hex(4), hex(5)]);
                     }
                 }
-                Some(&"icell") => {
-                    if let (Some(c), Some(s)) = (hex(f.get(1)), hex(f.get(2))) {
+                "icell" => {
+                    if let (Some(c), Some(s)) = (hex(1), hex(2)) {
                         a.icells.insert(c, s);
                     }
                 }
-                Some(&"xcell") => {
-                    if let (Some(w), Some(x), Some(y), Some(s)) = (hex(f.get(1)), f.get(2).and_then(|v| v.parse().ok()), f.get(3).and_then(|v| v.parse().ok()), hex(f.get(4))) {
+                "xcell" => {
+                    if let (Some(w), Some(x), Some(y), Some(s)) = (hex(1), l.int(2), l.int(3), hex(4)) {
                         a.xcells.insert((w, x, y), s);
                     }
                 }
-                Some(&"region") => {
-                    if let (Some(r), Some(s), Some(w), Some(chance)) = (hex(f.get(1)), hex(f.get(2)), num(3), num(4)) {
+                "region" => {
+                    if let (Some(r), Some(s), Some(w), Some(chance)) = (hex(1), hex(2), num(3), num(4)) {
                         a.regions.entry(r).or_default().push((s, w as u8, chance));
                     }
                 }
-                Some(&"wwater") => {
-                    if let (Some(w), Some(s)) = (hex(f.get(1)), hex(f.get(2))) {
+                "wwater" => {
+                    if let (Some(w), Some(s)) = (hex(1), hex(2)) {
                         a.seas.insert(w, s);
                     }
                 }
-                Some(&"iwater") => {
-                    if let (Some(c), Some(s)) = (hex(f.get(1)), hex(f.get(2))) {
+                "iwater" => {
+                    if let (Some(c), Some(s)) = (hex(1), hex(2)) {
                         a.iwaters.insert(c, s);
                     }
                 }
-                Some(&"xwater") => {
-                    if let (Some(w), Some(x), Some(y), Some(s)) = (hex(f.get(1)), f.get(2).and_then(|v| v.parse().ok()), f.get(3).and_then(|v| v.parse().ok()), hex(f.get(4))) {
+                "xwater" => {
+                    if let (Some(w), Some(x), Some(y), Some(s)) = (hex(1), l.int(2), l.int(3), hex(4)) {
                         a.xwaters.insert((w, x, y), s);
                     }
                 }
-                Some(&"creature") => {
-                    if let Some(r) = hex(f.get(1)) {
-                        a.creatures.insert(r, [hex(f.get(2)), hex(f.get(3))]);
+                "creature" => {
+                    if let Some(r) = hex(1) {
+                        a.creatures.insert(r, [hex(2), hex(3)]);
                     }
                 }
-                Some(&"iregs") => {
-                    if let Some(c) = hex(f.get(1)) {
-                        a.iregs.insert(c, f[2..].iter().filter_map(|r| hex(Some(r))).collect());
+                "iregs" => {
+                    if let Some(c) = hex(1) {
+                        a.iregs.insert(c, (2..l.len()).filter_map(hex).collect());
                     }
                 }
-                Some(&"xregs") => {
-                    if let (Some(w), Some(x), Some(y)) = (hex(f.get(1)), f.get(2).and_then(|v| v.parse().ok()), f.get(3).and_then(|v| v.parse().ok())) {
-                        a.xregs.insert((w, x, y), f[4..].iter().filter_map(|r| hex(Some(r))).collect());
+                "xregs" => {
+                    if let (Some(w), Some(x), Some(y)) = (hex(1), l.int(2), l.int(3)) {
+                        a.xregs.insert((w, x, y), (4..l.len()).filter_map(hex).collect());
                     }
                 }
-                Some(&"wclass") => {
-                    if let (Some(w), Some(c)) = (hex(f.get(1)), num(2)) {
+                "wclass" => {
+                    if let (Some(w), Some(c)) = (hex(1), num(2)) {
                         a.weathers.insert(w, c as u8);
                     }
                 }

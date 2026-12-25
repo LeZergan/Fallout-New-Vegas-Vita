@@ -416,18 +416,11 @@ impl fnv_sim::furniture_facts::FurnitureFacts for Markers {
 
 /// The reference and marker of each cooked piece of furniture (`actors/furniture.txt`).
 fn read_markers(cooked: &Path) -> Vec<(u32, u8)> {
-    let text = nvv_cooked::files::read_to_string(cooked.join("actors").join("furniture.txt")).unwrap_or_default();
-    parse_markers(&text)
+    parse_markers(nvv_cooked::files::lines(cooked.join("actors").join("furniture.txt")).unwrap_or_default().lines())
 }
 
-fn parse_markers(text: &str) -> Vec<(u32, u8)> {
-    text.lines()
-        .filter_map(|l| {
-            let mut f = l.split_whitespace();
-            let r = u32::from_str_radix(f.next()?, 16).ok()?;
-            Some((r, f.nth(5)?.parse().ok()?))
-        })
-        .collect()
+fn parse_markers(lines: nvv_cooked::table::Lines) -> Vec<(u32, u8)> {
+    lines.filter_map(|l| Some((l.hex(0)?, l.int(6)?))).collect()
 }
 
 #[cfg(test)]
@@ -435,7 +428,7 @@ mod marker_tests {
     #[test]
     fn a_furniture_line_gives_its_reference_and_marker() {
         let text = "0007F69E I0007EA61 -575 -4060 8258 4.712 12 s Chair\nbad\n0007F6A0 W000DA726 1 2 3 0.5 10 s Cross\n";
-        assert_eq!(super::parse_markers(text), vec![(0x7F69E, 12), (0x7F6A0, 10)]);
+        assert_eq!(super::parse_markers(nvv_cooked::table::lines(text)), vec![(0x7F69E, 12), (0x7F6A0, 10)]);
     }
 }
 

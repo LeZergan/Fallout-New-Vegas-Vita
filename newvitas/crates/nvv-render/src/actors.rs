@@ -757,16 +757,13 @@ impl ActorSet {
     }
 
     fn load_with(dir: &Path, programs: impl FnOnce() -> Result<[(glow::Program, Uniforms); PROGRAMS], String>) -> Option<Result<ActorSet, String>> {
-        let text = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("actors.txt")).ok()?;
-        let placed = fmt::read_placed(&text);
+        let placed = fmt::placed(nvv_cooked::files::lines(dir.join(fmt::ACTOR_DIR).join("actors.txt")).ok()?.lines());
         // Walk clips by reference (`nvv-actors`: `actors/walk.txt`, "REF clip" a line).
-        let walks: HashMap<u32, String> = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("walk.txt"))
+        let walks: HashMap<u32, String> = nvv_cooked::files::lines(dir.join(fmt::ACTOR_DIR).join("walk.txt"))
             .unwrap_or_default()
             .lines()
-            .filter_map(|l| {
-                let (r, c) = l.split_once(' ')?;
-                Some((u32::from_str_radix(r, 16).ok()?, c.trim().to_string()))
-            })
+            .filter(|l| l.len() > 1)
+            .filter_map(|l| Some((l.hex(0)?, l.rest(1))))
             .collect();
         let walk: Vec<Option<String>> = placed.iter().map(|p| walks.get(&p.form_id).cloned()).collect();
         // Limping clips by skeleton (`nvv-actors`: `actors/hurt.txt`; none in older cooks).

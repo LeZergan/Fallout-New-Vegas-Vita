@@ -134,7 +134,7 @@ fn cook_set(out: &mut Out, model: &str, shape: &str, n: usize, sk: &Skeleton) ->
 /// A cook's `actors/faces.txt`: each model's lines.
 pub fn listed(cooked: &std::path::Path) -> std::collections::HashMap<String, Vec<String>> {
     let mut all: std::collections::HashMap<String, Vec<String>> = Default::default();
-    let text = std::fs::read_to_string(cooked.join(nvv_cooked::actors::ACTOR_DIR).join("faces.txt")).unwrap_or_default();
+    let text = nvv_cooked::files::read_to_string(cooked.join(nvv_cooked::actors::ACTOR_DIR).join("faces.txt")).unwrap_or_default();
     for l in text.lines() {
         all.entry(l.split(' ').next().unwrap_or_default().to_string()).or_default().push(l.to_string());
     }

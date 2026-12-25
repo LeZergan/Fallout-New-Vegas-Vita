@@ -44,16 +44,14 @@ fn square(x: f32, y: f32) -> (i32, i32) {
 
 impl Walls {
     pub fn read(text: &str) -> Walls {
+        Walls::of(nvv_cooked::table::lines(text))
+    }
+
+    pub fn of(lines: nvv_cooked::table::Lines) -> Walls {
         let mut out = Walls::default();
-        for l in text.lines() {
-            let f: Vec<&str> = l.split(' ').collect();
-            let place = match f.get(1).and_then(|p| p.split_at_checked(1)) {
-                Some(("W", id)) => u32::from_str_radix(id, 16).ok().map(Place::Exterior),
-                Some(("I", id)) => u32::from_str_radix(id, 16).ok().map(Place::Interior),
-                _ => None,
-            };
-            let n: Vec<f32> = f.iter().skip(2).filter_map(|v| v.parse().ok()).collect();
-            let (Some(place), Some(reference), true) = (place, f.first().and_then(|r| u32::from_str_radix(r, 16).ok()), n.len() >= 10) else { continue };
+        for l in lines {
+            let n: Vec<f32> = (2..l.len()).filter_map(|k| l.f32(k)).collect();
+            let (Some(place), Some(reference), true) = (l.place(1), l.hex(0), n.len() >= 10) else { continue };
             let m: Mat4 = placement([n[0], n[1], n[2]], [n[3], n[4], n[5]], 1.0);
             let axes = [m.x_axis.truncate() * n[6], m.y_axis.truncate() * n[7], m.z_axis.truncate() * n[8]];
             let centre = Vec3::new(n[0], n[1], n[2]);
