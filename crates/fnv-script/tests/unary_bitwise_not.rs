@@ -120,7 +120,7 @@ fn compile_first_let(expr: &str) -> (XExpr, String) {
     assert_eq!(compiled.errors().count(), 0, "compile errors for `{expr}`: {:?}", compiled.errors().collect::<Vec<_>>());
     let decoded = fnv_script::decode(&compiled.bytes, &tbl);
     let unit = ScriptUnit {
-        plugin: String::new(),
+        plugin: "".into(),
         owner: UnitOwner::Script { form: 0 },
         kind: ScriptKind::Object,
         header: Header::default(),

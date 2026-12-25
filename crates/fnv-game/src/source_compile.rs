@@ -211,7 +211,7 @@ pub(crate) fn compile_picked(lo: &LoadOrder<'_>, schema: &Schema, table: &Functi
                 // An empty or unreadable override supplies no variables. Retain that
                 // fact, or the index would expose an older version through it.
                 let mut unit = read.pop().unwrap_or_else(|| ScriptUnit {
-                    plugin: plugin.name.clone(),
+                    plugin: plugin.name.as_str().into(),
                     owner: UnitOwner::Script { form },
                     kind: fnv_script::ScriptKind::Object,
                     header: Default::default(),
@@ -259,7 +259,7 @@ pub(crate) fn apply(units: &mut [Compiled], recompiled: Recompiled, issues: &mut
     let mut out = Vec::with_capacity(recompiled.0.len());
     for Made { at, result: r, unknown_functions, unknown_enums } in recompiled.0 {
         let c = &mut units[at];
-        let (key, plugin) = (c.unit.key(), c.unit.plugin.clone());
+        let (key, plugin) = (c.unit.key(), c.unit.plugin.to_string());
         for name in &unknown_functions {
             issues.note("script_calls_unknown_function", || format!("{key}: {name}"));
         }
