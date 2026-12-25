@@ -69,7 +69,7 @@ impl TableArt {
     pub fn load(r: &mut Renderer, cooked: &Path, kind: TableKind) -> TableArt {
         let dir = cooked.join("ui").join("tables");
         let mut load = |n: &str| {
-            let bytes = std::fs::read(dir.join(format!("{n}.dds"))).ok()?;
+            let bytes = nvv_cooked::files::read(dir.join(format!("{n}.dds"))).ok()?;
             let gl = &r.gl;
             r.textures.load_dds(gl, &format!("table_{n}"), &bytes, 0)
         };

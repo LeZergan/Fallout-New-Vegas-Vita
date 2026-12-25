@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+fnv-vfs = { path = "../../../nvforever/crates/fnv-vfs" }
 fnv-esm = { path = "../../../nvforever/crates/fnv-esm" }
 fnv-world = { path = "../../../nvforever/crates/fnv-world" }
 fnv-nav = { path = "../../../nvforever/crates/fnv-nav" }

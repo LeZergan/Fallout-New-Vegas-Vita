@@ -12,8 +12,10 @@ use std::path::Path;
 pub const FILE: &str = "codepage.txt";
 
 /// Sets this process's code page from `NVF_CODE_PAGE` (a cook tool: the cooker sets it);
-/// the page set, Windows-1252 when none is given.
+/// the page set, Windows-1252 when none is given. Also what mods are cooked over
+/// (`crate::files::make_over_base`): every tool begins here.
 pub fn from_env() -> CodePage {
+    crate::files::make_over_base();
     let page = fnv_util::text::configured(None).ok().flatten().unwrap_or_default();
     fnv_util::text::set_code_page(page);
     page
@@ -22,7 +24,7 @@ pub fn from_env() -> CodePage {
 /// Sets this process's code page from a cooked folder's [`FILE`]; Windows-1252 when there
 /// is none (a cook made before the file, an English copy).
 pub fn from_cooked(dir: &Path) -> CodePage {
-    let page = std::fs::read_to_string(dir.join(FILE)).ok().and_then(|t| CodePage::from_name(t.trim())).unwrap_or_default();
+    let page = crate::files::read_to_string(dir.join(FILE)).ok().and_then(|t| CodePage::from_name(t.trim())).unwrap_or_default();
     fnv_util::text::set_code_page(page);
     page
 }

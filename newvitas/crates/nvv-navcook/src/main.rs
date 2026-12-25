@@ -36,7 +36,7 @@ fn main() {
     let data = PathBuf::from(&args[0]);
     let schema = Schema::load_dir(Path::new(&args[1])).expect("ESM schema");
     let cooked = PathBuf::from(&args[2]);
-    let plugins: Vec<Plugin> = args[3..].iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
+    let plugins: Vec<Plugin> = args[3..].iter().map(|n| Plugin::open(fnv_vfs::layers::file(&data, n)).expect("plugin")).collect();
     let lo = LoadOrder::new(&plugins).expect("load order");
     let ix = WorldIndex::build(&lo, &schema);
     let records = NavRecords::read(&lo);

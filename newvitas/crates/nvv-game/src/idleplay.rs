@@ -28,7 +28,7 @@ pub struct IdleClips {
 impl IdleClips {
     pub fn load(cooked: &Path) -> IdleClips {
         let mut c = IdleClips::default();
-        let Ok(text) = std::fs::read_to_string(cooked.join(nvv_cooked::actors::ACTOR_DIR).join("idles.txt")) else { return c };
+        let Ok(text) = nvv_cooked::files::read_to_string(cooked.join(nvv_cooked::actors::ACTOR_DIR).join("idles.txt")) else { return c };
         for line in text.lines() {
             let f: Vec<&str> = line.split_whitespace().collect();
             match f.as_slice() {

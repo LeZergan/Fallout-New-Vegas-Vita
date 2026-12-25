@@ -167,7 +167,7 @@ fn place_of(s: &str) -> Option<Place> {
 impl Music {
     /// Reads `music/music.txt` under the cooked folder; None without it.
     pub fn load(dir: &Path, mixer: Shared) -> Option<Music> {
-        let text = std::fs::read_to_string(dir.join("music").join("music.txt")).ok()?;
+        let text = nvv_cooked::files::read_to_string(dir.join("music").join("music.txt")).ok()?;
         let hex = |s: &str| u32::from_str_radix(s, 16).ok();
         let (mut sets, mut ctrls, mut markers) = (HashMap::new(), HashMap::new(), Vec::new());
         let (mut battle_sets, mut battle_lists) = (HashMap::new(), HashMap::new());

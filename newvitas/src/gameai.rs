@@ -229,7 +229,7 @@ impl Pieces {
             }
         }
         keys.extend(request.route.iter().copied());
-        let Ok(mut f) = std::fs::File::open(&self.bin) else { return Vec::new() };
+        let Ok(mut f) = nvv_cooked::files::open(&self.bin) else { return Vec::new() };
         let mut out = Vec::new();
         for k in keys {
             let Some(&(off, len)) = self.index.get(&k) else { continue };
@@ -416,7 +416,7 @@ impl fnv_sim::furniture_facts::FurnitureFacts for Markers {
 
 /// The reference and marker of each cooked piece of furniture (`actors/furniture.txt`).
 fn read_markers(cooked: &Path) -> Vec<(u32, u8)> {
-    let text = std::fs::read_to_string(cooked.join("actors").join("furniture.txt")).unwrap_or_default();
+    let text = nvv_cooked::files::read_to_string(cooked.join("actors").join("furniture.txt")).unwrap_or_default();
     parse_markers(&text)
 }
 
@@ -448,7 +448,7 @@ impl GameAi {
         // Whose way takes long is said in the log (`World::people_back`).
         fnv_nav::path::probe::enable();
         let dir = cooked.join("nav");
-        let bytes = std::fs::read(dir.join("nvf.idx")).ok()?;
+        let bytes = nvv_cooked::files::read(dir.join("nvf.idx")).ok()?;
         let (entries, (tele, pos, locks, disabled)): Index = fnv_snap::from_slice(&bytes).ok()?;
         let pieces = Pieces {
             bin: dir.join("nvf.bin"),

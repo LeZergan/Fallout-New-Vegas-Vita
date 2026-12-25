@@ -112,7 +112,7 @@ pub fn compose(after: &[f32; 12], first: &[f32; 12]) -> [f32; 12] {
 
 impl Imads {
     pub fn load(cooked: &Path) -> Imads {
-        let text = std::fs::read_to_string(cooked.join("ui").join("imads.txt")).unwrap_or_default();
+        let text = nvv_cooked::files::read_to_string(cooked.join("ui").join("imads.txt")).unwrap_or_default();
         let mut by_id = HashMap::new();
         let mut cur: Option<(u32, Imad)> = None;
         for l in text.lines() {
@@ -219,7 +219,7 @@ impl ScreenBlood {
     /// 2026-12-21).
     pub fn read(cooked: &Path) -> BloodRead {
         let ui = cooked.join("ui");
-        let set: HashMap<String, f32> = std::fs::read_to_string(ui.join("screenblood.txt"))
+        let set: HashMap<String, f32> = nvv_cooked::files::read_to_string(ui.join("screenblood.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {
@@ -227,7 +227,7 @@ impl ScreenBlood {
                 Some((k.to_string(), v.trim().parse().ok()?))
             })
             .collect();
-        let atlas = std::fs::read(ui.join("screenblood.nvi")).ok().filter(|b| b.len() > 12 && &b[0..4] == b"NVI1").map(|mut b| {
+        let atlas = nvv_cooked::files::read(ui.join("screenblood.nvi")).ok().filter(|b| b.len() > 12 && &b[0..4] == b"NVI1").map(|mut b| {
             let w = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
             let h = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
             b.drain(..12);

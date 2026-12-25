@@ -245,15 +245,15 @@ impl Ui {
     /// Loads fonts 1-3, 6 and 7 and the strings from `dir/ui`; None when there is no `ui` folder.
     pub fn load(r: &mut Renderer, dir: &Path) -> Option<Result<Ui, String>> {
         let ui_dir = dir.join("ui");
-        if !ui_dir.is_dir() {
+        if !nvv_cooked::files::is_dir(&ui_dir) {
             return None;
         }
         let mut fonts = HashMap::new();
         let mut pictures = HashMap::new();
         for n in [1u32, 2, 3, 6, 7] {
-            let Ok(fnt) = std::fs::read(ui_dir.join("fonts").join(format!("font{n}.fnt"))) else { continue };
+            let Ok(fnt) = nvv_cooked::files::read(ui_dir.join("fonts").join(format!("font{n}.fnt"))) else { continue };
             let Ok(font) = fnv_font::Font::parse(&fnt) else { continue };
-            let tex = std::fs::read(ui_dir.join("fonts").join(format!("font{n}.tex")))
+            let tex = nvv_cooked::files::read(ui_dir.join("fonts").join(format!("font{n}.tex")))
                 .ok()
                 .and_then(|b| fnv_font::Tex::parse(&b).ok())
                 .and_then(|t| {
@@ -266,7 +266,7 @@ impl Ui {
                 });
             fonts.insert(n, (font, tex));
         }
-        let strings = std::fs::read_to_string(ui_dir.join("strings.txt"))
+        let strings = nvv_cooked::files::read_to_string(ui_dir.join("strings.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
@@ -293,7 +293,7 @@ impl Ui {
             }
         };
         let (buttons, button_shape) = load_buttons(r, &pictures);
-        let cjk = std::fs::File::open(dir.join(nvv_cooked::cjk::FILE)).ok().and_then(|f| nvv_cooked::cjk::Atlas::read(&mut std::io::BufReader::new(f)).ok()).map(|mut atlas| {
+        let cjk = nvv_cooked::files::open(dir.join(nvv_cooked::cjk::FILE)).ok().and_then(|f| nvv_cooked::cjk::Atlas::read(&mut std::io::BufReader::new(f)).ok()).map(|mut atlas| {
             let alpha = std::mem::take(&mut atlas.alpha);
             let tex = r.textures.load_mask(&r.gl, "ui cjk glyphs", atlas.width, atlas.height, &alpha);
             Cjk { atlas, tex }

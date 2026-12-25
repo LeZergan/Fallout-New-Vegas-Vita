@@ -51,11 +51,13 @@ impl Out {
     /// A record's music file (relative to `music\`), copied; a folder gives all its MP3s.
     fn files(&mut self, file: &str) -> Vec<String> {
         let rel = file.trim_start_matches(['\\', '/']).replace('/', "\\").to_ascii_lowercase();
-        let disk = self.data.join("Music").join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
-        if rel.ends_with('\\') || disk.is_dir() {
-            let Ok(rd) = std::fs::read_dir(&disk) else { return Vec::new() };
-            let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.to_ascii_lowercase().ends_with(".mp3")).collect();
+        // A folder: what the game's own and each mod's hold together.
+        let sub = Path::new("Music").join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
+        let folders: Vec<PathBuf> = std::iter::once(self.data.clone()).chain(fnv_vfs::layers::roots()).map(|d| d.join(&sub)).filter(|d| d.is_dir()).collect();
+        if rel.ends_with('\\') || !folders.is_empty() {
+            let mut names: Vec<String> = folders.iter().flat_map(std::fs::read_dir).flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.to_ascii_lowercase().ends_with(".mp3")).collect();
             names.sort();
+            names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
             let base = rel.trim_end_matches('\\').to_string();
             return names.iter().filter_map(|n| self.copy(&format!("{base}\\{n}"))).collect();
         }
@@ -67,7 +69,7 @@ impl Out {
         if let Some(c) = self.copied.get(&rel) {
             return c.clone();
         }
-        let src = self.data.join("Music").join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
+        let src = fnv_vfs::layers::file(&self.data, Path::new("Music").join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR)));
         let out = std::fs::read(&src).ok().map(|bytes| {
             let name = format!("{:016x}.mp3", hash(&rel));
             std::fs::write(self.dir.join(&name), &bytes).expect("music file");
@@ -117,7 +119,7 @@ fn main() {
     let data = PathBuf::from(&args[0]);
     let schema = Schema::load_dir(Path::new(&args[1])).expect("ESM schema");
     let cooked = PathBuf::from(&args[2]);
-    let plugins: Vec<Plugin> = args[3..].iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
+    let plugins: Vec<Plugin> = args[3..].iter().map(|n| Plugin::open(fnv_vfs::layers::file(&data, n)).expect("plugin")).collect();
     let lo = LoadOrder::new(&plugins).expect("load order");
     let ix = WorldIndex::build(&lo, &schema);
     let forms = AudioForms::build(&lo, &schema);

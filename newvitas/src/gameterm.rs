@@ -84,7 +84,7 @@ impl rand_core::RngCore for Xor {
 fn dictionary() -> Option<&'static fnv_game::hacking::Dictionary> {
     static DICT: std::sync::OnceLock<Option<fnv_game::hacking::Dictionary>> = std::sync::OnceLock::new();
     DICT.get_or_init(|| {
-        let t = std::fs::read_to_string(std::path::Path::new(crate::config::cooked_dir()).join("ui").join("falloutdict.txt")).ok()?;
+        let t = nvv_cooked::files::read_to_string(std::path::Path::new(crate::config::cooked_dir()).join("ui").join("falloutdict.txt")).ok()?;
         let d = fnv_game::hacking::Dictionary::parse(&t);
         crate::info!("Hacking: {} words in the game's list", d.len());
         (!d.is_empty()).then_some(d)

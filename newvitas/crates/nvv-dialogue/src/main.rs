@@ -44,8 +44,8 @@ fn hash(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// The cooked voice file of a response (copied on first use), or `-`.
-fn voice_file(gd: &fnv_game::GameData, refs: &fnv_sim::RefTable, bank: &fnv_voice::VoiceBank, out_dir: &std::path::Path, said: Option<(u32, u8, u32)>, stats: &mut (usize, usize, u64)) -> String {
+/// The cooked voice file of a response (`nvv-voices` packs it), or `-`.
+fn voice_file(gd: &fnv_game::GameData, refs: &fnv_sim::RefTable, bank: &fnv_voice::VoiceBank, said: Option<(u32, u8, u32)>, stats: &mut (usize, usize)) -> String {
     let Some((info, number, speaker)) = said else { return "-".into() };
     let found = (|| {
         let def = gd.infos.get(&fnv_sim::FormId(info))?;
@@ -60,16 +60,6 @@ fn voice_file(gd: &fnv_game::GameData, refs: &fnv_sim::RefTable, bank: &fnv_voic
     };
     let h = hash(&path.to_lowercase());
     let rel = format!("voice/{:02x}/{h:016x}.ogg", h & 0xFF);
-    let dest = out_dir.join(&rel);
-    if !dest.exists() {
-        let Some(bytes) = bank.read(&path) else {
-            stats.1 += 1;
-            return "-".into();
-        };
-        std::fs::create_dir_all(dest.parent().unwrap()).expect("voice folder");
-        std::fs::write(&dest, &bytes).expect("voice file");
-        stats.2 += bytes.len() as u64;
-    }
     stats.0 += 1;
     rel
 }
@@ -189,7 +179,7 @@ fn main() {
     let out_dir = std::path::PathBuf::from(&args[2]);
     let names: Vec<&str> = args[3..].iter().map(|s| s.as_str()).collect();
     let t = Instant::now();
-    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
+    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(fnv_vfs::layers::file(&data, n)).expect("plugin")).collect();
     let lo = LoadOrder::new(&plugins).expect("load order");
     let schema = Schema::load_dir(&schema_dir).expect("schema");
     let tp = schema_dir.join("..").join("script").join("functions.json");
@@ -198,10 +188,9 @@ fn main() {
     let forms = fnv_sim::FormStore::build(&lo, &schema);
     let refs = fnv_sim::RefTable::build(&lo, &schema);
     let gd = fnv_game::GameData::build(&lo, &schema, table, &fjson, &refs);
-    let order = fnv_vfs::Vfs::archive_order(&data, &fnv_vfs::DEFAULT_ARCHIVE_LIST, &names);
-    let vfs = fnv_vfs::Vfs::open(&data, &order).expect("archives");
+    let vfs = fnv_vfs::layers::open(&data, &names);
     let bank = fnv_voice::VoiceBank::build(&lo, std::sync::Arc::new(vfs));
-    let mut voice_stats = (0usize, 0usize, 0u64);
+    let mut voice_stats = (0usize, 0usize);
     println!("game loaded in {:.1} s", t.elapsed().as_secs_f32());
 
     // NPCs from the cooked actors (actors.txt: ref, place, x, y, z, ...; skeleton under characters).
@@ -255,7 +244,7 @@ fn main() {
             let Some(node) = nodes.get(topic) else { continue };
             text += &format!("node {topic}\n");
             for (l, said) in &node.lines {
-                let v = voice_file(&gd, &refs, &bank, &out_dir, *said, &mut voice_stats);
+                let v = voice_file(&gd, &refs, &bank, *said, &mut voice_stats);
                 text += &format!("say {v} {}\n", clean(l));
             }
             for c in &node.choices {
@@ -272,5 +261,5 @@ fn main() {
         npcs.len(),
         t.elapsed().as_secs_f32()
     );
-    println!("voices: {} lines with a voice file, {} without, {:.1} MiB copied", voice_stats.0, voice_stats.1, voice_stats.2 as f32 / 1048576.0);
+    println!("voices: {} lines with a voice file, {} without", voice_stats.0, voice_stats.1);
 }

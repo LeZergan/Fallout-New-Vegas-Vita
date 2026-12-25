@@ -262,7 +262,7 @@ pub fn decode(bytes: Vec<u8>, ext: &str) -> Result<Sound, String> {
 
 /// As [`decode`], the file read as it is decoded: never whole in memory.
 pub fn decode_file(path: &std::path::Path, ext: &str) -> Result<Sound, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file = nvv_cooked::files::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     whole(Source::File(TrackFile(Arc::new(file), len)).reader(ext)?)
 }
@@ -601,7 +601,7 @@ impl Mixer {
 
     /// The caller can impose a smaller input limit, e.g. for movie soundtracks.
     pub fn prepare_file_bounded(path: &std::path::Path, ext: &str, seconds: f32, limit: u64) -> Result<Prepared, String> {
-        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let file = nvv_cooked::files::open(path).map_err(|e| e.to_string())?;
         let len = file.metadata().map_err(|e| e.to_string())?.len();
         if !(1..=limit.min(64 * 1024 * 1024)).contains(&len) {
             return Err(format!("invalid audio file size {len}"));

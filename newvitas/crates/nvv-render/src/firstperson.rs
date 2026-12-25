@@ -175,7 +175,7 @@ impl FirstPersonRig {
 
     /// Reads `actors/firstperson.txt` under the cooked folder `dir`.
     pub fn load(r: &mut Renderer, dir: &Path) -> Result<FirstPersonRig, String> {
-        let text = std::fs::read_to_string(dir.join("actors").join("firstperson.txt")).map_err(|e| format!("actors/firstperson.txt (nvv-actors --firstperson): {e}"))?;
+        let text = nvv_cooked::files::read_to_string(dir.join("actors").join("firstperson.txt")).map_err(|e| format!("actors/firstperson.txt (nvv-actors --firstperson): {e}"))?;
         let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
         let skeleton = field("skeleton ").ok_or("firstperson.txt: no skeleton")?;
         let model = field("model ").ok_or("firstperson.txt: no model")?;

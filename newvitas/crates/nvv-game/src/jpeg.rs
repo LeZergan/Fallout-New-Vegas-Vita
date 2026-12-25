@@ -608,7 +608,7 @@ impl<T> Playback<T> {
 
 impl Film {
     pub fn open(path: &std::path::Path) -> Result<Film, String> {
-        let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut file = nvv_cooked::files::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut head = [0u8; 20];
         file.read_exact(&mut head).map_err(|e| e.to_string())?;
         if &head[0..4] != b"NVJ1" {

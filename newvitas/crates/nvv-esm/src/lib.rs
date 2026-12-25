@@ -16,6 +16,7 @@
 mod cache;
 mod index_cache;
 mod scan;
+pub use scan::DEFAULT_READ_CHUNK;
 pub mod sky;
 pub mod typed;
 
@@ -180,6 +181,11 @@ impl Store {
     /// As [`Store::open`], with the read size of the indexing pass.
     pub fn open_with_chunk(data_dir: impl AsRef<Path>, plugins: &[&str], cache_budget: usize, chunk: usize) -> io::Result<Store> {
         let dir: PathBuf = data_dir.as_ref().to_path_buf();
+        Store::open_files(&|name| dir.join(name), plugins, cache_budget, chunk)
+    }
+
+    /// As [`Store::open_with_chunk`], each plugin's file where `at` says (a mod's is not in Data).
+    pub fn open_files(at: &dyn Fn(&str) -> PathBuf, plugins: &[&str], cache_budget: usize, chunk: usize) -> io::Result<Store> {
         let names: Vec<String> = plugins.iter().map(|s| s.to_string()).collect();
         if names.len() > 255 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "more than 255 plugins"));
@@ -187,7 +193,7 @@ impl Store {
         let mut b = scan::Builder::default();
         let mut opened = Vec::with_capacity(names.len());
         for (index, name) in names.iter().enumerate() {
-            let plugin = scan::scan_plugin(&dir.join(name), name, index as u8, &names, chunk, &mut b)?;
+            let plugin = scan::scan_plugin(&at(name), name, index as u8, &names, chunk, &mut b)?;
             opened.push(plugin);
         }
         Ok(b.finish(opened, cache_budget))

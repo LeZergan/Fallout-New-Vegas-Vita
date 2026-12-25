@@ -100,7 +100,7 @@ pub struct CookedStats {
 
 /// Where cooked cells live: `<dir>/cells/*.nvc`, `<dir>/tex/*.dds`.
 pub fn available(dir: &Path) -> bool {
-    nvv_cooked::worldpak::has(dir, nvv_cooked::EXTERIOR_DIR) && dir.join(nvv_cooked::TEXTURE_DIR).is_dir()
+    nvv_cooked::worldpak::has(dir, nvv_cooked::EXTERIOR_DIR) && nvv_cooked::files::is_dir(dir.join(nvv_cooked::TEXTURE_DIR))
 }
 
 fn to_alpha(b: &nvv_cooked::Batch) -> Alpha {

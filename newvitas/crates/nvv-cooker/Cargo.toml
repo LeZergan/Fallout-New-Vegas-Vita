@@ -14,5 +14,9 @@ path = "src/main.rs"
 # The code page of the game's text: guessed from the plugins (NVForever's text_guess), given
 # to the tools and written in the cooked folder.
 fnv-esm = { path = "../../../nvforever/crates/fnv-esm" }
+# Zip files.
+fnv-inflate = { path = "../../../nvforever/crates/fnv-inflate" }
 fnv-util = { path = "../../../nvforever/crates/fnv-util" }
+# Where a file is when mods are laid over the game's folder.
+fnv-vfs = { path = "../../../nvforever/crates/fnv-vfs" }
 nvv-cooked = { path = "../nvv-cooked" }

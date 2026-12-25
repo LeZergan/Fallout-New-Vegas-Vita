@@ -29,7 +29,7 @@ impl Lamp {
 /// (`<cell> <x> <y> <z> <radius> <brightest channel> <r> <g> <b>`); a cook from before the
 /// colours gives white ones.
 pub fn read(cooked: &Path) -> HashMap<u32, Vec<Lamp>> {
-    parse(&std::fs::read_to_string(cooked.join("interiors").join("lights.txt")).unwrap_or_default())
+    parse(&nvv_cooked::files::read_to_string(cooked.join("interiors").join("lights.txt")).unwrap_or_default())
 }
 
 fn parse(text: &str) -> HashMap<u32, Vec<Lamp>> {

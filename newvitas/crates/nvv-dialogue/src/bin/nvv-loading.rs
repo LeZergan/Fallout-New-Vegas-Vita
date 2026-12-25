@@ -298,7 +298,7 @@ fn cook_tables(vfs: &fnv_vfs::Vfs, dir: &std::path::Path) -> usize {
 }
 
 fn cook_credits(data: &std::path::Path, out: &std::path::Path, vfs: &fnv_vfs::Vfs) -> std::io::Result<()> {
-    let text = fnv_util::text::decode(&std::fs::read(data.join("Credits.txt"))?);
+    let text = fnv_util::text::decode(&std::fs::read(fnv_vfs::layers::file(&data, "Credits.txt"))?);
     std::fs::create_dir_all(out)?;
     std::fs::write(out.join("credits.txt"), text)?;
     let mut pictures = 0;
@@ -425,14 +425,13 @@ fn main() {
         _ => (None, &args[2..]),
     };
     let names: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
-    let order = fnv_vfs::Vfs::archive_order(&data, &fnv_vfs::DEFAULT_ARCHIVE_LIST, &names);
-    let vfs = fnv_vfs::Vfs::open(&data, &order).expect("archives");
+    let vfs = fnv_vfs::layers::open(&data, &names);
     let credits = out.with_file_name("credits");
     if credits_only {
         cook_credits(&data, &credits, &vfs).expect("prepare credits");
         return;
     }
-    if data.join("Credits.txt").is_file() {
+    if fnv_vfs::layers::file(&data, "Credits.txt").is_file() {
         cook_credits(&data, &credits, &vfs).expect("prepare credits");
     }
     if hud_only {
@@ -566,7 +565,7 @@ fn main() {
         _ => println!("hacking words: menus\\falloutdict.txt not found"),
     }
     // The loading screens' texts (LSCR DESC), the last definition of each winning.
-    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
+    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(fnv_vfs::layers::file(&data, n)).expect("plugin")).collect();
     let lo = LoadOrder::new(&plugins).expect("load order");
     let mut tips: std::collections::BTreeMap<u32, String> = Default::default();
     for (pi, p) in lo.plugins.iter().enumerate() {
@@ -617,7 +616,7 @@ fn main() {
         };
         let theme = match vfs.read("music\\special\\maintitle.mp3") {
             Some(Ok(b)) => Some(b),
-            _ => std::fs::read(data.join("Music").join("Special").join("MainTitle.mp3")).ok(),
+            _ => std::fs::read(fnv_vfs::layers::file(&data, "Music/Special/MainTitle.mp3")).ok(),
         };
         let theme = theme.is_some_and(|b| std::fs::write(menu.join("theme.mp3"), b).is_ok());
         println!("main menu: {slides} pictures, title {title}, theme {theme}");

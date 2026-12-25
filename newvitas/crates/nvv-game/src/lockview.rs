@@ -88,7 +88,7 @@ impl LockView {
     /// Reads `actors/lockpick.txt` (nvv-actors --lockpick) and the two models under the
     /// cooked folder `dir`.
     pub fn load(r: &mut Renderer, dir: &std::path::Path) -> Result<LockView, String> {
-        let text = std::fs::read_to_string(dir.join(nvv_cooked::actors::ACTOR_DIR).join("lockpick.txt")).map_err(|e| format!("actors/lockpick.txt: {e}"))?;
+        let text = nvv_cooked::files::read_to_string(dir.join(nvv_cooked::actors::ACTOR_DIR).join("lockpick.txt")).map_err(|e| format!("actors/lockpick.txt: {e}"))?;
         let set = nvv_cooked::objects::Objects::read(&text);
         let [lock, pin] = [0, 1].map(|k| set.models.get(k));
         let (Some(lock), Some(pin)) = (lock, pin) else { return Err("actors/lockpick.txt: not two models".into()) };

@@ -190,7 +190,7 @@ impl GameSound {
     /// Reads `actors/sounds.txt` under the cooked folder `dir` (missing: no creature sounds).
     pub fn load(dir: &Path, mixer: Shared) -> GameSound {
         let mut creatures: HashMap<u32, HashMap<String, Kind>> = HashMap::new();
-        if let Ok(t) = std::fs::read_to_string(dir.join("actors").join("sounds.txt")) {
+        if let Ok(t) = nvv_cooked::files::read_to_string(dir.join("actors").join("sounds.txt")) {
             for l in t.lines() {
                 let f: Vec<&str> = l.split(' ').collect();
                 let (Some(r), Some(kind), Some(min), Some(max), Some(files)) = (f.first().and_then(|r| u32::from_str_radix(r, 16).ok()), f.get(1), f.get(2).and_then(|v| v.parse().ok()), f.get(3).and_then(|v| v.parse().ok()), f.get(4)) else { continue };
@@ -198,7 +198,7 @@ impl GameSound {
             }
         }
         let (mut footsteps, mut feet, mut creature_feet) = (HashMap::new(), HashMap::<u32, HashMap<u32, Kind>>::new(), HashMap::new());
-        if let Ok(t) = std::fs::read_to_string(dir.join("sound").join("footsteps.txt")) {
+        if let Ok(t) = nvv_cooked::files::read_to_string(dir.join("sound").join("footsteps.txt")) {
             for l in t.lines() {
                 let f: Vec<&str> = l.split(' ').collect();
                 let files = |w: &str| w.split(',').map(|s| format!("sound/{s}")).collect::<Vec<_>>();
@@ -230,7 +230,7 @@ impl GameSound {
         let mut blasts = HashMap::new();
         let soun = |w: Option<&&str>| w.and_then(|w| u32::from_str_radix(w, 16).ok());
         for file in ["script_sounds.txt", "object_sounds.txt", "weather_sounds.txt", "item_sounds.txt", "ambient.txt"] {
-            let Ok(t) = std::fs::read_to_string(dir.join("sound").join(file)) else { continue };
+            let Ok(t) = nvv_cooked::files::read_to_string(dir.join("sound").join(file)) else { continue };
             for l in t.lines() {
                 let f: Vec<&str> = l.split(' ').collect();
                 match f.first() {
@@ -717,7 +717,7 @@ impl GameSound {
         spawn(Box::new(move || {
             let bytes = match slice {
                 Some((_, off, len)) => read_slice(&path, off, len),
-                None => std::fs::read(&path).ok(),
+                None => nvv_cooked::files::read(&path).ok(),
             };
             let sound = bytes.and_then(|b| nvv_audio::decode(b, "ogg").ok());
             let _ = done.send(Decoded::Voice(gen, sound.map(Arc::new)));
@@ -756,7 +756,7 @@ impl GameSound {
 /// `len` bytes of a file from `off` (a voice in a part of the voice pack).
 pub fn read_slice(path: &std::path::Path, off: u64, len: usize) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = nvv_cooked::files::open(path).ok()?;
     f.seek(SeekFrom::Start(off)).ok()?;
     let mut b = vec![0u8; len];
     f.read_exact(&mut b).ok()?;

@@ -601,7 +601,7 @@ impl HotkeyArt {
     pub fn load(r: &mut nvv_render::Renderer, cooked: &Path) -> HotkeyArt {
         let dir = cooked.join("ui").join("hotkeys");
         let mut read = |name: &str| -> Option<usize> {
-            let bytes = std::fs::read(dir.join(format!("{name}.dds"))).ok()?;
+            let bytes = nvv_cooked::files::read(dir.join(format!("{name}.dds"))).ok()?;
             let gl = &r.gl;
             r.textures.load_dds(gl, &format!("hotkeys_{name}"), &bytes, 0)
         };

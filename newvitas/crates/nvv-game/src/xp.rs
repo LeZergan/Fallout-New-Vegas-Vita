@@ -84,7 +84,7 @@ impl XpRules {
     }
 
     pub fn load(dir: &Path) -> XpRules {
-        XpRules::parse(&std::fs::read_to_string(dir.join("actors").join("xp.txt")).unwrap_or_default())
+        XpRules::parse(&nvv_cooked::files::read_to_string(dir.join("actors").join("xp.txt")).unwrap_or_default())
     }
 
     pub fn cap(&self) -> u32 {

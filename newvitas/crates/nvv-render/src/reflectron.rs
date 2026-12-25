@@ -140,7 +140,7 @@ impl Reflectron {
     /// The card's part of [`Reflectron::load`]: reading took the Vita's main thread 470 ms
     /// as the face menu opened (2026-12-16), so the game reads them ahead on a worker.
     pub fn read_files(dir: &Path) -> Result<ReflectronFiles, String> {
-        let bytes = std::fs::read(dir.join("actors").join("reflectron.bin")).map_err(|e| format!("actors/reflectron.bin (nvv-actors --creator): {e}"))?;
+        let bytes = nvv_cooked::files::read(dir.join("actors").join("reflectron.bin")).map_err(|e| format!("actors/reflectron.bin (nvv-actors --creator): {e}"))?;
         let parts = parse(&bytes)?;
         let mut textures: Vec<(String, Option<Vec<u8>>)> = Vec::new();
         for (_, texture, _) in &parts {

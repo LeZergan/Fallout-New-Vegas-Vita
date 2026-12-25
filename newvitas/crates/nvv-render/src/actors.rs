@@ -13,7 +13,7 @@ use nvv_cooked::looks::State;
 use nvv_mesh::Alpha;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Instant;
 
@@ -656,6 +656,9 @@ pub struct ActorSet {
     pub carried_to: HashMap<usize, (Vec3, f32)>,
     /// The objects that move in place in the place shown (`AnimObject`).
     pub animated: Vec<AnimObject>,
+    /// The palettes they were last drawn with, by their place in [`Self::animated`]: most
+    /// stand still (a shut door, a clip held at its end) and are not posed again.
+    object_kept: HashMap<usize, ObjectKept>,
     pending: std::collections::HashSet<String>,
     tx: Sender<ModelLoad>,
     rx: Receiver<ModelLoad>,
@@ -754,10 +757,10 @@ impl ActorSet {
     }
 
     fn load_with(dir: &Path, programs: impl FnOnce() -> Result<[(glow::Program, Uniforms); PROGRAMS], String>) -> Option<Result<ActorSet, String>> {
-        let text = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("actors.txt")).ok()?;
+        let text = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("actors.txt")).ok()?;
         let placed = fmt::read_placed(&text);
         // Walk clips by reference (`nvv-actors`: `actors/walk.txt`, "REF clip" a line).
-        let walks: HashMap<u32, String> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("walk.txt"))
+        let walks: HashMap<u32, String> = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("walk.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {
@@ -767,9 +770,9 @@ impl ActorSet {
             .collect();
         let walk: Vec<Option<String>> = placed.iter().map(|p| walks.get(&p.form_id).cloned()).collect();
         // Limping clips by skeleton (`nvv-actors`: `actors/hurt.txt`; none in older cooks).
-        let hurt = fmt::read_hurt(&std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("hurt.txt")).unwrap_or_default());
+        let hurt = fmt::read_hurt(&nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("hurt.txt")).unwrap_or_default());
         // Initially disabled (`actors/disabled.txt`): hidden until the game enables them.
-        let disabled: std::collections::HashSet<u32> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("disabled.txt"))
+        let disabled: std::collections::HashSet<u32> = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("disabled.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| u32::from_str_radix(l.trim(), 16).ok())
@@ -796,7 +799,7 @@ impl ActorSet {
         let (tx, rx) = channel();
         let (clip_tx, clip_rx) = channel();
         // The seated loop by skeleton (`nvv-actors --opening`): "<skeleton> <clip> ...".
-        let sit_text = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("sit.txt")).unwrap_or_default();
+        let sit_text = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("sit.txt")).unwrap_or_default();
         let sit: HashMap<String, String> = sit_text
             .lines()
             .filter_map(|l| {
@@ -805,7 +808,7 @@ impl ActorSet {
             })
             .collect();
         // Movement clips' speeds ("<clip> <units a second>"; a later line wins).
-        let speeds: HashMap<String, f32> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("clip_speeds.txt"))
+        let speeds: HashMap<String, f32> = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("clip_speeds.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {
@@ -813,7 +816,7 @@ impl ActorSet {
                 Some((n.to_string(), v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)?))
             })
             .collect();
-        let bounds: HashMap<String, [f32; 3]> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("bounds.txt"))
+        let bounds: HashMap<String, [f32; 3]> = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("bounds.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {
@@ -823,7 +826,7 @@ impl ActorSet {
                 Some((n, [half()?, half()?, half()?]))
             })
             .collect();
-        let forward: HashMap<String, f32> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("forward.txt"))
+        let forward: HashMap<String, f32> = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("forward.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {
@@ -897,6 +900,7 @@ impl ActorSet {
             carries: HashMap::new(),
             carried_to: HashMap::new(),
             animated: Vec::new(),
+            object_kept: HashMap::new(),
             pending: Default::default(),
             tx,
             rx,
@@ -980,6 +984,7 @@ impl ActorSet {
             carries: HashMap::new(),
             carried_to: HashMap::new(),
             animated: Vec::new(),
+            object_kept: HashMap::new(),
             pending: Default::default(),
             tx,
             rx,
@@ -2508,6 +2513,8 @@ impl ActorSet {
         // them on the frame's helpers saved nothing: 1.07 against 1.12 ms a frame, and
         // 4.1 ms with the helpers allocating, device 2026-12-17 b197/b198.)
         let animated = std::mem::take(&mut self.animated);
+        let mut kept = std::mem::take(&mut self.object_kept);
+        kept.retain(|k, _| *k < animated.len());
         self.carried_to.clear();
         for (k, o) in animated.iter().enumerate().filter(|(_, o)| o.shown && o.place == place) {
             let d = o.world.w_axis.truncate().distance(camera);
@@ -2522,36 +2529,31 @@ impl ActorSet {
             }
             let carried = self.carried(&sk, &m, o, spawn) * scale;
             let mut c = o.world.transform_point3(m.center);
-            let mut posed = None;
-            if carried > rad {
-                let world = self.object_pose(&sk, o, Some(spawn)).unwrap_or_else(|| compose(&sk, &sk.bind_local));
-                let at = middles(&sk, &m, &world);
-                let (lo, hi) = at.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
-                if lo.x <= hi.x {
+            // Its pose now, made again only when what makes it changed.
+            let far = carried > rad;
+            let pose = |this: &mut Self, kept: &mut HashMap<usize, ObjectKept>| {
+                let clip = o.clip.as_ref().and_then(|(c, t, hold)| Some((this.anim_async(c, spawn)?, *t, *hold)));
+                if !kept.get(&k).is_some_and(|p| p.holds(&sk, &m, clip.as_ref(), far)) {
+                    kept.insert(k, ObjectKept::new(&sk, &m, clip.as_ref(), far));
+                }
+            };
+            if far {
+                pose(self, &mut kept);
+                if let Some((lo, hi)) = kept.get(&k).and_then(|p| p.span).filter(|(lo, hi)| lo.x <= hi.x) {
                     c = o.world.transform_point3((lo + hi) * 0.5);
                     rad += (hi - lo).length() * 0.5 * scale;
                 }
                 self.carried_to.insert(k, (c, rad));
-                posed = Some(world);
             } else {
                 rad += carried;
             }
             if !planes.iter().all(|pl| pl.truncate().dot(c) + pl.w >= -rad * pl.truncate().length()) {
                 continue;
             }
-            let world = match posed {
-                Some(w) => w,
-                None => self.object_pose(&sk, o, Some(spawn)).unwrap_or_else(|| compose(&sk, &sk.bind_local)),
-            };
-            let mut pal = Vec::with_capacity(m.palette.len() * 12);
-            for &b in &m.palette {
-                let k = world.get(b).copied().unwrap_or(Affine3A::IDENTITY) * sk.inv_bind_world.get(b).copied().unwrap_or(Affine3A::IDENTITY);
-                let mm = Mat4::from(k);
-                for row in 0..3 {
-                    let r4 = mm.row(row);
-                    pal.extend_from_slice(&[r4.x, r4.y, r4.z, r4.w]);
-                }
+            if !far {
+                pose(self, &mut kept);
             }
+            let Some(pal) = kept.get(&k).map(|p| p.pal.as_slice()) else { continue };
             if !drew_any {
                 unsafe { begin(r) };
                 drew_any = true;
@@ -2559,12 +2561,13 @@ impl ActorSet {
             let light = &crate::lamps::lit(room_light, &lamps, c);
             let playing: Vec<(&str, f32, bool)> = o.clip.iter().map(|(c, t, hold)| (c.as_str(), *t, *hold)).collect();
             let look = SkinLook { states: look_states(&m, &playing), ..Default::default() };
-            self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &m, &pal, viewproj, &o.world, camera, light, None, &look, None, [None; 2], None, level_of(&m, &o.world)) };
+            self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &m, pal, viewproj, &o.world, camera, light, None, &look, None, [None; 2], None, level_of(&m, &o.world)) };
         }
         if let (Place::Interior(cell), false) = (place, lamps.is_empty()) {
             self.lamps.insert(cell, lamps);
         }
         self.animated = animated;
+        self.object_kept = kept;
         if drew_any {
             unsafe { finish(r) };
         }
@@ -2597,22 +2600,14 @@ impl ActorSet {
         far + step
     }
 
-    /// An animated object's bones in its model's space, posed by its clip (a clip not read
-    /// yet is asked for with `spawn`, else only looked up): None while it is not in.
-    fn object_pose(&mut self, sk: &SkelRt, o: &AnimObject, spawn: Option<&dyn Fn(Box<dyn FnOnce() + Send>)>) -> Option<Vec<Affine3A>> {
-        let mut local = sk.bind_local.clone();
-        if let Some((c, t, clamp)) = &o.clip {
-            let a = match spawn {
-                Some(sp) => self.anim_async(c, sp)?,
-                None => self.anims.get(c).cloned().flatten()?,
-            };
-            if *clamp {
-                layer_idle(&mut local, &a, *t, 1.0, None);
-            } else {
-                sample_into(&mut local, &a, *t, None, None);
-            }
-        }
-        Some(compose(sk, &local))
+    /// An animated object's bones in its model's space, posed by its clip: None while the
+    /// clip is not in.
+    fn object_pose(&self, sk: &SkelRt, o: &AnimObject) -> Option<Vec<Affine3A>> {
+        let clip = match &o.clip {
+            Some((c, t, hold)) => Some((self.anims.get(c).cloned().flatten()?, *t, *hold)),
+            None => None,
+        };
+        Some(object_world(sk, clip.as_ref()))
     }
 
     /// Animated object `k`'s bones in the world as it is drawn now (its collision follows
@@ -2621,9 +2616,66 @@ impl ActorSet {
         let o = self.animated.get(k)?.clone();
         // Only once the draw has read it (no read here).
         let sk = self.skeletons.get(&o.skeleton).cloned().flatten()?;
-        let world = self.object_pose(&sk, &o, None)?;
+        let world = self.object_pose(&sk, &o)?;
         Some(world.iter().map(|b| o.world * Mat4::from(*b)).collect())
     }
+}
+
+/// The clip an animated object plays, once it is in: seconds into it, held at its end.
+type ObjectClip = (Rc<AnimRt>, f32, bool);
+
+/// An animated object's bones in its model's space (its stored pose without a clip).
+fn object_world(sk: &SkelRt, clip: Option<&ObjectClip>) -> Vec<Affine3A> {
+    let mut local = sk.bind_local.clone();
+    match clip {
+        Some((a, t, true)) => layer_idle(&mut local, a, *t, 1.0, None),
+        Some((a, t, false)) => sample_into(&mut local, a, *t, None, None),
+        None => {}
+    }
+    compose(sk, &local)
+}
+
+/// An animated object's palette and what it was made from. The pose is a function of the
+/// skeleton, the model's palette and the clip's frame alone, so while those are the same it
+/// is the same to the bit. Weak: nothing is kept in memory for this, and an address held
+/// weakly is never given to another.
+struct ObjectKept {
+    sk: Weak<SkelRt>,
+    m: Weak<ModelRt>,
+    /// The clip, held at its end or not, and where between two of its frames.
+    clip: Option<(Weak<AnimRt>, bool, (usize, u32))>,
+    pal: Vec<f32>,
+    /// The corners of [`middles`], for one its clip carries away.
+    span: Option<(Vec3, Vec3)>,
+}
+
+impl ObjectKept {
+    fn new(sk: &Rc<SkelRt>, m: &Rc<ModelRt>, clip: Option<&ObjectClip>, span: bool) -> Self {
+        let world = object_world(sk, clip);
+        let pal = bone_palette(&world, sk, m);
+        let span = span.then(|| middles(sk, m, &world).iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p))));
+        ObjectKept { sk: Rc::downgrade(sk), m: Rc::downgrade(m), clip: clip.map(|(a, t, hold)| (Rc::downgrade(a), *hold, clip_place(a, *t, *hold))), pal, span }
+    }
+
+    /// Whether it is what [`ObjectKept::new`] would make of these.
+    fn holds(&self, sk: &Rc<SkelRt>, m: &Rc<ModelRt>, clip: Option<&ObjectClip>, span: bool) -> bool {
+        std::ptr::eq(self.sk.as_ptr(), Rc::as_ptr(sk))
+            && std::ptr::eq(self.m.as_ptr(), Rc::as_ptr(m))
+            && (!span || self.span.is_some())
+            && match (&self.clip, clip) {
+                (None, None) => true,
+                (Some((a, h, at)), Some((b, t, hold))) => std::ptr::eq(a.as_ptr(), Rc::as_ptr(b)) && h == hold && *at == clip_place(b, *t, *hold),
+                _ => false,
+            }
+    }
+}
+
+/// The frame of `a` at `t` seconds and how far on to the next (its bits), as [`layer_idle`]
+/// (`hold`) and [`sample_into`] take them.
+fn clip_place(a: &AnimRt, t: f32, hold: bool) -> (usize, u32) {
+    let n = a.frames.len();
+    let f = if hold { (t * a.fps).clamp(0.0, (n.max(1) - 1) as f32) } else { (t * a.fps).rem_euclid((n.max(2) - 1) as f32) };
+    (f.floor() as usize, f.fract().to_bits())
 }
 
 /// Where each bone of a model's palette puts the model's middle, in the model's space: the
@@ -3744,7 +3796,7 @@ static SHINE: std::sync::OnceLock<HashMap<String, (f32, f32)>> = std::sync::Once
 /// environment map a mirror of the ambient and sun light].
 fn shine_of(dir: Option<&Path>, name: Option<&str>) -> [f32; 3] {
     let table = SHINE.get_or_init(|| {
-        dir.and_then(|d| std::fs::read_to_string(d.join(fmt::ACTOR_DIR).join("shine.txt")).ok())
+        dir.and_then(|d| nvv_cooked::files::read_to_string(d.join(fmt::ACTOR_DIR).join("shine.txt")).ok())
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {
@@ -3805,6 +3857,57 @@ mod tests {
                 assert_eq!(out, serial);
             }
         }
+    }
+
+    #[test]
+    fn a_kept_object_palette_is_the_one_made_afresh() {
+        let pose = |x: f32, turn: f32| {
+            let q = Quat::from_rotation_z(turn);
+            Pose { t: [x, 0.0, 1.0], q: [q.w, q.x, q.y, q.z], s: 1.0 }
+        };
+        let bind = vec![Affine3A::IDENTITY, Affine3A::from_translation(Vec3::X * 10.0)];
+        let sk = Rc::new(SkelRt {
+            parents: vec![None, Some(0)],
+            orig_bind_local: bind.clone(),
+            inv_bind_world: bind.iter().map(|b| b.inverse()).collect(),
+            bind_local: bind,
+            weapon_bone: None,
+            names: vec!["root".into(), "door".into()],
+            upper: vec![false; 2],
+            accum: None,
+        });
+        let model = || Rc::new(ModelRt { palette: vec![1, 0], batches: Vec::new(), tex_ids: Vec::new(), custom: false, file_index: Vec::new(), levels: Vec::new(),
+            unlit: Vec::new(), skin: Vec::new(), shine: Vec::new(), falloff: Vec::new(), looks: Vec::new(), center: Vec3::X, radius: 1.0,
+            body_size: (1.0, 1.0), additive: false, file_batches: Vec::new() });
+        let m = model();
+        let anim = || Rc::new(AnimRt { fps: 10.0, bones: vec![1], frames: vec![vec![pose(10.0, 0.0)], vec![pose(12.0, 0.4)], vec![pose(15.0, 1.1)]] });
+        let (a, b) = (anim(), anim());
+        let bits = |k: &ObjectKept| (k.pal.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), k.span);
+        let mut clips: Vec<Option<ObjectClip>> = vec![None];
+        for hold in [true, false] {
+            for t in [0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.4, 7.0] {
+                clips.push(Some((a.clone(), t, hold)));
+                clips.push(Some((b.clone(), t, hold)));
+            }
+        }
+        for from in &clips {
+            for to in &clips {
+                let kept = ObjectKept::new(&sk, &m, from.as_ref(), true);
+                if kept.holds(&sk, &m, to.as_ref(), true) {
+                    assert_eq!(bits(&kept), bits(&ObjectKept::new(&sk, &m, to.as_ref(), true)));
+                }
+            }
+        }
+        // A clip held past its end is not posed again; a looping one and another model are.
+        let at = |t: f32, hold: bool| Some((a.clone(), t, hold));
+        let held = ObjectKept::new(&sk, &m, at(0.4, true).as_ref(), false);
+        assert!(held.holds(&sk, &m, at(7.0, true).as_ref(), false));
+        assert!(!held.holds(&sk, &m, at(0.05, true).as_ref(), false));
+        assert!(!held.holds(&sk, &m, at(0.4, false).as_ref(), false));
+        assert!(!held.holds(&sk, &m, None, false));
+        assert!(!held.holds(&sk, &model(), at(0.4, true).as_ref(), false));
+        // Its middle's reach was not worked out: made again when it is wanted.
+        assert!(!held.holds(&sk, &m, at(0.4, true).as_ref(), true));
     }
 
     #[test]

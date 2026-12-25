@@ -27,7 +27,7 @@ impl Default for Achievements {
 impl Achievements {
     pub fn load() -> Self {
         let catalog_path = Path::new(crate::config::cooked_dir()).join(achievements::CATALOG_FILE);
-        let catalog = std::fs::read(&catalog_path)
+        let catalog = nvv_cooked::files::read(&catalog_path)
             .and_then(|bytes| Ok(serde_json::from_slice::<Catalog>(&bytes)?))
             .or_else(|error| {
                 // Optional private compatibility build for older cooked data.

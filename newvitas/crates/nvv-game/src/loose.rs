@@ -377,7 +377,7 @@ impl LooseSet {
 
     /// Reads `actors/loose.txt` under the cooked folder `dir` (empty without it).
     pub fn read(dir: &Path) -> LooseSet {
-        let text = std::fs::read_to_string(dir.join("actors").join("loose.txt")).unwrap_or_default();
+        let text = nvv_cooked::files::read_to_string(dir.join("actors").join("loose.txt")).unwrap_or_default();
         let mut set = LooseSet::default();
         set.wind = WindData::load(dir);
         let mut model_ix: HashMap<String, u16> = HashMap::new();
@@ -422,11 +422,11 @@ impl LooseSet {
         }
         set.made_from = set.objs.len();
         set.objs.shrink_to(set.made_from + Self::ROOM);
-        let shapes = std::fs::read_to_string(dir.join("actors").join(BodyShape::FILE)).unwrap_or_default();
+        let shapes = nvv_cooked::files::read_to_string(dir.join("actors").join(BodyShape::FILE)).unwrap_or_default();
         let mut own: HashMap<String, Arc<BodyShape>> = shapes.lines().filter_map(BodyShape::parse).map(|(m, s)| (m, Arc::new(s))).collect();
         set.shapes = set.models.iter().enumerate().filter_map(|(i, m)| Some((i as u16, own.remove(m)?))).collect();
         set.item_shapes = own;
-        let looks = std::fs::read_to_string(dir.join("actors").join(nvv_cooked::loose::ItemLook::FILE)).unwrap_or_default();
+        let looks = nvv_cooked::files::read_to_string(dir.join("actors").join(nvv_cooked::loose::ItemLook::FILE)).unwrap_or_default();
         set.looks = looks.lines().filter_map(nvv_cooked::loose::ItemLook::parse).map(|l| (l.base, l)).collect();
         set
     }
@@ -833,7 +833,7 @@ impl WindData {
     fn load(dir: &Path) -> Self {
         use std::io::Read;
         let mut text = String::new();
-        let Ok(file) = std::fs::File::open(dir.join("actors/wind.txt")) else {
+        let Ok(file) = nvv_cooked::files::open(dir.join("actors/wind.txt")) else {
             // Private code-only updates for a pre-wind base cook. Never use
             // another profile's FormIDs. A current cook always takes priority.
             if dir == Path::new("ux0:data/newvitas/cooked") {

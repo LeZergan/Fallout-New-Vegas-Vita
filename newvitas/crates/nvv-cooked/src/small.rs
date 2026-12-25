@@ -9,6 +9,7 @@
 //! start's are also kept in one file outside the cooked folder ([`recall`]: one read), and the
 //! folder is still read after it, what differs replaced and that file made anew ([`keep`]).
 
+use crate::files;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -17,7 +18,7 @@ use std::sync::{Arc, RwLock};
 const MOST: u64 = 2 << 20;
 const LARGEST: u64 = 256 << 10;
 /// What is kept: a folder's `.txt` files whose name begins so.
-const KEPT: [(&str, &str); 3] = [("weapon", ""), ("sky", "climate_"), ("", crate::worlds::DISTANT_FILE)];
+const KEPT: [(&str, &str); 4] = [("weapon", ""), ("sky", "climate_"), ("", crate::worlds::DISTANT_FILE), ("", files::PLUGINS_FILE)];
 
 #[derive(PartialEq)]
 struct Small {
@@ -42,12 +43,12 @@ fn read(cooked: &Path) -> Small {
         let names: Option<Vec<String>> = if begins.ends_with(".txt") {
             Some(vec![begins.to_string()])
         } else {
-            std::fs::read_dir(&dir).and_then(|d| d.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect::<std::io::Result<_>>()).ok()
+            files::list_whole(&dir).ok().map(|l| l.iter().map(|p| files::name(p)).collect())
         };
         let Some(names) = names else { continue };
         let mut whole = true;
         for name in names.into_iter().filter(|n| kind(sub, n) == Some(k)) {
-            let text = std::fs::File::open(dir.join(&name)).and_then(|f| {
+            let text = files::open(dir.join(&name)).and_then(|f| {
                 use std::io::Read;
                 let mut b = Vec::new();
                 f.take(LARGEST.min(room) + 1).read_to_end(&mut b)?;
@@ -160,7 +161,7 @@ pub fn text(cooked: &Path, sub: &str, name: &str) -> Option<Arc<str>> {
     match known {
         Some(Known::Text(t)) => Some(t),
         Some(Known::Missing) => None,
-        _ => std::fs::read_to_string(cooked.join(sub).join(name)).ok().map(Into::into),
+        _ => files::read_to_string(cooked.join(sub).join(name)).ok().map(Into::into),
     }
 }
 

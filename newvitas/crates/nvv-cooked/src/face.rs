@@ -31,7 +31,7 @@ pub struct FaceRigs {
 impl FaceRigs {
     pub fn load(cooked: &Path) -> FaceRigs {
         let mut rigs = FaceRigs::default();
-        let Ok(text) = std::fs::read_to_string(cooked.join(crate::actors::ACTOR_DIR).join("faces.txt")) else { return rigs };
+        let Ok(text) = crate::files::read_to_string(cooked.join(crate::actors::ACTOR_DIR).join("faces.txt")) else { return rigs };
         for line in text.lines() {
             let f: Vec<&str> = line.split_whitespace().collect();
             if let [model, batch, first, count, set] = f.as_slice() {
@@ -67,7 +67,7 @@ pub struct MorphSet {
 
 impl MorphSet {
     pub fn load(cooked: &Path, name: &str) -> Option<MorphSet> {
-        MorphSet::from_bytes(&std::fs::read(cooked.join(crate::actors::ACTOR_DIR).join("faces").join(name)).ok()?)
+        MorphSet::from_bytes(&crate::files::read(cooked.join(crate::actors::ACTOR_DIR).join("faces").join(name)).ok()?)
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<MorphSet> {

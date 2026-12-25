@@ -237,7 +237,7 @@ impl Objects {
 
     /// Reads `actors/objects.txt` under the cooked folder `dir` (empty without it).
     pub fn load(dir: &std::path::Path) -> Objects {
-        std::fs::read_to_string(dir.join(crate::actors::ACTOR_DIR).join("objects.txt")).map(|t| Objects::read(&t)).unwrap_or_default()
+        crate::files::read_to_string(dir.join(crate::actors::ACTOR_DIR).join("objects.txt")).map(|t| Objects::read(&t)).unwrap_or_default()
     }
 
     /// The references listed (left out of the cells' bake and collision).

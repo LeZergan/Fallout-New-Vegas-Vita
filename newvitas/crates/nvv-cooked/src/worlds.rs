@@ -102,12 +102,12 @@ fn read_distant(text: &str) -> Vec<(u32, (i32, i32))> {
 
 /// The cooked worldspaces of a cooked folder (none when it has no `worlds.txt`).
 pub fn load(dir: &std::path::Path) -> Vec<WorldInfo> {
-    std::fs::read_to_string(dir.join(FILE)).ok().and_then(|t| read(&t).ok()).unwrap_or_default()
+    crate::files::read_to_string(dir.join(FILE)).ok().and_then(|t| read(&t).ok()).unwrap_or_default()
 }
 
 /// The other worldspaces' map markers of a cooked folder: (worldspace, position, name).
 pub fn load_places(dir: &std::path::Path) -> Vec<(u32, [f32; 3], String)> {
-    std::fs::read_to_string(dir.join(PLACES_FILE))
+    crate::files::read_to_string(dir.join(PLACES_FILE))
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {

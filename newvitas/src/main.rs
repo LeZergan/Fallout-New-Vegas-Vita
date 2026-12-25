@@ -207,9 +207,16 @@ fn small_files() -> std::path::PathBuf {
 /// by one (16-45 s on the Vita), and held frames for 100-340 ms where it asked for one meanwhile.
 /// What changed on the card without its list is still found by `small::keep`, the same start.
 fn small_stamp() -> String {
-    let list = std::fs::metadata(std::path::Path::new(config::cooked_dir()).join("weapon/list.txt")).ok();
+    let list = nvv_cooked::files::metadata(std::path::Path::new(config::cooked_dir()).join("weapon/list.txt")).ok();
     let when = list.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    format!("1 {} {} {when}", config::cooked_dir(), list.map_or(0, |m| m.len()))
+    let mut stamp = format!("1 {} {} {when}", config::cooked_dir(), list.map_or(0, |m| m.len()));
+    // Mods as a layer: which one, and when it was put on the card.
+    if nvv_cooked::files::stamp() != 0 {
+        let put = std::fs::metadata(std::path::Path::new(config::cooked_dir()).join(nvv_cooked::files::LAYER_FILE)).and_then(|m| m.modified()).ok();
+        let put = put.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        stamp += &format!(" {:016x} {put}", nvv_cooked::files::stamp());
+    }
+    stamp
 }
 
 fn main() {

@@ -47,7 +47,7 @@ impl Region {
 
 /// Reads `sky/regions.txt` (`nvv-music`).
 pub fn read_regions(dir: &Path) -> Vec<Region> {
-    let text = std::fs::read_to_string(dir.join("sky").join("regions.txt")).unwrap_or_default();
+    let text = nvv_cooked::files::read_to_string(dir.join("sky").join("regions.txt")).unwrap_or_default();
     let hex = |s: Option<&&str>| s.and_then(|v| u32::from_str_radix(v, 16).ok()).unwrap_or(0);
     let mut out: Vec<Region> = Vec::new();
     for l in text.lines() {

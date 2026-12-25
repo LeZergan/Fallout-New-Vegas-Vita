@@ -132,9 +132,20 @@ impl LipAnim {
     }
 }
 
+/// The voices a cooked folder has lip animations of.
+pub fn names(cooked: &Path) -> std::collections::HashSet<u64> {
+    let index = std::fs::read(cooked.join(DIR).join(INDEX)).unwrap_or_default();
+    index.get(HEAD as usize..).unwrap_or_default().chunks_exact(20).map(|e| u64::from_le_bytes(e[..8].try_into().unwrap())).collect()
+}
+
 /// The lip pack of a cooked folder, read on demand.
 pub struct LipPack {
     dir: PathBuf,
+    index: PathBuf,
+    /// The number of its first part (`crate::files::LAYER_PARTS` for a layer's).
+    first: usize,
+    /// The pack of the mods played, asked first: an animation of length 0 is gone.
+    own: Option<Box<LipPack>>,
     starts: Vec<u32>,
     /// The index and the parts, opened once and kept open (an open on the card at each
     /// line held the frame).
@@ -145,19 +156,28 @@ pub struct LipPack {
 impl LipPack {
     pub fn open(cooked: &Path) -> Option<LipPack> {
         let dir = cooked.join(DIR);
-        let mut f = File::open(dir.join(INDEX)).ok()?;
+        let index = dir.join(INDEX);
+        let own = if crate::files::layer_has(&index) { Self::open_one(&dir, crate::files::at(&index).into_owned(), crate::files::LAYER_PARTS as usize) } else { None };
+        match Self::open_one(&dir, crate::files::below(&index).into_owned(), 0) {
+            Some(base) => Some(LipPack { own: own.map(Box::new), ..base }),
+            None => own,
+        }
+    }
+
+    fn open_one(dir: &Path, index: PathBuf, first: usize) -> Option<LipPack> {
+        let mut f = File::open(&index).ok()?;
         let mut head = vec![0u8; HEAD as usize];
         f.read_exact(&mut head).ok()?;
         if &head[0..4] != b"NVVP" || u32::from_le_bytes(head[4..8].try_into().ok()?) != 2 {
             return None;
         }
         let starts = head[12..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        Some(LipPack { dir, starts, idx: Mutex::new(Some(f)), parts: Mutex::new(Vec::new()) })
+        Some(LipPack { dir: dir.to_path_buf(), index, first, own: None, starts, idx: Mutex::new(Some(f)), parts: Mutex::new(Vec::new()) })
     }
 
-    /// How many animations it holds.
+    /// How many animations it holds (one the mods changed counts twice).
     pub fn len(&self) -> usize {
-        self.starts.last().copied().unwrap_or(0) as usize
+        self.starts.last().copied().unwrap_or(0) as usize + self.own.as_ref().map_or(0, |o| o.len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -166,6 +186,14 @@ impl LipPack {
 
     /// The animation of voice `key`, if the pack has it.
     pub fn read(&self, key: u64) -> Option<LipAnim> {
+        if let Some((own, row)) = self.own.as_ref().and_then(|o| Some((o, o.row(key)?))) {
+            return own.read_row(row);
+        }
+        self.read_row(self.row(key)?)
+    }
+
+    /// Where animation `key` is: its part, offset and length.
+    fn row(&self, key: u64) -> Option<(usize, u64, usize)> {
         let b = (key & 0xFF) as usize;
         let (a, z) = (*self.starts.get(b)? as u64, *self.starts.get(b + 1)? as u64);
         if z <= a {
@@ -175,7 +203,7 @@ impl LipPack {
         {
             let mut g = self.idx.lock().unwrap_or_else(|p| p.into_inner());
             if g.is_none() {
-                *g = File::open(self.dir.join(INDEX)).ok();
+                *g = File::open(&self.index).ok();
             }
             let f = g.as_mut()?;
             if f.seek(SeekFrom::Start(HEAD + a * 20)).is_err() || f.read_exact(&mut buf).is_err() {
@@ -187,12 +215,19 @@ impl LipPack {
         let part = u16::from_le_bytes([e[8], e[9]]) as usize;
         let off = u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64;
         let len = u32::from_le_bytes(e[16..20].try_into().unwrap()) as usize;
+        Some((part, off, len))
+    }
+
+    fn read_row(&self, (part, off, len): (usize, u64, usize)) -> Option<LipAnim> {
+        if len == 0 {
+            return None;
+        }
         let mut parts = self.parts.lock().unwrap_or_else(|p| p.into_inner());
         if parts.len() <= part {
             parts.resize_with(part + 1, || None);
         }
         if parts[part].is_none() {
-            parts[part] = File::open(self.dir.join(format!("lips.{part:03}"))).ok();
+            parts[part] = crate::files::open(self.dir.join(format!("lips.{:03}", self.first + part))).ok();
         }
         let file = parts[part].as_mut()?;
         let mut bytes = vec![0u8; len];

@@ -84,6 +84,10 @@ fn main() {
     // --distant: the distant looks of the other worldspaces (the Strip from its gate, Freeside,
     // Boulder City), for a cook that had the Mojave's alone.
     let distant = args.iter().position(|a| a == "--distant").map(|i| args.remove(i)).is_some();
+    // --placed-water: `water/placed.txt` alone (the cells leave placed water out by themselves).
+    let placed_water = args.iter().position(|a| a == "--placed-water").map(|i| args.remove(i)).is_some();
+    // --pictures: cooking mods, the pictures they change of those the plain game's cook has.
+    let pictures = args.iter().position(|a| a == "--pictures").map(|i| args.remove(i)).is_some();
     let survey = args.iter().position(|a| a == "--survey").map(|i| args.remove(i)).is_some();
     let interiors: Option<usize> = opt_interiors(&mut args);
     if args.len() < 4 {
@@ -96,7 +100,7 @@ fn main() {
     let plugins: Vec<&str> = args[3..].iter().map(|s| s.as_str()).collect();
 
     let t = Instant::now();
-    let store = nvv_esm::Store::open(&data, &plugins, 256 << 20).expect("record store");
+    let store = nvv_esm::Store::open_files(&|name| fnv_vfs::layers::file(&data, name), &plugins, 256 << 20, nvv_esm::DEFAULT_READ_CHUNK).expect("record store");
     let schema = fnv_nif::schema::Schema::load_dir(&schema_dir).expect("nif schema");
     let vfs = Vfs::open(&data, &plugins);
     let mut cooker = Cooker::new(&store, vfs, schema, out.clone(), skip_mips);
@@ -105,6 +109,19 @@ fn main() {
     if survey {
         let (worlds, rooms) = cooker.survey(world, dlc, interiors.unwrap_or(usize::MAX)).expect("survey");
         println!("survey: {worlds} worldspaces besides the Mojave and {rooms} interiors to cook, in {:.1} s", t.elapsed().as_secs_f32());
+        return;
+    }
+
+    if pictures || placed_water {
+        if pictures {
+            let (n, glows) = cooker.cook_pictures().expect("cook the pictures");
+            println!("pictures: {n} of the game's made again, {glows} glows, in {:.1} s", t.elapsed().as_secs_f32());
+        }
+        if placed_water {
+            let (_, n) = cooker.cook_pools().expect("cook the placed waters");
+            println!("placed water: {n} volumes, in {:.1} s", t.elapsed().as_secs_f32());
+        }
+        cooker.write_wanted().expect("wanted.txt");
         return;
     }
 
@@ -334,7 +351,7 @@ fn main() {
             let at = data.interiors.iter().position(|i| i.cell == made.cell).expect("listed");
             data.interiors[at] = made;
         }
-        std::fs::write(&list, data.write()).expect("interiors.txt");
+        nvv_cook::over::write_anew(&list, data.write().as_bytes()).expect("interiors.txt");
         println!("lighting templates: {} interiors cooked again, {} lines changed, in {:.1} s", n.0, n.1, t.elapsed().as_secs_f32());
     }
     if switched {
@@ -472,7 +489,7 @@ fn main() {
             );
             infos.push(info);
         }
-        std::fs::write(out.join(nvv_cooked::worlds::FILE), nvv_cooked::worlds::write(&infos)).expect("worlds.txt");
+        nvv_cook::over::write_anew(&out.join(nvv_cooked::worlds::FILE), nvv_cooked::worlds::write(&infos).as_bytes()).expect("worlds.txt");
         let n = cooker.cook_world_places(&found).expect("world places");
         println!("map markers in those worldspaces: {n}");
         let mut climate_worlds = vec![world];
@@ -494,7 +511,7 @@ fn main() {
         for i in infos.iter_mut() {
             i.root = canonical.get(&i.root).copied().unwrap_or(i.root);
         }
-        std::fs::write(out.join(nvv_cooked::worlds::FILE), nvv_cooked::worlds::write(&infos)).expect("worlds.txt");
+        nvv_cook::over::write_anew(&out.join(nvv_cooked::worlds::FILE), nvv_cooked::worlds::write(&infos).as_bytes()).expect("worlds.txt");
         // The other map roots' pictures (the add-ons' maps).
         let roots: std::collections::BTreeSet<u32> = infos.iter().map(|i| i.root).filter(|&r| r != world).collect();
         for r in roots {

@@ -551,8 +551,12 @@ pub fn read_texture(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
     if let Some(b) = texpak::prefetched_texture(name) {
         return Some(b);
     }
-    let packed = texpak::pack(dir).and_then(|p| p.shared(p.entry(name)?));
-    unpack_shared(packed.or_else(|| std::fs::read(texture_path(dir, name)).ok().map(Into::into))?)
+    let pack = texpak::pack(dir);
+    let packed = pack.as_ref().and_then(|p| p.shared(p.entry(name)?));
+    if packed.is_none() && pack.is_some_and(|p| p.is_gone(name)) {
+        return None;
+    }
+    unpack_shared(packed.or_else(|| files::read(texture_path(dir, name)).ok().map(Into::into))?)
 }
 
 /// A texture file's bytes, unpacked when it is packed.
@@ -586,6 +590,8 @@ pub fn read_textures(dir: &std::path::Path, names: &[String]) -> Vec<Option<Vec<
 }
 
 pub mod codec;
+pub mod files;
+pub mod lists;
 pub mod lying;
 pub mod falloff;
 pub mod gputex;

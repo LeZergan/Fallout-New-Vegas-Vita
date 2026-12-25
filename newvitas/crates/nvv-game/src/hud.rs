@@ -134,7 +134,7 @@ impl HudArt {
     pub fn load(r: &mut Renderer, cooked: &Path) -> HudArt {
         let dir = cooked.join("ui").join("hud");
         let mut load = |name: &str| {
-            let bytes = std::fs::read(dir.join(name)).ok()?;
+            let bytes = nvv_cooked::files::read(dir.join(name)).ok()?;
             let gl = &r.gl;
             r.textures.load_dds_smooth(gl, &format!("hud_{name}"), &bytes)
         };
@@ -171,7 +171,7 @@ impl HudArt {
             xp_bracket: load("xp_bracket.dds"),
             xp_pointer: load("xp_pointer.dds"),
             grenade: load("grenade.dds"),
-            air: std::fs::read_to_string(dir.join("air_meter.txt")).ok().as_deref().and_then(crate::breathmeter::AirModel::parse).and_then(|m| Some((load("air_meter.dds")?, m))),
+            air: nvv_cooked::files::read_to_string(dir.join("air_meter.txt")).ok().as_deref().and_then(crate::breathmeter::AirModel::parse).and_then(|m| Some((load("air_meter.dds")?, m))),
             crosshair_filled: load_piece(r, &dir, "crosshair_filled"),
             info_divider: load_piece(r, &dir, "info_divider"),
             message_bracket: load_piece(r, &dir, "message_bracket"),
@@ -245,7 +245,7 @@ impl HudArt {
 /// A piece of the shared atlas `nvv-loading` cut out (`<name>.rgba`: width, height, the
 /// RGBA texels), uploaded.
 fn load_piece(r: &mut Renderer, dir: &Path, name: &str) -> Option<usize> {
-    let bytes = std::fs::read(dir.join(format!("{name}.rgba"))).ok()?;
+    let bytes = nvv_cooked::files::read(dir.join(format!("{name}.rgba"))).ok()?;
     let w = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
     let h = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
     let texels = bytes.get(8..8 + (w * h * 4) as usize)?;

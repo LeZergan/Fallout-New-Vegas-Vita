@@ -82,7 +82,7 @@ impl ScriptToggled {
 
     /// Reads `actors/script_toggled.txt` under the cooked folder (empty without it).
     pub fn load(dir: &std::path::Path) -> ScriptToggled {
-        std::fs::read_to_string(dir.join(crate::actors::ACTOR_DIR).join("script_toggled.txt")).map(|t| ScriptToggled::read(&t)).unwrap_or_default()
+        crate::files::read_to_string(dir.join(crate::actors::ACTOR_DIR).join("script_toggled.txt")).map(|t| ScriptToggled::read(&t)).unwrap_or_default()
     }
 
     pub fn has(&self, reference: u32, base: u32) -> bool {

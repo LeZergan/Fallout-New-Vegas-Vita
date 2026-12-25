@@ -55,7 +55,7 @@ pub struct WeatherFx {
 impl WeatherFx {
     pub fn load(cooked: &Path) -> WeatherFx {
         let mut fx = HashMap::new();
-        for l in std::fs::read_to_string(cooked.join("sky").join("weather_fx.txt")).unwrap_or_default().lines() {
+        for l in nvv_cooked::files::read_to_string(cooked.join("sky").join("weather_fx.txt")).unwrap_or_default().lines() {
             let f: Vec<&str> = l.split(' ').collect();
             if f.len() < 14 || f[0] != "wfx" {
                 continue;

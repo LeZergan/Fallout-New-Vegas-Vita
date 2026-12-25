@@ -22,9 +22,78 @@
 //! actor <REF> x y z rot_z health dead(0/1)
 //! ```
 
+use fnv_save::{PluginEntry, PluginRemap};
 use glam::Vec3;
 use nvv_cooked::interiors::Place;
 use std::path::Path;
+
+/// How the plugins a save was made with stand to the ones played now. A form's first byte is
+/// its plugin's place in the load order, so another order means other forms: the original
+/// keeps the list in its saves and goes by it (`fnv_save::PluginRemap`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// The same, or some only added after them; or a save from before the list was kept.
+    AsIs,
+    /// All there, in another order.
+    Moved(PluginRemap),
+    /// Some are not there: the save is not loaded.
+    Missing(Vec<String>),
+}
+
+pub fn fit(saved: &[String], now: &[String]) -> Fit {
+    let entries: Vec<PluginEntry> = saved.iter().map(|n| PluginEntry { name: n.clone(), size: 0 }).collect();
+    let r = PluginRemap::from_names(&entries, now);
+    let missing = r.missing();
+    if !missing.is_empty() {
+        Fit::Missing(missing)
+    } else if r.is_identity() {
+        Fit::AsIs
+    } else {
+        Fit::Moved(r)
+    }
+}
+
+/// Why a save with [`Fit::Missing`] plugins is not loaded, for the player.
+pub fn missing_text(missing: &[String]) -> String {
+    let first = missing.first().map_or("", |m| m.as_str());
+    let more = if missing.len() > 1 { format!(" and {} more", missing.len() - 1) } else { String::new() };
+    format!("This save needs {first}{more}: choose its mods in MODS")
+}
+
+/// NVForever's game of a save (`nvf.json`), its forms in the order played now. `pairs`:
+/// `fnv_game::game::SAVE_PAIR_FIELDS`. What cannot be told apart from a number is refused.
+pub fn remap_game(game: &mut serde_json::Value, r: &PluginRemap, pairs: &[&str]) -> Result<(), String> {
+    // A script's own function kept in the save holds its code, whose forms are not marked.
+    if game.get("lambdas").and_then(|l| l.as_array()).is_some_and(|l| !l.is_empty()) {
+        return Err("a mod's script in the save cannot be moved to another load order".into());
+    }
+    fnv_save::remap_json_with(game, r, pairs);
+    script_values(game, r);
+    Ok(())
+}
+
+/// The forms in the script extender's values (`fnv_script::XVal::Ref`, written `{"Ref": n}`),
+/// which the walk above does not know.
+fn script_values(v: &mut serde_json::Value, r: &PluginRemap) {
+    match v {
+        serde_json::Value::Array(l) => l.iter_mut().for_each(|e| script_values(e, r)),
+        serde_json::Value::Object(o) => {
+            let form = if o.len() == 1 { o.get("Ref").and_then(|n| n.as_u64()).and_then(|n| u32::try_from(n).ok()) } else { None };
+            if let Some(id) = form {
+                let (fnv_save::Remapped::Kept(n) | fnv_save::Remapped::Gone(n)) = r.form(id);
+                o.insert("Ref".into(), n.into());
+            } else {
+                o.values_mut().for_each(|e| script_values(e, r));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A form of a plugin the save's own list did not have.
+pub fn is_gone(id: u32) -> bool {
+    fnv_save::is_gone(id)
+}
 
 const HEADER: &str = "newvitas save 1";
 
@@ -113,6 +182,43 @@ fn place_of(s: &str) -> Option<Place> {
 }
 
 impl SaveGame {
+    /// Its forms in the order played now; false (and nothing changed) when the place the
+    /// player is in is of no plugin of the save's.
+    pub fn remap(&mut self, r: &PluginRemap) -> bool {
+        let place = |p: Place| {
+            Some(match p {
+                Place::Exterior(w) => Place::Exterior(r.map(w)?),
+                Place::Interior(c) => Place::Interior(r.map(c)?),
+            })
+        };
+        let Some(here) = place(self.place) else { return false };
+        self.place = here;
+        self.marker = self.marker.and_then(|(w, x, y)| Some((r.map(w)?, x, y)));
+        self.shots = std::mem::take(&mut self.shots)
+            .into_iter()
+            .filter_map(|s| {
+                let shooter = match s.shooter {
+                    Some(id) => Some(r.map(id)?),
+                    None => None,
+                };
+                Some(ShotSave { weapon: r.map(s.weapon)?, shooter, place: place(s.place)?, ..s })
+            })
+            .collect();
+        self.ai = self.ai.take().and_then(|text| {
+            let mut v: serde_json::Value = serde_json::from_str(&text).ok()?;
+            fnv_save::remap_json(&mut v, r);
+            serde_json::to_string(&v).ok()
+        });
+        self.weapons = self.weapons.take().and_then(|(held, carried)| Some((r.map(held)?, carried.into_iter().filter_map(|(id, mag)| Some((r.map(id)?, mag))).collect())));
+        for slot in &mut self.hotkeys {
+            *slot = slot.and_then(|id| r.map(id));
+        }
+        self.chosen_ammo = std::mem::take(&mut self.chosen_ammo).into_iter().filter_map(|(w, a)| Some((r.map(w)?, r.map(a)?))).collect();
+        self.taken = self.taken.iter().filter_map(|&id| r.map(id)).collect();
+        self.actors = std::mem::take(&mut self.actors).into_iter().filter_map(|a| Some(ActorSave { form_id: r.map(a.form_id)?, ..a })).collect();
+        true
+    }
+
     pub fn to_text(&self) -> String {
         let v = |p: Vec3| format!("{:.1} {:.1} {:.1}", p.x, p.y, p.z);
         let mut t = format!(
@@ -401,5 +507,63 @@ mod tests {
         assert_eq!(SaveGame::read(&f), Some(sample()));
         assert!(!dir.join("save.tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod load_order_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn names(l: &[&str]) -> Vec<String> {
+        l.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn moved(saved: &[&str], now: &[&str]) -> PluginRemap {
+        match fit(&names(saved), &names(now)) {
+            Fit::Moved(r) => r,
+            f => panic!("{f:?}"),
+        }
+    }
+
+    #[test]
+    fn a_save_fits_is_moved_or_names_what_is_missing() {
+        let now = names(&["FalloutNV.esm", "Some Mod.esp", "Other.esp"]);
+        assert_eq!(fit(&[], &now), Fit::AsIs, "a save from before the list");
+        assert_eq!(fit(&names(&["falloutnv.esm", "some mod.ESP"]), &now), Fit::AsIs, "one added after them");
+        assert!(matches!(fit(&names(&["FalloutNV.esm", "Other.esp"]), &now), Fit::Moved(_)));
+        let Fit::Missing(m) = fit(&names(&["FalloutNV.esm", "Gone One.esp", "Other.esp", "Gone Two.esp"]), &now) else { panic!() };
+        assert_eq!(m, ["Gone One.esp", "Gone Two.esp"]);
+        assert_eq!(missing_text(&m), "This save needs Gone One.esp and 1 more: choose its mods in MODS");
+        assert_eq!(missing_text(&m[..1]), "This save needs Gone One.esp: choose its mods in MODS");
+    }
+
+    #[test]
+    fn every_form_of_the_world_half_moves() {
+        let r = moved(&["Base.esm", "A.esp", "B.esp"], &["Base.esm", "B.esp", "A.esp"]);
+        let text = "newvitas save 1\nplace I01000010\npos 1 2 3\nlook 0 0\noutside 1 2 3\nhour 10\nhealth 50\ngun 1 2\nkills 0\nai {\"0x01000011\":{\"at\":\"0x00000012\"}}\nmarker 02000013 5 6\nshot laid 01000014 02000015 W01000016 1 2 3 0 0 1 0.5\nweapons 01000017 01000017:5 00000018:6\nammotype 01000019 0200001A\nhotkeys 0100001B 0 0 0 0 0 0 0\ntaken 0200001C FF000001\nactor 0100001D 1.0 2.0 3.0 0 10 0\n";
+        let mut s = SaveGame::parse(text).unwrap();
+        assert!(s.remap(&r));
+        assert_eq!(s.place, Place::Interior(0x0200_0010));
+        assert_eq!(s.ai.as_deref(), Some("{\"0x02000011\":{\"at\":\"0x00000012\"}}"));
+        assert_eq!(s.marker.unwrap().0, 0x0100_0013);
+        assert_eq!((s.shots[0].weapon, s.shots[0].shooter, s.shots[0].place), (0x0200_0014, Some(0x0100_0015), Place::Exterior(0x0200_0016)));
+        assert_eq!(s.weapons, Some((0x0200_0017, vec![(0x0200_0017, 5), (0x18, 6)])));
+        assert_eq!(s.chosen_ammo.clone().into_iter().collect::<Vec<_>>(), [(0x0200_0019, 0x0100_001A)]);
+        assert_eq!(s.hotkeys[0], Some(0x0200_001B));
+        assert_eq!(s.taken, [0x0100_001C, 0xFF00_0001], "a form made in play stays");
+        assert_eq!(s.actors[0].form_id, 0x0200_001D);
+        // A place of no plugin the save lists.
+        s.place = Place::Interior(0x0900_0001);
+        assert!(!s.remap(&r));
+    }
+
+    #[test]
+    fn the_games_half_moves_with_the_script_values_and_refuses_script_functions() {
+        let r = moved(&["Base.esm", "A.esp", "B.esp"], &["Base.esm", "B.esp", "A.esp"]);
+        let mut g = json!({ "refs": { "0x01000001": { "base": "0x02000002" } }, "then": ["0x01000003", "0x00000004"], "vars": [{ "ref": 0x0100_0005u32 }, { "Ref": 0x0200_0006u32 }, { "Num": 16777223.0 }], "lambdas": [] });
+        remap_game(&mut g, &r, &["then"]).unwrap();
+        assert_eq!(g, json!({ "refs": { "0x02000001": { "base": "0x01000002" } }, "then": ["0x02000003", "0x00000004"], "vars": [{ "ref": 0x0200_0005u32 }, { "Ref": 0x0100_0006u32 }, { "Num": 16777223.0 }], "lambdas": [] }));
+        assert!(remap_game(&mut json!({ "lambdas": [{}] }), &r, &[]).is_err());
     }
 }

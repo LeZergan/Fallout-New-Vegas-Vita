@@ -101,7 +101,7 @@ pub struct Intro {
 impl Intro {
     /// Whether the cooked film is there.
     pub fn available(cooked: &Path) -> bool {
-        cooked.join("video").join("intro.nvj").exists()
+        nvv_cooked::files::exists(cooked.join("video").join("intro.nvj"))
     }
 
     /// Starts the film (None when it cannot: logged).

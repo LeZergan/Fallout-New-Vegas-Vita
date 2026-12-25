@@ -174,8 +174,8 @@ impl Loot {
 
     /// Reads `actors/loot.txt` under the cooked folder (an empty table without it).
     pub fn load(dir: &Path) -> Loot {
-        let mut l = Loot::parse(&std::fs::read_to_string(dir.join("actors").join("loot.txt")).unwrap_or_default());
-        l.add_containers(&std::fs::read_to_string(dir.join("actors").join("containers.txt")).unwrap_or_default());
+        let mut l = Loot::parse(&nvv_cooked::files::read_to_string(dir.join("actors").join("loot.txt")).unwrap_or_default());
+        l.add_containers(&nvv_cooked::files::read_to_string(dir.join("actors").join("containers.txt")).unwrap_or_default());
         l
     }
 

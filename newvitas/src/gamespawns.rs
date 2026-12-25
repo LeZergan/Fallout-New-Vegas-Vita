@@ -40,7 +40,7 @@ pub struct Prop {
 
 /// Reads `actors/props.txt` (`nvv-actors --spawns`): `<base> <model> <scale>` a line.
 pub fn read_props(dir: &std::path::Path) -> std::collections::HashMap<u32, (String, f32)> {
-    let text = std::fs::read_to_string(dir.join("actors").join("props.txt")).unwrap_or_default();
+    let text = nvv_cooked::files::read_to_string(dir.join("actors").join("props.txt")).unwrap_or_default();
     text.lines()
         .filter_map(|l| {
             let mut f = l.split(' ');

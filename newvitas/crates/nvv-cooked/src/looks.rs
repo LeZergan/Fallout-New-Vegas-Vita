@@ -225,10 +225,10 @@ impl Looks {
     /// The prepared folder's file; empty without one.
     pub fn load(dir: &Path) -> Looks {
         let path = dir.join(crate::actors::ACTOR_DIR).join(FILE);
-        if std::fs::metadata(&path).map_or(true, |m| m.len() > MAX_BYTES) {
+        if crate::files::metadata(&path).map_or(true, |m| m.len() > MAX_BYTES) {
             return Looks::default();
         }
-        std::fs::read_to_string(&path).map(|t| Looks::parse(&t)).unwrap_or_default()
+        crate::files::read_to_string(&path).map(|t| Looks::parse(&t)).unwrap_or_default()
     }
 }
 

@@ -35,11 +35,17 @@ fn main() {
         lying(cooked);
         return;
     }
-    if !args.iter().any(|a| a == "--people") {
-        world_and_textures(cooked, clean_loose);
-        lying(cooked);
+    if args.iter().any(|a| a == "--people") {
+        people(cooked, clean_loose);
+        return;
     }
-    people(cooked, clean_loose);
+    // The world first: the textures go in the order its cells need them. Then what does not need each other.
+    world_only(cooked, clean_loose);
+    std::thread::scope(|s| {
+        s.spawn(|| lying(cooked));
+        s.spawn(|| people(cooked, clean_loose));
+        textures(cooked, clean_loose);
+    });
 }
 
 /// What lies on what in the packed cells, for the renderer to keep apart.
@@ -65,24 +71,7 @@ fn world_only(cooked: &std::path::Path, clean_loose: bool) {
     }
 }
 
-fn world_and_textures(cooked: &std::path::Path, clean_loose: bool) {
-    // The world first: the textures go in the order its cells need them.
-    let t = std::time::Instant::now();
-    match nvv_cooked::worldpak::write(cooked, clean_loose) {
-        Ok(m) => println!(
-            "world: {} files, {:.1} MiB in {} parts ({} written, {} loose cleaned), in {:.1} s",
-            m.textures,
-            m.bytes as f64 / 1048576.0,
-            m.parts,
-            m.written,
-            m.cleaned,
-            t.elapsed().as_secs_f32()
-        ),
-        Err(e) => {
-            eprintln!("nvv-texpak: world: {e}");
-            std::process::exit(1);
-        }
-    }
+fn textures(cooked: &std::path::Path, clean_loose: bool) {
     let t = std::time::Instant::now();
     match nvv_cooked::texpak::write_clean(cooked, clean_loose) {
         Ok(m) => println!(

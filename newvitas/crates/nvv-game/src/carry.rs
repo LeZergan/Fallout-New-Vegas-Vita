@@ -35,7 +35,7 @@ pub struct Holsters(pub HashMap<String, HashMap<String, Holster>>);
 
 impl Holsters {
     pub fn load(cooked: &Path) -> Self {
-        Self::parse(&std::fs::read_to_string(cooked.join("actors").join("holsters.txt")).unwrap_or_default())
+        Self::parse(&nvv_cooked::files::read_to_string(cooked.join("actors").join("holsters.txt")).unwrap_or_default())
     }
 
     pub fn parse(text: &str) -> Self {

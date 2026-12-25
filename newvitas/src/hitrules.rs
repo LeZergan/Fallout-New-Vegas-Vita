@@ -25,7 +25,7 @@ impl CombatData {
     /// Reads `combat/` (`dir`); back: the data and notes on what was cooked before this
     /// build (fields defaulted, lines left out).
     pub fn load(dir: &Path) -> Result<(CombatData, Vec<String>), String> {
-        let text = std::fs::read_to_string(dir.join("rules.json")).map_err(|e| format!("combat/rules.json: {e}"))?;
+        let text = nvv_cooked::files::read_to_string(dir.join("rules.json")).map_err(|e| format!("combat/rules.json: {e}"))?;
         let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         // A field NVForever added after the data was cooked takes its default, so a newer
         // build still reads older data (a missing `grenade_roll_friction` once left the
@@ -41,7 +41,7 @@ impl CombatData {
             }
         }
         fn lines<T: serde::Serialize + serde::de::DeserializeOwned + Default>(path: &Path, stale: &mut Vec<String>) -> Result<Vec<(FormId, T)>, String> {
-            let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let text = nvv_cooked::files::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let mut out = Vec::new();
             let (mut defaulted, mut dropped) = (0, 0);
             for l in text.lines() {
@@ -88,7 +88,7 @@ impl CombatData {
         if let Ok(b) = lines_plain(&dir.join("body_parts.jsonl")) {
             forms.body_parts = b.into_iter().collect();
         }
-        let body_map = std::fs::read_to_string(dir.join("..").join("actors").join("gore_map.txt"))
+        let body_map = nvv_cooked::files::read_to_string(dir.join("..").join("actors").join("gore_map.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {
@@ -127,7 +127,7 @@ fn missing_field(cooked: &serde_json::Value, rules: bool) -> Option<String> {
 
 /// `<id> <json>` lines of a type without defaults (the form lists), each read or left out.
 fn lines_plain<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<(FormId, T)>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = nvv_cooked::files::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(text
         .lines()
         .filter_map(|l| {

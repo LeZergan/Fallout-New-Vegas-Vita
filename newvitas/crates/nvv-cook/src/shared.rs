@@ -37,6 +37,25 @@ pub fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1)).clamp(1, 24)
 }
 
+/// `job` on every item, on every thread of [`threads`]; the results in the items' order.
+pub fn each<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let take = || {
+        let mut mine = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(i) else { return mine };
+            mine.push((i, job(item)));
+        }
+    };
+    let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
+        let running: Vec<_> = (0..threads().min(items.len())).map(|_| s.spawn(&take)).collect();
+        running.into_iter().flat_map(|r| r.join().expect("cook worker")).collect()
+    });
+    done.sort_unstable_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
 impl CookStats {
     pub fn add(&mut self, o: CookStats) {
         for (k, n) in o.markers_skipped {

@@ -25,7 +25,7 @@ pub struct Catalogue {
 
 impl Catalogue {
     pub fn load(cooked: &Path) -> Self {
-        let text = std::fs::read_to_string(cooked.join("actors").join("creature_attacks.txt")).unwrap_or_default();
+        let text = nvv_cooked::files::read_to_string(cooked.join("actors").join("creature_attacks.txt")).unwrap_or_default();
         Self::parse(&text)
     }
 

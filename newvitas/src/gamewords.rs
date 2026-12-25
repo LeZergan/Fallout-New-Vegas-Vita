@@ -14,16 +14,6 @@ pub fn word(g: &Game, key: &str, english: &str) -> String {
     }
 }
 
-impl crate::gamelayer::GameLayer {
-    /// The game's word for `key`, else `english`.
-    pub fn word_of(&self, key: &str, english: &str) -> String {
-        match self {
-            crate::gamelayer::GameLayer::Running(g, ..) => said(g, key, english),
-            _ => english.to_string(),
-        }
-    }
-}
-
 /// `template` with its `%d`s filled in order.
 pub fn counted(template: &str, numbers: &[i32]) -> String {
     let mut out = String::with_capacity(template.len() + 4);

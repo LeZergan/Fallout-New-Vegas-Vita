@@ -5,8 +5,10 @@ pub mod bake;
 pub mod cutout;
 pub mod dxt;
 pub mod grass;
+pub mod over;
 pub mod people;
 pub mod relief;
+mod same;
 pub mod shared;
 pub mod trees;
 pub mod collision;
@@ -30,108 +32,39 @@ pub const MEDIUM_RADIUS: f32 = 500.0;
 /// distance limits cull a part of a cell instead of all of it.
 pub const CHUNK: f32 = 1024.0;
 
-/// The game's archives, lowest precedence first (same order as the runtime), and, for a
-/// mod profile's cook, the Data folder's loose files over them.
+/// The game's files as the cook sees them (`fnv_vfs::layers`): archives, loose files and mod folders, by the
+/// engine's own rules. Shared by the cook's threads: an archive is held only while its bytes are read.
+#[derive(Clone)]
 pub struct Vfs {
-    archives: Vec<fnv_bsa::Archive>,
-    /// The Data folder when its loose files count (`NVV_LOOSE_DATA=1`, set by `nvv-cooker
-    /// --mods`): as in the game, a loose file wins over every archive. A vanilla cook leaves
-    /// them out so that a copy holding other mods' loose files still cooks the plain game.
-    loose: Option<std::path::PathBuf>,
-    /// The archives' files, to open them again for another thread ([`Vfs::reopen`]).
-    paths: Vec<PathBuf>,
-}
-
-/// Whether this cook reads the Data folder's loose files (a mod profile's cook).
-pub fn loose_data() -> bool {
-    std::env::var("NVV_LOOSE_DATA").is_ok_and(|v| v == "1")
+    files: Arc<fnv_vfs::Vfs>,
+    /// Every path, lower case, sorted: a listing is a range of it.
+    paths: Arc<Vec<String>>,
 }
 
 impl Vfs {
     pub fn open(data_dir: &Path, plugins: &[&str]) -> Vfs {
-        let mut names: Vec<String> = ["Fallout - Textures.bsa", "Fallout - Textures2.bsa", "Fallout - Meshes.bsa", "Fallout - Misc.bsa", "Update.bsa"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        for p in plugins.iter().skip(1) {
-            let stem = p.rsplit_once('.').map_or(*p, |(s, _)| s);
-            names.push(format!("{stem} - Main.bsa"));
-            // A mod's own archive is often named after its plugin alone (`MyMod.bsa`).
-            names.push(format!("{stem}.bsa"));
+        let files = fnv_vfs::layers::open(data_dir, plugins);
+        for (name, why) in files.broken_archives() {
+            eprintln!("the archive {name} is damaged, what it holds may be missing: {why}");
         }
-        // Sound archives last: they hold only `sound\`, nothing else to shadow.
-        names.push("Fallout - Sound.bsa".to_string());
-        for p in plugins.iter().skip(1) {
-            let stem = p.rsplit_once('.').map_or(*p, |(s, _)| s);
-            names.push(format!("{stem} - Sounds.bsa"));
-        }
-        let loose = loose_data().then(|| data_dir.to_path_buf());
-        let paths = names.iter().map(|n| data_dir.join(n)).filter(|p| p.is_file()).collect();
-        Vfs::of(paths, loose)
+        let paths = Arc::new(files.paths(|_| true));
+        Vfs { files: Arc::new(files), paths }
     }
 
-    fn of(paths: Vec<PathBuf>, loose: Option<PathBuf>) -> Vfs {
-        Vfs { archives: paths.iter().filter_map(|p| fnv_bsa::Archive::open(p).ok()).collect(), loose, paths }
-    }
-
-    /// The same files open once more, for another thread to read at its own place.
+    /// The same files, for another thread.
     pub fn reopen(&self) -> Vfs {
-        Vfs::of(self.paths.clone(), self.loose.clone())
+        self.clone()
     }
 
-    /// A loose file under the Data folder (`meshes\x.nif`), when this cook reads them.
-    fn loose_file(&self, path: &str) -> Option<std::path::PathBuf> {
-        let d = self.loose.as_ref()?;
-        let f = d.join(path.replace('\\', "/"));
-        f.is_file().then_some(f)
-    }
-
-    /// The loose files under `prefix` (lower case, `\` separated, as the archives name them).
-    fn loose_list(&self, prefix: &str) -> Vec<String> {
-        let Some(d) = self.loose.as_ref() else { return Vec::new() };
-        let (dir, _) = prefix.rsplit_once('\\').unwrap_or(("", prefix));
-        let mut out = Vec::new();
-        let mut stack = vec![d.join(dir.replace('\\', "/"))];
-        while let Some(at) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&at) else { continue };
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if let Ok(rel) = p.strip_prefix(d) {
-                    let name = rel.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-                    if name.starts_with(prefix) {
-                        out.push(name);
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// Archive paths (lower case) starting with `prefix`, every archive, sorted, no repeats.
+    /// The paths (lower case) starting with `prefix`, sorted, no repeats.
     pub fn list(&self, prefix: &str) -> Vec<String> {
         let prefix = prefix.to_ascii_lowercase();
-        let mut out: Vec<String> = self.archives.iter().flat_map(|a| a.entries().map(|e| e.path().to_ascii_lowercase()).filter(|p| p.starts_with(&prefix)).collect::<Vec<_>>()).collect();
-        out.extend(self.loose_list(&prefix));
-        out.sort();
-        out.dedup();
-        out
+        let from = self.paths.partition_point(|p| p.as_str() < prefix.as_str());
+        self.paths[from..].iter().take_while(|p| p.starts_with(&prefix)).cloned().collect()
     }
 
-    pub fn read(&mut self, path: &str) -> Option<Vec<u8>> {
-        if let Some(f) = self.loose_file(path) {
-            if let Ok(b) = std::fs::read(f) {
-                return Some(b);
-            }
-        }
-        for a in self.archives.iter_mut().rev() {
-            if let Some((fi, i)) = a.find(path) {
-                let rec = a.folders[fi].files[i].clone();
-                return a.extract(&rec).ok();
-            }
-        }
-        None
+    pub fn read(&self, path: &str) -> Option<Vec<u8>> {
+        self.files.read(path)?.ok()
     }
 }
 
@@ -196,6 +129,8 @@ pub struct Cooker<'a> {
     pub script_toggled: Arc<nvv_cooked::loose::ScriptToggled>,
     pub collision_stats: collision::CollisionStats,
     pub stats: CookStats,
+    /// What mods change of the world (nothing in a plain cook).
+    changes: Arc<same::Changes>,
 }
 
 /// What the cells have in common, worked out once for every worker (`shared`).
@@ -218,6 +153,9 @@ struct Common {
     coverage: Memo<String, Option<Arc<cutout::Coverage>>>,
     /// Cooked texture name → the side it is to be kept at.
     wanted: std::sync::Mutex<HashMap<String, u32>>,
+    /// Lines of `nvv_cooked::lists::{GLOWS, CUTOUTS}`.
+    glows: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    cutouts: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Per worldspace, its persistent references by the grid cell they stand in.
     persistent: Memo<u32, Arc<HashMap<(i32, i32), Vec<Placement>>>>,
     /// Model path → its static collision triangles (model space).
@@ -226,6 +164,8 @@ struct Common {
     body_counts: Memo<String, nvv_cooked::loose::Bodies>,
     /// [`Cooker::emittance_sources`].
     emittance: Memo<(), Arc<(Vec<Source>, HashMap<u32, u16>)>>,
+    /// Whether that list is the plain game's (the cells name its places).
+    emittance_same: Memo<(), bool>,
 }
 
 /// Editor marker meshes the game never shows (XMarker, XMarkerHeading, COCMarkerHeading,
@@ -235,6 +175,27 @@ pub fn is_marker_model(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     let file = p.rsplit('\\').next().unwrap_or(&p);
     (p.matches('\\').count() == 1 && file.starts_with("marker")) || p.contains(r"\markers\")
+}
+
+/// A line of `nvv_cooked::lists::GLOWS`.
+struct Glowing {
+    name: String,
+    colour: [f32; 3],
+    alpha: Option<u8>,
+    picture: String,
+    map: Option<String>,
+}
+
+impl Glowing {
+    fn parse(line: &str) -> Option<Glowing> {
+        let mut w = line.splitn(6, ' ');
+        let name = format!("{}.dds", w.next()?);
+        let mut number = || w.next()?.parse::<f32>().ok();
+        let colour = [number()?, number()?, number()?];
+        let alpha = w.next()?.parse().ok();
+        let (picture, map) = w.next()?.split_once('|')?;
+        Some(Glowing { name, colour, alpha, picture: picture.to_string(), map: (map != "-").then(|| map.to_string()) })
+    }
 }
 
 /// Writes a file, making its folder first.
@@ -265,6 +226,21 @@ pub fn whole_texture(vfs: &mut Vfs, path: &str, bytes: Vec<u8>) -> Option<(Vec<u
     let normal = if strength > 0.0 { relief::normal_path(path).and_then(|n| vfs.read(&n)) } else { None };
     let raised = normal.and_then(|n| relief::with_relief(&bytes, &n, strength));
     Some((raised.unwrap_or(bytes), w.max(hh) as u32))
+}
+
+/// Cooks the texture at `path` into `out` ([`whole_texture`]), unless another step of this cook has, or the plain
+/// game's cook that mods go over: its cooked name and longer side.
+pub fn keep_texture(vfs: &mut Vfs, out: &Path, path: &str, bytes: Vec<u8>) -> Option<(String, u32)> {
+    let name = hash_name(path);
+    let to = nvv_cooked::texture_path(out, &name);
+    let normal = relief::normal_path(path).unwrap_or_default();
+    if to.is_file() || over::as_before(&[path, &normal]) && over::has_picture(&name) {
+        let (w, h) = fnv_dds::DdsHeader::parse(&bytes).ok()?.level_dims(0);
+        return Some((name, w.max(h) as u32));
+    }
+    let (made, side) = whole_texture(vfs, path, bytes)?;
+    over::write_whole(&to, &made).ok()?;
+    Some((name, side))
 }
 
 /// A DDS without its `skip` largest levels (header sizes and mip count patched).
@@ -334,6 +310,7 @@ impl<'a> Cooker<'a> {
             out,
             collision_stats: Default::default(),
             stats: CookStats::default(),
+            changes: Arc::new(same::Changes::new(store)),
         }
     }
 
@@ -353,6 +330,7 @@ impl<'a> Cooker<'a> {
             script_toggled: self.script_toggled.clone(),
             collision_stats: Default::default(),
             stats: Default::default(),
+            changes: self.changes.clone(),
         }
     }
 
@@ -385,6 +363,13 @@ impl<'a> Cooker<'a> {
 
     /// Writes the sizes the cooked textures are to be kept at; after the cook.
     pub fn write_wanted(&self) -> std::io::Result<()> {
+        use nvv_cooked::lists;
+        for (file, lines) in [(lists::GLOWS, &self.common.glows), (lists::CUTOUTS, &self.common.cutouts)] {
+            let lines = lines.lock().unwrap_or_else(|e| e.into_inner());
+            if !lines.is_empty() {
+                lists::add(&self.out, file, &lines.iter().map(|l| format!("{l}\n")).collect::<String>())?;
+            }
+        }
         nvv_cooked::wanted::add(&self.out, &self.common.wanted.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
@@ -403,13 +388,7 @@ impl<'a> Cooker<'a> {
         common.textures.get(path.to_string(), || {
             let name = self.vfs.read(path).and_then(|bytes| {
                 self.stats.texture_bytes_in += bytes.len();
-                let (out, side) = whole_texture(&mut self.vfs, path, bytes)?;
-                let name = hash_name(path);
-                let path = nvv_cooked::texture_path(&self.out, &name);
-                std::fs::create_dir_all(path.parent()?).ok()?;
-                std::fs::write(path, &out).ok()?;
-                self.stats.texture_bytes_out += out.len();
-                Some((name, side))
+                keep_texture(&mut self.vfs, &self.out, path, bytes)
             });
             if name.is_some() {
                 self.stats.textures += 1;
@@ -467,7 +446,10 @@ impl<'a> Cooker<'a> {
             let out = relief::glow(&surface, map.as_deref(), glow.color, alpha_ref)?;
             let h = fnv_dds::DdsHeader::parse(&out).ok()?;
             let name = hash_name(&key);
-            write_file(&nvv_cooked::texture_path(&self.out, &name), &out).ok()?;
+            over::write_whole(&nvv_cooked::texture_path(&self.out, &name), &out).ok()?;
+            let ([r, g, b], aref) = (glow.color, alpha_ref.map_or("-".to_string(), |a| a.to_string()));
+            let line = format!("{} {r} {g} {b} {aref} {diffuse}|{}", name.trim_end_matches(".dds"), glow.map.as_deref().unwrap_or("-"));
+            common.glows.lock().unwrap_or_else(|e| e.into_inner()).insert(line);
             self.stats.texture_bytes_out += out.len();
             Some((name, h.width.max(h.height)))
         })?;
@@ -541,6 +523,12 @@ impl<'a> Cooker<'a> {
                 Some(nvv_mesh::swaps::Swap::new(index, file(b"TX00").as_deref(), file(b"TX03").as_deref()))
             })
             .collect()
+    }
+
+    /// The texture sets those swaps name.
+    fn swap_sets(&self, base: u32) -> Vec<u32> {
+        let r = self.store.get(base).ok().flatten();
+        r.map(|r| nvv_esm::typed::texture_swaps(&r, &self.store.remapper(r.plugin)).into_iter().map(|s| s.1).collect()).unwrap_or_default()
     }
 
     /// [`Self::model`] of a base form, with its record's texture swaps.
@@ -632,6 +620,12 @@ impl<'a> Cooker<'a> {
         // in its persistent cell, not in the grid cell's own groups.
         let mut placements = cell.placements.clone();
         placements.extend(self.persistent_at(world, grid)?);
+        let to = nvv_cooked::cell_path(&self.out, nvv_cooked::EXTERIOR_DIR, world, grid);
+        if let Some(c) = self.store.cell(cell.cell) {
+            if self.unchanged(&to, c, Some(grid), &placements) {
+                return Ok(());
+            }
+        }
         let water = (cell.info.flags & 2 != 0).then(|| {
             let common = self.common.clone();
             let default = || common.world_water.get(world, || self.store.get(world).ok().flatten().and_then(|w| nvv_esm::sky::world_water(&w, &self.store.remapper(w.plugin)).0));
@@ -641,7 +635,7 @@ impl<'a> Cooker<'a> {
         let cooked = self.bake(world, grid, origin, cell.land.as_ref(), &placements, cell.info.hidden_land, water.flatten());
         let bytes = cooked.to_packed()?;
         self.stats.cell_bytes += bytes.len();
-        write_file(&nvv_cooked::cell_path(&self.out, nvv_cooked::EXTERIOR_DIR, world, grid), &bytes)
+        write_file(&to, &bytes)
     }
 
     /// The persistent references of `world` standing in grid cell `grid`.
@@ -886,6 +880,7 @@ impl<'a> Cooker<'a> {
         let texture = part.texture.clone()?;
         let threshold = match part.alpha { Some(Alpha::Test(t)) => t, _ => 100 };
         let cards = grass::cards(part);
+        self.shaped_by(&texture);
         let sheet = self.vfs.read(&texture);
         let threshold = cards.iter().filter_map(|c| {
             let (a, b) = ([c.uv[0], c.uv[2]], [c.uv[1].min(c.uv[3]), c.uv[1].max(c.uv[3])]);
@@ -895,6 +890,51 @@ impl<'a> Cooker<'a> {
         (!cards.is_empty()).then(|| Arc::new((kind, cards, texture, threshold)))
     }
 
+    /// Notes that the picture at `path` has a say in the geometry.
+    fn shaped_by(&self, path: &str) {
+        let line = format!("{} 1", hash_name(path).trim_end_matches(".dds"));
+        self.common.cutouts.lock().unwrap_or_else(|e| e.into_inner()).insert(line);
+    }
+
+    /// Cooking mods: makes the pictures of the plain game's cook that they change, and the glows made from them,
+    /// again: what shows them stays as it is. How many of each.
+    pub fn cook_pictures(&mut self) -> std::io::Result<(usize, usize)> {
+        use nvv_cooked::lists;
+        let Some(o) = over::over() else { return Ok((0, 0)) };
+        let read = |f: &str| std::fs::read_to_string(o.base.join(f)).unwrap_or_default();
+        let paths: Vec<String> = o.pictures().into_iter().filter(|p| over::has_picture(&hash_name(p))).collect();
+        let shone: std::collections::HashSet<String> = read(lists::SHINE).lines().filter_map(|l| l.split(' ').next().map(str::to_string)).collect();
+        let shines = self.fan_out(&paths, |c, path| {
+            let Some(bytes) = c.vfs.read(path) else { return Ok(None) };
+            let Some((name, side)) = keep_texture(&mut c.vfs, &c.out, path, bytes) else { return Ok(None) };
+            // (As `texture`: a larger picture than the game's shows some of what it has more.)
+            c.want(&name, (side >> 2).min(256));
+            let stem = name.trim_end_matches(".dds");
+            if !shone.contains(stem) {
+                return Ok(Some(String::new()));
+            }
+            let map = |c: &mut Self, p: Option<String>| p.and_then(|p| c.vfs.read(&p));
+            let (normal, mask) = (map(c, relief::normal_path(path)), map(c, relief::mask_path(path)));
+            let s = relief::shine(normal.as_deref(), mask.as_deref()).unwrap_or_default();
+            Ok(Some(format!("{stem} {:.3} {:.3}\n", s.0, s.1)))
+        })?;
+        let made = shines.iter().flatten().count();
+        let text: String = shines.into_iter().flatten().collect();
+        if !text.is_empty() {
+            lists::add(&self.out, lists::SHINE, &text)?;
+        }
+        let glows = read(lists::GLOWS);
+        let glows: Vec<Glowing> = glows.lines().filter_map(Glowing::parse).filter(|g| o.touches(&g.picture) || g.map.as_ref().is_some_and(|m| o.touches(m))).collect();
+        let done = self.fan_out(&glows, |c, g| {
+            let map = g.map.as_ref().and_then(|m| c.vfs.read(m));
+            let made = c.vfs.read(&g.picture).filter(|_| g.map.is_some() == map.is_some()).and_then(|b| relief::glow(&b, map.as_deref(), g.colour, g.alpha));
+            let Some(made) = made else { return Ok(false) };
+            over::write_whole(&nvv_cooked::texture_path(&c.out, &g.name), &made)?;
+            Ok(true)
+        })?;
+        Ok((made, done.iter().filter(|d| **d).count()))
+    }
+
     /// An alpha-tested part's triangles that are solid in its texture, then those that need the
     /// test; the clear ones are in neither. All of them need it when few are solid: a batch
     /// more costs more than it saves.
@@ -902,6 +942,7 @@ impl<'a> Cooker<'a> {
         use cutout::Look;
         let Some(path) = &part.texture else { return (Vec::new(), part.indices.clone()) };
         let common = self.common.clone();
+        self.shaped_by(path);
         let coverage = common.coverage.get(path.clone(), || self.vfs.read(path).and_then(|b| cutout::Coverage::of(&b)).map(Arc::new));
         let Some(coverage) = coverage else { return (Vec::new(), part.indices.clone()) };
         let (mut solid, mut tested) = (Vec::new(), Vec::new());
@@ -968,6 +1009,10 @@ impl<'a> Cooker<'a> {
     /// so that each gives way to its square whole; and the squares' tall or long shapes
     /// (towers, masts, dams, cliffs). False when there is neither.
     pub fn cook_horizon_block(&mut self, world: u32, world_name: &str, x: i32, y: i32) -> std::io::Result<bool> {
+        let to = nvv_cooked::cell_path(&self.out, nvv_cooked::DISTANT_DIR, world | nvv_cooked::HORIZON, (x, y));
+        if self.distant_unchanged(&to, world, std::iter::empty()) {
+            return Ok(true);
+        }
         const SIDE: f32 = nvv_cooked::HORIZON_CELLS as f32 * 4096.0;
         const SQUARE: f32 = nvv_cooked::LOD_CELLS as f32 * 4096.0;
         const GROUND_ERROR: f32 = nvv_cooked::HORIZON_LOD_ERRORS[0];
@@ -1062,7 +1107,7 @@ impl<'a> Cooker<'a> {
         self.finish_batches(batches, &mut cooked);
         let bytes = cooked.to_packed()?;
         self.stats.cell_bytes += bytes.len();
-        write_file(&nvv_cooked::cell_path(&self.out, nvv_cooked::DISTANT_DIR, world | nvv_cooked::HORIZON, (x, y)), &bytes)?;
+        write_file(&to, &bytes)?;
         Ok(true)
     }
 
@@ -1087,6 +1132,12 @@ impl<'a> Cooker<'a> {
     /// segments, one batch per cell, alpha-tested at 128 (spec-notes/world.md §7). Returns false
     /// when the square has neither.
     pub fn cook_lod_square(&mut self, world: u32, world_name: &str, x: i32, y: i32) -> std::io::Result<bool> {
+        let to = nvv_cooked::cell_path(&self.out, nvv_cooked::DISTANT_DIR, world, (x, y));
+        // (With the trees of its cells.)
+        let cells = (0..nvv_cooked::LOD_CELLS * nvv_cooked::LOD_CELLS).map(|k| (x + k % nvv_cooked::LOD_CELLS, y + k / nvv_cooked::LOD_CELLS));
+        if self.distant_unchanged(&to, world, cells) {
+            return Ok(true);
+        }
         let corner = [x as f32 * 4096.0, y as f32 * 4096.0];
         let side = nvv_cooked::LOD_CELLS as f32 * 4096.0;
         let mut texture_names: Vec<String> = Vec::new();
@@ -1223,7 +1274,7 @@ impl<'a> Cooker<'a> {
         self.finish_batches(batches, &mut cooked);
         let bytes = cooked.to_packed()?;
         self.stats.cell_bytes += bytes.len();
-        write_file(&nvv_cooked::cell_path(&self.out, nvv_cooked::DISTANT_DIR, world, (x, y)), &bytes)?;
+        write_file(&to, &bytes)?;
         Ok(true)
     }
 
@@ -2050,12 +2101,15 @@ impl<'a> Cooker<'a> {
             bake.lights.push((p.pos, radius, li.color.map(|c| c as f32 * k)));
         }
         stats.lights += bake.lights.len();
-        let before = self.stats.out_of_range_instances;
-        let cooked = self.bake_lit(0, (0, 0), origin, None, &shown, Some(&bake), 0, None);
-        stats.out_of_range += self.stats.out_of_range_instances - before;
-        let bytes = cooked.to_packed()?;
-        stats.bytes += bytes.len();
-        std::fs::write(self.out.join("interiors").join(nvv_cooked::interiors::file_name(id)), bytes)?;
+        let to = self.out.join("interiors").join(nvv_cooked::interiors::file_name(id));
+        if !self.unchanged(&to, cell, None, &scene.placements) {
+            let before = self.stats.out_of_range_instances;
+            let cooked = self.bake_lit(0, (0, 0), origin, None, &shown, Some(&bake), 0, None);
+            stats.out_of_range += self.stats.out_of_range_instances - before;
+            let bytes = cooked.to_packed()?;
+            stats.bytes += bytes.len();
+            std::fs::write(&to, bytes)?;
+        }
         Ok(Interior {
             cell: id,
             name: scene.info.edid.clone().unwrap_or_default().replace(' ', "_"),
@@ -2153,7 +2207,7 @@ impl<'a> Cooker<'a> {
         let (walked, mut data) = self.walk_doors(&worlds, limit, |w, g| if w == world { self.store.exterior_cell(w, g.0, g.1).is_some() } else { cells.contains(&(w, g)) })?;
         data.interiors = walked.iter().map(|&cell| nvv_cooked::interiors::Interior { cell, name: "-".into(), ..Default::default() }).collect();
         std::fs::create_dir_all(self.out.join("interiors"))?;
-        std::fs::write(self.out.join("interiors").join("interiors.txt"), data.write())?;
+        over::write_anew(&self.out.join("interiors").join("interiors.txt"), data.write().as_bytes())?;
         Ok((found.len(), walked.len()))
     }
 
@@ -2181,7 +2235,7 @@ impl<'a> Cooker<'a> {
         }
         stats.interiors = data.interiors.len();
         stats.doors = data.doors.len();
-        std::fs::write(self.out.join("interiors").join("interiors.txt"), data.write())?;
+        over::write_anew(&self.out.join("interiors").join("interiors.txt"), data.write().as_bytes())?;
         Ok(stats)
     }
 }

@@ -169,8 +169,8 @@ impl PlayerBody {
 
     /// Reads `actors/player.txt` under the cooked folder `dir`.
     pub fn load(r: &mut Renderer, dir: &Path) -> Result<PlayerBody, String> {
-        let text = std::fs::read_to_string(dir.join("actors").join("player.txt")).map_err(|e| format!("actors/player.txt (nvv-actors --firstperson): {e}"))?;
-        let extra = std::fs::read_to_string(dir.join("actors/player_locomotion.txt")).unwrap_or_default();
+        let text = nvv_cooked::files::read_to_string(dir.join("actors").join("player.txt")).map_err(|e| format!("actors/player.txt (nvv-actors --firstperson): {e}"))?;
+        let extra = nvv_cooked::files::read_to_string(dir.join("actors/player_locomotion.txt")).unwrap_or_default();
         let field = |k: &str| extra.lines().chain(text.lines()).filter_map(|l| l.split_once(' '))
             .find_map(|(key, value)| (key == k).then(|| value.trim().to_string()));
         let skeleton = field("skeleton").ok_or("player.txt: no skeleton")?;
@@ -194,7 +194,7 @@ impl PlayerBody {
         let weapon = field("weapon");
         // The limping clips of the player's skeleton (NVForever docs/spec-notes/actors.md
         // §8.11: one crippled leg is enough, for the player as for NPCs).
-        let hurt = nvv_cooked::actors::read_hurt(&std::fs::read_to_string(dir.join("actors/hurt.txt")).unwrap_or_default())
+        let hurt = nvv_cooked::actors::read_hurt(&nvv_cooked::files::read_to_string(dir.join("actors/hurt.txt")).unwrap_or_default())
             .remove(&set.placed[0].skeleton)
             .map(|h| nvv_cooked::actors::HurtClips { walk: h.walk.filter(|c| set.preload_clip(c).is_some()), run: h.run.filter(|c| set.preload_clip(c).is_some()) })
             .unwrap_or(nvv_cooked::actors::HurtClips { walk: None, run: None });
