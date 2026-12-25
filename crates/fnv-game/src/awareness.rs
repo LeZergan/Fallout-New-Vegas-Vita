@@ -1633,6 +1633,18 @@ impl Game<'_> {
         if let Some(&a) = self.detection_round.as_ref().and_then(|r| r.aggression.get(&actor)) {
             return a as f64;
         }
+        let kept = self.detection_round.as_ref().filter(|r| r.hostile.is_none()).map(|r| &r.aggression_read);
+        if let Some(a) = kept.and_then(|k| k.read().ok()?.get(&actor).copied()) {
+            return a;
+        }
+        let a = self.aggression_now(actor);
+        if let Some(mut k) = kept.and_then(|k| k.write().ok()) {
+            k.insert(actor, a);
+        }
+        a
+    }
+
+    fn aggression_now(&self, actor: FormId) -> f64 {
         let code = AGGRESSION;
         let base = self
             .extra

@@ -752,6 +752,15 @@ pub struct Agent {
     pub(crate) held: bool,
 }
 
+/// What an actor's updates took ([`Ai::take_costs`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StepCost {
+    pub us: u32,
+    pub most_us: u32,
+    pub searches: u32,
+    pub failed: u32,
+}
+
 #[derive(Default)]
 pub struct Ai {
     pub cfg: AiConfig,
@@ -803,6 +812,8 @@ pub struct Ai {
     withheld_locks: Vec<u32>,
     /// Actors whose first step waits its turn ([`Ai::queue_first_steps`]).
     queued: Vec<FormId>,
+    /// [`Ai::take_costs`].
+    costs: BTreeMap<FormId, StepCost>,
     /// The world's epoch, presence serial, and the graph's obstacle stamp after the
     /// obstacles were last brought into the graph ([`Ai::obstacles_in_line`]).
     applied_obstacles: Option<(u64, u64, u64)>,
@@ -1016,7 +1027,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), queued: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), queued: Vec::new(), costs: BTreeMap::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1914,8 +1925,34 @@ impl Ai {
             actors.retain(|a| !self.queued.contains(a));
         }
         for actor in actors {
+            if !fnv_nav::path::probe::is_on() {
+                self.step_actor(game, nav, actor, dt, open, quiet);
+                continue;
+            }
+            let (from, before) = (std::time::Instant::now(), fnv_nav::path::probe::searches());
             self.step_actor(game, nav, actor, dt, open, quiet);
+            let us = from.elapsed().as_micros() as u32;
+            let after = fnv_nav::path::probe::searches();
+            let c = self.costs.entry(actor).or_default();
+            c.us += us;
+            c.most_us = c.most_us.max(us);
+            c.searches += (after.0 - before.0) as u32;
+            c.failed += ((after.0 - before.0) - (after.1 - before.1)) as u32;
         }
+    }
+
+    /// Who cost the most in the updates since the last call, with what each was doing
+    /// (diagnostics: counted only while [`fnv_nav::path::probe`] is on).
+    pub fn take_costs(&mut self, n: usize) -> Vec<(FormId, StepCost, String)> {
+        let mut all: Vec<_> = std::mem::take(&mut self.costs).into_iter().collect();
+        all.sort_by_key(|(_, c)| std::cmp::Reverse(c.us));
+        all.truncate(n);
+        all.into_iter()
+            .map(|(id, c)| {
+                let doing = self.agents.get(&id).map_or(String::new(), |a| format!("{:?} {:?}", a.activity, a.search));
+                (id, c, doing)
+            })
+            .collect()
     }
 
     /// One update of one actor (see [`Ai::step`]); the game is told what it does now

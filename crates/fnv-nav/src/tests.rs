@@ -904,6 +904,62 @@ fn a_goal_behind_a_closed_door_is_proved_unreachable() {
     }
 }
 
+/// An actor that asks again and again for a place it cannot get to: the same answer each time
+/// from anywhere within the same reach, for that goal and those means only, and until a door
+/// is unlocked.
+#[test]
+fn a_dead_end_is_remembered_until_the_graph_changes() {
+    let (a, b) = (Space::Interior(0xA), Space::Interior(0xB));
+    // Beyond the locked door more ground than the small check looks at.
+    let mut m = grid(1, [0.0, 0.0], 20, 20, 100.0, &[], flat);
+    let mut g2 = grid(2, [10_000.0, 0.0], 20, 20, 100.0, &[], flat);
+    m.door_links.push(DoorLink { door: 0xD1, triangle: 0 });
+    g2.door_links.push(DoorLink { door: 0xD2, triangle: 0 });
+    let meshes = [(m, a), (g2, b)];
+    let input: Vec<_> = meshes.iter().map(|(mesh, s)| (mesh, Some(0), Some(*s))).collect();
+    let mut g = NavGraph::assemble(&input);
+    g.join_doors(&input, |door| match door {
+        0xD1 => Some((0xD2, [10_050.0, 50.0, 0.0], 0.0, b)),
+        0xD2 => Some((0xD1, [50.0, 50.0, 0.0], 0.0, a)),
+        _ => None,
+    });
+    for d in [0xD1, 0xD2] {
+        g.set_door_lock(d, Some(crate::graph::DoorLock { level: 50, key: Some(0x77) }));
+    }
+    let to = Place { space: b, pos: [11_050.0, 1_050.0, 0.0] };
+    let from = |x: f32, y: f32| Place { space: a, pos: [x, y, 0.0] };
+    let p = PathParams { ledges: true, ..Default::default() };
+    let unreachable = |g: &NavGraph, from: Place| match g.find_path(from, to, &p) {
+        Err(PathError::Unreachable { expanded }) => expanded,
+        other => panic!("through a locked door: {other:?}"),
+    };
+    assert_eq!(unreachable(&g, from(50.0, 50.0)), 800, "all of the first room searched");
+    assert_eq!(g.dead_ends.kept(), 1);
+    assert_eq!(unreachable(&g, from(50.0, 50.0)), 800);
+    assert_eq!(unreachable(&g, from(1_250.0, 750.0)), 800, "from elsewhere in the room");
+    // Others who get no further: with a key to somewhere else, keeping away from a place, stouter.
+    for other in [
+        PathParams { keys: vec![0x99], ..p.clone() },
+        PathParams { avoid: vec![([500.0, 500.0, 0.0], 100.0)], avoid_cost: 4.0, ..p.clone() },
+        PathParams { large: true, ..p.clone() },
+        PathParams { water: false, ..p.clone() },
+    ] {
+        assert!(matches!(g.find_path(from(50.0, 50.0), to, &other), Err(PathError::Unreachable { expanded: 800 })), "{other:?}");
+    }
+    assert_eq!(g.dead_ends.kept(), 1, "none was searched again");
+    // One of another build may fit where this one did not, and looks for itself.
+    let thin = PathParams { radius: p.radius * 0.5, ..p.clone() };
+    assert!(g.find_path(from(50.0, 50.0), to, &thin).is_err());
+    assert_eq!(g.dead_ends.kept(), 2);
+    // The key's holder gets through, and the room itself is as open as ever.
+    let key = PathParams { keys: vec![0x77], ..p.clone() };
+    assert!(g.find_path(from(50.0, 50.0), to, &key).is_ok());
+    assert!(g.find_path(from(50.0, 50.0), from(1_250.0, 750.0), &p).is_ok());
+    // Unlocked: open to all.
+    g.sync_door_locks([(0xD1, None)]);
+    assert!(g.find_path(from(50.0, 50.0), to, &p).is_ok());
+}
+
 /// #2870: the backwards search walks one-way links too. A `LedgeDown` whose landing
 /// triangle does not point back at its takeoff is still a way in, so the search must not
 /// call that takeoff unreachable.

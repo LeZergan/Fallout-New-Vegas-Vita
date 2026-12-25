@@ -406,8 +406,9 @@ impl Game<'_> {
         // Friendly fire (a hit from an ally or friend) gets its Hit line only while the
         // victim's package allows "Friendly Fire Comments" [documented: GECK wiki
         // Category:Packages; docs/spec-notes/packages.md §7.6].
-        let friendly = attacker.is_some_and(|a| a != target && matches!(self.reaction_to(target, a), crate::provocation::ALLY | crate::provocation::FRIEND));
-        if friendly && !self.package_allows(target, crate::package::fallout::FRIENDLY_FIRE_COMMENTS) {
+        // The package first: it nearly always allows them, and who is whose friend costs more.
+        let friendly = || attacker.is_some_and(|a| a != target && matches!(self.reaction_to(target, a), crate::provocation::ALLY | crate::provocation::FRIEND));
+        if !self.package_allows(target, crate::package::fallout::FRIENDLY_FIRE_COMMENTS) && friendly() {
             return;
         }
         // The player's tweak: the player's pain line no more often than every so many

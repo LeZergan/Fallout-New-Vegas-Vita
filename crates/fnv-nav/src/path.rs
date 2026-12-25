@@ -36,6 +36,10 @@ pub mod probe {
         ON.store(true, Relaxed);
     }
 
+    pub fn is_on() -> bool {
+        ON.load(Relaxed)
+    }
+
     static SLOW: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
     /// Keeps what a search of some milliseconds was for, for a log without tracing.
@@ -55,6 +59,67 @@ pub mod probe {
     /// (searches, searches that found a path) so far.
     pub fn searches() -> (u64, u64) {
         (SEARCHES.load(Relaxed), FOUND.load(Relaxed))
+    }
+}
+
+/// The last searches that went through everything within reach of their start and did not
+/// find the goal: whoever stands in what one searched gets the same answer without a search.
+/// An actor that cannot get where its package sends it asks again every few seconds, and each
+/// ask was 22 to 28 ms of a fight on the Vita (3,253 triangles of the Tops, 2026-12-25).
+/// Forgotten whenever the graph changes.
+#[derive(Debug, Default)]
+pub struct DeadEnds(std::sync::Mutex<Vec<DeadEnd>>);
+
+#[derive(Debug)]
+struct DeadEnd {
+    goal: u32,
+    /// Whether the goal's own closed door was let pass ([`NavGraph::passable_for_path`]).
+    goal_exempt: bool,
+    doors: bool,
+    params: PathParams,
+    /// Every triangle within reach, in order.
+    reached: Vec<u32>,
+}
+
+/// How many are kept, and how large a search is worth keeping (4 bytes a triangle, 256 KiB
+/// at the most together).
+const DEAD_ENDS: usize = 4;
+const DEAD_END_TRIS: std::ops::RangeInclusive<usize> = 256..=16_384;
+
+impl DeadEnds {
+    /// The graph changed.
+    pub fn forget(&mut self) {
+        self.0.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    /// How many triangles were in vain for one who gets no further than this one:
+    /// `no_further` tells it of the parameters then.
+    fn known(&self, start: u32, goal: u32, goal_exempt: bool, doors: bool, no_further: impl Fn(&PathParams, usize) -> bool) -> Option<usize> {
+        let kept = self.0.try_lock().ok()?;
+        kept.iter()
+            .find(|d| {
+                d.goal == goal
+                    && (d.doors || !doors)
+                    && (d.goal_exempt || !goal_exempt)
+                    && d.reached.binary_search(&start).is_ok()
+                    && no_further(&d.params, d.reached.len())
+            })
+            .map(|d| d.reached.len())
+    }
+
+    fn keep(&self, goal: u32, goal_exempt: bool, p: &PathParams, doors: bool, reached: impl Iterator<Item = u32>) {
+        let Ok(mut kept) = self.0.try_lock() else { return };
+        if kept.len() >= DEAD_ENDS {
+            kept.remove(0);
+        }
+        let mut reached: Vec<u32> = reached.collect();
+        reached.sort_unstable();
+        kept.push(DeadEnd { goal, goal_exempt, doors, params: p.clone(), reached });
     }
 }
 
@@ -856,6 +921,33 @@ impl NavGraph {
         true
     }
 
+    /// Whether one with `p` gets nowhere that one with `was` did not, whose search took in all
+    /// of `searched` triangles: everything [`Self::passable_for_path`], [`Self::door_open`]
+    /// and the narrow-edge rule ask, and none of the costs. Two guards with other keys in
+    /// their pockets and other places to keep away from stand before the same closed door.
+    fn gets_no_further(&self, p: &PathParams, was: &PathParams, searched: usize) -> bool {
+        let links = |q: &PathParams| q.ledges || q.safe_drop_max.is_some();
+        // A ledge link's ends lie by the radius; without links a wider one only fits less.
+        let body = if links(p) || links(was) {
+            p.radius == was.radius && p.ledges == was.ledges && p.safe_drop_max == was.safe_drop_max && p.ledge_rise_max <= was.ledge_rise_max
+        } else {
+            p.radius >= was.radius
+        };
+        body && p.max_expanded >= searched
+            && (p.large || !was.large)
+            && (was.water || !p.water)
+            && p.max_slope_deg == was.max_slope_deg
+            && ((p.keys == was.keys
+                && p.owned_doors == was.owned_doors
+                && p.open_doors == was.open_doors
+                && p.refused_doors == was.refused_doors
+                && p.open_locked == was.open_locked
+                && p.opens_doors == was.opens_doors
+                && p.through_disabled == was.through_disabled)
+                || (self.in_place.keys().all(|&d| !self.in_place_door_open(d, p) || self.in_place_door_open(d, was))
+                    && self.doors.values().flatten().all(|d| !self.door_open(d, p) || self.door_open(d, was))))
+    }
+
     /// Whether the forward step `u` along edge `ue` onto `v` is one A* may take: passable,
     /// and not an edge narrower than the actor between two outline vertices (A* exempts the
     /// goal, so this does too).
@@ -874,6 +966,14 @@ impl NavGraph {
     /// the triangles and how each was entered, and how many were expanded.
     #[allow(clippy::too_many_arguments)]
     fn search(&self, start: u32, s_at: [f32; 3], goal: u32, g_at: [f32; 3], goal_space: Space, p: &PathParams, doors: bool, door_endpoints: &[u32]) -> Result<(Vec<(u32, Via)>, usize), PathError> {
+        // What is within reach of a triangle within reach is within reach: the only thing a
+        // search has of its own is the doors its two ends may stand in ([`Self::passable_for_path`]).
+        if door_endpoints.iter().all(|&t| t == goal || self.door_tri_open(t, p)) {
+            let goal_exempt = door_endpoints.contains(&goal);
+            if let Some(expanded) = self.dead_ends.known(start, goal, goal_exempt, doors, |was, searched| self.gets_no_further(p, was, searched)) {
+                return Err(PathError::Unreachable { expanded });
+            }
+        }
         let min_factor = p.preferred_cost.min(1.0).min(p.water_cost).max(0.01);
         let h = |t: u32, at: [f32; 3]| {
             if self.space_of_tri(t) == Some(goal_space) {
@@ -957,6 +1057,9 @@ impl NavGraph {
             }
         }
         if !found {
+            if DEAD_END_TRIS.contains(&expanded) {
+                self.dead_ends.keep(goal, door_endpoints.contains(&goal), p, doors, nodes.keys().copied());
+            }
             return Err(PathError::Unreachable { expanded });
         }
         // Walk back: triangles and how each was entered.

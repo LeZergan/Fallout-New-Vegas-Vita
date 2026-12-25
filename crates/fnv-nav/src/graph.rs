@@ -243,6 +243,8 @@ pub struct NavGraph {
     area_triangles: HashMap<Space, Vec<u32>>,
     /// Retired area IDs available for reuse during space-scoped rebuilds [design].
     free_areas: Vec<u32>,
+    /// Searches that ended nowhere, until the graph changes ([`crate::path::DeadEnds`]).
+    pub(crate) dead_ends: crate::path::DeadEnds,
     /// Spaces with any non-boundary edge crossing into a different space [design].
     cross_space_edges: HashSet<Option<Space>>,
     /// Triangle lists of each space's buckets ([`BUCKET`]-unit squares).
@@ -763,6 +765,7 @@ impl NavGraph {
     /// Set (or clear) a door's lock: the game calls this when a door is unlocked or
     /// locked at run time.
     pub fn set_door_lock(&mut self, door: u32, lock: Option<DoorLock>) {
+        self.dead_ends.forget();
         match lock {
             Some(l) => self.door_locks.insert(door, l),
             None => self.door_locks.remove(&door),
@@ -801,6 +804,9 @@ impl NavGraph {
                 }
             }
         }
+        if !out.locked.is_empty() || !out.unlocked.is_empty() {
+            self.dead_ends.forget();
+        }
         out
     }
 
@@ -830,6 +836,9 @@ impl NavGraph {
             } else if !present && self.disabled_doors.insert(d) {
                 out.gone.push(d);
             }
+        }
+        if !out.gone.is_empty() || !out.back.is_empty() {
+            self.dead_ends.forget();
         }
         out
     }
@@ -871,6 +880,7 @@ impl NavGraph {
         match self.by_form.get(&navmesh) {
             Some(&m) => {
                 if self.meshes[m as usize].enabled != enabled {
+                    self.dead_ends.forget();
                     let mesh = &mut self.meshes[m as usize];
                     mesh.enabled = enabled;
                     let space = mesh.space;
@@ -910,6 +920,9 @@ impl NavGraph {
             } else {
                 changed_without_space = true;
             }
+        }
+        if changed {
+            self.dead_ends.forget();
         }
         if changed_without_space && self.cross_space_edges.contains(&None) {
             self.compute_areas();

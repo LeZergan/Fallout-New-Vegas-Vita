@@ -245,6 +245,7 @@ impl NavGraph {
     /// Count the cutting obstacles over each triangle ([`ObstacleCut::cuts_now`]) and,
     /// when that changed, work out the areas again for the affected spaces [design].
     fn recut(&mut self) {
+        self.dead_ends.forget();
         let before = std::mem::take(&mut self.cut);
         if self.obstacles.values().any(ObstacleCut::cuts_now) {
             self.cut.resize(self.tris.len(), 0);
