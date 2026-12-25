@@ -585,6 +585,8 @@ pub struct World {
     /// The actors' alpha by script, and seconds to the next look for cloaked ones.
     scripted_alpha: Vec<(u32, f32)>,
     cloaks_in: f32,
+    /// Those found cloaked at the last look (0x14: the player).
+    cloaked_refs: Vec<u32>,
     /// The player is under a Stealth Boy (or Invisibility).
     cloaked: bool,
     /// Actors lying out cold (by index), and whether each is getting up; when the near
@@ -765,6 +767,8 @@ pub struct World {
     rearm_cursor: usize,
     /// The same for those looked at for a weapon that works at their distance.
     swap_cursor: usize,
+    /// The last look was at those ([`World::swap_weapons`]); the next is at the unarmed.
+    rearm_swaps: bool,
     /// Bases known to be weapons or not (for the looks).
     weapon_bases: HashMap<u32, bool>,
     loose_place: Option<Place>,
@@ -2217,6 +2221,7 @@ pub fn load() -> Option<World> {
         looks_generation: u64::MAX,
         scripted_alpha: Vec::new(),
         cloaks_in: 0.0,
+        cloaked_refs: Vec::new(),
         cloaked: false,
         out_cold: HashMap::new(),
         out_cold_in: 0.0,
@@ -2334,6 +2339,7 @@ pub fn load() -> Option<World> {
         carried_tried: Default::default(),
         rearm_cursor: 0,
         swap_cursor: 0,
+        rearm_swaps: false,
         weapon_bases: HashMap::new(),
         loose_place: None,
         item: None,
@@ -5195,16 +5201,21 @@ impl World {
         }
         let steady = !fading && !self.fading;
         self.fading = fading;
-        self.cloaks_in = CLOAKS_EVERY;
+        // A fade moves on every frame; who is cloaked is looked at as often as without one
+        // (two actor values each of everyone near: a script on the Strip kept one fade going
+        // for the whole of a run).
+        let look = scripts.is_some() || self.cloaks_in <= 0.0;
         if let Some((generation, alpha)) = scripts {
             self.looks_generation = generation;
             self.scripted_alpha = alpha;
         }
-        let cloaked = {
+        if look {
+            self.cloaks_in = CLOAKS_EVERY;
             let a = actors.borrow();
             let near = self.nearby.actors.iter().filter(|&&i| i < a.placed.len() && !a.hidden.contains(&i)).map(|&i| a.placed[i].form_id);
-            self.game.cloaked(near.chain([0x14]))
-        };
+            self.cloaked_refs = self.game.cloaked(near.chain([0x14]));
+        }
+        let cloaked = &self.cloaked_refs;
         let player = cloaked.contains(&0x14);
         if player != self.cloaked {
             self.cloaked = player;
@@ -6365,9 +6376,15 @@ impl World {
         }
         // A few actors a look, a look every third of a second: each comes round about once
         // a second in a small fight.
+        // Those with a weapon and those without in turn, half the time apart: both on one
+        // frame were 2 ms of it on the Vita.
         const LOOKS: usize = 3;
-        self.rearm_in = 0.33;
-        self.swap_weapons(LOOKS);
+        self.rearm_in = 0.165;
+        self.rearm_swaps = !self.rearm_swaps;
+        if self.rearm_swaps {
+            self.swap_weapons(LOOKS);
+            return;
+        }
         // Those fighting with nothing in the hand (not those known never to take one up).
         let mut unarmed: Vec<u32> = self.combat.arms.hostile.iter().filter(|(r, g)| g.is_none() && !self.fetching.contains_key(r) && !self.rearm_never.contains(r)).map(|(r, _)| *r).collect();
         unarmed.sort_unstable();
@@ -7117,10 +7134,12 @@ impl World {
             // `IgnoreCrippledLimbs` (72) keeps its legs from counting, as in that function.
             g.end_faction_frame();
             probe("st.rivals", &mut pt);
-            if self.npc_tick % LEG_CHECK_FRAMES == 0 {
+            {
+                // An eighth of them a frame, each as often as before (all of a crowd at once
+                // were 1.7 ms of every eighth frame on the Vita).
                 let round = self.npc_tick / LEG_CHECK_FRAMES;
                 let mut new_paces = 0;
-                for (k, &i) in self.nearby.actors.iter().enumerate() {
+                for (k, &i) in self.nearby.actors.iter().enumerate().filter(|(k, _)| leg_turn(*k, self.npc_tick)) {
                     if i >= a.placed.len() || a.states[i].dead || a.placed[i].place != here {
                         continue;
                     }
@@ -7132,13 +7151,13 @@ impl World {
                     // @fnv 0x008847c0, `legs_prevent_run`).
                     let walks_only = nvv_render::actors::legs_prevent_run(legs, ignore);
                     let legs_changed = walks_only != a.no_run.contains(&i);
-                    // How fast it goes: read when it first comes near (a few a look) and about
+                    // How fast it goes: read when it first comes near (one a frame) and about
                     // once a second after (`crate::npcpace`).
                     let known = a.pace.contains_key(&i);
                     if !known {
                         new_paces += 1;
                     }
-                    if legs_changed || (known && (k as u32).wrapping_add(round) % 4 == 0) || (!known && new_paces <= 4) {
+                    if legs_changed || (known && (k as u32).wrapping_add(round) % 4 == 0) || (!known && new_paces <= 1) {
                         use nvv_render::actors::Clip;
                         let clips = (a.own_speed(i, Clip::Walk), a.own_speed(i, Clip::Run));
                         let (p, turn) = crate::npcpace::read(g, id, &a.placed[i].skeleton, a.placed[i].scale.abs().max(0.1), clips);
@@ -23659,6 +23678,11 @@ fn attack_checks(near: usize) -> usize {
 /// Frames between reads of the near actors' legs (about a quarter second at 30 frames a
 /// second, NVForever limping.rs's interval) [design].
 const LEG_CHECK_FRAMES: u32 = 8;
+
+/// Whether the legs of the `k`th of the near actors are read in frame `tick`.
+fn leg_turn(k: usize, tick: u32) -> bool {
+    (k as u32).wrapping_add(tick) % LEG_CHECK_FRAMES == 0
+}
 const ATTACK_RANGE: f32 = 5000.0;
 
 /// The id a placed mine has as a body a flying shot can strike (the actors' are their
@@ -24744,5 +24768,29 @@ mod head_track_tests {
         assert!(!may_head_track(Vec3::ZERO, 0.0, at(0.0, 80.0), false) && may_head_track(Vec3::ZERO, 0.0, at(0.0, 80.0), true), "too near for anyone but the player");
         // Facing east (clockwise from north), someone to the west is behind.
         assert!(!may_head_track(Vec3::ZERO, 1.5708, at(-300.0, 0.0), true) && may_head_track(Vec3::ZERO, 1.5708, at(300.0, 0.0), true));
+    }
+}
+
+#[cfg(test)]
+mod leg_turn_tests {
+    use super::{leg_turn, LEG_CHECK_FRAMES};
+
+    /// Everyone's legs are read once in every [`LEG_CHECK_FRAMES`] frames, no more than an
+    /// eighth of the crowd (rounded up) in one, and the pace on every fourth of those.
+    #[test]
+    fn each_has_its_turn_once_a_round() {
+        for start in [0u32, 5, 4096, u32::MAX - 3] {
+            for k in 0..60usize {
+                let ticks: Vec<u32> = (0..LEG_CHECK_FRAMES * 4).map(|t| start.wrapping_add(t)).filter(|&t| leg_turn(k, t)).collect();
+                assert_eq!(ticks.len(), 4);
+                assert!(ticks.windows(2).all(|w| w[1].wrapping_sub(w[0]) == LEG_CHECK_FRAMES));
+                if start < u32::MAX / 2 {
+                    assert_eq!(ticks.iter().filter(|&&t| (k as u32).wrapping_add(t / LEG_CHECK_FRAMES) % 4 == 0).count(), 1);
+                }
+            }
+            for t in 0..LEG_CHECK_FRAMES {
+                assert!((0..60).filter(|&k| leg_turn(k, start.wrapping_add(t))).count() <= 60usize.div_ceil(8));
+            }
+        }
     }
 }
