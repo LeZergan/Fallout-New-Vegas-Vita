@@ -440,7 +440,15 @@ impl Ahead {
             q.pcm.drain(..consumed);
             q.pcm.append(&mut source.buf);
             q.ended = ended;
-            q.source = Some(source);
+            // At its end the file and the decoder are let go here, on the decoding thread: the
+            // mix dropped them with the sound's lock held, and a frame that moved a sound
+            // waited for it (225 ms on the Vita, crowd run 2026-12-25).
+            if ended {
+                drop(q);
+                drop(source);
+            } else {
+                q.source = Some(source);
+            }
         }
         packets
     }
@@ -1309,6 +1317,32 @@ mod tests {
                 assert_eq!(y, [0; 1024]);
             }
         }
+    }
+
+    #[test]
+    fn a_stream_that_ended_leaves_no_file_for_the_mix_to_close() {
+        let pcm: Vec<i16> = (0..3000).map(|i| (i * 13 % 17000) as i16).collect();
+        let path = std::env::temp_dir().join(format!("nvv-audio-ended-{}.wav", std::process::id()));
+        std::fs::write(&path, wav_bytes(&pcm)).unwrap();
+        let mut m = Mixer::new();
+        let ahead = m.decode_ahead();
+        m.add_prepared(Mixer::prepare_file(&path, "wav", 0.0).unwrap(), 1.0, false, Volume::Voice);
+        while ahead.work_for_playback() > 0 {}
+        let Body::Buffered { queue, .. } = &m.playing[0].body else { panic!("not decoded ahead") };
+        {
+            let q = queue.lock().unwrap();
+            assert!(q.ended && q.source.is_none() && !q.pcm.is_empty());
+        }
+        // What was decoded is still heard to its end.
+        let mut out = [0i16; 1024];
+        m.mix(&mut out);
+        assert!(m.count() == 1 && out.iter().any(|x| *x != 0));
+        for _ in 0..20 {
+            m.mix(&mut out);
+        }
+        assert_eq!(m.count(), 0);
+        drop(m);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
