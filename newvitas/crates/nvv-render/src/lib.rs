@@ -461,6 +461,21 @@ const ATTR_COL: u32 = 3;
 pub(crate) const ATTR_BONES: u32 = 4;
 pub(crate) const ATTR_WEIGHTS: u32 = 5;
 
+/// Whether the buffer bound to `target`, just made `bytes` long, has its memory.
+unsafe fn stored(gl: &glow::Context, target: u32, bytes: usize) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    if cfg!(target_os = "vita") {
+        // vitaGL built for speed reports no errors: its buffer's address tells (0: no room).
+        let there = !gl.map_buffer_range(target, 0, bytes as i32, glow::MAP_WRITE_BIT).is_null();
+        gl.unmap_buffer(target);
+        there
+    } else {
+        gl.get_error() != glow::OUT_OF_MEMORY
+    }
+}
+
 impl Renderer {
     /// `gl` must be current. `vita` picks the shader prelude.
     pub fn new(gl: glow::Context, vita: bool) -> Result<Renderer, String> {
@@ -480,6 +495,58 @@ impl Renderer {
         }
     }
 
+    /// Two new buffers this many bytes long, the vertices' and the indices', bound. An error, and
+    /// neither kept, when the GPU has no room: vitaGL then leaves a buffer without memory, and
+    /// what was written to it went to address 0 (the Securitron vault after the casinos, the
+    /// user's Vita, 2026-12-25).
+    fn buffers(&mut self, vertex_bytes: usize, index_bytes: usize) -> Result<(glow::Buffer, glow::Buffer), String> {
+        if self.textures.no_room {
+            // Told so already and nothing given back since: vitaGL would wait seconds again.
+            return Err("no room on the GPU".into());
+        }
+        let gl = &self.gl;
+        unsafe {
+            let vbo = gl.create_buffer()?;
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_size(glow::ARRAY_BUFFER, vertex_bytes as i32, glow::STATIC_DRAW);
+            if !stored(gl, glow::ARRAY_BUFFER, vertex_bytes) {
+                gl.delete_buffer(vbo);
+                self.textures.no_room = true;
+                return Err("no room on the GPU".into());
+            }
+            let ibo = match gl.create_buffer() {
+                Ok(b) => b,
+                Err(e) => {
+                    gl.delete_buffer(vbo);
+                    return Err(e);
+                }
+            };
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
+            gl.buffer_data_size(glow::ELEMENT_ARRAY_BUFFER, index_bytes as i32, glow::STATIC_DRAW);
+            if !stored(gl, glow::ELEMENT_ARRAY_BUFFER, index_bytes) {
+                gl.delete_buffer(vbo);
+                gl.delete_buffer(ibo);
+                self.textures.no_room = true;
+                return Err("no room on the GPU".into());
+            }
+            Ok((vbo, ibo))
+        }
+    }
+
+    /// [`Self::buffers`] with these bytes in them.
+    fn buffers_of(&mut self, vertices: &[u8], indices: &[u8]) -> Result<(glow::Buffer, glow::Buffer), String> {
+        let made = self.buffers(vertices.len(), indices.len())?;
+        unsafe {
+            if !vertices.is_empty() {
+                self.gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, vertices);
+            }
+            if !indices.is_empty() {
+                self.gl.buffer_sub_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, 0, indices);
+            }
+        }
+        Ok(made)
+    }
+
     /// Uploads one part. Indices go as u16 when the part allows it.
     pub fn upload_part(&mut self, part: &Part, texture: Option<usize>) -> Result<GpuPart, String> {
         self.leave_packed();
@@ -497,47 +564,28 @@ impl Renderer {
             }
             bytes.extend_from_slice(&part.colors.get(i).copied().unwrap_or([255; 4]));
         }
-        let gl = &self.gl;
-        unsafe {
-            let vbo = gl.create_buffer()?;
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STATIC_DRAW);
-            let ibo = gl.create_buffer()?;
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
-            let index_type = if n <= u16::MAX as usize {
-                let idx: Vec<u8> = part.indices.iter().flat_map(|&i| (i as u16).to_le_bytes()).collect();
-                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &idx, glow::STATIC_DRAW);
-                glow::UNSIGNED_SHORT
-            } else {
-                let idx: Vec<u8> = part.indices.iter().flat_map(|&i| i.to_le_bytes()).collect();
-                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &idx, glow::STATIC_DRAW);
-                glow::UNSIGNED_INT
-            };
-            Ok(GpuPart {
-                layout: Layout::Full,
-                vbo,
-                ibo,
-                index_count: part.indices.len() as i32,
-                index_type,
-                texture,
-                alpha: part.alpha.unwrap_or(Alpha::Opaque),
-            })
-        }
+        let (idx, index_type): (Vec<u8>, u32) = if n <= u16::MAX as usize {
+            (part.indices.iter().flat_map(|&i| (i as u16).to_le_bytes()).collect(), glow::UNSIGNED_SHORT)
+        } else {
+            (part.indices.iter().flat_map(|&i| i.to_le_bytes()).collect(), glow::UNSIGNED_INT)
+        };
+        let (vbo, ibo) = self.buffers_of(&bytes, &idx)?;
+        Ok(GpuPart {
+            layout: Layout::Full,
+            vbo,
+            ibo,
+            index_count: part.indices.len() as i32,
+            index_type,
+            texture,
+            alpha: part.alpha.unwrap_or(Alpha::Opaque),
+        })
     }
 
     /// Uploads an actor batch (36-byte actor vertices, u16 indices).
     pub fn upload_actor(&mut self, vertices: &[u8], indices: &[u16], texture: Option<usize>, alpha: Alpha) -> Result<GpuPart, String> {
         self.leave_packed();
-        let gl = &self.gl;
-        unsafe {
-            let vbo = gl.create_buffer()?;
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vertices, glow::STATIC_DRAW);
-            let ibo = gl.create_buffer()?;
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, index_bytes(indices), glow::STATIC_DRAW);
-            Ok(GpuPart { layout: Layout::Actor, vbo, ibo, index_count: indices.len() as i32, index_type: glow::UNSIGNED_SHORT, texture, alpha })
-        }
+        let (vbo, ibo) = self.buffers_of(vertices, index_bytes(indices))?;
+        Ok(GpuPart { layout: Layout::Actor, vbo, ibo, index_count: indices.len() as i32, index_type: glow::UNSIGNED_SHORT, texture, alpha })
     }
 
     pub fn begin(&mut self, viewproj: &Mat4, camera: Vec3, light: &Lighting, clear: [f32; 4]) {

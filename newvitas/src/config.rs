@@ -261,6 +261,7 @@ mod budget_tests {
 
     #[test]
     fn video_memory_is_low_only_when_known_to_be() {
+        assert!(crate::mem::vram_low(1), "none left, as `report` keeps it");
         assert!(!crate::mem::vram_low(0) && crate::mem::vram_low(9 << 20) && !crate::mem::vram_low(10 << 20));
     }
 }

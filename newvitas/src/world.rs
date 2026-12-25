@@ -1179,6 +1179,9 @@ pub struct World {
     discover_in: f32,
     /// Periodic CDRAM / actor model trim timer and last observed unloaded-cell count.
     trim_timer: f32,
+    /// Those in and round the area whose graph is ready, looked up the frame before it goes in
+    /// use (`npc_ai`).
+    area_people: Option<(crate::gameai::Area, Vec<(u32, [f32; 3], bool)>)>,
     /// The trim's step due this frame (1 actors' models, 2 textures, 3 the VRAM check, 0
     /// none): one a frame, so no frame takes them all (11 ms on the Vita, run20).
     trim_step: u8,
@@ -2668,6 +2671,7 @@ pub fn load() -> Option<World> {
         },
         discover_in: 0.0,
         trim_timer: 0.0,
+        area_people: None,
         trim_step: 0,
         trim_pruned: 0,
         scene_unloaded_seen: 0,
@@ -4544,6 +4548,10 @@ impl World {
             }
             self.note("in.shadow", t_shadow);
         }
+        self.make_room();
+        if self.inside.is_some() {
+            self.trim(false, real_dt);
+        }
         self.doors_ahead(real_dt);
         if self.inside.is_some() && step_ahead {
             self.rules_step_ahead(dt);
@@ -4708,36 +4716,7 @@ impl World {
             }
             self.uploads_end_us = crate::now_us();
         }
-        self.trim_timer += real_dt;
-        if (cells_freed && self.inside.is_none()) || self.trim_timer >= 15.0 {
-            self.trim_timer = 0.0;
-            self.trim_step = 1;
-        } else if self.trim_step == 1 {
-            self.trim_step = 2;
-            let here = self.here();
-            let t_trim = crate::now_us();
-            if let Some(a) = &self.actors {
-                a.borrow_mut().trim_away(&mut self.renderer, here, self.eye);
-            }
-            self.part("str.trim", t_trim);
-        } else if self.trim_step == 2 {
-            self.trim_step = 3;
-            let t_prune = crate::now_us();
-            let budget = self.renderer.textures.budget_bytes;
-            self.trim_pruned = self.renderer.textures.prune(&self.renderer.gl, budget);
-            self.part("str.prune", t_prune);
-        } else if self.trim_step == 3 {
-            self.trim_step = 0;
-            let t_vram = crate::now_us();
-            let vram_free = crate::mem::vram_free_seen();
-            if crate::mem::vram_low(vram_free) {
-                let extra = self.renderer.textures.prune_unused(&self.renderer.gl);
-                if self.trim_pruned + extra > 0 {
-                    crate::info!("VMEM relief ({:.1} MiB free): pruned {} + {} unused textures", vram_free as f32 / MIB as f32, self.trim_pruned, extra);
-                }
-            }
-            self.part("str.vram", t_vram);
-        }
+        self.trim(cells_freed, real_dt);
         self.note("stream", t_stream);
         let t_shadow = crate::now_us();
         self.cast_shadows(&viewproj, cam, &light, None, dt);
@@ -7326,7 +7305,16 @@ impl World {
                 }
             }
         };
-        if gai.want(area) {
+        // Who is there in one frame, the change itself in the next: both in one took 21-25 ms of
+        // it, a late frame at every change of area (the Vita, 2026-12-25).
+        if !gai.want(area) {
+            self.area_people = None;
+        } else if let Some((_, list)) = self.area_people.take().filter(|p| p.0 == area) {
+            if let Some(l) = gai.enter(g, &list, self.trip) {
+                self.trip = false;
+                crate::info!("{l}");
+            }
+        } else {
             let linked = gai.linked_for(area);
             let list: Vec<(u32, [f32; 3], bool)> = {
                 let a = actors.borrow();
@@ -7343,10 +7331,7 @@ impl World {
                     })
                     .collect()
             };
-            if let Some(l) = gai.enter(g, &list, self.trip) {
-                self.trip = false;
-                crate::info!("{l}");
-            }
+            self.area_people = Some((area, list));
         }
         ai_mark(1, &mut ai_t);
         let ahead = self.people_ahead.take();
@@ -16812,12 +16797,11 @@ impl World {
     /// charge lying about, a mine the plugins placed) goes off at once. True when one did.
     fn shoot_explosives(&mut self, from: Vec3, d: Vec3) -> bool {
         const REACH: f32 = 6000.0;
-        let wall = self.collision.sight_first(from, from + d * REACH).map_or(REACH, |(t, _)| t * REACH);
         let place = self.here();
         // Along the line, how far to the sphere (centre, radius), if it is crossed.
         let along = |c: Vec3, r: f32| -> Option<f32> {
             let t = (c - from).dot(d);
-            (t > 0.0 && t < wall && (c - (from + d * t)).length() < r).then_some(t)
+            (t > 0.0 && t < REACH && (c - (from + d * t)).length() < r).then_some(t)
         };
         enum Struck {
             Flight(usize),
@@ -16848,6 +16832,12 @@ impl World {
             }
         }
         let Some((t, s)) = best else { return false };
+        // The world in the way is looked for only up to what the shot would strike: along its
+        // whole reach for every pellet, with nothing there to strike, it held each shotgun
+        // blast's frame 40-80 ms (the Vita, 2026-12-25).
+        if self.collision.sight_first(from, from + d * t).is_some() {
+            return false;
+        }
         let at = from + d * t;
         match s {
             Struck::Flight(k) => {
@@ -22124,6 +22114,69 @@ impl World {
         }
     }
 
+    /// Gives back what nobody needs now, a step a frame: soon after cells went, else every 15 s.
+    /// Indoors too: a casino's crowd filled the video memory and nothing was given back until
+    /// the player was out again (the user's Vita, 2026-12-25).
+    fn trim(&mut self, cells_freed: bool, real_dt: f32) {
+        self.trim_timer += real_dt;
+        if cells_freed || self.trim_timer >= 15.0 {
+            self.trim_timer = 0.0;
+            self.trim_step = 1;
+        } else if self.trim_step == 1 {
+            self.trim_step = 2;
+            let here = self.here();
+            let t_trim = crate::now_us();
+            if let Some(a) = &self.actors {
+                a.borrow_mut().trim_away(&mut self.renderer, here, self.eye);
+            }
+            self.part("str.trim", t_trim);
+        } else if self.trim_step == 2 {
+            self.trim_step = 3;
+            let t_prune = crate::now_us();
+            let budget = self.renderer.textures.budget_bytes;
+            self.trim_pruned = self.renderer.textures.prune(&self.renderer.gl, budget);
+            self.part("str.prune", t_prune);
+        } else if self.trim_step == 3 {
+            self.trim_step = 0;
+            let t_vram = crate::now_us();
+            let vram_free = crate::mem::vram_free_seen();
+            if crate::mem::vram_low(vram_free) {
+                let extra = self.renderer.textures.prune_unused(&self.renderer.gl);
+                if self.trim_pruned + extra > 0 {
+                    crate::info!("VMEM relief ({:.1} MiB free): pruned {} + {} unused textures", vram_free as f32 / MIB as f32, self.trim_pruned, extra);
+                }
+            }
+            self.part("str.vram", t_vram);
+        }
+    }
+
+    /// The GPU had no room for something: all that can come back later goes now. Indoors that is
+    /// the land outside too, as for a big room (`enter`).
+    fn make_room(&mut self) {
+        if !std::mem::take(&mut self.renderer.textures.no_room) {
+            return;
+        }
+        crate::error!("No room on the GPU: giving back what can come back later{}", if self.inside.is_some() { ", the land outside with it" } else { "" });
+        if self.inside.is_some() {
+            self.clear_outside();
+        }
+        let here = self.here();
+        if let Some(a) = &self.actors {
+            a.borrow_mut().trim_away(&mut self.renderer, here, self.eye);
+        }
+        self.renderer.textures.prune_all_unused(&self.renderer.gl);
+    }
+
+    /// The land outside off the GPU: it streams back on the way out.
+    fn clear_outside(&mut self) {
+        if let Loaded::Streamed(w, lod) = &mut self.scene {
+            w.clear(&mut self.renderer);
+            if let Some(l) = lod {
+                l.clear(&mut self.renderer);
+            }
+        }
+    }
+
     /// Streams worldspace `w` outside in place of the one there (its cells, and its
     /// distant LOD where it has one); the loading screen stays up until its first cells are in.
     fn switch_world(&mut self, w: u32) {
@@ -22337,12 +22390,7 @@ impl World {
                 let size = nvv_cooked::worldpak::size(dir, &dir.join("interiors").join(nvv_cooked::interiors::file_name(cell))).unwrap_or(0);
                 if size > BIG_INTERIOR_BYTES {
                     // Room on the GPU for a big interior: the exterior streams back on the way out.
-                    if let Loaded::Streamed(w, lod) = &mut self.scene {
-                        w.clear(&mut self.renderer);
-                        if let Some(l) = lod {
-                            l.clear(&mut self.renderer);
-                        }
-                    }
+                    self.clear_outside();
                 }
                 if size == 0 {
                     // A room only scripts reach (the endings' and the add-ons' slide rooms,

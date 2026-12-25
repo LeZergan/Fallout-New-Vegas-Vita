@@ -126,7 +126,9 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
     let heap = unsafe { sys::mallinfo() }.uordblks;
     let gl_ram_free = unsafe { sys::vglMemFree(sys::VGL_MEM_RAM) };
     let gl_vram_free = unsafe { sys::vglMemFree(sys::VGL_MEM_VRAM) };
-    VRAM_FREE.store(gl_vram_free, std::sync::atomic::Ordering::Relaxed);
+    // Never 0 once asked: a pool with nothing left counted as "not known", so nothing was
+    // given back when it was needed most (2026-12-25).
+    VRAM_FREE.store(gl_vram_free.max(1), std::sync::atomic::Ordering::Relaxed);
     let gl_ram = (gl_ram_pool as usize).saturating_sub(gl_ram_free);
     let gl_vram = (gl_vram_pool as usize).saturating_sub(gl_vram_free);
 

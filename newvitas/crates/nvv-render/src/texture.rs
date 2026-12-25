@@ -215,6 +215,11 @@ pub struct TextureCache {
     pub max_levels: u32,
     /// Vita: build DXT mip chains in GPU order and install them with vglSetupTexture.
     pub gxm_direct: bool,
+    /// The GPU had no room for something since this was last taken back to false: whoever
+    /// holds what can be done without gives it back.
+    pub no_room: bool,
+    /// The upload that just failed did so for want of room.
+    refused: bool,
     pub stats: TextureStats,
 }
 
@@ -245,6 +250,8 @@ impl TextureCache {
             budget_bytes: usize::MAX,
             max_levels: u32::MAX,
             gxm_direct: false,
+            no_room: false,
+            refused: false,
             stats: TextureStats::default(),
         }
     }
@@ -440,7 +447,10 @@ impl TextureCache {
             return Some(existing);
         }
         let Some((tex, uploaded_bytes)) = self.upload_raw(gl, bytes, skip_mips) else {
-            self.table.mark_missing(path);
+            // No room on the GPU now is not a missing file: the next to want it asks again.
+            if !std::mem::take(&mut self.refused) {
+                self.table.mark_missing(path);
+            }
             return None;
         };
         let id = self.table.insert(path, tex, uploaded_bytes, true);
@@ -458,7 +468,10 @@ impl TextureCache {
             return None;
         }
         let Some((tex, uploaded_bytes)) = self.upload_raw(gl, bytes, skip_mips) else {
-            self.table.mark_missing(path);
+            // No room on the GPU now is not a missing file: the next to want it asks again.
+            if !std::mem::take(&mut self.refused) {
+                self.table.mark_missing(path);
+            }
             return None;
         };
         let id = self.table.insert(path, tex, uploaded_bytes, false);
@@ -494,6 +507,14 @@ impl TextureCache {
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
     }
 
+    /// No room for `tex`'s picture: vitaGL has waited seconds for some already, and its way
+    /// with single levels would wait as long and then write to address 0.
+    fn refuse(&mut self, gl: &glow::Context, tex: glow::Texture) -> Option<(glow::Texture, usize)> {
+        unsafe { gl.delete_texture(tex) };
+        (self.no_room, self.refused) = (true, true);
+        None
+    }
+
     /// A texture stored for the GPU (`nvv_cooked::gputex`): on the Vita one copy.
     fn upload_stored(&mut self, gl: &glow::Context, t: &GpuTexture) -> Option<(glow::Texture, usize)> {
         let (glf, gxmf) = match t.dxt {
@@ -511,10 +532,16 @@ impl TextureCache {
                     self.stats.direct_chains += 1;
                     return Some((tex, t.chain.len()));
                 }
+                if cfg!(target_os = "vita") {
+                    return self.refuse(gl, tex);
+                }
             }
             let mut uploaded = 0;
             let levels = t.rows();
             for (l, (w, h, data)) in levels.iter().take(self.max_levels as usize).enumerate() {
+                if !gxm_tex::fits(data.len()) {
+                    return self.refuse(gl, tex);
+                }
                 gl.compressed_tex_image_2d(glow::TEXTURE_2D, l as i32, glf as i32, *w as i32, *h as i32, 0, data.len() as i32, data);
                 uploaded += data.len();
             }
@@ -528,6 +555,10 @@ impl TextureCache {
     }
 
     fn upload_raw(&mut self, gl: &glow::Context, bytes: &[u8], skip_mips: u32) -> Option<(glow::Texture, usize)> {
+        self.refused = self.no_room;
+        if self.no_room {
+            return None; // told so already and nothing given back since
+        }
         if let Some(t) = GpuTexture::parse(bytes) {
             return self.upload_stored(gl, &t);
         }
@@ -579,6 +610,9 @@ impl TextureCache {
                             self.stats.direct_chains += 1;
                             return Some((tex, chain.len()));
                         }
+                        if cfg!(target_os = "vita") {
+                            return self.refuse(gl, tex);
+                        }
                     }
                 }
 
@@ -586,6 +620,9 @@ impl TextureCache {
                 for &(w, hh, data) in &kept {
                     if uploaded >= self.max_levels {
                         break;
+                    }
+                    if !gxm_tex::fits(data.len()) {
+                        return self.refuse(gl, tex);
                     }
                     gl.compressed_tex_image_2d(glow::TEXTURE_2D, uploaded as i32, glf as i32, w as i32, hh as i32, 0, data.len() as i32, data);
                     uploaded_bytes += data.len();
@@ -607,6 +644,9 @@ impl TextureCache {
                     gl.delete_texture(tex);
                     return None;
                 };
+                if !gxm_tex::fits(rgba.len()) {
+                    return self.refuse(gl, tex);
+                }
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,

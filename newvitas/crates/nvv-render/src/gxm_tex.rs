@@ -38,6 +38,7 @@ mod ffi {
     use core::ffi::{c_int, c_uint, c_void};
     extern "C" {
         pub fn vglForceAllocAligned(alignment: c_uint, size: c_uint, for_gpu: u8) -> *mut c_void;
+        pub fn vglFree(at: *mut c_void);
         pub fn vglSetupTexture(target: c_uint, data: *mut c_void, format: c_uint, ty: c_uint, w: c_int, h: c_int, mips: c_int);
     }
 }
@@ -49,6 +50,24 @@ pub const GXM_UBC3_ABGR: u32 = 0x8700_0000;
 const GXM_TEXTURE_SWIZZLED: u32 = 0;
 #[cfg_attr(not(target_os = "vita"), allow(dead_code))]
 const GL_TEXTURE_2D: u32 = 0x0DE1;
+
+/// Whether the GPU has room for so many bytes: asked before a level is given to vitaGL its own
+/// way, which writes to address 0 when there is none.
+#[cfg(target_os = "vita")]
+pub fn fits(bytes: usize) -> bool {
+    unsafe {
+        let ptr = ffi::vglForceAllocAligned(256, bytes as u32, 1);
+        if !ptr.is_null() {
+            ffi::vglFree(ptr);
+        }
+        !ptr.is_null()
+    }
+}
+
+#[cfg(not(target_os = "vita"))]
+pub fn fits(_bytes: usize) -> bool {
+    true
+}
 
 /// Installs a built chain into the texture bound to GL_TEXTURE_2D. Set its min filter (with
 /// mipmaps) before calling: vitaGL keeps the descriptor's mip count only when mipmapping is on.

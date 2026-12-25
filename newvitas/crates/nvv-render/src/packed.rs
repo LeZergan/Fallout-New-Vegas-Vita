@@ -118,22 +118,8 @@ impl Renderer {
     /// Room on the GPU for a page, to be filled with [`Self::fill_page`].
     pub fn create_page(&mut self, vertex_bytes: usize, index_bytes: usize) -> Result<Page, String> {
         self.leave_packed();
-        let gl = &self.gl;
-        unsafe {
-            let vbo = gl.create_buffer()?;
-            let ibo = match gl.create_buffer() {
-                Ok(b) => b,
-                Err(e) => {
-                    gl.delete_buffer(vbo);
-                    return Err(e);
-                }
-            };
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.buffer_data_size(glow::ARRAY_BUFFER, vertex_bytes as i32, glow::STATIC_DRAW);
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
-            gl.buffer_data_size(glow::ELEMENT_ARRAY_BUFFER, index_bytes as i32, glow::STATIC_DRAW);
-            Ok(Page { vbo, ibo })
-        }
+        let (vbo, ibo) = self.buffers(vertex_bytes, index_bytes)?;
+        Ok(Page { vbo, ibo })
     }
 
     /// Writes a part of a page not drawn yet: its vertices' or its indices' bytes from `at` on.

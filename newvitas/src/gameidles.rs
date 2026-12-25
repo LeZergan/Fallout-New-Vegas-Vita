@@ -127,6 +127,10 @@ const LIFE_DISTANCE: f32 = 2500.0;
 /// [design].
 const PACKAGE_IDLE_DISTANCE: f32 = 7000.0;
 const LIFE_EVERY: f32 = 1.0;
+/// Standing looks picked in one frame, at most; the others' turns come in the next ones. A
+/// vault of Securitrons, all come into sight at once, was asked whole every 2 s: 22 ms of that
+/// frame on the Vita (2026-12-25).
+const STANDING_LOOKS: usize = 2;
 /// Seconds between two looks at who needs a stimpak, and before one whose idle was broken
 /// off tries again [design].
 const STIMPAK_EVERY: f32 = 0.25;
@@ -401,6 +405,7 @@ impl IdleDriver {
             self.fidget_check.retain(|a, _| keep.contains(a));
             self.look_check.retain(|a, _| keep.contains(a));
         }
+        let mut looks = STANDING_LOOKS;
         for k in 0..self.life_near.len() {
             let i = self.life_near[k];
             let (Some(p), Some(st)) = (actors.placed.get(i), actors.states.get(i)) else { continue };
@@ -425,7 +430,8 @@ impl IdleDriver {
             } else if folder.split('\\').any(|s| s == "creatures") {
                 let check = self.look_check.entry(id).or_insert(0.0);
                 *check -= dt;
-                if *check <= 0.0 {
+                if *check <= 0.0 && looks > 0 {
+                    looks -= 1;
                     *check = FIDGET_CHECK_SECONDS;
                     match g.standing_idle(id, &folder) {
                         Some(idle) if playing.is_none_or(|(now, _)| now != idle.0) => {

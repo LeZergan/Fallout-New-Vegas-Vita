@@ -463,6 +463,19 @@ impl Script {
                 crate::mem::report_kept();
                 true
             }
+            // The GPU's memory taken away for good, to see what happens when it runs out:
+            // `gpu-fill <MiB>`, from the video memory first, then from vitaGL's share of the RAM.
+            "gpu-fill" => {
+                let want = words.get(1).and_then(|w| w.parse::<usize>().ok()).unwrap_or(0);
+                let mut taken = 0;
+                for pool in [crate::sys::VGL_MEM_VRAM, crate::sys::VGL_MEM_RAM] {
+                    while taken < want && !unsafe { crate::sys::vglAlloc(1 << 20, pool as _) }.is_null() {
+                        taken += 1;
+                    }
+                }
+                crate::info!("Script: {taken} MiB of the GPU's memory taken");
+                true
+            }
             // Who holds the memory now (`crate::memwho`): `who <name>`.
             "who" => {
                 let path = format!("{}/who-{}.txt", crate::config::DATA_DIR, words.get(1).map_or("now", |w| w.as_str()));

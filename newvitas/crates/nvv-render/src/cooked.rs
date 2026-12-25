@@ -213,6 +213,7 @@ fn upload_slice(r: &mut Renderer, cell: &mut Cell, cooked: &mut CookedCell, at: 
         let made = r.create_page(vertices, indices).or_else(|_| {
             // Once more after what nothing uses has made room.
             r.textures.prune_all_unused(&r.gl);
+            r.textures.no_room = false;
             r.create_page(vertices, indices)
         });
         let Ok(page) = made else {
@@ -598,6 +599,8 @@ struct Uploading {
     reading: bool,
     /// There was no room for a page: it and those after it are left out.
     full: bool,
+    /// Room was asked for (`TextureCache::no_room`): what finds none again is left out.
+    asked: bool,
 }
 
 /// Uploads the next bit of a room in pieces, within a slice: true when something was done, false
@@ -608,6 +611,11 @@ fn upload_piece(r: &mut Renderer, dir: &Path, u: &mut Uploading, st: &mut Cooked
         Some(Piece::Textures(list)) => {
             if let Some((name, file)) = list.pop() {
                 let id = texture_from(r, dir, &name, file.get().and_then(|d| d.as_deref()), true, st);
+                if id.is_none() && r.textures.no_room && !u.asked {
+                    u.asked = true;
+                    list.push((name, file));
+                    return false;
+                }
                 // Held from now on: nothing may evict it before the room is whole.
                 if let Some(id) = id.filter(|id| !u.cell.tex_ids.contains(id)) {
                     r.textures.retain(id);
@@ -620,11 +628,12 @@ fn upload_piece(r: &mut Renderer, dir: &Path, u: &mut Uploading, st: &mut Cooked
         Some(Piece::Vertices(data)) => {
             if u.at == 0 {
                 let indices = u.counts.as_ref().and_then(|c| c.get(u.cell.pages.len())).map_or(0, |c| c.1 * 2);
-                let made = r.create_page(data.len(), indices).or_else(|_| {
-                    // Once more after what nothing uses has made room.
-                    r.textures.prune_all_unused(&r.gl);
-                    r.create_page(data.len(), indices)
-                });
+                let made = r.create_page(data.len(), indices);
+                if made.is_err() && !u.asked {
+                    // Once more after the land outside and what nothing uses made room.
+                    u.asked = true;
+                    return false;
+                }
                 let Ok(page) = made else {
                     // No room for it: what it and those after it hold is not drawn.
                     let lost = u.cell.pages.len() as u16;
@@ -1141,7 +1150,7 @@ impl CookedWorld {
                     let there: Vec<Option<usize>> = load.cooked.textures.iter().map(|n| r.textures.lookup_shared(n).flatten()).collect();
                     cell.tex_ids = retain_cell_textures(r, &there);
                     let counts = Some(p.counts.clone());
-                    self.uploading = Some(Uploading { load, cell, tex_ids: Vec::new(), at: 0, pieces: VecDeque::new(), counts, indexed: 0, reading: false, full: false });
+                    self.uploading = Some(Uploading { load, cell, tex_ids: Vec::new(), at: 0, pieces: VecDeque::new(), counts, indexed: 0, reading: false, full: false, asked: false });
                     self.feed(spawn);
                     continue;
                 }
@@ -1161,7 +1170,7 @@ impl CookedWorld {
                 let there: Vec<Option<usize>> = load.cooked.textures.iter().map(|n| r.textures.lookup_shared(n).flatten()).collect();
                 cell.tex_ids = retain_cell_textures(r, &there);
                 let tex_ids = Vec::with_capacity(load.cooked.textures.len());
-                self.uploading = Some(Uploading { load, cell, tex_ids, at: 0, pieces: VecDeque::new(), counts: None, indexed: 0, reading: false, full: false });
+                self.uploading = Some(Uploading { load, cell, tex_ids, at: 0, pieces: VecDeque::new(), counts: None, indexed: 0, reading: false, full: false, asked: false });
                 continue;
             }
             let u = self.uploading.as_mut().unwrap();
@@ -1170,6 +1179,9 @@ impl CookedWorld {
                 tex_changed |= some;
                 if some {
                     continue;
+                }
+                if u.asked && r.textures.no_room {
+                    break; // whoever draws the place makes room before the next frame
                 }
                 if u.reading || u.load.pieces.as_ref().is_some_and(|p| !p.over()) {
                     break; // the next piece is on its way
