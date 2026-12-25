@@ -18280,6 +18280,7 @@ impl World {
             let mut views = Vec::new();
             let mut weapon_broke: Vec<(usize, u32)> = Vec::new();
             if rules {
+                let (mut by, mut by_held) = (None, None);
                 for (k, ph) in ev.part_hits.iter().enumerate() {
                     let r = a.placed[ph.actor].form_id;
                     if self.game.game_mut().is_some_and(|g| g.is_dead(fnv_sim::FormId(r))) { continue; }
@@ -18307,8 +18308,12 @@ impl World {
                     let scale = if melee_reach.is_some() && !ph.vats { self.strike_scale } else { 1.0 };
                     let (weapon, loaded) = ph.source.unwrap_or((self.gun.def.id, loaded));
                     let mut last = None;
-                    // My side of the formula, worked out for the shot's first pellet.
-                    let mut by = None;
+                    // The player's side of the formula stands for all that struck with this
+                    // weapon, held this way: a shotgun's pellets come as a hit each.
+                    let held = (weapon, loaded, ph.sneak, ph.vats);
+                    if by_held != Some(held) {
+                        (by, by_held) = (None, Some(held));
+                    }
                     let (mut guard_broken, mut crippled_now) = (false, false);
                     for pellet in 0..ph.landed {
                         let roll = rolls[(k + pellet as usize) % rolls.len()];
@@ -18355,6 +18360,8 @@ impl World {
                         crippled_now |= h.crippled;
                         last = Some(h);
                         if died {
+                            // (A kill may change what the player is worth: a level, a perk.)
+                            by_held = None;
                             break;
                         }
                     }
