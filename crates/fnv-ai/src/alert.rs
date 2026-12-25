@@ -714,7 +714,7 @@ impl Ai {
     /// without a way there the actor looks about where it stands.
     #[allow(clippy::too_many_arguments)]
     fn search_at(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, to: [f32; 3], centre: [f32; 3], alarm: [f32; 3], points: u32, walked: bool, about: FormId) {
-        let mut params = self.path_params(game, actor);
+        let mut params = self.path_params(game, nav, actor);
         params.max_expanded = params.max_expanded.min(ALERT_MAX_EXPANDED);
         let speed = self.alert_speeds(actor).walk;
         let now = game.time;
@@ -749,7 +749,7 @@ impl Ai {
     /// Without a way there the actor holds its ground.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn close_in(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, target: FormId, at: [f32; 3], away: f32, stop: f32) {
-        let mut params = self.path_params(game, actor);
+        let mut params = self.path_params(game, nav, actor);
         params.max_expanded = params.max_expanded.min(ALERT_MAX_EXPANDED);
         let aiming = game.awareness.aiming.contains(&actor);
         let own = self.alert_speeds(actor);
@@ -862,7 +862,7 @@ impl Ai {
             }
             _ => {}
         }
-        let mut params = self.path_params(game, actor);
+        let mut params = self.path_params(game, nav, actor);
         // Combat tactical posts (flank, cover, peek, sidestep, back-off, shift, guard,
         // bound) are always in the fighter's current space; never route out through a load
         // door into another space to reach them [design, #3224].
@@ -936,7 +936,7 @@ impl Ai {
     pub(crate) fn flee_from(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, from: FormId, threat: [f32; 3]) {
         // Spectators also enter here while Normal, outside alert_step's takeover.
         self.interrupt_sandbox(game, actor);
-        let params = self.path_params(game, actor);
+        let params = self.path_params(game, nav, actor);
         let gs = game.group_settings();
         let now = game.time;
         let speed = self.alert_speeds(actor).run * game.awareness.pace_of(actor);

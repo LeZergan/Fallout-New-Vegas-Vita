@@ -783,7 +783,7 @@ impl Ai {
 
     /// `starter` sets off to `partner`, who waits. False when there is no way there.
     fn chat_set_off(&mut self, game: &mut Game, nav: &NavGraph, starter: FormId, partner: FormId, to: Place, away: f32) -> bool {
-        let params = self.path_params(game, starter);
+        let params = self.path_params(game, nav, starter);
         let speed = self.calm_speeds(starter).walk;
         let a = self.agents.get_mut(&starter).expect("listed");
         (a.walker.speed, a.walk_pace) = (speed, None);
