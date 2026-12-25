@@ -58,11 +58,6 @@ pub const GAMEOS_GL_RAM_POOL: u32 = 88 * MIB;
 /// 2026-12-01 (16 cut vitaGL's pool to 30 MiB; the threads' stacks are well under 6 MiB).
 /// 9 MiB since 2026-12-22, with the rules' thread: 6 left the save's thread without a stack.
 pub const KERNEL_USER_RESERVE: u32 = 9 * MIB;
-/// Cap for streamed world/actor textures in `TextureCache` before LRU eviction of unused slots.
-/// Set to 38 MiB so textures + world/LOD/actor VBOs (~38 MiB) + FBO/display stay inside Vita's 95 MiB CDRAM pool.
-pub const TEXTURE_BUDGET_BYTES: usize = 38 * MIB as usize;
-/// Under GameOS there are 16 MiB more of video memory.
-pub const GAMEOS_TEXTURE_BUDGET_BYTES: usize = 52 * MIB as usize;
 pub const ARENA_MARGIN: u32 = 24 * MIB;
 pub const CDRAM_MARGIN: u32 = MIB;
 /// Video memory for the triangles of the frames being drawn (sceGxm's parameter buffer; its
@@ -348,6 +343,7 @@ mod budget_tests {
 
     #[test]
     fn video_memory_is_low_only_when_known_to_be() {
+        assert!(crate::mem::gpu_low(1 << 20, 60 << 20, false) && !crate::mem::gpu_low(1 << 20, 60 << 20, true) && crate::mem::gpu_low(1 << 20, 10 << 20, true));
         assert!(!crate::mem::vram_low(0) && crate::mem::vram_low(9 << 20) && !crate::mem::vram_low(10 << 20));
     }
 }

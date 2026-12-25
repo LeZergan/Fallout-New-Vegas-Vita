@@ -83,11 +83,12 @@ impl Whole<'_> {
 }
 
 /// Which cook of the plain game `out` holds: the same for the same data, another when a pack or a list differs.
-/// (The pack of its single files does not count, but what is in it.)
+/// (The pack of its single files does not count, but what is in it. Nor do the larger textures: a level of theirs
+/// goes with one picture alone, `nvv_cooked::fine`, and mods cooked before them stay good.)
 pub fn cook_id(out: &Path) -> io::Result<String> {
     let mut h = HASH;
     let whole = Whole::of(out);
-    for f in whole.files().iter().filter(|f| !PRIVATE.contains(&f.as_str())) {
+    for f in whole.files().iter().filter(|f| !PRIVATE.contains(&f.as_str()) && !f.starts_with("textures/fine.")) {
         h = hash(f.as_bytes(), h);
         h = hash(&whole.len(f)?.to_le_bytes(), h);
         // The indexes say what is in the parts; the texts are small.

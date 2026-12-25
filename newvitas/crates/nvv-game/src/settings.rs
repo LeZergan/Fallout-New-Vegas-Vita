@@ -2,11 +2,12 @@
 //! Mode, sights and autosaves), Display, Audio and Controls. Kept in
 //! `ux0:data/newvitas/settings.txt` (`key value` lines). Hardcore belongs to the saved game.
 
+use crate::detail::{Choice, CHOICES};
 use nvv_audio::Volume;
 
-pub const ROWS: [Row; 33] = [
+pub const ROWS: [Row; 34] = [
     Row::Difficulty, Row::Hardcore, Row::TrueIronSights, Row::SaveOnTravel, Row::SaveOnWait, Row::SaveOnRest, Row::SaveEveryMinute, Row::TestMode,
-    Row::Brightness, Row::HudColor, Row::PipColor, Row::PipText, Row::HudOpacity, Row::Crosshair, Row::Subtitles, Row::DialogueSubtitles,
+    Row::Quality, Row::Brightness, Row::HudColor, Row::PipColor, Row::PipText, Row::HudOpacity, Row::Crosshair, Row::Subtitles, Row::DialogueSubtitles,
     Row::Volume(Volume::Master), Row::Volume(Volume::Effects), Row::Volume(Volume::Footsteps),
     Row::Volume(Volume::Voice), Row::Volume(Volume::Music), Row::Volume(Volume::Radio),
     Row::Look, Row::InvertY, Row::Gyro, Row::FreeBody, Row::Ds4,
@@ -55,6 +56,8 @@ pub enum Row {
     Ds4,
     /// What button [`BINDABLE`]`[k]` does: another's.
     Bind(u8),
+    /// `detail.rs`: what the system the game runs on has room for, or less, or more.
+    Quality,
     Brightness,
     HudColor,
     PipColor,
@@ -77,7 +80,7 @@ impl Row {
     pub fn group(self) -> Group {
         match self {
             Row::Difficulty | Row::Hardcore | Row::TrueIronSights | Row::SaveOnTravel | Row::SaveOnWait | Row::SaveOnRest | Row::SaveEveryMinute | Row::TestMode => Group::Gameplay,
-            Row::Brightness | Row::HudColor | Row::PipColor | Row::PipText | Row::HudOpacity | Row::Crosshair | Row::Subtitles | Row::DialogueSubtitles => Group::Display,
+            Row::Quality | Row::Brightness | Row::HudColor | Row::PipColor | Row::PipText | Row::HudOpacity | Row::Crosshair | Row::Subtitles | Row::DialogueSubtitles => Group::Display,
             Row::Volume(_) => Group::Audio,
             Row::Look | Row::InvertY | Row::Gyro | Row::FreeBody | Row::Ds4 | Row::Bind(_) => Group::Controls,
         }
@@ -94,6 +97,7 @@ impl Row {
             Row::FreeBody => "360 Movement",
             Row::Ds4 => "DualShock 4 Controller",
             Row::Bind(k) => ["CROSS Button", "CIRCLE Button", "SQUARE Button", "TRIANGLE Button", "L Button", "R Button"][k as usize % BINDABLE.len()],
+            Row::Quality => "Quality",
             Row::Brightness => "Brightness",
             Row::HudColor => "HUD Color",
             Row::PipColor => "Pip-Boy Color",
@@ -147,6 +151,7 @@ pub struct Settings {
     pub free_body: bool,
     /// A DualShock 4 through a Bluetooth plugin ([`Row::Ds4`]); off by default.
     pub ds4: bool,
+    pub quality: Choice,
     /// The picture's brightness, 1 … 10, 5 as cooked [the original's Display page has a
     /// Brightness slider; here one more colour grade after the world's].
     pub brightness: u8,
@@ -173,7 +178,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, free_body: false, ds4: false, brightness: 5, hud_color: 0, pip_color: None, pip_text: 0,
+            difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, free_body: false, ds4: false, quality: Choice::Auto, brightness: 5, hud_color: 0, pip_color: None, pip_text: 0,
             hud_opacity: 100, crosshair: true, subtitles: true, dialogue_subtitles: true,
             save_on_travel: true, save_on_wait: true, save_on_rest: true, save_every_minute: false, test_mode: false, volumes: [100; Volume::ALL.len()],
             binds: [0, 1, 2, 3, 4, 5],
@@ -237,6 +242,7 @@ impl Settings {
             Row::PipText => PIP_TEXTS[self.pip_text as usize % PIP_TEXTS.len()].0.to_string(),
             Row::Ds4 => on(self.ds4),
             Row::Bind(k) => BINDABLE[self.binds[k as usize % 6] as usize % BINDABLE.len()].0.to_string(),
+            Row::Quality => CHOICES[self.quality as usize].0.to_string(),
             Row::Brightness => self.brightness.to_string(),
             Row::HudColor => HUD_COLORS[self.hud_color as usize % HUD_COLORS.len()].0.to_string(),
             Row::PipColor => HUD_COLORS[self.pip_index()].0.to_string(),
@@ -269,6 +275,7 @@ impl Settings {
                 let b = &mut self.binds[k as usize % 6];
                 *b = (*b as i32 + by).rem_euclid(BINDABLE.len() as i32) as u8;
             }
+            Row::Quality => self.quality = CHOICES[(self.quality as i32 + by).rem_euclid(CHOICES.len() as i32) as usize].1,
             Row::Brightness => self.brightness = (self.brightness as i32 + by).clamp(1, 10) as u8,
             Row::HudColor => self.hud_color = (self.hud_color as i32 + by).rem_euclid(HUD_COLORS.len() as i32) as u8,
             Row::PipColor => self.pip_color = Some((self.pip_index() as i32 + by).rem_euclid(HUD_COLORS.len() as i32) as u8),
@@ -296,6 +303,7 @@ impl Settings {
             ("free_body", self.free_body as u8),
             ("pip_text", self.pip_text),
             ("ds4", self.ds4 as u8),
+            ("quality", self.quality as u8),
             ("brightness", self.brightness),
             ("hud_color", self.hud_color),
             ("pip_color", self.pip_color.unwrap_or(u8::MAX)),
@@ -333,6 +341,7 @@ impl Settings {
                 ("free_body", Some(n)) => s.free_body = n != 0,
                 ("pip_text", Some(n)) => s.pip_text = n % PIP_TEXTS.len() as u8,
                 ("ds4", Some(n)) => s.ds4 = n != 0,
+                ("quality", Some(n)) => s.quality = CHOICES.get(usize::from(n)).map_or(Choice::Auto, |c| c.1),
                 ("brightness", Some(n)) => s.brightness = n.clamp(1, 10),
                 ("hud_color", Some(n)) => s.hud_color = n % HUD_COLORS.len() as u8,
                 ("pip_color", Some(n)) => s.pip_color = (usize::from(n) < HUD_COLORS.len()).then_some(n),
@@ -428,6 +437,17 @@ mod tests {
         assert_eq!(Settings::read(&s.write()), s);
         assert_eq!(s.value(Row::Difficulty, false), "Very Hard");
         assert_eq!(s.value(Row::Hardcore, true), "On");
+    }
+
+    #[test]
+    fn the_quality_goes_round_and_is_kept() {
+        let mut s = Settings::read("brightness 5\n");
+        assert_eq!((s.quality, Row::Quality.group()), (Choice::Auto, Group::Display));
+        s.step(Row::Quality, -1);
+        assert_eq!((s.quality, s.value(Row::Quality, false).as_str()), (Choice::High, "High"));
+        assert_eq!(Settings::read(&s.write()), s);
+        s.step(Row::Quality, 1);
+        assert_eq!((s.quality, Settings::read("quality 9\n").quality), (Choice::Auto, Choice::Auto));
     }
 
     #[test]

@@ -26,6 +26,8 @@ pub struct TextureStats {
     pub direct_chains: usize,
     /// Textures uploaded with their top level only.
     pub single_level: usize,
+    /// Textures uploaded larger than the plain pack has them.
+    pub finer: usize,
 }
 
 struct Slot<T> {
@@ -494,8 +496,16 @@ impl TextureCache {
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
     }
 
+    /// The bytes a texture may still have before the larger levels (`nvv_cooked::fine`) are
+    /// left off: the budget is the plain levels' first.
+    fn room(&self) -> usize {
+        (self.budget_bytes - self.budget_bytes / 8).saturating_sub(self.bytes)
+    }
+
     /// A texture stored for the GPU (`nvv_cooked::gputex`): on the Vita one copy.
     fn upload_stored(&mut self, gl: &glow::Context, t: &GpuTexture) -> Option<(glow::Texture, usize)> {
+        let t = &t.within(self.room());
+        self.stats.finer += (t.extra > 0) as usize;
         let (glf, gxmf) = match t.dxt {
             1 => (DXT1_RGBA, gxm_tex::GXM_UBC1_ABGR),
             3 => (DXT3, gxm_tex::GXM_UBC2_ABGR),

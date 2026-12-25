@@ -23,6 +23,7 @@
 //!   --no-mods             the plain game alone
 //!   --copy | --card <X:> | --no-copy   copy to the Vita without asking, to that drive, or never
 //!   --code-page <1252|1251|1250|936>   the language of the text, if it is guessed wrongly
+//!   --no-finer            without the larger textures of the higher Quality settings (some 450 MB)
 //!   --jobs <n>            steps side by side (else as many as the PC's memory allows)
 //!   --verbose             everything the tools say, on the screen too (it is in cook-log.txt)
 //!   --ui, --look          for the window over it (New Vitas Cooker.exe)
@@ -233,7 +234,7 @@ fn main() {
         println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
         return;
     }
-    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look", "--pack"].contains(&a.as_str())) {
+    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-finer", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look", "--pack"].contains(&a.as_str())) {
         fail(&format!("{a}: no such option (nvv-cooker --help shows them)"));
     }
     if has("--pack") {
@@ -309,6 +310,7 @@ fn main() {
         page,
         fixed,
         verbose: has("--verbose"),
+        finer: !has("--no-finer"),
     };
     if has("--look") {
         // For the window: how things stand. Nothing is written but the mods folder and its list.
@@ -879,8 +881,8 @@ mod step_tests {
     #[test]
     fn the_built_in_list_is_sound() {
         let steps = parse_steps(STEPS).unwrap();
-        // 48, and `pictures`; without `furniture`, which `loot` writes too, and `voicepak`, which `voices` does.
-        assert_eq!(steps.len(), 47);
+        // 48, `pictures` and `finer`; without `furniture`, which `loot` writes too, and `voicepak`, which `voices` does.
+        assert_eq!(steps.len(), 48);
         let k = |n: &str| steps.iter().position(|s| s.name == n).unwrap();
         for n in ["placedfx", "air", "ambient", "pools", "marks", "pictures"] {
             k(n);
@@ -893,7 +895,8 @@ mod step_tests {
         assert_eq!((after("objects"), after("destruct"), after("world")), (vec!["survey"], vec!["objects"], vec!["destruct"]));
         // Who carries what is read by the arms, and the stances go into the weapons' files.
         assert_eq!((after("arms"), after("creatureattacks")), (vec!["hostility", "weapons"], vec!["actors", "weapons"]));
-        assert_eq!(steps[k("texpak")].after.len(), steps.len() - 1);
+        // The packing waits for every step but the one that goes by the pack.
+        assert_eq!((steps[k("texpak")].after.len(), after("finer"), k("finer")), (k("texpak"), vec!["texpak"], steps.len() - 1));
         assert!(steps[k("achievements")].optional);
         assert!(kitchen::READS.iter().all(|(n, _)| steps.iter().any(|s| s.name == *n)));
     }

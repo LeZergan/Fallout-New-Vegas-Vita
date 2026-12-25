@@ -244,6 +244,15 @@ impl Pack {
 
     /// A run of entries ([`runs`]) in one read, each kept if there is room for it.
     pub fn read_run(&self, run: &[Entry]) -> Option<Vec<Arc<Vec<u8>>>> {
+        let out = self.read_once(run)?;
+        for (e, b) in run.iter().zip(&out) {
+            crate::keep::put((self.id, e.key), b);
+        }
+        Some(out)
+    }
+
+    /// As [`Self::read_run`], not kept: what is read once and stays on the GPU.
+    pub fn read_once(&self, run: &[Entry]) -> Option<Vec<Arc<Vec<u8>>>> {
         let (a, b) = (run.first()?, run.last()?);
         let t = std::time::Instant::now();
         let file = self.part(a.part)?;
@@ -257,9 +266,6 @@ impl Pack {
             [_] => vec![Arc::new(all)],
             _ => run.iter().map(|e| Arc::new(all[(e.offset - a.offset) as usize..][..e.len as usize].to_vec())).collect(),
         };
-        for (e, b) in run.iter().zip(&out) {
-            crate::keep::put((self.id, e.key), b);
-        }
         Some(out)
     }
 
@@ -598,7 +604,7 @@ pub fn write_folder_as(dir: &Path, out: &Path, stem: &str, clean_loose: bool, co
 /// interiors), so that what a cell needs lies together. In the order of their hashes a cell's
 /// textures were spread over every part, and each part opened costs the Vita some 57 ms.
 /// A texture no cell names is left out (it goes last).
-fn place_order(cooked: &Path) -> HashMap<u64, u32> {
+pub fn place_order(cooked: &Path) -> HashMap<u64, u32> {
     use crate::worldpak;
     let mut order = HashMap::new();
     let mut take = |cell: &[u8]| {
@@ -666,18 +672,13 @@ pub(crate) fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files
     let first = |k: &u64| if partial && lay.contains_key(k) { u32::MAX } else { order.get(k).copied().unwrap_or(u32::MAX) };
     items.sort_by_key(|(k, _)| (first(k), lay.get(k).copied().unwrap_or(usize::MAX), *k));
 
-    let mut made = Made::default();
     // Packing mods over the plain game's cook: what it has just so is left out.
     let under = std::env::var_os(UNDER_ENV).and_then(|b| Pack::open_stem(&PathBuf::from(b).join(out.file_name()?), stem, any_ext));
     let there = |key: u64, b: &[u8]| {
         let e = under.as_ref().and_then(|u| u.entries.binary_search_by_key(&key, |e| e.key).ok().map(|i| u.entries[i]));
         e.is_some_and(|e| e.len as usize == b.len()) && under.as_ref().zip(e).and_then(|(u, e)| u.read_entry(e)).is_some_and(|was| was == b)
     };
-    let mut entries: Vec<Entry> = Vec::with_capacity(items.len());
-
-    let mut part: u16 = 0;
-    let mut buf: Vec<u8> = Vec::with_capacity(PART_BYTES as usize);
-    let mut staged: Vec<(u16, PathBuf)> = Vec::new();
+    let mut to = Writer::new(&out, stem);
     let load = |(key, src): &(u64, Source)| -> io::Result<Option<Vec<u8>>> {
         let b = match src {
             Source::Loose(path, expected) => {
@@ -714,62 +715,15 @@ pub(crate) fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files
         });
         for ((key, _), bytes) in group.iter().zip(loaded) {
             let Some(bytes) = bytes.into_inner().expect("every file of the group was loaded")? else { continue };
-            if !buf.is_empty() && buf.len() as u64 + bytes.len() as u64 > PART_BYTES {
-                if let Some(p) = stage_part(&out, stem, part, &buf)? {
-                    staged.push((part, p));
-                    made.written += 1;
-                }
-                part += 1;
-                buf.clear();
-            }
-            entries.push(Entry { key: *key, part, offset: buf.len() as u32, len: bytes.len() as u32 });
-            made.bytes += bytes.len() as u64;
-            buf.extend_from_slice(&bytes);
+            to.put(*key, &bytes)?;
         }
     }
-    if !buf.is_empty() {
-        if let Some(p) = stage_part(&out, stem, part, &buf)? {
-            staged.push((part, p));
-            made.written += 1;
-        }
-        made.parts = part as usize + 1;
-    }
-    made.textures = entries.len();
     // Close all open handles to old part files before renaming staged `.new` files on Windows.
     drop(old_pack);
-    for (p, tmp) in staged {
-        let dst = out.join(part_of(stem, p));
-        if dst.exists() {
-            let _ = std::fs::remove_file(&dst);
-        }
-        std::fs::rename(&tmp, &dst)?;
-    }
-    for stale in made.parts..old_parts {
-        let _ = std::fs::remove_file(out.join(part_of(stem, stale as u16)));
-    }
-    // The index last (by key, whatever the files' order), renamed into place whole.
-    entries.sort_by_key(|e| e.key);
-    let mut idx: Vec<u8> = Vec::with_capacity(12 + entries.len() * ENTRY_BYTES);
-    idx.extend_from_slice(MAGIC);
-    idx.extend_from_slice(&VERSION.to_le_bytes());
-    idx.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for e in &entries {
-        idx.extend_from_slice(&e.key.to_le_bytes());
-        idx.extend_from_slice(&e.part.to_le_bytes());
-        idx.extend_from_slice(&0u16.to_le_bytes());
-        idx.extend_from_slice(&e.offset.to_le_bytes());
-        idx.extend_from_slice(&e.len.to_le_bytes());
-    }
-    let tmp = out.join(format!("{stem}.idx.tmp"));
-    std::fs::File::create(&tmp)?.write_all(&idx)?;
-    let idx_dst = out.join(format!("{stem}.idx"));
-    if idx_dst.exists() {
-        let _ = std::fs::remove_file(&idx_dst);
-    }
-    std::fs::rename(&tmp, &idx_dst)?;
+    let mut made = to.finish(old_parts)?;
 
     if clean_loose && !loose_files.is_empty() {
-        let verified = Pack::open_stem(&out, stem, any_ext).is_some_and(|p| p.len() == entries.len());
+        let verified = Pack::open_stem(&out, stem, any_ext).is_some_and(|p| p.len() == made.textures);
         if verified {
             // Many at once: one after the other they took as long as the packing.
             let gone = std::sync::atomic::AtomicUsize::new(0);
@@ -782,6 +736,95 @@ pub(crate) fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files
         }
     }
     Ok(made)
+}
+
+/// A pack being written: its parts beside the old ones, all put in their places at the end.
+struct Writer {
+    out: PathBuf,
+    stem: String,
+    part: u16,
+    buf: Vec<u8>,
+    entries: Vec<Entry>,
+    staged: Vec<(u16, PathBuf)>,
+    made: Made,
+}
+
+impl Writer {
+    fn new(out: &Path, stem: &str) -> Writer {
+        Writer { out: out.to_path_buf(), stem: stem.to_string(), part: 0, buf: Vec::with_capacity(PART_BYTES as usize), entries: Vec::new(), staged: Vec::new(), made: Made::default() }
+    }
+
+    fn stage(&mut self) -> io::Result<()> {
+        if let Some(p) = stage_part(&self.out, &self.stem, self.part, &self.buf)? {
+            self.staged.push((self.part, p));
+            self.made.written += 1;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, key: u64, bytes: &[u8]) -> io::Result<()> {
+        if !self.buf.is_empty() && self.buf.len() as u64 + bytes.len() as u64 > PART_BYTES {
+            self.stage()?;
+            self.part += 1;
+            self.buf.clear();
+        }
+        self.entries.push(Entry { key, part: self.part, offset: self.buf.len() as u32, len: bytes.len() as u32 });
+        self.made.bytes += bytes.len() as u64;
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// The parts and their index in the place of the pack there was, of `old_parts` parts.
+    fn finish(mut self, old_parts: usize) -> io::Result<Made> {
+        if !self.buf.is_empty() {
+            self.stage()?;
+            self.made.parts = self.part as usize + 1;
+        }
+        self.made.textures = self.entries.len();
+        let Writer { out, stem, mut entries, staged, made, .. } = self;
+        for (p, tmp) in staged {
+            let dst = out.join(part_of(&stem, p));
+            if dst.exists() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            std::fs::rename(&tmp, &dst)?;
+        }
+        for stale in made.parts..old_parts {
+            let _ = std::fs::remove_file(out.join(part_of(&stem, stale as u16)));
+        }
+        // The index last (by key, whatever the files' order), renamed into place whole.
+        entries.sort_by_key(|e| e.key);
+        let mut idx: Vec<u8> = Vec::with_capacity(12 + entries.len() * ENTRY_BYTES);
+        idx.extend_from_slice(MAGIC);
+        idx.extend_from_slice(&VERSION.to_le_bytes());
+        idx.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for e in &entries {
+            idx.extend_from_slice(&e.key.to_le_bytes());
+            idx.extend_from_slice(&e.part.to_le_bytes());
+            idx.extend_from_slice(&0u16.to_le_bytes());
+            idx.extend_from_slice(&e.offset.to_le_bytes());
+            idx.extend_from_slice(&e.len.to_le_bytes());
+        }
+        let tmp = out.join(format!("{stem}.idx.tmp"));
+        std::fs::File::create(&tmp)?.write_all(&idx)?;
+        let idx_dst = out.join(format!("{stem}.idx"));
+        if idx_dst.exists() {
+            let _ = std::fs::remove_file(&idx_dst);
+        }
+        std::fs::rename(&tmp, &idx_dst)?;
+        Ok(made)
+    }
+}
+
+/// Writes the pack `<stem>` in `out` anew, of `files` (key, bytes) as they come.
+pub fn write_new(out: &Path, stem: &str, files: &mut dyn Iterator<Item = (u64, Vec<u8>)>) -> io::Result<Made> {
+    std::fs::create_dir_all(out)?;
+    let old_parts = Pack::open_stem(out, stem, true).map_or(0, |p| p.parts());
+    let mut to = Writer::new(out, stem);
+    for (key, bytes) in files {
+        to.put(key, &bytes)?;
+    }
+    to.finish(old_parts)
 }
 
 /// Stages a part into `<stem>.<part:03>.new` unless the existing part already has identical bytes.

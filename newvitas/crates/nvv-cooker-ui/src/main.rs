@@ -119,6 +119,7 @@ fn plain(step: &str) -> &str {
         "dialogue" => "conversations",
         "world" | "places" | "air" | "lamps" | "opening" => "the world",
         "texpak" => "textures",
+        "finer" => "sharper textures",
         "pipboy" | "loading" | "pictures" | "cjkfont" | "achievements" => "screens",
         "copy" => "copying to the Vita",
         other => other,
@@ -248,6 +249,11 @@ impl App {
         }
 
         ui.add_space(8.0);
+        let mut finer = k.finer();
+        let sharper = ui.add(egui::Checkbox::new(&mut finer, "Sharper textures (about 450 MB more)"));
+        let sharper = sharper.on_hover_text("People, clothes and walls at up to four times the detail.\nFor GameOS, or Quality: High in the game's settings.").changed();
+
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Mods").color(l.dim));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -318,6 +324,9 @@ impl App {
 
         if let Some(p) = open {
             cooker::show(&p);
+        }
+        if sharper {
+            self.cooker.set_finer(finer);
         }
         if let Some((i, on)) = switch {
             self.cooker.switch(i, on);

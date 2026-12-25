@@ -64,7 +64,7 @@ fn needed(step: &str, plugins: bool, files: &[String]) -> bool {
     match step {
         "texpak" => true,
         "achievements" => false,
-        "pictures" => any(&["textures\\"]),
+        "pictures" | "finer" => any(&["textures\\"]),
         v if VOICES.contains(&v) => any(&["sound\\voice\\"]),
         _ if plugins => true,
         "radio" => any(&["sound\\songs\\"]),
@@ -83,6 +83,8 @@ pub struct Kitchen {
     /// The player named it: mods do not change it.
     pub fixed: bool,
     pub verbose: bool,
+    /// The larger textures too.
+    pub finer: bool,
 }
 
 /// One cook.
@@ -123,7 +125,7 @@ impl Kitchen {
         let (mut state, deferred) = schedule(&mut steps, out, &done_dir, only, from).map_err(said(&done_dir))?;
         for (s, st) in steps.iter().zip(&mut state) {
             // For mods alone.
-            if s.name == "pictures" && only.is_none() {
+            if (s.name == "pictures" || s.name == "finer" && !self.finer) && only.is_none() {
                 *st = State::Done;
             }
         }
@@ -141,7 +143,7 @@ impl Kitchen {
             let cook = Cook { k: self, out, plugins, under: None, log: log(out) };
             cook.run(&steps, state, Some(&done_dir)).map_err(|e| format!("{e}\nRun the cooker again to go on from there (what is done is kept)."))?;
             // The logic copies are work files: dropped once every step is done.
-            if steps.iter().all(|s| s.name == "pictures" || done_dir.join(&s.name).exists()) {
+            if steps.iter().all(|s| s.name == "pictures" || s.name == "finer" || done_dir.join(&s.name).exists()) {
                 let _ = std::fs::remove_dir_all(out.join(layer::WORK).join("logic"));
             }
             if deferred {
@@ -163,7 +165,7 @@ impl Kitchen {
         let done = out.join(layer::WORK).join("done");
         let old = std::fs::read_to_string(out.join("cook-manifest.txt")).unwrap_or_default();
         let other = crate::another_copy(&old, &manifest_text(&self.data, plugins, self.page));
-        let state: Vec<State> = steps.iter().map(|s| if s.name == "pictures" || s.optional || (!other && done.join(&s.name).is_file()) { State::Done } else { State::Waiting }).collect();
+        let state: Vec<State> = steps.iter().map(|s| if s.name == "pictures" || s.name == "finer" && !self.finer || s.optional || (!other && done.join(&s.name).is_file()) { State::Done } else { State::Waiting }).collect();
         let ready = state.iter().all(|s| *s == State::Done) && out.join(files::COOK_ID_FILE).is_file();
         let times = report::Times::read(&self.here, "game");
         Ok((ready, report::Pace::new().left(&steps, &state, &first(&steps), &times, self.jobs), other))
@@ -213,7 +215,7 @@ impl Kitchen {
         let plugins: Vec<&str> = own.iter().copied().chain(set.order.iter().map(String::as_str)).collect();
         let theirs = set.files(&self.data);
         let steps = parse_steps(&self.steps)?;
-        let state = steps.iter().map(|s| if needed(&s.name, !changed.is_empty() || page != self.page, &theirs) { State::Waiting } else { State::Done }).collect();
+        let state = steps.iter().map(|s| if (s.name != "finer" || self.finer) && needed(&s.name, !changed.is_empty() || page != self.page, &theirs) { State::Waiting } else { State::Done }).collect();
         let cook = Cook { k: self, out: &work, plugins: &plugins, under: Some(base), log: log(&private) };
         cook.run(&steps, state, None)?;
 
@@ -450,8 +452,8 @@ impl Cook<'_> {
         if step == "weapons" {
             command.env_remove("NVV_WEAPONS_FEW");
         }
-        // The packer makes the mods' own packs; the other tools see the plain cook through theirs.
-        if let Some(under) = self.under.filter(|_| tool == "nvv-texpak") {
+        // The packer makes the mods' own packs, and `finer` goes by them; the other tools see the plain cook through theirs.
+        if let Some(under) = self.under.filter(|_| tool == "nvv-texpak" || step == "finer") {
             command.env(nvv_cooked::texpak::UNDER_ENV, under).env_remove("NVV_COOK_BASE").env_remove("NVV_COOK_OUT");
         }
         let mut child = command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{tool} did not start: {e}"))?;
@@ -517,7 +519,7 @@ mod tests {
             parse_steps(crate::STEPS).unwrap().into_iter().map(|s| s.name).filter(|s| needed(s, plugins, &files)).collect()
         };
         let pictures = run(false, &["textures\\armor\\coat.dds"]);
-        assert!(["pictures", "world", "texpak"].iter().all(|s| pictures.iter().any(|p| p == s)));
+        assert!(["pictures", "world", "texpak", "finer"].iter().all(|s| pictures.iter().any(|p| p == s)));
         assert!(!["actors", "weapons", "dialogue", "voices", "objects"].iter().any(|s| pictures.iter().any(|p| p == s)), "{pictures:?}");
         assert_eq!(run(false, &["sound\\voice\\falloutnv.esm\\a\\b.ogg"]).iter().filter(|s| VOICES.contains(&s.as_str())).count(), 2);
         let plugin = run(true, &["mod.esp"]);

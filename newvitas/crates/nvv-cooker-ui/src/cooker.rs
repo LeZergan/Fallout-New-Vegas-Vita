@@ -74,13 +74,26 @@ pub struct Cooker {
     run: Option<(Child, Receiver<String>, tie::Job)>,
 }
 
+/// What the window remembers: the data's folder, and on a line of its own [`PLAIN`] when it is chosen.
 const KEPT: &str = "cooker-window.txt";
+/// The cooker's option for no larger textures.
+const PLAIN: &str = "--no-finer";
+
+/// The folder and whether [`PLAIN`] in what was kept.
+fn kept(text: &str) -> (Option<PathBuf>, bool) {
+    let mut lines = text.lines().map(str::trim);
+    (lines.next().map(PathBuf::from).filter(|p| p.is_absolute()), lines.any(|l| l == PLAIN))
+}
 
 impl Cooker {
     pub fn new(here: PathBuf, given: Vec<String>) -> Cooker {
         let named = given.iter().position(|a| a == "--out").and_then(|i| given.get(i + 1)).map(PathBuf::from);
-        let kept = || std::fs::read_to_string(here.join(KEPT)).ok().map(|t| PathBuf::from(t.trim())).filter(|p| p.is_absolute());
-        let out = named.or_else(kept).unwrap_or_else(|| here.join("cooked"));
+        let (folder, plain) = kept(&std::fs::read_to_string(here.join(KEPT)).unwrap_or_default());
+        let mut given = given;
+        if plain && !given.iter().any(|a| a == PLAIN) {
+            given.push(PLAIN.to_string());
+        }
+        let out = named.or(folder).unwrap_or_else(|| here.join("cooked"));
         Cooker {
             here,
             given,
@@ -246,7 +259,25 @@ impl Cooker {
         if let Some(i) = self.given.iter().position(|a| a == "--out") {
             self.given.drain(i..(i + 2).min(self.given.len()));
         }
-        let _ = std::fs::write(self.here.join(KEPT), self.out.to_string_lossy().as_bytes());
+        self.keep();
+        self.look(None);
+    }
+
+    fn keep(&self) {
+        let _ = std::fs::write(self.here.join(KEPT), format!("{}\n{}", self.out.display(), if self.finer() { "" } else { PLAIN }));
+    }
+
+    /// Whether the larger textures are made too.
+    pub fn finer(&self) -> bool {
+        !self.given.iter().any(|a| a == PLAIN)
+    }
+
+    pub fn set_finer(&mut self, on: bool) {
+        self.given.retain(|a| a != PLAIN);
+        if !on {
+            self.given.push(PLAIN.to_string());
+        }
+        self.keep();
         self.look(None);
     }
 
@@ -530,6 +561,13 @@ mod tests {
         assert_eq!(switched(t, "A mod", false), "# order\r\n-A mod\r\n-B mod\r\n");
         assert_eq!(swapped(t, "A mod", "B mod").unwrap(), "# order\r\n-B mod\r\nA mod\r\n");
         assert_eq!(switched(t, "B mod", true), "# order\r\nA mod\r\nB mod\r\n");
+    }
+
+    #[test]
+    fn the_window_remembers_the_folder_and_the_textures() {
+        assert_eq!(kept("C:\\Data\\cooked"), (Some(PathBuf::from("C:\\Data\\cooked")), false));
+        assert_eq!(kept("C:\\Data\r\n--no-finer"), (Some(PathBuf::from("C:\\Data")), true));
+        assert_eq!(kept(""), (None, false));
     }
 
     #[test]

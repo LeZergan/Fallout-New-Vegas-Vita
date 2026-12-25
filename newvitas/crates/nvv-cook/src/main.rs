@@ -88,6 +88,8 @@ fn main() {
     let placed_water = args.iter().position(|a| a == "--placed-water").map(|i| args.remove(i)).is_some();
     // --pictures: cooking mods, the pictures they change of those the plain game's cook has.
     let pictures = args.iter().position(|a| a == "--pictures").map(|i| args.remove(i)).is_some();
+    // --fine: the larger levels of the packed textures (`nvv_cook::fine`), after `nvv-texpak`.
+    let fine = args.iter().position(|a| a == "--fine").map(|i| args.remove(i)).is_some();
     let survey = args.iter().position(|a| a == "--survey").map(|i| args.remove(i)).is_some();
     let interiors: Option<usize> = opt_interiors(&mut args);
     if args.len() < 4 {
@@ -100,6 +102,18 @@ fn main() {
     let plugins: Vec<&str> = args[3..].iter().map(|s| s.as_str()).collect();
 
     let t = Instant::now();
+    if fine {
+        let made = nvv_cook::fine::cook(&Vfs::open(&data, &plugins), &out).unwrap_or_else(|e| {
+            eprintln!("nvv-cook --fine: {e}");
+            std::process::exit(1);
+        });
+        let mib = |b: u64| b as f64 / 1048576.0;
+        println!(
+            "finer textures: {} of people ({:.1} MiB), {} of the world ({:.1} MiB), {} not like the pack's, {} parts ({} written), in {:.1} s",
+            made.people, mib(made.people_bytes), made.world, mib(made.world_bytes), made.other, made.made.parts, made.made.written, t.elapsed().as_secs_f32()
+        );
+        return;
+    }
     let store = nvv_esm::Store::open_files(&|name| fnv_vfs::layers::file(&data, name), &plugins, 256 << 20, nvv_esm::DEFAULT_READ_CHUNK).expect("record store");
     let schema = fnv_nif::schema::Schema::load_dir(&schema_dir).expect("nif schema");
     let vfs = Vfs::open(&data, &plugins);

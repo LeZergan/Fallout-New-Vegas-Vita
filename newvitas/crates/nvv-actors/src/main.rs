@@ -1314,11 +1314,15 @@ impl Out {
             let offset = h.data_offset() + (0..level).map(|l| h.level_dims(l)).map(|(w, hh)| f.level_size(w, hh)).sum::<usize>();
             let (w, hh) = h.level_dims(level);
             let data = bytes.get(offset..offset + f.level_size(w, hh))?;
-            let rgba = match f.block_bytes() {
+            let mut rgba = match f.block_bytes() {
                 Some(_) => fnv_dds::decode_blocks(f, w, hh, data)?,
                 None => fnv_dds::to_rgba8(f, data)?,
             };
             let normal = nvv_cook::relief::normal_path(path).and_then(|p| self.vfs.read(&p));
+            // The skin's folds, as every other texture has them (`nvv_cook::whole_texture`).
+            if let Some(n) = &normal {
+                nvv_cook::relief::raise(&mut rgba, w as usize, hh as usize, n, nvv_cook::relief::strength(path));
+            }
             let mask = nvv_cook::relief::mask_path(path).and_then(|p| self.vfs.read(&p));
             let shine = nvv_cook::relief::shine(normal.as_deref(), mask.as_deref());
             Some(std::sync::Arc::new(FaceBase { width: w as usize, height: hh as usize, rgba, shine }))

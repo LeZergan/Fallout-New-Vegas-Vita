@@ -6,7 +6,8 @@
 //! that saves enough to be worth undoing (on the thread that reads).
 //!
 //! Format (little endian): `NVT1`, the block format (u8: 1, 3 or 5 for DXT1, 3, 5), the level
-//! count (u8), two zero bytes, width and height (u16), four zero bytes; then the levels, the
+//! count (u8), how many of the largest are over the plain size (u8, `fine`; none in a pack), a zero
+//! byte, width and height (u16), four zero bytes; then the levels, the
 //! largest first, each `ceil(w/4) * ceil(h/4)` blocks in swizzled order. Only whole chains of
 //! power-of-two textures are stored so; others stay DDS files.
 
@@ -62,6 +63,8 @@ pub struct GpuTexture<'a> {
     /// 1, 3 or 5.
     pub dxt: u8,
     pub levels: u32,
+    /// How many of the largest levels are over the plain size (`crate::fine`).
+    pub extra: u32,
     pub width: u32,
     pub height: u32,
     pub chain: &'a [u8],
@@ -74,8 +77,8 @@ impl<'a> GpuTexture<'a> {
             return None;
         }
         let side = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]) as u32;
-        let t = GpuTexture { dxt: bytes[4], levels: bytes[5] as u32, width: side(8), height: side(10), chain: &bytes[HEADER..] };
-        let sound = matches!(t.dxt, 1 | 3 | 5) && t.width.is_power_of_two() && t.height.is_power_of_two() && t.levels == full_chain(t.width, t.height);
+        let t = GpuTexture { dxt: bytes[4], levels: bytes[5] as u32, extra: bytes[6] as u32, width: side(8), height: side(10), chain: &bytes[HEADER..] };
+        let sound = matches!(t.dxt, 1 | 3 | 5) && t.width.is_power_of_two() && t.height.is_power_of_two() && t.levels == full_chain(t.width, t.height) && t.extra < t.levels;
         (sound && t.sizes().map(|s| s.2).sum::<usize>() == t.chain.len()).then_some(t)
     }
 
@@ -91,6 +94,21 @@ impl<'a> GpuTexture<'a> {
             let (bw, bh) = blocks(w, h);
             (w, h, bw as usize * bh as usize * block)
         })
+    }
+
+    /// The texture without `n` of the levels over its plain size; None when it has not as many.
+    pub fn without_extra(&self, n: u32) -> Option<GpuTexture<'a>> {
+        if n > self.extra {
+            return None;
+        }
+        let at: usize = self.sizes().take(n as usize).map(|s| s.2).sum();
+        let side = |v: u32| (v >> n).max(1);
+        Some(GpuTexture { levels: self.levels - n, extra: self.extra - n, width: side(self.width), height: side(self.height), chain: &self.chain[at..], ..*self })
+    }
+
+    /// The largest of the texture that is no more than `bytes`; the plain one when none is.
+    pub fn within(&self, bytes: usize) -> GpuTexture<'a> {
+        (0..=self.extra).filter_map(|n| self.without_extra(n)).find(|t| t.chain.len() <= bytes || t.extra == 0).unwrap_or(*self)
     }
 
     /// The levels with their blocks in rows, as desktop GL takes them.

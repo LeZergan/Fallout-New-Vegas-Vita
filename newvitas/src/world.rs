@@ -146,6 +146,8 @@ pub struct World {
     renderer: Renderer,
     /// How much of the far world is drawn.
     pub quality: nvv_game::quality::Quality,
+    /// What the Quality setting asks for here.
+    detail: nvv_game::detail::Detail,
     scene: Loaded,
     eye: Vec3,
     yaw: f32,
@@ -1628,6 +1630,17 @@ fn load_live(r: &mut Renderer) -> Option<Scene> {
     Some(scene)
 }
 
+/// The Quality setting put to work on this system: the textures' share of the memory and how
+/// large they are read.
+fn apply_quality(r: &mut Renderer, choice: nvv_game::detail::Choice) -> nvv_game::detail::Detail {
+    let on = crate::gameos::on();
+    let d = nvv_game::detail::detail(choice, on);
+    r.textures.budget_bytes = d.textures;
+    nvv_cooked::fine::want(d.people, d.world);
+    crate::info!("Quality: {choice:?}{}: people's textures up to x{}, the world's x{}, {} MiB for textures", if on { " under GameOS" } else { "" }, 1 << d.people, 1 << d.world, d.textures >> 20);
+    d
+}
+
 /// Loads the block around Goodsprings; None (reason logged) when nothing can be drawn.
 pub fn load() -> Option<World> {
     crate::log::stage("world load");
@@ -1669,7 +1682,9 @@ pub fn load() -> Option<World> {
     crate::info!("Renderer: building the shaders");
     let mut r = renderer()?;
     crate::info!("Renderer: ready");
-    r.textures.budget_bytes = if crate::gameos::on() { config::GAMEOS_TEXTURE_BUDGET_BYTES } else { config::TEXTURE_BUDGET_BYTES };
+    let settings = nvv_game::settings::Settings::load(&Path::new(config::DATA_DIR).join("settings.txt"));
+    let detail = apply_quality(&mut r, settings.quality);
+    crate::info!("Quality: {} larger texture levels on the card", nvv_cooked::fine::len(Path::new(config::cooked_dir())).unwrap_or(0));
     // The cook's code page (a translation's: Russian 1251, Chinese 936), before any of its
     // text is read or drawn.
     let page = nvv_cooked::text::from_cooked(Path::new(config::cooked_dir()));
@@ -1837,7 +1852,6 @@ pub fn load() -> Option<World> {
     loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, 0.6);
     let ground = scene.height_at(cx, cy).unwrap_or(8400.0);
     let light = Lighting { fog_near: config::FOG_NEAR, fog_far: config::FOG_FAR, ..Lighting::default() };
-    let settings = nvv_game::settings::Settings::load(&Path::new(config::DATA_DIR).join("settings.txt"));
     let mixer = nvv_audio::Mixer::shared();
     settings.apply_audio(&mut mixer.lock().unwrap_or_else(|p| p.into_inner()));
     crate::audio::start(mixer.clone());
@@ -2419,6 +2433,7 @@ pub fn load() -> Option<World> {
         talk_fov: 65.0,
         talk_speed: [0.0; 3],
         quality: Default::default(),
+        detail,
         select_held: None,
         stick_move: (0.0, 0.0),
         ragdolls: std::sync::Arc::new(std::sync::Mutex::new(nvv_ragdoll::RagdollWorld::new())),
@@ -4574,7 +4589,7 @@ impl World {
                 let (light, clear) = nvv_render::sky::interior_light(i);
                 let light = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(light));
                 let t_room = crate::now_us();
-                w.draw(&mut self.renderer, &viewproj, cam, &light, clear, self.quality.reach().small);
+                w.draw(&mut self.renderer, &viewproj, cam, &light, clear, self.quality.reach().small * self.detail.extra(self.quality.at()).0);
                 let t_actors = crate::now_us();
                 if let Some(a) = &self.actors {
                     let planes = nvv_render::cooked::frustum_planes(&viewproj);
@@ -4654,7 +4669,7 @@ impl World {
             self.record(name, us as f32 / 1000.0);
         }
         let reach = self.quality.reach();
-        self.scene_detail = approach_detail(self.scene_detail, [reach.small, reach.pixels], real_dt);
+        self.scene_detail = approach_detail(self.scene_detail, [reach.small * self.detail.extra(self.quality.at()).0, reach.pixels], real_dt);
         // Keep world geometry from jumping to scope-level detail in close-ups.
         self.renderer.lod_pixels = self.dev_lod_px.unwrap_or(self.scene_detail[1] * (1.0 + self.talk_cam * 0.45));
         self.pick_outdoor_lamps(dt);
@@ -4696,12 +4711,16 @@ impl World {
             let t_prune = crate::now_us();
             let budget = self.renderer.textures.budget_bytes;
             self.trim_pruned = self.renderer.textures.prune(&self.renderer.gl, budget);
+            // (0: not known yet.)
+            let spare = crate::mem::gl_ram_free_seen();
+            let room = self.renderer.textures.bytes < budget - budget / 8 && (spare == 0 || spare > 8 * MIB as usize);
+            nvv_cooked::fine::room(room);
             self.part("str.prune", t_prune);
         } else if self.trim_step == 3 {
             self.trim_step = 0;
             let t_vram = crate::now_us();
             let vram_free = crate::mem::vram_free_seen();
-            if crate::mem::vram_low(vram_free) {
+            if crate::mem::gpu_low(vram_free, crate::mem::gl_ram_free_seen(), crate::gameos::on()) {
                 let extra = self.renderer.textures.prune_unused(&self.renderer.gl);
                 if self.trim_pruned + extra > 0 {
                     crate::info!("VMEM relief ({:.1} MiB free): pruned {} + {} unused textures", vram_free as f32 / MIB as f32, self.trim_pruned, extra);
@@ -5879,7 +5898,7 @@ impl World {
                 d
             }
         };
-        let (w, h, mut rgba) = nvv_render::texture::decode_dds_rgba(&nvv_cooked::read_texture(cooked, &tex)?)?;
+        let (w, h, mut rgba) = nvv_render::texture::decode_dds_rgba(&nvv_cooked::read_plain_texture(cooked, &tex)?)?;
         if !nvv_game::creator::egt_face(&mut rgba, w as usize, h as usize, &egt, &fgts) {
             return None;
         }
@@ -5896,7 +5915,7 @@ impl World {
             m.map(|v| (v / n) as f32)
         };
         let now = mean(&rgba);
-        if let Some((_, _, was)) = nvv_cooked::read_texture(cooked, &cooked_face).and_then(|b| nvv_render::texture::decode_dds_rgba(&b)) {
+        if let Some((_, _, was)) = nvv_cooked::read_plain_texture(cooked, &cooked_face).and_then(|b| nvv_render::texture::decode_dds_rgba(&b)) {
             let was = mean(&was);
             self.skin_ratio = std::array::from_fn(|k| (now[k] / was[k].max(1.0)).clamp(0.4, 2.0));
         }
@@ -13761,7 +13780,7 @@ impl World {
             return;
         }
         let here = self.here();
-        let most = shadows::most(false).saturating_sub(self.quality.reach().fewer_shadows);
+        let most = (shadows::most(false) + self.detail.extra(self.quality.at()).1).saturating_sub(self.quality.reach().fewer_shadows);
         let mut want: Vec<Option<usize>> = Vec::with_capacity(most);
         if self.walking && ((self.third_person && self.vats.mode == nvv_game::vats::Mode::Off) || self.cine) && self.player_body.is_some() && (self.combat.dead_for.is_none() || self.player_rag) {
             want.push(None);
@@ -19502,6 +19521,8 @@ impl World {
             } else {
                 self.settings.step(selected, if left { -1 } else { 1 });
                 match selected {
+                    // What is loaded from now on; what is there stays as it is until it goes.
+                    Row::Quality => self.detail = apply_quality(&mut self.renderer, self.settings.quality),
                     Row::Volume(_) => self.settings.apply_audio(&mut self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner())),
                     Row::Difficulty if in_game => {
                         if let Some(l) = self.game.set_difficulty(self.settings.difficulty) {

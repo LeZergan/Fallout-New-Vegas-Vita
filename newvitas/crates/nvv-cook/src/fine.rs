@@ -1,0 +1,159 @@
+// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+//! Makes the larger levels of the textures in a packed cook (`nvv_cooked::fine`) from the game's
+//! files, for the higher quality settings.
+//!
+//! It goes by the pack as it is: each of the game's textures whose file is larger than what the
+//! pack kept is made whole again as the steps make it, and the levels over the pack's go into
+//! `textures/fine.*`. Only where the pack's own levels come out the same, byte for byte: a
+//! texture the cook made otherwise (another copy of the game, a step's own picture) gets none.
+//! So a cook finished long ago can have them without being cooked again.
+
+use crate::{hash_name, whole_texture, Vfs};
+use nvv_cooked::gputex::{self, GpuTexture};
+use nvv_cooked::{fine, texpak};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// No level is larger than this.
+const MOST: u32 = 1024;
+
+#[derive(Debug, Default)]
+pub struct Stats {
+    pub people: usize,
+    pub world: usize,
+    pub people_bytes: u64,
+    pub world_bytes: u64,
+    /// The game's file is larger, but the pack's texture is not made from it.
+    pub other: usize,
+    pub made: texpak::Made,
+}
+
+/// How many steps over a plain texture of side `plain` are worth keeping of the game's of `whole`.
+/// People's all up to [`MOST`]. Of the world's one, and only where the cook wanted more than its
+/// limit gave ([`nvv_cooked::wanted::MOST`]): the others are at a texel a pixel already.
+pub fn steps(people: bool, plain: u32, whole: u32) -> u8 {
+    let over = (whole.min(MOST) / plain.max(1)).max(1).ilog2();
+    if people {
+        over.min(fine::STEPS as u32) as u8
+    } else {
+        (plain == nvv_cooked::wanted::MOST && over > 0) as u8
+    }
+}
+
+struct Made {
+    people: bool,
+    levels: Vec<(u64, Vec<u8>)>,
+}
+
+/// The levels of the texture at `path`; None: it is no larger, or not what the pack has.
+fn levels(vfs: &mut Vfs, plain: &[u8], path: &str, key: u64, other: &AtomicUsize) -> Option<Made> {
+    let t = GpuTexture::parse(plain)?;
+    let bytes = vfs.read(path)?;
+    let (w, h) = fnv_dds::DdsHeader::parse(&bytes).ok()?.level_dims(0);
+    let people = fine::of_people(path);
+    let n = steps(people, t.width.max(t.height), w.max(h) as u32);
+    if n == 0 {
+        return None;
+    }
+    let (whole, _) = whole_texture(vfs, path, bytes)?;
+    let side = t.width.max(t.height) << n;
+    let small = nvv_cooked::wanted::shrink(&whole, side);
+    let stored = gputex::prepare(small.as_deref().unwrap_or(&whole));
+    let stored = nvv_cooked::unpack(&stored).ok()?;
+    let same = GpuTexture::parse(&stored).filter(|w| (w.dxt, w.width, w.height) == (t.dxt, t.width << n, t.height << n)).filter(|w| w.chain.ends_with(t.chain));
+    let Some(whole) = same else {
+        other.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let mark = fine::mark(t.chain);
+    let mut at = 0;
+    let mut made: Vec<(u64, Vec<u8>)> = whole
+        .sizes()
+        .take(n as usize)
+        .enumerate()
+        .map(|(i, (w, h, bytes))| {
+            let step = n - i as u8;
+            at += bytes;
+            (fine::key(key, step, people), fine::entry(t.dxt, step, w, h, mark, &whole.chain[at - bytes..at]))
+        })
+        .collect();
+    made.reverse(); // the smaller first, as they are read
+    Some(Made { people, levels: made })
+}
+
+/// Writes the pack of the larger levels into `cooked`, a cook whose textures are packed.
+pub fn cook(vfs: &Vfs, cooked: &Path) -> std::io::Result<Stats> {
+    let Some(pack) = texpak::Pack::open(&cooked.join(nvv_cooked::TEXTURE_DIR)) else {
+        return Err(std::io::Error::other("the textures are not packed yet"));
+    };
+    let order = texpak::place_order(cooked);
+    // In the order they are to lie: the world's as its cells need them, then people's by name,
+    // an outfit's beside each other.
+    let mut paths: Vec<(u32, u64, String)> = vfs
+        .list("textures\\")
+        .into_iter()
+        .filter(|p| p.ends_with(".dds"))
+        .filter_map(|p| {
+            let key = texpak::key_of(&hash_name(&p))?;
+            pack.find(key)?;
+            Some((if fine::of_people(&p) { u32::MAX } else { order.get(&key).copied().unwrap_or(u32::MAX - 1) }, key, p))
+        })
+        .collect();
+    paths.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
+    let (mut stats, other) = (Stats::default(), AtomicUsize::new(0));
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    // A few at a time: a gigabyte of them is not held at once.
+    let mut groups = paths.chunks(threads * 8);
+    let mut ready: std::vec::IntoIter<(u64, Vec<u8>)> = Vec::new().into_iter();
+    let mut levels_of = |group: &[(u32, u64, String)]| -> Vec<(u64, Vec<u8>)> {
+        let next = AtomicUsize::new(0);
+        let made: Vec<Mutex<Option<Made>>> = group.iter().map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let mut vfs = vfs.reopen();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((_, key, path)) = group.get(i) else { break };
+                        let plain = pack.find(*key).and_then(|e| pack.read_once(&[e])?.pop()).and_then(nvv_cooked::unpack_shared);
+                        *made[i].lock().unwrap_or_else(|p| p.into_inner()) = plain.and_then(|p| levels(&mut vfs, &p, path, *key, &other));
+                    }
+                });
+            }
+        });
+        let made = made.into_iter().filter_map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner()));
+        made.flat_map(|m| {
+            let bytes = m.levels.iter().map(|l| l.1.len() as u64).sum::<u64>();
+            let (n, b) = if m.people { (&mut stats.people, &mut stats.people_bytes) } else { (&mut stats.world, &mut stats.world_bytes) };
+            (*n, *b) = (*n + 1, *b + bytes);
+            m.levels
+        })
+        .collect()
+    };
+    let mut all = std::iter::from_fn(|| loop {
+        if let Some(l) = ready.next() {
+            return Some(l);
+        }
+        ready = levels_of(groups.next()?).into_iter();
+    });
+    let made = fine::write(cooked, &mut all)?;
+    drop(all);
+    stats.other = other.into_inner();
+    stats.made = made;
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_worth_keeping() {
+        assert_eq!(steps(true, 256, 1024), 2);
+        assert_eq!(steps(true, 256, 2048), 2, "never over 1024");
+        assert_eq!((steps(true, 512, 1024), steps(true, 1024, 2048), steps(true, 256, 256)), (1, 0, 0));
+        // The world: only what the cook's limit cut.
+        assert_eq!((steps(false, 512, 1024), steps(false, 512, 2048), steps(false, 256, 1024), steps(false, 512, 512)), (1, 1, 0, 0));
+    }
+}

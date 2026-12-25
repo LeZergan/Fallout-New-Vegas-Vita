@@ -4,6 +4,7 @@
 pub mod bake;
 pub mod cutout;
 pub mod dxt;
+pub mod fine;
 pub mod grass;
 pub mod over;
 pub mod people;
