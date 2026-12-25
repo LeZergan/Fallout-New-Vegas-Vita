@@ -49,6 +49,16 @@ pub fn settle(g: &mut fnv_game::Game<'static>, people: &[Seen], hits: &[(u32, u3
     npcsense::settle_round(data(), g, people, hits, checks, log, &mut |k| t = detect_us(k, t))
 }
 
+/// What it costs a frame at most, but for the step it is in, µs.
+const SETTLE_US: u64 = 4_000;
+
+/// As much of a round's settling as a frame has room for; true once it is done.
+pub fn settle_some(g: &mut fnv_game::Game<'static>, s: &mut crate::rulesaside::Settle) -> bool {
+    let from = crate::now_us();
+    let mut t = from;
+    npcsense::settle_some(data(), g, &s.people, &s.hits, &mut s.checks, &mut s.log, &mut |k| t = detect_us(k, t), &mut s.at, &mut s.found, &|| crate::now_us() - from > SETTLE_US)
+}
+
 /// Reads `combat/` under the cooked folder on a thread of its own.
 pub fn start_loading(cooked: &Path) {
     // Once in a process: they are kept.
@@ -476,6 +486,13 @@ impl GameLayer {
             .map(|(v, _, _)| v)
     }
 
+    /// A gunman's pellet on the player at `part`; `by` keeps the shooter's side of the
+    /// formula for the shot's other pellets (`hitrules::volley_hit`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rules_pellet_on_player(&mut self, attacker_ref: u32, weapon: u32, part: &str, part_mult: f32, projectiles: u32, roll: f32, scale: f32, by: &mut Option<fnv_combat::damage::Attacker>) -> Option<HitResultView> {
+        self.rules_hit_by(attacker_ref, weapon, None, 0x14, part, part_mult, projectiles, false, false, roll, false, scale, false, false, false, by).map(|(v, _, _)| v)
+    }
+
     /// Close-quarters NPC weapon strike against the player, applying active block mitigation
     /// when `blocking && from_front`. Returns `(hit_view, blocked, staggered)`.
     #[allow(clippy::too_many_arguments)]
@@ -521,12 +538,35 @@ impl GameLayer {
         from_front: bool,
         is_power: bool,
     ) -> Option<(HitResultView, bool, bool)> {
+        self.rules_hit_by(attacker_ref, weapon, ammo, target, part, part_mult, projectiles, sneak, in_vats, roll, unaware, scale, blocking, from_front, is_power, &mut None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rules_hit_by(
+        &mut self,
+        attacker_ref: u32,
+        weapon: u32,
+        ammo: Option<u32>,
+        target: u32,
+        part: &str,
+        part_mult: f32,
+        projectiles: u32,
+        sneak: bool,
+        in_vats: bool,
+        roll: f32,
+        unaware: bool,
+        scale: f32,
+        blocking: bool,
+        from_front: bool,
+        is_power: bool,
+        by: &mut Option<fnv_combat::damage::Attacker>,
+    ) -> Option<(HitResultView, bool, bool)> {
         let cd = data()?;
         // The player's weapon with its mods on (more damage, a silencer's...).
         let flags = if attacker_ref == 0x14 { self.weapon_mods_on(weapon) } else { 0 };
         let GameLayer::Running(g, ..) = self else { return None };
         let hit = crate::hitrules::Hit { attacker: attacker_ref, weapon, mods: flags, ammo, target, part, part_mult, projectiles, sneak, in_vats, roll, unaware, scale, blocking, from_front, is_power };
-        let d = crate::hitrules::weapon_hit(cd, g, &hit, &mut |g| hit_magic(g, FormId(attacker_ref), Some(FormId(weapon)), FormId(target)))?;
+        let d = crate::hitrules::volley_hit(cd, g, &hit, by, &mut |g| hit_magic(g, FormId(attacker_ref), Some(FormId(weapon)), FormId(target)))?;
         // An arm crippled by this hit disarms (`crate::gamedisarm`).
         if let (false, Some(code)) = (d.view.died, d.crippled_arm) {
             crate::gamedisarm::note_cripple(FormId(target), code);
@@ -752,26 +792,7 @@ impl GameLayer {
     /// an explosive the actor actually carries.
     pub fn npc_gear(&self, r: u32, allow_throw: bool) -> (Option<u32>, Option<u32>) {
         let (GameLayer::Running(g, ..), Some(cd)) = (self, data()) else { return (None, None) };
-        let r = FormId(r);
-        let valid = |id: FormId| g.world.forms.item(id).is_some_and(|item| !item.not_for_npcs);
-        let held = g.held_weapon(r).filter(|&(w, condition)| condition > 0.0 && valid(w)).map(|(w, _)| w);
-        let close_weapon = held.is_none_or(|w| cd.forms.weapons.get(&w).is_some_and(|stats| {
-            matches!(stats.anim_type.as_deref(), Some("Hand to Hand" | "Melee (1 Hand)" | "Melee (2 Hand)"))
-        }));
-        let explosive = if allow_throw && close_weapon {
-            g.world.peek(r).and_then(|s| s.inventory.as_ref()).and_then(|inv| {
-                inv.groups()
-                    .filter(|&(id, extra, n)| n > 0 && !extra.live && !extra.broken() && valid(id))
-                    .find_map(|(id, _, _)| {
-                        let weapon = cd.forms.weapons.get(&id)?;
-                        let projectile = cd.forms.projectiles.get(&cd.forms.chain(id, None)?.projectile?)?;
-                        (weapon.anim_type.as_deref() == Some("Grenade Throw (1 Hand)") && projectile.explodes().is_some()).then_some(id.0)
-                    })
-            })
-        } else {
-            None
-        };
-        (held.map(|w| w.0), explosive)
+        gear_of(g, cd, FormId(r), allow_throw)
     }
 
     /// The weapons built into creature `r` that it fights with: each one's limb still
@@ -1258,6 +1279,30 @@ pub fn ammo_name(ammo: u32) -> Option<String> {
 
 pub fn ammo_label(ammo: u32) -> Option<String> {
     data()?.forms.ammo.get(&FormId(ammo))?.abbrev.clone().filter(|a| !a.trim().is_empty())
+}
+
+/// What person `r` would fight with: the weapon it holds and, holding none that shoots
+/// (`allow_throw`), something to throw ([`GameLayer::npc_gear`]).
+pub fn gear_of(g: &fnv_game::Game<'static>, cd: &CombatData, r: FormId, allow_throw: bool) -> (Option<u32>, Option<u32>) {
+    let valid = |id: FormId| g.world.forms.item(id).is_some_and(|item| !item.not_for_npcs);
+    let held = g.held_weapon(r).filter(|&(w, condition)| condition > 0.0 && valid(w)).map(|(w, _)| w);
+    let close_weapon = held.is_none_or(|w| cd.forms.weapons.get(&w).is_some_and(|stats| {
+        matches!(stats.anim_type.as_deref(), Some("Hand to Hand" | "Melee (1 Hand)" | "Melee (2 Hand)"))
+    }));
+    let explosive = if allow_throw && close_weapon {
+        g.world.peek(r).and_then(|s| s.inventory.as_ref()).and_then(|inv| {
+            inv.groups()
+                .filter(|&(id, extra, n)| n > 0 && !extra.live && !extra.broken() && valid(id))
+                .find_map(|(id, _, _)| {
+                    let weapon = cd.forms.weapons.get(&id)?;
+                    let projectile = cd.forms.projectiles.get(&cd.forms.chain(id, None)?.projectile?)?;
+                    (weapon.anim_type.as_deref() == Some("Grenade Throw (1 Hand)") && projectile.explodes().is_some()).then_some(id.0)
+                })
+        })
+    } else {
+        None
+    };
+    (held.map(|w| w.0), explosive)
 }
 
 /// The NPCs' weapon files (`weapon/<id>.txt`, a loose file) read ahead on a worker while

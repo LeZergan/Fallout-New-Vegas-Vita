@@ -245,6 +245,9 @@ pub fn report_kept() {
             "WALKERS drawn {} times, {} frames of walking: {} halts, {} leaps (worst {:.1} units too far), {} sharp turns, {} put elsewhere",
             w.seen, w.steps, w.halts, w.leaps, w.worst, w.snaps, w.placed
         );
+        if let Some((id, from, to)) = w.worst_of.filter(|_| w.worst > 10.0) {
+            crate::info!("WALKERS the longest leap: {id:08X} from {from:.0} to {to:.0}");
+        }
     }
 }
 

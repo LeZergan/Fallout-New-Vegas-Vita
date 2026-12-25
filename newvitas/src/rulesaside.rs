@@ -9,7 +9,9 @@
 //!
 //! The people's step (`GameAi::step`: packages, ways, walking, talk) goes the same way while
 //! the main thread waits for the screen ([`Step::People`]): the last thing of a frame
-//! instead of the first of the next.
+//! instead of the first of the next. When the last frame waited too little for that (a fight
+//! of twenty: 5 to 13 ms of every frame went by on it), it follows the rules' step instead,
+//! while the frame draws.
 
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
@@ -18,8 +20,8 @@ type Game = Box<fnv_game::Game<'static>>;
 /// What is handed over with the game.
 pub enum Step {
     /// A step of the rules, that many seconds, and the settling of a detection round
-    /// after it when one is due.
-    Rules(f32, Option<Box<Settle>>),
+    /// after it when one is due; then the people's step, unless a talk or a menu came up.
+    Rules(f32, Option<Box<Settle>>, Option<(Box<crate::gameai::GameAi>, f32)>),
     /// A step of the people of the area.
     People(Box<crate::gameai::GameAi>, f32),
 }
@@ -34,16 +36,33 @@ pub struct Settle {
     pub checks: crate::gamecombat::FleeChecks,
     pub log: Vec<String>,
     pub found: Vec<(u32, u32, bool)>,
+    /// How far it has come: a big fight's takes a few frames.
+    pub at: crate::gamecombat::npcsense::Settling,
+    pub done: bool,
 }
 
 /// What comes back with the game.
 pub struct Done {
     pub game: Game,
-    /// The people, and what their step has for the log.
-    pub people: Option<(Box<crate::gameai::GameAi>, Vec<String>)>,
+    /// The people, and what their step has for the log (None: they were not stepped).
+    pub people: Option<(Box<crate::gameai::GameAi>, Option<Vec<String>>)>,
+    /// How long the people's step took, µs (part of `us`).
+    pub people_us: u64,
     pub settled: Option<Box<Settle>>,
     /// How long the step took, µs.
     pub us: u64,
+}
+
+/// Test builds: how long the last step ran on a core, µs (its time less what it waited for one).
+#[cfg(feature = "devscript")]
+pub static RAN_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What a step brought back beside the game ([`Done`]).
+pub struct Back {
+    pub people: Option<(Box<crate::gameai::GameAi>, Option<Vec<String>>)>,
+    pub settled: Option<Box<Settle>>,
+    pub us: u64,
+    pub people_us: u64,
 }
 
 pub struct RulesAside {
@@ -110,25 +129,38 @@ impl RulesAside {
             let (mut deepest, mut steps) = (0, 0u32);
             for (mut game, step) in jobs {
                 let t = crate::now_us();
+                #[cfg(all(feature = "devscript", target_os = "vita"))]
+                let clock = || crate::cpu::RunSample::read(unsafe { crate::sys::sceKernelGetThreadId() }).map_or(0, |r| r.ran());
+                #[cfg(all(feature = "devscript", target_os = "vita"))]
+                let before = clock();
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let mut settled = None;
+                    let mut people_from = t;
                     let people = match step {
-                        Step::Rules(seconds, settle) => {
+                        Step::Rules(seconds, settle, people) => {
                             crate::gamequestevents::frame(&mut game, true, false, seconds, &mut None);
                             settled = settle;
                             if let Some(s) = settled.as_mut() {
-                                s.found = crate::gamecombat::settle(&mut game, &s.people, &s.hits, &mut s.checks, &mut s.log);
+                                s.done = crate::gamecombat::settle_some(&mut game, s);
                             }
-                            None
+                            people_from = crate::now_us();
+                            people.map(|(mut people, seconds)| {
+                                let free = game.dialogue.is_none() && game.top_menu().is_none() && !game.paused();
+                                let lines = free.then(|| people.step(&mut game, seconds));
+                                (people, lines)
+                            })
                         }
                         Step::People(mut people, seconds) => {
                             let lines = people.step(&mut game, seconds);
-                            Some((people, lines))
+                            Some((people, Some(lines)))
                         }
                     };
-                    Done { game, people, settled, us: crate::now_us() - t }
+                    let now = crate::now_us();
+                    Done { game, people, settled, us: now - t, people_us: now - people_from }
                 }));
                 crate::jobs::add_busy(crate::now_us() - t);
+                #[cfg(all(feature = "devscript", target_os = "vita"))]
+                RAN_US.store((clock() - before) as u32, std::sync::atomic::Ordering::Relaxed);
                 if done.send(ran).is_err() {
                     return;
                 }

@@ -57,21 +57,44 @@ pub fn walk_clear(from: Vec3, to: Vec3, height: f32, solid_clear: &mut dyn FnMut
     solid_clear(from + chest, to + chest)
 }
 
+/// The most a step on the walkable mesh rises or falls.
+const STEP_RISE: f32 = 36.0;
+/// How steep a bank an actor walks up away from the mesh: the original's 56 degrees
+/// [NVForever fnv-phys character.rs `ACTOR_MAX_SLOPE_DEG`].
+const BANK_RISE: f32 = 1.483;
+
+/// Where an actor `height` high and `radius` thick comes to stand that steps from `from` by
+/// `step`: on the mesh, or on the land as steep as actors walk; none where a wall or a height
+/// is in the way. (Off the mesh only its middle was tried, and any height taken: enemies stood
+/// half in walls and went up sheer rock.)
+fn footing_of(from: Vec3, radius: f32, height: f32, step: Vec2, nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, solid_clear: &mut dyn FnMut(Vec3, Vec3) -> bool) -> Option<Vec3> {
+    let mut to = from + step.extend(0.0);
+    let probe = Vec3::Z * 40.0;
+    if let Some(z) = nav.and_then(|n| n.height_at(to + probe)) {
+        // From the floor it stands on: one put down wrong finds its floor again.
+        let floor = nav.and_then(|n| n.height_at(from + probe)).unwrap_or(from.z);
+        to.z = z;
+        return ((z - floor).abs() <= STEP_RISE && walk_clear(from, to, height, solid_clear)).then_some(to);
+    }
+    to.z = ground(to).unwrap_or(from.z);
+    let floor = ground(from).unwrap_or(from.z);
+    if to.z - floor > step.length() * BANK_RISE + 1.0 {
+        return None;
+    }
+    // No mesh keeps its sides out of the walls here: its front is tried as well.
+    let front = to + (step.normalize_or_zero() * radius).extend(0.0);
+    walk_clear(from, front, height, solid_clear).then_some(to)
+}
+
 /// A sidestep may not cross solid geometry or leave the actor's walkable floor.
 fn adjusted_footing(body: Body, step: Vec2, nav: Option<&NavWorld>, ground: &dyn Fn(Vec3) -> Option<f32>, solid_clear: &mut dyn FnMut(Vec3, Vec3) -> bool) -> Option<Vec3> {
     if step.length_squared() < 1e-6 {
         return None;
     }
-    let from = body.feet;
-    let mut to = from + step.extend(0.0);
-    let probe = Vec3::Z * 40.0;
-    let on_nav = nav.is_some_and(|n| n.tri_at(from + probe).is_some());
-    to.z = if on_nav {
-        nav?.height_at(to + probe)?
-    } else {
-        ground(to).unwrap_or(from.z)
-    };
-    ((to.z - from.z).abs() <= 36.0 && walk_clear(from, to, body.height, solid_clear)).then_some(to)
+    if let Some(n) = nav.filter(|n| n.tri_at(body.feet + Vec3::Z * 40.0).is_some()) {
+        n.height_at(body.feet + step.extend(40.0))?;
+    }
+    footing_of(body.feet, body.radius, body.height, step, nav, ground, solid_clear)
 }
 
 /// The turn rate (radians a second) from which a standing person plays its turn clip.
@@ -354,9 +377,20 @@ fn walk_around(state: &mut ActorState, creature: Option<f32>, way: Vec2, dt: f32
         }
         to.unwrap_or(from)
     } else {
-        let mut to = from + step.extend(0.0);
-        to.z = nav.and_then(|n| n.height_at(to + Vec3::Z * 40.0)).or_else(|| ground(to)).unwrap_or(from.z);
-        if walk_clear(from, to, body.map_or(128.0, |b| b.height), solid_clear) { to } else { from }
+        let (radius, height) = body.map_or((20.0, 128.0), |b| (b.radius, b.height));
+        let mut to = footing_of(from, radius, height, step, nav, ground, solid_clear);
+        if to.is_none() && step.length_squared() > 1e-6 && walk_clear(from, from + step.extend(0.0), height, solid_clear) {
+            // Its middle could go on and its side may not: along what is there (a character
+            // controller slides). Straight against a wall it stands.
+            for turn in [0.7f32, -0.7, 1.3, -1.3] {
+                let along = Vec2::from_angle(turn).rotate(step) * turn.cos();
+                to = footing_of(from, radius, height, along, nav, ground, solid_clear);
+                if to.is_some() {
+                    break;
+                }
+            }
+        }
+        to.unwrap_or(from)
     };
     let moved = (to - from).truncate();
     let aside = creature.is_some() && moved.length_squared() > 0.01 && heading_off(state.rot_z, moved).abs() > GOES_AHEAD;
@@ -2283,6 +2317,27 @@ pub fn observer_order(n: usize, round: usize) -> impl Iterator<Item=usize> {
 
 #[cfg(test)]
 mod attack_tests {
+    /// Off the mesh an actor stops with its front at a wall, slides along it, and goes up a
+    /// bank of 50 degrees but no sheer rock.
+    #[test]
+    fn off_the_mesh_nobody_walks_into_a_wall_or_up_a_cliff() {
+        let mut wall = |a: Vec3, b: Vec3| a.max(b).x < 100.0;
+        let mut at = Vec3::ZERO;
+        for _ in 0..60 {
+            let step = Vec2::new(8.0, 0.0);
+            at = super::footing_of(at, 20.0, 128.0, step, None, &|_| Some(0.0), &mut wall).unwrap_or(at);
+        }
+        assert!(at.x > 70.0 && at.x < 80.5, "{at}");
+        for (steep, climbs) in [(1.19f32, true), (3.0, false)] {
+            let land = |p: Vec3| Some((p.x - 40.0).max(0.0) * steep);
+            let mut at = Vec3::ZERO;
+            for _ in 0..60 {
+                at = super::footing_of(at, 20.0, 128.0, Vec2::new(8.0, 0.0), None, &land, &mut |_, _| true).unwrap_or(at);
+            }
+            assert_eq!(at.z > 100.0, climbs, "{steep}: {at}");
+        }
+    }
+
     #[test]
     fn who_lost_the_player_is_left_to_its_search_until_it_finds_it() {
         let mut c = Combat::new();

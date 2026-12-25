@@ -63,9 +63,11 @@ varying lowp vec4 v_col;
 varying mediump float v_light;
 varying mediump float v_point;
 varying mediump float v_fog;
+#ifdef SHINE
 varying mediump vec3 v_nrm;
 varying mediump vec3 v_half;
 varying mediump float v_rim;
+#endif
 mediump float hl_at(highp float b) {
     highp float g = floor(b * 0.0625);
     highp float m = g < 1.5 ? (g < 0.5 ? u_hl.x : u_hl.y) : (g < 2.5 ? u_hl.z : u_hl.w);
@@ -118,9 +120,11 @@ void main() {
     // dark (u_hlcol.a: the pulse; 0 for every other actor).
     mediump vec3 to_eye = normalize(u_camera - wp.xyz);
     mediump float rim = pow(1.0 - max(dot(n, to_eye), 0.0), 2.2);
+#ifdef SHINE
     v_nrm = n;
     v_half = normalize(u_sun_dir + to_eye);
     v_rim = rim;
+#endif
     mediump float sel = step(0.5, h) * u_hlcol.a;
     mediump float edge = step(0.001, u_hlcol.a) * (1.0 - step(0.5, h)) * 0.4 * rim;
     lowp vec3 lit = u_hlcol.rgb * (1.5 + 0.9 * rim);
@@ -206,7 +210,7 @@ impl Default for GivenOne {
 
 /// The actor shader's variants: plain, cut out, with a view-angle falloff, with a look a
 /// sequence drives (all of these at once).
-pub(crate) const PROGRAMS: usize = 4;
+pub(crate) const PROGRAMS: usize = 5;
 
 #[derive(Clone)]
 struct SkelRt {
@@ -1114,6 +1118,11 @@ impl ActorSet {
         self.wanting == (Some(place), 0)
     }
 
+    /// How many the last draw of `place` still wanted; None when it was not drawn.
+    pub fn still_out(&self, place: Place) -> Option<usize> {
+        (self.wanting.0 == Some(place)).then_some(self.wanting.1)
+    }
+
     /// The camera went elsewhere at once, maybe in the same place: what the last draw found
     /// in says nothing about there.
     pub fn moved(&mut self) {
@@ -1695,6 +1704,13 @@ impl ActorSet {
         self.no_fade.insert(i);
     }
 
+    /// Clip `name` will be wanted ([`Self::preload_clip`]): a worker reads it unless it is in.
+    pub fn read_clip_ahead(&mut self, name: &str, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
+        if !self.sync && !self.anims.contains_key(name) && !self.clips_pending.contains(name) {
+            let _ = self.anim_async(name, spawn);
+        }
+    }
+
     pub fn preload_clip(&mut self, name: &str) -> Option<f32> {
         let a = self.anim(name)?;
         Some((a.frames.len().max(2) - 1) as f32 / a.fps)
@@ -2244,11 +2260,11 @@ impl ActorSet {
             }
             #[cfg(feature = "plan-trace")]
             if timed && !st.dead && !ragdolled && st.fall == 0.0 && st.pos.distance(camera) < SKIN_EVERY_FRAME_WITHIN {
-                crate::motion::WORLD.with_borrow_mut(|m| m.drawn(i, seconds, st.pos, st.rot_z));
+                crate::motion::WORLD.with_borrow_mut(|m| m.drawn(p.form_id as usize, seconds, st.pos, st.rot_z));
             }
             // Lit at the chest.
             let light = crate::lamps::lit(room_light, &lamps, st.pos + Vec3::Z * 80.0 * p.scale);
-            let level = level(viewproj, camera, c, rad, p.scale.abs());
+            let level = level(r.people_pixels, viewproj, camera, c, rad, p.scale.abs());
             let over = self.overlay.get(&i).cloned().and_then(|(c, t)| Some((self.anim_async(&c, spawn)?, c, t)));
             let whole = self.overlay_whole.contains(&i);
             let whole_clip = drawn_clip;
@@ -2477,9 +2493,10 @@ impl ActorSet {
             FRAME_ACTOR_US[9].fetch_add(pose_us, std::sync::atomic::Ordering::Relaxed);
         }
         mark(4, &mut t);
+        let off = r.people_pixels;
         let level_of = |m: &ModelRt, at: &Mat4| {
             let scale = at.x_axis.truncate().length();
-            level(viewproj, camera, at.transform_point3(m.center), m.radius * scale, scale)
+            level(off, viewproj, camera, at.transform_point3(m.center), m.radius * scale, scale)
         };
         for o in objects {
             let Some(m) = self.model(r, &o.model, spawn) else { continue };
@@ -3258,7 +3275,7 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
 }
 
 /// How far off a person or a thing may look for its distance, in pixels.
-const LOD_PIXELS: f32 = 1.5;
+pub const LOD_PIXELS: f32 = 1.5;
 /// Half the Vita's screen height, pixels.
 const SCREEN_HALF: f32 = 272.0;
 /// From this level on a face that moves is drawn by the model's own: its lips are a pixel.
@@ -3266,14 +3283,14 @@ const STILL_FACE: usize = 2;
 
 /// The level of detail of a model around `center`, `radius` large and drawn `scale` times its
 /// size.
-fn level(viewproj: &Mat4, camera: Vec3, center: Vec3, radius: f32, scale: f32) -> usize {
+fn level(off: f32, viewproj: &Mat4, camera: Vec3, center: Vec3, radius: f32, scale: f32) -> usize {
     // Pixels a unit takes up at distance 1: the projection's vertical scale (a scope's is larger).
     let up = Vec3::new(viewproj.x_axis.y, viewproj.y_axis.y, viewproj.z_axis.y).length() * SCREEN_HALF;
-    level_at(center.distance(camera) - radius, up * scale)
+    level_at(off, center.distance(camera) - radius, up * scale)
 }
 
-fn level_at(away: f32, up: f32) -> usize {
-    (1..4).rev().find(|&l| away * LOD_PIXELS >= fmt::ACTOR_LOD_ERRORS[l] * up).unwrap_or(0)
+fn level_at(off: f32, away: f32, up: f32) -> usize {
+    (1..4).rev().find(|&l| away * off >= fmt::ACTOR_LOD_ERRORS[l] * up).unwrap_or(0)
 }
 
 /// Turns on the skinning attributes before the first skinned model of a pass.
@@ -3435,7 +3452,9 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         let branches = look.foliage && part.alpha == Alpha::Blend;
         let cut = branches || matches!(part.alpha, Alpha::Test(_));
         let fall = nvv_cooked::falloff::of(mark).filter(|_| !cut);
-        let p = if state.is_some() { 3 } else if fall.is_some() { 2 } else { cut as usize };
+        // A muzzle flash is light added, a third of the screen several times over: without the
+        // shine's sums, which are nothing for it, the picture is the same.
+        let p = if state.is_some() { 3 } else if fall.is_some() { 2 } else if m.additive && !cut { 4 } else { cut as usize };
         let (program, u) = &programs[p];
         let given = &mut known.programs[p];
         if current != Some(p) {
@@ -3762,7 +3781,7 @@ pub(crate) fn shared_programs(r: &mut Renderer) -> Result<[(glow::Program, Unifo
     if let Some(cached) = r.actor_programs {
         return Ok(cached);
     }
-    let programs = unsafe { [build(r, "#define SHINE\n")?, build(r, "#define SHINE\n#define CUTOUT\n")?, build(r, "#define SHINE\n#define FALL\n")?, build(r, "#define SHINE\n#define CUTOUT\n#define FALL\n#define LOOK\n")?] };
+    let programs = unsafe { [build(r, "#define SHINE\n")?, build(r, "#define SHINE\n#define CUTOUT\n")?, build(r, "#define SHINE\n#define FALL\n")?, build(r, "#define SHINE\n#define CUTOUT\n#define FALL\n#define LOOK\n")?, build(r, "")?] };
     r.actor_programs = Some(programs);
     Ok(programs)
 }
@@ -4000,7 +4019,7 @@ mod tests {
     fn people_lose_detail_with_distance_and_not_in_a_scope() {
         // As the game sees: 75 degrees across, about 0.5 pixel a unit at 1300 units.
         let up = 272.0 / (75f32.to_radians() * 0.5).tan() * (960.0 / 544.0);
-        let at = |d: f32, zoom: f32| level_at(d, up * zoom);
+        let at = |d: f32, zoom: f32| level_at(LOD_PIXELS, d, up * zoom);
         assert_eq!([at(-20.0, 1.0), at(90.0, 1.0), at(200.0, 1.0), at(600.0, 1.0), at(2000.0, 1.0)], [0, 0, 1, 2, 3]);
         assert_eq!(at(600.0, 8.0), 0);
         // In step: a nearer one never has less.

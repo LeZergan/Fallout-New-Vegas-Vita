@@ -2,9 +2,10 @@
 //! `ui/imads.txt`): those NVForever's scripts apply (ApplyImageSpaceModifier: the opening's
 //! wake-up from white, fades to black or white) and the player's hit, played over the
 //! picture as the Vita can: their saturation, contrast, brightness and tint as one more
-//! colour grade after the world's, and their fade colour over the screen; their blur and
-//! double vision by copies of the picture laid over it (`nvv_render::ui::ScreenFx`, only
-//! while one asks for them). Radial blur and depth of field are left out.
+//! colour grade after the world's, and their fade colour over the screen; their blur,
+//! radial blur and double vision by a small soft copy of the picture laid over it
+//! (`nvv_render::glass`, only while one asks for them). Depth of field (6 of the 215 records)
+//! is left out.
 //!
 //! Key times run 0 to 1 of the duration (NVForever image-modifiers.md §2); a modifier that
 //! is not Animatable stays at its first keys until removed.
@@ -63,11 +64,13 @@ pub struct Effect {
     /// [documented: GECK wiki "ImageSpace Modifiers"].
     pub blur: f32,
     pub double: f32,
+    /// Radial blur: strength, start and ramp up (the strongest of the modifiers').
+    pub radial: [f32; 3],
 }
 
 impl Default for Effect {
     fn default() -> Self {
-        Effect { saturation: 1.0, contrast: 1.0, brightness: 1.0, tint: [1.0; 3], tint_amount: 0.0, fade: [0.0; 4], blur: 0.0, double: 0.0 }
+        Effect { saturation: 1.0, contrast: 1.0, brightness: 1.0, tint: [1.0; 3], tint_amount: 0.0, fade: [0.0; 4], blur: 0.0, double: 0.0, radial: [0.0; 3] }
     }
 }
 
@@ -90,6 +93,9 @@ impl Effect {
         }
         self.blur = self.blur.max(o.blur);
         self.double = self.double.max(o.double);
+        if o.radial[0] > self.radial[0] {
+            self.radial = o.radial;
+        }
     }
 
     /// The grade as an affine map (row-major 3 × 3, then the offset), as the world's.
@@ -162,6 +168,7 @@ impl Imads {
             fade: fade.map_or([0.0; 4], |v| [v[0], v[1], v[2], v[3].clamp(0.0, 1.0)]),
             blur: one("blur", 0.0).max(0.0),
             double: one("dv", 0.0).max(0.0),
+            radial: [one("rb", 0.0).max(0.0), one("rb_start", 0.0).clamp(0.0, 1.0), one("rb_grow", 0.0).clamp(0.0, 1.0)],
         })
     }
 

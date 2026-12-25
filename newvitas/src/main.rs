@@ -220,6 +220,13 @@ fn main() {
         nvv_cooked::texpak::ONE_AT_A_TIME.store(true, std::sync::atomic::Ordering::Relaxed);
         info!("A package for the emulator: files are read one at a time");
     }
+    // A test build is the same for both: the emulator's data folder has the word instead (without
+    // it one load in three stood at one square, its file mixed up with another; 2026-12-25).
+    #[cfg(feature = "devscript")]
+    if std::path::Path::new(config::DATA_DIR).join("emulator.txt").exists() {
+        nvv_cooked::texpak::ONE_AT_A_TIME.store(true, std::sync::atomic::Ordering::Relaxed);
+        info!("In the emulator: files are read one at a time");
+    }
     // Why a run ends, kept: a panic's message and place (with its thread) in the log.
     std::panic::set_hook(Box::new(|p| {
         let at = p.location().map_or(String::new(), |l| format!(" at {}:{}", l.file(), l.line()));

@@ -1,28 +1,50 @@
 use glam::{Mat3, Mat4, Vec3};
-use nvv_cooked::blastfx::{Catalog, PlacedCatalog, PlacedSystems, FILE, PLACED_FILE, TEXTURES};
+use nvv_cooked::blastfx::{Burst, Catalog, ImpactCatalog, PlacedCatalog, PlacedSystems, FILE, IMPACT_FILE, IMPACT_PACK, PLACED_FILE, TEXTURES};
 use nvv_cooked::interiors::Place;
 use nvv_game::blastfx::Player;
-use nvv_render::{blastfx::{Billboards, Sprite, BLAST_PIXELS, PLACED_PIXELS}, Lighting, Renderer};
+use nvv_render::{blastfx::{Billboards, Sprite, BLAST_PIXELS, HIT_PIXELS, PLACED_PIXELS}, Lighting, Renderer};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+
+/// What [`BlastFx::read`] brings: the explosions' effects, the impacts', the impacts' textures.
+pub type FxFiles = (Catalog, ImpactCatalog, Vec<u8>);
+
+type Pictures = Vec<Vec<Option<usize>>>;
+
+fn pictures(defs: &Catalog, textures: &HashMap<String, usize>) -> Pictures {
+    defs.models.iter().map(|m| m.iter().map(|e| textures.get(&e.texture).copied()).collect()).collect()
+}
 
 pub struct BlastFx {
     sim: Player,
     draw: Option<Billboards>,
     textures: HashMap<String, usize>,
+    /// Each model's emitters' textures, by number: looked up by name for every sprite of every
+    /// frame, they were most of what the shots' particles cost (2026-12-25).
+    pictures: Pictures,
+    /// The impacts' effects (their models moved among the player's own, after the explosions').
+    impacts: ImpactCatalog,
+    first_impact: usize,
 }
 
 impl BlastFx {
     /// The cooked effects; no GPU work, so any thread's.
-    pub fn read(dir: &Path) -> Catalog {
-        match std::fs::File::open(dir.join(FILE)).map(Catalog::read) {
+    pub fn read(dir: &Path) -> FxFiles {
+        let blasts = match std::fs::File::open(dir.join(FILE)).map(Catalog::read) {
             Ok(Ok(defs)) => defs,
             Ok(Err(e)) => { crate::warn!("Explosion particles data: {e}"); Catalog::default() }
             Err(_) => Catalog::default(),
-        }
+        };
+        let impacts = match std::fs::File::open(dir.join(IMPACT_FILE)).map(ImpactCatalog::read) {
+            Ok(Ok(set)) => set,
+            Ok(Err(e)) => { crate::warn!("Impact particles data: {e}"); ImpactCatalog::default() }
+            Err(_) => ImpactCatalog::default(),
+        };
+        let pack = if impacts.models.is_empty() { Vec::new() } else { std::fs::read(dir.join(IMPACT_PACK)).unwrap_or_default() };
+        (blasts, impacts, pack)
     }
 
-    pub fn load(r: &mut Renderer, dir: &Path, mut defs: Catalog) -> Self {
+    pub fn load(r: &mut Renderer, dir: &Path, (mut defs, mut impacts, pack): FxFiles) -> Self {
         let mut textures = HashMap::new();
         let names: BTreeSet<_> = defs.models.iter().flatten().map(|s| s.texture.as_str()).collect();
         const TEXTURE_BUDGET: usize = 3 * 1024 * 1024;
@@ -37,24 +59,48 @@ impl BlastFx {
                 textures.insert(name.to_string(), id);
             }
         }
+        // The impacts', those the explosions have not.
+        const IMPACT_BUDGET: usize = 1536 * 1024;
+        let mut of_impacts = 0usize;
+        for (name, from, length) in &impacts.textures {
+            if textures.contains_key(name) { continue; }
+            let from = *from as usize;
+            let Some(data) = from.checked_add(*length as usize).and_then(|to| pack.get(from..to)) else { continue };
+            if of_impacts + data.len() > IMPACT_BUDGET { continue; }
+            if let Some(id) = r.textures.load_dds(&r.gl, name, data, 0) {
+                of_impacts += data.len();
+                textures.insert(name.clone(), id);
+            }
+        }
+        let first_impact = defs.models.len();
+        let hits = impacts.models.len();
+        defs.models.append(&mut impacts.models);
         for systems in &mut defs.models {
             systems.retain(|s| textures.contains_key(&s.texture) && !s.frames.is_empty() && s.max > 0);
         }
         let visible = defs.explosions.values().filter(|index| index.and_then(|i| defs.models.get(i)).is_some_and(|s| !s.is_empty())).count();
-        let draw = if visible == 0 { None } else {
-            match Billboards::new(r) {
-                Ok(draw) => Some(draw),
-                Err(e) => { crate::warn!("Explosion particles: {e}"); None }
-            }
+        let draw = match Billboards::new(r) {
+            Ok(draw) => Some(draw),
+            Err(e) => { crate::warn!("Explosion particles: {e}"); None }
         };
-        crate::info!("Explosion particles: {} effects, {} textures ({} KiB), {} sprite limit",
-            if draw.is_some() { visible } else { 0 }, textures.len(), bytes_on_gpu/1024, nvv_game::blastfx::MAX_PARTICLES);
-        Self { sim: Player::new(defs), draw, textures }
+        crate::info!("Explosion particles: {} effects, {hits} of impacts, {} textures ({} KiB, the impacts' {} KiB), {} sprite limit",
+            if draw.is_some() { visible } else { 0 }, textures.len(), (bytes_on_gpu + of_impacts) / 1024, of_impacts / 1024, nvv_game::blastfx::MAX_PARTICLES);
+        Self { pictures: pictures(&defs, &textures), sim: Player::new(defs), draw, textures, impacts, first_impact }
     }
 
     pub fn play(&mut self, effect: u32, at: Vec3) -> bool {
         if self.sim.defs.explosions.get(&effect) == Some(&None) { return false; }
         self.draw.is_some() && self.sim.play(effect, at)
+    }
+
+    /// What `weapon` does on `material`, if its effect was cooked.
+    pub fn impact_of(&self, weapon: u32, material: &str) -> Option<Burst> {
+        self.impacts.of(weapon, material).filter(|b| self.draw.is_some() && self.sim.defs.models.get(self.first_impact + b.model).is_some_and(|m| !m.is_empty()))
+    }
+
+    /// Plays `burst` at `at`, its axis along `axis`.
+    pub fn strike(&mut self, burst: Burst, at: Vec3, axis: Vec3) -> bool {
+        self.sim.strike(self.first_impact + burst.model, at, axis)
     }
 
     pub fn step(&mut self, dt: f32) {
@@ -65,16 +111,53 @@ impl BlastFx {
         self.sim.clear();
     }
 
-    pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, focal: f32) {
-        if let Some(draw) = &mut self.draw {
-            let textures = &self.textures;
-            draw.draw(r, viewproj, focal, BLAST_PIXELS, self.sim.sprites().filter_map(|s|
-                Some(Sprite { at: s.at, size: s.size, tall: 1.0, angle: s.angle, color: s.color, uv: s.uv, texture: *textures.get(s.texture)?, blend: s.blend })));
+    /// In the light, fog and grade of the place, as the placed objects' ([`PlacedFx::draw`]);
+    /// `puffs`: the pictures of impacts whose effect was not cooked.
+    pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, focal: f32, eye: Vec3, light: &Lighting, puffs: &[Sprite]) {
+        let Some(draw) = &mut self.draw else { return };
+        let (particles, textures, pictures, sim) = (self.sim.particle_count(), &self.textures, &self.pictures, &self.sim);
+        if particles + puffs.len() + sim.flash_count() == 0 { return; }
+        let shade = Shade::of(light);
+        for s in sim.shown(eye) {
+            let Some(&texture) = textures.get(s.texture) else { continue };
+            let c = shade.on(s.color, false, Vec3::from(s.place.translation).distance(eye), light);
+            draw.shape(viewproj, texture, s.blend, s.shape.corners.iter().map(|(p, uv, own)| (s.place.transform_point3(Vec3::from(*p)), *uv, std::array::from_fn(|k| c[k] * own[k]))));
         }
+        draw.draw_par(r, viewproj, focal, if sim.only_hits() { HIT_PIXELS } else { BLAST_PIXELS }, particles + puffs.len(), |k| {
+            if k >= particles {
+                let s = puffs[k - particles];
+                return Some(Sprite { color: shade.on(s.color, true, s.at.distance(eye), light), ..s });
+            }
+            let s = sim.sprite(k)?;
+            Some(Sprite { at: s.at, size: s.size, tall: 1.0, angle: s.angle, color: shade.on(s.color, s.lit, s.at.distance(eye), light), uv: s.uv, texture: pictures[s.of.0][s.of.1]?, blend: s.blend })
+        });
     }
 
     pub fn totals(&self) -> (usize, usize) {
         (self.sim.peak, self.sim.dropped)
+    }
+}
+
+/// What the light, fog and grade of a place make of a particle's colour [design: one colour a
+/// particle, the fog taking its opacity].
+struct Shade {
+    graded: [f32; 3],
+    lit: [f32; 3],
+}
+
+impl Shade {
+    fn of(light: &Lighting) -> Shade {
+        let g = &light.grade;
+        Shade {
+            graded: std::array::from_fn(|k| (g[k * 3] + g[k * 3 + 1] + g[k * 3 + 2] + g[9 + k]).max(0.0)),
+            lit: (light.ambient + light.sun_col * 0.5).min(Vec3::ONE).to_array(),
+        }
+    }
+
+    /// `takes`: it takes the light (dust), else it shows as it is (fire).
+    fn on(&self, color: [f32; 4], takes: bool, far: f32, light: &Lighting) -> [f32; 4] {
+        let c: [f32; 3] = std::array::from_fn(|k| color[k] * self.graded[k] * if takes { self.lit[k] } else { 1.0 });
+        [c[0], c[1], c[2], color[3] * (1.0 - light.fog_share(far))]
     }
 }
 
@@ -93,6 +176,9 @@ pub struct PlacedFx {
     near_cards: Vec<(Sprite, bool)>,
     draw: Option<Billboards>,
     textures: HashMap<String, usize>,
+    /// Each model's emitters' textures, by number: looked up by name for every sprite of every
+    /// frame, they were most of what the shots' particles cost (2026-12-25).
+    pictures: Pictures,
     /// Seconds to the next look at what stands near.
     next: f32,
     /// Objects near at the last look, and sprites drawn since (for the log).
@@ -152,7 +238,7 @@ impl PlacedFx {
         };
         crate::info!("Placed particles: {} objects, {} models, {} textures ({} KiB)", set.places.len(), set.models.len(), textures.len(), bytes_on_gpu / 1024);
         let defs = Catalog { explosions: Default::default(), models: set.models };
-        Self { sim: Player::new(defs), places: set.places, by_place, cards: set.cards, card_places: set.card_places, cards_in, near_cards: Vec::new(), draw, textures, next: 0.0, near: 0, drawn: 0 }
+        Self { pictures: pictures(&defs, &textures), sim: Player::new(defs), places: set.places, by_place, cards: set.cards, card_places: set.card_places, cards_in, near_cards: Vec::new(), draw, textures, next: 0.0, near: 0, drawn: 0 }
     }
 
     /// `enabled`: as [`PlacedSystems::shown`] has it.
@@ -203,14 +289,11 @@ impl PlacedFx {
         self.next = 0.0;
     }
 
-    /// In the light, fog and grade of the place [design: one colour a particle, the fog taking
-    /// its opacity].
+    /// In the light, fog and grade of the place ([`Shade`]).
     pub fn draw(&mut self, r: &mut Renderer, viewproj: &Mat4, focal: f32, eye: Vec3, light: &Lighting) {
         let Some(draw) = &mut self.draw else { return };
-        let g = &light.grade;
-        let graded: [f32; 3] = std::array::from_fn(|k| (g[k * 3] + g[k * 3 + 1] + g[k * 3 + 2] + g[9 + k]).max(0.0));
-        let lit = (light.ambient + light.sun_col * 0.5).min(Vec3::ONE).to_array();
-        let textures = &self.textures;
+        let shade = Shade::of(light);
+        let pictures = &self.pictures;
         let before = r.stats.triangles;
         let mut t = crate::now_us();
         let particles = self.sim.particle_count();
@@ -221,14 +304,10 @@ impl PlacedFx {
         draw.draw_par(r, viewproj, focal, PLACED_PIXELS, count, |k| {
             if k >= particles {
                 let (s, takes) = cards[k - particles];
-                let seen = 1.0 - light.fog_share(s.at.distance(eye));
-                let c: [f32; 3] = std::array::from_fn(|k| s.color[k] * graded[k] * if takes { lit[k] } else { 1.0 });
-                return Some(Sprite { color: [c[0], c[1], c[2], s.color[3] * seen], ..s });
+                return Some(Sprite { color: shade.on(s.color, takes, s.at.distance(eye), light), ..s });
             }
             let s = sim.sprite(k)?;
-            let seen = 1.0 - light.fog_share(s.at.distance(eye));
-            let c: [f32; 3] = std::array::from_fn(|k| s.color[k] * graded[k] * if s.lit { lit[k] } else { 1.0 });
-            Some(Sprite { at: s.at, size: s.size, tall: 1.0, angle: s.angle, color: [c[0], c[1], c[2], s.color[3] * seen], uv: s.uv, texture: *textures.get(s.texture)?, blend: s.blend })
+            Some(Sprite { at: s.at, size: s.size, tall: 1.0, angle: s.angle, color: shade.on(s.color, s.lit, s.at.distance(eye), light), uv: s.uv, texture: pictures[s.of.0][s.of.1]?, blend: s.blend })
         });
         crate::world::probe("pfx.draw", &mut t);
         self.drawn = ((r.stats.triangles - before) / 2) as usize;
@@ -242,7 +321,7 @@ mod tests {
     #[test]
     fn emitterless_explosion_falls_back_to_billboard() {
         let defs = Catalog { explosions: [(0x0010_9A0F, None)].into(), models: Vec::new() };
-        let mut fx = BlastFx { sim: Player::new(defs), draw: None, textures: HashMap::new() };
+        let mut fx = BlastFx { sim: Player::new(defs), draw: None, textures: HashMap::new(), pictures: Vec::new(), impacts: ImpactCatalog::default(), first_impact: 0 };
         assert!(!fx.play(0x0010_9A0F, Vec3::ZERO));
     }
 }

@@ -50,7 +50,7 @@ mod streaming_tests {
             }),
             area: None, pending: None, ready: None, nav: NavGraph::default(), away: None,
             route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(),
-            linked: BTreeSet::new(), arrivals: Default::default(), entered: false, turns: Default::default(), owed: 0.0, notes: Vec::new(), markers: Vec::new(), viewer: None, level_check: 0.0,
+            linked: BTreeSet::new(), arrivals: Default::default(), entered: false, turns: Default::default(), owed: 0.0, notes: Vec::new(), markers: Vec::new(), viewer: None, level_check: 0.0, #[cfg(feature = "devscript")] costs_in: 2.0,
             ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default(),
         }
     }
@@ -411,6 +411,9 @@ pub struct GameAi {
     entered: bool,
     /// Seconds to the next look at who is where (process levels).
     level_check: f32,
+    /// Until the walks' costs are logged again (test builds).
+    #[cfg(feature = "devscript")]
+    costs_in: f32,
     /// Seconds of walking owed for hours waited or slept.
     owed: f32,
     /// Lines for the log, handed over by the next step.
@@ -507,7 +510,7 @@ impl GameAi {
             locks,
             disabled,
         };
-        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), arrivals: Default::default(), entered: false, turns: Default::default(), away: None, route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default() })
+        Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), arrivals: Default::default(), entered: false, turns: Default::default(), away: None, route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, #[cfg(feature = "devscript")] costs_in: 2.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default() })
     }
 
     /// The graph's doors as the game has them now: a lock a script or a pick changed or one
@@ -1087,6 +1090,21 @@ impl GameAi {
         mark(3);
         self.ai.update_moved(g, &self.nav, dt, &mut mover);
         mark(4);
+        #[cfg(feature = "devscript")]
+        {
+            self.costs_in -= dt;
+            if self.costs_in <= 0.0 {
+                self.costs_in = 2.0;
+                let own = &self.held;
+                let costs: Vec<String> = self.ai.take_costs(5).into_iter().filter(|c| c.1.us > 4000).map(|(id, c, doing)| {
+                    format!("{} {:.0} ms ({:.0} at once), {} searches ({} failed){} {doing}", g.data.name(id), c.us as f32 / 1000.0, c.most_us as f32 / 1000.0, c.searches, c.failed,
+                        if own.contains_key(&id.0) { ", moved by the fight," } else { "" })
+                }).collect();
+                if !costs.is_empty() {
+                    lines.push(format!("Walk costs of 2 s: {}", costs.join("; ")));
+                }
+            }
+        }
         for d in mover.asked {
             if g.set_ref_open(FormId(d), true) == Ok(true) {
                 lines.push(format!("A walker opens door {d:08X}"));

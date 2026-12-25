@@ -4,13 +4,15 @@
 //! colours, the sky's horizon colour (reflective types) or the reflection colour by a Fresnel
 //! term, two layers of the noise texture scrolling with the wind for ripples, a sun highlight,
 //! the scene's fog and colour grade. A simplification of NVForever's model (world.md §6 "How
-//! the engine draws water"): no depth behind the surface is known here, so the body colour
-//! does not follow the depth and there are no mirrored reflections.
+//! the engine draws water"): how deep the land lies under it is cooked, a point every 256 units
+//! (`nvv_cooked::water::DepthMap`), so it thins out and pales toward the shore; and it mirrors
+//! what the last frame's small picture ([`crate::glass`]) shows where the mirrored view goes,
+//! one texture read, in place of the original's second drawing of the world.
 
 use crate::{GpuPart, Lighting, Renderer};
 use glam::{Mat4, Vec3};
 use nvv_cooked::interiors::Place;
-use nvv_cooked::water::{WaterCell, WaterData, WaterLook};
+use nvv_cooked::water::{DepthMap, WaterCell, WaterData, WaterLook};
 use nvv_mesh::Part;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -24,6 +26,8 @@ uniform highp float u_uv_scale;
 uniform highp vec4 u_scroll;
 uniform highp vec2 u_uv_origin;
 attribute highp vec3 a_pos;
+attribute highp vec2 a_uv;
+varying highp vec2 v_shore;
 varying highp vec3 v_view;
 varying highp vec2 v_uv1;
 varying highp vec2 v_uv2;
@@ -32,6 +36,7 @@ void main() {
     highp vec3 wp = a_pos + u_origin;
     gl_Position = u_viewproj * vec4(wp, 1.0);
     v_view = u_camera - wp;
+    v_shore = a_uv;
     // Texture coordinates continue across blocks: the block origin enters as its fraction
     // of a repeat (u_uv_origin), so they stay small for mediump-friendly sampling.
     v_uv1 = a_pos.xy * u_uv_scale + u_uv_origin + u_scroll.xy;
@@ -42,6 +47,12 @@ void main() {
 
 const FS: &str = r#"
 uniform sampler2D u_noise;
+uniform sampler2D u_depth;
+uniform sampler2D u_behind;
+uniform highp mat4 u_seen;
+uniform highp vec3 u_camera;
+uniform mediump float u_mirror;
+varying highp vec2 v_shore;
 uniform lowp vec3 u_deep;
 uniform lowp vec3 u_shallow;
 uniform lowp vec3 u_reflect;
@@ -68,15 +79,34 @@ void main() {
     mediump float k = 1.0 - c;
     mediump float fresnel = 0.02 + 0.98 * k * k * k * k * k;
     mediump float r = clamp(fresnel * u_params.y + u_params.x * 0.25, 0.0, 1.0);
-    mediump vec3 body = mix(u_deep, u_shallow, 0.35 * c);
-    mediump vec3 col = mix(body, u_reflect, r);
+    // The way through the water under this point, longer at a slant: how thick it looks.
+    mediump float root = texture2D(u_depth, v_shore).r;
+    highp float way = root * root * 1024.0 / max(c, 0.25);
+    mediump float thick = way / (way + 160.0);
+    mediump vec3 body = mix(u_shallow, u_deep, clamp(thick * 1.15 - 0.1, 0.0, 1.0));
+    // What the mirrored view meets, taken to stand several times as far off as the water is:
+    // at just as far again every point looked up the horizon's row, smeared down the lake.
+    highp vec3 up = vec3(-v_view.xy / max(dist, 1.0) + n.xy * 0.35, abs(v_view.z) / max(dist, 1.0));
+    highp vec4 there = u_seen * vec4(u_camera - v_view + up * (1500.0 + dist * 5.0), 1.0);
+    highp vec2 at = there.xy / max(there.w, 1.0) * 0.5 + 0.5;
+    // Past the picture's sides its last column stands in: a fade there showed as bright sky.
+    mediump vec2 edge = clamp(vec2(0.62 - abs(at.x - 0.5), min(at.y, 1.0 - at.y)) * 8.0, 0.0, 1.0);
+    // Its alpha: none where the interface lay over the picture.
+    mediump vec4 seen = texture2D(u_behind, at);
+    mediump float held = u_mirror * edge.x * edge.y * step(1.0, there.w) * seen.a;
+    mediump vec3 mirrored = seen.rgb;
+    mediump vec3 col = mix(body, u_reflect, r * (1.0 - held));
     mediump float s = max(dot(reflect(-u_sun_dir, n), v), 0.0);
     col += u_sun_col * pow(s, u_params.w) * 0.8;
     // The view ray crosses more water the farther the surface is: opaque within ~1,500
     // units (the game's lake goes opaque over its fog's near-to-far ramp, world.md §6).
     mediump float a = max(mix(u_params.z, 1.0, fresnel), clamp(u_params.z + dist * (1.0 / 1500.0), 0.0, 1.0));
+    // At the shore it thins away, whatever it mirrors.
+    a *= clamp(thick * 3.0, 0.0, 1.0);
     mediump vec3 f = mix(col, u_fog_col, v_fog);
-    gl_FragColor = vec4(dot(u_grade_r, f) + u_grade_off.r, dot(u_grade_g, f) + u_grade_off.g, dot(u_grade_b, f) + u_grade_off.b, max(a, v_fog));
+    mediump vec3 graded = vec3(dot(u_grade_r, f) + u_grade_off.r, dot(u_grade_g, f) + u_grade_off.g, dot(u_grade_b, f) + u_grade_off.b);
+    // The mirrored picture has its fog and grade already.
+    gl_FragColor = vec4(mix(graded, mirrored, r * held * (1.0 - v_fog)), max(a, v_fog));
 }
 "#;
 
@@ -91,6 +121,10 @@ struct Uniforms {
     uv_origin: Option<glow::UniformLocation>,
     scroll: Option<glow::UniformLocation>,
     noise: Option<glow::UniformLocation>,
+    depth: Option<glow::UniformLocation>,
+    behind: Option<glow::UniformLocation>,
+    seen: Option<glow::UniformLocation>,
+    mirror: Option<glow::UniformLocation>,
     deep: Option<glow::UniformLocation>,
     shallow: Option<glow::UniformLocation>,
     reflect: Option<glow::UniformLocation>,
@@ -122,8 +156,54 @@ pub struct Water {
     cells_here: bool,
     here: Vec<usize>,
     noise: Vec<Option<usize>>,
+    /// The depths under the cells ([`Atlas`]).
+    depths: Option<usize>,
     program: glow::Program,
     u: Uniforms,
+}
+
+/// The depth tiles side by side in one square texture, and under them a row that goes from no
+/// depth to the deepest, for the placed waters.
+struct Atlas {
+    side: u32,
+    across: usize,
+}
+
+impl Atlas {
+    fn of(tiles: usize) -> Atlas {
+        let mut side = 64;
+        while (side as usize / DepthMap::TILE) * ((side as usize - 1) / DepthMap::TILE) < tiles {
+            side *= 2;
+        }
+        Atlas { side, across: side as usize / DepthMap::TILE }
+    }
+
+    fn pixels(&self, map: &DepthMap) -> Vec<u8> {
+        let (side, t) = (self.side as usize, DepthMap::TILE);
+        let mut out = vec![255; side * side];
+        for (k, tile) in map.tiles.chunks_exact(t * t).enumerate() {
+            let (x, y) = (k % self.across * t, k / self.across * t);
+            for (row, line) in tile.chunks_exact(t).enumerate() {
+                out[(y + row) * side + x..][..t].copy_from_slice(line);
+            }
+        }
+        for (x, p) in out[(side - 1) * side..].iter_mut().enumerate() {
+            *p = (x * 255 / (side - 1)) as u8;
+        }
+        out
+    }
+
+    /// Where `u`, `v` (0-1) of cell `tile` is, from the middle of its first texel to its last's.
+    fn at(&self, tile: usize, u: f32, v: f32) -> [f32; 2] {
+        let (x, y) = (tile % self.across * DepthMap::TILE, tile / self.across * DepthMap::TILE);
+        let last = (DepthMap::TILE - 1) as f32;
+        [(x as f32 + 0.5 + u * last) / self.side as f32, (y as f32 + 0.5 + v * last) / self.side as f32]
+    }
+
+    fn deep(&self, depth: f32) -> [f32; 2] {
+        let share = DepthMap::encode(depth) as f32 / 255.0;
+        [(0.5 + share * (self.side - 1) as f32) / self.side as f32, 1.0 - 0.5 / self.side as f32]
+    }
 }
 
 /// Per-frame inputs from the sky.
@@ -152,17 +232,20 @@ impl Water {
             data.pools = placed.pools;
             data.pools.iter_mut().for_each(|p| p.look += first);
         }
-        let mut groups: BTreeMap<(i32, i32, u16), Vec<(i32, i32, f32)>> = BTreeMap::new();
-        for c in &data.cells {
+        let atlas = Atlas::of(data.cells.len());
+        let map = std::fs::read(dir.join(DepthMap::FILE)).ok().and_then(|b| DepthMap::read(&b)).filter(|m| m.tiles.len() == data.cells.len() * DepthMap::TILE * DepthMap::TILE);
+        let depths = map.and_then(|m| r.textures.load_grey(&r.gl, "water depths", atlas.side, atlas.side, &atlas.pixels(&m)));
+        let mut groups: BTreeMap<(i32, i32, u16), Vec<(usize, i32, i32, f32)>> = BTreeMap::new();
+        for (tile, c) in data.cells.iter().enumerate() {
             let key = (c.grid.0.div_euclid(BLOCK), c.grid.1.div_euclid(BLOCK), c.look);
-            groups.entry(key).or_default().push((c.grid.0, c.grid.1, c.height));
+            groups.entry(key).or_default().push((tile, c.grid.0, c.grid.1, c.height));
         }
         let mut blocks = Vec::new();
         for ((bx, by, look), cells) in groups {
             let origin = Vec3::new((bx * BLOCK) as f32 * 4096.0, (by * BLOCK) as f32 * 4096.0, 0.0);
             let mut part = Part::default();
             let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-            for (x, y, h) in cells {
+            for (tile, x, y, h) in cells {
                 let x0 = x as f32 * 4096.0 - origin.x;
                 let y0 = y as f32 * 4096.0 - origin.y;
                 let base = part.positions.len() as u32;
@@ -172,7 +255,7 @@ impl Water {
                     hi = hi.max(Vec3::from(p));
                     part.positions.push(p);
                     part.normals.push([0.0, 0.0, 1.0]);
-                    part.uvs.push([0.0, 0.0]);
+                    part.uvs.push(atlas.at(tile, dx / 4096.0, dy / 4096.0));
                     part.colors.push([255; 4]);
                 }
                 part.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -191,7 +274,7 @@ impl Water {
                 part.indices.push(part.positions.len() as u32);
                 part.positions.push(at.to_array());
                 part.normals.push([0.0, 0.0, 1.0]);
-                part.uvs.push([0.0, 0.0]);
+                part.uvs.push(atlas.deep(if p.half[0] > 0.0 { p.surface() - (p.centre[2] - p.half[2]) } else { 128.0 }));
                 part.colors.push([255; 4]);
             }
             let gpu = r.upload_part(&part, None)?;
@@ -210,7 +293,7 @@ impl Water {
         }
         let (program, u) = unsafe { build(r)? };
         let by_cell = data.cells.iter().map(|c| (c.grid, *c)).collect();
-        Ok(Water { data, by_cell, blocks, pool_blocks, cells_here: true, here: Vec::new(), noise, program, u })
+        Ok(Water { data, by_cell, blocks, pool_blocks, cells_here: true, here: Vec::new(), noise, depths, program, u })
     }
 
     pub fn block_count(&self) -> usize {
@@ -282,6 +365,17 @@ impl Water {
             gl.uniform_3_f32(u.sun_col.as_ref(), light.sun_col.x, light.sun_col.y, light.sun_col.z);
             gl.uniform_3_f32(u.fog_col.as_ref(), light.fog_col.x, light.fog_col.y, light.fog_col.z);
             gl.uniform_1_i32(u.noise.as_ref(), 0);
+            gl.uniform_1_i32(u.depth.as_ref(), 1);
+            gl.uniform_1_i32(u.behind.as_ref(), 2);
+            r.mirrors.set(true);
+            let (behind, seen) = r.behind.unwrap_or((r.textures.white(), Mat4::IDENTITY));
+            gl.uniform_1_f32(u.mirror.as_ref(), if r.behind.is_some() { 1.0 } else { 0.0 });
+            gl.uniform_matrix_4_f32_slice(u.seen.as_ref(), false, &seen.to_cols_array());
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D, Some(behind));
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.depths.map_or(r.textures.white(), |i| r.textures.get(i))));
+            gl.active_texture(glow::TEXTURE0);
             crate::set_grade(gl, &u.grade, &light.grade);
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
@@ -365,6 +459,10 @@ unsafe fn build(r: &Renderer) -> Result<(glow::Program, Uniforms), String> {
             uv_origin: loc("u_uv_origin"),
             scroll: loc("u_scroll"),
             noise: loc("u_noise"),
+            depth: loc("u_depth"),
+            behind: loc("u_behind"),
+            seen: loc("u_seen"),
+            mirror: loc("u_mirror"),
             deep: loc("u_deep"),
             shallow: loc("u_shallow"),
             reflect: loc("u_reflect"),
@@ -375,4 +473,26 @@ unsafe fn build(r: &Renderer) -> Result<(glow::Program, Uniforms), String> {
             grade: ["u_grade_r", "u_grade_g", "u_grade_b", "u_grade_off"].map(|n| gl.get_uniform_location(program, n)),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_cell_finds_its_own_depths_in_the_atlas() {
+        let n = 767;
+        let a = Atlas::of(n);
+        assert_eq!(a.side, 512);
+        let t = DepthMap::TILE;
+        let map = DepthMap { tiles: (0..n).flat_map(|k| (0..t * t).map(move |i| ((k * 7 + i) % 251) as u8)).collect() };
+        let px = a.pixels(&map);
+        let read = |[u, v]: [f32; 2]| px[(v * a.side as f32) as usize * a.side as usize + (u * a.side as f32) as usize];
+        for k in [0, 29, 30, n - 1] {
+            assert_eq!(read(a.at(k, 0.0, 0.0)), map.tiles[k * t * t]);
+            assert_eq!(read(a.at(k, 1.0, 1.0)), map.tiles[(k + 1) * t * t - 1]);
+        }
+        assert_eq!((read(a.deep(0.0)), read(a.deep(5000.0))), (0, 255));
+        assert!(read(a.deep(256.0)).abs_diff(DepthMap::encode(256.0)) <= 1);
+    }
 }

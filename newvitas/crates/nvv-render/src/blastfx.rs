@@ -23,8 +23,25 @@ void main() {
     gl_FragColor = texture2D(u_tex, v_uv) * v_col;
 }
 "#;
+/// A picture drawn whole or not at all (NiAlphaProperty's ONE, ZERO with a test over 2 of 255: the
+/// blood's thick drops and splash, the only effects of the game's files with it), its edge a
+/// little soft. Without the cut each was a solid dark red square (2026-12-25).
+const CUT_FS: &str = r#"
+uniform sampler2D u_tex;
+varying mediump vec2 v_uv;
+varying lowp vec4 v_col;
+void main() {
+    mediump vec4 c = texture2D(u_tex, v_uv) * v_col;
+    gl_FragColor = vec4(c.rgb, clamp(c.a * 128.0 - 1.0, 0.0, 1.0));
+}
+"#;
+/// The factors that ask for [`CUT_FS`].
+const WHOLE: [u8; 2] = [0, 1];
+
 /// The most an explosion's particles, and the placed effects', may cover.
 pub const BLAST_PIXELS: f32 = 1_500_000.0;
+/// The same of what shots strike alone.
+pub const HIT_PIXELS: f32 = 700_000.0;
 pub const PLACED_PIXELS: f32 = 500_000.0;
 
 #[derive(Clone, Copy)]
@@ -52,12 +69,17 @@ struct Projected {
 pub struct Billboards {
     program: glow::Program,
     tex: Option<glow::UniformLocation>,
+    cut: (glow::Program, Option<glow::UniformLocation>),
     vbo: glow::Buffer,
     projected: Vec<Projected>,
     verts: Vec<f32>,
     batches: Vec<((usize, [u8; 2]), i32, i32)>,
     /// [`Billboards::draw_par`]'s slots, one a sprite asked for (sized on the caller's thread).
     slots: Vec<Option<Projected>>,
+    /// Shapes for the next draw ([`Billboards::shape`]): their corners, and each one's
+    /// picture, blending and corner count.
+    shapes: Vec<f32>,
+    shape_runs: Vec<((usize, [u8; 2]), i32)>,
 }
 
 /// Where `sprite` falls on the screen, None when it does not show (behind, off the screen,
@@ -97,13 +119,41 @@ impl Billboards {
                 gl.delete_program(program);
                 return Err(e);
             }
+            let cut = gl.create_program()?;
+            if let Err(e) = crate::compile(gl, cut, prelude, r.vita, "", VS, CUT_FS) {
+                gl.delete_program(program);
+                gl.delete_program(cut);
+                return Err(e);
+            }
             let vbo = match gl.create_buffer() {
                 Ok(vbo) => vbo,
-                Err(e) => { gl.delete_program(program); return Err(e); }
+                Err(e) => { gl.delete_program(program); gl.delete_program(cut); return Err(e); }
             };
-            Ok(Self { program, tex: gl.get_uniform_location(program, "u_tex"), vbo,
-                projected: Vec::new(), verts: Vec::new(), batches: Vec::new(), slots: Vec::new() })
+            Ok(Self { program, tex: gl.get_uniform_location(program, "u_tex"), cut: (cut, gl.get_uniform_location(cut, "u_tex")), vbo,
+                projected: Vec::new(), verts: Vec::new(), batches: Vec::new(), slots: Vec::new(), shapes: Vec::new(), shape_runs: Vec::new() })
         }
+    }
+
+    /// A shape drawn over the sprites of the next draw: three corners a triangle, each its
+    /// place in the world, in the picture, and its colour. A triangle reaching behind the
+    /// camera is left out.
+    pub fn shape(&mut self, viewproj: &Mat4, texture: usize, blend: [u8; 2], corners: impl Iterator<Item = (Vec3, [f32; 2], [f32; 4])>) {
+        let from = self.shapes.len();
+        let (mut whole, mut of) = (true, 0);
+        for (at, uv, color) in corners {
+            let p = *viewproj * at.extend(1.0);
+            whole &= p.is_finite() && p.w > 1.0;
+            let color = f32::from_bits(u32::from_le_bytes(color.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8)));
+            self.shapes.extend_from_slice(&[p.x / p.w, p.y / p.w, p.z / p.w, uv[0], uv[1], color]);
+            of += 1;
+            if of == 3 {
+                if !whole { self.shapes.truncate(self.shapes.len() - 18); }
+                (whole, of) = (true, 0);
+            }
+        }
+        self.shapes.truncate(self.shapes.len() - of * 6);
+        let count = (self.shapes.len() - from) / 6;
+        if count > 0 { self.shape_runs.push(((texture, blend), count as i32)); }
     }
 
     /// [`Billboards::draw`] of the sprites `make(0..count)` gives (None: not drawn), worked
@@ -133,7 +183,11 @@ impl Billboards {
     /// Sorts what was projected far to near, keeps it within `most_pixels`, makes the corners
     /// (on the helpers when `par`) and draws them.
     fn finish(&mut self, r: &mut Renderer, most_pixels: f32, par: bool) {
-        if self.projected.is_empty() || crate::without::left_out(0) { return; }
+        if self.projected.is_empty() && self.shapes.is_empty() || crate::without::left_out(0) {
+            self.shapes.clear();
+            self.shape_runs.clear();
+            return;
+        }
         self.projected.sort_by(|a, b| a.depth.total_cmp(&b.depth));
         let mut cost = 0.0;
         self.projected.retain(|p| {
@@ -166,6 +220,12 @@ impl Billboards {
                 corners(p, out);
             }
         }
+        let mut start = (self.verts.len() / 6) as i32;
+        self.verts.append(&mut self.shapes);
+        for (key, count) in self.shape_runs.drain(..) {
+            self.batches.push((key, start, count));
+            start += count;
+        }
         if self.verts.is_empty() { return; }
         let gl = &r.gl;
         unsafe {
@@ -186,7 +246,15 @@ impl Billboards {
             gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
             gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 24, 12);
             gl.vertex_attrib_pointer_f32(3, 4, glow::UNSIGNED_BYTE, true, 24, 20);
-            for &((texture, [src,dst]), start, count) in &self.batches {
+            let mut cutting = false;
+            for &((texture, factors), start, count) in &self.batches {
+                if (factors == WHOLE) != cutting {
+                    cutting = !cutting;
+                    let (program, tex) = if cutting { (self.cut.0, &self.cut.1) } else { (self.program, &self.tex) };
+                    gl.use_program(Some(program));
+                    gl.uniform_1_i32(tex.as_ref(), 0);
+                }
+                let [src, dst] = if cutting { [6, 7] } else { factors };
                 gl.blend_func(blend(src, true), blend(dst, false));
                 gl.bind_texture(glow::TEXTURE_2D, Some(r.textures.get(texture)));
                 gl.draw_arrays(glow::TRIANGLES, start, count);

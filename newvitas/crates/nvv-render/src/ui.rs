@@ -2,6 +2,7 @@
 //! `fnv-font`), its interface strings (`cooked/ui/strings.txt`) and a batch of coloured,
 //! textured quads drawn over the frame in 960 × 544 screen units (top left origin).
 
+pub use crate::glass::ScreenFx;
 use crate::Renderer;
 use glow::HasContext;
 use std::collections::HashMap;
@@ -101,8 +102,9 @@ pub struct Ui {
     opacity: f32,
     /// This frame's blur and double vision of the world's picture ([`Ui::screen_effect`]).
     screen_fx: Option<ScreenFx>,
-    /// The world's picture copied for them (960 × 544), made at the first use.
-    screen_copy: Option<(glow::Texture, (i32, i32))>,
+    /// Where the last frame's interface lay, while the world's picture is copied.
+    covered: crate::glass::Covered,
+    glass: Option<Result<crate::glass::Glass, String>>,
     /// The pad's buttons drawn for their hints in a line of text ([`BUTTON_HINTS`]): by the
     /// hint, its texture ([`crate::pad`]). Empty: the hints are words.
     buttons: Vec<(&'static str, usize)>,
@@ -153,93 +155,33 @@ enum Run<'a> {
     Button(usize),
 }
 
-/// An image space modifier's blur and double vision this frame [NVForever
-/// image-modifiers.md §5: blur radius 0-7, a radius of 1 reaching 1/270 of the screen's
-/// height to each side; double vision 0-1 of the screen's width, the copies swinging
-/// between 0.2 and 1 of it over about 4 s].
-#[derive(Clone, Copy, Debug)]
-pub struct ScreenFx {
-    pub blur: f32,
-    pub double: f32,
-    /// Seconds, for the double vision's swing.
-    pub time: f32,
-}
-
 impl Ui {
-    /// Blurs and doubles the world's picture as `fx` says, under this frame's queue (the
-    /// HUD and menus stay sharp); nothing when both are 0. A copy of the picture and up to
-    /// five full-screen quads: only while a modifier asks for it.
+    /// Lays `fx` over the world's picture, under this frame's queue (the HUD and menus stay
+    /// sharp): [`crate::glass`].
     pub fn screen_effect(&mut self, fx: ScreenFx) {
-        // Not on the Vita: the copy of the picture (glCopyTexSubImage2D) and its full-screen
-        // quads took 40-90 ms a frame there for as long as a modifier asked (a frag
-        // grenade's blur dropped the game to 11 FPS for seconds; device log 2026-12-02).
-        // The modifier's tint and brightness still apply.
-        if cfg!(target_os = "vita") {
-            self.screen_fx = None;
-            return;
-        }
-        self.screen_fx = (fx.blur > 0.05 || fx.double > 0.002).then_some(fx);
+        self.screen_fx = (!fx.is_none()).then_some(fx);
     }
 
-    unsafe fn draw_screen_fx(&mut self, r: &mut Renderer, fx: ScreenFx) {
-        let gl = &r.gl;
-        // The frame's own size: it may be drawn smaller than the 960x544 screen units
-        // (newvitas config::RESOLUTION_FILE).
-        let mut view = [0i32; 4];
-        gl.get_parameter_i32_slice(glow::VIEWPORT, &mut view);
-        let (w, h) = (view[2].max(1), view[3].max(1));
-        if self.screen_copy.is_some_and(|(_, size)| size != (w, h)) {
-            gl.delete_texture(self.screen_copy.take().unwrap().0);
-        }
-        let tex = match self.screen_copy.map(|(t, _)| t) {
-            Some(t) => t,
-            None => {
-                let Ok(t) = gl.create_texture() else { return };
-                gl.bind_texture(glow::TEXTURE_2D, Some(t));
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA as i32, w, h, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-                self.screen_copy = Some((t, (w, h)));
-                t
-            }
-        };
-        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
-        // (dx, dy, alpha): each copy laid over what is there by its share, so the blur's
-        // five are an even average and the double's one a half-and-half ghost.
-        let mut layers: Vec<(f32, f32, f32)> = Vec::new();
-        if fx.blur > 0.05 {
-            let d = fx.blur.min(7.0) * 544.0 / 270.0;
-            for (k, (x, y)) in [(d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d)].into_iter().enumerate() {
-                layers.push((x, y, 1.0 / (k as f32 + 2.0)));
+    /// The means for it, made at the first use; None when they could not be.
+    /// Makes ready what [`Self::screen_effect`] was given, before the frame's world is drawn
+    /// ([`crate::glass::Glass::before`]).
+    pub fn screen_before(&mut self, r: &mut Renderer) {
+        r.behind = None;
+        if let Some(fx) = self.screen_fx {
+            let covered = std::mem::take(&mut self.covered);
+            if let Some(glass) = self.glass(r) {
+                glass.before(r, &fx, &covered);
             }
         }
-        if fx.double > 0.002 {
-            let swing = 0.6 + 0.4 * (fx.time * std::f32::consts::TAU / 4.0).sin();
-            layers.push((fx.double.min(1.0) * 960.0 * swing * 0.5, 0.0, 0.5));
-        }
-        let mut verts: Vec<f32> = Vec::with_capacity(layers.len() * 36);
-        for (dx, dy, a) in layers {
-            let c = f32::from_bits(u32::from_le_bytes([255, 255, 255, (a * 255.0).round() as u8]));
-            let (x0, y0, x1, y1) = (dx, dy, 960.0 + dx, 544.0 + dy);
-            // The copy is bottom-up: the screen's top row is v 1.
-            for (x, y, u, v) in [(x0, y0, 0.0, 1.0), (x1, y0, 1.0, 1.0), (x1, y1, 1.0, 0.0), (x0, y0, 0.0, 1.0), (x1, y1, 1.0, 0.0), (x0, y1, 0.0, 0.0)] {
-                verts.extend_from_slice(&[x, y, 0.0, u, v, c]);
-            }
-        }
-        let bytes: &[u8] = std::slice::from_raw_parts(verts.as_ptr() as *const u8, verts.len() * 4);
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
-        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
-        gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 24, 12);
-        gl.vertex_attrib_pointer_f32(3, 4, glow::UNSIGNED_BYTE, true, 24, 20);
-        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-        // One quad at a time: each blends over the last.
-        for k in 0..(verts.len() / 36) {
-            gl.draw_arrays(glow::TRIANGLES, (k * 6) as i32, 6);
-            r.stats.draws += 1;
-        }
+    }
+
+    fn glass(&mut self, r: &Renderer) -> Option<&mut crate::glass::Glass> {
+        self.glass.get_or_insert_with(|| crate::glass::Glass::new(r)).as_mut().ok()
+    }
+
+    /// Why the screen effects could not be made ready, told once.
+    pub fn screen_trouble(&mut self) -> Option<String> {
+        self.glass.as_mut().and_then(|g| g.as_mut().err()).filter(|e| !e.is_empty()).map(std::mem::take)
     }
 
     /// Loads fonts 1-3, 6 and 7 and the strings from `dir/ui`; None when there is no `ui` folder.
@@ -281,7 +223,7 @@ impl Ui {
                 }
             }
         };
-        Some(Ok(Ui { fonts: HashMap::new(), strings: HashMap::new(), program: built.0, tex_loc: built.1, half_loc: built.3, vbo: built.2, batches: Vec::new(), spare: Vec::new(), all: Vec::new(), tint: None, opacity: 1.0, screen_fx: None, screen_copy: None, buttons: Default::default(), button_shape: Default::default(), button_size: 1.0, cjk: None }))
+        Some(Ok(Ui { fonts: HashMap::new(), strings: HashMap::new(), program: built.0, tex_loc: built.1, half_loc: built.3, vbo: built.2, batches: Vec::new(), spare: Vec::new(), all: Vec::new(), tint: None, opacity: 1.0, screen_fx: None, covered: Default::default(), glass: Some(crate::glass::Glass::new(r)), buttons: Default::default(), button_shape: Default::default(), button_size: 1.0, cjk: None }))
     }
 
     /// The fonts, strings, buttons' pictures and Chinese characters of `dir`.
@@ -702,6 +644,11 @@ impl Ui {
         if self.batches.is_empty() && fx.is_none() {
             return;
         }
+        if let Some(fx) = fx {
+            if let Some(glass) = self.glass(r) {
+                glass.draw(r, fx);
+            }
+        }
         let gl = &r.gl;
         unsafe {
             gl.use_program(Some(self.program));
@@ -718,13 +665,20 @@ impl Ui {
             gl.disable_vertex_attrib_array(1);
             gl.enable_vertex_attrib_array(2);
             gl.enable_vertex_attrib_array(3);
-            if let Some(fx) = fx {
-                self.draw_screen_fx(r, fx);
-            }
-            let gl = &r.gl;
             self.all.clear();
+            if fx.is_some() {
+                self.covered.clear();
+            }
             for b in &self.batches {
                 self.all.extend_from_slice(&b.verts);
+                if fx.is_some() {
+                    // Two triangles a piece, their corners' least and most.
+                    for v in b.verts.chunks_exact(36) {
+                        let of = |k: usize| v.iter().skip(k).step_by(6).fold((f32::MAX, f32::MIN), |(a, b), &p| (a.min(p), b.max(p)));
+                        let ((x0, x1), (y0, y1)) = (of(0), of(1));
+                        self.covered.add(x0, y0, x1, y1);
+                    }
+                }
             }
             if !self.all.is_empty() {
                 let bytes: &[u8] = std::slice::from_raw_parts(self.all.as_ptr() as *const u8, self.all.len() * 4);

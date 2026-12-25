@@ -124,7 +124,62 @@ impl Loaded {
 /// The loading picture waits this long at most for a place, and for its people and things
 /// after it, seconds.
 const PLACE_WAIT: f32 = 45.0;
+/// The log says what a place waits for every so many seconds.
+const LOAD_SLOW: f32 = 6.0;
 const PEOPLE_WAIT: f32 = 6.0;
+/// While they still come in it waits on, until none has for so long, and this long at most.
+const PEOPLE_STALL: f32 = 2.5;
+const PEOPLE_MOST: f32 = 20.0;
+
+/// How many of a place's people and things are still to come, as the loading picture has seen it.
+#[derive(Clone, Copy, Debug, Default)]
+struct PeopleLeft {
+    least: Option<usize>,
+    /// When the least was first seen, seconds after the place itself was in.
+    at: f32,
+}
+
+impl PeopleLeft {
+    /// `left` still to come `t` seconds after the place was in (None: nothing drawn yet).
+    /// Whether the picture has waited long enough for them.
+    fn waited(&mut self, left: Option<usize>, t: f32) -> bool {
+        if let Some(n) = left {
+            if self.least.is_none_or(|l| n < l) {
+                *self = PeopleLeft { least: Some(n), at: t };
+            }
+        }
+        t > PEOPLE_MOST || t > PEOPLE_WAIT && t - self.at > PEOPLE_STALL
+    }
+}
+
+/// Somebody a blast caught ([`World::blast_catch`]).
+struct Caught {
+    i: usize,
+    form: u32,
+    by: u32,
+    weapon: u32,
+    at: Vec3,
+    push: Vec3,
+    damage: f32,
+    distance: f32,
+    force: f32,
+}
+
+/// Of those a blast caught, hurt in one frame at most.
+const CAUGHT_A_FRAME: usize = 3;
+
+/// Loose objects a blast sets in motion in one frame at most.
+const THROWN_A_FRAME: usize = 4;
+
+/// Pieces of the blown up in motion at once.
+const MAX_GORE_MOVING: usize = 14;
+
+/// The glow of what is bright: the original's bloom by eye, its picture held to 0-1 here
+/// [design].
+const GLOW: f32 = 0.3;
+
+/// Impacts farther off show no particles [design: a puff is two or three pixels there].
+const IMPACT_FAR: f32 = 3500.0;
 
 fn spawn_job(job: Box<dyn FnOnce() + Send>) {
     crate::jobs::spawn(job);
@@ -236,6 +291,10 @@ pub struct World {
     /// The seconds of the people's step this frame took on the main thread or had taken
     /// for it, while nothing stops them: what the next step may be begun with.
     people_dt: Option<f32>,
+    /// How long the last frame waited for the screen, and the people's step took (µs): which
+    /// of the two places a step has in a frame ([`Self::rules_step_ahead`]).
+    present_us: u64,
+    people_us: u64,
     /// The people's step of this frame was done while the last one waited for the screen:
     /// its lines for the log.
     people_ahead: Option<Vec<String>>,
@@ -308,6 +367,10 @@ pub struct World {
     blast_fx: crate::blastfx::BlastFx,
     placed_fx: crate::blastfx::PlacedFx,
     rag_blast: HashMap<usize, Vec3>,
+    /// Those a blast caught, still to be hurt by it ([`World::blast_catch`]).
+    blast_caught: std::collections::VecDeque<Caught>,
+    /// Loose objects a blast throws, still to be set in motion: which, its way and its turning.
+    loose_thrown: std::collections::VecDeque<(usize, u32, Vec3, Vec3)>,
     /// Impacts to place: an actor struck (where), or a line that missed (from, along).
     /// Impacts to place: where, and for a shot that struck nobody its way and how far it goes.
     impact_queue: Vec<(Vec3, crate::gamegore::Struck)>,
@@ -334,6 +397,8 @@ pub struct World {
     blood_clears: u32,
     imod_grade: Option<[f32; 12]>,
     imod_fade: [f32; 4],
+    /// How strong what is bright glows ([`nvv_render::glass`]).
+    glow: f32,
     imods_seen: Vec<u32>,
     /// Real seconds since the player died (none while alive), and the death camera's
     /// numbers taken then ([`crate::gameterm::DeathShot`]).
@@ -431,6 +496,8 @@ pub struct World {
     gore_serial: u32,
     gore_next: u32,
     gore_check: f32,
+    /// Bodies here still to be cut as the game has them: the loading picture waits for them too.
+    gore_waits: bool,
     /// Bodies' cut files read on a worker, and the cuts waiting for them (`crate::gamegore::CutReads`).
     gore_reads: crate::gamegore::CutReads,
     gore_waiting: Vec<crate::gamegore::CutWait>,
@@ -440,6 +507,8 @@ pub struct World {
     gore_kept: HashMap<usize, Option<crate::gamegore::CutFileSet>>,
     /// NPCs' weapon files read ahead on a worker (`crate::gamecombat::WeaponAhead`).
     weapon_ahead: crate::gamecombat::WeaponAhead,
+    /// The clips of weapons' blows being read on a worker, by weapon ([`World::blow_clips_ahead`]).
+    blow_clips: HashMap<u32, std::sync::mpsc::Receiver<Vec<(nvv_render::actors::FileJob, nvv_render::actors::FileRead)>>>,
     /// A vendor's repair service while the player is at it (`crate::gamerepair`).
     repair_svc: Option<crate::gamerepair::RepairService>,
     /// The idles the game asks actors to play and the talking gestures (`gameidles`).
@@ -807,8 +876,11 @@ pub struct World {
     /// The game's loading screens, and a fast travel's loading under way (since when).
     loading_art: LoadingArt,
     travel_loading: Option<std::time::Instant>,
+    /// How many times [`LOAD_SLOW`] the travel now took when the log was last told.
+    load_told: u32,
     /// Since when the place behind the loading picture is in, its people still coming.
     shown_after: Option<std::time::Instant>,
+    people_left: PeopleLeft,
     loading_was: bool,
     /// Down the sights: 0 at the hip, 1 aiming (held L, eased).
     aim: f32,
@@ -1313,6 +1385,7 @@ impl World {
     /// The last frame's handing to the display (`vglSwapBuffers`: waits there when the GPU is
     /// behind) and the pacer's wait before this one, on the stats line.
     pub fn note_present(&mut self, present_us: u64, waited_us: u64) {
+        self.present_us = present_us + waited_us;
         self.frame_parts.clear();
         self.last_note_us = crate::now_us();
         self.worst_gap = ("", 0.0);
@@ -1994,6 +2067,8 @@ pub fn load() -> Option<World> {
             g.map(Box::new)
         },
         people_dt: None,
+        present_us: 0,
+        people_us: 0,
         people_ahead: None,
         ai_index: std::collections::HashMap::new(),
         corpse_poses: read_corpse_poses(),
@@ -2030,6 +2105,8 @@ pub fn load() -> Option<World> {
         blast_fx,
         placed_fx,
         rag_blast: HashMap::new(),
+        blast_caught: Default::default(),
+        loose_thrown: Default::default(),
         impact_queue: Vec::new(),
         sound_speed: None,
         npc_misses: Vec::new(),
@@ -2047,6 +2124,7 @@ pub fn load() -> Option<World> {
         blood_clears: 0,
         imod_grade: None,
         imod_fade: [0.0; 4],
+        glow: GLOW,
         imods_seen: Vec::new(),
         death_clock: None,
         death_shot: Default::default(),
@@ -2103,18 +2181,20 @@ pub fn load() -> Option<World> {
         gore_events: Vec::new(),
         gore_groups: HashMap::new(),
         gore_cut: std::collections::HashSet::new(),
-        gore_phys: nvv_ragdoll::lent::Lent::new(nvv_ragdoll::loose::LooseWorld::with_max(14)),
+        gore_phys: nvv_ragdoll::lent::Lent::new(nvv_ragdoll::loose::LooseWorld::with_max(MAX_GORE_MOVING)),
         gore_due: None,
         gore_ground: None,
         gore_bits: Vec::new(),
         gore_serial: 0,
         gore_next: 0xFD00_0000,
         gore_check: 0.0,
+        gore_waits: false,
         gore_reads: crate::gamegore::CutReads::default(),
         gore_waiting: Vec::new(),
         gore_plans: Default::default(),
         gore_kept: HashMap::new(),
         weapon_ahead: crate::gamecombat::WeaponAhead::default(),
+        blow_clips: HashMap::new(),
         repair_svc: None,
         objects: {
             let o = objects_ahead.take();
@@ -2362,7 +2442,9 @@ pub fn load() -> Option<World> {
         ground_marks: [None, None],
         loading_art: LoadingArt::default(),
         travel_loading: None,
+        load_told: 0,
         shown_after: None,
+        people_left: PeopleLeft::default(),
         loading_was: false,
         aim: 0.0,
         cine: false,
@@ -3031,6 +3113,12 @@ impl World {
         }
         let paused = paused || restoring_sim;
         self.in_menu = paused || crate::ime::dialog_up();
+        // While a place loads its world stands still, as the original's loading screen holds it:
+        // the player was shot under the picture and called out to before anybody was to be seen
+        // (Vikki and Vance, the Vita, 2026-12-25). The new game's own wait goes on: the opening
+        // has to run for it to end.
+        let place_loading = self.travel_loading.is_some() || self.inside.as_ref().is_some_and(|i| !i.3);
+        let paused = paused || place_loading;
         // R held in a menu (the Pip-Boy's next tab, a page turn) does not fire: the trigger
         // counts again once it has been let go with no menu up.
         if paused || pressed_in & SCE_CTRL_RTRIGGER != 0 && pressed & SCE_CTRL_RTRIGGER == 0 {
@@ -3449,7 +3537,7 @@ impl World {
         // A conversation NVForever started itself (an NPC walking up to the player to talk,
         // a Dialogue package): the box comes up as for the player's own (2026-11-28: Sunny
         // Smiles's greeting was left running unseen, holding NVForever's game).
-        if self.live.is_none() && self.talk.is_none() {
+        if self.live.is_none() && self.talk.is_none() && !place_loading {
             if let Some((r, nv_name)) = self.game.talk_actor() {
                 let i = self.ai_index.get(&r).copied();
                 let name = i.and_then(|i| Some(self.actors.as_ref()?.borrow().placed[i].name.clone())).filter(|n| !n.is_empty()).unwrap_or(nv_name);
@@ -3794,6 +3882,8 @@ impl World {
         self.talk_voice(dt);
         slow_step("voice", t);
         if self.walking {
+            // Under a loading picture the body still comes to rest on the floor.
+            let dt = if place_loading { real_dt } else { dt };
             // Seated, or lying in Doc Mitchell's bed in the opening: held there, the view at
             // the posture's height.
             let posture = self.posture(dt);
@@ -3940,7 +4030,7 @@ impl World {
                 surface = water.and_then(|w| w.surface_at(self.body.pos));
                 self.loose_push(&solids, want, dt);
                 self.ragdoll_push(want);
-                self.actor_push();
+                self.actor_push(&walls);
                 walk_mark!(3);
             } else {
                 self.body.vel = Vec3::ZERO;
@@ -4501,9 +4591,18 @@ impl World {
                 }
             }
             self.imod_grade = (!e.is_none()).then(|| e.affine());
+            let bright = if matches!(self.here(), Place::Interior(_)) { 0.4 } else { self.ambient_level as f32 / 100.0 };
             if let Some(ui) = self.ui.as_mut() {
-                ui.screen_effect(nvv_render::ui::ScreenFx { blur: e.blur, double: e.double, time: self.played });
+                let [strength, start, grows] = e.radial;
+                ui.screen_effect(nvv_render::ui::ScreenFx { blur: e.blur, double: e.double, time: self.played, radial: [strength, start, grows, 0.5, 0.5], glow: if self.in_menu { 0.0 } else { self.glow },
+                    over: nvv_render::ui::ScreenFx::over_under(bright) });
+                ui.screen_before(&mut self.renderer);
+                if let Some(e) = ui.screen_trouble() {
+                    crate::warn!("Screen effects: {e}");
+                }
             }
+            // (The copy just made is of the last frame, and went by that one's view.)
+            self.renderer.seen_from = viewproj;
             // The films the scripts ask for (PlayBink): of the masters' four only the intro
             // is shipped (NVForever bink-films.md); shown from New it is not shown twice.
             for f in self.game.take_films() {
@@ -4604,12 +4703,16 @@ impl World {
             let t_update_end = crate::now_us();
             // The room is shown with its people and things in it.
             if !*logged && w.settled(self.eye) {
-                self.shown_after.get_or_insert_with(std::time::Instant::now);
+                if self.shown_after.is_none() {
+                    self.shown_after = Some(std::time::Instant::now());
+                    self.people_left = PeopleLeft::default();
+                }
             }
-            let people = self.actors.as_ref().is_none_or(|a| a.borrow().all_in(Place::Interior(*cell)));
-            if !*logged && self.shown_after.is_some_and(|t| people || t.elapsed().as_secs_f32() > PEOPLE_WAIT) {
+            let people = !self.gore_waits && self.actors.as_ref().is_none_or(|a| a.borrow().all_in(Place::Interior(*cell)));
+            let left = self.actors.as_ref().and_then(|a| a.borrow().still_out(Place::Interior(*cell)));
+            if !*logged && self.shown_after.is_some_and(|t| people || self.people_left.waited(left, t.elapsed().as_secs_f32())) {
                 *logged = true;
-                crate::info!("Loading: the people and things here {} {:.0} ms after the place", if people { "in" } else { "not all in" }, self.shown_after.take().map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0));
+                crate::info!("Loading: the people and things here {} {:.0} ms after the place", if people { "in".to_string() } else { format!("not all in ({left:?} out)") }, self.shown_after.take().map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0));
                 let s = &w.stats;
                 let name = self.interiors.as_ref().and_then(|d| d.interior(*cell)).map_or(String::new(), |i| i.name.clone());
                 crate::info!(
@@ -4683,7 +4786,8 @@ impl World {
                 let t_fx = crate::now_us();
                 self.note_span("in.body.player", t_body, t_fx);
                 self.placed_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, cam, &al);
-                self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
+                let puffs = self.impact_puffs();
+                self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, cam, &al, &puffs);
                 let t_gun = crate::now_us();
                 self.note_span("in.body.fx", t_fx, t_gun);
                 self.draw_gun(dir, &al, hand_pose);
@@ -4731,6 +4835,7 @@ impl World {
             self.record(name, us as f32 / 1000.0);
         }
         let reach = self.quality.reach();
+        self.renderer.people_pixels = reach.people;
         self.scene_detail = approach_detail(self.scene_detail, [reach.small, reach.pixels], real_dt);
         // Keep world geometry from jumping to scope-level detail in close-ups.
         self.renderer.lod_pixels = self.dev_lod_px.unwrap_or(self.scene_detail[1] * (1.0 + self.talk_cam * 0.45));
@@ -4806,7 +4911,8 @@ impl World {
         }
         self.note_span("body.player", t_body, t_fx);
         self.placed_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, cam, &light);
-        self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0);
+        let puffs = self.impact_puffs();
+        self.blast_fx.draw(&mut self.renderer, &viewproj, self.proj.y_axis.y * 272.0, cam, &light, &puffs);
         let t_gun = crate::now_us();
         self.note_span("body.fx", t_fx, t_gun);
         self.draw_gun(dir, &light, hand_pose);
@@ -7069,10 +7175,25 @@ impl World {
                     }
                     // Its weapon's file read ahead on a worker while it is near, so a fight it
                     // takes up finds it in memory (`crate::gamecombat::WeaponAhead`).
-                    if let Some((w, _)) = g.held_weapon(id) {
-                        if !self.npc_weapons.contains_key(&w.0) {
-                            let dir = std::path::PathBuf::from(config::cooked_dir());
-                            self.weapon_ahead.ask(w.0, false, |j| crate::jobs::spawn(j), move |w| nvv_game::weapon::WeaponDef::load_id(&dir, w));
+                    // What it would throw too, and then the clips of its blows and throws, whose
+                    // length a fight asks for (`register_npc_weapon`): four guards took theirs
+                    // up at once and the frame read the clips, 91 ms (2026-12-25).
+                    let gear = match crate::gamecombat::data() {
+                        Some(cd) => crate::gamecombat::gear_of(g, cd, id, true),
+                        None => (g.held_weapon(id).map(|w| w.0 .0), None),
+                    };
+                    for w in [gear.0.or_else(|| g.held_weapon(id).map(|w| w.0 .0)), gear.1].into_iter().flatten() {
+                        match self.npc_weapons.get(&w) {
+                            None => {
+                                let dir = std::path::PathBuf::from(config::cooked_dir());
+                                self.weapon_ahead.ask(w, false, |j| crate::jobs::spawn(j), move |w| nvv_game::weapon::WeaponDef::load_id(&dir, w));
+                            }
+                            Some(Some(def)) if (def.melee.is_some() || def.thrown) && !self.combat.arms.guns.contains_key(&w) => {
+                                for clip in ["tp_attack", "tp_attackpower"].iter().filter_map(|k| def.clips.get(*k)) {
+                                    a.read_clip_ahead(clip, &|j| crate::jobs::spawn(j));
+                                }
+                            }
+                            Some(_) => {}
                         }
                     }
                     // And those built into it: a Securitron's were read on the frame a fight
@@ -7547,7 +7668,12 @@ impl World {
             }
             // Asked off before it got there: it just goes.
             if using.is_none() && self.npc_seats.get(&i).is_some_and(|n| n.phase == SeatPhase::Approach) {
-                self.npc_seats.remove(&i);
+                // From where it was drawn walking (the AI kept it where it began: it leapt back).
+                if let Some(n) = self.npc_seats.remove(&i) {
+                    let at = Vec3::new(n.walk.x, n.walk.y, feet[2]);
+                    gai.release_at(r, at.to_array(), heading);
+                    a.states[i].pos = at;
+                }
                 g.set_furniture_use(fnv_sim::FormId(r), None);
                 a.states[i].clip = nvv_render::actors::Clip::Idle;
             }
@@ -11070,7 +11196,8 @@ impl World {
     /// model's size: 21 for a person) the player is put back along the floor. Before, the
     /// player walked through people, and a script's MoveTo onto one left the view in its head
     /// (2026-12-15).
-    fn actor_push(&mut self) {
+    /// `walls`: what else than the collision stands in the way.
+    fn actor_push(&mut self, walls: &[[Vec3; 3]]) {
         self.sync_actors_here();
         let Some(actors) = self.actors.as_ref() else { return };
         let Some((_, _, list)) = self.actors_here.as_ref() else { return };
@@ -11113,7 +11240,11 @@ impl World {
                 pos += (away * over.max(0.0)).extend(0.0);
             }
         }
-        self.body.pos = pos;
+        drop(a);
+        let by = (pos - self.body.pos).truncate();
+        if by.length_squared() > 1e-6 {
+            self.body.shove(&mut self.collision, walls, by);
+        }
     }
 
     fn ragdoll_push(&mut self, want: glam::Vec2) {
@@ -12381,7 +12512,7 @@ impl World {
             } else if exposure < 1.0 {
                 if let Some((at, material)) = self.vats_cover_hit(point) {
                     let back = (self.eye - at).normalize_or_zero() * 2.0;
-                    self.add_impact(material, at + back);
+                    self.add_impact(None, material, at + back, -back * 0.5, None);
                     self.mark(nvv_game::marks::By::Weapon(self.gun.def.id), at, -back * 0.5);
                     crate::info!("V.A.T.S.: shot struck cover");
                 }
@@ -12747,6 +12878,16 @@ impl World {
     }
 
     #[cfg(feature = "devscript")]
+    pub fn dev_glow(&mut self, glow: f32) {
+        self.glow = glow;
+    }
+
+    #[cfg(feature = "devscript")]
+    pub fn dev_imod(&mut self, id: u32) {
+        self.game.apply_imod(id);
+    }
+
+    #[cfg(feature = "devscript")]
     pub fn dev_trace_fp(&mut self, secs: f32) {
         self.trace_fp = self.seconds + secs;
     }
@@ -12873,6 +13014,43 @@ impl World {
             let r = g.run_source(source, ctx);
             crate::info!("Script: {source}: {r:?}");
         }
+    }
+
+    /// The nearest `n` who live here, within `far`, start to fight the player (devscript `foes`).
+    #[cfg(feature = "devscript")]
+    pub fn dev_foes(&mut self, n: usize, far: f32, front: f32) {
+        let (here, feet) = (self.here(), self.body.pos);
+        let Some(a) = self.actors.as_ref() else { return };
+        let mut near: Vec<(f32, u32)> = {
+            let a = a.borrow();
+            (0..a.placed.len())
+                .filter(|&i| a.placed[i].place == here && !a.states[i].dead && !a.hidden.contains(&i))
+                .map(|i| (a.states[i].pos.distance(feet), a.placed[i].form_id))
+                .filter(|f| f.0 < far)
+                .collect()
+        };
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let all = near.len();
+        near.truncate(n);
+        let mut started = 0;
+        if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
+            for &(_, r) in &near {
+                let ctx = || fnv_game::game::RunCtx { self_ref: Some(fnv_sim::FormId(r)), action_ref: None, quest: None };
+                // Before the player, `front` units away: rows of eight, 50 degrees across, so that
+                // the number asked for is the number seen.
+                if front > 0.0 {
+                    let (row, k) = (started / 8, started % 8);
+                    let a = self.yaw + (k as f32 - 3.5) / 7.0 * 50f32.to_radians();
+                    let d = front + row as f32 * 160.0;
+                    let at = feet + Vec3::new(a.cos() * d, a.sin() * d, 20.0);
+                    for l in [format!("SetPos X {:.0}", at.x), format!("SetPos Y {:.0}", at.y), format!("SetPos Z {:.0}", at.z)] {
+                        let _ = g.run_source(&l, ctx());
+                    }
+                }
+                started += usize::from(g.run_source("StartCombat player", ctx()).is_ok());
+            }
+        }
+        crate::info!("Script: foes: {started} of {all} within {far:.0} fight the player, the farthest {:.0} away", near.last().map_or(0.0, |f| f.0));
     }
 
     /// Test map (devscript `testmap`): the player into the masters' combat test room
@@ -14129,9 +14307,25 @@ impl World {
         }
         if let Some(aside) = self.rules_aside.as_ref() {
             let settle = self.settle_due.take();
-            match self.game.lend(aside, crate::rulesaside::Step::Rules(dt, settle)) {
-                Ok(lent) => self.rules_lent = Some(lent),
-                Err(crate::rulesaside::Step::Rules(_, settle)) => self.settle_due = settle,
+            // The people's step with it, when the wait for the screen has no room for it.
+            let people = match self.people_dt {
+                Some(dt) if self.present_us < self.people_us + 1000 => self.gai.take().map(|p| (p, dt)),
+                _ => None,
+            };
+            let with_people = people.is_some();
+            match self.game.lend(aside, crate::rulesaside::Step::Rules(dt, settle, people)) {
+                Ok(lent) => {
+                    self.rules_lent = Some(lent);
+                    if with_people {
+                        self.people_dt = None;
+                    }
+                }
+                Err(crate::rulesaside::Step::Rules(_, settle, people)) => {
+                    self.settle_due = settle;
+                    if let Some((people, _)) = people {
+                        self.gai = Some(people);
+                    }
+                }
                 Err(_) => {}
             }
         }
@@ -14192,16 +14386,26 @@ impl World {
         let Some(lent) = self.rules_lent.take() else { return };
         let Some(aside) = self.rules_aside.as_ref() else { return };
         let t = crate::now_us();
-        let (people, _, us) = self.game.take_back(aside, lent);
-        if let Some((people, lines)) = people {
-            self.gai = Some(people);
-            self.people_ahead = Some(lines);
-        }
-        self.record("npc.aside", us as f32 / 1000.0);
+        let back = self.game.take_back(aside, lent);
+        let us = back.us;
+        self.take_people(back);
+        #[cfg(feature = "devscript")]
+        self.record("npc.ran", crate::rulesaside::RAN_US.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
         if let Some(way) = fnv_nav::path::probe::take_slow() {
             crate::info!("Slow way: {way}");
         }
         self.record("npc.wait", crate::now_us().saturating_sub(t) as f32 / 1000.0);
+    }
+
+    /// The people lent with the game, and how long their step took.
+    fn take_people(&mut self, back: crate::rulesaside::Back) {
+        let Some((people, lines)) = back.people else { return };
+        self.gai = Some(people);
+        if lines.is_some() {
+            self.people_ahead = lines;
+            self.people_us = back.people_us;
+            self.record("npc.aside", back.people_us as f32 / 1000.0);
+        }
     }
 
     /// The game back from its thread, once its step is done.
@@ -14209,12 +14413,18 @@ impl World {
         let Some(lent) = self.rules_lent.take() else { return };
         let Some(aside) = self.rules_aside.as_ref() else { return };
         let t = crate::now_us();
-        let (_, settled, us) = self.game.take_back(aside, lent);
-        if settled.is_some() {
-            self.settled = settled;
+        let mut back = self.game.take_back(aside, lent);
+        match back.settled.take() {
+            Some(settled) if settled.done => self.settled = Some(settled),
+            // The rest of it goes with the next step.
+            Some(left) => self.settle_due = Some(left),
+            None => {}
         }
         self.rules_ahead = true;
-        self.record("rules.aside", us as f32 / 1000.0);
+        self.record("rules.aside", back.us.saturating_sub(back.people_us) as f32 / 1000.0);
+        self.take_people(back);
+        #[cfg(feature = "devscript")]
+        self.record("rules.ran", crate::rulesaside::RAN_US.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
         self.note("rules.wait", t);
     }
 
@@ -15041,6 +15251,7 @@ impl World {
             }
             self.wind_seen.clear();
             self.loose_place = Some(place);
+            self.loose_thrown.clear();
             self.loose_check = 0.0;
             self.item = None;
             self.loose_refresh(place, true);
@@ -15110,6 +15321,14 @@ impl World {
         for (at, reach, force) in std::mem::take(&mut self.loose_blasts) {
             self.loose_blast(at, reach, force);
             self.corpse_blast(at, reach, force);
+        }
+        // Some a frame: ten at once were 5 ms on the Vita, in a frame late already (2026-12-25).
+        for _ in 0..THROWN_A_FRAME.min(self.loose_thrown.len()) {
+            let Some((k, id, vel, turn)) = self.loose_thrown.pop_front() else { break };
+            if self.loose.objs.get(k).is_some_and(|o| o.form_id == id && !o.taken && !o.disabled) && self.loose_wake(k) {
+                self.loose_phys.shove(id, vel);
+                self.loose_phys.spin(id, turn);
+            }
         }
         let t_push = crate::now_us();
         self.people_push(dt);
@@ -15416,7 +15635,7 @@ impl World {
         // None in the actor impact queue always means flesh.
         // What it is made of, as for the walls ([`Self::surface_material`]).
         let made_of = self.loose.material(k).map(|m| fnv_combat::fx::impact_material(Some(m))).filter(|m| *m != "organic");
-        self.add_impact(made_of.unwrap_or(if self.loose.wind.bodies.contains_key(&o.base) { "dirt" } else { "stone" }), at);
+        self.add_impact(None, made_of.unwrap_or(if self.loose.wind.bodies.contains_key(&o.base) { "dirt" } else { "stone" }), at, d, Some(-d));
         // Knocked along the shot, harder the lighter it is; a fixed one stays.
         if o.fixed || o.taken || self.holding.as_ref().is_some_and(|h| h.k == k) {
             return;
@@ -15450,16 +15669,12 @@ impl World {
         let all = hit.len();
         hit.truncate(nvv_ragdoll::loose::MAX_MOVING);
         for &(d, k) in &hit {
-            if !self.loose_wake(k) {
-                continue;
-            }
             let o = &self.loose.objs[k];
             let away = (self.loose.hit_sphere(k).0 - at).normalize_or(Vec3::Z);
             let near = 1.0 - (d / reach.max(1.0)).clamp(0.0, 0.8);
             let speed = (300.0 + force * 0.5).min(900.0) * near * (20.0 / o.mass.max(1.0)).min(1.0);
             let (id, turn) = (o.form_id, Vec3::new(-away.y, away.x, 0.3) * speed * 0.02);
-            self.loose_phys.shove(id, Vec3::new(away.x, away.y, 0.0) * speed + Vec3::Z * speed * 0.6);
-            self.loose_phys.spin(id, turn);
+            self.loose_thrown.push_back((k, id, Vec3::new(away.x, away.y, 0.0) * speed + Vec3::Z * speed * 0.6, turn));
         }
         if all > 0 {
             crate::info!("The blast throws {} of {all} loose objects", hit.len());
@@ -15675,25 +15890,44 @@ impl World {
         }
     }
 
-    /// An impact of the weapon's on material `mat` at `at` (its texture read on first use).
-    fn add_impact(&mut self, mat: &str, at: Vec3) {
-        self.add_impact_of(None, mat, at);
-    }
-
-    /// As [`Self::add_impact`], of an actor's `weapon` (the player's own: None). A picture
-    /// not in yet is asked for and this puff goes without: a read here holds the frame.
-    fn add_impact_of(&mut self, weapon: Option<u32>, mat: &str, at: Vec3) {
-        let def = match weapon {
-            Some(w) => match self.npc_weapons.get(&w).and_then(|d| d.as_ref()) {
-                Some(d) => d,
-                None => return,
-            },
-            None => &self.gun.def,
+    /// What a shot of `weapon` (None: the one in the player's hands) going along `dir` does on
+    /// material `mat` at `at`: its sound and the particles of its impact data
+    /// (Projectile::SpawnCollisionEffects @fnv 0x009c20e0; on flesh Actor::CreateBlood,
+    /// fallout/ai/actor.cpp). `normal`: the surface's, else looked for when the effect goes by
+    /// it. A weapon whose effect was not cooked shows the impact's one picture instead; one not
+    /// in yet is asked for and this puff goes without: a read here holds the frame.
+    fn add_impact(&mut self, weapon: Option<u32>, mat: &str, at: Vec3, dir: Vec3, normal: Option<Vec3>) {
+        let own = weapon.is_none_or(|w| w == self.gun.def.id);
+        let id = weapon.unwrap_or(self.gun.def.id);
+        // Its particles: none far off or behind the view (the original's own test).
+        let flesh = mat.starts_with("organic");
+        let seen = {
+            let c = self.last_viewproj * at.extend(1.0);
+            c.w > -64.0 && c.x.abs() < c.w.abs() + 64.0 && c.y.abs() < c.w.abs() + 64.0 && self.eye.distance(at) < IMPACT_FAR
         };
-        let (heard, shown) = (def.impact_sounds.get(mat).cloned(), def.impacts.get(mat).cloned());
+        let burst = self.blast_fx.impact_of(id, mat);
+        if let Some(burst) = burst.filter(|_| seen) {
+            let (from, axis) = if flesh {
+                // Back toward the shooter, scattered; from the skin, not the bone struck.
+                let scatter = Vec3::new(self.roll(), self.roll(), self.roll()) * 1.6 - Vec3::splat(0.8);
+                (at - dir * 10.0, -(scatter + dir * 2.0))
+            } else if mat == "water" {
+                (at, Vec3::Z)
+            } else {
+                let normal = normal.or_else(|| (burst.way != 1).then(|| self.surface_hit(at - dir * 8.0, dir, 40.0)).flatten().map(|h| h.1)).unwrap_or(-dir);
+                (at, Vec3::from(burst.axis(dir.to_array(), normal.to_array())))
+            };
+            self.blast_fx.strike(burst, from, axis);
+        }
+        let known = if own { None } else { self.npc_weapons.get(&id).and_then(|d| d.as_ref()) };
+        if !own && known.is_none() {
+            return;
+        }
+        let def = known.unwrap_or(&self.gun.def);
+        let (heard, shown) = (def.impact_sounds.get(mat).cloned(), def.impacts.get(mat).cloned().filter(|_| burst.is_none() && seen));
         // Its sound (the IPCT's), once for the pellets of one shot; not on flesh, which has
         // the hit's own sound.
-        if !mat.starts_with("organic") && self.seconds - self.impact_heard > 0.05 {
+        if !flesh && self.seconds - self.impact_heard > 0.05 {
             if let Some((min, max, files)) = heard {
                 self.impact_heard = self.seconds;
                 crate::info!("Impact: {mat} at ({:.0}, {:.0}, {:.0}), its sound", at.x, at.y, at.z);
@@ -15706,7 +15940,7 @@ impl World {
             Some(t) => *t,
             // Still on its way from the card: this puff goes without its picture.
             None if self.impact_ahead.is_some() => None,
-            None if weapon.is_some() => {
+            None if !own => {
                 self.read_impacts(vec![tex.clone()]);
                 None
             }
@@ -15733,6 +15967,14 @@ impl World {
             self.impacts.remove(0);
         }
         self.impacts.push((at, id, 0.0, life.max(0.35), size, tint));
+    }
+
+    /// The impacts' own pictures in the world, facing the view, growing and fading.
+    fn impact_puffs(&self) -> Vec<nvv_render::blastfx::Sprite> {
+        self.impacts.iter().map(|&(at, texture, age, life, size, tint)| {
+            let k = age / life;
+            nvv_render::blastfx::Sprite { at, size: size * (1.0 + 0.8 * k), tall: 1.0, angle: 0.0, color: [tint[0], tint[1], tint[2], (1.0 - k).clamp(0.0, 1.0)], uv: [0.0, 0.0, 1.0, 1.0], texture, blend: [6, 7] }
+        }).collect()
     }
 
     /// The impacts' pictures `wanted`, read on a worker (`fight` gives them to the GPU).
@@ -15893,7 +16135,7 @@ impl World {
             let r = self.game.rules_hit(from, weapon, None, target, "", 1.0, 1, false, false, roll, false, 1.0);
             crate::info!("FireWeapon: {from:08X} fires {name} and strikes {target:08X}{}", r.map_or(String::new(), |r| format!(" ({:.0} damage)", r.dealt)));
             let material = self.game.flesh_of(target).material;
-            self.add_impact(material, at + Vec3::Z * 60.0);
+            self.add_impact(Some(weapon), material, at + Vec3::Z * 60.0, dir, None);
         } else if player_hit {
             let r = self.game.rules_hit(from, weapon, None, 0x14, "", 1.0, 1, false, false, roll, false, 1.0);
             crate::info!("FireWeapon: {from:08X} fires {name} and strikes the player{}", r.map_or(String::new(), |r| format!(" ({:.0} damage)", r.dealt)));
@@ -15902,7 +16144,7 @@ impl World {
             if wall < RANGE {
                 let at = origin + dir * (wall - 4.0);
                 let mat = self.surface_material(at);
-                self.add_impact(mat, at);
+                self.add_impact(Some(weapon), mat, at, dir, None);
                 self.mark(nvv_game::marks::By::Weapon(weapon), at, dir);
             }
         }
@@ -15988,11 +16230,47 @@ impl World {
     /// Whether weapon `id`'s file is in memory (or known not to be there); asked of a worker
     /// if not. With more asked for than the worker is given, it is read in place as before.
     fn weapon_file_ahead(&mut self, id: u32) -> bool {
-        if self.npc_weapons.contains_key(&id) || self.weapon_ahead.full() {
+        if self.npc_weapons.contains_key(&id) {
+            return self.blow_clips_ahead(id);
+        }
+        if self.weapon_ahead.full() {
             return true;
         }
         let dir = std::path::PathBuf::from(config::cooked_dir());
         self.weapon_ahead.ask(id, false, |j| crate::jobs::spawn(j), move |w| nvv_game::weapon::WeaponDef::load_id(&dir, w));
+        false
+    }
+
+    /// Whether the clips of `id`'s blows are in, whose lengths [`Self::register_npc_weapon`]
+    /// asks for; else has a worker read them. The fists' two held a frame for 92 ms five
+    /// seconds after a load (the Vita, 2026-12-25).
+    fn blow_clips_ahead(&mut self, id: u32) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        if self.combat.arms.guns.contains_key(&id) {
+            return true;
+        }
+        let Some(actors) = self.actors.as_ref() else { return true };
+        if let Some(rx) = self.blow_clips.get(&id) {
+            let read = match rx.try_recv() {
+                Ok(files) => files,
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => Vec::new(),
+            };
+            self.blow_clips.remove(&id);
+            actors.borrow_mut().take_files(&mut self.renderer, read);
+            return true;
+        }
+        let Some(def) = self.npc_weapons.get(&id).and_then(|d| d.as_ref()).filter(|d| d.melee.is_some() || d.thrown) else { return true };
+        let names: Vec<String> = ["tp_attack", "tp_attackpower"].iter().filter_map(|k| def.clips.get(*k).cloned()).collect();
+        let jobs = actors.borrow().file_jobs(&[], &names);
+        if jobs.is_empty() {
+            return true;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.blow_clips.insert(id, rx);
+        crate::jobs::spawn(move || {
+            let _ = tx.send(jobs.into_iter().map(|j| { let read = j.read(); (j, read) }).collect());
+        });
         false
     }
 
@@ -16298,7 +16576,7 @@ impl World {
                 self.use_hits.push(NpcHit { echo, ..one.clone() });
                 self.use_hit_told(me, Some(weapon), w, object.then_some(raw));
                 if object {
-                    self.add_impact("stone", at.aim);
+                    self.add_impact(Some(weapon), "stone", at.aim, dir, Some(-dir));
                 }
             } else if w.no_damage {
                 self.use_hits.push(NpcHit { echo, ..one.clone() });
@@ -16314,7 +16592,7 @@ impl World {
                 if wall < RANGE {
                     let p = at.eyes + dir * (wall - 4.0);
                     let mat = self.surface_material(p);
-                    self.add_impact(mat, p);
+                    self.add_impact(Some(weapon), mat, p, dir, None);
                     self.mark(nvv_game::marks::By::Weapon(weapon), p, dir);
                 }
             }
@@ -17056,6 +17334,89 @@ impl World {
         bodies
     }
 
+    /// What the blasts do to those they caught, [`CAUGHT_A_FRAME`] of them a frame from the
+    /// blast's own on, in its order: 1.8 ms each on the Vita, 14 ms of the frame a grenade went
+    /// off in among eight (2026-12-25) [design]. All that are left when the game stands still:
+    /// a save has them.
+    fn blast_catch(&mut self, dir: Vec3, dt: f32) {
+        if self.blast_caught.is_empty() {
+            return;
+        }
+        let mut pt = crate::now_us();
+        let running = self.game.running();
+        let n = if dt > 0.0 { CAUGHT_A_FRAME } else { usize::MAX };
+        for _ in 0..n.min(self.blast_caught.len()) {
+            let Some(Caught { i, form, by, weapon, at, push, damage, distance, force }) = self.blast_caught.pop_front() else { return };
+            let Some(actors) = self.actors.as_ref() else { return };
+            if actors.borrow().placed.get(i).is_none_or(|p| p.form_id != form) {
+                continue;
+            }
+            // The knockdown's roll (`Self::roll`, on its field: the actors are held).
+            let kd_roll = {
+                self.vats_rng ^= self.vats_rng << 13;
+                self.vats_rng ^= self.vats_rng >> 17;
+                self.vats_rng ^= self.vats_rng << 5;
+                (self.vats_rng % 1_000_000) as f32 / 1_000_000.0
+            };
+            let v = if running { self.game.rules_blast(by, weapon, form, damage, 1.0, kd_roll) } else { None };
+            if let Some(ref hr) = v {
+                if hr.dt > 0.5 && by == 0x14 {
+                    self.last_enemy_dt = Some((i, hr.grazed, SHIELD_TIME));
+                }
+            }
+            let mut a = actors.borrow_mut();
+            let name = a.placed[i].name.clone();
+            let s = &mut a.states[i];
+            let was_dead = s.dead;
+            match &v {
+                Some(v) => {
+                    s.max_health = v.max.max(1.0);
+                    s.health = v.health.max(0.0);
+                    s.dead = v.died || (s.dead && v.health <= 0.0);
+                }
+                None => {
+                    s.health -= damage;
+                    s.dead = s.dead || s.health <= 0.0;
+                }
+            }
+            let (dead, pos) = (s.dead, s.pos);
+            drop(a);
+            crate::info!("Blast on {name}: {:.0} damage ({:.0} away){}", v.as_ref().map_or(damage, |v| v.dealt), distance, if dead && !was_dead { ", killed" } else { "" });
+            if let Some(xp) = v.as_ref().map(|v| v.xp).filter(|x| *x > 0.0) {
+                crate::info!("XP: +{xp:.0} for {name} (NVForever)");
+            }
+            if dead && !was_dead {
+                if by == 0x14 {
+                    self.combat.kills += 1;
+                }
+                // A blast with a weapon behind it may take the part facing it.
+                if weapon != 0 {
+                    let part = Self::nearest_part_name(actors, &self.combat.parts, i, at);
+                    self.gore_events.push(crate::gamegore::GoreEvent { actor: i, part, bone: None, corpse: false, on_hit: crate::gamegore::weapon_on_hit(weapon), dir: Vec3::new(push.x, push.y, 0.0).normalize_or_zero(), scripted: None, by_player: by == 0x14 });
+                }
+                self.pending_rag.push(i);
+                // Thrown by it: off along the push and up [design: more for a
+                // stronger EXPL force and a nearer body].
+                let near = 1.0 - (distance / 600.0).clamp(0.0, 0.8);
+                let speed = (300.0 + force * 0.5).min(900.0) * near;
+                self.rag_blast.insert(i, Vec3::new(push.x, push.y, 0.0).normalize_or_zero() * speed + Vec3::Z * speed * 0.6);
+                if let Some(g) = self.gai.as_mut() {
+                    g.drop_actor(form);
+                }
+                self.sound.creature(form, "death", pos, self.eye, dir);
+            } else if !dead && by == 0x14 {
+                // It knows who threw it (and NVForever's reaction follows).
+                self.hits_to_react.push((form, 0x14, self.body.pos.to_array()));
+                if !self.game.running() {
+                    self.combat.arms.hostile.entry(form).or_insert(None);
+                    self.combat.peaceful.remove(&form);
+                }
+                self.sound.creature(form, "hit", pos, self.eye, dir);
+            }
+        }
+        probe("ends.caught", &mut pt);
+    }
+
     /// The shots in flight move on (NVForever's steps through [`nvv_game::projectiles::View`]):
     /// one that strikes an actor is the game's hit (the part it struck, queued for the
     /// fight), one that strikes the world leaves its impact, and an explosion's blast
@@ -17277,15 +17638,17 @@ impl World {
                 Some(e) => {
                     seen_by_eye(e, at);
                     self.blast_points.push((at, e.radius, e.damage));
-                    blasts.push((x, Err((by, weapon)), at, fnv_combat::projectile::blast(&view, &cd.tuning, e, at.into(), None)));
+                    // Placed at somebody's feet it lies in the floor, which hid everyone from it: one
+                    // at the player's own caught nobody. Clear of it as a thrown one's is.
+                    blasts.push((x, Err((by, weapon)), at, fnv_combat::projectile::blast(&view, &cd.tuning, e, at.into(), Some([0.0, 0.0, 1.0]))));
                 }
                 None => crate::warn!("Script explosion {x:08X}: not among the cooked explosions"),
             }
         }
         drop(view);
         let running = self.game.running();
-        let mut world_impacts: Vec<(Vec3, Vec3, u32)> = Vec::new();
-        let mut struck_flesh: Vec<(Vec3, &'static str)> = Vec::new();
+        let mut world_impacts: Vec<(Vec3, Vec3, u32, Vec3)> = Vec::new();
+        let mut struck_flesh: Vec<(Vec3, &'static str, u32, Vec3)> = Vec::new();
         for (k, before, e) in &events {
             if let ProjEvent::Hit { actor, point, normal, .. } = e {
                 let at = Vec3::from(*point);
@@ -17317,11 +17680,11 @@ impl World {
                             let done = self.game.rules_hit(shooter, weapon, None, 0x14, &part, 1.0, n, false, false, roll, false, 1.0);
                             crate::info!("A flying shot strikes the player{}", done.map_or(String::new(), |d| format!(": -{:.0}", d.dealt)));
                             self.combat.hit_flash = self.combat.hit_flash.max(0.25);
-                            struck_flesh.push((at, "organic"));
+                            struck_flesh.push((at, "organic", weapon, Vec3::from(self.flights[*k].p.vel)));
                         }
                         Some(a) => {
                             let form = actor_of(*a).and_then(|i| actors.borrow().placed.get(i).map(|p| p.form_id));
-                            struck_flesh.push((at, form.map_or("organic", |f| self.game.flesh_of(f).material)));
+                            struck_flesh.push((at, form.map_or("organic", |f| self.game.flesh_of(f).material), self.flights[*k].weapon, Vec3::from(self.flights[*k].p.vel)));
                             if let (Some(target), Some(&attacker)) = (actor_of(*a), self.ai_index.get(&shooter)) {
                                 let fl = &self.flights[*k];
                                 let d = (at - *before).normalize_or(Vec3::from(fl.p.vel).normalize_or(dir));
@@ -17332,7 +17695,7 @@ impl World {
                                 });
                             }
                         }
-                        None => world_impacts.push((at, Vec3::from(*normal), self.flights[*k].weapon)),
+                        None => world_impacts.push((at, Vec3::from(*normal), self.flights[*k].weapon, at - *before)),
                     }
                     continue;
                 }
@@ -17351,9 +17714,9 @@ impl World {
                         let damage = self.gun.def.damage * mult;
                         crate::info!("Shot strikes {} ({})", a.placed[i].name, if part.is_empty() { "body" } else { &part });
                         self.combat.queued_parts.push((damage, nvv_game::combat::PartHit { actor: i, part, mult, sneak, unaware, vats: false, projectiles: n, landed: 1, source: None }));
-                        struck_flesh.push((at, self.game.flesh_of(a.placed[i].form_id).material));
+                        struck_flesh.push((at, self.game.flesh_of(a.placed[i].form_id).material, self.flights[*k].weapon, d));
                     }
-                    None => world_impacts.push((at, Vec3::from(*normal), self.flights[*k].weapon)),
+                    None => world_impacts.push((at, Vec3::from(*normal), self.flights[*k].weapon, at - *before)),
                 }
             }
         }
@@ -17476,70 +17839,10 @@ impl World {
                         crate::info!("The blast catches the player: {:.0} damage ({:.0} away)", dealt, h.distance);
                         self.combat.hit_flash = self.combat.hit_flash.max(0.3);
                     }
+                    // The rest a few a frame ([`Self::blast_catch`]).
                     Some(i) => {
                         let form = actors.borrow().placed[i].form_id;
-                        // The knockdown's roll (`Self::roll`, on its field: the actors are held).
-                        let kd_roll = {
-                            self.vats_rng ^= self.vats_rng << 13;
-                            self.vats_rng ^= self.vats_rng >> 17;
-                            self.vats_rng ^= self.vats_rng << 5;
-                            (self.vats_rng % 1_000_000) as f32 / 1_000_000.0
-                        };
-                        let v = if running { self.game.rules_blast(by, weapon, form, h.damage, 1.0, kd_roll) } else { None };
-                        if let Some(ref hr) = v {
-                            if hr.dt > 0.5 && by == 0x14 {
-                                self.last_enemy_dt = Some((i, hr.grazed, SHIELD_TIME));
-                            }
-                        }
-                        let mut a = actors.borrow_mut();
-                        let name = a.placed[i].name.clone();
-                        let s = &mut a.states[i];
-                        let was_dead = s.dead;
-                        match &v {
-                            Some(v) => {
-                                s.max_health = v.max.max(1.0);
-                                s.health = v.health.max(0.0);
-                                s.dead = v.died || (s.dead && v.health <= 0.0);
-                            }
-                            None => {
-                                s.health -= h.damage;
-                                s.dead = s.dead || s.health <= 0.0;
-                            }
-                        }
-                        let (dead, pos) = (s.dead, s.pos);
-                        drop(a);
-                        crate::info!("Blast on {name}: {:.0} damage ({:.0} away){}", v.as_ref().map_or(h.damage, |v| v.dealt), h.distance, if dead && !was_dead { ", killed" } else { "" });
-                        if let Some(xp) = v.as_ref().map(|v| v.xp).filter(|x| *x > 0.0) {
-                            crate::info!("XP: +{xp:.0} for {name} (NVForever)");
-                        }
-                        if dead && !was_dead {
-                            if by == 0x14 {
-                                self.combat.kills += 1;
-                            }
-                            // A blast with a weapon behind it may take the part facing it.
-                            if weapon != 0 {
-                                let part = Self::nearest_part_name(actors, &self.combat.parts, i, at);
-                                self.gore_events.push(crate::gamegore::GoreEvent { actor: i, part, bone: None, corpse: false, on_hit: crate::gamegore::weapon_on_hit(weapon), dir: Vec3::new(push.x, push.y, 0.0).normalize_or_zero(), scripted: None, by_player: by == 0x14 });
-                            }
-                            self.pending_rag.push(i);
-                            // Thrown by it: off along the push and up [design: more for a
-                            // stronger EXPL force and a nearer body].
-                            let near = 1.0 - (h.distance / 600.0).clamp(0.0, 0.8);
-                            let speed = (300.0 + h.force * 0.5).min(900.0) * near;
-                            self.rag_blast.insert(i, Vec3::new(push.x, push.y, 0.0).normalize_or_zero() * speed + Vec3::Z * speed * 0.6);
-                            if let Some(g) = self.gai.as_mut() {
-                                g.drop_actor(form);
-                            }
-                            self.sound.creature(form, "death", pos, self.eye, dir);
-                        } else if !dead && by == 0x14 {
-                            // It knows who threw it (and NVForever's reaction follows).
-                            self.hits_to_react.push((form, 0x14, self.body.pos.to_array()));
-                            if !self.game.running() {
-                                self.combat.arms.hostile.entry(form).or_insert(None);
-                                self.combat.peaceful.remove(&form);
-                            }
-                            self.sound.creature(form, "hit", pos, self.eye, dir);
-                        }
+                        self.blast_caught.push_back(Caught { i, form, by, weapon, at, push, damage: h.damage, distance: h.distance, force: h.force });
                     }
                 }
             }
@@ -17574,12 +17877,12 @@ impl World {
                 }
             }
         }
-        for (at, material) in struck_flesh {
-            self.add_impact(material, at);
+        for (at, material, weapon, d) in struck_flesh {
+            self.add_impact(Some(weapon), material, at, d.normalize_or(dir), None);
         }
-        for (at, normal, weapon) in world_impacts {
+        for (at, normal, weapon, d) in world_impacts {
             let mat = self.surface_material(at + normal * 2.0);
-            self.add_impact(mat, at + normal * 2.0);
+            self.add_impact(Some(weapon), mat, at + normal * 2.0, d.normalize_or(-normal), Some(normal));
             self.mark(nvv_game::marks::By::Weapon(weapon), at, -normal);
         }
         probe("fly.ends", &mut pt);
@@ -17635,15 +17938,17 @@ impl World {
             use crate::gamegore::Struck;
             use fnv_game::awareness::EventType;
             match miss {
-                Struck::Actor(material) => {
-                    self.noise(at, 0x14, self.shot_level, EventType::Bullet);
-                    self.add_impact(material, at)
+                Struck::Actor(material, weapon, d) => {
+                    if weapon == self.gun.def.id {
+                        self.noise(at, 0x14, self.shot_level, EventType::Bullet);
+                    }
+                    self.add_impact(Some(weapon), material, at, d, None)
                 }
                 Struck::World(d, far) => {
                     if let Some(p) = self.ray_hit(at, d, far) {
                         self.noise(p, 0x14, self.shot_level, EventType::Bullet);
                         let mat = self.surface_material(p);
-                        self.add_impact(mat, p - d * 4.0);
+                        self.add_impact(None, mat, p - d * 4.0, d, None);
                         self.mark(nvv_game::marks::By::Weapon(self.gun.def.id), p, d);
                     }
                 }
@@ -17653,7 +17958,7 @@ impl World {
         for (at, d, weapon) in std::mem::take(&mut self.npc_misses) {
             if let Some(p) = self.ray_hit(at, d, 4000.0) {
                 let mat = self.surface_material(p);
-                self.add_impact_of(Some(weapon), mat, p - d * 4.0);
+                self.add_impact(Some(weapon), mat, p - d * 4.0, d, None);
                 self.mark(nvv_game::marks::By::Weapon(weapon), p, d);
             }
         }
@@ -17798,6 +18103,7 @@ impl World {
         }
         fight_mark(0, &mut fight_t);
         self.fly(dir, dt);
+        self.blast_catch(dir, dt);
         fight_mark(1, &mut fight_t);
         let rolls: Vec<f32> = (0..24).map(|_| self.roll()).collect();
         let Some(actors) = &self.actors else { return };
@@ -17860,6 +18166,7 @@ impl World {
             }
         }
         fight_mark(2, &mut fight_t);
+        let mut pt_rules = crate::now_us();
         // Actors fighting each other (NVForever's combat targets): each blow or shot that
         // reached its mark is dealt by the game's rules at a body part of the target, so a
         // kill falls, and takes its limb, as the player's do (the died loop's gore reads the
@@ -17954,11 +18261,18 @@ impl World {
                 }
                 let hit_at = a.bounds(h.target).map_or(a.states[h.target].pos, |b| b.0);
                 drop(a);
+                // What the blow drew, as the player's (Actor::CreateBlood, actor.cpp).
+                if r.dealt > 0.0 {
+                    let (from, point) = h.trace.unwrap_or((at + Vec3::Z * 60.0, hit_at));
+                    let material = self.game.flesh_of(target).material;
+                    self.impact_queue.push((point, crate::gamegore::Struck::Actor(material, h.weapon.unwrap_or(nvv_game::weapon::FISTS_ID), (point - from).normalize_or(Vec3::X))));
+                }
                 self.sound.creature(target, if r.died { "death" } else { "hit" }, hit_at, self.eye, dir);
             }
         }
         if self.game.running() {
             // The player's hits: NVForever's health decides who lives (and gives the XP).
+            probe("fr.others", &mut pt_rules);
             let mut a = actors.borrow_mut();
             // The game's damage formula when its rules are in (skill, condition, criticals,
             // DT and DR, the part, sneak attacks, perks); else the cooked damage.
@@ -18077,6 +18391,7 @@ impl World {
                     }
                 }
             }
+            probe("fr.mine", &mut pt_rules);
             // The hits as NVForever counts them (the log), and the living struck for its
             // reaction (below).
             let mut struck_alive: Vec<(u32, u32, [f32; 3])> = Vec::new();
@@ -18186,11 +18501,12 @@ impl World {
                     let points: Vec<Option<Vec3>> = if struck.is_empty() { vec![None] } else { struck.iter().copied().map(Some).collect() };
                     let each = if struck.is_empty() { 1 } else { pellets };
                     let mut done = None;
+                    let mut by = None;
                     for (n, point) in points.into_iter().enumerate() {
                         let part = self.game.player_part_at(point, self.body.pos, self.yaw);
                         let mult = self.game.player_part_mult(&part);
                         let roll = rolls[(k + n + 7) % rolls.len()];
-                        let Some(r) = w.and_then(|w| self.game.rules_hit(f, w, None, 0x14, &part, mult, each, false, false, roll, false, vats_mult)) else { break };
+                        let Some(r) = w.and_then(|w| self.game.rules_pellet_on_player(f, w, &part, mult, each, roll, vats_mult, &mut by)) else { break };
                         done = Some((r, part));
                     }
                     if let Some((_, part)) = &done {
@@ -18242,6 +18558,7 @@ impl World {
                 // Launched with the flights' next step.
                 self.npc_launch.extend(flying);
             }
+            probe("fr.onme", &mut pt_rules);
             // The hits on the player: NVForever's health, its maximum by its rules.
             if self.health_seen >= 0.0 && !player_rules {
                 let taken = self.health_seen - self.combat.health;
@@ -18299,6 +18616,7 @@ impl World {
                 self.combat.hit_flash = self.combat.hit_flash.max(0.2);
             }
         }
+        probe("fr.sounds", &mut pt_rules);
         fight_mark(3, &mut fight_t);
         // The shots' impacts: blood where an actor was struck, dust or sparks where the
         // world was.
@@ -18311,7 +18629,7 @@ impl World {
                     .filter_map(|&(i, bone)| {
                         let bw = bone.and_then(|b| a.bones_world(i).and_then(|(_, bones)| bones.get(b).map(|m| m.w_axis.truncate())));
                         let at = bw.or_else(|| a.bounds(i).map(|x| x.0))?;
-                        Some((at, Struck::Actor(self.game.flesh_of(a.placed[i].form_id).material)))
+                        Some((at, Struck::Actor(self.game.flesh_of(a.placed[i].form_id).material, self.gun.def.id, (at - self.eye).normalize_or(dir))))
                     })
                     .collect()
             };
@@ -18474,14 +18792,24 @@ impl World {
             if settled {
                 self.shown_after.get_or_insert_with(std::time::Instant::now);
             }
+            // A place that is long in coming says what it waits for (the Strip's never came once,
+            // 41 s of its picture; the emulator, 2026-12-25).
+            let slow = (t.elapsed().as_secs_f32() / LOAD_SLOW) as u32;
+            if !settled && slow > self.load_told {
+                if let Loaded::Streamed(w, lod) = &self.scene {
+                    crate::warn!("Loading: {:.0} s; cells: {}; distance: {}", t.elapsed().as_secs_f32(), w.waits_for(self.body.pos), lod.as_ref().map_or(String::new(), |l| l.waits_for(self.body.pos)));
+                }
+            }
+            self.load_told = slow;
             // The picture stays until the place is whole, with its floor, its people and its
             // things: it went after 12 s before, 3 of the Strip's 9 cells in, and the rest
             // came up before the player's eyes.
             let here = self.here();
-            let people = self.collision.ready(self.body.pos) && self.actors.as_ref().is_none_or(|a| a.borrow().all_in(here));
-            let whole = self.shown_after.is_some_and(|t| people || t.elapsed().as_secs_f32() > PEOPLE_WAIT);
+            let people = self.collision.ready(self.body.pos) && !self.gore_waits && self.actors.as_ref().is_none_or(|a| a.borrow().all_in(here));
+            let left = self.actors.as_ref().and_then(|a| a.borrow().still_out(here));
+            let whole = self.shown_after.is_some_and(|t| people || self.people_left.waited(left, t.elapsed().as_secs_f32()));
             if whole || t.elapsed().as_secs_f32() > PLACE_WAIT {
-                crate::info!("Loading: the people and things here {} {:.0} ms after the place", if people { "in" } else { "not all in" }, self.shown_after.take().map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0));
+                crate::info!("Loading: the people and things here {} {:.0} ms after the place", if people { "in".to_string() } else { format!("not all in ({left:?} out)") }, self.shown_after.take().map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0));
                 crate::info!("Exterior load: {:.0} ms, settled {settled}", t.elapsed().as_secs_f32() * 1000.0);
                 self.travel_loading = None;
             }
@@ -18497,6 +18825,7 @@ impl World {
         }
         if !loading_now || !self.loading_was {
             self.shown_after = None;
+            self.people_left = PeopleLeft::default();
         }
         if loading_now && !self.loading_was {
             let seed = (crate::now_us() / 1000) as usize;
@@ -18682,17 +19011,6 @@ impl World {
         }
         // Rain (outdoors, in a Rainy weather of the game's).
         self.weather_fx.draw(ui, &self.last_viewproj, self.eye, dt);
-        // The impacts, as sprites facing the view, growing and fading.
-        for &(at, tex, age, life, size, tint) in &self.impacts {
-            let c = self.last_viewproj * at.extend(1.0);
-            if c.w <= 1.0 {
-                continue;
-            }
-            let (sx, sy) = ((c.x / c.w * 0.5 + 0.5) * 960.0, (1.0 - (c.y / c.w * 0.5 + 0.5)) * 544.0);
-            let k = age / life;
-            let px = (size * (1.0 + 0.8 * k) * self.proj.y_axis.y * 272.0 / c.w).clamp(2.0, 300.0);
-            ui.image(tex, sx - px * 0.5, sy - px * 0.5, px, px, [0.0, 0.0, 1.0, 1.0], [tint[0], tint[1], tint[2], (1.0 - k).clamp(0.0, 1.0)]);
-        }
         // The explosions, in three layers from the fireball's flipbook, facing the view: a
         // white-hot flash (0.45 s), the fireball swelling (its first second, adding its
         // light), then dark smoke rising and spreading as it thins (to 2.8 s). One sprite
@@ -19392,6 +19710,8 @@ impl World {
     /// NVForever's game together, on a worker when `background`. Not while dead (the game
     /// would come back dead).
     fn write_slot(&mut self, kind: nvv_game::saves::Kind, background: bool, selected: Option<nvv_game::saves::Slot>) -> bool {
+        // Nobody a blast caught is saved unhurt.
+        self.blast_catch(Vec3::X, 0.0);
         if background && self.save_job.busy() { return false; }
         if !background { self.finish_save(); }
         // Never among the slides: the save from before the end stays the one to go on from.
@@ -21153,7 +21473,7 @@ impl World {
         self.sound.preload_async(&files);
         // Its impacts' pictures now: the first shot read one in its frame, 233 ms (device
         // log 2026-12-22).
-        let mut wanted: Vec<String> = g.def.impacts.values().map(|(t, _)| t.clone())
+        let mut wanted: Vec<String> = g.def.impacts.iter().filter(|(mat, _)| self.blast_fx.impact_of(g.def.id, mat).is_none()).map(|(_, (t, _))| t.clone())
             .filter(|t| t != "-" && !self.impact_tex.contains_key(t)).collect();
         wanted.sort();
         wanted.dedup();
@@ -21632,6 +21952,10 @@ impl World {
             self.detect_log.extend(s.log);
             self.take_up_fights(s.found);
         }
+        // A big fight's round still being settled: hits and the next round wait for it.
+        if self.settle_due.as_ref().is_some_and(|s| s.at.begun()) {
+            return;
+        }
         let hit = !self.hits_to_react.is_empty();
         let stale = self.seconds - self.detect_measured_at > DETECT_KEPT;
         // A round's measures, then its settling on a frame of its own (the one after its
@@ -21683,13 +22007,17 @@ impl World {
                 }
             }
         }
-        if !all && !late && self.rules_aside.is_some() {
+        // (Also when everyone was measured in one frame: on this thread 20 ms and more as 20
+        // people turned on the player, device 2026-12-25.)
+        if !late && self.rules_aside.is_some() {
             self.settle_due = Some(Box::new(crate::rulesaside::Settle {
                 people: self.detect_people.clone(),
                 hits,
                 checks: std::mem::take(&mut self.flee_checks),
                 log: Vec::new(),
                 found: Vec::new(),
+                at: Default::default(),
+                done: false,
             }));
             return;
         }
@@ -23969,7 +24297,9 @@ impl World {
         probe("gore.told", &mut pt);
         self.gore_cuts_frame();
         probe("gore.cuts", &mut pt);
-        self.gore_check -= dt;
+        // Behind a loading picture at once: the Strip's four cut bodies came in the second after
+        // it, frames of 50 to 79 ms (Vita, 2026-12-25).
+        self.gore_check -= if self.loading_was { 1.5 } else { dt };
         if self.gore_check <= 0.0 {
             self.gore_check = 1.5;
             self.gore_restore();
@@ -24228,7 +24558,7 @@ impl World {
         for at in burst {
             for k in 0..5 {
                 let o = Vec3::new((k as f32 - 2.0) * 9.0, (2.0 - k as f32) * 6.0, (k % 3) as f32 * 8.0);
-                self.impact_queue.push((at + o, crate::gamegore::Struck::Actor(flesh.material)));
+                self.impact_queue.push((at + o, crate::gamegore::Struck::Actor(flesh.material, self.gun.def.id, flat)));
             }
         }
         // The blood: sprays about the cuts, and marks on the floor and the wall.
@@ -24238,7 +24568,7 @@ impl World {
             }
             for k in 0..3 {
                 let o = Vec3::new((k as f32 - 1.0) * 6.0, (k as f32 - 1.0) * -4.0, k as f32 * 5.0);
-                self.impact_queue.push((at + o, crate::gamegore::Struck::Actor(flesh.material)));
+                self.impact_queue.push((at + o, crate::gamegore::Struck::Actor(flesh.material, self.gun.def.id, flat)));
             }
         }
         Some(true)
@@ -24265,6 +24595,14 @@ impl World {
         let spin = Vec3::new(((r >> 3) % 1000) as f32 / 1000.0 - 0.5, ((r >> 13) % 1000) as f32 / 1000.0 - 0.5, ((r >> 22) % 1000) as f32 / 1000.0 - 0.5) * 18.0;
         let q = glam::Quat::from_euler(glam::EulerRot::XYZ, ((r >> 5) % 628) as f32 / 100.0, ((r >> 11) % 628) as f32 / 100.0, ((r >> 17) % 628) as f32 / 100.0);
         let pose = Mat4::from_scale_rotation_translation(Vec3::splat(sp.scale), q, sp.at);
+        // The one that makes room for it stays where it is (it was gone, 2026-12-25).
+        if self.gore_phys.len() >= MAX_GORE_MOVING {
+            if let Some((old, m)) = self.gore_phys.quietest_free().and_then(|old| Some((old, self.gore_phys.pose(old)?))) {
+                if let Some(b) = self.gore_bits.iter_mut().find(|b| b.id == old) {
+                    b.rest = Some(m);
+                }
+            }
+        }
         if !self.gore_phys.wake(id, pose, Vec3::ZERO, sp.half, sp.mass) {
             return;
         }
@@ -24293,6 +24631,7 @@ impl World {
             let a = actors.borrow();
             self.nearby.actors.iter().copied().filter(|&i| i < a.placed.len() && a.placed[i].place == here && a.states[i].dead && !self.gore_cut.contains(&i) && !self.gore_waiting.iter().any(|w| w.actor == i)).map(|i| (i, a.placed[i].form_id)).collect()
         };
+        self.gore_waits = false;
         for (i, rf) in list {
             let gone = self.game.limbs_gone(rf);
             if gone.is_empty() {
@@ -24305,16 +24644,24 @@ impl World {
                 None
             } else {
                 let Some(files) = self.gore_files(i) else {
-                    self.gore_check = self.gore_check.min(0.1);
+                    self.gore_waits = true;
                     continue;
                 };
                 files
             };
             match self.gore_apply(i, &data, &gone, Vec3::Z, false, files.as_ref()) {
-                Some(true) => crate::info!("Dismember: a body lies with parts gone ({} of them), cut as the game has it", gone.len()),
+                Some(true) => {
+                    crate::info!("Dismember: a body lies with parts gone ({} of them), cut as the game has it", gone.len());
+                    // One a frame: 8 to 20 ms each.
+                    self.gore_waits = true;
+                    break;
+                }
                 Some(false) => {}
-                None => self.gore_check = self.gore_check.min(0.1),
+                None => self.gore_waits = true,
             }
+        }
+        if self.gore_waits {
+            self.gore_check = self.gore_check.min(0.1);
         }
     }
 }
@@ -24753,6 +25100,26 @@ fn may_head_track(from: Vec3, rot_z: f32, to: Vec3, player: bool) -> bool {
     away <= 400.0 && (player || away >= 100.0) && aside.abs() <= 120f32.to_radians()
 }
 
+
+#[cfg(test)]
+mod people_left_tests {
+    use super::*;
+
+    #[test]
+    fn the_picture_waits_while_people_still_come_in() {
+        let mut p = PeopleLeft::default();
+        // Coming in one a second: past six seconds it waits on, until the last or the most.
+        for t in 0..12 {
+            assert!(!p.waited(Some(20 - t), t as f32), "{t}");
+        }
+        assert!(!p.waited(Some(9), 13.0) && p.waited(Some(9), 14.0));
+        // Nobody came at all: six seconds, as before.
+        let mut p = PeopleLeft::default();
+        assert!(!p.waited(Some(3), 0.0) && !p.waited(Some(3), 5.9) && p.waited(Some(3), 6.1));
+        let mut p = PeopleLeft::default();
+        assert!((0..=20).all(|t| !p.waited(Some(100 - t), t as f32)) && p.waited(Some(1), 20.5));
+    }
+}
 
 #[cfg(test)]
 mod ease_tests {

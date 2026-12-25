@@ -424,6 +424,14 @@ struct Pieces {
     names: Vec<String>,
 }
 
+/// A room whose pages are larger than this gets the GPU without the land outside.
+const ROOM_WITH_LAND: usize = 16 << 20;
+
+/// What pages of these numbers of vertices and indices take on the GPU.
+fn pages_bytes(counts: &[(usize, usize)]) -> usize {
+    counts.iter().map(|c| c.0 * nvv_cooked::VERTEX_BYTES + c.1 * 2).sum()
+}
+
 enum Piece {
     Textures(Vec<(String, TextureFile)>),
     Vertices(Vec<u8>),
@@ -1150,7 +1158,12 @@ impl CookedWorld {
                     let there: Vec<Option<usize>> = load.cooked.textures.iter().map(|n| r.textures.lookup_shared(n).flatten()).collect();
                     cell.tex_ids = retain_cell_textures(r, &there);
                     let counts = Some(p.counts.clone());
-                    self.uploading = Some(Uploading { load, cell, tex_ids: Vec::new(), at: 0, pieces: VecDeque::new(), counts, indexed: 0, reading: false, full: false, asked: false });
+                    // Too big for what is free: room is asked for before the first page, not once
+                    // the GPU has none, which vitaGL waits 4 s to say (the Securitron vault, 2 MiB
+                    // in its file and 23 on the GPU: 7.7 s to enter; Vita, 2026-12-25).
+                    let big = pages_bytes(&p.counts) > ROOM_WITH_LAND;
+                    r.textures.no_room |= big;
+                    self.uploading = Some(Uploading { load, cell, tex_ids: Vec::new(), at: 0, pieces: VecDeque::new(), counts, indexed: 0, reading: false, full: false, asked: big });
                     self.feed(spawn);
                     continue;
                 }
@@ -1251,6 +1264,27 @@ impl CookedWorld {
                 self.cells.contains_key(&g) || self.missing.contains(&g)
             })
         })
+    }
+
+    /// What [`Self::settled`] still waits for around `camera`, for the log.
+    pub fn waits_for(&self, camera: Vec3) -> String {
+        let (c, st) = (self.key_of(camera), self.kind.step());
+        let order = wanted_squares(c, c, camera, st, self.cfg.radius);
+        let out: Vec<(i32, i32)> = order.iter().copied().filter(|g| !self.cells.contains_key(g) && !self.missing.contains(g)).collect();
+        let mut line = format!(
+            "{} of {} squares out {:?} (reading {:?}, read {:?}, uploading {:?}, scan over {})",
+            out.len(),
+            order.len(),
+            &out[..out.len().min(6)],
+            self.pending,
+            self.queue.iter().map(|l| l.grid).collect::<Vec<_>>(),
+            self.uploading.as_ref().map(|u| (u.load.grid, u.tex_ids.len(), u.at)),
+            self.settled_grids.is_some(),
+        );
+        if let Some(h) = self.horizon.as_ref().filter(|h| !h.whole) {
+            line += &format!("; the horizon: {}", h.waits_for(camera));
+        }
+        line
     }
 
     /// Returns and resets the per-frame maxima (for a periodic report).

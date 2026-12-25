@@ -25,6 +25,7 @@ pub mod firstperson;
 pub mod thirdperson;
 pub mod pad;
 pub mod ui;
+pub mod glass;
 pub mod blastfx;
 pub mod marks;
 pub mod texture;
@@ -429,6 +430,8 @@ pub struct Renderer {
     packed: packed::State,
     /// How far off cooked geometry may be drawn from afar, in pixels (`cooked::LOD_PIXELS`).
     pub lod_pixels: f32,
+    /// The same for people and what they hold (`actors::LOD_PIXELS`).
+    pub people_pixels: f32,
     /// The lamps that light the world outdoors this frame, at most [`lamps::MOST_OUTDOORS`].
     pub lamps: Vec<lamps::Lamp>,
     /// Index into `programs` of the program in use this frame.
@@ -452,6 +455,12 @@ pub struct Renderer {
     pub stats: FrameStats,
     /// The frame's origin for the world programs (`about_origin`): the camera.
     origin: Vec3,
+    /// The last frame's small picture ([`glass`]) and the view it was seen from; None without.
+    pub behind: Option<(glow::Texture, Mat4)>,
+    /// The view this frame's world is drawn from, for the next one's `behind`.
+    pub seen_from: Mat4,
+    /// Water was drawn since the last frame's small picture was made: `behind` is wanted.
+    pub mirrors: std::cell::Cell<bool>,
 }
 
 const ATTR_POS: u32 = 0;
@@ -491,7 +500,7 @@ impl Renderer {
                 textures.gxm_direct = true; // full DXT mip chains through gxm_tex
                 textures.budget_bytes = 38 * 1024 * 1024;
             }
-            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, lamps: Vec::new(), split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, actor_given: None, shadows: None, vita, textures, stats: FrameStats::default(), origin: Vec3::ZERO })
+            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, people_pixels: actors::LOD_PIXELS, lamps: Vec::new(), split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, actor_given: None, shadows: None, vita, textures, stats: FrameStats::default(), origin: Vec3::ZERO, behind: None, seen_from: Mat4::IDENTITY, mirrors: Default::default() })
         }
     }
 
@@ -848,7 +857,7 @@ impl RenderTarget {
         }
     }
 
-    unsafe fn current(gl: &glow::Context) -> (Option<glow::Framebuffer>, [i32; 4]) {
+    pub(crate) unsafe fn current(gl: &glow::Context) -> (Option<glow::Framebuffer>, [i32; 4]) {
         let id = gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING) as u32;
         let mut vp = [0i32; 4];
         gl.get_parameter_i32_slice(glow::VIEWPORT, &mut vp);

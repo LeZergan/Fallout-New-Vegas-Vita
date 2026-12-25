@@ -17,6 +17,10 @@ const TOO_MANY: u32 = 9;
 /// 20 frames a second to come down two steps (the Vita, 2026-12-25).
 const FRESH: u32 = 60;
 const TOO_MANY_FRESH: u32 = 4;
+/// So many late ones in each of two windows on end: not a read either, but a picture a little
+/// too heavy, which misses a refresh on a beat (the Strip's fight: one of 50 ms every half a
+/// second, the Vita, 2026-12-25).
+const STEADY: u32 = 3;
 /// A window with at most so many is a good one.
 const FEW: u32 = 1;
 /// A step down, and up.
@@ -34,6 +38,8 @@ pub struct Reach {
     pub small: f32,
     /// How far off a level of detail may look, pixels.
     pub pixels: f32,
+    /// The same for people and what they hold.
+    pub people: f32,
     /// Shadows of people at once: this many fewer.
     pub fewer_shadows: usize,
 }
@@ -47,6 +53,9 @@ pub struct Reach {
 /// against 29.44 FPS, Caesar's tent 29.80 against 29.76, same route and binary).
 const BEST: (f32, f32) = (3500.0, 1.0);
 const LEAST: (f32, f32) = (2000.0, 1.0);
+/// People: a third of a fight's triangles. They change level one at a time, each at its own
+/// distance, and the way there is gone over a second as the small objects' is.
+const PEOPLE: (f32, f32) = (1.5, 3.0);
 /// How fast what is drawn follows a step, a share of the whole a frame: a step of [`DOWN`]
 /// over a second, so the edge of the small objects moves out or in by some 12 units a frame
 /// and they come or go one at a time, not hundreds in one frame.
@@ -61,6 +70,8 @@ pub struct Quality {
     frames: u32,
     late: u32,
     good: u32,
+    /// Windows on end with [`STEADY`] late ones.
+    steady: u32,
     patience: u32,
     /// Windows since the last step up.
     since_up: u32,
@@ -72,7 +83,7 @@ pub struct Quality {
 
 impl Default for Quality {
     fn default() -> Self {
-        Quality { at: 1.0, shown: 1.0, frames: 0, late: 0, good: 0, patience: PATIENCE, since_up: u32::MAX, fresh: 0, held: false }
+        Quality { at: 1.0, shown: 1.0, frames: 0, late: 0, good: 0, steady: 0, patience: PATIENCE, since_up: u32::MAX, fresh: 0, held: false }
     }
 }
 
@@ -98,16 +109,20 @@ impl Quality {
         self.shown = if fresh { self.at } else if self.shown < self.at { (self.shown + GLIDE).min(self.at) } else { (self.shown - GLIDE).max(self.at) };
         self.frames += 1;
         self.late += late as u32;
+        let full = self.frames >= WINDOW;
+        if full {
+            self.steady = if self.late >= STEADY { self.steady + 1 } else { 0 };
+        }
         // Too many already: not waited for the window's end.
-        if self.late >= if fresh { TOO_MANY_FRESH } else { TOO_MANY } {
-            (self.frames, self.late, self.good) = (0, 0, 0);
+        if self.steady >= 2 || self.late >= if fresh { TOO_MANY_FRESH } else { TOO_MANY } {
+            (self.frames, self.late, self.good, self.steady) = (0, 0, 0, 0);
             if self.since_up <= PATIENCE {
                 self.patience = (self.patience * 2).min(MOST_PATIENCE);
             }
             self.since_up = u32::MAX;
             return self.step(-DOWN);
         }
-        if self.frames < WINDOW {
+        if !full {
             return false;
         }
         self.good = if self.late <= FEW { self.good + 1 } else { 0 };
@@ -122,7 +137,7 @@ impl Quality {
 
     /// Another place: what was learned of the last one is forgotten, what is drawn stays.
     pub fn moved(&mut self) {
-        (self.frames, self.late, self.good, self.patience, self.since_up) = (0, 0, 0, PATIENCE, u32::MAX);
+        (self.frames, self.late, self.good, self.steady, self.patience, self.since_up) = (0, 0, 0, 0, PATIENCE, u32::MAX);
         self.fresh = FRESH;
     }
 
@@ -134,7 +149,7 @@ impl Quality {
 
     pub fn reach(&self) -> Reach {
         let mix = |best: f32, least: f32, at: f32| least + (best - least) * at;
-        Reach { small: mix(BEST.0, LEAST.0, self.shown), pixels: mix(BEST.1, LEAST.1, self.at), fewer_shadows: if self.at < 0.5 { 1 } else { 0 } }
+        Reach { small: mix(BEST.0, LEAST.0, self.shown), pixels: mix(BEST.1, LEAST.1, self.at), people: mix(PEOPLE.0, PEOPLE.1, self.shown), fewer_shadows: if self.at < 0.5 { 1 } else { 0 } }
     }
 }
 
@@ -151,7 +166,7 @@ mod tests {
     fn a_light_place_is_drawn_whole() {
         let mut q = Quality::default();
         assert_eq!(play(&mut q, 600, 1.0), 0);
-        assert_eq!(q.reach(), Reach { small: 3500.0, pixels: 1.0, fewer_shadows: 0 });
+        assert_eq!(q.reach(), Reach { small: 3500.0, pixels: 1.0, people: 1.5, fewer_shadows: 0 });
         // One late frame in a while, a read or a save, changes nothing.
         assert!(!(0..9000).any(|i| q.frame(i % 40 == 0)));
     }
@@ -191,6 +206,20 @@ mod tests {
         let mut q = Quality::default();
         q.moved();
         assert!(!(0..90).any(|i| q.frame(i < 3)));
+    }
+
+    #[test]
+    fn a_late_frame_on_a_steady_beat_is_answered() {
+        // One in fourteen, for as long as all is drawn.
+        let mut q = Quality::default();
+        for i in 0..240 {
+            q.frame(i % 14 == 0 && q.at() > 0.75);
+        }
+        assert_eq!(q.at(), 0.75);
+        assert!(q.reach().people > 1.8 && q.reach().people < 2.0);
+        // A burst in one window alone, a load say, is not.
+        let mut q = Quality::default();
+        assert!(!(0..600).any(|i| q.frame(i < 5)));
     }
 
     #[test]

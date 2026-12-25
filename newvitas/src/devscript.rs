@@ -31,6 +31,7 @@
 //! until-menu <code|0> [secs]     until the game has that menu open (0: none)
 //! state                   the player's place and the quests' objectives in the log
 //! shot name               ux0:data/newvitas/shots/name.tga
+//! glow x | imod <IMAD>    the glow's strength; an image space modifier put on
 //! say words               a line in the log
 //! quit
 //! ```
@@ -367,6 +368,13 @@ impl Script {
                 }
                 true
             }
+            // `foes <n> [far]`: the nearest `n` people and creatures here fight the player.
+            "foes" => {
+                if let Some(w) = world {
+                    w.dev_foes(num(1, 8.0) as usize, num(2, 4000.0), num(3, 0.0));
+                }
+                true
+            }
             "run" => {
                 if let Some(w) = world {
                     w.dev_run(&words[1..].join(" "));
@@ -421,6 +429,22 @@ impl Script {
             }
             // `keep off`: nothing read from the card is kept, for a comparison.
             // `quality 1`: what is drawn held there; `quality auto`: by the frames' time again.
+            // `glow 0.3`: how strong what is bright glows; `imod 00000166`: an image space
+            // modifier put on.
+            "glow" => {
+                if let Some(w) = world {
+                    w.dev_glow(num(1, 0.0));
+                }
+                true
+            }
+            "imod" => {
+                if let Some(w) = world {
+                    if let Some(id) = form(w, words.get(1)) {
+                        w.dev_imod(id);
+                    }
+                }
+                true
+            }
             "quality" => {
                 if let Some(w) = world {
                     w.dev_quality(words.get(1).and_then(|q| q.parse().ok()));

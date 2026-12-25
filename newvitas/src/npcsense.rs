@@ -396,6 +396,8 @@ pub fn hear(g: &mut fnv_game::Game<'_>, me: &PlayerSense, people: &[Seen], noise
 /// settled, hits (victim, attacker, where) make their victims turn and fight, allies take up
 /// fights and comrades are alarmed. Back: who of `people` now fights the player, or runs from
 /// anyone: the actor, its enemy, and whether it flees (`hitrules::flees_now`). `probe(k)` as [`measure_player`].
+///
+/// [`settle_some`] to its end.
 pub fn settle_round(
     cd: Option<&crate::hitrules::CombatData>,
     g: &mut fnv_game::Game<'static>,
@@ -405,9 +407,91 @@ pub fn settle_round(
     log: &mut Vec<String>,
     probe: &mut dyn FnMut(usize),
 ) -> Vec<(u32, u32, bool)> {
+    let (mut at, mut out) = (Settling::default(), Vec::new());
+    settle_some(cd, g, people, hits, checks, log, probe, &mut at, &mut out, &|| false);
+    out
+}
+
+/// How far a round's end has come ([`settle_some`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Settling {
+    stage: u8,
+    allies: usize,
+    /// How many of the people have been asked whom they fight.
+    asked: usize,
+}
+
+impl Settling {
+    pub fn begun(&self) -> bool {
+        *self != Self::default()
+    }
+}
+
+/// The end of a detection round ([`settle_round`]) from where it stands (`at`) until it is done
+/// (true) or `enough` says to stop between two of its steps: twenty people in a fight took 15 to
+/// 25 ms of one frame, every 0.4 s (the Vita, 2026-12-25). `out` grows with what it finds.
+#[allow(clippy::too_many_arguments)]
+pub fn settle_some(
+    cd: Option<&crate::hitrules::CombatData>,
+    g: &mut fnv_game::Game<'static>,
+    people: &[Seen],
+    hits: &[(u32, u32, [f32; 3])],
+    checks: &mut crate::hitrules::FleeChecks,
+    log: &mut Vec<String>,
+    probe: &mut dyn FnMut(usize),
+    at: &mut Settling,
+    out: &mut Vec<(u32, u32, bool)>,
+    enough: &dyn Fn() -> bool,
+) -> bool {
+    g.begin_detection_round();
+    if at.stage > 0 {
+        g.end_detection_hostility();
+    }
+    loop {
+        match at.stage {
+            0 => settle_hits(g, people, hits, log, probe),
+            1 => {
+                at.allies = g.call_allies();
+                probe(6);
+            }
+            2 => {
+                g.settle_awareness();
+                probe(7);
+            }
+            3 => settle_alarms(g, people, at.allies, log, probe),
+            _ => {
+                if at.asked == 0 {
+                    // A confidence modifier belongs to this fight only. CombatState_CheckShouldFlee
+                    // (decomp src/staging/blk_009a0000_od.cpp @fnv 0x009a1380) requires
+                    // a target and compares the actor's own modified confidence.
+                    checks.retain(|&r, _| g.combat_target_of(FormId(r)).is_some());
+                }
+                while let Some(p) = people.get(at.asked) {
+                    at.asked += 1;
+                    out.extend(whom_it_fights(cd, g, p.id, checks, log));
+                    if at.asked < people.len() && enough() {
+                        probe(9);
+                        g.end_detection_round();
+                        return false;
+                    }
+                }
+                probe(9);
+                g.end_detection_round();
+                return true;
+            }
+        }
+        at.stage += 1;
+        if enough() {
+            g.end_detection_round();
+            return false;
+        }
+    }
+}
+
+/// Who was not measured is lost, crimes are settled, and the hits make their victims turn.
+fn settle_hits(g: &mut fnv_game::Game<'static>, people: &[Seen], hits: &[(u32, u32, [f32; 3])], log: &mut Vec<String>, probe: &mut dyn FnMut(usize)) {
     let player = FormId::PLAYER_REF;
     g.detection.measures_player = true;
-    g.begin_detection_round();
     g.detection.forget_older_than(g.time - 1.0);
     let drawn: std::collections::BTreeSet<FormId> = people.iter().map(|p| FormId(p.id)).chain([player]).collect();
     g.lose_unmeasured(&drawn);
@@ -441,13 +525,13 @@ pub fn settle_round(
         }
     }
     probe(5);
-    let allies = g.call_allies();
-    probe(6);
-    g.settle_awareness();
-    probe(7);
+}
+
+/// The comrades of those who began to fight are alarmed.
+fn settle_alarms(g: &mut fnv_game::Game<'static>, people: &[Seen], allies: usize, log: &mut Vec<String>, probe: &mut dyn FnMut(usize)) {
+    let player = FormId::PLAYER_REF;
     let map: std::collections::BTreeMap<FormId, [f32; 3]> = people.iter().map(|p| (FormId(p.id), p.feet)).collect();
     let alarmed = g.raise_alarms(&map);
-    g.end_detection_round();
     probe(8);
     for c in g.awareness.take_changes() {
         if c.about == Some(player) || c.to == fnv_game::awareness::State::Combat {
@@ -457,40 +541,32 @@ pub fn settle_round(
     if allies > 0 || alarmed > 0 {
         log.push(format!("Detection: {allies} allies take up the fight, {alarmed} comrades alarmed"));
     }
-    // A confidence modifier belongs to this fight only. CombatState_CheckShouldFlee
-    // (decomp src/staging/blk_009a0000_od.cpp @fnv 0x009a1380) requires
-    // a target and compares the actor's own modified confidence.
-    checks.retain(|&r, _| g.combat_target_of(FormId(r)).is_some());
-    let mut out = Vec::new();
-    for p in people {
-        let id = FormId(p.id);
-        if g.is_dead(id) || g.ai_off(id) {
-            continue;
-        }
-        // Its own pick: being on a target list does not mean it fights that one. Whoever it
-        // is, the same check decides (@fnv 0x009a1380 asks only that there is a target).
-        let Some(foe) = g.combat_target_of(id) else { continue };
-        let foe_at = g.world.peek(foe).map(|s| s.pos);
-        // Respect the rules engine's active flight, including ForceFlee.
-        // A stale renderer flag cannot turn a new encounter into a rout.
-        let flees = if let Some(f) = g.awareness.tactics.flights.get(&id) {
-            if f.from != foe {
-                continue;
-            }
-            foe_at.is_none_or(|at| crate::hitrules::still_flees(g, id, foe, at, checks, log))
-        } else if crate::hitrules::flees_now(cd, g, id, foe, checks, log) {
-            let Some(at) = foe_at else { continue };
-            g.start_flight(id, foe, at);
-            true
-        } else {
-            false
-        };
-        if flees || foe == player {
-            out.push((p.id, foe.0, flees));
-        }
+}
+
+/// Whom `r` fights or runs from now, and whether it runs.
+fn whom_it_fights(cd: Option<&crate::hitrules::CombatData>, g: &mut fnv_game::Game<'static>, r: u32, checks: &mut crate::hitrules::FleeChecks, log: &mut Vec<String>) -> Option<(u32, u32, bool)> {
+    let id = FormId(r);
+    if g.is_dead(id) || g.ai_off(id) {
+        return None;
     }
-    probe(9);
-    out
+    // Its own pick: being on a target list does not mean it fights that one. Whoever it
+    // is, the same check decides (@fnv 0x009a1380 asks only that there is a target).
+    let foe = g.combat_target_of(id)?;
+    let foe_at = g.world.peek(foe).map(|s| s.pos);
+    // Respect the rules engine's active flight, including ForceFlee.
+    // A stale renderer flag cannot turn a new encounter into a rout.
+    let flees = if let Some(f) = g.awareness.tactics.flights.get(&id) {
+        if f.from != foe {
+            return None;
+        }
+        foe_at.is_none_or(|at| crate::hitrules::still_flees(g, id, foe, at, checks, log))
+    } else if crate::hitrules::flees_now(cd, g, id, foe, checks, log) {
+        g.start_flight(id, foe, foe_at?);
+        true
+    } else {
+        false
+    };
+    (flees || foe == FormId::PLAYER_REF).then_some((r, foe.0, flees))
 }
 
 #[cfg(test)]

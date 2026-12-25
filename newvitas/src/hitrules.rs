@@ -19,6 +19,8 @@ pub struct CombatData {
     /// Each actor base's body part data (BPTD), from `actors/gore_map.txt`; the BPTDs
     /// themselves are `forms.body_parts` (`combat/body_parts.jsonl`).
     pub body_map: std::collections::HashMap<u32, u32>,
+    /// The player's body part data ([`human_parts`]), found once: every pellet asks for it.
+    human: Option<FormId>,
 }
 
 impl CombatData {
@@ -96,7 +98,8 @@ impl CombatData {
                 Some((u32::from_str_radix(b, 16).ok()?, u32::from_str_radix(p.trim(), 16).ok()?))
             })
             .collect();
-        Ok((CombatData { rules, tuning, forms, body_map }, stale))
+        let human = forms.body_parts_for(FormId(0x7), r"characters\_male\skeleton.nif");
+        Ok((CombatData { rules, tuning, forms, body_map, human }, stale))
     }
 }
 
@@ -218,8 +221,7 @@ pub fn blast_limbs_of(cd: &CombatData, g: &Game, target: FormId, damage: f64) ->
 /// HUMAN_SKELETON)`: the first BPTD on `characters\_male\skeleton.nif` but
 /// PlayerBodyPartData 0x1C).
 pub fn human_parts(cd: &CombatData) -> Option<&fnv_combat::data::BodyPartData> {
-    let id = cd.forms.body_parts_for(FormId(0x7), r"characters\_male\skeleton.nif")?;
-    cd.forms.body_parts.get(&id)
+    cd.forms.body_parts.get(&cd.human?)
 }
 
 
@@ -467,6 +469,13 @@ pub(crate) fn shot_effects<'a>(
 /// through NVForever's `Game::hit`, after `magic` puts on what the hit carries
 /// [NVForever engine/nvf-play/src/combat.rs; fnv_combat::damage::hit].
 pub fn weapon_hit(cd: &CombatData, g: &mut Game, h: &Hit, magic: &mut dyn FnMut(&mut Game)) -> Option<Dealt> {
+    volley_hit(cd, g, h, &mut None, magic)
+}
+
+/// [`weapon_hit`] by one pellet of a shot: the shooter's side of the formula (`by`) is
+/// worked out for the first pellet and serves the others, which left the same barrel at the
+/// same moment.
+pub fn volley_hit(cd: &CombatData, g: &mut Game, h: &Hit, by: &mut Option<Attacker>, magic: &mut dyn FnMut(&mut Game)) -> Option<Dealt> {
     let base_w = cd.forms.weapons.get(&FormId(h.weapon))?;
     let modded = (h.mods != 0).then(|| base_w.modded(h.mods));
     let w = modded.as_ref().unwrap_or(base_w);
@@ -474,7 +483,7 @@ pub fn weapon_hit(cd: &CombatData, g: &mut Game, h: &Hit, magic: &mut dyn FnMut(
     // damage: `apply_effects` on DT and DR].
     let effects = shot_effects(&cd.forms, g, FormId(h.attacker), FormId(h.weapon), h.ammo);
     let (a_id, t_id, w_id) = (FormId(h.attacker), FormId(h.target), FormId(h.weapon));
-    let att = attacker(g, &cd.rules, a_id, w, h.sneak, h.in_vats);
+    let att = &*by.get_or_insert_with(|| attacker(g, &cd.rules, a_id, w, h.sneak, h.in_vats));
     let (ap, tp) = hit_perks(g, a_id, w_id, t_id);
     let (dt, dr) = target_armor(g, &cd.forms, t_id);
     let pi = part_info(cd, g, t_id, h.part);
@@ -484,7 +493,7 @@ pub fn weapon_hit(cd: &CombatData, g: &mut Game, h: &Hit, magic: &mut dyn FnMut(
     let input = HitInput { weapon: w, projectiles: h.projectiles.max(1), condition: item_condition(g, a_id, w_id), ammo_effects: &effects, part: HitPart { damage_mult: h.part_mult.max(0.0), head: pi.head }, power };
     let resist = damage::resistance_of(w).and_then(fnv_game::functions::av_by_name).map_or(0.0, |code| g.actor_value_now(t_id, code) as f32);
     let tg = Target { dt, dr, resist, nerve: g.companion_nerve(t_id) as f32, unaware: h.unaware, ..Target::default() };
-    let d = damage::hit(&cd.rules, &cd.tuning, &input, &att, &tg, &ap, &tp, h.roll);
+    let d = damage::hit(&cd.rules, &cd.tuning, &input, att, &tg, &ap, &tp, h.roll);
     let (dealt_scaled, blocked, staggered) = incoming_block_outcome(&cd.tuning, d.dealt * h.scale, h.blocking, h.from_front, h.is_power);
     // The ammunition's Fatigue Mod (the bean bag's 250) [NVForever nvf-play combat.rs,
     // docs/spec-notes/logic-fields.md §3].
@@ -797,3 +806,7 @@ mod armour_tests {
         assert_eq!(armor_points(&r, &t, 40.0, 40.0, 0.0, 0.0, false), 0.0);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/hit_cost.rs"]
+mod hit_cost;

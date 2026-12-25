@@ -385,6 +385,19 @@ impl TextureCache {
             return None;
         }
         let la: Vec<u8> = alpha[..n].iter().flat_map(|&a| [255, a]).collect();
+        self.load_plain(gl, path, (width, height), glow::LUMINANCE_ALPHA, &la)
+    }
+
+    /// Uploads `width` x `height` single bytes (the depths under the water), pinned.
+    pub fn load_grey(&mut self, gl: &glow::Context, path: &str, width: u32, height: u32, grey: &[u8]) -> Option<usize> {
+        if grey.len() < (width as usize).checked_mul(height as usize)? {
+            return None;
+        }
+        self.load_plain(gl, path, (width, height), glow::LUMINANCE, grey)
+    }
+
+    /// Uploads bytes of `format` with no levels of detail, pinned; the size already checked.
+    fn load_plain(&mut self, gl: &glow::Context, path: &str, (width, height): (u32, u32), format: u32, la: &[u8]) -> Option<usize> {
         let t = unsafe {
             let t = gl.create_texture().ok()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(t));
@@ -392,13 +405,13 @@ impl TextureCache {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::LUMINANCE_ALPHA as i32,
+                format as i32,
                 width as i32,
                 height as i32,
                 0,
-                glow::LUMINANCE_ALPHA,
+                format,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&la)),
+                glow::PixelUnpackData::Slice(Some(la)),
             );
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);

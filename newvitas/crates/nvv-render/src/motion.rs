@@ -35,6 +35,8 @@ pub struct Report {
     pub leaps: u32,
     /// The longest leap, units beyond the step it should have made.
     pub worst: f32,
+    /// Whose that was, from where to where.
+    pub worst_of: Option<(usize, Vec3, Vec3)>,
     /// Turned by more than 25 degrees in one frame.
     pub snaps: u32,
     /// Put elsewhere by the game.
@@ -53,7 +55,7 @@ pub struct Motion {
 }
 
 impl Motion {
-    /// Actor `i` is drawn at `pos`, `seconds` on the game's clock.
+    /// Actor `i` (any number that is its own) is drawn at `pos`, `seconds` on the game's clock.
     pub fn drawn(&mut self, i: usize, seconds: f32, pos: Vec3, yaw: f32) {
         self.now.seen += 1;
         let new = Seen { seconds, pos, yaw, speed: 0.0, still: 0 };
@@ -91,7 +93,10 @@ impl Motion {
                 let over = step - s.speed * dt;
                 if speed > 2.0 * s.speed && over > 2.0 {
                     self.now.leaps += 1;
-                    self.now.worst = self.now.worst.max(over);
+                    if over > self.now.worst {
+                        self.now.worst = over;
+                        self.now.worst_of = Some((i, s.pos, pos));
+                    }
                 }
                 s.speed += (speed - s.speed) * 0.1;
             } else {

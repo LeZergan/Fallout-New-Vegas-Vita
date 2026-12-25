@@ -526,6 +526,10 @@ pub struct Character {
     /// Which way the edge it touched last step sends it.
     slip: Vec2,
     step_lift: StepLift,
+    /// It stands on an edge without a top (a threshold's lip, the trim of a wall), stepped onto
+    /// from a floor at this height: no edge more than a step above that floor is stepped onto,
+    /// so a wall's trims are no ladder.
+    perch: Option<f32>,
 }
 
 /// Water depths from NVForever's character controller. The separate wading threshold
@@ -593,8 +597,21 @@ pub const JUMP_SPEED: f32 = 296.0;
 pub const SNAP: f32 = 24.0;
 /// Obstacles up to this high are stepped onto (stairs, porches, kerbs).
 pub const STEP_UP: f32 = 30.0;
-/// Faces whose normal rises more than this (z) are ground; steeper ones are walls.
+/// A touch that lifts more than this (z) holds the foot: an edge under it, or ground.
 const GROUND_NZ: f32 = 0.65;
+/// Faces rising more than this are ground; steeper ones are walls: the original's player
+/// walked up banks of 45.4 degrees and not of 49.3; 47 between them
+/// [NVForever fnv-phys character.rs `PLAYER_MAX_SLOPE_DEG`, physics.md §6.6].
+const FACE_NZ: f32 = 0.682;
+/// How far over a low obstacle's edge the foot is set when it is stepped onto: at least this,
+/// however slowly or slantwise it is walked against. A frame's own way at a slow walk (5
+/// units) left the round foot on the edge's side, and a kerb held the player.
+const STEP_REACH: f32 = 9.0;
+/// Where a step's top is looked for ahead of the foot's middle, and how far under and over the
+/// foot it may lie [NVForever fnv-phys character.rs `STEP_PROBE`, `on_top`].
+const TOP_AHEAD: f32 = 19.0;
+const TOP_BELOW: f32 = 4.0;
+const TOP_ABOVE: f32 = 9.0;
 /// Coming down on an edge, it has to be this much below the foot to be stood on.
 const LANDING_NZ: f32 = 0.85;
 /// How far a contact with a sheer face's top edge moves the capsule off it each time.
@@ -670,7 +687,12 @@ fn resolve(pos: &mut Vec3, tris: &[[Vec3; 3]], vel: &mut Vec3, on_ground: &mut b
                 let n = d / dist;
                 contacts += 1;
                 pushed = true;
-                let ground = n.z > GROUND_NZ;
+                let steep = || {
+                    let face = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+                    face.z.abs() < FACE_NZ && n.dot(face).abs() > 0.98
+                };
+                // (Only near the limit can a face be too steep and its touch not.)
+                let ground = n.z > GROUND_NZ && !(n.z < FACE_NZ + 0.05 && steep());
                 if ground && landing.is_some() {
                     let face = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
                     let stands = face.z.abs() > GROUND_NZ && (n.z > LANDING_NZ || n.dot(face).abs() > 0.98);
@@ -741,6 +763,21 @@ fn support_below(from: Vec3, drop: f32, tris: &[[Vec3; 3]], terrain: &dyn Fn(f32
     None
 }
 
+/// Whether there is a floor to stand on under the foot at `feet`, or just ahead of it (`dir`):
+/// a face no steeper than the ground, or the land.
+fn has_top(feet: Vec3, dir: Vec2, tris: &[[Vec3; 3]], terrain: &dyn Fn(f32, f32) -> Option<f32>) -> bool {
+    [Vec2::ZERO, dir * TOP_AHEAD].into_iter().any(|by| {
+        let at = feet + by.extend(0.0);
+        if terrain(at.x, at.y).is_some_and(|z| z > feet.z - TOP_BELOW && z < feet.z + TOP_ABOVE) {
+            return true;
+        }
+        let from = at + Vec3::Z * TOP_ABOVE;
+        tris.iter().any(|t| {
+            (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero().z.abs() >= FACE_NZ && segment_hits(from, Vec3::Z * -(TOP_ABOVE + TOP_BELOW), t)
+        })
+    })
+}
+
 /// What one step did (for the log).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StepInfo {
@@ -763,7 +800,7 @@ fn walled_in(feet: Vec3, tris: &[[Vec3; 3]]) -> bool {
 
 impl Character {
     pub fn new(feet: Vec3) -> Character {
-        Character { pos: feet, vel: Vec3::ZERO, on_ground: false, swimming: false, step_lift: StepLift::default(), hung: 0.0, air: 0.0, slip: Vec2::ZERO }
+        Character { pos: feet, vel: Vec3::ZERO, on_ground: false, swimming: false, step_lift: StepLift::default(), hung: 0.0, air: 0.0, slip: Vec2::ZERO, perch: None }
     }
 
     pub fn eye(&self) -> Vec3 {
@@ -772,6 +809,35 @@ impl Character {
 
     pub fn draw_offset(&self) -> Vec3 {
         Vec3::Z * self.step_lift.stages[2]
+    }
+
+    /// Somebody pushes it aside along the floor by `by`: as far as the walls (and `extra`) let
+    /// it, never up or into one. Set there without asking, a crowd pressed the player into a
+    /// wall, and the wall then pressed them out upwards.
+    pub fn shove(&mut self, world: &mut CollisionWorld, extra: &[[Vec3; 3]], by: Vec2) {
+        let from = self.pos;
+        let steps = (by.length() / (RADIUS * 0.5)).ceil().clamp(1.0, 8.0);
+        let round = Vec3::new(RADIUS + 2.0, RADIUS + 2.0, 0.0);
+        let to = from + by.extend(0.0);
+        let (lo, hi) = (from.min(to) - round, from.max(to) + round + Vec3::Z * HEIGHT);
+        let mut tris = world.gather(lo, hi);
+        tris.extend(extra.iter().filter(|t| t[0].min(t[1]).min(t[2]).cmple(hi).all() && t[0].max(t[1]).max(t[2]).cmpge(lo).all()));
+        let stood_in = penetrates(from, &tris);
+        for _ in 0..steps as usize {
+            let start = self.pos;
+            let mut p = start + (by / steps).extend(0.0);
+            resolve(&mut p, &tris, &mut Vec3::ZERO, &mut false, None);
+            // (The floor it stands on lifts nothing: only the way along it counts.)
+            p.z = start.z;
+            if !stood_in && penetrates(p + Vec3::Z * 1.0, &tris) || (p - start).truncate().dot(by) <= 0.0 {
+                break;
+            }
+            self.pos = p;
+        }
+        if walled_in(self.pos, &tris) && !walled_in(from, &tris) {
+            self.pos = from;
+        }
+        world.scratch = tris;
     }
 
     /// Moves for `dt` seconds wanting horizontal velocity `want` (game units a second) and a
@@ -872,17 +938,23 @@ impl Character {
             let mut v = self.vel;
             info.contacts += resolve(&mut p, &tris, &mut v, &mut self.on_ground, landing.then_some(&mut slip));
             let along = (p - start).dot(hstep);
-            if was_on_ground && hstep.length_squared() > 0.01 && along < 0.5 * hstep.length_squared() {
+            if was_on_ground && hstep.length_squared() > 0.01 && along < 0.9 * hstep.length_squared() {
+                // Against what stopped it, whichever way it was walked at.
+                let into = (start + hstep - p).truncate().normalize_or(hstep.truncate().normalize());
+                let ahead = hstep + (into * (STEP_REACH - hstep.truncate().dot(into)).max(0.0)).extend(0.0);
                 let raised = start + Vec3::Z * STEP_UP;
-                let across = raised + hstep;
-                let clear = (1..=3).all(|i| !penetrates(start.lerp(raised, i as f32 / 3.0), &tris))
-                    && !penetrates(across, &tris);
+                let across = raised + ahead;
+                // (A wall goes on up: told by the first question.)
+                let clear = !penetrates(across, &tris) && (1..=3).all(|i| !penetrates(start.lerp(raised, i as f32 / 3.0), &tris));
                 if clear {
                     if let Some(top) = support_below(across, STEP_UP, &tris, &terrain) {
-                        if top.z > start.z + 0.5 && (top - start).dot(hstep) > along {
+                        let floor = has_top(top, into, &tris, &terrain);
+                        let base = self.perch.unwrap_or(start.z);
+                        if top.z > start.z + 0.5 && (top - start).dot(hstep) > along && (floor || top.z <= base + STEP_UP) {
                             p = top;
                             v = self.vel;
                             self.on_ground = true;
+                            self.perch = if floor { None } else { Some(base) };
                         }
                     }
                 }
@@ -908,6 +980,9 @@ impl Character {
                 self.on_ground = true;
                 self.vel.z = 0.0;
             }
+        }
+        if self.perch.is_some() && (self.swimming || self.on_ground && has_top(self.pos, Vec2::ZERO, &tris, &terrain)) {
+            self.perch = None;
         }
         let depth = water(self.pos.x, self.pos.y).map(|z| z - self.pos.z);
         self.swimming = depth.is_some_and(|depth| {
@@ -1195,6 +1270,75 @@ mod tests {
         // The corner along +x of a square turned 45 degrees is 10 * sqrt 2 out.
         assert!((q.x - 10.0 * 2f32.sqrt()).abs() < 1e-3 && q.y.abs() < 1e-3, "{q:?}");
         assert_eq!(box_closest(Vec3::new(1.0, 1.0, 1.0), Vec3::ZERO, axes), Vec3::new(1.0, 1.0, 1.0));
+    }
+
+    /// A box from `lo` to `hi` as a room's collision.
+    fn room_of(boxes: &[(Vec3, Vec3)]) -> CollisionWorld {
+        let mut t = vec![[Vec3::new(-900.0, -900.0, 0.0), Vec3::new(900.0, -900.0, 0.0), Vec3::new(900.0, 900.0, 0.0)], [Vec3::new(-900.0, -900.0, 0.0), Vec3::new(900.0, 900.0, 0.0), Vec3::new(-900.0, 900.0, 0.0)]];
+        for (lo, hi) in boxes {
+            let h = (*hi - *lo) * 0.5;
+            box_triangles((*lo + *hi) * 0.5, [Vec3::X * h.x, Vec3::Y * h.y, Vec3::Z * h.z], &mut t);
+        }
+        let f = CollisionFile { origin: [0.0; 3], triangles: t.iter().map(|t| t.map(|p| p.to_array())).collect(), see_through: 0, materials: Vec::new() };
+        let mut w = CollisionWorld::new(Path::new("."), Space::Interior(1));
+        w.cells.insert((0, 0), Some(Arc::new(Mesh::from_file(&f))));
+        w
+    }
+
+    /// Kerbs, boards and boxes up to a step high are walked onto at any pace and slant.
+    #[test]
+    fn a_low_obstacle_is_stepped_onto_slowly_and_slantwise() {
+        for tall in [4.0f32, 12.0, 20.0, 28.0] {
+            for pace in [40.0f32, 150.0, RUN_SPEED] {
+                for slant in [0.0f32, 30.0, 60.0] {
+                    let mut w = room_of(&[(Vec3::new(60.0, -800.0, 0.0), Vec3::new(400.0, 800.0, tall))]);
+                    let mut c = Character::new(Vec3::new(0.0, -200.0, 0.0));
+                    let want = Vec2::from_angle(slant.to_radians()) * pace;
+                    let mut last = c.pos;
+                    let frames = (180.0 / want.x * 30.0) as usize;
+                    for _ in 0..frames {
+                        c.step(&mut w, &|_, _| None, want, false, 1.0 / 30.0);
+                        assert!((c.pos - last).truncate().length() < want.length() / 30.0 + STEP_REACH + 1.0, "leapt");
+                        last = c.pos;
+                    }
+                    assert!((c.pos.z - tall).abs() < 1.0 && c.pos.x > 100.0, "{tall} high at {pace}, {slant} aslant: {:?}", c.pos);
+                }
+            }
+        }
+    }
+
+    /// A wall with a trim every 25 units is no ladder; one lip on the floor is walked over.
+    #[test]
+    fn a_walls_trims_are_not_climbed() {
+        let mut boxes = vec![(Vec3::new(60.0, -300.0, 0.0), Vec3::new(90.0, 300.0, 600.0))];
+        boxes.extend((1..20).map(|k| (Vec3::new(56.0, -300.0, k as f32 * 25.0 - 3.0), Vec3::new(60.0, 300.0, k as f32 * 25.0))));
+        let mut w = room_of(&boxes);
+        let mut c = Character::new(Vec3::ZERO);
+        for k in 0..240 {
+            let want = Vec2::from_angle(((k / 30 % 5) as f32 - 2.0) * 0.4) * RUN_SPEED;
+            c.step(&mut w, &|_, _| None, want, false, 1.0 / 30.0);
+            assert!(c.pos.z < STEP_UP + 1.0, "up the wall: {:?}", c.pos);
+        }
+        let mut w = room_of(&[(Vec3::new(60.0, -300.0, 0.0), Vec3::new(62.0, 300.0, 10.0))]);
+        let mut c = Character::new(Vec3::ZERO);
+        for _ in 0..60 {
+            c.step(&mut w, &|_, _| None, Vec2::new(150.0, 0.0), false, 1.0 / 30.0);
+        }
+        assert!(c.pos.x > 120.0 && c.pos.z < 1.0, "over the lip: {:?}", c.pos);
+    }
+
+    /// A crowd pressing the player against a wall leaves them before it, on the floor.
+    #[test]
+    fn a_crowd_does_not_press_the_player_into_a_wall_or_up_it() {
+        let mut w = room_of(&[(Vec3::new(60.0, -300.0, 0.0), Vec3::new(75.0, 300.0, 300.0)), (Vec3::new(52.0, -300.0, 40.0), Vec3::new(60.0, 300.0, 46.0))]);
+        let mut c = Character::new(Vec3::ZERO);
+        for k in 0..200 {
+            c.step(&mut w, &|_, _| None, Vec2::ZERO, false, 1.0 / 30.0);
+            c.shove(&mut w, &[], Vec2::new(12.0, if k % 40 < 20 { 6.0 } else { -6.0 }));
+            assert!(c.pos.z.abs() < 1.0 && c.pos.x < 60.0 - RADIUS + 1.5, "{k}: {:?}", c.pos);
+        }
+        c.shove(&mut w, &[], Vec2::new(-30.0, 0.0));
+        assert!(c.pos.x < 20.0, "away from it again: {:?}", c.pos);
     }
 
     #[test]

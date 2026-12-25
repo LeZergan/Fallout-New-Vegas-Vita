@@ -2,8 +2,18 @@
 use glam::{Mat3, Vec3};
 use nvv_cooked::blastfx::{Catalog, Emitter, Frame, SAMPLE_HZ};
 
-pub const MAX_PARTICLES: usize = 384;
-const MAX_EMITTERS: usize = 64;
+pub const MAX_PARTICLES: usize = 512;
+const MAX_EMITTERS: usize = 96;
+/// Of these at most the emitters of what shots strike: a shotgun's pellets on a wall leave the
+/// fires their share.
+const MAX_HIT_EMITTERS: usize = 40;
+/// The impacts' particles alive at which new ones begin to be fewer, and at which only
+/// [`FEWEST`] of them come: one shot is whole, ten a second on one wall do not pile up the dust of
+/// each over the others' (it lives above a second; every layer is the graphics chip's work)
+/// [design].
+const HITS_WHOLE: usize = 60;
+const HITS_FULL: usize = 160;
+const FEWEST: f32 = 0.2;
 const STEP: f32 = 1.0 / SAMPLE_HZ;
 
 struct Active {
@@ -13,6 +23,8 @@ struct Active {
     scale: f32,
     /// Goes round for the placed object of this number, until it is stopped.
     place: Option<usize>,
+    /// A shot's impact.
+    hit: bool,
     model: usize,
     emitter: usize,
     serial: u32,
@@ -21,6 +33,8 @@ struct Active {
 }
 
 struct Particle {
+    /// Of a shot's impact.
+    hit: bool,
     model: usize,
     emitter: usize,
     serial: u32,
@@ -41,14 +55,39 @@ pub struct Sprite<'a> {
     pub color: [f32; 4],
     pub uv: [f32; 4],
     pub texture: &'a str,
+    /// Its model and emitter in the catalog.
+    pub of: (usize, usize),
     pub blend: [u8; 2],
     pub lit: bool,
+}
+
+/// A shape on show ([`nvv_cooked::blastfx::Shape`]).
+struct Flash {
+    model: usize,
+    emitter: usize,
+    origin: Vec3,
+    frame: Mat3,
+    age: f32,
+    life: f32,
+}
+
+/// The most shapes on show at once.
+const MAX_FLASHES: usize = 24;
+
+/// A shape as drawn now: a point of it goes to `place * p`.
+pub struct Shown<'a> {
+    pub shape: &'a nvv_cooked::blastfx::Shape,
+    pub place: glam::Affine3A,
+    pub color: [f32; 4],
+    pub texture: &'a str,
+    pub blend: [u8; 2],
 }
 
 pub struct Player {
     pub defs: Catalog,
     active: Vec<Active>,
     particles: Vec<Particle>,
+    flashes: Vec<Flash>,
     seed: u32,
     serial: u32,
     clock: f32,
@@ -61,7 +100,7 @@ pub struct Player {
 
 impl Player {
     pub fn new(defs: Catalog) -> Self {
-        Self { defs, active: Vec::with_capacity(MAX_EMITTERS), particles: Vec::with_capacity(MAX_PARTICLES), seed: 0xb8af73f1, serial: 0, clock: 0.0, dropped: 0, peak: 0, living: Vec::with_capacity(MAX_EMITTERS) }
+        Self { defs, active: Vec::with_capacity(MAX_EMITTERS), particles: Vec::with_capacity(MAX_PARTICLES), flashes: Vec::with_capacity(MAX_FLASHES), seed: 0xb8af73f1, serial: 0, clock: 0.0, dropped: 0, peak: 0, living: Vec::with_capacity(MAX_EMITTERS) }
     }
 
     pub fn play(&mut self, effect: u32, origin: Vec3) -> bool {
@@ -70,16 +109,40 @@ impl Player {
         let Some(systems) = self.defs.models.get(model).filter(|s| !s.is_empty()) else { return false };
         // Budget pressure drops new emitters and births rather than drawing an unbounded fallback.
         let count = systems.len();
-        self.emit(model, count, origin, Mat3::IDENTITY, 1.0, None);
+        self.emit(model, count, origin, Mat3::IDENTITY, 1.0, None, false);
         true
     }
 
-    fn emit(&mut self, model: usize, count: usize, origin: Vec3, frame: Mat3, scale: f32, place: Option<usize>) {
+    /// Plays `model` once at `origin`, its Z axis along `axis` and turned about it at random
+    /// (BSTempEffectParticle::Spawn @fnv 0x006890b0, bstempeffectparticle.cpp): what a shot
+    /// struck. False when nothing plays: no such model, or as many impacts as may be.
+    pub fn strike(&mut self, model: usize, origin: Vec3, axis: Vec3) -> bool {
+        let count = self.defs.models.get(model).map_or(0, Vec::len);
+        let playing = self.active.iter().filter(|a| a.hit).count();
+        if count == 0 { return false; }
+        if playing + count > MAX_HIT_EMITTERS {
+            self.dropped += count;
+            return false;
+        }
+        let z = axis.normalize_or(Vec3::Z);
+        let (x, y) = z.any_orthonormal_pair();
+        let turn = Mat3::from_cols(x, y, z) * Mat3::from_rotation_z(random(&mut self.seed) * std::f32::consts::TAU);
+        self.emit(model, count, origin, turn, 1.0, None, true);
+        true
+    }
+
+    fn emit(&mut self, model: usize, count: usize, origin: Vec3, frame: Mat3, scale: f32, place: Option<usize>, hit: bool) {
         let fit = count.min(MAX_EMITTERS - self.active.len());
         self.dropped += count - fit;
         for emitter in 0..fit {
+            if let Some(d) = self.defs.models[model].get(emitter).filter(|d| d.mesh.is_some()) {
+                if let Some(f) = d.frames.first().filter(|_| self.flashes.len() < MAX_FLASHES) {
+                    self.flashes.push(Flash { model, emitter, origin, frame, age: 0.0, life: f.life.max(STEP) });
+                }
+                continue;
+            }
             self.serial = self.serial.wrapping_add(1);
-            self.active.push(Active { origin, frame, scale, place, model, emitter, serial: self.serial, sample: 0, remainder: 0.0 });
+            self.active.push(Active { origin, frame, scale, place, hit, model, emitter, serial: self.serial, sample: 0, remainder: 0.0 });
         }
     }
 
@@ -87,7 +150,7 @@ impl Player {
     pub fn start(&mut self, place: usize, model: usize, origin: Vec3, turn: Mat3, scale: f32) {
         if self.active.iter().any(|a| a.place == Some(place)) { return; }
         let count = self.defs.models.get(model).map_or(0, Vec::len);
-        self.emit(model, count, origin, turn * scale, scale, Some(place));
+        self.emit(model, count, origin, turn * scale, scale, Some(place), false);
     }
 
     /// Ends the placed objects not `wanted`; their last particles live out.
@@ -98,11 +161,12 @@ impl Player {
     pub fn clear(&mut self) {
         self.active.clear();
         self.particles.clear();
+        self.flashes.clear();
         self.clock = 0.0;
     }
 
     pub fn step(&mut self, dt: f32) {
-        if dt <= 0.0 || !dt.is_finite() || (self.particles.is_empty() && self.active.is_empty()) { return; }
+        if dt <= 0.0 || !dt.is_finite() || (self.particles.is_empty() && self.active.is_empty() && self.flashes.is_empty()) { return; }
         self.clock += dt.min(0.1);
         while self.clock + 1.0e-6 >= STEP {
             self.clock = (self.clock - STEP).max(0.0);
@@ -122,6 +186,10 @@ impl Player {
                 }
             });
             self.particles.retain(|p| p.age < p.life);
+            self.flashes.retain_mut(|f| {
+                f.age += STEP;
+                f.age < f.life
+            });
             // Each emitter's living particles, in one pass over them (it was a pass for every
             // emitter: 1.2 ms a frame for Goodsprings' smoke on the Vita, 2026-12-16). The
             // emitters' serials rise in the list (given in order, the list kept in order), so
@@ -137,12 +205,13 @@ impl Player {
                     }
                 }
             }
+            let share = hit_share(self.particles.iter().filter(|p| p.hit).count());
             for (k, a) in self.active.iter_mut().enumerate() {
                 let d = &defs.models[a.model][a.emitter];
                 let Some(frame) = d.frames.get(a.sample) else { continue };
                 a.sample += 1;
                 if a.place.is_some() && a.sample >= d.frames.len() { a.sample = 0; }
-                a.remainder += frame.rate * STEP;
+                a.remainder += frame.rate * STEP * if a.hit { share } else { 1.0 };
                 let births = (a.remainder + 1e-5).floor() as usize;
                 a.remainder = (a.remainder - births as f32).max(0.0);
                 if births == 0 { continue; }
@@ -162,6 +231,46 @@ impl Player {
         (0..self.particles.len()).filter_map(move |k| self.sprite(k))
     }
 
+    /// The shapes on show, seen from `eye`.
+    pub fn shown(&self, eye: Vec3) -> impl Iterator<Item = Shown<'_>> {
+        self.flashes.iter().filter_map(move |f| {
+            let d = self.defs.models.get(f.model)?.get(f.emitter)?;
+            let shape = d.mesh.as_ref()?;
+            let life = f.age / f.life;
+            let color = colour(&d.color, life);
+            if color[3] <= 0.0 { return None; }
+            let own = glam::Affine3A::from_cols_array(&shape.pose(life));
+            let place = match shape.faces {
+                Some(at) => {
+                    let at = f.origin + f.frame * Vec3::from(at);
+                    let z = (eye - at).normalize_or(Vec3::Z);
+                    let turn = match shape.up.map(|u| (f.frame * Vec3::from(u)).normalize_or(Vec3::Z)) {
+                        Some(y) => {
+                            let x = y.cross(z).try_normalize().unwrap_or_else(|| y.any_orthonormal_vector());
+                            Mat3::from_cols(x, y, x.cross(y))
+                        }
+                        None => {
+                            let x = Vec3::Z.cross(z).normalize_or(Vec3::X);
+                            Mat3::from_cols(x, z.cross(x), z)
+                        }
+                    };
+                    glam::Affine3A::from_mat3_translation(turn, at)
+                }
+                None => glam::Affine3A::from_mat3_translation(f.frame, f.origin),
+            };
+            Some(Shown { shape, place: place * own, color, texture: &d.texture, blend: d.blend })
+        })
+    }
+
+    /// Nothing but shots' impacts is on show.
+    pub fn only_hits(&self) -> bool {
+        self.active.iter().all(|a| a.hit) && self.particles.iter().all(|p| p.hit)
+    }
+
+    pub fn flash_count(&self) -> usize {
+        self.flashes.len()
+    }
+
     /// How many particles live ([`Self::sprite`] takes `0..` this).
     pub fn particle_count(&self) -> usize {
         self.particles.len()
@@ -173,24 +282,31 @@ impl Player {
         {
             let d = &self.defs.models[p.model][p.emitter];
             let life = (p.age / p.life).clamp(0.0, 1.0);
-            let n = d.color.len().saturating_sub(1);
-            let age = life * n as f32;
-            let i = age as usize;
-            let color = if let Some(a) = d.color.get(i) {
-                let b = d.color.get(i + 1).unwrap_or(a);
-                std::array::from_fn(|j| a[j] + (b[j] - a[j]) * age.fract())
-            } else {
-                [1.0; 4]
-            };
+            let color = colour(&d.color, life);
             let [grow, fade, scale] = d.grow_fade;
             let growth = if grow > 0.0 { (p.age / grow).min(1.0) } else { 1.0 };
             let shrink = if fade > 0.0 { ((p.life - p.age) / fade).min(1.0) } else { 1.0 };
             let size = p.radius * 2.0 * (scale + (1.0 - scale) * growth.min(shrink));
             if size <= 0.0 || color[3] <= 0.0 { return None; }
             let uv = d.uv.get((life * d.uv.len() as f32) as usize).copied().unwrap_or([0.0, 0.0, 1.0, 1.0]);
-            Some(Sprite { at: p.at, size, angle: p.angle, color, uv, texture: &d.texture, blend: d.blend, lit: d.lit })
+            Some(Sprite { at: p.at, size, angle: p.angle, color, uv, texture: &d.texture, of: (p.model, p.emitter), blend: d.blend, lit: d.lit })
         }
     }
+}
+
+/// The share of their particles new impacts get while `living` of earlier ones live.
+fn hit_share(living: usize) -> f32 {
+    let over = living.saturating_sub(HITS_WHOLE) as f32 / (HITS_FULL - HITS_WHOLE) as f32;
+    (1.0 - over).max(FEWEST)
+}
+
+/// The colour of `keys` at `life` (0..1).
+fn colour(keys: &[[f32; 4]], life: f32) -> [f32; 4] {
+    let age = life * keys.len().saturating_sub(1) as f32;
+    let i = age as usize;
+    let Some(a) = keys.get(i) else { return [1.0; 4] };
+    let b = keys.get(i + 1).unwrap_or(a);
+    std::array::from_fn(|j| a[j] + (b[j] - a[j]) * age.fract())
 }
 
 fn random(seed: &mut u32) -> f32 {
@@ -227,7 +343,7 @@ fn birth(a: &Active, d: &Emitter, f: &Frame, seed: &mut u32) -> Particle {
     let (ps, pc) = vary(f.planar_angle, d.variation[4]).sin_cos();
     let angle = vary(d.spin[0], d.spin[1]);
     let spin = vary(d.spin[2], d.spin[3]) * if d.spin_random_sign && rand() < 0.5 { -1.0 } else { 1.0 };
-    Particle { model: a.model, emitter: a.emitter, serial: a.serial, at: a.origin + a.frame * (Vec3::from(f.offset) + point), gravity: a.frame * Vec3::from(d.gravity),
+    Particle { hit: a.hit, model: a.model, emitter: a.emitter, serial: a.serial, at: a.origin + a.frame * (Vec3::from(f.offset) + point), gravity: if d.upright { Vec3::from(d.gravity) } else { a.frame * Vec3::from(d.gravity) },
         velocity: a.frame * (x * (ds * pc) + y * (ds * ps) + z * dc) * speed, life, age: 0.0, radius, angle, spin }
 }
 
@@ -243,7 +359,7 @@ mod tests {
         ];
         let d = Emitter { texture: "smoke.dds".into(), blend: [6,7], max: 96, shape: 0, volume: [0.0; 3], points: Vec::new(),
             variation: [0.0;5], spin: [0.0;4], spin_random_sign: false, gravity: [0.0;3], drag: 0.0, grow_fade: [0.0,0.0,1.0],
-            color: vec![[1.0;4], [1.0,1.0,1.0,0.0]], uv: vec![[0.0,0.0,0.5,1.0],[0.5,0.0,1.0,1.0]], frames, lit: false };
+            color: vec![[1.0;4], [1.0,1.0,1.0,0.0]], uv: vec![[0.0,0.0,0.5,1.0],[0.5,0.0,1.0,1.0]], frames, lit: false, upright: false, mesh: None };
         let mut fx = Player::new(Catalog { explosions: [(1, Some(0)), (2, None)].into(), models: vec![vec![d; 20]] });
         assert!(fx.play(2, Vec3::ZERO));
         assert!(!fx.play(3, Vec3::ZERO));
@@ -261,11 +377,51 @@ mod tests {
     }
 
     #[test]
+    fn an_impact_sprays_off_the_wall_and_leaves_the_fires_their_share() {
+        let frames = vec![Frame { rate: 60.0, offset: [0.0; 3], axis: [Vec3::X.to_array(), Vec3::Y.to_array(), Vec3::Z.to_array()], speed: 60.0, radius: 1.0, life: 0.5, declination: 0.0, planar_angle: 0.0 }];
+        let d = Emitter { texture: "dust.dds".into(), blend: [6,7], max: 8, shape: 0, volume: [0.0; 3], points: Vec::new(),
+            variation: [0.0;5], spin: [0.0;4], spin_random_sign: false, gravity: [0.0;3], drag: 0.0, grow_fade: [0.0,0.0,1.0],
+            color: vec![[1.0;4]], uv: Vec::new(), frames, lit: true, upright: false, mesh: None };
+        let mut fx = Player::new(Catalog { explosions: Default::default(), models: vec![vec![d; 4], Vec::new()] });
+        assert!(!fx.strike(1, Vec3::ZERO, Vec3::X) && !fx.strike(9, Vec3::ZERO, Vec3::X));
+        assert!(fx.strike(0, Vec3::ZERO, Vec3::NEG_X));
+        for _ in 0..10 { fx.step(STEP); }
+        assert!(fx.sprites().count() == 4 && fx.sprites().all(|s| s.at.x < -8.0 && s.at.y.abs() < 0.01 && s.at.z.abs() < 0.01));
+        fx.clear();
+        assert_eq!((0..20).filter(|_| fx.strike(0, Vec3::ZERO, Vec3::Z)).count(), MAX_HIT_EMITTERS / 4);
+    }
+
+    #[test]
+    fn one_shot_is_whole_and_rapid_fire_does_not_pile_up() {
+        let frame = Frame { rate: 300.0, offset: [0.0; 3], axis: [Vec3::X.to_array(), Vec3::Y.to_array(), Vec3::Z.to_array()], speed: 5.0, radius: 8.0, life: 1.3, declination: 0.0, planar_angle: 0.0 };
+        let d = Emitter { texture: "dust.dds".into(), blend: [6,7], max: 96, shape: 0, volume: [0.0; 3], points: Vec::new(),
+            variation: [0.0;5], spin: [0.0;4], spin_random_sign: false, gravity: [0.0;3], drag: 0.0, grow_fade: [0.0,0.0,1.0],
+            color: vec![[1.0;4]], uv: Vec::new(), frames: vec![frame; 6], lit: true, upright: false, mesh: None };
+        let mut fx = Player::new(Catalog { explosions: [(1, Some(0))].into(), models: vec![vec![d]] });
+        let whole = (300.0 * STEP * 6.0).round() as usize;
+        assert!(fx.strike(0, Vec3::ZERO, Vec3::Z) && fx.only_hits());
+        for _ in 0..8 { fx.step(STEP); }
+        assert!(fx.particle_count().abs_diff(whole) <= 1, "{} of {whole}", fx.particle_count());
+        // Ten shots a second for four seconds: no pile, yet each still shows something.
+        let mut most = 0;
+        for k in 0..(4.0 / STEP) as usize {
+            if k % ((0.1 / STEP) as usize).max(1) == 0 { fx.strike(0, Vec3::ZERO, Vec3::Z); }
+            fx.step(STEP);
+            most = most.max(fx.particle_count());
+        }
+        assert!(most <= HITS_FULL + 40, "{most}");
+        assert!(hit_share(0) == 1.0 && hit_share(HITS_WHOLE) == 1.0 && hit_share(1000) == FEWEST);
+        // An explosion's own are not thinned.
+        fx.play(1, Vec3::ZERO);
+        assert!(!fx.only_hits());
+    }
+
+    #[test]
     fn a_placed_effect_goes_round_where_it_stands_until_stopped() {
         let frames = vec![Frame { rate: 30.0, offset: [10.0, 0.0, 0.0], axis: [Vec3::X.to_array(), Vec3::Y.to_array(), Vec3::Z.to_array()], speed: 0.0, radius: 4.0, life: 0.5, declination: 0.0, planar_angle: 0.0 }];
         let d = Emitter { texture: "fire.dds".into(), blend: [6,0], max: 96, shape: 0, volume: [0.0; 3], points: Vec::new(),
             variation: [0.0;5], spin: [0.0;4], spin_random_sign: false, gravity: [0.0;3], drag: 0.0, grow_fade: [0.0,0.0,1.0],
-            color: vec![[1.0;4]], uv: Vec::new(), frames, lit: false };
+            color: vec![[1.0;4]], uv: Vec::new(), frames, lit: false, upright: false, mesh: None };
         let mut fx = Player::new(Catalog { explosions: Default::default(), models: vec![vec![d]] });
         let turn = Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2);
         for _ in 0..2 { fx.start(7, 0, Vec3::new(100.0, 0.0, 0.0), turn, 2.0); }
@@ -310,5 +466,33 @@ mod tests {
             assert!(drawn > 0, "model {model}, explosion {effect:08X} never became visible");
             assert!(fx.active.is_empty() && fx.particles.is_empty());
         }
+    }
+
+    #[test]
+    fn an_impacts_shape_shows_once_and_follows_its_poses() {
+        use nvv_cooked::blastfx::Shape;
+        let pose = |z: f32| [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., z];
+        let frames = vec![Frame { rate: 60.0, offset: [0.0; 3], axis: [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]], speed: 0.0, radius: 1.0, life: 0.5, declination: 0.0, planar_angle: 0.0 }];
+        let d = Emitter { texture: "jet.dds".into(), blend: [6,7], max: 1, shape: 0, volume: [0.0; 3], points: Vec::new(), variation: [0.0; 5], spin: [0.0; 4], spin_random_sign: false,
+            gravity: [0.0; 3], drag: 0.0, grow_fade: [0.0,0.0,1.0], color: vec![[1.,1.,1.,1.],[1.,1.,1.,0.5]], uv: Vec::new(), frames, lit: false, upright: false,
+            mesh: Some(Shape { corners: vec![([0.0; 3], [0.0; 2], [1.0; 4]); 3], poses: vec![pose(0.0), pose(10.0)], faces: None, up: None }) };
+        // A jet that turns about its own axis stands off a wall, its face to the eye.
+        let mut jet = d.clone();
+        jet.mesh = Some(Shape { corners: Vec::new(), poses: vec![pose(0.0)], faces: Some([0.0; 3]), up: Some([0.0, 0.0, 1.0]) });
+        let mut p = Player::new(Catalog { explosions: Default::default(), models: vec![vec![jet]] });
+        p.strike(0, Vec3::ZERO, Vec3::X);
+        let place = p.shown(Vec3::new(40.0, -100.0, 0.0)).next().unwrap().place;
+        assert!((place.transform_vector3(Vec3::Y) - Vec3::X).length() < 1e-4 && (place.transform_vector3(Vec3::Z) + Vec3::Y).length() < 1e-4, "{place:?}");
+        let mut p = Player::new(Catalog { explosions: Default::default(), models: vec![vec![d]] });
+        assert!(p.strike(0, Vec3::new(5.0, 0.0, 0.0), Vec3::X));
+        for _ in 0..15 { p.step(STEP); }
+        let s: Vec<_> = p.shown(Vec3::Y * 100.0).collect();
+        assert_eq!((s.len(), p.particle_count()), (1, 0));
+        // Half its life on, it is halfway along what it struck's normal and half faded.
+        assert!((s[0].place.transform_point3(Vec3::ZERO) - Vec3::new(10.0, 0.0, 0.0)).length() < 0.2, "{:?}", s[0].place);
+        assert!((s[0].color[3] - 0.75).abs() < 0.02);
+        drop(s);
+        for _ in 0..20 { p.step(STEP); }
+        assert_eq!(p.flash_count(), 0);
     }
 }

@@ -82,8 +82,8 @@ impl Flesh {
 /// What a shot met, its impact yet to be shown.
 #[derive(Clone, Copy, Debug)]
 pub enum Struck {
-    /// An actor, at the point, of this material.
-    Actor(&'static str),
+    /// An actor, at the point, of this material, by a shot of this weapon going this way.
+    Actor(&'static str, u32, Vec3),
     /// The world, along this way from the point, so far at most.
     World(Vec3, f32),
 }

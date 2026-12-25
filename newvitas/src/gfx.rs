@@ -207,4 +207,34 @@ pub fn swap_interval() -> i32 {
 pub fn present() {
     // With a system dialog up (the Vita's keyboard) vitaGL runs the dialogs' update too.
     unsafe { sys::vglSwapBuffers(crate::ime::dialog_up() as u8) };
+    #[cfg(all(feature = "devscript", target_os = "vita"))]
+    note_black();
+}
+
+/// Test builds: a line in the log when the picture the display shows is black for more than
+/// three frames, and when it is over (a film of the console cannot tell the game's black from
+/// the camera's).
+#[cfg(all(feature = "devscript", target_os = "vita"))]
+fn note_black() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static FRAMES: AtomicU32 = AtomicU32::new(0);
+    // SAFETY: a plain struct the system fills in.
+    let mut fb: sys::SceDisplayFrameBuf = unsafe { core::mem::zeroed() };
+    fb.size = core::mem::size_of::<sys::SceDisplayFrameBuf>() as u32;
+    if unsafe { sys::sceDisplayGetFrameBuf(&mut fb, 1) } < 0 || fb.base.is_null() {
+        return;
+    }
+    let (w, h, pitch) = (fb.width as usize, fb.height as usize, fb.pitch as usize);
+    let dark = (0..40).all(|k| {
+        let (x, y) = ((k * 7 % 40) * w / 40 + 5, k * h / 40 + 3);
+        // SAFETY: a pixel of the picture shown, 4 bytes each.
+        let c = unsafe { core::ptr::read_volatile((fb.base as *const u32).add(y * pitch + x)) };
+        (0..3).all(|i| c >> (8 * i) & 0xFF < 12)
+    });
+    let n = if dark { FRAMES.fetch_add(1, Relaxed) + 1 } else { FRAMES.swap(0, Relaxed) };
+    if dark && n == 4 {
+        crate::info!("Picture: black");
+    } else if !dark && n >= 4 {
+        crate::info!("Picture: no longer black after {n} frames");
+    }
 }
