@@ -616,10 +616,11 @@ fn manifest_text(data: &Path, plugins: &[&str], page: fnv_util::text::CodePage) 
 }
 
 /// Whether a cook made from `old` has to be made again for `new` (a line an older cooker did not write, and the
-/// cooker's version, are no reason).
+/// cooker's version, are no reason; nor is where the game lies: its files' names and sizes tell one copy from another,
+/// and the same folder can be written in several ways).
 fn another_copy(old: &str, new: &str) -> bool {
     let of = |t: &str, kind: &str| t.lines().filter(|l| l.split(' ').next() == Some(kind)).map(str::to_string).collect::<Vec<_>>();
-    ["data", "plugins", "plugin", "text", "archive"].iter().any(|k| {
+    ["plugins", "plugin", "text", "archive"].iter().any(|k| {
         let was = of(old, k);
         !was.is_empty() && was != of(new, k)
     })
@@ -799,6 +800,7 @@ mod step_tests {
     fn another_copy_is_noticed_and_an_older_cookers_manifest_kept() {
         let (old, new) = ("data D\nplugins a\nplugin a 5\ncooker 0.0.9\n", "data D\nplugins a\nplugin a 5\narchive 9 fallout - meshes.bsa\ncooker 0.1.0\n");
         assert!(!another_copy(old, new) && !another_copy(new, new));
+        assert!(!another_copy(new, &new.replace("data D", "data E:/moved")));
         assert!(another_copy(new, &new.replace("archive 9", "archive 8")) && another_copy(old, &new.replace("a 5", "a 6")));
     }
 
