@@ -404,16 +404,24 @@ pub(crate) fn left_out(dec: &Decoded, o: &SceneObject, by_block: &HashMap<usize,
 
 /// [`extract_swapped`] of what stands in a baked cell: without its glow cards ([`cards`]).
 pub fn extract_scenery(data: &[u8], schema: &Schema, swaps: &[swaps::Swap]) -> Result<Model, MeshError> {
-    extract_all(data, schema, &HashMap::new(), swaps, false, |_, _| {})
+    extract_all(data, schema, &HashMap::new(), swaps, false, false, |_, _| {})
 }
 
 /// Report each emitted shape and its ancestry in exactly the mesh's part order.
 pub fn extract_parts(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [f32; 9])>, swaps: &[swaps::Swap],
     visit: impl FnMut(&SceneObject, &HashMap<usize, &SceneObject>)) -> Result<Model, MeshError> {
-    extract_all(data, schema, pose, swaps, true, visit)
+    extract_all(data, schema, pose, swaps, true, false, visit)
 }
 
-fn extract_all(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [f32; 9])>, swaps: &[swaps::Swap], with_cards: bool,
+/// [`extract_parts`] of a muzzle flash, which is only ever seen from behind the gun: the shapes
+/// under a node that turns to the camera are turned to one looking along the model's +Y, the way
+/// the shot goes, its up the model's +Z. Kept as the file has them they lay flat, a bright streak
+/// to either side of the muzzle (every gun, 2026-12-25).
+pub fn extract_flash(data: &[u8], schema: &Schema) -> Result<Model, MeshError> {
+    extract_all(data, schema, &HashMap::new(), &[], true, true, |_, _| {})
+}
+
+fn extract_all(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [f32; 9])>, swaps: &[swaps::Swap], with_cards: bool, from_behind: bool,
     mut visit: impl FnMut(&SceneObject, &HashMap<usize, &SceneObject>)) -> Result<Model, MeshError> {
     let file = NifFile::parse(data, Some(schema)).map_err(|e| MeshError::Parse(e.to_string()))?;
     let dec = Decoded::new(&file, data, schema);
@@ -443,7 +451,10 @@ fn extract_all(data: &[u8], schema: &Schema, pose: &HashMap<String, ([f32; 3], [
         if !with_cards && cards::card(&dec, o, shape, &by_block, |b| world_of(b, &by_block, &mut world, &dec, pose)).is_some() {
             continue;
         }
-        let Some(t) = world_of(o.block, &by_block, &mut world, &dec, pose) else { continue };
+        let Some(mut t) = world_of(o.block, &by_block, &mut world, &dec, pose) else { continue };
+        if from_behind {
+            t = cards::seen_from_behind(&dec, o, &by_block, t, |b| world_of(b, &by_block, &mut world, &dec, pose));
+        }
         let (mut texture, alpha, unlit) = material_lit(&dec, shape);
         let mut glow = if unlit { None } else { glow(&dec, shape) };
         if !swaps::apply(swapped.get(&o.block), &dec, shape, &mut texture, &mut glow) {

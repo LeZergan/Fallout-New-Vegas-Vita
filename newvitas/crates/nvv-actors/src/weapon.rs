@@ -63,9 +63,13 @@ pub fn model_swapped(out: &mut Out, modl: &str, glow: Glow, swaps: &[nvv_mesh::s
     let mut rig = crate::weapon_motion::Rig::default();
     let mut slots = Vec::new();
     let weapon = path.starts_with("meshes\\weapons\\") && glow == Glow::None;
-    let model = nvv_mesh::extract_parts(&bytes, &out.schema, &HashMap::new(), swaps, |shape, nodes| {
-        if weapon { slots.push(rig.slot(shape, nodes)); }
-    }).map_err(|e| e.to_string())?;
+    let model = if additive {
+        nvv_mesh::extract_flash(&bytes, &out.schema)
+    } else {
+        nvv_mesh::extract_parts(&bytes, &out.schema, &HashMap::new(), swaps, |shape, nodes| {
+            if weapon { slots.push(rig.slot(shape, nodes)); }
+        })
+    }.map_err(|e| e.to_string())?;
     eprintln!("weapon model {path}: {} parts, {} triangles, bounds {:?} .. {:?}", model.parts.len(), model.triangle_count(), model.min, model.max);
 
     // One bone: palette slot 0 is bone 0, which the game leaves at identity.
@@ -406,7 +410,8 @@ fn fireball_texture(bytes: &[u8]) -> Option<String> {
 /// The weapon's muzzle flash and impacts, as lines of `weapon/<id>.txt`:
 /// - `muzzle <model> <seconds> <rotation 9> <translation 3> <scale>`: its projectile's
 ///   flash model (PROJ NAM1, drawn adding its light) and how long it shows, placed by the
-///   weapon model's `ProjectileNode` [as NVForever's shot_fx.rs: under that node];
+///   weapon model's `ProjectileNode`, else `##ProjectileNode` (the gatling laser, the plasma
+///   caster) [decomp tesobjectweap.cpp TESObjectWEAP::GetFireNode @fnv 0x00525700];
 /// - `impact <material> <texture> <seconds>`: the texture of the impact its data set
 ///   (IPDS) has for organic, stone, dirt, metal and wood (the IPCT's model's particles).
 /// - `projectile <PROJ id> <model|-> <kind> [billboard]`: a shot that flies (not hitscan),
@@ -495,7 +500,7 @@ pub fn weapon_fx(lo: &LoadOrder, combat: &fnv_combat::CombatForms, fx: &fnv_comb
             match weapon_model_with(out, m, true) {
                 Ok(name) => {
                     let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
-                    let t = out.vfs.read(&path).and_then(|b| nvv_mesh::node_transform(&b, &out.schema, &["ProjectileNode"]));
+                    let t = out.vfs.read(&path).and_then(|b| nvv_mesh::node_transform(&b, &out.schema, &["ProjectileNode", "##ProjectileNode"]));
                     let (r, tr, sc) = t.map_or(([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [0.0; 3], 1.0), |t| (t.rotation, t.translation, t.scale));
                     let dur = if p.muzzle_flash_duration > 0.0 { p.muzzle_flash_duration } else { 0.05 };
                     text += &format!(

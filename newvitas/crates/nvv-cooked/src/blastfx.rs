@@ -101,6 +101,63 @@ impl Catalog {
     }
 }
 
+/// The particles of what shots strike (IPCT models), and their textures one after another in one
+/// file: a file's opening costs the Vita's card some 57 ms.
+pub const IMPACT_FILE: &str = "combat/impact_fx.json.gz";
+pub const IMPACT_PACK: &str = "combat/impact_tex.pack";
+
+/// What [`IMPACT_FILE`] holds.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ImpactCatalog {
+    /// The impact data set of each weapon.
+    pub weapons: BTreeMap<u32, u32>,
+    /// Each set's bursts by material.
+    pub sets: BTreeMap<u32, BTreeMap<String, Burst>>,
+    pub models: Vec<Vec<Emitter>>,
+    /// Name, offset and length in [`IMPACT_PACK`].
+    pub textures: Vec<(String, u32, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Burst {
+    pub model: usize,
+    /// The way its Z axis points: 0 the surface's normal, 1 back along the shot, 2 the shot thrown
+    /// back by the surface.
+    pub way: u8,
+}
+
+impl Burst {
+    /// The way its Z axis points for a shot going along `dir` that struck a surface facing
+    /// `normal` (Projectile::SpawnCollisionEffects @fnv 0x009c20e0, staging/blk_009c0000_od.cpp).
+    pub fn axis(&self, dir: [f32; 3], normal: [f32; 3]) -> [f32; 3] {
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let back = dir.map(|v| -v);
+        match self.way {
+            1 => back,
+            2 => { let k = 2.0 * dot(normal, back); std::array::from_fn(|i| normal[i] * k - back[i]) }
+            _ => normal,
+        }
+    }
+}
+
+impl ImpactCatalog {
+    pub fn read(file: impl std::io::Read) -> serde_json::Result<Self> {
+        serde_json::from_reader(std::io::BufReader::new(flate2::read::GzDecoder::new(file)))
+    }
+
+    pub fn write(&self, file: impl std::io::Write) -> std::io::Result<()> {
+        let mut compressed = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        serde_json::to_writer(&mut compressed, self)?;
+        compressed.finish()?;
+        Ok(())
+    }
+
+    /// The burst of `weapon`'s shot on `material`.
+    pub fn of(&self, weapon: u32, material: &str) -> Option<Burst> {
+        self.sets.get(self.weapons.get(&weapon)?)?.get(material).copied()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Frame {
     pub rate: f32,
@@ -140,11 +197,69 @@ pub struct Emitter {
     /// is (fire).
     #[serde(default)]
     pub lit: bool,
+    /// Its gravity is the world's, however the model is turned (an add-on node's particles
+    /// live in the world, not in the model).
+    #[serde(default)]
+    pub upright: bool,
+    /// Not particles but one small shape, shown once for the life of its first frame.
+    #[serde(default)]
+    pub mesh: Option<Shape>,
+}
+
+/// A few triangles that an impact shows for a moment (its flash, jet or splash).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shape {
+    /// Three a triangle: the place in the shape, the place in the picture, the colour.
+    pub corners: Vec<([f32; 3], [f32; 2], [f32; 4])>,
+    /// How it stands in the model over its life, evenly spaced: three columns and the place.
+    pub poses: Vec<[f32; 12]>,
+    /// It turns to the camera about this point of the model (its Z to the eye, its Y up); the
+    /// poses are then from there.
+    pub faces: Option<[f32; 3]>,
+    /// It turns to the camera only about this direction of the model, its Y
+    /// (NiBillboardNode ROTATE_ABOUT_UP: a jet stands off the wall it leaves).
+    #[serde(default)]
+    pub up: Option<[f32; 3]>,
+}
+
+impl Shape {
+    /// The most triangles of one.
+    pub const MOST: usize = 64;
+
+    /// Its pose at `life` (0..1).
+    pub fn pose(&self, life: f32) -> [f32; 12] {
+        let at = life.clamp(0.0, 1.0) * self.poses.len().saturating_sub(1) as f32;
+        let Some(a) = self.poses.get(at as usize) else { return [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.] };
+        let b = self.poses.get(at as usize + 1).unwrap_or(a);
+        std::array::from_fn(|k| a[k] + (b[k] - a[k]) * at.fract())
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::Shape;
+
+    #[test]
+    fn a_pose_lies_between_its_neighbours() {
+        let pose = |v: f32| [v; 12];
+        let s = Shape { corners: Vec::new(), poses: vec![pose(0.0), pose(1.0), pose(3.0)], faces: None, up: None };
+        assert_eq!((s.pose(0.0)[0], s.pose(0.25)[0], s.pose(0.75)[5], s.pose(1.0)[11], s.pose(9.0)[0]), (0.0, 0.5, 2.0, 3.0, 3.0));
+        assert_eq!(Shape { poses: Vec::new(), ..s }.pose(0.5)[0], 1.0);
+    }
 }
 
 #[cfg(test)]
 mod placed_tests {
-    use super::PlacedSystems;
+    use super::{Burst, PlacedSystems};
+
+    #[test]
+    fn a_burst_points_off_the_wall_back_at_the_gun_or_away_as_the_shot_would_bounce() {
+        let (dir, up) = ([0.6, 0.0, -0.8], [0.0, 0.0, 1.0]);
+        let at = |way| Burst { model: 0, way }.axis(dir, up);
+        assert_eq!(at(0), up);
+        assert_eq!(at(1), [-0.6, 0.0, 0.8]);
+        assert!(at(2).iter().zip([0.6, 0.0, 0.8]).all(|(a, b)| (a - b).abs() < 1e-6), "{:?}", at(2));
+    }
 
     #[test]
     fn what_the_game_does_not_hold_follows_its_parent_else_its_own_start() {

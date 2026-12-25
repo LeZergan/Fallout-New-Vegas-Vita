@@ -50,6 +50,8 @@ weapons      nvv-actors   {data} {esm} {nif} {out} --weapons {plugins}
 scopes       nvv-actors   {data} {esm} {nif} {out} --scopes {plugins}
 # The explosions' own particle effects (their EXPL models' systems).
 blastfx      nvv-actors   {data} {esm} {nif} {out} --explosion-fx {plugins}
+# The particles of what shots strike.
+impactfx     nvv-actors   {data} {esm} {nif} {out} --impact-fx {plugins}
 # The particles of placed objects: fires, smoke, steam, dust.
 placedfx     nvv-actors   {data} {esm} {nif} {out} --placed-fx {plugins}
 firstperson  nvv-actors   {data} {esm} {nif} {out} --firstperson WeapNV9mmPistol {plugins}

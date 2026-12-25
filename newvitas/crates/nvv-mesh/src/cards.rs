@@ -44,6 +44,53 @@ fn turner<'a>(dec: &Decoded, o: &SceneObject, by_block: &HashMap<usize, &'a Scen
     None
 }
 
+/// Where `t`, the place of a shape in its model, is once the node above it that turns to the camera
+/// has turned to one behind the model, looking along +Y ([`crate::extract_flash`]). The node's +z
+/// goes to the camera and its +y up; of the modes that turn about one axis (1, 5, 9) the +y stays,
+/// and the +z goes as near to the camera as that lets it: up, from above the barrel.
+pub(crate) fn seen_from_behind(dec: &Decoded, o: &SceneObject, by_block: &HashMap<usize, &SceneObject>, t: Transform, mut world: impl FnMut(usize) -> Option<Transform>) -> Transform {
+    let mut at = o.parent;
+    while let Some(n) = at.and_then(|p| by_block.get(&p).copied()) {
+        if n.parent.is_some() && dec.is_a(n.block, "NiBillboardNode") {
+            let Some(w) = world(n.block) else { return t };
+            let mode = dec.get(n.block as i32).and_then(|s| s.int("billboard_mode")).unwrap_or(0);
+            return turned(&t, &w, matches!(mode, 1 | 5 | 9));
+        }
+        at = n.parent;
+    }
+    t
+}
+
+/// `t` under a node standing at `w`, the node turned as [`seen_from_behind`] has it.
+fn turned(t: &Transform, w: &Transform, about_up: bool) -> Transform {
+    let r = &w.rotation;
+    // The turned node's axes in the model (row-major, its x, y and z the columns).
+    let to = if about_up {
+        let y = [r[1], r[4], r[7]];
+        let up = [0.0, -0.5, 1.0];
+        let along: f32 = (0..3).map(|k| up[k] * y[k]).sum();
+        let z: [f32; 3] = std::array::from_fn(|k| up[k] - along * y[k]);
+        let long = z.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if long < 1e-3 {
+            return t.clone();
+        }
+        let z = z.map(|v| v / long);
+        let x = [y[1] * z[2] - y[2] * z[1], y[2] * z[0] - y[0] * z[2], y[0] * z[1] - y[1] * z[0]];
+        [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]]
+    } else {
+        [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0]
+    };
+    // The change of the node's turn: `to` after its own undone.
+    let by: [f32; 9] = std::array::from_fn(|i| (0..3).map(|k| to[i / 3 * 3 + k] * r[i % 3 * 3 + k]).sum());
+    let turn = |v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|i| (0..3).map(|k| by[i * 3 + k] * v[k]).sum()) };
+    let off = turn(std::array::from_fn(|k| t.translation[k] - w.translation[k]));
+    Transform {
+        rotation: std::array::from_fn(|i| (0..3).map(|k| by[i / 3 * 3 + k] * t.rotation[k * 3 + i % 3]).sum()),
+        translation: std::array::from_fn(|k| w.translation[k] + off[k]),
+        ..t.clone()
+    }
+}
+
 /// The card a shape is; `world`: its place in the model, `None` when it is no flat blended
 /// shape under such a node.
 pub(crate) fn card(dec: &Decoded, o: &SceneObject, shape: &Struct, by_block: &HashMap<usize, &SceneObject>, mut world: impl FnMut(usize) -> Option<Transform>) -> Option<Card> {
@@ -124,4 +171,27 @@ pub fn cards(data: &[u8], schema: &Schema) -> Result<Vec<Card>, MeshError> {
         .filter_map(|o| card(&dec, o, dec.get(o.block as i32)?, &by_block, |b| crate::world_of(b, &by_block, &mut world, &dec, &HashMap::new())))
         .filter(|c| c.color[3] > 0.0)
         .collect())
+}
+
+#[cfg(test)]
+mod flash_tests {
+    use super::*;
+
+    #[test]
+    fn a_flash_faces_who_fires_and_its_flames_stay_along_the_barrel() {
+        let at = |rotation| Transform { rotation, translation: [0.25, 8.5, -0.3], scale: 1.0 };
+        let flat = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        // The round glow, lying flat in the file, stands across the barrel about the same middle.
+        let w = at(flat);
+        let t = turned(&w, &w, false);
+        let p = apply(&t, [10.0, 5.0, 0.0]);
+        assert!((p[0] - 10.25).abs() < 1e-4 && (p[1] - 8.5).abs() < 1e-4 && (p[2] - 4.7).abs() < 1e-4, "{p:?}");
+        // The flames, on edge in the file, keep their length along +Y and lie open to the eye above.
+        let w = at([0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0]);
+        let t = turned(&w, &w, true);
+        let along = apply(&t, [0.0, 20.0, 0.0]);
+        assert!((along[1] - 28.5).abs() < 1e-3 && (along[0] - 0.25).abs() < 1e-3);
+        let side = apply(&t, [6.0, 0.0, 0.0]);
+        assert!((side[0] - 0.25).abs() > 5.9 && (side[2] + 0.3).abs() < 1e-3, "{side:?}");
+    }
 }

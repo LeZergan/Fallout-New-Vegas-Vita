@@ -71,6 +71,63 @@ impl Pool {
     }
 }
 
+/// How deep the land lies under the cells' water (`water/depth.nvd`): a tile of
+/// [`DepthMap::TILE`] squared for each of [`WaterData::cells`], in their order, one byte a point
+/// from the cell's south-west corner to its north-east one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DepthMap {
+    pub tiles: Vec<u8>,
+}
+
+impl DepthMap {
+    pub const FILE: &'static str = "water/depth.nvd";
+    pub const TILE: usize = 17;
+    /// The deepest told apart; a byte is the root of the share, finest at the shore.
+    pub const DEEPEST: f32 = 1024.0;
+
+    pub fn encode(depth: f32) -> u8 {
+        ((depth / Self::DEEPEST).clamp(0.0, 1.0).sqrt() * 255.0).round() as u8
+    }
+
+    /// The tile of a cell whose land has `heights` (33 x 33, 128 units apart) under `water`.
+    pub fn tile(heights: Option<&[f32]>, water: f32) -> Vec<u8> {
+        (0..Self::TILE * Self::TILE).map(|i| {
+            let (x, y) = (i % Self::TILE * 2, i / Self::TILE * 2);
+            heights.and_then(|h| h.get(y * 33 + x)).map_or(255, |h| Self::encode(water - h))
+        }).collect()
+    }
+
+    pub fn write(&self) -> Vec<u8> {
+        let mut out = b"NVD1".to_vec();
+        out.extend(((self.tiles.len() / (Self::TILE * Self::TILE)) as u32).to_le_bytes());
+        out.extend(&self.tiles);
+        out
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<DepthMap> {
+        let count = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+        let tiles = bytes.get(8..)?;
+        (bytes.starts_with(b"NVD1") && count.checked_mul(Self::TILE * Self::TILE)? == tiles.len()).then(|| DepthMap { tiles: tiles.to_vec() })
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::DepthMap;
+
+    #[test]
+    fn a_tile_goes_from_the_shore_down_and_comes_back_whole() {
+        let land: Vec<f32> = (0..33 * 33).map(|i| 100.0 - (i % 33) as f32 * 32.0).collect();
+        let tile = DepthMap::tile(Some(&land), 100.0);
+        assert_eq!((tile[0], tile[16], tile[17]), (0, 255, 0));
+        assert_eq!(tile[4], DepthMap::encode(256.0));
+        assert!(DepthMap::tile(None, 0.0).iter().all(|&b| b == 255));
+        let map = DepthMap { tiles: tile };
+        assert_eq!(DepthMap::read(&map.write()), Some(map.clone()));
+        assert_eq!(DepthMap::read(&map.write()[..200]), None);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WaterData {
     pub types: Vec<WaterLook>,

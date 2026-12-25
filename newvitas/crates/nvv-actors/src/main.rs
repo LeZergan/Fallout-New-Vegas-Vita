@@ -536,7 +536,7 @@ impl Out {
 
     /// Notes how much cooked texture `name` shines, from the maps beside `diffuse`.
     fn note_shine(&mut self, name: &str, diffuse: &str) {
-        let normal = nvv_cook::relief::normal_path(diffuse).and_then(|p| self.vfs.read(&p));
+        let normal = nvv_cook::relief::normal_paths(diffuse).find_map(|p| self.vfs.read(&p));
         let mask = nvv_cook::relief::mask_path(diffuse).and_then(|p| self.vfs.read(&p));
         if let Some(s) = nvv_cook::relief::shine(normal.as_deref(), mask.as_deref()) {
             self.shine.insert(name.to_string(), s);
@@ -1632,8 +1632,10 @@ fn main() {
     let arms_only = args.iter().position(|a| a == "--arms").map(|i| args.remove(i)).is_some();
     let pipboy_only = args.iter().position(|a| a == "--pipboy").map(|i| args.remove(i)).is_some();
     let explosion_fx = args.iter().position(|a| a == "--explosion-fx").map(|i| args.remove(i)).is_some();
+    let impact_fx = args.iter().position(|a| a == "--impact-fx").map(|i| args.remove(i)).is_some();
     let placed_fx = args.iter().position(|a| a == "--placed-fx").map(|i| args.remove(i)).is_some();
     let effects_only = args.iter().position(|a| a == "--ammo-effects").map(|i| args.remove(i)).is_some();
+    let flashes_only = args.iter().position(|a| a == "--flashes").map(|i| args.remove(i)).is_some();
     let weapons_all = args.iter().position(|a| a == "--weapons").map(|i| args.remove(i)).is_some();
     let scopes_only = args.iter().position(|a| a == "--scopes").map(|i| args.remove(i)).is_some();
     let thirdperson_only = args.iter().position(|a| a == "--thirdperson-animations").map(|i| args.remove(i)).is_some();
@@ -1701,10 +1703,29 @@ fn main() {
         println!("{} ammunition effects", combat.ammo_effects.len());
         return;
     }
+    if flashes_only {
+        // The guns' muzzle flash models alone.
+        let combat = fnv_combat::CombatForms::build(&lo, &schema);
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
+        let models: std::collections::BTreeSet<String> = combat.projectiles.values().filter_map(|p| p.muzzle_flash_model.as_deref()).filter(|m| !m.trim().is_empty()).map(str::to_ascii_lowercase).collect();
+        for m in &models {
+            match weapon::weapon_model_with(&mut out, m, true) {
+                Ok(name) => println!("flash {name} {m}"),
+                Err(e) => eprintln!("muzzle flash {m}: {e}"),
+            }
+        }
+        return;
+    }
     if explosion_fx {
         let forms = fnv_combat::CombatForms::build(&lo, &schema);
         let mut vfs = nvv_cook::Vfs::open(&data, &names);
-        blastfx::cook(&forms, &nif_schema, &mut vfs, &out_dir).expect("cook explosion particles");
+        blastfx::cook(&forms, &blastfx::addons(&lo), &nif_schema, &mut vfs, &out_dir).expect("cook explosion particles");
+        return;
+    }
+    if impact_fx {
+        let fx = fnv_combat::fx::FxForms::build(&lo, &schema);
+        let mut vfs = nvv_cook::Vfs::open(&data, &names);
+        println!("{}", blastfx::cook_impacts(&fx, &blastfx::addons(&lo), &nif_schema, &mut vfs, &out_dir).expect("cook impact particles"));
         return;
     }
     if imads_only {

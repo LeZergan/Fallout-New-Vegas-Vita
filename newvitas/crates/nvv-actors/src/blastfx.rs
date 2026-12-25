@@ -4,11 +4,11 @@ use fnv_nif::scene::{mesh_data, scene_objects, Decoded, Transform};
 use fnv_nif::value::{Struct, Value};
 use fnv_nif::NifFile;
 use glam::{Affine3A, Mat3, Vec3};
-use nvv_cooked::blastfx::{Catalog, Emitter, Frame, FILE, MAX_EMISSION_SECONDS, SAMPLE_HZ, TEXTURES};
+use nvv_cooked::blastfx::{Catalog, Emitter, Frame, Shape, FILE, MAX_EMISSION_SECONDS, SAMPLE_HZ, TEXTURES};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-pub fn cook(forms: &fnv_combat::CombatForms, schema: &fnv_nif::schema::Schema, vfs: &mut nvv_cook::Vfs, out: &Path) -> Result<(), String> {
+pub fn cook(forms: &fnv_combat::CombatForms, addons: &Addons, schema: &fnv_nif::schema::Schema, vfs: &mut nvv_cook::Vfs, out: &Path) -> Result<(), String> {
     let mut effects = Catalog::default();
     let mut models = HashMap::<String, Option<usize>>::new();
     let mut saved = HashMap::<String, Option<String>>::new();
@@ -31,7 +31,7 @@ pub fn cook(forms: &fnv_combat::CombatForms, schema: &fnv_nif::schema::Schema, v
             let bytes = vfs.read(&path)?;
             let trace = std::env::var("NVV_BLAST_TRACE").is_ok_and(|query| path.contains(&query));
             if trace { eprintln!("{path}: {} bytes", bytes.len()); }
-            let emitters: Vec<_> = parse(&bytes, schema, &mut unsupported, trace, false).into_iter().filter_map(|mut emitter| {
+            let emitters: Vec<_> = whole(&bytes, addons, vfs, schema, &mut unsupported, trace, false).into_iter().filter_map(|mut emitter| {
                 emitter.texture = save_texture(&mut saved, vfs, out, &emitter.texture)?;
                 Some(emitter)
             }).collect();
@@ -57,12 +57,59 @@ pub fn cook(forms: &fnv_combat::CombatForms, schema: &fnv_nif::schema::Schema, v
     Ok(())
 }
 
+/// `--impact-fx`: the particle systems of what shots strike, by impact data set and material
+/// (IPDS, IPCT), and their textures in one file.
+pub fn cook_impacts(fx: &fnv_combat::fx::FxForms, addons: &Addons, schema: &fnv_nif::schema::Schema, vfs: &mut nvv_cook::Vfs, out: &Path) -> Result<String, String> {
+    use nvv_cooked::blastfx::{Burst, ImpactCatalog, IMPACT_FILE, IMPACT_PACK};
+    let mut set = ImpactCatalog::default();
+    let mut models = HashMap::<String, Option<usize>>::new();
+    let mut unsupported = BTreeSet::new();
+    let mut without = BTreeSet::new();
+    let mut pack = Vec::new();
+    set.weapons = fx.weapons.iter().filter_map(|(id, w)| Some((id.0, w.impact_dataset?.0))).collect();
+    for id in set.weapons.values().copied().collect::<BTreeSet<_>>() {
+        for material in fnv_combat::fx::IMPACT_MATERIALS {
+            let Some(impact) = fx.impact(fnv_sim::FormId(id), material) else { continue };
+            let Some(model) = &impact.model else { continue };
+            let path = format!("meshes\\{}", model.to_ascii_lowercase().replace('/', "\\").trim_start_matches("meshes\\"));
+            let index = *models.entry(path.clone()).or_insert_with(|| {
+                let trace = std::env::var("NVV_BLAST_TRACE").is_ok_and(|q| path.contains(&q));
+                let bytes = vfs.read(&path)?;
+                let mut all = whole(&bytes, addons, vfs, schema, &mut unsupported, trace, false);
+                all.extend(flashes(&bytes, schema, impact.effect_duration, trace));
+                let emitters: Vec<_> = all.into_iter().filter_map(|mut e| {
+                    let name = nvv_cook::hash_name(&e.texture);
+                    if !set.textures.iter().any(|t| t.0 == name) {
+                        let bytes = fx_texture(vfs, &e.texture, 128)?;
+                        set.textures.push((name.clone(), pack.len() as u32, bytes.len() as u32));
+                        pack.extend(bytes);
+                    }
+                    e.texture = name;
+                    Some(e)
+                }).collect();
+                if emitters.is_empty() { return None; }
+                set.models.push(emitters);
+                Some(set.models.len() - 1)
+            });
+            let Some(model) = index else { without.insert(path); continue };
+            let way = match impact.orientation.as_deref() { Some("Projectile Vector") => 1, Some("Projectile Reflection") => 2, _ => 0 };
+            set.sets.entry(id).or_default().insert(material.to_string(), Burst { model, way });
+        }
+    }
+    std::fs::create_dir_all(out.join("combat")).map_err(|e| e.to_string())?;
+    std::fs::write(out.join(IMPACT_PACK), &pack).map_err(|e| e.to_string())?;
+    set.write(std::fs::File::create(out.join(IMPACT_FILE)).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(format!("impact particles: {} weapons, {} sets, {} models, {} emitters, {} textures ({} KiB); models with none: {without:?}; modifiers left out: {unsupported:?}",
+        set.weapons.len(), set.sets.len(), set.models.len(), set.models.iter().map(Vec::len).sum::<usize>(), set.textures.len(), pack.len() / 1024))
+}
+
 /// `--placed-fx`: the particle systems of every placed object's model (fires, smoke, steam,
 /// dust devils), for the Vita to play around the player.
 #[allow(clippy::too_many_arguments)]
 pub fn cook_placed(lo: &fnv_esm::LoadOrder, esm: &fnv_esm::Schema, ix: &fnv_world::WorldIndex, forms: &fnv_sim::FormStore, interiors: &std::collections::HashSet<u32>, worlds: &[u32], schema: &fnv_nif::schema::Schema, vfs: &mut nvv_cook::Vfs, out: &Path) -> Result<String, String> {
     use nvv_cooked::blastfx::{PlacedCatalog, PlacedSystems, PLACED_FILE};
     let mut set = PlacedCatalog::default();
+    let addons = addons(lo);
     let mut models = HashMap::<String, Option<usize>>::new();
     let mut saved = HashMap::<String, Option<String>>::new();
     let mut unsupported = BTreeSet::new();
@@ -87,8 +134,8 @@ pub fn cook_placed(lo: &fnv_esm::LoadOrder, esm: &fnv_esm::Schema, ix: &fnv_worl
         let path = format!("meshes\\{}", path.to_ascii_lowercase().replace('/', "\\").trim_start_matches("meshes\\"));
         let model = *models.entry(path.clone()).or_insert_with(|| {
             // Most models have none: their bytes tell without a parse.
-            let bytes = vfs.read(&path).filter(|b| b.windows(14).any(|w| w == b"ParticleSystem"))?;
-            let emitters: Vec<_> = parse(&bytes, schema, &mut unsupported, false, true).into_iter().filter_map(|mut e| {
+            let bytes = vfs.read(&path).filter(|b| b.windows(14).any(|w| w == b"ParticleSystem") || b.windows(11).any(|w| w == b"BSValueNode"))?;
+            let emitters: Vec<_> = whole(&bytes, &addons, vfs, schema, &mut unsupported, false, true).into_iter().filter_map(|mut e| {
                 e.texture = save_texture(&mut saved, vfs, out, &e.texture)?;
                 Some(e)
             }).collect();
@@ -125,16 +172,21 @@ pub fn cook_placed(lo: &fnv_esm::LoadOrder, esm: &fnv_esm::Schema, ix: &fnv_worl
 /// An effect texture for the Vita, at most 256 texels wide; its cooked name.
 fn save_texture(saved: &mut HashMap<String, Option<String>>, vfs: &mut nvv_cook::Vfs, out: &Path, key: &str) -> Option<String> {
     saved.entry(key.to_string()).or_insert_with(|| {
-        let bytes = vfs.read(key)?;
-        let header = fnv_dds::DdsHeader::parse(&bytes).ok()?;
-        // Cap large textures but leave small flipbooks intact.
-        let size = header.level_dims(0);
-        let mip = (0..5).find(|&i| header.level_dims(i).0.max(header.level_dims(i).1) <= 256).unwrap_or(4);
-        let bytes = if size.0.max(size.1) <= 256 { bytes } else { nvv_cook::strip_mips(&bytes, mip)? };
+        let bytes = fx_texture(vfs, key, 256)?;
         let name = nvv_cook::hash_name(key);
         std::fs::write(out.join(TEXTURES).join(&name), bytes).ok()?;
         Some(name)
     }).clone()
+}
+
+/// The texture `key`, at most `most` texels wide.
+fn fx_texture(vfs: &mut nvv_cook::Vfs, key: &str, most: u32) -> Option<Vec<u8>> {
+    let bytes = vfs.read(key)?;
+    let header = fnv_dds::DdsHeader::parse(&bytes).ok()?;
+    // Cap large textures but leave small flipbooks intact.
+    let size = header.level_dims(0);
+    let mip = (0..5).find(|&i| header.level_dims(i).0.max(header.level_dims(i).1) <= most).unwrap_or(4);
+    if size.0.max(size.1) <= most { Some(bytes) } else { nvv_cook::strip_mips(&bytes, mip) }
 }
 
 fn finite(v: f32, fallback: f32) -> f32 {
@@ -147,6 +199,165 @@ fn float(s: &Struct, name: &str, fallback: f32) -> f32 {
 
 fn affine(t: &Transform) -> Affine3A {
     Affine3A::from_mat3_translation(Mat3::from_cols_array(&t.rotation).transpose() * t.scale, t.translation.into())
+}
+
+/// The models of the add-on nodes (ADDN) by their number.
+pub type Addons = HashMap<i64, String>;
+
+pub fn addons(lo: &fnv_esm::LoadOrder) -> Addons {
+    let mut out = Addons::new();
+    for d in lo.index.values().filter_map(|v| v.last()) {
+        let r = lo.records[d.plugin as usize][d.ordinal as usize];
+        if &r.header.sig != b"ADDN" { continue; }
+        let Ok(subs) = r.subrecords() else { continue };
+        let of = |sig: &[u8; 4]| subs.iter().find(|s| &s.sig == sig).map(|s| s.data.to_vec());
+        let (Some(number), Some(model)) = (of(b"DATA"), of(b"MODL")) else { continue };
+        let Some(number) = number.get(..4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])) else { continue };
+        let model = String::from_utf8_lossy(&model).trim_end_matches('\0').to_ascii_lowercase().replace('/', "\\");
+        out.insert(number as i64, format!("meshes\\{}", model.trim_start_matches("meshes\\")));
+    }
+    out
+}
+
+/// The emitters of a model and of the add-on nodes in it: a `BSValueNode` names an ADDN record,
+/// whose own model's particles are made where the node is (the game's dirt, sparks, blood,
+/// smoke and small fires are all such), in the world and not in the model.
+fn whole(bytes: &[u8], addons: &Addons, vfs: &mut nvv_cook::Vfs, schema: &fnv_nif::schema::Schema, unsupported: &mut BTreeSet<String>, trace: bool, placed: bool) -> Vec<Emitter> {
+    let mut out = parse(bytes, schema, unsupported, trace, placed);
+    let Ok(file) = NifFile::parse(bytes, Some(schema)) else { return out };
+    let dec = Decoded::new(&file, bytes, schema);
+    let objects = scene_objects(&file, &dec);
+    let by_block: HashMap<_, _> = objects.iter().map(|o| (o.block, o)).collect();
+    for (i, b) in file.blocks.iter().enumerate() {
+        if b.type_name != "BSValueNode" { continue; }
+        let Some(path) = dec.get(i as i32).and_then(|s| addons.get(&s.int("value")?)) else { continue };
+        let mut at = Affine3A::IDENTITY;
+        let mut node = by_block.get(&i);
+        for _ in 0..128 {
+            // (The root's own place is the reference's.)
+            let Some(o) = node.filter(|o| o.parent.is_some()) else { break };
+            at = affine(&o.transform) * at;
+            node = o.parent.and_then(|p| by_block.get(&p));
+        }
+        let Some(bytes) = vfs.read(path) else { continue };
+        if trace { eprintln!("  add-on {path} at {:?}", at.translation); }
+        let k = at.transform_vector3(Vec3::X).length();
+        for mut e in parse(&bytes, schema, unsupported, trace, placed) {
+            for f in &mut e.frames {
+                f.offset = at.transform_point3(f.offset.into()).to_array();
+                f.axis = f.axis.map(|a| at.transform_vector3(a.into()).normalize_or(a.into()).to_array());
+                f.speed *= k;
+                f.radius *= k;
+            }
+            e.points.iter_mut().for_each(|p| *p = at.transform_vector3((*p).into()).to_array());
+            e.volume = e.volume.map(|v| v * k);
+            e.variation[0] *= k;
+            e.variation[1] *= k;
+            e.upright = true;
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// The small shapes of an impact's model that swell and fade (a flash, a jet, a splash), each
+/// with its triangles, its colours and its way over its life.
+fn flashes(bytes: &[u8], schema: &fnv_nif::schema::Schema, lasts: f32, trace: bool) -> Vec<Emitter> {
+    const SAMPLES: usize = 24;
+    let Ok(file) = NifFile::parse(bytes, Some(schema)) else { return Vec::new() };
+    let dec = Decoded::new(&file, bytes, schema);
+    let objects = scene_objects(&file, &dec);
+    let by_block: HashMap<_, _> = objects.iter().map(|o| (o.block, o)).collect();
+    let type_of = |i: i32| file.blocks.get(i as usize).map_or("", |b| b.type_name.as_str());
+    // A block's own controllers, with their interpolators.
+    let controllers = |block: i32| {
+        let mut out = Vec::new();
+        let mut c = dec.get(block).and_then(|s| s.block_ref("controller")).unwrap_or(-1);
+        while let Some(s) = dec.get(c).filter(|_| out.len() < 16) {
+            out.push((type_of(c), s.block_ref("interpolator").unwrap_or(-1), float(s, "stop_time", 0.0)));
+            c = s.block_ref("next_controller").unwrap_or(-1);
+        }
+        out
+    };
+    let mut out = Vec::new();
+    for o in objects.iter().filter(|o| fnv_nif::scene::SHAPE_TYPES.contains(&o.type_name.as_str())) {
+        let Some(shape) = dec.get(o.block as i32) else { continue };
+        let props = shape.refs("properties").unwrap_or_default();
+        if !props.iter().any(|&p| type_of(p) == "BSShaderNoLightingProperty") { continue; }
+        let Some(texture) = props.iter().find_map(|&p| dec.get(p)?.text("file_name").and_then(nvv_mesh::normalize_texture)) else { continue };
+        let Some(flags) = props.iter().find(|&&p| type_of(p) == "NiAlphaProperty").and_then(|&p| dec.get(p)?.int("flags")).filter(|f| f & 1 != 0) else { continue };
+        let Some(mesh) = shape.block_ref("data").and_then(|d| dec.get(d)).map(mesh_data).filter(|m| m.positions.len() >= 3) else { continue };
+        let material = props.iter().find(|&&p| type_of(p) == "NiMaterialProperty").copied().unwrap_or(-1);
+        let fade = controllers(material).into_iter().find(|c| c.0 == "NiAlphaController");
+        let alpha = dec.get(material).map_or(1.0, |m| float(m, "alpha", 1.0));
+        let glow = dec.get(material).and_then(|m| m.floats("emissive_color")).and_then(|c| <[f32; 3]>::try_from(c).ok()).unwrap_or([1.0; 3]);
+        let most = glow.iter().copied().fold(0.0, f32::max);
+        let tint = if most > 0.0 { glow.map(|c| (c / most).clamp(0.0, 1.0)) } else { [1.0; 3] };
+        // Its nodes from itself up to the root, or to one that turns to the camera, each with its track.
+        let mut chain = Vec::new();
+        let mut above = Affine3A::IDENTITY;
+        let mut turns = false;
+        let mut up: Option<Vec3> = None;
+        let mut node = Some(o);
+        while let Some(n) = node.filter(|_| chain.len() < 32) {
+            if turns {
+                let n = affine(&n.transform);
+                above = n * above;
+                up = up.map(|u| n.transform_vector3(u));
+            } else {
+                turns = n.type_name == "NiBillboardNode";
+                let moves = controllers(n.block as i32).into_iter().find(|c| c.0 == "NiTransformController");
+                chain.push((n.transform.clone(), moves.and_then(|c| anim::transform_track(&dec, c.1, type_of(c.1))), moves.map_or(0.0, |c| c.2)));
+                if turns {
+                    let own = affine(&n.transform);
+                    let mode = dec.get(n.block as i32).and_then(|s| s.int("billboard_mode")).unwrap_or(0);
+                    up = matches!(mode, 1 | 5 | 9).then(|| own.transform_vector3(Vec3::Y));
+                    above = Affine3A::from_scale_rotation_translation(Vec3::splat(own.transform_vector3(Vec3::X).length()), glam::Quat::IDENTITY, own.translation.into());
+                    chain.last_mut().unwrap().0 = Transform { rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.], translation: [0.0; 3], scale: 1.0 };
+                }
+            }
+            node = n.parent.and_then(|p| by_block.get(&p)).copied();
+        }
+        let ends = chain.iter().map(|c| c.2).fold(fade.map_or(0.0, |f| f.2), f32::max);
+        let life = if ends > 0.0 && lasts > 0.0 { ends.min(lasts) } else { ends.max(lasts) }.clamp(0.05, 4.0);
+        let at = |t: f32| {
+            let mut m = Affine3A::IDENTITY;
+            for (own, track, _) in &chain {
+                let (scale, turn, place) = affine(own).to_scale_rotation_translation();
+                let (mut scale, mut turn, mut place) = (scale.x, turn, place);
+                if let Some(k) = track {
+                    if let Some([s]) = k.scale.sample(t).filter(|s| s[0].is_finite()) { scale = s; }
+                    if let Some([w, x, y, z]) = k.rotation_at(t) { turn = glam::Quat::from_xyzw(x, y, z, w); }
+                    if let Some(p) = k.translation.sample(t).filter(|p| p.iter().all(|v| v.is_finite())) { place = p.into(); }
+                }
+                m = Affine3A::from_scale_rotation_translation(Vec3::splat(scale), turn, place) * m;
+            }
+            m
+        };
+        let times: Vec<f32> = (0..=SAMPLES).map(|i| life * i as f32 / SAMPLES as f32).collect();
+        let grown = Affine3A::from_scale(Vec3::splat(above.transform_vector3(Vec3::X).length()));
+        let poses: Vec<[f32; 12]> = times.iter().map(|&t| if turns { grown * at(t) } else { at(t) }.to_cols_array()).collect();
+        if !poses.iter().flatten().all(|v| v.is_finite()) || mesh.triangles.len() > Shape::MOST { continue; }
+        let corners: Vec<_> = mesh.triangles.iter().flatten().filter_map(|&i| {
+            let i = i as usize;
+            Some((*mesh.positions.get(i)?, mesh.uv_sets.first().and_then(|s| s.get(i)).copied().unwrap_or_default(), mesh.colors.get(i).copied().unwrap_or([1.0; 4])))
+        }).collect();
+        if corners.is_empty() || corners.len() % 3 != 0 { continue; }
+        let color = times.iter().map(|&t| {
+            let a = fade.and_then(|f| match anim::value_track(&dec, f.1, type_of(f.1)) { Some(ValueTrack::Float(k)) => k.sample(t), _ => None }).map_or(alpha, |[a]| a);
+            [tint[0], tint[1], tint[2], finite(a, 0.0).clamp(0.0, 1.0)]
+        }).collect();
+        if trace { eprintln!("  flash {:?}: {} triangles, {life} s, to the camera {turns} about {up:?}, {texture}, from {:?} to {:?}", o.name, corners.len() / 3, poses[0], poses[SAMPLES]); }
+        out.push(Emitter {
+            texture, blend: [((flags >> 1) & 15) as u8, ((flags >> 5) & 15) as u8], max: 1, shape: 0, volume: [0.0; 3], points: Vec::new(),
+            variation: [0.0; 5], spin: [0.0; 4], spin_random_sign: false, gravity: [0.0; 3], drag: 0.0, grow_fade: [0.0, 0.0, 1.0],
+            color, uv: Vec::new(), lit: false, upright: false,
+            mesh: Some(Shape { corners, poses, faces: turns.then(|| above.translation.to_array()), up: up.map(|u| u.normalize_or(Vec3::Z).to_array()) }),
+            frames: vec![Frame { rate: SAMPLE_HZ, offset: [0.0; 3], axis: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], speed: 0.0,
+                radius: 1.0, life, declination: 0.0, planar_angle: 0.0 }],
+        });
+    }
+    out
 }
 
 /// The emitters of a model. `placed`: it stands in the world and its effect goes round (its
@@ -335,7 +546,7 @@ fn parse(bytes: &[u8], schema: &fnv_nif::schema::Schema, unsupported: &mut BTree
                 texture: texture.clone(), blend, max, shape, volume: volume.map(|x| x * k), points,
                 variation: [f("speed_variation", 0.0) * k, f("radius_variation", 0.0) * k, f("life_span_variation", 0.0), f("declination_variation", 0.0), f("planar_angle_variation", 0.0)],
                 spin: [0.0; 4], spin_random_sign: false, gravity: [0.0; 3], drag: 0.0, grow_fade: [0.0, 0.0, 1.0],
-                color: vec![[1.0; 4]], uv: uv.clone(), frames, lit,
+                color: vec![[1.0; 4]], uv: uv.clone(), frames, lit, upright: false, mesh: None,
             };
             for &r in modifiers {
                 let Some(s) = dec.get(r) else { continue };

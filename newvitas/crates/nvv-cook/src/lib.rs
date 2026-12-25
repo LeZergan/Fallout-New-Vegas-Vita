@@ -262,7 +262,7 @@ pub fn whole_texture(vfs: &mut Vfs, path: &str, bytes: Vec<u8>) -> Option<(Vec<u
     let h = fnv_dds::DdsHeader::parse(&bytes).ok()?;
     let (w, hh) = h.level_dims(0);
     let strength = relief::strength(path);
-    let normal = if strength > 0.0 { relief::normal_path(path).and_then(|n| vfs.read(&n)) } else { None };
+    let normal = if strength > 0.0 { relief::normal_paths(path).find_map(|n| vfs.read(&n)) } else { None };
     let raised = normal.and_then(|n| relief::with_relief(&bytes, &n, strength));
     Some((raised.unwrap_or(bytes), w.max(hh) as u32))
 }
@@ -1375,6 +1375,7 @@ impl<'a> Cooker<'a> {
         let (default_height, default_type) = esm::world_water(&wrld, &self.store.remapper(wrld.plugin));
         let mut data = WaterData::default();
         let mut type_index: HashMap<u32, Option<u16>> = HashMap::new();
+        let mut depth = nvv_cooked::water::DepthMap { tiles: Vec::new() };
         for y in -64..64 {
             for x in -64..64 {
                 let Some(cell) = self.store.exterior_cell(world, x, y) else { continue };
@@ -1405,6 +1406,7 @@ impl<'a> Cooker<'a> {
                 };
                 let Some(look) = look else { continue };
                 data.cells.push(WaterCell { grid: (x, y), height, look });
+                depth.tiles.extend(nvv_cooked::water::DepthMap::tile(scene.land.as_ref().and_then(|l| l.heights.as_deref()), height));
             }
         }
         stats.cells_written = data.cells.len();
@@ -1412,6 +1414,7 @@ impl<'a> Cooker<'a> {
         let dir = self.out.join("water");
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("water.txt"), data.write())?;
+        std::fs::write(self.out.join(nvv_cooked::water::DepthMap::FILE), depth.write())?;
         Ok(stats)
     }
 

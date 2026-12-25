@@ -28,6 +28,14 @@ pub fn normal_path(path: &str) -> Option<String> {
     (!stem.ends_with("_n")).then(|| format!("{stem}_n.dds"))
 }
 
+/// The names a diffuse texture's normal map may have, the likeliest first: many of New
+/// Vegas's own weapons have `x_d.dds` beside `x_n.dds` [observed: 25 of the 46 weapon
+/// pictures without an `x_d_n.dds`].
+pub fn normal_paths(path: &str) -> impl Iterator<Item = String> {
+    let bare = path.to_ascii_lowercase().strip_suffix("_d.dds").map(|s| format!("{s}_n.dds"));
+    normal_path(path).into_iter().chain(bare)
+}
+
 /// The environment mask of a diffuse texture, by the game's naming (`x.dds`, `x_m.dds`).
 pub fn mask_path(path: &str) -> Option<String> {
     let stem = path.to_ascii_lowercase().strip_suffix(".dds")?.to_string();
@@ -291,6 +299,8 @@ mod tests {
     fn which_textures_have_relief() {
         assert_eq!(normal_path(r"textures\a\B.dds").as_deref(), Some(r"textures\a\b_n.dds"));
         assert_eq!(normal_path(r"textures\a\b_n.dds"), None);
+        assert_eq!(normal_paths(r"textures\a\B_d.dds").collect::<Vec<_>>(), [r"textures\a\b_d_n.dds", r"textures\a\b_n.dds"]);
+        assert_eq!(normal_paths(r"textures\a\b_n.dds").count(), 0);
         assert_eq!(strength(r"textures\interface\x.dds"), 0.0);
         assert_eq!(strength(r"textures\architecture\x.dds"), 1.0);
     }

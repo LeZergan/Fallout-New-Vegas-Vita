@@ -56,7 +56,7 @@ fn main() {
                 cur = n.parent;
             }
         }
-        if let Ok((shapes, _)) = nvv_mesh::actor::part_shapes_framed(&data, &schema, &sk, false, None, lp.starts_with("meshes\\creatures\\"), &mut |_, _, _| {}) {
+        if let Ok((shapes, _)) = nvv_mesh::actor::part_shapes_framed(&data, &schema, &sk, false, None, &[], lp.starts_with("meshes\\creatures\\"), &mut |_, _, _| {}) {
             for s in shapes.iter().filter(|s| !s.skinned) {
                 let c = s.positions.iter().fold([0.0f32; 3], |acc, p| [acc[0] + p[0], acc[1] + p[1], acc[2] + p[2]]).map(|x| x / s.positions.len().max(1) as f32);
                 println!("  cooked {:?} centre {c:?} on bone {}", s.name, sk.bones[s.bones[0][0] as usize].name);

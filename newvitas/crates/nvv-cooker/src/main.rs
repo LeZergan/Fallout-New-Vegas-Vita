@@ -1039,10 +1039,10 @@ mod step_tests {
     fn the_built_in_list_is_sound() {
         let steps = parse_steps(STEPS).unwrap();
         // 43, then placedfx (1e09d182f), air (the HUD's breath meter), ambient (6163a739c), pools
-        // (94528252d) and marks (5588fb1f9).
-        assert_eq!(steps.len(), 48);
+        // (94528252d), marks (5588fb1f9) and impactfx (what shots strike).
+        assert_eq!(steps.len(), 49);
         let k = |n: &str| steps.iter().position(|s| s.name == n).unwrap();
-        for n in ["placedfx", "air", "ambient", "pools", "marks"] {
+        for n in ["placedfx", "air", "ambient", "pools", "marks", "impactfx"] {
             k(n);
         }
         // Every step waits only for steps above it, so every one gets its turn.

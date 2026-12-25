@@ -3,7 +3,8 @@
 //! docs/spec-notes/image-modifiers.md, from xEdit's IMAD): the cinematic multiply/add
 //! pairs (0x11 saturation, 0x12 contrast average luminance, 0x13 contrast, 0x14
 //! brightness), the tint colour (TNAM), the fade colour (NAM3), the blur radius (BNAM) and
-//! the double vision strength (VNAM).
+//! the double vision strength (VNAM), the radial blur's
+//! strength, ramp up and start (RNAM, SNAM, UNAM).
 //!
 //! `ui/imads.txt`: `imad <ID> <duration> <animatable 0|1> <editor id>`, then a line a
 //! track `k <name> <values>` (a key is (time, value) or (time, r, g, b, a), times 0 to 1
@@ -35,7 +36,7 @@ pub fn cook(lo: &LoadOrder) -> String {
         let duration = f32::from_le_bytes([dnam[4], dnam[5], dnam[6], dnam[7]]);
         text += &format!("imad {g:08X} {duration} {} {edid}\n", animatable as u8);
         let floats = |d: &[u8]| d.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).map(|v| format!("{v}")).collect::<Vec<_>>().join(" ");
-        let tracks: [(&str, [u8; 4]); 12] = [
+        let tracks: [(&str, [u8; 4]); 15] = [
             ("sat_m", [0x11, b'I', b'A', b'D']),
             ("sat_a", [0x51, b'I', b'A', b'D']),
             ("avg_m", [0x12, b'I', b'A', b'D']),
@@ -48,6 +49,9 @@ pub fn cook(lo: &LoadOrder) -> String {
             ("fade", *b"NAM3"),
             ("blur", *b"BNAM"),
             ("dv", *b"VNAM"),
+            ("rb", *b"RNAM"),
+            ("rb_grow", *b"SNAM"),
+            ("rb_start", *b"UNAM"),
         ];
         for (name, sig) in tracks {
             if let Some(s) = subs.iter().find(|s| s.sig == sig).filter(|s| s.data.len() >= 8) {
