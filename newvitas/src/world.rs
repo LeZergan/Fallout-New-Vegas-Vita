@@ -823,6 +823,8 @@ pub struct World {
     /// The second step of a change: its rigs' files being unpacked on workers, and those that came.
     equip_unpacks: Option<std::sync::mpsc::Receiver<EquipFiles>>,
     equip_files: EquipFiles,
+    /// The weapon whose files the body has taken in already, a frame before the change.
+    equip_body: Option<u32>,
     /// A save's mines and shots that wait for the combat rules to be read.
     shots_waiting: Vec<nvv_game::save::ShotSave>,
     /// A thrown explosive lit in the hand: seconds its fuse has burnt; then what it had
@@ -2368,6 +2370,7 @@ pub fn load() -> Option<World> {
         pending_equip: None,
         equip_unpacks: None,
         equip_files: Default::default(),
+        equip_body: None,
         shots_waiting: Vec::new(),
         cook: None,
         throw_cooked: None,
@@ -20897,6 +20900,7 @@ impl World {
         self.pending_equip = Some((id, rx, crate::now_us()));
         self.equip_unpacks = None;
         self.equip_files = Default::default();
+        self.equip_body = None;
     }
 
     /// Sends the pictures of the weapon asked for to the GPU, `EQUIP_PICTURES_MS` a frame; true
@@ -20958,6 +20962,12 @@ impl World {
             return;
         }
         let Some((id, rx, since)) = self.pending_equip.take() else { return };
+        // The body's share in a frame of its own: both rigs' and the change itself were 15 to 18 ms
+        // of one (the Vita, 2026-12-25).
+        if !self.equip_files.is_empty() && self.equip_body != Some(id) && self.equip_body_files(id) {
+            self.pending_equip = Some((id, rx, since));
+            return;
+        }
         if !self.equip_files.is_empty() {
             self.equip_now(id);
             self.equip_files = Default::default();
@@ -21013,6 +21023,27 @@ impl World {
         let fp = self.hands.as_ref().map(|h| h.weapon_jobs(def.in_view(0).as_deref(), &def.clips, muzzle)).unwrap_or_default();
         let tp = self.player_body.as_ref().map(|b| b.weapon_jobs(def.model.as_deref(), &def.clips)).unwrap_or_default();
         (fp, tp)
+    }
+
+    /// Hands the body its files of weapon `id` out of those unpacked, ahead of the change:
+    /// nothing of it shows yet. False when there is nothing to hand over.
+    fn equip_body_files(&mut self, id: u32) -> bool {
+        let Some(mut def) = nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), id) else { return false };
+        def.fit(self.game.weapon_mods_on(id));
+        let (fp, tp) = self.equip_jobs(&def);
+        // (One not unpacked is left to the change, which reads them all.)
+        if tp.is_empty() || tp.iter().any(|j| !self.equip_files.contains_key(j)) {
+            return false;
+        }
+        let Some(b) = self.player_body.as_mut() else { return false };
+        // A file both rigs read (the weapon's model) stays for the hands.
+        let files = tp.into_iter().filter_map(|j| {
+            let f = if fp.contains(&j) { self.equip_files.get(&j)?.clone() } else { self.equip_files.remove(&j)? };
+            Some((j, f))
+        }).collect();
+        b.take_weapon_files(&mut self.renderer, def.model.as_deref(), &def.clips, files);
+        self.equip_body = Some(id);
+        true
     }
 
     fn equip_now(&mut self, id: u32) {
@@ -21085,7 +21116,10 @@ impl World {
         // once on workers, each file once, then handed to the rigs: read one rig after the
         // other here, the swap held the frame 628 ms + 761 ms on the Vita.
         let t_read = crate::now_us();
-        let (fp_jobs, tp_jobs) = self.equip_jobs(&g.def);
+        let (fp_jobs, mut tp_jobs) = self.equip_jobs(&g.def);
+        if self.equip_body.take() == Some(id) {
+            tp_jobs.clear();
+        }
         // Those unpacked ahead (`equip_frame`), the rest here.
         let mut read = std::mem::take(&mut self.equip_files);
         let mut unique = unique_jobs(&fp_jobs, &tp_jobs);
