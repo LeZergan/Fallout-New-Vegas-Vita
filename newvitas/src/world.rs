@@ -422,7 +422,9 @@ pub struct World {
     gore_events: Vec<crate::gamegore::GoreEvent>,
     gore_groups: HashMap<usize, Vec<nvv_game::gore::Group>>,
     gore_cut: std::collections::HashSet<usize>,
-    gore_phys: nvv_ragdoll::loose::LooseWorld,
+    gore_phys: nvv_ragdoll::lent::Lent,
+    /// The seconds of the pieces' next step, begun beside the drawing ([`World::physics_ahead`]).
+    gore_due: Option<f32>,
     /// Its ground, being made on a worker, and where.
     gore_ground: Option<(Vec3, std::sync::mpsc::Receiver<nvv_ragdoll::loose::Ground>)>,
     gore_bits: Vec<crate::gamegore::GoreBit>,
@@ -767,7 +769,9 @@ pub struct World {
     weapon_bases: HashMap<u32, bool>,
     loose_place: Option<Place>,
     item: Option<usize>,
-    loose_phys: nvv_ragdoll::loose::LooseWorld,
+    loose_phys: nvv_ragdoll::lent::Lent,
+    /// Their next step, seconds and wind, begun beside the drawing ([`World::physics_ahead`]).
+    loose_due: Option<(f32, f32)>,
     /// The ground of those in motion, being made on a worker.
     loose_ground: Option<std::sync::mpsc::Receiver<nvv_ragdoll::loose::Ground>>,
     /// The place it is of.
@@ -2093,7 +2097,8 @@ pub fn load() -> Option<World> {
         gore_events: Vec::new(),
         gore_groups: HashMap::new(),
         gore_cut: std::collections::HashSet::new(),
-        gore_phys: nvv_ragdoll::loose::LooseWorld::with_max(14),
+        gore_phys: nvv_ragdoll::lent::Lent::new(nvv_ragdoll::loose::LooseWorld::with_max(14)),
+        gore_due: None,
         gore_ground: None,
         gore_bits: Vec::new(),
         gore_serial: 0,
@@ -2332,7 +2337,8 @@ pub fn load() -> Option<World> {
         weapon_bases: HashMap::new(),
         loose_place: None,
         item: None,
-        loose_phys: nvv_ragdoll::loose::LooseWorld::new(),
+        loose_phys: nvv_ragdoll::lent::Lent::new(nvv_ragdoll::loose::LooseWorld::new()),
+        loose_due: None,
         loose_ground: None,
         loose_ground_in: None,
         loose_blasts: Vec::new(),
@@ -4572,6 +4578,7 @@ impl World {
             }
             self.note("in.shadow", t_shadow);
         }
+        self.physics_ahead();
         self.make_room();
         if self.inside.is_some() {
             self.trim(false, real_dt);
@@ -14108,6 +14115,18 @@ impl World {
         }
     }
 
+    /// The steps of the loose objects and of the pieces of the blown up, begun on another thread
+    /// while this frame is drawn; the next frame takes up where they went
+    /// ([`nvv_ragdoll::lent::Lent`]).
+    fn physics_ahead(&mut self) {
+        if let Some((dt, wind)) = self.loose_due.take() {
+            self.loose_phys.step_ahead(dt, wind, &crate::jobs::spawn_first);
+        }
+        if let Some(dt) = self.gore_due.take() {
+            self.gore_phys.step_ahead(dt, 0.0, &crate::jobs::spawn_first);
+        }
+    }
+
     /// The people's next step, begun on the rules' thread while this frame waits for the
     /// screen. Nothing of the world may be asked until [`Self::people_back`].
     pub fn people_step_ahead(&mut self) {
@@ -15005,6 +15024,17 @@ impl World {
             self.loose_refresh(place, true);
             self.loose_check = 1.0;
         }
+        // The step begun beside the last frame's drawing (one never begun is made up for here).
+        if let Some((dt, wind)) = self.loose_due.take() {
+            let (rested, dropped) = self.loose_phys.step_wind(dt, wind);
+            self.loose_stepped(rested, dropped);
+        }
+        if let Some((rested, dropped)) = self.loose_phys.take_stepped() {
+            let (took, waited) = self.loose_phys.times();
+            self.record("loose.aside", took);
+            self.record("loose.wait", waited);
+            self.loose_stepped(rested, dropped);
+        }
         // A script moved an object (Dead Money's snow globes, a SetPos): seen within a
         // tenth of a second rather than the next second's look.
         if self.game.objects_placed_by_script() {
@@ -15114,36 +15144,13 @@ impl World {
             let t_step = crate::now_us();
             let speed = self.weather_sys.as_ref().map_or(0.0, |ws|
                 self.loose.wind.speed(matches!(place, Place::Exterior(_)), ws.current, ws.previous, ws.fade));
-            let (rested, dropped) = if bare { Default::default() } else { self.loose_phys.step_wind(dt, speed) };
-            self.part("loose.step", t_step);
-            // One whose middle went under the land from above it is set back on it: the wind
-            // pressed tumbleweeds between Goodsprings' rocks through it, and they came back
-            // where they had lain a while later (every run since 2026-12-02).
-            if self.inside.is_none() {
-                for id in self.loose_phys.ids() {
-                    let Some((at, down)) = self.loose_phys.middle(id) else { continue };
-                    let Some(land) = self.scene.height_at(at.x, at.y).filter(|h| at.z < *h) else { continue };
-                    let from = self.loose_index(id, &self.loose_near).map(|k| self.loose.objs[k].pos);
-                    if from.is_some_and(|p| self.scene.height_at(p.x, p.y).is_some_and(|h| p.z > h - 5.0)) {
-                        self.loose_phys.lift(id, land + down - at.z);
-                    }
-                }
-            }
-            if dropped.is_some() {
-                if let Some(h) = self.holding.take() {
-                    let (released, _) = self.game.set_player_grab(None);
-                    crate::info!("Grab: {} caught on something, dropped{}", self.loose.name(h.k), if released { "; its OnRelease ran" } else { "" });
-                }
-            }
-            for id in rested {
-                self.loose_rest(id);
-            }
-            // Fallen out of its place: back at once, not once it has fallen for its 8 seconds.
-            for id in self.loose_phys.ids() {
-                let (Some(k), Some(m)) = (self.loose_index(id, &self.loose_near), self.loose_phys.pose(id)) else { continue };
-                if self.loose_lost(k, m.w_axis.truncate()) {
-                    self.loose_rest(id);
-                }
+            // What is held follows the finger at once; the rest step beside the drawing.
+            if !bare && self.loose_phys.holding().is_some() {
+                let (rested, dropped) = self.loose_phys.step_wind(dt, speed);
+                self.part("loose.step", t_step);
+                self.loose_stepped(rested, dropped);
+            } else if !bare && dt > 0.0 {
+                self.loose_due = Some((dt, speed));
             }
             // The moving ones drawn where they are.
             if let Some(a) = &self.actors {
@@ -15158,6 +15165,40 @@ impl World {
             }
         }
         busy
+    }
+
+    /// After a step of the loose objects: those pressed through the land set back on it, the one
+    /// caught on something let go, those come to rest and those fallen out of their place.
+    fn loose_stepped(&mut self, rested: Vec<u32>, dropped: Option<u32>) {
+        // One whose middle went under the land from above it is set back on it: the wind
+        // pressed tumbleweeds between Goodsprings' rocks through it, and they came back
+        // where they had lain a while later (every run since 2026-12-02).
+        if self.inside.is_none() {
+            for id in self.loose_phys.ids() {
+                let Some((at, down)) = self.loose_phys.middle(id) else { continue };
+                let Some(land) = self.scene.height_at(at.x, at.y).filter(|h| at.z < *h) else { continue };
+                let from = self.loose_index(id, &self.loose_near).map(|k| self.loose.objs[k].pos);
+                if from.is_some_and(|p| self.scene.height_at(p.x, p.y).is_some_and(|h| p.z > h - 5.0)) {
+                    self.loose_phys.lift(id, land + down - at.z);
+                }
+            }
+        }
+        if dropped.is_some() {
+            if let Some(h) = self.holding.take() {
+                let (released, _) = self.game.set_player_grab(None);
+                crate::info!("Grab: {} caught on something, dropped{}", self.loose.name(h.k), if released { "; its OnRelease ran" } else { "" });
+            }
+        }
+        for id in rested {
+            self.loose_rest(id);
+        }
+        // Fallen out of its place: back at once, not once it has fallen for its 8 seconds.
+        for id in self.loose_phys.ids() {
+            let (Some(k), Some(m)) = (self.loose_index(id, &self.loose_near), self.loose_phys.pose(id)) else { continue };
+            if self.loose_lost(k, m.w_axis.truncate()) {
+                self.loose_rest(id);
+            }
+        }
     }
 
     /// The objects lying near those in motion meet them: a light one within reach of one in
@@ -23848,6 +23889,22 @@ impl World {
             return;
         }
         let mut pt = crate::now_us();
+        // The step begun beside the last frame's drawing (one never begun is made up for here).
+        let begun = self.gore_phys.take_stepped().map(|s| (s, self.gore_phys.times()));
+        if let Some((_, (took, waited))) = &begun {
+            self.record("gore.aside", *took);
+            self.record("gore.wait", *waited);
+        }
+        let missed = self.gore_due.take().map(|dt| self.gore_phys.step(dt));
+        for id in begun.map(|b| b.0).into_iter().chain(missed).flat_map(|s| s.0) {
+            if let Some(m) = self.gore_phys.pose(id) {
+                if let Some(b) = self.gore_bits.iter_mut().find(|b| b.id == id) {
+                    b.rest = Some(m);
+                }
+            }
+            self.gore_phys.remove(id);
+        }
+        probe("gore.phys", &mut pt);
         for ev in std::mem::take(&mut self.gore_events) {
             self.gore_resolve(ev);
         }
@@ -23868,18 +23925,9 @@ impl World {
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.gore_ground = None,
             _ => {}
         }
-        if !self.gore_phys.is_empty() && self.gore_ground.is_none() {
-            let (rested, _) = self.gore_phys.step(dt);
-            for id in rested {
-                if let Some(m) = self.gore_phys.pose(id) {
-                    if let Some(b) = self.gore_bits.iter_mut().find(|b| b.id == id) {
-                        b.rest = Some(m);
-                    }
-                }
-                self.gore_phys.remove(id);
-            }
+        if dt > 0.0 && !self.gore_phys.is_empty() && self.gore_ground.is_none() {
+            self.gore_due = Some(dt);
         }
-        probe("gore.phys", &mut pt);
     }
 
     /// One hit or kill: whether it takes a part (NVForever's rule on the actor's body part

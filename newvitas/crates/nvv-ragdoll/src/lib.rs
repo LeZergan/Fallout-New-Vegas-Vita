@@ -18,6 +18,7 @@
 //! presses on a joint limit and goes nowhere), and before it is frozen its motion is
 //! damped out over [`SETTLE`] seconds, so that a rolling head does not stop dead.
 
+pub mod lent;
 pub mod loose;
 // NVForever's hulls that keep their whole face in contact, from its own files (rapier only;
 // the crate itself would bring the plugin readers and a slower rapier build with it).
