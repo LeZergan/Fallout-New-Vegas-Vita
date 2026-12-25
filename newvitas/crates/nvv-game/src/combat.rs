@@ -1175,12 +1175,7 @@ impl Combat {
                 self.flinches.clear();
                 self.creature_swings.clear();
             }
-            self.near.clear();
-            for i in 0..actors.placed.len() {
-                if actors.placed[i].place == place && (actors.states[i].pos.distance(feet) < NEAR_RADIUS || self.chases.contains_key(&i) || self.aim.contains_key(&i)) {
-                    self.near.push(i);
-                }
-            }
+            actors.near_of(place, feet, NEAR_RADIUS, self.chases.keys().chain(self.aim.keys()).copied(), &mut self.near);
             self.near_age = 0.0;
             self.near_key = Some((place, feet));
         }

@@ -703,12 +703,35 @@ fn scan_near(
     }
 }
 
+/// `also` added to `list`, which rises; it still rises, with each number in it once.
+fn with_also(list: &mut Vec<usize>, also: impl Iterator<Item = usize>) {
+    let n = list.len();
+    for i in also {
+        if list[..n].binary_search(&i).is_err() {
+            list.push(i);
+        }
+    }
+    if list.len() > n {
+        list.sort_unstable();
+        list.dedup();
+    }
+}
+
 impl ActorSet {
     /// Package idles include transparent actors but exclude the dead.
     pub fn idle_candidates(&mut self, place: Place, eye: Vec3, distance: f32, result: &mut Vec<usize>) {
         let states = &self.states;
         scan_near(&self.placed, states, &self.hidden, place, eye, distance,
             &mut self.near_buf, result, |i| !states[i].dead, || {});
+    }
+
+    /// Every actor of `place` nearer to `at` than `distance`, hidden and dead ones too, and
+    /// those of `also` that are in the place at any distance, in the order they are placed (the
+    /// fight's near list: gone through one after another it took 6 ms of a frame twice a
+    /// second, the Vita, 2026-12-25).
+    pub fn near_of(&mut self, place: Place, at: Vec3, distance: f32, also: impl Iterator<Item = usize>, result: &mut Vec<usize>) {
+        scan_near(&self.placed, &self.states, &HashSet::new(), place, at, distance, &mut self.near_buf, result, |_| true, || {});
+        with_also(result, also.filter(|&i| self.placed.get(i).is_some_and(|p| p.place == place)));
     }
 
     /// Set a committed attack that animates the whole skeleton.
@@ -3804,6 +3827,17 @@ mod tests {
                     && (!idle || !states[i].dead) && states[i].pos.distance(Vec3::ZERO) < 10.0).collect();
                 assert_eq!(out, serial);
             }
+        }
+    }
+
+    #[test]
+    fn those_asked_for_join_the_near_ones_in_their_order() {
+        let near = vec![2usize, 5, 9, 40];
+        for also in [vec![], vec![5], vec![9, 2], vec![41, 3, 3, 0, 40], vec![7, 7]] {
+            let mut list = near.clone();
+            with_also(&mut list, also.iter().copied());
+            let walked: Vec<usize> = (0..50).filter(|i| near.contains(i) || also.contains(i)).collect();
+            assert_eq!(list, walked);
         }
     }
 
