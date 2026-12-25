@@ -508,7 +508,7 @@ impl Sandbox {
         (since < hours).then_some(hours - since)
     }
 
-    /// The objects of the area: references of the centre's cell within the radius, at
+    /// The furniture and idle markers of the area: references of the centre's cell within the radius, at
     /// about the actor's height, present, not waiting out a failed way to them, not given
     /// to another actor.
     fn objects(&self, game: &Game, taken: &BTreeMap<FormId, FormId>, actor: FormId, at: Place) -> Vec<(FormId, [f32; 3], f32)> {
@@ -518,13 +518,17 @@ impl Sandbox {
             .get(&cell)
             .into_iter()
             .flatten()
-            .filter(|r| self.failed_objects.get(r).is_none_or(|f| game.time >= f.retry_at) && taken.get(r).is_none_or(|a| *a == actor))
-            .filter(|r| owner_allows_ref(game, actor, **r))
             .filter_map(|r| {
+                // The kinds the choice is made of, near enough, first: whose each thing of the
+                // cell is costs far more to find out than where it stands, and a street's
+                // cell is mostly things nobody sits on.
                 let p = refs.get(*r)?;
+                let kind = game.data.furniture.contains_key(&p.base) || game.data.idle_markers.contains_key(&p.base);
                 let near = self.radius.is_infinite() || hdist(p.pos, self.centre.pos) <= self.radius;
-                (near && (p.pos[2] - at.pos[2]).abs() < 200.0 && game.present(*r)).then_some((*r, p.pos, p.rot[2]))
+                (kind && near && (p.pos[2] - at.pos[2]).abs() < 200.0).then_some((*r, p.pos, p.rot[2]))
             })
+            .filter(|(r, ..)| self.failed_objects.get(r).is_none_or(|f| game.time >= f.retry_at) && taken.get(r).is_none_or(|a| *a == actor))
+            .filter(|(r, ..)| game.present(*r) && owner_allows_ref(game, actor, *r))
             .collect()
     }
 
@@ -826,17 +830,85 @@ mod game_settings_tests {
     const AT: Place = Place { space: Space::Interior(0x800), pos: [0.0; 3] };
 
     fn with_game(test: impl FnOnce(&mut Game, &mut Sandbox)) {
+        with_refs(RefTable::default(), |_| {}, test);
+    }
+
+    fn with_refs(refs: RefTable, edit: impl FnOnce(&mut GameData), test: impl FnOnce(&mut Game, &mut Sandbox)) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let functions = root.join("schemas/script/functions.json");
         let schema = Schema::load_dir(root.join("schemas/fnv")).unwrap();
         let order = LoadOrder::new(&[]).unwrap();
-        let refs = RefTable::default();
-        let data = GameData::build(&order, &schema, FunctionTable::load(&functions).unwrap(),
+        let mut data = GameData::build(&order, &schema, FunctionTable::load(&functions).unwrap(),
             &serde_json::from_slice(&std::fs::read(&functions).unwrap()).unwrap(), &refs);
+        edit(&mut data);
         let forms = FormStore::default();
         let mut game = Game::new(&data, World::new(&forms, &refs, Default::default()), GameConfig::default());
         let mut sandbox = Sandbox::start(&game, ACTOR, FormId(0x802), &PackageDef::default(), &Goal::Inside { space: AT.space, at: AT }, AT);
         test(&mut game, &mut sandbox);
+    }
+
+    fn placed(id: u32, base: u32, x: f32, z: f32, owner: Option<FormId>) -> fnv_sim::refs::PlacedRef {
+        let cell = Some(FormId(0x800));
+        fnv_sim::refs::PlacedRef {
+            id: FormId(id), sig: *b"REFR", edid: None, base: FormId(base), cell, stored_in: cell,
+            plugin: 0, flags: 0, in_persistent_group: false, pos: [x, 0.0, z], rot: [0.0; 3], scale: None, count: None, ammo: None,
+            health: None, owner, lock: None, teleport: None,
+            enable_parent: None, linked: None, patrol_idle: None, patrol_topic: None, merchant_container: None, marker_reputation: None,
+            open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false, prompt: None, radiation: None,
+            radius: None, encounter_zone: None, level_modifier: None, map_marker: None, radio: None,
+        }
+    }
+
+    /// The choice of objects before 2026-12-25: every reference of the cell asked whose it is.
+    fn objects_of_old(sb: &Sandbox, game: &Game, taken: &BTreeMap<FormId, FormId>, at: Place) -> Vec<(FormId, [f32; 3], f32)> {
+        let refs = game.world.placed;
+        refs.by_cell[&FormId(0x800)]
+            .iter()
+            .filter(|r| sb.failed_objects.get(r).is_none_or(|f| game.time >= f.retry_at) && taken.get(r).is_none_or(|a| *a == ACTOR))
+            .filter(|r| owner_allows_ref(game, ACTOR, **r))
+            .filter_map(|r| {
+                let p = refs.get(*r)?;
+                let near = sb.radius.is_infinite() || hdist(p.pos, sb.centre.pos) <= sb.radius;
+                (near && (p.pos[2] - at.pos[2]).abs() < 200.0 && game.present(*r)).then_some((*r, p.pos, p.rot[2]))
+            })
+            .collect()
+    }
+
+    /// The same furniture and idle markers in the same order as when every reference of the
+    /// cell was asked for its owner first; the other things never counted in the choice.
+    #[test]
+    fn the_objects_of_an_area_are_those_of_the_full_walk() {
+        const CHAIR: u32 = 0x900;
+        const MARKER: u32 = 0x901;
+        const CRATE: u32 = 0x902;
+        let mut refs = RefTable::default();
+        for n in 0..120u32 {
+            let owner = match n % 5 {
+                0 => Some(ACTOR),
+                1 => Some(FormId(0x999)),
+                _ => None,
+            };
+            let r = placed(0x1000 + n, [CHAIR, CRATE, MARKER, CRATE][n as usize % 4], n as f32 * 10.0, (n % 7) as f32 * 50.0, owner);
+            refs.by_cell.entry(FormId(0x800)).or_default().push(r.id);
+            refs.refs.insert(r.id, r);
+        }
+        let edit = |data: &mut GameData| {
+            data.furniture.insert(FormId(CHAIR), furniture::SIT);
+            data.idle_markers.insert(FormId(MARKER), Default::default());
+        };
+        with_refs(refs, edit, |game, sandbox| {
+            // The package's centre is found by its cell.
+            sandbox.centre = AT;
+            let taken = BTreeMap::from([(FormId(0x1002), FormId(0x777)), (FormId(0x1004), ACTOR)]);
+            sandbox.failed_objects.insert(FormId(0x1008), FailedObject { retry_at: f64::INFINITY, stage: 0 });
+            for radius in [f32::INFINITY, 400.0, 5.0] {
+                sandbox.radius = radius;
+                let kinds = |o: &(FormId, [f32; 3], f32)| game.world.placed.get(o.0).is_some_and(|p| p.base != FormId(CRATE));
+                let old: Vec<_> = objects_of_old(sandbox, game, &taken, AT).into_iter().filter(kinds).collect();
+                assert!(!old.is_empty());
+                assert_eq!(sandbox.objects(game, &taken, ACTOR, AT), old);
+            }
+        });
     }
 
     /// IsLocationCheckDue @fnv 0x009f3c10 and the arrival check @fnv 0x009f4700.

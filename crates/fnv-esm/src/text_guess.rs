@@ -8,8 +8,11 @@
 //! bytes. Western European text in Windows-1252 has letters there too (accented ones), but
 //! only a few among plain ASCII letters. So a plugin whose letters are mostly 0xC0 to 0xFF
 //! is taken for Cyrillic [design; hypothesis: one Russian install looked at, where its
-//! language plugins' names and lines are]. Windows-1250 is not told apart from 1252: the
-//! letters of Polish or Czech text are mostly ASCII as well, so it is still set by hand.
+//! language plugins' names and lines are]. Polish and Czech (1250) are mostly ASCII letters
+//! too, but where 1250 has ą ł š ť ž ź ľ ż, 1252 has signs (¹ ³ ¾ ¿) and letters its languages
+//! hardly use inside a word: enough of those after a letter tell the two apart [design; tested
+//! on written samples, no Polish or Czech install looked at]. Hungarian and Romanian have too
+//! few of them and are still set by hand.
 //! For 936, valid GBK pairs need independent evidence: ordinary Russian bytes can
 //! also decode to Han. See the simplified Chinese heuristic in fonts.md §2.1.
 
@@ -21,6 +24,8 @@ use fnv_util::text::CodePage;
 const SAMPLE_BYTES: usize = 64 * 1024;
 /// High letters a plugin needs before it counts at all.
 const MIN_HIGH: usize = 100;
+/// Letters of 1250 alone a plugin needs before it counts as Central European.
+const MIN_CENTRAL: usize = 50;
 
 /// What [`guess`] saw in one plugin.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -30,6 +35,8 @@ pub struct PluginText {
     pub letters: usize,
     /// Of them, the codes 0xC0 to 0xFF.
     pub high: usize,
+    /// Codes after a letter that are letters in Windows-1250 and hardly ever in 1252.
+    pub central: usize,
     gbk: GbkSample,
 }
 
@@ -39,11 +46,19 @@ impl PluginText {
         self.high >= MIN_HIGH && self.high * 2 >= self.letters
     }
 
+    /// Polish or Czech in Windows-1250 (module notes): a twentieth of the high letters at least,
+    /// so that a few "m³" in a long Western text do not count.
+    pub fn looks_central(&self) -> bool {
+        !self.looks_cyrillic() && self.central >= MIN_CENTRAL && self.central * 20 >= self.high
+    }
+
     fn candidate(&self) -> Option<CodePage> {
         if self.gbk.looks_gbk() {
             Some(CodePage::Windows936)
+        } else if self.looks_cyrillic() {
+            Some(CodePage::Windows1251)
         } else {
-            self.looks_cyrillic().then_some(CodePage::Windows1251)
+            self.looks_central().then_some(CodePage::Windows1250)
         }
     }
 }
@@ -143,6 +158,12 @@ fn count(text: &[u8]) -> (usize, usize) {
     })
 }
 
+/// The codes of a text that are ľ š ť ž ź ą ł ż in 1250 and follow a letter (a Spanish ¿ does not).
+fn count_central(text: &[u8]) -> usize {
+    let letter = |b: u8| b.is_ascii_alphabetic() || b >= 0xC0;
+    text.windows(2).filter(|w| letter(w[0]) && matches!(w[1], 0x9A | 0x9D..=0x9F | 0xB3 | 0xB9 | 0xBE | 0xBF)).count()
+}
+
 /// The names (FULL) and dialogue lines (NAM1) of one plugin, up to [`SAMPLE_BYTES`];
 /// compressed records are passed over (reading them costs more than they tell).
 pub fn plugin_text(plugin: &Plugin) -> PluginText {
@@ -157,6 +178,7 @@ pub fn plugin_text(plugin: &Plugin) -> PluginText {
                 let (l, h) = count(data);
                 out.letters += l;
                 out.high += h;
+                out.central += count_central(data);
                 let gbk_len = data.len().min(SAMPLE_BYTES.saturating_sub(read));
                 out.gbk.read(&data[..gbk_len]);
                 read += data.len();
@@ -183,14 +205,16 @@ fn decide(plugins: &[PluginText]) -> Option<CodePage> {
     if gbk > other {
         return Some(CodePage::Windows936);
     }
-    let (cyrillic, other) = plugins.iter().fold((0, 0), |(c, o), p| {
-        if p.candidate() == Some(CodePage::Windows1251) {
-            (c + p.high, o)
-        } else {
-            (c, o + p.high)
-        }
-    });
-    (cyrillic > other).then_some(CodePage::Windows1251)
+    [CodePage::Windows1251, CodePage::Windows1250].into_iter().find(|&page| {
+        let (mine, other) = plugins.iter().fold((0, 0), |(m, o), p| {
+            if p.candidate() == Some(page) {
+                (m + p.high + p.central, o)
+            } else {
+                (m, o + p.high)
+            }
+        });
+        mine > other
+    })
 }
 
 #[cfg(test)]
@@ -202,7 +226,7 @@ mod tests {
         let (letters, high) = count(&bytes);
         let mut gbk = GbkSample::default();
         gbk.read(&bytes);
-        PluginText { plugin: name.into(), letters, high, gbk }
+        PluginText { plugin: name.into(), letters, high, central: count_central(&bytes), gbk }
     }
 
     #[test]
@@ -237,6 +261,32 @@ mod tests {
         let big_fr = PluginText { plugin: "fr".into(), letters: 10_000, high: 900, ..Default::default() };
         assert_eq!(decide(&[small_ru, big_fr]), None);
         assert_eq!(decide(&[]), None);
+    }
+
+    #[test]
+    fn polish_and_czech_are_told_from_western() {
+        use CodePage::*;
+        let pl = text("pl", "Torba lekarska, żółć i źdźbło. Zażyj gęślą jaźń, mój książę, zanim wejdziesz do środka", Windows1250);
+        let cs = text("cs", "Příliš žluťoučký kůň úpěl ďábelské ódy, lékařská brašna", Windows1250);
+        let en = text("FalloutNV.esm", "Stimpak Doctor's Bag Café", Windows1252);
+        for p in [pl, cs] {
+            assert!(p.looks_central(), "{p:?}");
+            assert_eq!(decide(&[en.clone(), p.clone()]), Some(Windows1250));
+            // A Russian text is the larger one.
+            assert_eq!(decide(&[p, text("ru", &"Стимулятор Докторский саквояж".repeat(20), Windows1251)]), Some(Windows1251));
+        }
+        for (name, s) in [
+            ("fr", "Le cœur a ses raisons, déjà vu à l'hôtel, où êtes-vous? Garçon, l'œuvre, 5 m³"),
+            ("es", "¿Qué quieres, señor? ¡Vámonos! ¿Dónde está el médico?"),
+            ("de", "Größe Ärztetasche für Überlebende, natürlich schön"),
+            ("it", "Perché no? È già così, più tardi andrò in città"),
+        ] {
+            let p = text(name, s, Windows1252);
+            assert!(!p.looks_central(), "{p:?}");
+            assert_eq!(decide(&[en.clone(), p]), None);
+        }
+        // Ukrainian has і (B3) and ї (BF) in 1251, and is Cyrillic all the same.
+        assert_eq!(decide(&[text("uk", "Її сумка лікаря, їжа і вода", Windows1251)]), Some(Windows1251));
     }
 
     #[test]

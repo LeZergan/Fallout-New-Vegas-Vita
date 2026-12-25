@@ -476,7 +476,7 @@ impl Ai {
         let mut given_up = given_up;
         for (_, object) in objects.into_iter().take(TRIES) {
             let Some(to) = goal::place_of_ref(game, object) else { continue };
-            let params = self.path_params(game, actor);
+            let params = self.path_params(game, nav, actor);
             let running = game.package_def(&package).is_some_and(|d| d.has(fnv_game::package::flags::ALWAYS_RUN));
             let speed = self.pace(game, actor, running);
             let own = Ai::walk_pace_of(game, actor, running, speed);
@@ -849,7 +849,7 @@ impl Ai {
                 }
             }
         }
-        let params = self.path_params(game, actor);
+        let params = self.path_params(game, nav, actor);
         let speed = self.pace(game, actor, true);
         let a = self.agents.get_mut(&actor).expect("listed");
         (a.walker.speed, a.walk_pace) = (speed, None);

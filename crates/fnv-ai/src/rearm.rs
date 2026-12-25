@@ -234,7 +234,7 @@ impl Ai {
 
     /// Set off for `leg`, running. False when there is no way there.
     fn walk_to_leg(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, leg: Leg) -> bool {
-        let params = self.path_params(game, actor);
+        let params = self.path_params(game, nav, actor);
         let speed = self.alert_speeds(actor).run * game.awareness.pace_of(actor);
         let now = game.time;
         let a = self.agents.get_mut(&actor).expect("listed");

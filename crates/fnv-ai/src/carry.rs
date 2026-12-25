@@ -81,6 +81,19 @@ const RAD_AVOID_LEVEL: f32 = 50.0;
 /// a long way; paths farther are rare].
 const RADIATION_SEARCH: f32 = 20000.0;
 
+/// The doors that open in place and stand open now, added to `out`: the only references a
+/// path asks after in [`PathParams::open_doors`] (`fnv_nav::doors`). Asked of those doors, or
+/// of the references changed so far when these are fewer: a save has thousands of them, and
+/// every way planned walked them all.
+fn open_in_place(world: &fnv_sim::World, nav: &NavGraph, out: &mut Vec<u32>) {
+    let changed = world.changed();
+    if nav.in_place.len() <= changed.len() {
+        out.extend(nav.in_place.keys().copied().filter(|&d| world.peek(FormId(d)).is_some_and(|s| s.open)));
+    } else {
+        out.extend(changed.filter(|(id, s)| s.open && nav.in_place.contains_key(&id.0)).map(|(id, _)| id.0));
+    }
+}
+
 /// Why a package's place cannot be reached, for the log ([`AiEvent::Unreachable`]): the
 /// path error, then the doors that close the way (`fnv_nav::NavGraph::doors_closing`,
 /// each with its lock as the game holds it), or that no door at all joins the two places
@@ -790,6 +803,12 @@ pub struct Ai {
     withheld_locks: Vec<u32>,
     /// Actors whose first step waits its turn ([`Ai::queue_first_steps`]).
     queued: Vec<FormId>,
+    /// How many sandboxing actors may choose what to do next in one update of a running game;
+    /// one whose turn it is not does so in the next, standing meanwhile. No limit unless the
+    /// engine sets one (one on the Vita: a choice looks over the cell's objects and plans a
+    /// way, and several fell in one step).
+    pub choices_a_step: usize,
+    choices_left: usize,
     /// The world's epoch, presence serial, and the graph's obstacle stamp after the
     /// obstacles were last brought into the graph ([`Ai::obstacles_in_line`]).
     applied_obstacles: Option<(u64, u64, u64)>,
@@ -856,6 +875,13 @@ struct Stall {
 /// How many queued actors take their first step in one update ([`Ai::queue_first_steps`]).
 /// One on the Vita: two first ways planned in one step held a frame 50 to 80 ms.
 const QUEUE_TURNS: usize = 1;
+
+/// Takes one of the turns `left` in this update ([`Ai::choices_a_step`]); false when none is.
+fn take_turn(left: &mut usize) -> bool {
+    let some = *left > 0;
+    *left -= usize::from(some);
+    some
+}
 
 /// Reverse index of navmesh doors and obstacles (plus their enable-parent ancestor chains)
 /// keyed by the graph/world topology snapshot [design].
@@ -1003,7 +1029,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), queued: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), queued: Vec::new(), choices_a_step: usize::MAX, choices_left: usize::MAX, applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1751,7 +1777,7 @@ impl Ai {
         if self.within(feet, home, 0.0) || away > HOME_REACH {
             return;
         }
-        let params = self.path_params(game, actor);
+        let params = self.path_params(game, nav, actor);
         let speed = self.calm_speeds(actor).walk;
         let a = self.agents.get_mut(&actor).expect("listed");
         (a.walker.speed, a.walk_pace) = (speed, None);
@@ -1785,7 +1811,7 @@ impl Ai {
         };
         let want = [feet[0] + dir[0] * BACK_UP, feet[1] + dir[1] * BACK_UP, feet[2]];
         let Some((_, to)) = nav.nearest(player.space, want, BACK_UP) else { return };
-        let params = self.path_params(game, actor);
+        let params = self.path_params(game, nav, actor);
         let speed = self.calm_speeds(actor).walk;
         let a = self.agents.get_mut(&actor).expect("listed");
         (a.walker.speed, a.walk_pace) = (speed, None);
@@ -1900,8 +1926,25 @@ impl Ai {
             });
             actors.retain(|a| !self.queued.contains(a));
         }
+        self.choices_left = self.choices_a_step;
+        // Who took the longest, for the log when the whole step was slow (`probe::slow`:
+        // diagnostics only).
+        let (begun, searches) = (std::time::Instant::now(), fnv_nav::path::probe::searches().0);
+        let (mut last, mut longest) = (0.0, (0.0, FormId(0)));
+        let n = actors.len();
         for actor in actors {
             self.step_actor(game, nav, actor, dt, open, quiet);
+            let now = begun.elapsed().as_secs_f64() * 1e3;
+            if now - last > longest.0 {
+                longest = (now - last, actor);
+            }
+            last = now;
+        }
+        if !quiet {
+            fnv_nav::path::probe::slow(last, || {
+                let what = self.agents.get(&longest.1).map(|a| format!("{:?}, package {:?}, sandbox {:?}", a.activity, a.package, a.sandbox.as_ref().map(|s| s.phase()))).unwrap_or_default();
+                format!("the step of {n} people: {last:.1} ms, {} searches; the longest {} {:.1} ms ({what})", fnv_nav::path::probe::searches().0 - searches, longest.1, longest.0)
+            });
         }
     }
 
@@ -2133,7 +2176,10 @@ impl Ai {
                     self.agents.get_mut(&actor).expect("listed").wait_until = None;
                     self.patrol_on(game, nav, actor);
                 } else if self.agents[&actor].sandbox.is_some() && self.awake(game, actor) && !game.woken(actor) {
-                    self.sandbox_step(game, nav, actor);
+                    let due = self.agents[&actor].sandbox.as_ref().is_some_and(|s| s.pending.is_none() && s.due(game));
+                    if due && take_turn(&mut self.choices_left) {
+                        self.sandbox_step(game, nav, actor);
+                    }
                 }
             }
             _ => {}
@@ -2504,7 +2550,7 @@ impl Ai {
         let keep = f.distance.max(self.cfg.arrive);
         let (speed, running) = self.follow_speed(game, actor, package, away, keep, lead_away, target_pace);
         let pace = self.pace(game, actor, running);
-        let params = self.path_params(game, actor);
+        let params = self.path_params(game, nav, actor);
         let a = self.agents.get_mut(&actor).expect("listed");
         (a.walker.speed, a.walk_pace) = (speed, None);
         match a.walker.go_to(nav, target, &params) {
@@ -2538,7 +2584,7 @@ impl Ai {
     #[allow(clippy::too_many_arguments)]
     fn approach(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, talk: &Talk, target: Place, first: bool) {
         let running = game.package_def(&package).is_some_and(|d| d.has(flags::ALWAYS_RUN));
-        let params = self.path_params(game, actor);
+        let params = self.path_params(game, nav, actor);
         let speed = self.pace(game, actor, running);
         let own = Ai::walk_pace_of(game, actor, running, speed);
         let a = self.agents.get_mut(&actor).expect("listed");
@@ -2903,7 +2949,7 @@ impl Ai {
 
     /// Path parameters for `actor`: everything it carries may be a key [documented:
     /// locks name a key form].
-    pub(crate) fn path_params(&self, game: &mut Game, actor: FormId) -> PathParams {
+    pub(crate) fn path_params(&self, game: &mut Game, nav: &NavGraph, actor: FormId) -> PathParams {
         let mut params = self.cfg.params.clone();
         // "Allow Swimming: Actors will not swim to reach destinations unless this flag is
         // set"; "Allow Falls: Actors will not jump off of an elevation that will cause
@@ -2951,7 +2997,7 @@ impl Ai {
         params.open_doors.extend(self.locked_doors.iter().copied().filter(|&d| {
             game.world.peek(FormId(d)).is_none() && game.world.default_open(FormId(d))
         }));
-        params.open_doors.extend(game.world.changed().filter(|(_, s)| s.open).map(|(id, _)| id.0));
+        open_in_place(&game.world, nav, &mut params.open_doors);
         // A creature flagged "Can't Open Doors" [documented: GECK wiki
         // GetActorBaseFlagsHigh, Creature column] uses no teleport door [hypothesis: what
         // not opening doors means for a path; docs/spec-notes/packages.md §7.1].
@@ -3083,7 +3129,7 @@ impl Ai {
             self.sandbox_begin(game, actor, choice, 0.0);
             return;
         }
-        let params = self.path_params(game, actor);
+        let params = self.path_params(game, nav, actor);
         let to = choice.target.expect("checked");
         // A sandbox with Always Run runs between its spots, as the package's other walks
         // do (`Ai::plan`): Freeside's chased rat (VFSChasedRatEscapingPackage, Sandbox,
@@ -3330,7 +3376,7 @@ impl Ai {
         // actor "move[s] from cover point to cover point", Combat Package Flags, which
         // is not built].
         let running = game.package_def(&package).is_some_and(|d| d.has(flags::ALWAYS_RUN) || d.has(flags::PRETEND_IN_COMBAT));
-        let params = self.path_params(game, actor);
+        let params = self.path_params(game, nav, actor);
         let speed = self.pace(game, actor, running);
         let own = Ai::walk_pace_of(game, actor, running, speed);
         let a = self.agents.get_mut(&actor).expect("listed");
@@ -3399,7 +3445,7 @@ impl Ai {
     /// only the creature that cannot open doors is told apart.
     #[allow(clippy::too_many_arguments)]
     fn no_way_after(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, from: Place, to: Place, e: PathError) {
-        let params = self.path_params(game, actor);
+        let params = self.path_params(game, nav, actor);
         if matches!(e, PathError::Unreachable { .. }) && !params.opens_doors && nav.can_reach(from, to, &PathParams { opens_doors: true, ..params.clone() }) {
             self.log(game, actor, AiEvent::DoorsClosedToIt { package });
             return self.set_aside(game, actor, package);
@@ -3510,7 +3556,7 @@ impl Ai {
             return true;
         }
         self.set_using(game, actor, None);
-        let params = self.path_params(game, actor);
+        let params = self.path_params(game, nav, actor);
         let speed = self.pace(game, actor, false);
         let a = self.agents.get_mut(&actor).expect("listed");
         (a.search, a.sandbox, a.talk, a.face_to, a.following) = (None, None, None, None, None);
@@ -3575,7 +3621,7 @@ impl Ai {
             }
             (Some((seq, stand, target)), order) if order != Some(seq) => {
                 self.set_using(game, actor, None);
-                let params = self.path_params(game, actor);
+                let params = self.path_params(game, nav, actor);
                 let speed = self.pace(game, actor, false);
                 let arrive = self.cfg.arrive;
                 let a = self.agents.get_mut(&actor).expect("listed");
@@ -4036,6 +4082,49 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn no_more_choose_in_one_update_than_its_turns() {
+        let mut left = 1;
+        assert_eq!([take_turn(&mut left), take_turn(&mut left), take_turn(&mut left)], [true, false, false]);
+        assert_eq!(left, 0);
+    }
+
+    /// Of the doors that open in place, the open ones: what the walk over every changed
+    /// reference gave a path, whichever of the two lists is the shorter.
+    #[test]
+    fn the_open_doors_of_a_path_are_those_of_the_full_walk() {
+        let forms = fnv_sim::FormStore::default();
+        let mut placed = fnv_sim::RefTable::default();
+        for n in 0..40u32 {
+            let id = FormId(0x100 + n);
+            placed.refs.insert(id, fnv_sim::refs::PlacedRef {
+                id, sig: *b"REFR", edid: None, base: FormId(0x900), cell: Some(FormId(0x800)), stored_in: Some(FormId(0x800)),
+                plugin: 0, flags: 0, in_persistent_group: false, pos: [0.0; 3], rot: [0.0; 3], scale: None, count: None, ammo: None,
+                health: None, owner: None, lock: None, teleport: None,
+                enable_parent: None, linked: None, patrol_idle: None, patrol_topic: None, merchant_container: None, marker_reputation: None,
+                open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false, prompt: None, radiation: None,
+                radius: None, encounter_zone: None, level_modifier: None, map_marker: None, radio: None,
+            });
+        }
+        let mut world = fnv_sim::World::new(&forms, &placed, Default::default());
+        for n in 0..30u32 {
+            world.get(FormId(0x100 + n)).unwrap().open = n % 3 == 0;
+        }
+        for doors in [0u32, 4, 10, 40] {
+            let mut nav = NavGraph::default();
+            for n in 0..doors {
+                let door = 0x100 + (n * 7) % 40;
+                nav.in_place.insert(door, fnv_nav::InPlaceDoor { door, space: Space::Interior(0x800), position: [0.0; 3], rotation: [0.0; 9], scale: 1.0, bounds: ([0.0; 3], [0.0; 3]) });
+            }
+            let mut old: Vec<u32> = world.changed().filter(|(id, s)| s.open && nav.in_place.contains_key(&id.0)).map(|(id, _)| id.0).collect();
+            let mut new = Vec::new();
+            open_in_place(&world, &nav, &mut new);
+            old.sort_unstable();
+            new.sort_unstable();
+            assert_eq!(new, old, "{doors} doors");
+        }
+    }
 
     /// In step: at its distance a follower goes at its target's pace, a little faster
     /// the farther behind, and its run only when well behind.

@@ -12,6 +12,7 @@
 
 #[cfg(feature = "contained-fs")]
 pub mod anchored;
+pub mod layers;
 
 use fnv_bsa::{Archive, ArchiveFile, BsaError, FolderRecord, Header};
 use std::collections::HashMap;
