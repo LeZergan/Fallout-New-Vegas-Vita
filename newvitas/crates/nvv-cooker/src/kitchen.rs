@@ -2,9 +2,9 @@
 //! Runs the steps: the plain game's cook, and a set of mods' over it.
 
 use crate::mods::Set;
-use crate::{achievements, duration, find::free_bytes, full_weapons, has_weapon_motion, layer, logic, manifest_text, parse_steps, report, schedule, speed, State, Step};
+use crate::{achievements, duration, find::free_bytes, full_weapons, has_weapon_motion, is_done, layer, logic, manifest_text, parse_steps, report, schedule, speed, State, Step};
 use nvv_cooked::{files, lists};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,7 +21,7 @@ const ROOM_LEAST: u64 = 2 << 30;
 
 /// For mods without a plugin: what in the game's files each step reads. A step that is not here reads records
 /// alone, which such mods leave as they are.
-pub const READS: [(&str, &[&str]); 35] = [
+pub const READS: [(&str, &[&str]); 37] = [
     ("pictures", &["textures\\"]),
     ("world", &["meshes\\", "textures\\", "trees\\", "lodsettings\\", "sound\\fx\\"]),
     ("objects", &["meshes\\", "sound\\"]),
@@ -49,6 +49,8 @@ pub const READS: [(&str, &[&str]); 35] = [
     ("creatureattacks", &["meshes\\"]),
     ("soun", &["sound\\"]),
     ("levels", &["sound\\"]),
+    ("moreweapons", &["meshes\\", "sound\\fx\\"]),
+    ("moresounds", &["meshes\\", "sound\\"]),
     ("ambient", &["sound\\"]),
     ("air", &["textures\\interface\\"]),
     ("imads", &["textures\\"]),
@@ -178,6 +180,10 @@ impl Kitchen {
             }
         }
         if !id.is_file() {
+            // What it is made of, for the game's log.
+            let made: BTreeMap<String, u32> = std::fs::read_dir(&done_dir).map_err(said(&done_dir))?.flatten().filter_map(|e| Some((e.file_name().into_string().ok()?, crate::made(&e.path())?))).collect();
+            let parts = out.join(nvv_cooked::parts::FILE);
+            std::fs::write(&parts, nvv_cooked::parts::text(&made)).map_err(said(&parts))?;
             std::fs::write(&id, format!("{}\n", layer::cook_id(out).map_err(said(out))?)).map_err(said(&id))?;
         }
         together(out)?;
@@ -192,8 +198,18 @@ impl Kitchen {
             return Ok(None);
         }
         let done = out.join(layer::WORK).join("done");
-        let lacks = |s: &Step| !s.optional && s.name != "pictures" && s.name != "finer" && !done.join(&s.name).is_file();
+        let lacks = |s: &Step| !s.optional && s.name != "pictures" && s.name != "finer" && !is_done(s, &done);
         Ok(Some(parse_steps(&self.steps)?.into_iter().filter(lacks).map(|s| s.name).collect()))
+    }
+
+    /// About how many seconds adding `lacks` ([`Kitchen::standing`]) to a finished cook takes: those steps, and the
+    /// packing after them.
+    pub fn update_takes(&self, lacks: &[String]) -> f32 {
+        let Ok(steps) = parse_steps(&self.steps) else { return 0.0 };
+        let runs = |s: &Step| lacks.contains(&s.name) || s.name == "texpak" || s.name == "finer" && self.finer;
+        let state: Vec<State> = steps.iter().map(|s| if runs(s) { State::Waiting } else { State::Done }).collect();
+        let times = report::Times::read(&self.here, "game");
+        report::Pace::new().left(&steps, &state, &first(&steps, &times), &times, self.jobs)
     }
 
     /// Whether the cook in `out` says which steps it is made of (a copy without its work folder does not).
@@ -242,7 +258,7 @@ impl Kitchen {
         let done = out.join(layer::WORK).join("done");
         let old = std::fs::read_to_string(out.join("cook-manifest.txt")).unwrap_or_default();
         let other = crate::another_copy(&old, &manifest_text(&self.data, plugins, self.page));
-        let state: Vec<State> = steps.iter().map(|s| if s.name == "pictures" || s.name == "finer" && !self.finer || s.optional || (!other && done.join(&s.name).is_file()) { State::Done } else { State::Waiting }).collect();
+        let state: Vec<State> = steps.iter().map(|s| if s.name == "pictures" || s.name == "finer" && !self.finer || s.optional || (!other && is_done(s, &done)) { State::Done } else { State::Waiting }).collect();
         let times = report::Times::read(&self.here, "game");
         Ok((false, report::Pace::new().left(&steps, &state, &first(&steps, &times), &times, self.jobs), other))
     }
@@ -382,11 +398,11 @@ fn first(steps: &[Step], times: &report::Times) -> Vec<usize> {
 /// Removes what a cook wrote into `out`, and nothing else there.
 fn clear(out: &Path) {
     let made = [
-        "_work/done", "_work/lists", "_work/logic", "actors", "collision", "combat", "data", "dialogue", "distant", "exterior", "interiors", "lips", "map", "music", "nav", "packs", "radio", "sky", "sound",
+        "_work/done", "_work/lists", "_work/logic", "_work/lying-of.txt", "_work/data-was.idx", "_work/data-was.txt", "actors", "collision", "combat", "data", "dialogue", "distant", "exterior", "interiors", "lips", "map", "music", "nav", "packs", "radio", "sky", "sound",
         "textures", "ui", "voice", "water", "weapon", "world",
     ];
     for d in made {
-        let _ = std::fs::remove_dir_all(out.join(d));
+        let _ = if d.contains(".") { std::fs::remove_file(out.join(d)) } else { std::fs::remove_dir_all(out.join(d)) };
     }
     let _ = std::fs::remove_file(out.join(files::COOK_ID_FILE));
 }
@@ -492,7 +508,7 @@ impl Cook<'_> {
                         times.took(&s.name, secs);
                         times.keep();
                         if let Some(d) = done_dir {
-                            let _ = std::fs::write(d.join(&s.name), format!("{secs:.0} s\n"));
+                            let _ = std::fs::write(d.join(&s.name), crate::mark(s, secs));
                         }
                         println!("  [{done:2}/{whole}] {} done in {}", s.name, duration(secs));
                         self.note(&format!("{} done in {secs:.0} s", s.name));

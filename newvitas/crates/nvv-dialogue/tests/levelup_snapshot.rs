@@ -32,7 +32,7 @@ fn spend(lu: &mut LevelUp, skill: u16) {
 #[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
 fn points_and_perks_are_given_and_kept() {
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
-    let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) = nvv_gamedata::read_game(path.as_ref()).unwrap();
     let world = fnv_sim::World::new(&forms, &refs, Default::default());
     let mut game = Game::new(&data, world, Default::default());
     game.new_game();

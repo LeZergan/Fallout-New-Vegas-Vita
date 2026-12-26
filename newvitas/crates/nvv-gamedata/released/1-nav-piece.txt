@@ -1,0 +1,24 @@
+root 22
+struct fnv_nav::record::NavMeshRecord form_id:uint plugin:uint flags:uint edid:1 version:2 cell:2 counts:3 vertices:5 triangles:9 cover_triangles:10 door_links:12 grid:15 edge_links:17 issues:18
+maybe text
+maybe uint
+array 5 uint
+array 3 f32
+many 4
+struct fnv_nav::record::Triangle v:7 edges:8 flags:uint cover:uint
+array 3 uint
+array 3 int
+many 6
+many uint
+struct fnv_nav::record::DoorLink door:uint triangle:uint
+many 11
+struct fnv_nav::record::NavGrid divisor:uint max_x_distance:f32 max_y_distance:f32 min:4 max:4 cells:14
+many 10
+maybe 13
+struct fnv_nav::record::EdgeLink kind:uint navmesh:2 triangle:uint
+many 16
+many text
+enum fnv_nav::graph::Space |World 0:uint |Interior 0:uint
+maybe 19
+tuple 0 2 20
+many 21

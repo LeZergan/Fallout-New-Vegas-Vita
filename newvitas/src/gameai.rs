@@ -20,10 +20,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-type Key = (u32, i32, i32, u32);
-type Piece = Vec<(NavMeshRecord, Option<u32>, Option<Space>)>;
-type Doors = (Vec<(u32, u32, [f32; 3], f32, Space)>, Vec<(u32, [f32; 3])>, Vec<(u32, fnv_nav::graph::DoorLock)>, Vec<u32>);
-type Index = (Vec<(Key, u64, u32)>, Doors);
+use nvv_gamedata::{Index, Key, Piece};
 
 /// The loaded area: the 5 x 5 exterior cells around a cell of a world, or an interior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +43,7 @@ mod streaming_tests {
         GameAi {
             pieces: std::sync::Arc::new(Pieces {
                 bin: PathBuf::new(), index: HashMap::new(), teleports: HashMap::new(),
-                positions: HashMap::new(), locks: Vec::new(), disabled: Vec::new(),
+                positions: HashMap::new(), locks: Vec::new(), disabled: Vec::new(), how: Default::default(),
             }),
             area: None, pending: None, ready: None, nav: NavGraph::default(), away: None,
             route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(),
@@ -61,8 +58,8 @@ mod streaming_tests {
     #[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
     fn one_sent_home_gets_there_out_of_sight() {
         let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
-        type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
-        let s: State = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        use nvv_gamedata::State;
+        let s: State = nvv_gamedata::read_game(path.as_ref()).unwrap();
         let s: &'static State = Box::leak(Box::new(s));
         let mut g = fnv_game::Game::new(&s.2, fnv_sim::World::new(&s.0, &s.1, Default::default()), Default::default());
         g.new_game();
@@ -164,6 +161,7 @@ struct Pieces {
     positions: HashMap<u32, [f32; 3]>,
     locks: Vec<(u32, fnv_nav::graph::DoorLock)>,
     disabled: Vec<u32>,
+    how: nvv_gamedata::Pieces,
 }
 
 /// What is read with its neighbours though nobody asked for it, at most, and one read at most.
@@ -282,7 +280,7 @@ impl Pieces {
             }
             for i in run {
                 let at = (wanted[i].0 - from) as usize;
-                out[i] = fnv_snap::from_slice::<Piece>(&buf[at..at + wanted[i].1 as usize]).ok();
+                out[i] = self.how.read(&buf[at..at + wanted[i].1 as usize]).ok();
             }
         }
         crate::info!("NPC AI: {reads} reads, {:.0} ms of the card", card as f32 / 1000.0);
@@ -494,7 +492,8 @@ impl GameAi {
         fnv_nav::path::probe::enable();
         let dir = cooked.join("nav");
         let bytes = nvv_cooked::files::read(dir.join("nvf.idx")).ok()?;
-        let (entries, (tele, pos, locks, disabled)): Index = fnv_snap::from_slice(&bytes).ok()?;
+        let (index, how) = nvv_gamedata::read_nav(&bytes).inspect_err(|e| crate::warn!("NPC AI: nav/nvf.idx: {e}")).ok()?;
+        let (entries, (tele, pos, locks, disabled)): Index = index;
         let pieces = Pieces {
             bin: dir.join("nvf.bin"),
             index: entries.into_iter().map(|(k, o, n)| (k, (o, n))).collect(),
@@ -502,6 +501,7 @@ impl GameAi {
             positions: pos.into_iter().collect(),
             locks,
             disabled,
+            how,
         };
         Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), arrivals: Default::default(), entered: false, turns: Default::default(), away: None, route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, #[cfg(feature = "devscript")] costs_in: 2.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default() })
     }

@@ -23,13 +23,13 @@ fn u64_at(b: &[u8], i: usize) -> Option<u64> {
 }
 
 #[derive(Debug)]
-struct Entry {
-    name: String,
+pub struct Entry {
+    pub name: String,
     flags: u64,
     method: u64,
     crc: u64,
     packed: u64,
-    size: u64,
+    pub size: u64,
     at: u64,
 }
 
@@ -76,7 +76,7 @@ pub fn console_text(bytes: &[u8]) -> String {
 }
 
 /// Where `name` goes under the folder: None for a folder, and for one that would lead outside it.
-fn inside(name: &str) -> Option<PathBuf> {
+pub fn inside(name: &str) -> Option<PathBuf> {
     let name = name.replace('\\', "/");
     if name.ends_with('/') || name.starts_with('/') || name.contains(':') {
         return None;
@@ -149,6 +149,61 @@ fn entries(f: &mut File) -> Result<Vec<Entry>, String> {
 fn crc(bytes: &[u8]) -> u64 {
     let table: [u32; 256] = std::array::from_fn(|i| (0..8).fold(i as u32, |c, _| if c & 1 == 1 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 }));
     u64::from(!bytes.iter().fold(!0u32, |c, &b| c >> 8 ^ table[((c ^ u32::from(b)) & 0xFF) as usize]))
+}
+
+/// The files in `zip`.
+pub fn list(zip: &Path) -> Result<Vec<Entry>, String> {
+    let mut list = entries(&mut File::open(zip).map_err(|e| e.to_string())?)?;
+    list.iter_mut().for_each(|e| e.name = e.name.replace('\\', "/"));
+    list.retain(|e| !e.name.ends_with('/'));
+    Ok(list)
+}
+
+/// Unpacks the file `e` of `zip` to `to`, piece by piece: an archive of the game would not fit in the memory of every
+/// PC. It is put in place when it is whole and its checksum right.
+pub fn one(zip: &Path, e: &Entry, to: &Path) -> Result<(), String> {
+    let wrong = |why: &str| format!("{}: {why}", e.name);
+    if e.flags & 1 != 0 || !matches!(e.method, 0 | 8) {
+        return Err(wrong("packed in a way not read here; unpack it with 7-Zip"));
+    }
+    let io = |w: std::io::Error| wrong(&w.to_string());
+    let mut f = File::open(zip).map_err(io)?;
+    let head = read_at(&mut f, e.at, 30).map_err(|w| wrong(&w))?;
+    if !head.starts_with(b"PK\x03\x04") {
+        return Err(wrong("not where the list says"));
+    }
+    f.seek(SeekFrom::Start(e.at + 30 + u16_at(&head, 26).unwrap_or(0) + u16_at(&head, 28).unwrap_or(0))).map_err(io)?;
+    let raw = std::io::BufReader::with_capacity(1 << 20, f.take(e.packed));
+    let mut from: Box<dyn Read> = if e.method == 0 { Box::new(raw) } else { Box::new(flate2::bufread::DeflateDecoder::new(raw)) };
+    std::fs::create_dir_all(to.parent().unwrap_or(Path::new("."))).map_err(io)?;
+    let mut part = to.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let write = || -> Result<(), String> {
+        let mut out = File::create(&part).map_err(io)?;
+        let (mut sum, mut size, mut piece) = (flate2::Crc::new(), 0u64, vec![0u8; 1 << 20]);
+        loop {
+            let n = from.read(&mut piece).map_err(|_| wrong("damaged (download it again)"))?;
+            if n == 0 {
+                break;
+            }
+            size += n as u64;
+            if size > e.size {
+                break;
+            }
+            sum.update(&piece[..n]);
+            std::io::Write::write_all(&mut out, &piece[..n]).map_err(io)?;
+        }
+        if size != e.size || u64::from(sum.sum()) != e.crc {
+            return Err(wrong("damaged (download it again)"));
+        }
+        Ok(())
+    };
+    let done = { let mut write = write; write() }.and_then(|()| std::fs::rename(&part, to).map_err(io));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
 }
 
 /// Unpacks `zip` into `dir`. Ok(false): packed in a way not read here (nothing is written), for another unpacker.

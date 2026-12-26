@@ -12,7 +12,7 @@ use fnv_combat::tuning::{CombatTuning, Rules};
 use serde::de::DeserializeOwned;
 use std::path::Path;
 
-type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
+use nvv_gamedata::State;
 
 fn jsonl<T: DeserializeOwned>(path: &Path, required: bool, bad: &mut Vec<String>) {
     records::<T>(path, required, bad, |_, _| {});
@@ -93,7 +93,7 @@ fn main() {
     let snap = cooked.join("game.snap");
     match std::fs::File::open(&snap) {
         Ok(f) => {
-            if let Err(e) = fnv_snap::from_reader::<State>(std::io::BufReader::new(f)) {
+            if let Err(e) = nvv_gamedata::open_game(f).and_then(|v| v.read::<State>()) {
                 bad.push(format!("game.snap: {e} (re-cook: --only gamesnap)"));
             }
         }

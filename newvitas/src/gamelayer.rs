@@ -10,7 +10,7 @@ use nvv_game::hud::Face;
 use fnv_sim::FormId;
 use std::sync::mpsc::{channel, Receiver};
 
-type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
+use nvv_gamedata::State;
 
 /// The game's data once read (leaked, kept for the app's life): read-only, so the main
 /// menu's IMPORT converts over it on a thread of its own even with a game running on it.
@@ -229,6 +229,17 @@ pub fn forget() {
     crate::gamedisarm::forget();
 }
 
+/// Says in the log what this version's cooker makes and the data here lacks. It is played all the same.
+fn cook_parts() {
+    let Some(parts) = nvv_cooked::parts::read(std::path::Path::new(crate::config::cooked_dir())) else {
+        return crate::info!("Cooked data: by a cooker that did not say what it is made of");
+    };
+    match nvv_cooked::parts::lacking(&parts, include_str!("../crates/nvv-cooker/src/steps.txt")) {
+        l if l.is_empty() => crate::info!("Cooked data: {} parts, none older than this version's", parts.len()),
+        l => crate::info!("Cooked data: older than this version's in {} of its parts ({}); the cooker's update adds them", l.len(), l.join(", ")),
+    }
+}
+
 impl GameLayer {
     /// Starts reading `cooked/game.snap` on a thread of its own (it would hold a worker for
     /// 14 s).
@@ -245,6 +256,7 @@ impl GameLayer {
         let Ok(file) = nvv_cooked::files::open(&path) else {
             return off("no cooked/game.snap".into());
         };
+        crate::jobs::spawn(cook_parts);
         let (tx, rx) = channel();
         const STACK: usize = 1024 * 1024;
         let spawned = std::thread::Builder::new().name("nv_gamelayer".into()).stack_size(STACK).spawn(move || {
@@ -256,8 +268,13 @@ impl GameLayer {
             crate::info!("Game layer: reading on core {}", crate::cpu::current_core());
             let size = file.metadata().map(|m| m.len()).unwrap_or(0);
             let reader = Progress::new(file, size);
+            // Data another version of the game was made for is read too (`nvv_gamedata`).
+            let values = nvv_gamedata::open_game(reader).map_err(|e| e.to_string());
+            if values.as_ref().is_ok_and(|v| v.turned()) {
+                crate::info!("Game layer: game.snap is from another version of the cooker: turned into this one's as it is read");
+            }
             let pool = crate::snap_pool::open(crate::config::SNAP_POOL, STACK, crate::snap_pool::mark());
-            let r = fnv_snap::from_reader::<State>(reader).map_err(|e| e.to_string());
+            let r = values.and_then(|v| v.read::<State>().map_err(|e| e.to_string()));
             match crate::snap_pool::close() {
                 Some((used, full)) => crate::info!("Game layer: its small blocks take {:.1} MiB of their own{}", used as f32 / 1048576.0, if full { ": the pool was too small, the rest is on the heap" } else { "" }),
                 None => crate::warn!("Game layer: no pool for its small blocks (open {pool})"),

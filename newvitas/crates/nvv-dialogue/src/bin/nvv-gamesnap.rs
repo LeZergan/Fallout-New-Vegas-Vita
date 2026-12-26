@@ -52,8 +52,7 @@ fn mib(b: usize) -> f64 {
     b as f64 / 1048576.0
 }
 
-/// What the snapshot holds.
-type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
+use nvv_gamedata::State;
 
 /// A new game's answers to compare: each placed actor's hostility to the player and
 /// equipped weapon, and the player's actor values 0..77.
@@ -120,7 +119,7 @@ fn main() {
     let t = Instant::now();
     // (The same game always cooks to the same bytes.)
     fnv_snap::sorted(true);
-    let bytes = fnv_snap::to_vec(&state);
+    let bytes = nvv_gamedata::write_game(&state);
     fnv_snap::sorted(false);
     std::fs::write(&out, &bytes).expect("write snapshot");
     println!("snapshot: {:.1} MiB written in {:.1} s to {}", mib(bytes.len()), t.elapsed().as_secs_f32(), out.display());
@@ -134,7 +133,7 @@ fn main() {
     let t = Instant::now();
     // Streamed from the file a piece at a time (the Vita's way: the file is never whole in
     // memory).
-    let loaded: State = fnv_snap::from_reader(std::fs::File::open(&out).expect("open snapshot")).expect("snapshot reads back");
+    let loaded: State = nvv_gamedata::read_game(&out).expect("snapshot reads back");
     let peak = PEAK.load(Ordering::Relaxed) - base;
     println!(
         "read back (streamed) in {:.2} s: live {:.1} MiB, peak {:.1} MiB while reading",
@@ -158,7 +157,7 @@ fn main() {
 #[ignore = "requires NVV_GAME_SNAPSHOT pointing to cooked game.snap"]
 fn original_quest_and_challenge_award_achievements_in_a_saved_game() {
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("NVV_GAME_SNAPSHOT");
-    let (forms, refs, data): State = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let (forms, refs, data): State = nvv_gamedata::read_game(path.as_ref()).unwrap();
     let cfg = fnv_game::GameConfig::default;
     let world = fnv_sim::World::new(&forms, &refs, fnv_sim::SimConfig::default());
     let mut game = fnv_game::Game::new(&data, world, cfg());

@@ -11,7 +11,7 @@ use fnv_sim::FormId;
 fn ownership_witnesses_and_actual_reputation_changes() {
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        nvv_gamedata::read_game(path.as_ref()).unwrap();
     let world = fnv_sim::World::new(&forms, &refs, Default::default());
     let mut game = fnv_game::Game::new(&data, world, Default::default());
     game.new_game();
@@ -108,8 +108,8 @@ fn ownership_witnesses_and_actual_reputation_changes() {
 #[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
 fn a_cloak_spell_hides_its_target() {
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
-    type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
-    let s: State = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    use nvv_gamedata::State;
+    let s: State = nvv_gamedata::read_game(path.as_ref()).unwrap();
     let s: &'static State = Box::leak(Box::new(s));
     let mut g = fnv_game::Game::new(&s.2, fnv_sim::World::new(&s.0, &s.1, Default::default()), Default::default());
     g.new_game();
@@ -135,7 +135,7 @@ fn a_cloak_spell_hides_its_target() {
 fn the_chip_taken_from_benny_moves_the_story() {
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        nvv_gamedata::read_game(path.as_ref()).unwrap();
     let mut game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
     game.new_game();
     let form = |e: &str| forms.by_edid(e).unwrap_or_else(|| panic!("{e}"));
@@ -154,8 +154,8 @@ fn the_chip_taken_from_benny_moves_the_story() {
 #[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
 fn the_lines_actors_choose() {
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
-    type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
-    let s: State = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    use nvv_gamedata::State;
+    let s: State = nvv_gamedata::read_game(path.as_ref()).unwrap();
     let s: &'static State = Box::leak(Box::new(s));
     let mut g = fnv_game::Game::new(&s.2, fnv_sim::World::new(&s.0, &s.1, Default::default()), Default::default());
     g.new_game();

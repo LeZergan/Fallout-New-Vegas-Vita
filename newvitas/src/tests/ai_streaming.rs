@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 fn sunny_walks_to_the_gecko_lookout() {
     let cooked = PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked data"));
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(cooked.join("game.snap")).unwrap()).unwrap();
+        nvv_gamedata::read_game(cooked.join("game.snap").as_ref()).unwrap();
     let forms = Box::leak(Box::new(forms));
     let refs = Box::leak(Box::new(refs));
     let data = Box::leak(Box::new(data));
@@ -22,7 +22,7 @@ fn sunny_walks_to_the_gecko_lookout() {
 fn sunny_fights_the_gecko_in_real_time() {
     let cooked = PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked data"));
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(cooked.join("game.snap")).unwrap()).unwrap();
+        nvv_gamedata::read_game(cooked.join("game.snap").as_ref()).unwrap();
     let forms = Box::leak(Box::new(forms));
     let refs = Box::leak(Box::new(refs));
     let data = Box::leak(Box::new(data));
@@ -39,7 +39,7 @@ fn sunny_fights_the_gecko_in_real_time() {
 fn a_load_in_the_middle_of_the_den_fight_ends_as_the_straight_run() {
     let cooked = PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked data"));
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(cooked.join("game.snap")).unwrap()).unwrap();
+        nvv_gamedata::read_game(cooked.join("game.snap").as_ref()).unwrap();
     let forms = Box::leak(Box::new(forms));
     let refs = Box::leak(Box::new(refs));
     let data = Box::leak(Box::new(data));
@@ -57,7 +57,7 @@ fn a_load_in_the_middle_of_the_den_fight_ends_as_the_straight_run() {
 fn a_follower_moved_into_the_loaded_area_walks_on_at_once() {
     let cooked = PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked data"));
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(cooked.join("game.snap")).unwrap()).unwrap();
+        nvv_gamedata::read_game(cooked.join("game.snap").as_ref()).unwrap();
     let (forms, refs, data) = (Box::leak(Box::new(forms)), Box::leak(Box::new(refs)), Box::leak(Box::new(data)));
     let world = fnv_sim::World::new(forms, refs, Default::default());
     let cfg = fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, package_interval: Some(10.0), quest_scripts_per_frame: Some(16), ..Default::default() };

@@ -12,5 +12,6 @@ fnv-sim = { path = "../../../nvforever/crates/fnv-sim" }
 fnv-save = { path = "../../../nvforever/crates/fnv-save" }
 nvv-game = { path = "../nvv-game" }
 nvv-cooked = { path = "../nvv-cooked" }
+nvv-gamedata = { path = "../nvv-gamedata" }
 glam = "0.30"
 serde_json = "1"

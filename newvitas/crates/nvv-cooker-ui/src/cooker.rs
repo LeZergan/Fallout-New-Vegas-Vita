@@ -68,10 +68,17 @@ pub struct Cooker {
     pub left: Vec<String>,
     /// Things this cooker can add to the game's data that an older one made without them.
     pub newer: u32,
+    /// About how many seconds that takes.
+    pub newer_takes: f32,
     pub sample: Option<Sample>,
     pub speeds: Vec<f32>,
     /// Its last line for anyone.
     pub said: String,
+    /// A copy of the game downloaded in several .zip files: where it is, and the bytes still packed.
+    pub parts: Option<(String, u64)>,
+    pub unpacking: bool,
+    /// The folder just named is what is looked at, not the game known before.
+    named: bool,
     /// Bytes and processor seconds told before, and when.
     before: Option<(f64, f64, f64)>,
     /// A finished cook's word, kept while the folder is looked over again.
@@ -126,9 +133,13 @@ impl Cooker {
             set: Default::default(),
             left: Vec::new(),
             newer: 0,
+            newer_takes: 0.0,
             sample: None,
             speeds: Vec::new(),
             said: String::new(),
+            parts: None,
+            unpacking: false,
+            named: false,
             before: None,
             after: None,
             copied: false,
@@ -205,12 +216,28 @@ impl Cooker {
     pub fn look(&mut self, game: Option<&Path>) {
         self.stage = Stage::Looking;
         self.found = false;
+        self.unpacking = false;
+        self.named = game.is_some();
+        if self.named {
+            self.parts = None;
+        }
         let game = game.map(|g| g.to_string_lossy().into_owned());
         let mut more = vec!["--look"];
         if let Some(g) = &game {
             more.extend(["--game", g.as_str()]);
         }
         self.start(&more);
+    }
+
+    /// Unpacks the rest of the game named last, and looks at it.
+    pub fn unpack(&mut self) {
+        let Some((game, _)) = self.parts.take() else { return };
+        self.stage = Stage::Looking;
+        self.found = false;
+        self.unpacking = true;
+        self.named = true;
+        self.said = "Unpacking the game ...".to_string();
+        self.start(&["--look", "--unpack-game", "--game", &game]);
     }
 
     /// Looks again without a word: what the player did in the folders meanwhile, a Vita just connected.
@@ -367,11 +394,12 @@ impl Cooker {
         let ok = self.run.take().is_some_and(|(mut c, _, _)| c.wait().is_ok_and(|s| s.success()));
         let looked = matches!(self.stage, Stage::Looking);
         if looked {
-            if !self.found {
+            self.unpacking = false;
+            if !self.found && !self.named {
                 (self.game, self.ready, self.card) = (String::new(), false, None);
                 self.mods.clear();
             }
-            self.stage = match (self.after.take(), ok || !self.found) {
+            self.stage = match (self.after.take(), ok || !self.found && !self.named) {
                 (Some(a), true) => a,
                 (_, true) => Stage::Ready,
                 (_, false) => Stage::Failed(self.why.take().unwrap_or_else(|| "The cooker ended without a word.".to_string())),
@@ -401,16 +429,20 @@ impl Cooker {
             "game" => {
                 self.game = at(1).to_string();
                 self.found = true;
+                if self.named {
+                    self.parts = None;
+                }
                 self.mods.clear();
                 self.card = None;
                 self.newer = 0;
             }
+            "parts" => self.parts = Some((at(1).to_string(), at(3).parse().unwrap_or(0))),
             "text" => (self.page, self.translated) = (at(1).to_string(), !at(2).is_empty()),
             "addons" => self.addons = (num(1) as u32, num(2) as u32),
             "mod" => self.mods.push((at(1) == "1", at(2).to_string(), num(3) as u64)),
             "mods" => self.mods_guess = num(1) as f32,
             "cooked" => (self.ready, self.guess, self.replaces) = (at(1) == "1", num(2) as f32, at(3) == "1"),
-            "newer" => self.newer = num(1) as u32,
+            "newer" => (self.newer, self.newer_takes) = (num(1) as u32, num(2) as f32),
             "set" => self.set = (at(1).to_string(), num(2) as u32, num(3) as u32),
             "left" => self.left.push(at(1).to_string()),
             "room" => self.room = at(1).parse().ok(),
@@ -619,6 +651,21 @@ mod tests {
         assert!(add(&d, &d.join("mods")).is_err());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A copy still partly in its .zip files: the offer stays while the game known before is looked over again.
+    #[test]
+    fn the_rest_of_a_download_is_offered_until_a_game_is_named() {
+        let mut k = Cooker::new(PathBuf::from("."), Vec::new());
+        k.named = true;
+        k.heard("@parts\tC:\\Загрузки\\Fallout New Vegas\t4\t7300000000");
+        assert_eq!(k.parts, Some(("C:\\Загрузки\\Fallout New Vegas".to_string(), 7_300_000_000)));
+        k.named = false;
+        k.heard("@game\tD:\\Игра");
+        assert!(k.parts.is_some());
+        k.named = true;
+        k.heard("@game\tC:\\Загрузки\\Fallout New Vegas\\Data");
+        assert!(k.parts.is_none());
     }
 
     #[test]

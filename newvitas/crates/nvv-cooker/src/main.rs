@@ -15,7 +15,8 @@
 //! Data, textures, models, sounds and quests work; script extenders (NVSE, JIP) and ENB cannot.
 //!
 //! Usage: nvv-cooker [mods or the game's folder ...] [options]
-//!   --game <folder>       the game's folder, if it is not found (remembered)
+//!   --game <folder>       the game's folder, or any folder it lies in, if it is not found (remembered)
+//!   --unpack-game         a copy downloaded as several .zip files: unpack what is still in them, without asking
 //!   --out <folder>        where the plain game's data goes (else `cooked` next to the cooker)
 //!   --mods-folder <dir>   another mods folder
 //!   --installed           cook the mods that are in the game's own Data folder
@@ -49,6 +50,7 @@ mod kitchen;
 mod layer;
 mod logic;
 mod mods;
+mod parts;
 mod report;
 mod speed;
 mod unzip;
@@ -81,6 +83,8 @@ struct Step {
     tool: String,
     args: Vec<String>,
     optional: bool,
+    /// Which making of its files this is: a mark of an older one is as good as none ([`made`]).
+    rev: u32,
     /// The steps it waits for (their places in the list).
     after: Vec<usize>,
 }
@@ -106,17 +110,21 @@ fn full_weapons(s: &Step) -> bool {
 // at the first moving model, without relying on any particular weapon.
 fn has_weapon_motion(out: &Path) -> bool {
     use std::io::Read;
-    let dir = out.join("weapon");
-    let read = |file: &Path| -> Option<String> {
+    // (A finished cook has them in its pack: `data/`.)
+    let pack = nvv_cooked::datapack::DataPack::open(out);
+    let read = |name: &str| -> Option<String> {
+        let rel = format!("weapon/{name}");
         let mut text = String::new();
-        std::fs::File::open(file).ok()?.take(1024 * 1024).read_to_string(&mut text).ok()?;
-        Some(text)
+        match std::fs::File::open(out.join(&rel)) {
+            Ok(f) => f.take(1024 * 1024).read_to_string(&mut text).map(|_| text).ok(),
+            Err(_) => pack.as_ref().and_then(|p| String::from_utf8(p.read(p.find(&rel)?).ok()?).ok()),
+        }
     };
-    let Some(list) = read(&dir.join("list.txt")) else { return false };
+    let Some(list) = read("list.txt") else { return false };
     list.lines().take(4096).any(|line| {
         let Some((id, _)) = line.split_once(' ') else { return false };
         if id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { return false; }
-        read(&dir.join(format!("{id}.txt"))).is_some_and(|text| {
+        read(&format!("{id}.txt")).is_some_and(|text| {
             // The parts of a shot (bolt, pump, lever): data cooked before 2026-12-24 has a
             // reload's alone.
             let shots: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("fp_attack ")).collect();
@@ -127,20 +135,39 @@ fn has_weapon_motion(out: &Path) -> bool {
     })
 }
 
+/// The revision a finished step left in its mark; None: it is not done. (Marks held only the time before there were
+/// revisions: those are of the first.)
+fn made(marker: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(marker).ok()?;
+    Some(text.lines().find_map(|l| l.strip_prefix("rev ")?.trim().parse().ok()).unwrap_or(1))
+}
+
+/// What a finished step leaves.
+fn mark(s: &Step, secs: f32) -> String {
+    format!("{secs:.0} s\nrev {}\n", s.rev)
+}
+
+/// Whether `s` is done in the cook whose marks are in `done`, by this cooker's making of it or a later one's.
+fn is_done(s: &Step, done: &Path) -> bool {
+    made(&done.join(&s.name)).is_some_and(|r| r >= s.rev)
+}
+
 fn schedule(steps: &mut [Step], out: &Path, done_dir: &Path, only: Option<&str>, from: Option<&str>)
     -> std::io::Result<(Vec<State>, bool)> {
     let first = from.and_then(|f| steps.iter().position(|s| s.name == f)).unwrap_or(0);
     let mut state: Vec<State> = Vec::new();
     let count = steps.len();
+    let pack = nvv_cooked::datapack::DataPack::open(out);
+    let there = |rel: &str| out.join(rel).is_file() || pack.as_ref().is_some_and(|p| p.find(rel).is_some());
     for (k, s) in steps.iter_mut().enumerate() {
         let marker = done_dir.join(&s.name);
         let repair = only.is_none() && from.is_none() && full_weapons(s) && marker.is_file()
-            && (!has_weapon_motion(out) || !out.join("combat/ammo.jsonl").is_file()
-                || resume_weapons(s, true, true, out.join("combat/ammo_effects.jsonl").is_file()));
+            && (!has_weapon_motion(out) || !there("combat/ammo.jsonl")
+                || resume_weapons(s, true, true, there("combat/ammo_effects.jsonl")));
         // `--from`: that step and those after it run again, done or not.
         let run = match only {
             Some(o) => s.name == o,
-            None => k >= first && (from.is_some() || !marker.exists() || repair),
+            None => k >= first && (from.is_some() || !is_done(s, done_dir) || repair),
         };
         state.push(if run { State::Waiting } else { State::Done });
     }
@@ -183,7 +210,12 @@ fn parse_steps(text: &str) -> Result<Vec<Step>, String> {
         let mut words = l.split_whitespace();
         let first = words.next().unwrap_or_default();
         let (optional, first) = first.strip_prefix('?').map_or((false, first), |n| (true, n));
-        let (name, after) = match first.split_once('[') {
+        let (first, list) = first.split_once('[').map_or((first, None), |(n, l)| (n, Some(l)));
+        let (first, rev) = match first.split_once(':') {
+            None => (first, 1),
+            Some((n, r)) => (n, r.parse().ok().filter(|r| *r > 0).ok_or_else(|| format!("step {n}: \"{r}\" is no revision"))?),
+        };
+        let (name, after) = match list.map(|l| (first, l)) {
             None => {
                 let after = last.into_iter().collect();
                 last = Some(steps.len());
@@ -201,7 +233,7 @@ fn parse_steps(text: &str) -> Result<Vec<Step>, String> {
             }
         };
         let tool = words.next().ok_or_else(|| format!("step {name} names no tool"))?.to_string();
-        steps.push(Step { name: name.to_string(), tool, args: words.map(str::to_string).collect(), optional, after });
+        steps.push(Step { name: name.to_string(), tool, args: words.map(str::to_string).collect(), optional, rev, after });
     }
     Ok(steps)
 }
@@ -210,6 +242,38 @@ fn parse_steps(text: &str) -> Result<Vec<Step>, String> {
 const VALUED: [&str; 12] = ["--for", "--pack-to", "--steps", "--game", "--out", "--from", "--only", "--mods", "--mods-folder", "--code-page", "--jobs", "--card"];
 
 /// What was dropped on the cooker's icon or named without an option.
+/// The Data folder of the game named by `p`. Where a part of it is still packed in the .zip files it was downloaded
+/// in, that is unpacked first when `unpack` says so, or the player does.
+fn the_game(p: &Path, unpack: bool) -> Result<PathBuf, String> {
+    if let Some(d) = find::data_dir(p) {
+        return Ok(d);
+    }
+    if !p.exists() {
+        return Err(format!("{} is not there.", p.display()));
+    }
+    let some = find::some_of_it(p);
+    let whole = |r: &parts::Rest| ["FalloutNV.esm", find::ARCHIVES[0], find::ARCHIVES[1]].iter().all(|f| r.has(f) || r.data.join(f).is_file());
+    let Some(rest) = parts::rest(p) else {
+        return Err(match some {
+            Some(d) => check::game(&d, &[]).err().unwrap_or_else(|| format!("The game in {} is not whole.", d.display())),
+            None => format!("Fallout: New Vegas is not in {} nor in the folders under it (there is no FalloutNV.esm).", p.display()),
+        });
+    };
+    let gb = format!("{:.1} GB", rest.bytes() as f64 / 1e9);
+    if !whole(&rest) {
+        let lacks: Vec<&str> = ["FalloutNV.esm", find::ARCHIVES[0], find::ARCHIVES[1]].into_iter().filter(|f| !rest.has(f) && !rest.data.join(f).is_file()).collect();
+        return Err(format!("This copy of the game was downloaded in parts, and one is missing: {} is neither unpacked nor in the .zip files beside it. Download the missing part, then try again.", lacks.join(" and ")));
+    }
+    let zips: Vec<String> = rest.zips.iter().filter_map(|z| Some(z.file_name()?.to_string_lossy().into_owned())).collect();
+    println!("The game is not all unpacked: {gb} of it are still in {}", zips.join(", "));
+    report::tell("parts", &[&p.to_string_lossy(), &zips.len().to_string(), &rest.bytes().to_string()]);
+    if !unpack && (report::on() || !yes(&format!("Unpack them into {}?", rest.data.display()))) {
+        return Err(format!("This copy of the game was downloaded in parts, and {gb} of it are still in {} .zip files. Let the cooker unpack them (--unpack-game), or unpack them all into the same folder.", zips.len()));
+    }
+    rest.unpack(|i, n, f| println!("Unpacking the game, {i} of {n}: {f}"))?;
+    find::data_dir(&rest.data).ok_or_else(|| format!("The game in {} is still not whole.", rest.data.display()))
+}
+
 fn dropped(args: &[String]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut words = args.iter();
@@ -242,7 +306,7 @@ fn main() {
         println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
         return;
     }
-    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look", "--pack", "--mods-only", "--update-game"].contains(&a.as_str())) {
+    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look", "--pack", "--mods-only", "--update-game", "--unpack-game"].contains(&a.as_str())) {
         fail(&format!("{a}: no such option (nvv-cooker --help shows them)"));
     }
     if has("--pack") {
@@ -264,7 +328,7 @@ fn main() {
     let named = opt("--game").map(PathBuf::from).or_else(|| games.into_iter().next());
     let data = match &named {
         Some(g) => {
-            let d = find::data_dir(g).unwrap_or_else(|| fail(&format!("no FalloutNV.esm under {} (give the game's folder or its Data folder)", g.display())));
+            let d = the_game(g, has("--unpack-game")).unwrap_or_else(|e| fail(&e));
             let _ = std::fs::write(&kept, d.to_string_lossy().as_bytes());
             d
         }
@@ -299,6 +363,11 @@ fn main() {
         std::env::set_var(fnv_vfs::layers::LOOSE_ENV, "1");
     }
 
+    if ["meshes", "textures"].iter().any(|f| !data.join(if *f == "meshes" { find::ARCHIVES[0] } else { find::ARCHIVES[1] }).is_file() && find::taken_apart(&data, f)) {
+        println!("Its archives were taken apart: the loose files are read.");
+        std::env::set_var(fnv_vfs::layers::LOOSE_ENV, "1");
+    }
+
     report::tell("game", &[&data.to_string_lossy()]);
     report::tell("text", &[&page.number().to_string(), if langs.is_empty() { "" } else { "translated" }]);
     report::tell("addons", &[&base.iter().filter(|p| !p.eq_ignore_ascii_case("FalloutNV.esm")).count().to_string(), &(LOAD_ORDER.len() - 1).to_string()]);
@@ -325,6 +394,7 @@ fn main() {
     };
     if has("--look") {
         // For the window: how things stand. Nothing is written but the mods folder and its list.
+        check::game(&data, &base).unwrap_or_else(|e| fail(&e));
         make_mods_folder(&folder);
         let ours = out.parent().unwrap_or(&here).join("cooked-mods");
         let mut wait = 0;
@@ -339,7 +409,10 @@ fn main() {
         report::tell("mods", &[&format!("{:.0}", k.mods_take() * wait as f32)]);
         let (ready, secs, other) = k.look(&out, &plugins).unwrap_or_else(|e| fail(&e));
         if let Some(l) = k.standing(&out, &plugins).ok().flatten().filter(|l| !l.is_empty() && k.marked(&out)) {
-            report::tell("newer", &[&l.len().to_string()]);
+            // (Every mod is cooked again over it.)
+            let ticked = mods::ordered(&folder).len();
+            let all = if ticked > 1 { ticked + 1 } else { ticked };
+            report::tell("newer", &[&l.len().to_string(), &format!("{:.0}", k.update_takes(&l) + k.mods_take() * all as f32)]);
         }
         report::tell("cooked", &[if ready { "1" } else { "0" }, &format!("{secs:.0}"), if other { "1" } else { "0" }]);
         report::tell("room", &[&kitchen::room_needed(&out).to_string()]);
@@ -350,7 +423,7 @@ fn main() {
         return;
     }
 
-    let without = check::game(&data).unwrap_or_else(|e| fail(&e));
+    let without = check::game(&data, &base).unwrap_or_else(|e| fail(&e));
     if !without.is_empty() {
         println!("Warning: this copy of the game lacks {}: some sounds or pictures will be missing. The shop's \"verify files\" brings them back.", without.join(", "));
     }
@@ -384,7 +457,7 @@ fn main() {
         Some(lacks) => {
             println!("\nThe game is cooked already and is left as it is: {}", out.display());
             if !lacks.is_empty() && k.marked(&out) {
-                println!("  (This cooker could add to it: {}. --update-game does; mods are then cooked again.)", lacks.join(", "));
+                println!("  (This cooker could add to it: {}. --update-game does, in about {}; mods are then cooked again.)", lacks.join(", "), duration(k.update_takes(&lacks)));
             }
             if !any && mods_only {
                 fail("--mods-only: there are no mods to cook");
@@ -949,6 +1022,39 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_cooker_makes_again_only_what_went_up() {
+        let out = std::env::temp_dir().join(format!("nvv_revisions_{}", std::process::id()));
+        let done = out.join("_work/done");
+        std::fs::create_dir_all(&done).unwrap();
+        // As cookers before revisions left it, one step of a later cooker's making.
+        for (name, text) in [("a", "24 s\n"), ("b", "24 s\n"), ("c", "3 s\nrev 5\n"), ("texpak", "9 s\n")] {
+            std::fs::write(done.join(name), text).unwrap();
+        }
+        let list = "a t\nb:2[a] t\nc:4[a] t\nd[a] t\ntexpak[*] nvv-texpak {out}";
+        let mut steps = parse_steps(list).unwrap();
+        assert_eq!(steps.iter().map(|s| (s.name.as_str(), s.rev, s.after.len())).collect::<Vec<_>>(), [("a", 1, 0), ("b", 2, 1), ("c", 4, 1), ("d", 1, 1), ("texpak", 1, 4)]);
+        let (state, _) = schedule(&mut steps, &out, &done, None, None).unwrap();
+        assert!(state == [State::Done, State::Waiting, State::Done, State::Waiting, State::Waiting]);
+        // Cut short after one of them: the next run has only the rest to do.
+        assert!(!done.join("b").exists() && !done.join("texpak").exists());
+        std::fs::write(done.join("b"), mark(&steps[1], 7.0)).unwrap();
+        assert_eq!(std::fs::read_to_string(done.join("b")).unwrap(), "7 s\nrev 2\n");
+        let (state, _) = schedule(&mut steps, &out, &done, None, None).unwrap();
+        assert!(state == [State::Done, State::Done, State::Done, State::Waiting, State::Waiting]);
+        for bad in ["a:0 t", "a:x t", "a:-1 t"] {
+            assert!(parse_steps(bad).is_err(), "{bad}");
+        }
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn the_game_reads_the_same_list_of_steps() {
+        let steps = parse_steps(STEPS).unwrap();
+        let ours: Vec<(&str, u32)> = steps.iter().filter(|s| !s.optional && !["pictures", "finer"].contains(&s.name.as_str())).map(|s| (s.name.as_str(), s.rev)).collect();
+        assert_eq!(nvv_cooked::parts::wanted(STEPS).collect::<Vec<_>>(), ours);
+    }
+
+    #[test]
     fn only_a_completed_legacy_weapons_step_needs_the_small_repair() {
         let mut steps = parse_steps(STEPS).unwrap();
         let s = steps.iter_mut().find(|s| s.name == "weapons").unwrap();
@@ -1005,8 +1111,8 @@ mod step_tests {
     fn the_built_in_list_is_sound() {
         let steps = parse_steps(STEPS).unwrap();
         // 48, `pictures`, `newer` and `finer`; without `furniture`, which `loot` writes too, and `voicepak`, which `voices` does;
-        // and `impactfx` (what shots strike) and `imposters` (for older cooks).
-        assert_eq!(steps.len(), 53);
+        // and `impactfx` (what shots strike), `imposters`, `moreweapons` and `moresounds` (for older cooks).
+        assert_eq!(steps.len(), 55);
         let k = |n: &str| steps.iter().position(|s| s.name == n).unwrap();
         for n in ["placedfx", "air", "ambient", "pools", "marks", "pictures", "impactfx"] {
             k(n);

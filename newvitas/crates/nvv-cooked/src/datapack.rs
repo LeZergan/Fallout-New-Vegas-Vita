@@ -379,6 +379,60 @@ pub fn ahead_over() -> usize {
     n
 }
 
+/// Where [`unpack`] leaves how the pack was, for the one that is made again of its files: the old index, and of each
+/// part its bytes, its time (nanoseconds since 1970) and its checks. In the cooker's own folder.
+const WAS_INDEX: &str = "_work/data-was.idx";
+const WAS_PARTS: &str = "_work/data-was.txt";
+
+/// Two checks that do not go together.
+fn checks(b: &[u8]) -> (u64, u64) {
+    (crate::voice_times::checksum(b), b.iter().fold(b.len() as u64, |h, b| h.rotate_left(5).wrapping_add(u64::from(*b)).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+}
+
+/// Where each file lay, by key, in the index `idx`.
+fn seats(idx: &[u8]) -> HashMap<u64, (u16, u32)> {
+    let word = |at: usize| u32::from_le_bytes([idx[at], idx[at + 1], idx[at + 2], idx[at + 3]]);
+    let row = |at: usize| (u64::from(word(at)) | u64::from(word(at + 4)) << 32, (u16::from_le_bytes([idx[at + 8], idx[at + 9]]), word(at + 12)));
+    (0..check(idx).unwrap_or(0)).map(|k| row(HEAD + k * ROW)).collect()
+}
+
+/// Notes how the pack in `root` is, before it is taken apart.
+fn note_was(root: &Path, parts: u16) -> io::Result<()> {
+    let mut text = String::new();
+    for p in 0..=parts {
+        let at = part_path(root, p);
+        let time = std::fs::metadata(&at)?.modified()?.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let b = std::fs::read(&at)?;
+        let (one, two) = checks(&b);
+        text += &format!("{p} {} {time} {one:x} {two:x}\n", b.len());
+    }
+    std::fs::create_dir_all(root.join("_work"))?;
+    std::fs::write(root.join(WAS_PARTS), text)?;
+    std::fs::copy(root.join(DIR).join(INDEX), root.join(WAS_INDEX)).map(|_| ())
+}
+
+/// Gives the parts that came out as they were their old time, so that a copy to the card passes them over; and the
+/// note is gone.
+fn old_times(root: &Path) -> io::Result<()> {
+    let Ok(text) = std::fs::read_to_string(root.join(WAS_PARTS)) else { return Ok(()) };
+    for l in text.lines() {
+        let f: Vec<&str> = l.split(' ').collect();
+        let (Some(part), Some(len), Some(time)) = (f.first().and_then(|v| v.parse().ok()), f.get(1).and_then(|v| v.parse::<u64>().ok()), f.get(2).and_then(|v| v.parse::<u64>().ok())) else { continue };
+        let at = part_path(root, part);
+        if std::fs::metadata(&at).map_or(true, |m| m.len() != len) {
+            continue;
+        }
+        let (one, two) = checks(&std::fs::read(&at)?);
+        if f.get(3..5).is_some_and(|c| *c == [format!("{one:x}"), format!("{two:x}")]) {
+            File::options().write(true).open(&at)?.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(time))?;
+        }
+    }
+    for n in [WAS_PARTS, WAS_INDEX] {
+        let _ = std::fs::remove_file(root.join(n));
+    }
+    Ok(())
+}
+
 /// Reads the folder's files from the card again.
 pub fn unmount(root: &Path) {
     MOUNTED.write().unwrap_or_else(|p| p.into_inner()).retain(|p| p.root != root);
@@ -576,7 +630,15 @@ fn pack(from: &Path, to: &Path, clean: bool, with_old: bool) -> io::Result<Optio
         all.insert(key(n), (n.clone(), None));
     }
     let mut all: Vec<(u64, String, Option<Entry>)> = all.into_iter().map(|(k, (n, e))| (k, n, e)).collect();
-    all.sort_by_cached_key(|(_, n, _)| (place(n), n.to_lowercase()));
+    // What was packed before keeps its place, and what is new comes after it: so an update writes only the parts
+    // something changed in, and only those go to the card again.
+    let was = match &old {
+        Some(_) => std::fs::read(from.join(DIR).join(INDEX)).ok(),
+        None if with_old && from == to => std::fs::read(from.join(WAS_INDEX)).ok(),
+        None => None,
+    };
+    let mut seats = was.map(|b| seats(&b)).unwrap_or_default();
+    all.sort_by_cached_key(|(k, n, _)| (seats.get(k).map_or((u16::MAX, 0), |s| *s), place(n), n.to_lowercase()));
     let source = |n: &str, e: Option<Entry>| match (e, &old) {
         (Some(e), Some(p)) => p.read(e),
         _ => std::fs::read(from.join(n)),
@@ -592,7 +654,18 @@ fn pack(from: &Path, to: &Path, clean: bool, with_old: bool) -> io::Result<Optio
     // Packing is slow and is shared out; what comes of it is written in order, some at a time.
     let hands = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 12));
     let mut front = 0;
-    for some in all.chunks(hands * 16) {
+    let mut queue = std::mem::take(&mut all);
+    // Those that no longer fit where they lay (something before them has grown): after all others.
+    let mut late: Vec<(u64, String, Option<Entry>)> = Vec::new();
+    loop {
+        if queue.is_empty() {
+            if late.is_empty() {
+                break;
+            }
+            queue = std::mem::take(&mut late);
+            seats.clear();
+        }
+        let some: Vec<_> = queue.drain(..queue.len().min(hands * 16)).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let ready: Vec<Mutex<Option<io::Result<(Vec<u8>, bool, bool, u32)>>>> = some.iter().map(|_| Mutex::new(None)).collect();
         std::thread::scope(|s| {
@@ -606,21 +679,29 @@ fn pack(from: &Path, to: &Path, clean: bool, with_old: bool) -> io::Result<Optio
                 });
             }
         });
-        for ((k, n, _), ready) in some.iter().zip(ready) {
+        for ((k, n, e), ready) in some.into_iter().zip(ready) {
             let (bytes, is_table, is_packed, whole) = ready.into_inner().unwrap_or_else(|p| p.into_inner()).expect("every one was made")?;
+            let len = u32::try_from(bytes.len()).map_err(|_| wrong(format!("{n}: too large")))?;
+            let seat = seats.get(&k).map(|s| s.0);
+            // (What is read back is compared besides.)
+            let (one, two) = checks(&bytes);
+            let same = (bytes.len(), one, two);
+            let fits = |p: &(u16, u64, io::BufWriter<File>)| p.1 == 0 || p.1 + u64::from(len) <= crate::texpak::PART_BYTES;
+            if !had.contains_key(&same) && part.as_ref().is_some_and(|p| Some(p.0) == seat && !fits(p)) {
+                late.push((k, n, e));
+                continue;
+            }
             made.tables += usize::from(is_table);
             made.packed += usize::from(is_packed);
-            let len = u32::try_from(bytes.len()).map_err(|_| wrong(format!("{n}: too large")))?;
-            // Two hashes that do not go together; what is read back is compared besides.
-            let other = bytes.iter().fold(len as u64, |h, b| h.rotate_left(5).wrapping_add(u64::from(*b)).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let same = (bytes.len(), crate::voice_times::checksum(&bytes), other);
             let at = match had.get(&same) {
                 Some(at) => {
                     made.twins += 1;
                     *at
                 }
                 None => {
-                    if part.as_ref().is_none_or(|p| p.1 > 0 && p.1 + u64::from(len) > crate::texpak::PART_BYTES) {
+                    let goes = seat.unwrap_or_else(|| part.as_ref().map_or(0, |p| if fits(p) { p.0 } else { p.0 + 1 }));
+                    // (One nothing is left of stays, empty: the others keep their numbers.)
+                    while part.as_ref().is_none_or(|p| p.0 < goes) {
                         let number = match part.take() {
                             Some((number, _, mut file)) => {
                                 file.flush()?;
@@ -639,11 +720,12 @@ fn pack(from: &Path, to: &Path, clean: bool, with_old: bool) -> io::Result<Optio
                     at
                 }
             };
-            rows.push((*k, Entry { part: at.0, table: is_table, packed: is_packed, offset: at.1, len, whole, name: (0, 0) }, n.clone()));
+            rows.push((k, Entry { part: at.0, table: is_table, packed: is_packed, offset: at.1, len, whole, name: (0, 0) }, n.clone()));
             let end = u64::from(at.1) + u64::from(len);
-            if at.0 == 0 && end <= FRONT && start(n) {
+            if at.0 == 0 && end <= FRONT && start(&n) {
                 front = front.max(end as u32);
             }
+            all.push((k, n, e));
         }
     }
     made.parts = part.as_ref().map_or(0, |p| p.0 as usize + 1);
@@ -700,6 +782,9 @@ fn pack(from: &Path, to: &Path, clean: bool, with_old: bool) -> io::Result<Optio
     std::fs::write(dir.join("data.idx.part"), &idx)?;
     std::fs::rename(dir.join("data.idx.part"), dir.join(INDEX_NEW))?;
     put_in_place(to)?;
+    if from == to {
+        old_times(to)?;
+    }
     if clean {
         for n in &singles {
             std::fs::remove_file(from.join(n))?;
@@ -747,7 +832,8 @@ pub fn empty_folders(root: &Path, files: &[String]) {
 }
 
 /// The pack's files as single ones again, for the cook's tools (a single one that is there
-/// already is the newer one and stays), and the pack gone. How many; 0 without a pack.
+/// already is the newer one and stays), and the pack gone. How many; 0 without a pack. How it was is noted
+/// ([`WAS_PARTS`]): packed again, what did not change lies as it did, in parts that are the same.
 pub fn unpack(root: &Path) -> io::Result<usize> {
     unmount(root);
     put_in_place(root)?;
@@ -765,6 +851,7 @@ pub fn unpack(root: &Path) -> io::Result<usize> {
     }
     let (n, parts) = (pack.len(), pack.files().iter().map(|(_, e)| e.part).max());
     drop(pack);
+    note_was(root, parts.unwrap_or(0))?;
     std::fs::remove_file(root.join(DIR).join(INDEX))?;
     for p in 0..=parts.unwrap_or(0) {
         std::fs::remove_file(part_path(root, p))?;
@@ -860,6 +947,70 @@ mod tests {
         assert_eq!((text("actors/walk.txt").as_str(), text("weapon/0001.txt").as_str(), text("sky/new.txt").as_str(), text("sound/2.ogg").as_str()), (WALK, "better gun", "bluer", "bang"));
         assert_eq!(unpack(&d).unwrap(), 0);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// An update takes the pack apart, writes some files anew and adds some: only the parts they are in may come
+    /// out otherwise, or later, than they were (the rest is not copied to the card again).
+    #[test]
+    fn an_update_leaves_the_parts_it_does_not_touch() {
+        let d = fresh("update");
+        let noise = |seed: u32, n: usize| -> Vec<u8> {
+            let mut x = seed;
+            (0..n).map(|_| { x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (x >> 24) as u8 }).collect()
+        };
+        // Four parts: 14 MiB each, two to a part.
+        let big = 14 << 20;
+        for k in 0..8u32 {
+            put(&d, &format!("sound/{k}.ogg"), noise(k + 1, big));
+        }
+        put(&d, "sound/twin.ogg", noise(1, big));
+        put(&d, "actors/walk.txt", "0007F8C0 a.nvk\n");
+        assert_eq!(write(&d, &d, true).unwrap().unwrap().parts, 4);
+        let old = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let part = |k: u16| part_path(&d, k);
+        for k in 0..4 {
+            File::options().write(true).open(part(k)).unwrap().set_modified(old).unwrap();
+        }
+        let was: Vec<Vec<u8>> = (0..4).map(|k| std::fs::read(part(k)).unwrap()).collect();
+        let state = |k: u16| (std::fs::read(part(k)).unwrap() == was[k as usize], std::fs::metadata(part(k)).unwrap().modified().unwrap() == old);
+
+        // Nothing changed: all as it was.
+        unpack(&d).unwrap();
+        assert!(!d.join("data").exists());
+        write(&d, &d, true).unwrap().unwrap();
+        assert_eq!([0, 1, 2, 3].map(state), [(true, true); 4]);
+        assert!(!d.join(WAS_PARTS).exists() && !d.join(WAS_INDEX).exists());
+
+        // One file is another now and one is new (it comes first by name).
+        unpack(&d).unwrap();
+        put(&d, "sound/3.ogg", noise(77, big));
+        put(&d, "sound/0a.ogg", noise(78, big));
+        let made = write(&d, &d, true).unwrap().unwrap();
+        assert_eq!((made.parts, made.twins, made.files), (5, 1, 11));
+        assert_eq!([0, 2, 3].map(state), [(true, true); 3]);
+        assert!(!state(1).0);
+        let p = DataPack::open(&d).unwrap();
+        for (n, seed) in [("0", 1), ("3", 77), ("0a", 78), ("7", 8), ("twin", 1)] {
+            assert_eq!(p.read(p.find(&format!("sound/{n}.ogg")).unwrap()).unwrap(), noise(seed, big), "{n}");
+        }
+        drop(p);
+
+        // One grows out of its part, and all of another part is gone.
+        unpack(&d).unwrap();
+        put(&d, "sound/2.ogg", noise(79, 20 << 20));
+        for n in [4, 5] {
+            std::fs::remove_file(d.join(format!("sound/{n}.ogg"))).unwrap();
+        }
+        write(&d, &d, true).unwrap().unwrap();
+        assert!(state(0) == (true, true) && state(3) == (true, true));
+        let p = DataPack::open(&d).unwrap();
+        for (n, seed, len) in [("0", 1, big), ("2", 79, 20 << 20), ("3", 77, big), ("6", 7, big), ("0a", 78, big)] {
+            assert_eq!(p.read(p.find(&format!("sound/{n}.ogg")).unwrap()).unwrap(), noise(seed, len), "{n}");
+        }
+        assert!(p.find("sound/4.ogg").is_none());
+        assert_eq!(p.read(p.find("actors/walk.txt").unwrap()).unwrap(), b"0007F8C0 a.nvk\n");
+        drop(p);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

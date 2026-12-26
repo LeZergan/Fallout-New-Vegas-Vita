@@ -34,6 +34,7 @@ mod firstperson;
 mod ragdoll;
 mod reflectron;
 mod scriptsounds;
+mod moresounds;
 mod scopes;
 mod spawns;
 mod faces;
@@ -1852,12 +1853,14 @@ fn main() {
     let effects_only = args.iter().position(|a| a == "--ammo-effects").map(|i| args.remove(i)).is_some();
     let flashes_only = args.iter().position(|a| a == "--flashes").map(|i| args.remove(i)).is_some();
     let weapons_all = args.iter().position(|a| a == "--weapons").map(|i| args.remove(i)).is_some();
+    let more_weapons = args.iter().position(|a| a == "--more-weapons").map(|i| args.remove(i)).is_some();
     let scopes_only = args.iter().position(|a| a == "--scopes").map(|i| args.remove(i)).is_some();
     let thirdperson_only = args.iter().position(|a| a == "--thirdperson-animations").map(|i| args.remove(i)).is_some();
     let creature_attacks_only = args.iter().position(|a| a == "--creature-attacks").map(|i| args.remove(i)).is_some();
     let levels_only = args.iter().position(|a| a == "--levels").map(|i| args.remove(i)).is_some();
     let imads_only = args.iter().position(|a| a == "--imads").map(|i| args.remove(i)).is_some();
     let idles_only = args.iter().position(|a| a == "--idles").map(|i| args.remove(i)).is_some();
+    let more_sounds_only = args.iter().position(|a| a == "--more-sounds").map(|i| args.remove(i)).is_some();
     let soun_only = args.iter().position(|a| a == "--soun").map(|i| args.remove(i)).is_some();
     let air_only = args.iter().position(|a| a == "--air").map(|i| args.remove(i)).is_some();
     let objects_only = args.iter().position(|a| a == "--objects").map(|i| args.remove(i)).is_some();
@@ -2015,6 +2018,13 @@ fn main() {
         println!("{}", levels::cook(&lo, &combat, &mut out));
         return;
     }
+    if more_sounds_only {
+        // What records and clips sound besides: `sound/more_sounds.txt` and the files.
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
+        let t = Instant::now();
+        println!("{} in {:.1} s", moresounds::cook(&lo, &mut out), t.elapsed().as_secs_f32());
+        return;
+    }
     if soun_only {
         // The sounds scripts play: `sound/script_sounds.txt` and their files.
         let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
@@ -2132,7 +2142,7 @@ fn main() {
         }
         return;
     }
-    if weapons_all || thirdperson_only || scopes_only {
+    if weapons_all || more_weapons || thirdperson_only || scopes_only {
         // Every weapon the player can hold: the 9mm pistol and the guns the hostile actors
         // carry (`actors/arms.txt`), each into `weapon/<id>.txt` (its numbers, model, sounds
         // and the player's clips for it), listed in `weapon/list.txt`.
@@ -2239,6 +2249,15 @@ fn main() {
                 ids.push(id);
             }
         }
+        if more_weapons {
+            // The weapons only others hold, which the records do not let the player carry: the companions' own
+            // (without a file `register_npc_weapon` leaves its holder with bare hands), and those scripts give.
+            // Built-in ones are `stances`'. Like those they stay out of `list.txt`.
+            let list = std::fs::read_to_string(out_dir.join("weapon").join("list.txt")).expect("weapon/list.txt (--weapons comes first)");
+            let there: HashSet<u32> = list.lines().filter_map(|l| u32::from_str_radix(l.split(' ').next()?, 16).ok()).collect();
+            ids = combat.weapons.iter().filter(|(id, w)| !w.embedded && !there.contains(&id.0)).map(|(id, _)| *id).collect();
+            ids.sort();
+        }
         std::fs::create_dir_all(out_dir.join("weapon")).unwrap();
         // VATS (NVForever's fnv_combat::vats rules on the game's settings): each weapon's
         // AP a shot and the cone its shots leave in for a starting character (Guns 15,
@@ -2247,6 +2266,7 @@ fn main() {
         let tuning = fnv_combat::tuning::CombatTuning::default();
         let stance = fnv_combat::spread::Stance { skill: 15.0, strength: 5.0, ..Default::default() };
         let h = &rules.vats_hit;
+        if !more_weapons {
         std::fs::write(
             out_dir.join("weapon").join("vats.txt"),
             format!("ap_restore {:.3}\nmax_chance {:.1}\nhit_mult {:.3}\nspread_mult {:.3}\n", rules.ap_restore_rate, h.max_chance, h.hit_chance_mult, h.spread_mult),
@@ -2281,6 +2301,7 @@ fn main() {
             combat.explosions.len(),
             rules.defaulted
         );
+        }
         let fx = fnv_combat::fx::FxForms::build(&lo, &schema);
         let soun_edids = weapon::build_soun_index(&lo);
         // The fist weapons' hand models (WEAP BIPL) the first-person arms wear.
@@ -2319,6 +2340,10 @@ fn main() {
                     let motion = weapon_motion::cook(out, &t, &clips_text);
                     let text = t + &motion + &reload_sounds + &format!("vats {ap:.1} {cone:.3}\n") + &clips_text + &worn + &weapon::weapon_fx(&lo, &combat, &fx, out, id, w, &modl, &listing);
                     let name = text.lines().find_map(|l| l.strip_prefix("name ")).unwrap_or("?").to_string();
+                    // (The bare fists: the game has its own for those, `WeaponDef::fists`.)
+                    if more_weapons && !text.lines().any(|l| l.starts_with("model ")) {
+                        return None;
+                    }
                     std::fs::write(out_dir.join("weapon").join(format!("{:08X}.txt", id.0)), &text).unwrap();
                     println!("{:08X} {name}: {} clips", id.0, text.lines().filter(|l| l.starts_with("fp_") || l.starts_with("tp_")).count());
                     Some(format!("{:08X} {name}\n", id.0))
@@ -2330,7 +2355,11 @@ fn main() {
             }
         });
         let list: String = made.into_iter().flatten().collect();
-        std::fs::write(out_dir.join("weapon").join("list.txt"), &list).unwrap();
+        if more_weapons {
+            println!("more weapons: {} of {} in nobody's list", list.lines().count(), ids.len());
+        } else {
+            std::fs::write(out_dir.join("weapon").join("list.txt"), &list).unwrap();
+        }
         println!("{:?}", out.stats);
         return;
     }

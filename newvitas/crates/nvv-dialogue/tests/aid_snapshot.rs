@@ -7,7 +7,7 @@ use fnv_sim::FormId;
 fn food_heals_when_the_simulation_advances() {
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        nvv_gamedata::read_game(path.as_ref()).unwrap();
     // FalloutNV.esm ALCH records. The displayed names depend on the language plugin.
     for (name, food, doses, delayed) in [
         ("Sunset Sarsaparilla", FormId(0x0010_3b1e), 2, true),

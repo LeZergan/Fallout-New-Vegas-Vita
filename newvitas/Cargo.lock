@@ -1495,6 +1495,7 @@ dependencies = [
  "nvv-esm",
  "nvv-fos",
  "nvv-game",
+ "nvv-gamedata",
  "nvv-phys",
  "nvv-ragdoll",
  "nvv-render",
@@ -1649,6 +1650,8 @@ dependencies = [
 name = "nvv-cooker"
 version = "1.0.0"
 dependencies = [
+ "flate2",
+ "fnv-bsa",
  "fnv-esm",
  "fnv-inflate",
  "fnv-util",
@@ -1680,6 +1683,7 @@ dependencies = [
  "nvv-cooked",
  "nvv-fos",
  "nvv-game",
+ "nvv-gamedata",
  "nvv-render",
  "rand_core",
  "serde",
@@ -1706,6 +1710,7 @@ dependencies = [
  "glam 0.30.10",
  "nvv-cooked",
  "nvv-game",
+ "nvv-gamedata",
  "serde_json",
 ]
 
@@ -1724,6 +1729,18 @@ dependencies = [
  "nvv-ragdoll",
  "nvv-render",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nvv-gamedata"
+version = "0.1.0"
+dependencies = [
+ "fnv-combat",
+ "fnv-game",
+ "fnv-nav",
+ "fnv-sim",
+ "fnv-snap",
  "serde_json",
 ]
 
@@ -1808,6 +1825,7 @@ dependencies = [
  "fnv-sim",
  "fnv-snap",
  "nvv-game",
+ "nvv-gamedata",
  "serde",
  "serde_json",
 ]

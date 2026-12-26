@@ -14,6 +14,11 @@
 # step whose files it reads or writes over. Models and textures many steps make are the same
 # whoever makes them, and are written whole; the lists many add to are kept a part a step and
 # joined in the order of this list (`nvv_cooked::lists`).
+# `name:3[...]` is the third making of that step's files (without a number, the first). A finished cook keeps
+# it, and a newer cooker makes again only the steps that went up since: so RAISE THE NUMBER of every step whose
+# files come out otherwise than before (more in them, a fault mended, another layout), and of a step that
+# reads such a file if its own files change with it. No other: the player waits for each. What an older cook
+# only lacks, and can be made by itself, is better a new step of its own.
 # A finished step leaves `{out}/_work/done/<name>`; a new run goes on from the first step
 # without one (`--from <name>` runs that step and every one after it again, `--only <name>`
 # runs one step).
@@ -61,7 +66,8 @@ placedfx[objects]      nvv-actors    {data} {esm} {nif} {out} --placed-fx {plugi
 firstperson[weapons]   nvv-actors    {data} {esm} {nif} {out} --firstperson WeapNV9mmPistol {plugins}
 arms[hostility+weapons] nvv-actors    {data} {esm} {nif} {out} --arms {plugins}
 pipboy[world]          nvv-actors    {data} {esm} {nif} {out} --pipboy {plugins}
-footsteps[survey]      nvv-actors    {data} {esm} {nif} {out} --footsteps {plugins}
+# 2: snow, and those who sneak.
+footsteps:2[survey]    nvv-actors    {data} {esm} {nif} {out} --footsteps {plugins}
 # The marks shots and explosions leave on what they strike.
 marks[survey]          nvv-actors    {data} {esm} {nif} {out} --marks {plugins}
 loot[objects]          nvv-actors    {data} {esm} {nif} {out} --loot {plugins}
@@ -77,6 +83,10 @@ creatureattacks[actors+weapons] nvv-actors    {data} {esm} {nif} {out} --creatur
 # How loud each sound is, and what a weapon sounds like while it is fired (older cooks: all alike).
 levels[weapons]        nvv-actors    {data} {esm} {nif} {out} --levels {plugins}
 soun[survey]           nvv-actors    {data} {esm} {nif} {out} --soun {plugins}
+# Every other sound the records name, and those the cooked clips play.
+# The weapons only others hold: the companions' own (older cooks have none of them).
+moreweapons[weapons]   nvv-actors    {data} {esm} {nif} {out} --more-weapons {plugins}
+moresounds[actors+moreweapons+arms+firstperson+opening+gore+idles+creatureattacks+spawns+loot] nvv-actors {data} {esm} {nif} {out} --more-sounds {plugins}
 ambient[survey]        nvv-actors    {data} {esm} {nif} {out} --ambient {plugins}
 air[world]             nvv-actors    {data} {esm} {nif} {out} --air {plugins}
 imads[world]           nvv-actors    {data} {esm} {nif} {out} --imads {plugins}

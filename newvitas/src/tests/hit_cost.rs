@@ -8,8 +8,8 @@ use std::time::Instant;
 #[ignore = "requires NVV_COOKED pointing to the cooked game"]
 fn what_a_hit_on_the_player_costs() {
     let cooked = std::path::PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked data"));
-    type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
-    let s: State = fnv_snap::from_reader(std::fs::File::open(cooked.join("game.snap")).unwrap()).unwrap();
+    use nvv_gamedata::State;
+    let s: State = nvv_gamedata::read_game(cooked.join("game.snap").as_ref()).unwrap();
     let s: &'static State = Box::leak(Box::new(s));
     let (cd, _) = CombatData::load(&cooked.join("combat")).unwrap();
     let mut g = Game::new(&s.2, fnv_sim::World::new(&s.0, &s.1, Default::default()), Default::default());
@@ -66,8 +66,8 @@ fn what_a_hit_on_the_player_costs() {
 #[ignore = "requires NVV_COOKED pointing to the cooked game"]
 fn pellets_that_share_the_shooter_hit_as_whole_ones() {
     let cooked = std::path::PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked data"));
-    type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
-    let s: State = fnv_snap::from_reader(std::fs::File::open(cooked.join("game.snap")).unwrap()).unwrap();
+    use nvv_gamedata::State;
+    let s: State = nvv_gamedata::read_game(cooked.join("game.snap").as_ref()).unwrap();
     let s: &'static State = Box::leak(Box::new(s));
     let (cd, _) = CombatData::load(&cooked.join("combat")).unwrap();
     let goon = s.1.by_edid("TopsBodyguardGoon4REF").expect("the goon");

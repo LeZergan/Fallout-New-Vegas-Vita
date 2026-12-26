@@ -16,7 +16,7 @@ use nvv_cooked::interiors::Place;
 use std::path::{Path, PathBuf};
 
 /// NVForever's game data as `nvv-gamesnap` writes it (`cooked/game.snap`).
-pub type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
+pub use nvv_gamedata::State;
 
 /// WastelandNV, the Mojave's worldspace.
 const WASTELAND_NV: u32 = 0x000D_A726;

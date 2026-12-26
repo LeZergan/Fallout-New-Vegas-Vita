@@ -8,19 +8,14 @@
 //!
 //! Usage: nvv-navpieces <Data dir> <ESM schema dir> <cooked dir> <plugin>...
 //! Writes <cooked dir>/nav/nvf.idx (index and door facts) and <cooked dir>/nav/nvf.bin
-//! (the pieces), both `fnv-snap`.
+//! (the pieces), both `nvv_gamedata`'s.
 
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_nav::{NavMeshRecord, Space};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-/// A piece: (world, grid x, grid y, interior cell); an exterior's has interior 0, an
-/// interior's has world 0.
-type Key = (u32, i32, i32, u32);
-type Piece = Vec<(NavMeshRecord, Option<u32>, Option<Space>)>;
-type Doors = (Vec<(u32, u32, [f32; 3], f32, Space)>, Vec<(u32, [f32; 3])>, Vec<(u32, fnv_nav::graph::DoorLock)>, Vec<u32>);
-type Index = (Vec<(Key, u64, u32)>, Doors);
+use nvv_gamedata::{Index, Key, Piece};
 
 fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
@@ -97,7 +92,7 @@ fn main() {
         bin.extend_from_slice(&bytes);
     }
     let index: Index = (entries, (teleports, positions, locks, disabled));
-    let idx = fnv_snap::to_vec(&index);
+    let idx = nvv_gamedata::write_nav(&index);
     std::fs::write(out.join("nvf.bin"), &bin).expect("nvf.bin");
     std::fs::write(out.join("nvf.idx"), &idx).expect("nvf.idx");
     println!(

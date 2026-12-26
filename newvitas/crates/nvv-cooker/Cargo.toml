@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 # The code page of the game's text: guessed from the plugins (NVForever's text_guess), given
 # to the tools and written in the cooked folder.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+fnv-bsa = { path = "../../../nvforever/crates/fnv-bsa" }
 fnv-esm = { path = "../../../nvforever/crates/fnv-esm" }
 # Zip files.
 fnv-inflate = { path = "../../../nvforever/crates/fnv-inflate" }

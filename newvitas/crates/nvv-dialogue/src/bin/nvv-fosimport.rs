@@ -40,8 +40,7 @@ fn main() {
     nvv_cooked::text::from_cooked(&cooked);
     let snap = cooked.join("game.snap");
     let t = std::time::Instant::now();
-    let state: nvv_fos::State = fnv_snap::from_reader(std::fs::File::open(&snap).unwrap_or_else(|e| fail(format!("{}: {e} (cook the data first)", snap.display()))))
-        .unwrap_or_else(|e| fail(format!("{}: {e:?}", snap.display())));
+    let state: nvv_fos::State = nvv_gamedata::read_game(&snap).unwrap_or_else(|e| fail(format!("{}: {} (cook the data first)", snap.display(), e.0)));
     println!("game data read in {:.1} s", t.elapsed().as_secs_f32());
 
     let size = |n: &str| game.as_ref().and_then(|g| std::fs::metadata(g.join("Data").join(n)).ok()).map_or(0, |m| m.len());

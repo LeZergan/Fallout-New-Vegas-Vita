@@ -5,10 +5,10 @@
 use crate::Step;
 use std::path::{Path, PathBuf};
 
-/// Archives without which there is nothing to cook.
-const NEEDED: [&str; 2] = ["Fallout - Meshes.bsa", "Fallout - Textures.bsa"];
+/// Files without which there is nothing to cook, and the folder an archive's files lie in when it was taken apart.
+const NEEDED: [(&str, &str); 3] = [("FalloutNV.esm", ""), ("Fallout - Meshes.bsa", "meshes"), ("Fallout - Textures.bsa", "textures")];
 /// Those the game always has besides: without one, some of its sounds, voices or pictures are missing.
-const USUAL: [&str; 4] = ["Fallout - Textures2.bsa", "Fallout - Misc.bsa", "Fallout - Sound.bsa", "Fallout - Voices1.bsa"];
+const USUAL: [(&str, &str); 4] = [("Fallout - Textures2.bsa", "textures"), ("Fallout - Misc.bsa", "menus"), ("Fallout - Sound.bsa", "sound"), ("Fallout - Voices1.bsa", "sound")];
 
 /// The tools the steps name that are not next to the cooker.
 pub fn tools(here: &Path, steps: &[Step]) -> Result<(), String> {
@@ -23,15 +23,54 @@ pub fn unpack_again(here: &Path, what: &str) -> String {
     format!("Parts of the cooker are missing in {}: {what}.\nUnpack the whole download into a folder of its own and start it there, not from inside the .zip. If they were there before, an antivirus program may have taken them away.", here.display())
 }
 
-/// Whether the game's archives are there. Ok: those of [`USUAL`] that are not.
-pub fn game(data: &Path) -> Result<Vec<&'static str>, String> {
-    let gone = |names: &[&'static str]| -> Vec<&'static str> { names.iter().copied().filter(|n| !data.join(n).is_file()).collect() };
-    let missing = gone(&NEEDED);
-    if missing.is_empty() {
-        Ok(gone(&USUAL))
-    } else {
-        Err(format!("The game in {} is not whole: {} missing. Let Steam, GOG or Epic check its files, then try again.", data.display(), missing.join(" and ")))
+fn gone(data: &Path, names: &[(&str, &str)]) -> Vec<String> {
+    names.iter().filter(|(n, loose)| !data.join(n).is_file() && (loose.is_empty() || !crate::find::taken_apart(data, loose))).map(|(n, _)| n.to_string()).collect()
+}
+
+/// Whether the game's archives are there, and those of `plugins`, and none is cut short (a download or an unpacking
+/// that was broken off). Ok: those that are missing but not needed.
+pub fn game(data: &Path, plugins: &[&str]) -> Result<Vec<String>, String> {
+    let missing = gone(data, &NEEDED);
+    if !missing.is_empty() {
+        return Err(format!("The game in {} is not whole: {} missing. If you downloaded or unpacked it in parts, some of it is not there yet. If it is from Steam, GOG or Epic, let that check its files. Then try again.", data.display(), missing.join(" and ")));
     }
+    let mut without = gone(data, &USUAL);
+    // The add-ons with an archive of their own.
+    let add_ons = plugins.iter().filter(|p| !p.eq_ignore_ascii_case("FalloutNV.esm")).filter_map(|p| Some(format!("{} - Main.bsa", p.strip_suffix(".esm")?)));
+    without.extend(add_ons.filter(|a| !data.join(a).is_file()));
+    let archives = std::fs::read_dir(data).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| NEEDED.iter().chain(&USUAL).any(|(a, _)| n.eq_ignore_ascii_case(a)) || plugins.iter().any(|p| n.to_ascii_lowercase().ends_with(".bsa") && n.to_ascii_lowercase().starts_with(&format!("{} - ", p.trim_end_matches(".esm").to_ascii_lowercase()))));
+    let archives = archives.filter(|n| n.to_ascii_lowercase().ends_with(".bsa") && fnv_bsa::check(data.join(n)).is_err());
+    let mut broken: Vec<String> = archives.chain(plugins.iter().filter(|p| cut_short(&data.join(p))).map(|p| p.to_string())).collect();
+    broken.sort();
+    if broken.is_empty() {
+        Ok(without)
+    } else {
+        Err(format!("The game in {} is damaged: {} ended too early or does not read. Download or unpack that again, or let Steam, GOG or Epic check the game's files. Then try again.", data.display(), broken.join(", ")))
+    }
+}
+
+/// Whether the plugin `p` is no plugin or ends before its last group does.
+fn cut_short(p: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let ends = || -> std::io::Result<bool> {
+        let mut f = std::fs::File::open(p)?;
+        let (len, mut at) = (f.metadata()?.len(), 0u64);
+        while at < len {
+            let mut head = [0u8; 24];
+            f.seek(SeekFrom::Start(at))?;
+            f.read_exact(&mut head)?;
+            let size = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
+            // A record's size is without its head, a group's with it.
+            at += match &head[..4] {
+                b"TES4" if at == 0 => size + 24,
+                b"GRUP" if at > 0 && size >= 24 => size,
+                _ => return Ok(false),
+            };
+        }
+        Ok(at == len && len > 0)
+    };
+    !ends().unwrap_or(false)
 }
 
 /// `p` as Windows itself writes it, also when its last folders are not there yet.
@@ -90,11 +129,31 @@ mod tests {
         std::fs::write(d.join(format!("one{}", std::env::consts::EXE_SUFFIX)), "").unwrap();
         let e = tools(&d, &steps).unwrap_err();
         assert!(e.contains("two") && !e.contains("one.exe") && !e.contains("logic"), "{e}");
-        assert!(game(&d).unwrap_err().contains("Meshes.bsa and"));
-        for n in NEEDED.iter().chain(&USUAL[1..]) {
-            std::fs::write(d.join(n), "").unwrap();
+        assert!(game(&d, &[]).unwrap_err().contains("Meshes.bsa and"));
+        let archive = d.join("archive");
+        let mut bytes = Vec::new();
+        let files = vec![fnv_bsa::WriteFile { name: b"a.nif".to_vec(), size_flag_bits: 0, data: b"abc".to_vec() }];
+        fnv_bsa::write_archive(&mut bytes, 3, 0, 0, &[fnv_bsa::WriteFolder { name: b"meshes".to_vec(), files }]).unwrap();
+        std::fs::write(&archive, bytes).unwrap();
+        for (n, _) in NEEDED[1..].iter().chain(&USUAL[1..]) {
+            std::fs::copy(&archive, d.join(n)).unwrap();
         }
-        assert_eq!(game(&d).unwrap(), [USUAL[0]]);
+        // The head of a plugin and one group with nothing in it.
+        let mut plugin = b"TES4\x04\0\0\0".to_vec();
+        plugin.extend([0; 16]);
+        plugin.extend(b"HEDRGRUP\x18\0\0\0");
+        plugin.extend([0; 16]);
+        for n in ["FalloutNV.esm", "DeadMoney.esm"] {
+            std::fs::write(d.join(n), &plugin).unwrap();
+        }
+        let both = ["FalloutNV.esm", "DeadMoney.esm"];
+        assert_eq!(game(&d, &both[..1]).unwrap(), [USUAL[0].0]);
+        assert_eq!(game(&d, &both).unwrap(), [USUAL[0].0, "DeadMoney - Main.bsa"]);
+        // Broken off: an archive of an add-on, and a plugin.
+        std::fs::write(d.join("DeadMoney - Main.bsa"), "BSA\0").unwrap();
+        std::fs::write(d.join("FalloutNV.esm"), &plugin[..plugin.len() - 1]).unwrap();
+        let e = game(&d, &both).unwrap_err();
+        assert!(e.contains("DeadMoney - Main.bsa, FalloutNV.esm ended"), "{e}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

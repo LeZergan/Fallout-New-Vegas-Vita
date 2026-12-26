@@ -825,9 +825,13 @@ impl Writer {
             idx.extend_from_slice(&e.offset.to_le_bytes());
             idx.extend_from_slice(&e.len.to_le_bytes());
         }
+        let idx_dst = out.join(format!("{stem}.idx"));
+        // One that stays the same keeps its time too: the copying to the card goes by it, and `lying::made_of`.
+        if std::fs::read(&idx_dst).is_ok_and(|was| was == idx) {
+            return Ok(made);
+        }
         let tmp = out.join(format!("{stem}.idx.tmp"));
         std::fs::File::create(&tmp)?.write_all(&idx)?;
-        let idx_dst = out.join(format!("{stem}.idx"));
         if idx_dst.exists() {
             let _ = std::fs::remove_file(&idx_dst);
         }
@@ -926,8 +930,12 @@ mod tests {
         }
         let made = write(&dir).unwrap();
         assert_eq!((made.textures, made.parts, made.written), (3, 1, 1));
-        // Unchanged: the part is left as it was.
+        // Unchanged: the part and the index are left as they were.
+        let idx = dir.join(crate::TEXTURE_DIR).join(INDEX);
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options().write(true).open(&idx).unwrap().set_modified(old).unwrap();
         assert_eq!(write(&dir).unwrap().written, 0);
+        assert_eq!(std::fs::metadata(&idx).unwrap().modified().unwrap(), old);
         let pack = Pack::open(&dir.join(crate::TEXTURE_DIR)).unwrap();
         for (i, n) in names.iter().enumerate() {
             assert_eq!(pack.read(n).unwrap(), vec![i as u8 + 1; 100 + i * 37]);
