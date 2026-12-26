@@ -1,7 +1,7 @@
 //! Phase 9: trading. A merchant's dialogue calls ShowBarterMenu: NVForever records the
 //! request (`Game::barter_requests`) and opens its barter menu; New Vitas draws it. The
 //! merchant's wares are its merchant container's (ACHR `XMRC`, cooked by `nvv-actors --loot`
-//! into `actors/vendors.txt`), the prices NVForever's formula on the game's settings
+//! into `actors/vendors.txt`), its own and what it owns around it ([`goods_of`]), the prices NVForever's formula on the game's settings
 //! (`fBarterBuyBase` + Barter x `fBarterBuyMult` / 100, at least 1, to buy;
 //! `fBarterSellBase` + Barter x `fBarterSellMult` / 100, at most 1, to sell; the request's
 //! discount lowers the one and raises the other), and every item and cap moves in
@@ -29,6 +29,8 @@ pub struct BarterSession {
     pub merchant: u32,
     pub name: String,
     pub container: u32,
+    /// Where else its goods are, as they were when the trade began ([`goods_of`]).
+    pub also: Goods,
     pub discount: i32,
     pub side: usize,
     pub sel: usize,
@@ -41,7 +43,12 @@ pub struct BarterSession {
 
 impl BarterSession {
     pub fn new(merchant: u32, name: String, container: u32, discount: i32) -> BarterSession {
-        BarterSession { merchant, name, container, discount, side: 0, sel: 0, cat: [0; 2], scroll: Default::default(), offers: Vec::new(), quantity: None, msg: String::new() }
+        BarterSession { merchant, name, container, also: Goods::default(), discount, side: 0, sel: 0, cat: [0; 2], scroll: Default::default(), offers: Vec::new(), quantity: None, msg: String::new() }
+    }
+
+    /// The inventories the merchant sells from, its merchant container first.
+    fn sources(&self) -> Vec<FormId> {
+        std::iter::once(FormId(self.container)).chain(self.also.held.iter().copied()).collect()
     }
 
     /// Offers `n` more of `id` (from the player's inventory, or the merchant's), or takes
@@ -51,6 +58,45 @@ impl BarterSession {
     }
 }
 
+/// What a merchant sells besides its merchant container's goods: the inventories, and the items
+/// that lie about.
+#[derive(Clone, Default)]
+pub struct Goods {
+    pub held: Vec<FormId>,
+    pub lying: Vec<FormId>,
+}
+
+/// The goods of `merchant` besides `container`'s: its own inventory (what it does not wear), and
+/// in its cell every container and every item of its own, or of a faction of its whose vendors
+/// may sell what the faction owns (TESDataHandler::CreateBarterContainer @fnv 0x0046f310,
+/// tesdatahandler.cpp; TESObjectCELL::FillBarterContainer @fnv 0x0054b260, tesobjectcell.cpp;
+/// TESObjectREFR::IsAnOwner @fnv 0x005785e0, tesobjectrefr.cpp). A container has its goods from
+/// the start (TESObjectREFR::InitItem).
+pub fn goods_of(g: &fnv_game::Game<'static>, merchant: FormId, container: FormId) -> Goods {
+    let w = &g.world;
+    let mut goods = Goods { held: if merchant == container { Vec::new() } else { vec![merchant] }, lying: Vec::new() };
+    let at = |r: FormId| w.peek(r).map(|s| (s.cell, s.base, s.extra.owner)).or_else(|| w.placed.get(r).map(|p| (p.cell, p.base, p.owner)));
+    let Some((Some(cell), base, _)) = at(merchant) else { return goods };
+    let factions = g.allow_sell_factions(merchant);
+    let mut here: Vec<FormId> = w.placed.by_cell.get(&cell).into_iter().flatten().copied().collect();
+    w.changed_in_cell(cell, &mut here);
+    here.sort();
+    here.dedup();
+    for r in here {
+        let Some((now, item, Some(owner))) = at(r) else { continue };
+        let its = now == Some(cell) && r != container && r != merchant && (owner == base || factions.contains(&owner));
+        if !its || w.peek(r).is_some_and(|s| s.deleted()) || !w.is_enabled(r).unwrap_or(false) {
+            continue;
+        }
+        if w.forms.sig(item) == Some(*b"CONT") {
+            goods.held.push(r);
+        } else if w.forms.item(item).is_some() {
+            goods.lying.push(r);
+        }
+    }
+    goods
+}
+
 /// The units `lot` names, in an inventory.
 pub fn pick(lot: Lot) -> fnv_sim::inventory::Pick {
     fnv_sim::inventory::Pick::row(Some(lot.condition), lot.mods)
@@ -58,6 +104,40 @@ pub fn pick(lot: Lot) -> fnv_sim::inventory::Pick {
 
 pub fn lot_of(e: &fnv_sim::inventory::Extra) -> Lot {
     Lot { condition: e.condition_or_whole(), mods: e.mods }
+}
+
+/// The item that lies at `r`, unless it is gone by now.
+fn lying_units(g: &fnv_game::Game<'static>, r: FormId) -> Option<(FormId, fnv_sim::inventory::Extra, i32)> {
+    match g.world.peek(r) {
+        Some(s) => (!s.deleted()).then(|| (s.base, s.extra, s.count.max(1))),
+        None => g.world.placed.get(r).map(|p| (p.base, Default::default(), p.count.unwrap_or(1).max(1))),
+    }
+}
+
+/// Up to `left` of the units `o` names bought from those that lie about: no one's from then on, as
+/// all that is bought, and out of the world [NVForever menu/model.rs `buy_owned_loose`].
+fn buy_lying(g: &mut fnv_game::Game<'static>, lying: &[FormId], o: &Offer, left: i32) -> i32 {
+    let mut got = 0;
+    for &r in lying {
+        let Some((id, extra, have)) = lying_units(g, r).filter(|_| got < left) else { continue };
+        if id.0 != o.id || lot_of(&extra) != o.lot {
+            continue;
+        }
+        let n = have.min(left - got);
+        let unowned = fnv_sim::inventory::Extra { owner: None, ..extra };
+        if g.world.add_item_extra(FormId::PLAYER_REF, id, n, unowned).is_err() {
+            continue;
+        }
+        if n < have {
+            if let Ok(s) = g.world.get(r) {
+                s.count = have - n;
+            }
+        } else {
+            let _ = g.world.set_deleted(r, true);
+        }
+        got += n;
+    }
+    got
 }
 
 /// Whether these units stay with their wearer: the piece worn or the weapon held, not
@@ -135,6 +215,15 @@ impl GameLayer {
         g.merchant_container(FormId(merchant)).map(|c| c.0)
     }
 
+    /// A trade with `merchant` begun.
+    pub fn barter_begin(&mut self, merchant: u32, container: u32, discount: i32) -> BarterSession {
+        let mut s = BarterSession::new(merchant, self.ref_name(merchant), container, discount);
+        if let GameLayer::Running(g, ..) = self {
+            s.also = goods_of(g, FormId(merchant), FormId(container));
+        }
+        s
+    }
+
     /// NVForever's barter menu is open (a request was made for it).
     pub fn barter_menu_open(&self) -> bool {
         matches!(self, GameLayer::Running(g, ..) if g.menu == Some(fnv_game::game::menus::BARTER))
@@ -165,14 +254,24 @@ impl GameLayer {
         let forms = g.world.forms;
         let rule = value_rule(g);
         let deals = services_of(g, FormId(s.merchant));
-        let list = |g: &mut fnv_game::Game<'static>, from: FormId, mult: f64| -> (Vec<Ware>, i32) {
-            let mine = from == FormId::PLAYER_REF;
+        let list = |g: &mut fnv_game::Game<'static>, from: &[FormId], lying: &[FormId], mult: f64| -> (Vec<Ware>, i32) {
+            let mine = from == [FormId::PLAYER_REF];
             let locked = if mine { locked_on(g) } else { Vec::new() };
-            let Ok(inv) = g.world.inventory_mut(from) else { return (Vec::new(), 0) };
-            let worn = if mine { inv.equipped() } else { Vec::new() };
+            let mut worn = Vec::new();
+            let mut units: Vec<(FormId, fnv_sim::inventory::Extra, i32)> = Vec::new();
+            for &f in from {
+                let Ok(inv) = g.world.inventory_mut(f) else { continue };
+                let on = if mine || f.0 == s.merchant { inv.equipped() } else { Vec::new() };
+                // What the merchant itself wears is not for sale.
+                units.extend(inv.groups().filter(|(id, e, _)| mine || !is_worn(&on, forms, *id, e)));
+                if mine {
+                    worn = on;
+                }
+            }
+            units.extend(lying.iter().filter_map(|&r| lying_units(g, r)));
             let mut rows: Vec<Ware> = Vec::new();
             let mut caps = 0;
-            for (id, extra, n) in inv.groups() {
+            for (id, extra, n) in units {
                 if n <= 0 || extra.live {
                     continue;
                 }
@@ -203,8 +302,8 @@ impl GameLayer {
             rows.sort_by(|a, b| a.name.cmp(&b.name).then(b.lot.condition.total_cmp(&a.lot.condition)));
             (rows, caps)
         };
-        let (merchant, merchant_caps) = list(g, FormId(s.container), buy);
-        let (player, player_caps) = list(g, FormId::PLAYER_REF, sell);
+        let (merchant, merchant_caps) = list(g, &s.sources(), &s.also.lying, buy);
+        let (player, player_caps) = list(g, &[FormId::PLAYER_REF], &[], sell);
         BarterView { merchant, player, merchant_caps, player_caps }
     }
 
@@ -221,9 +320,18 @@ impl GameLayer {
         let (container, me) = (FormId(s.container), FormId::PLAYER_REF);
         let mut moved = Vec::new();
         for o in &s.offers {
-            let (from, to) = if o.from_player { (me, container) } else { (container, me) };
             // The very units offered: their condition, mods and owner go with them.
-            let k = crate::gamecrime::hand_over(g, from, to, FormId(o.id), o.count, pick(o.lot));
+            let k = if o.from_player {
+                crate::gamecrime::hand_over(g, me, container, FormId(o.id), o.count, pick(o.lot))
+            } else {
+                let mut k = 0;
+                for from in s.sources() {
+                    if k < o.count {
+                        k += crate::gamecrime::hand_over(g, from, me, FormId(o.id), o.count - k, pick(o.lot));
+                    }
+                }
+                k + buy_lying(g, &s.also.lying, o, o.count - k)
+            };
             if k > 0 {
                 if !o.from_player {
                     crate::gamecrime::gained(g, FormId(o.id));
@@ -239,7 +347,13 @@ impl GameLayer {
             }
             -k
         } else if balance < 0 {
-            let k = g.world.remove_item(container, CAPS, (-balance).min(v.merchant_caps)).unwrap_or(0);
+            let owed = (-balance).min(v.merchant_caps);
+            let mut k = 0;
+            for from in s.sources() {
+                if k < owed {
+                    k += g.world.remove_item(from, CAPS, owed - k).unwrap_or(0);
+                }
+            }
             if k > 0 {
                 let _ = g.world.add_item(me, CAPS, k);
             }
@@ -269,4 +383,43 @@ fn a_merchant_deals_in_its_services() {
     assert!(dealt_in(1, K::Ammo, None) && !dealt_in(1, K::Armor, None));
     assert!(dealt_in(0x40, K::Aid, Some(11)) && !dealt_in(0x40, K::Aid, Some(10)));
     assert!(dealt_in(0, K::Weapon, None) && dealt_in(2, K::Light, None));
+}
+
+/// Over a cooked game: a merchant sells what it owns where it stands, and what is bought from a
+/// shelf is off it and no one's.
+#[cfg(test)]
+#[test]
+#[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
+fn a_merchant_sells_what_it_owns_around_it() {
+    let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
+    type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
+    let s: State = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let s: &'static State = Box::leak(Box::new(s));
+    let mut g = fnv_game::Game::new(&s.2, fnv_sim::World::new(&s.0, &s.1, Default::default()), Default::default());
+    g.new_game();
+    let mut refs: Vec<FormId> = g.world.placed.by_cell.values().flatten().copied().collect();
+    refs.sort();
+    let (mut merchants, mut with_boxes, mut bought) = (0, 0, 0);
+    for m in refs {
+        let Some(c) = g.merchant_container(m) else { continue };
+        let goods = goods_of(&g, m, c);
+        merchants += 1;
+        let cell = g.world.peek(m).map(|r| r.cell).or_else(|| g.world.placed.get(m).map(|p| p.cell)).unwrap();
+        for &r in goods.held.iter().filter(|r| **r != m).chain(&goods.lying) {
+            assert!(r != c && r != FormId::PLAYER_REF, "{m:?} sells {r:?} twice");
+            assert_eq!(g.world.placed.get(r).map(|p| p.cell), Some(cell), "{m:?} sells {r:?} of another place");
+        }
+        with_boxes += usize::from(goods.held.iter().any(|r| *r != m));
+        let Some(&r) = goods.lying.first().filter(|_| bought < 20) else { continue };
+        let (id, extra, n) = lying_units(&g, r).unwrap();
+        let had = g.world.inventory_mut(FormId::PLAYER_REF).unwrap().count(id);
+        let o = Offer { id: id.0, lot: lot_of(&extra), count: n, from_player: false };
+        assert_eq!(buy_lying(&mut g, &[r], &o, n), n);
+        assert_eq!(g.world.inventory_mut(FormId::PLAYER_REF).unwrap().count(id), had + n);
+        assert_eq!(buy_lying(&mut g, &[r], &o, n), 0, "{r:?} is sold once");
+        assert!(!goods_of(&g, m, c).lying.contains(&r));
+        bought += 1;
+    }
+    println!("{merchants} merchants, {with_boxes} with boxes of their own, {bought} items bought off shelves");
+    assert!(merchants > 20 && with_boxes > 0 && bought > 0);
 }

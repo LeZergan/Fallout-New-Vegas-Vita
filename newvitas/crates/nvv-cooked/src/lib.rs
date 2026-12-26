@@ -551,10 +551,10 @@ pub fn read_texture(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
     if let Some(b) = texpak::prefetched_texture(name) {
         return Some(b);
     }
-    Some(fine::with(dir, name, read_plain_texture(dir, name)?))
+    read_plain_texture(dir, name)
 }
 
-/// [`read_texture`] at the plain pack's size, whatever is wanted (`fine`).
+/// [`read_texture`] from the card, whatever was read ahead.
 pub fn read_plain_texture(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
     let pack = texpak::pack(dir);
     let packed = pack.as_ref().and_then(|p| p.shared(p.entry(name)?));
@@ -582,7 +582,7 @@ pub fn read_textures(dir: &std::path::Path, names: &[String]) -> Vec<Option<Vec<
         let entries: Vec<texpak::Entry> = found.iter().map(|f| f.0).collect();
         for run in texpak::runs(&entries) {
             for (b, (_, i)) in p.read_run(&entries[run.clone()]).into_iter().flatten().zip(&found[run]) {
-                out[*i] = unpack_shared(b).map(|b| fine::with(dir, &names[*i], b));
+                out[*i] = unpack_shared(b);
             }
         }
     }

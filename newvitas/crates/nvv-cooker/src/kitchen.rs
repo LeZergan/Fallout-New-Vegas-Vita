@@ -15,10 +15,7 @@ use std::time::{Duration, Instant};
 /// About how much room the plain cook takes (bytes), its work files besides.
 pub const ROOM_NEEDED: u64 = 14 << 30;
 /// Goes up when mods have to be cooked again though they are the same.
-const FORMAT: u32 = 2;
-
-/// The steps the others wait for the longest: they begin first.
-const FIRST: [&str; 11] = ["logic", "survey", "objects", "destruct", "world", "actors", "lips", "voices", "weapons", "dialogue", "gamesnap"];
+const FORMAT: u32 = 4;
 
 /// For mods without a plugin: what in the game's files each step reads. A step that is not here reads records
 /// alone, which such mods leave as they are.
@@ -84,6 +81,8 @@ pub struct Kitchen {
     /// The player named it: mods do not change it.
     pub fixed: bool,
     pub verbose: bool,
+    /// The game's own loose files count (a translated copy's fonts and songs): for its mods too.
+    pub loose: bool,
     /// The larger textures too.
     pub finer: bool,
 }
@@ -162,37 +161,93 @@ impl Kitchen {
         Ok(true)
     }
 
+    /// How the plain game's cook in `out` stands: None when there is none, it is not finished, or it is of another
+    /// copy of the game. Else it is whole and is played as it is: the steps this cooker has that it was made without.
+    pub fn standing(&self, out: &Path, plugins: &[&str]) -> Result<Option<Vec<String>>, String> {
+        let old = std::fs::read_to_string(out.join("cook-manifest.txt")).unwrap_or_default();
+        if old.is_empty() || !out.join(files::COOK_ID_FILE).is_file() || crate::another_copy(&old, &manifest_text(&self.data, plugins, self.page)) {
+            return Ok(None);
+        }
+        let done = out.join(layer::WORK).join("done");
+        let lacks = |s: &Step| !s.optional && s.name != "pictures" && s.name != "finer" && !done.join(&s.name).is_file();
+        Ok(Some(parse_steps(&self.steps)?.into_iter().filter(lacks).map(|s| s.name).collect()))
+    }
+
+    /// Whether the cook in `out` says which steps it is made of (a copy without its work folder does not).
+    pub fn marked(&self, out: &Path) -> bool {
+        std::fs::read_dir(out.join(layer::WORK).join("done")).is_ok_and(|mut d| d.next().is_some())
+    }
+
+    /// Whether the larger textures in the finished cook `out` are as the player's choice wants them.
+    fn as_chosen(&self, out: &Path) -> bool {
+        let there = !layer::finer_files(out).is_empty();
+        if self.finer { there && out.join(layer::WORK).join("done").join("finer").is_file() } else { !there }
+    }
+
+    /// The player's choice, GameOS or clean, put to work on a finished cook: the larger textures alone are made or
+    /// taken away, every other file stays (and with it the cook's id: mods cooked over it stay good).
+    pub fn choose(&self, out: &Path, plugins: &[&str]) -> Result<(), String> {
+        if self.as_chosen(out) {
+            return Ok(());
+        }
+        if !self.finer {
+            leave_out_finer(out)?;
+            println!("The GameOS textures were taken away.");
+            return Ok(());
+        }
+        println!("\nMaking the sharper textures for GameOS ...");
+        let steps = parse_steps(&self.steps)?;
+        let state = steps.iter().map(|s| if s.name == "finer" { State::Waiting } else { State::Done }).collect();
+        let done = out.join(layer::WORK).join("done");
+        std::fs::create_dir_all(&done).map_err(said(&done))?;
+        let _ = std::fs::remove_file(done.join("finer"));
+        Cook { k: self, out, plugins, under: None, log: log(out) }.run(&steps, state, Some(&done))
+    }
+
     /// For the window, before anything is cooked: whether the game is cooked in `out` already, about how long
-    /// what is missing takes, and whether the data there is of another copy.
+    /// what is missing takes, and whether the data there is of another copy. A whole cook is ready whatever steps
+    /// this cooker has besides ([`Kitchen::standing`]).
     pub fn look(&self, out: &Path, plugins: &[&str]) -> Result<(bool, f32, bool), String> {
+        if self.standing(out, plugins)?.is_some() {
+            let ready = self.as_chosen(out);
+            return Ok((ready, if ready || !self.finer { 0.0 } else { report::Times::read(&self.here, "game").of("finer") }, false));
+        }
         let steps = parse_steps(&self.steps)?;
         let done = out.join(layer::WORK).join("done");
         let old = std::fs::read_to_string(out.join("cook-manifest.txt")).unwrap_or_default();
         let other = crate::another_copy(&old, &manifest_text(&self.data, plugins, self.page));
         let state: Vec<State> = steps.iter().map(|s| if s.name == "pictures" || s.name == "finer" && !self.finer || s.optional || (!other && done.join(&s.name).is_file()) { State::Done } else { State::Waiting }).collect();
-        // (Clean: not while those of a cook for GameOS are there.)
-        let clean = self.finer || layer::finer_files(out).is_empty();
-        let ready = clean && state.iter().all(|s| *s == State::Done) && out.join(files::COOK_ID_FILE).is_file();
         let times = report::Times::read(&self.here, "game");
-        Ok((ready, report::Pace::new().left(&steps, &state, &first(&steps), &times, self.jobs), other))
+        Ok((false, report::Pace::new().left(&steps, &state, &first(&steps, &times), &times, self.jobs), other))
     }
 
-    /// Cooks `set` over the plain game's cook in `base` into `dir` (its `cooked`).
-    pub fn mods(&self, base: &Path, dir: &Path, own: &[&str], set: &Set) -> Result<(), String> {
+    /// About how many seconds a mod with a plugin takes on this PC; one of pictures alone takes less.
+    pub fn mods_take(&self) -> f32 {
+        let Ok(steps) = parse_steps(&self.steps) else { return 0.0 };
+        let state: Vec<State> = steps.iter().map(|s| if s.optional { State::Done } else { State::Waiting }).collect();
+        let times = report::Times::read(&self.here, "mods");
+        report::Pace::new().left(&steps, &state, &first(&steps, &times), &times, self.jobs)
+    }
+
+    /// Cooks `set` over the plain game's cook in `base` into its own folder of `dir`; what the cooker needs of it
+    /// besides stays in `dir`'s work folder. Its folder.
+    pub fn mods(&self, base: &Path, dir: &Path, own: &[&str], set: &Set) -> Result<PathBuf, String> {
         let t = Instant::now();
-        let (to, private) = (dir.join("cooked"), dir.join(layer::WORK));
+        let (to, private) = (dir.join(&set.id), dir.join(layer::WORK).join(&set.id));
         let base_id = std::fs::read_to_string(base.join(files::COOK_ID_FILE)).map_err(said(base))?.trim().to_string();
         let page = self.page_with(own, set);
-        let stamp = format!("format {FORMAT}\nover {base_id}\ntext {}\n{}{}", page.number(), if self.finer { "for gameos\n" } else { "" }, set.stamp(&self.data));
+        let stamp = format!("format {FORMAT}\nover {base_id}\ntext {}\n{}", page.number(), set.stamp(&self.data));
         let kept = private.join("stamp.txt");
         if to.join(files::LAYER_FILE).is_file() && std::fs::read_to_string(&kept).is_ok_and(|s| s == stamp) {
             println!("\nThe mods are cooked already: {}", to.display());
-            return Ok(());
+            layer::finer_kept(&to, &private.join("finer"), self.finer).map_err(said(&to))?;
+            return Ok(to);
         }
         if own.len() + set.order.len() > 254 {
             return Err(format!("{} plugins are more than the game can load (254)", own.len() + set.order.len()));
         }
         println!("\nCooking the mods ({}) into {}", set.title, to.display());
+        let stood = layer::standing(base);
         let work = private.join("cook");
         if work.exists() {
             std::fs::remove_dir_all(&work).map_err(said(&work))?;
@@ -216,26 +271,48 @@ impl Kitchen {
         std::env::set_var("NVV_MOD_PLUGINS", changed.join("|"));
         if set.installed {
             std::env::set_var("NVV_MOD_DATA", &self.data);
+        } else {
+            // (Another set may have been cooked before in this run.)
+            std::env::remove_var("NVV_MOD_DATA");
+        }
+        if set.installed || self.loose {
             std::env::set_var(fnv_vfs::layers::LOOSE_ENV, "1");
+        } else {
+            std::env::remove_var(fnv_vfs::layers::LOOSE_ENV);
         }
         let plugins: Vec<&str> = own.iter().copied().chain(set.order.iter().map(String::as_str)).collect();
         let theirs = set.files(&self.data);
         let steps = parse_steps(&self.steps)?;
-        let state = steps.iter().map(|s| if (s.name != "finer" || self.finer) && needed(&s.name, !changed.is_empty() || page != self.page, &theirs) { State::Waiting } else { State::Done }).collect();
+        let state = steps.iter().map(|s| if needed(&s.name, !changed.is_empty() || page != self.page, &theirs) { State::Waiting } else { State::Done }).collect();
         let cook = Cook { k: self, out: &work, plugins: &plugins, under: Some(base), log: log(&private) };
         cook.run(&steps, state, None)?;
 
+        if layer::standing(base) != stood {
+            return Err(format!("the game's own cook in {} was changed while the mods were cooked; close whatever else writes there, then cook the game again", base.display()));
+        }
         let keep = layer::differing(&work, base);
         let shown = set.mods.iter().map(|m| m.name.clone()).chain(set.installed.then(|| "from the game's folder".to_string()));
-        let profile = format!("name {}\n{}", set.title, shown.map(|m| format!("mod {m}\n")).collect::<String>());
+        let about = format!("name {}\n{}", set.title, shown.map(|m| format!("mod {m}\n")).collect::<String>());
         let list = plugins.iter().map(|p| format!("{p}\n")).collect();
-        let size = layer::write(&work, &to, &keep, &base_id, &[("profile.txt", profile), (files::PLUGINS_FILE, list)]).map_err(said(&to))?;
+        // From here on the folder is of this set, whole or not: the last one's word on it goes first.
+        let _ = std::fs::remove_file(&kept);
+        let size = layer::write(&work, &to, &keep, &base_id, &[(files::PLUGINS_FILE, list)], &about).map_err(said(&to))?;
+        if let Some(mib) = layer::too_large(&to) {
+            println!("  Note: these mods' textures are {mib} MB. The Vita has room for a few tens at a time and shows the rest smaller; fewer or lighter texture mods look better.");
+        }
+        // The larger textures are made either way and laid aside when they are not wanted: the choice can change
+        // without cooking.
+        let aside = private.join("finer");
+        if aside.exists() {
+            std::fs::remove_dir_all(&aside).map_err(said(&aside))?;
+        }
+        layer::finer_kept(&to, &aside, self.finer).map_err(said(&to))?;
         std::fs::write(&kept, stamp).map_err(said(&kept))?;
         if std::env::var_os("NVV_KEEP_WORK").is_none() {
             let _ = std::fs::remove_dir_all(&work);
         }
         println!("The mods are cooked in {}: {} files, {:.1} MiB.", duration(t.elapsed().as_secs_f32()), keep.len(), size as f64 / f64::from(1 << 20));
-        Ok(())
+        Ok(to)
     }
 }
 
@@ -261,10 +338,18 @@ pub fn together(out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The steps in the order they are begun.
-fn first(steps: &[Step]) -> Vec<usize> {
+/// The steps in the order they are begun: first the one that the longest row of steps waits for.
+fn first(steps: &[Step], times: &report::Times) -> Vec<usize> {
+    let mut behind = vec![0.0f32; steps.len()];
+    // (A step stands below those it waits for.)
+    for k in (0..steps.len()).rev() {
+        behind[k] += times.of(&steps[k].name);
+        for &a in &steps[k].after {
+            behind[a] = behind[a].max(behind[k]);
+        }
+    }
     let mut order: Vec<usize> = (0..steps.len()).collect();
-    order.sort_by_key(|&k| FIRST.iter().position(|f| *f == steps[k].name).unwrap_or(FIRST.len()));
+    order.sort_by(|&a, &b| behind[b].total_cmp(&behind[a]));
     order
 }
 
@@ -304,10 +389,10 @@ impl Cook<'_> {
     /// Runs the steps waiting, side by side as far as they do not need each other.
     fn run(&self, steps: &[Step], mut state: Vec<State>, done_dir: Option<&Path>) -> Result<(), String> {
         let whole = state.iter().filter(|s| **s == State::Waiting).count();
-        let order = first(steps);
         let logic_dir = self.out.join(layer::WORK).join("logic");
         let live = std::io::stdout().is_terminal();
         let mut times = report::Times::read(&self.k.here, if self.under.is_some() { "mods" } else { "game" });
+        let order = first(steps, &times);
         let mut pace = report::Pace::new();
         let mut told = Instant::now();
         report::tell("cook", &[if self.under.is_some() { "mods" } else { "game" }]);
@@ -527,6 +612,34 @@ impl Cook<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The steps whose tools read a list of another step's (each says so where it reads it).
+    #[test]
+    fn a_step_waits_for_those_whose_files_it_reads() {
+        let steps = parse_steps(crate::STEPS).unwrap();
+        let at = |n: &str| steps.iter().position(|s| s.name == n).unwrap();
+        fn waits(steps: &[Step], a: usize, b: usize) -> bool {
+            steps[a].after.iter().any(|&k| k == b || waits(steps, k, b))
+        }
+        let reads = [
+            ("placedfx", "objects"), ("loot", "objects"), ("destruct", "objects"), ("world", "objects"), ("world", "destruct"), ("loose", "destruct"),
+            ("hostility", "actors"), ("arms", "hostility"), ("dialogue", "actors"), ("creatureattacks", "actors"), ("music", "survey"), ("navcook", "survey"), ("placedfx", "survey"),
+        ];
+        for (a, b) in reads {
+            assert!(waits(&steps, at(a), at(b)), "{a} reads what {b} writes");
+        }
+    }
+
+    #[test]
+    fn the_longest_row_of_steps_begins_first() {
+        let steps = parse_steps(crate::STEPS).unwrap();
+        for kind in ["game", "mods"] {
+            let order = first(&steps, &report::Times::read(Path::new("nowhere"), kind));
+            let at = |n: &str| order.iter().position(|&k| steps[k].name == n).unwrap();
+            assert!(at("logic") < at("survey") && at("actors") < at("dialogue") && at("objects") < at("lockpick") && at("dialogue") < at("texpak"), "{kind}");
+            assert!(at("actors") < at("scopes") && at("objects") < at("pools"), "{kind}");
+        }
+    }
 
     #[test]
     fn mods_run_only_the_steps_that_read_what_they_change() {

@@ -151,7 +151,96 @@ pub fn take(source: &Path, unpacked: &Path, own: &[&str]) -> Result<Mod, String>
     if let Some((taken, choices)) = chosen.filter(|c| !c.0.is_empty()) {
         notes.push(format!("its installer offers choices; taken: {}. Change them in {}", taken.join(", "), choices.display()));
     }
-    Ok(Mod { name, root, plugins, notes })
+    Ok(Mod { name: plain_name(&name), root, plugins, notes })
+}
+
+/// A download's name as people say it: without the numbers a mod site puts behind it (`Mod v1_1-39651-1-1`: the
+/// mod's number, its version, a time) and without the version. The next version lands in the same folder.
+pub fn plain_name(name: &str) -> String {
+    let parts: Vec<&str> = name.split('-').collect();
+    let number = |p: &str| p.len() >= 3 && p.bytes().all(|b| b.is_ascii_digit());
+    let short = |p: &str| !p.is_empty() && !p.contains(' ');
+    let end = (1..parts.len()).find(|&i| number(parts[i]) && parts[i..].iter().all(|p| short(p))).unwrap_or(parts.len());
+    let whole = parts[..end].join("-");
+    let mut words: Vec<&str> = whole.split(' ').filter(|w| !w.is_empty()).collect();
+    let version = |w: &str| {
+        let n = w.strip_prefix(['v', 'V']).unwrap_or(w);
+        n.starts_with(|c: char| c.is_ascii_digit()) && n.chars().all(|c| c.is_ascii_digit() || "._".contains(c)) && (n.len() < w.len() || n.contains(['.', '_']))
+    };
+    while words.len() > 1 && words.last().is_some_and(|w| version(w)) {
+        words.pop();
+    }
+    // As a folder on the card: no leading dot, none at the end (Windows drops it), not too long.
+    let out: String = words.join(" ").chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { ' ' } else { c }).take(60).collect();
+    let out = out.trim_matches([' ', '.', '_', '-']).to_string();
+    if out.is_empty() { "Mod".to_string() } else { out }
+}
+
+/// How many bytes the mod at `source` takes on the Vita: None when it is not cooked yet into `ours` for the
+/// game's cook in `out`, or has been changed since.
+pub fn cooked_size(source: &Path, ours: &Path, out: &Path) -> Option<u64> {
+    let dir = ours.join(plain_name(&name_of(source)));
+    let id = std::fs::read_to_string(out.join(nvv_cooked::files::COOK_ID_FILE)).ok()?;
+    let (about, fits) = nvv_cooked::files::about(&dir, Some(id.trim()))?;
+    let when = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    (fits && when(source)? <= when(&dir.join(nvv_cooked::files::LAYER_FILE))?).then_some(about.size.max(1))
+}
+
+/// The folder of all the player's mods together.
+pub const TOGETHER: &str = "All together";
+/// The folder of the mods installed in the game's own folder.
+pub const INSTALLED: &str = "From the game folder";
+
+/// Gives each mod a name of its own, as each has a folder of its own.
+pub fn name_apart(mods: &mut [Mod]) {
+    let mut had: HashSet<String> = [TOGETHER, INSTALLED, crate::layer::WORK].map(str::to_lowercase).into();
+    for m in mods {
+        let plain = m.name.clone();
+        let mut n = 1;
+        while !had.insert(m.name.to_lowercase()) {
+            n += 1;
+            m.name = format!("{plain} {n}");
+        }
+    }
+}
+
+/// Each mod to be cooked by itself, with those of the others whose plugins it needs. Second: those that cannot be,
+/// and why.
+pub fn alone(mods: &[Mod], data: &Path, own: &[&str]) -> (Vec<Set>, Vec<(String, String)>) {
+    let (mut sets, mut out) = (Vec::new(), Vec::new());
+    for (i, m) in mods.iter().enumerate() {
+        let mut with = vec![i];
+        let set = loop {
+            let these: Vec<Mod> = mods.iter().enumerate().filter(|(j, _)| with.contains(j)).map(|(_, m)| m.clone()).collect();
+            let set = Set::new(m.name.clone(), m.name.clone(), these, &[], data, own);
+            let brings = |p: &str| mods.iter().position(|o| o.plugins.iter().any(|q| q.eq_ignore_ascii_case(p)));
+            let more: Vec<usize> = set.lacking.iter().flat_map(|(_, l)| l.split(", ")).filter_map(brings).filter(|j| !with.contains(j)).collect();
+            if more.is_empty() {
+                break set;
+            }
+            with.extend(more);
+        };
+        // None of its plugins can be loaded: what else it brings is theirs.
+        if !m.plugins.is_empty() && m.plugins.iter().all(|p| set.lacking.iter().any(|l| l.0.eq_ignore_ascii_case(p))) {
+            let needs: Vec<&str> = set.lacking.iter().filter(|l| m.plugins.iter().any(|p| p.eq_ignore_ascii_case(&l.0))).map(|l| l.1.as_str()).collect();
+            out.push((m.name.clone(), format!("it needs {}, which is not here", needs.join(", "))));
+            continue;
+        }
+        sets.push(set);
+    }
+    (sets, out)
+}
+
+/// All of `mods` as one, when there are several (with those in the game's folder counted as one).
+pub fn together(mods: Vec<Mod>, installed: &[String], data: &Path, own: &[&str]) -> Option<Set> {
+    let mut names: Vec<String> = mods.iter().map(|m| m.name.clone()).collect();
+    names.extend((!installed.is_empty()).then(|| INSTALLED.to_string()));
+    let title = match names.len() {
+        0 | 1 => return None,
+        2 => names.join(" + "),
+        n => format!("All {n} mods together"),
+    };
+    Some(Set::new(TOGETHER.to_string(), title, mods, installed, data, own))
 }
 
 /// A folder name for what `source` holds now: another size or time gives another.
@@ -443,6 +532,23 @@ mod tests {
         d
     }
 
+    #[test]
+    fn a_cooked_mod_tells_its_size_until_it_or_the_game_changes() {
+        let d = folder("size");
+        let (source, ours, out) = (d.join("mods/Big Guns v1_1-39651-1-1.zip"), d.join("cooked-mods"), d.join("cooked"));
+        put(source.clone(), b"zip");
+        put(out.join("cook-id.txt"), b"ab12\n");
+        assert_eq!(cooked_size(&source, &ours, &out), None);
+        put(ours.join("Big Guns/layer.txt"), b"NVL1\nbase ab12\nname Big Guns\nmod Big Guns\nsize 20\n");
+        assert_eq!(cooked_size(&source, &ours, &out), Some(20));
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&source).unwrap().set_modified(later).unwrap();
+        assert_eq!(cooked_size(&source, &ours, &out), None, "the mod is newer than its cook");
+        put(ours.join("Big Guns/layer.txt"), b"NVL1\nbase 9999\nname Big Guns\nmod Big Guns\nsize 20\n");
+        assert_eq!(cooked_size(&source, &ours, &out), None, "cooked over another game");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     fn put(p: PathBuf, b: &[u8]) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, b).unwrap();
@@ -506,6 +612,47 @@ mod tests {
         assert_eq!(take(&d.join("Перевод.7z"), &d.join("un"), &[]).unwrap().plugins, ["Rus.esp"]);
         assert_eq!(entries(&d.join("un")).iter().filter(|p| name_of(p).starts_with("opening")).count(), 0);
         assert!(!only_names("") && !only_names("tar: Truncated input file") && only_names("tar.exe: Archive entry has empty or unreadable filename ... skipping\ntar.exe: Error exit delayed from previous errors"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_download_is_called_what_people_call_it() {
+        let of = [
+            ("Weapon Mods Expanded v1_1_4-39651-1-1-4", "Weapon Mods Expanded"),
+            ("Weapon Mods Expanded", "Weapon Mods Expanded"),
+            ("Fallout 3", "Fallout 3"),
+            ("NMCs_Textures-43135-1-0-1569000000", "NMCs_Textures"),
+            ("Semi-Auto Rifle 2.0", "Semi-Auto Rifle"),
+            ("Русский перевод", "Русский перевод"),
+            ("...", "Mod"),
+        ];
+        for (from, to) in of {
+            assert_eq!(plain_name(from), to);
+        }
+        let mut m: Vec<Mod> = ["A", "a", "All together"].map(|n| Mod { name: n.into(), ..Default::default() }).into();
+        name_apart(&mut m);
+        assert_eq!(m.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["A", "a 2", "All together 2"]);
+    }
+
+    #[test]
+    fn each_mod_is_cooked_alone_with_what_it_needs_and_all_together() {
+        let d = folder("alone-sets");
+        put(d.join("Lib/Lib.esm"), &plugin(1, &["FalloutNV.esm"]));
+        put(d.join("Gun/Gun.esp"), &plugin(0, &["FalloutNV.esm", "Lib.esm"]));
+        put(d.join("Lost/Lost.esp"), &plugin(0, &["Nowhere.esm"]));
+        put(d.join("Broken/Broken.esp"), b"what");
+        put(d.join("Look/textures/a.dds"), b"x");
+        let own = ["FalloutNV.esm"];
+        let mods: Vec<Mod> = ["Look", "Gun", "Lib", "Lost", "Broken"].iter().map(|n| take(&d.join(n), &d.join("un"), &own).unwrap()).collect();
+        let (sets, out) = alone(&mods, &d, &own);
+        let seen: Vec<(&str, Vec<&str>, Vec<&str>)> = sets.iter().map(|s| (s.id.as_str(), s.mods.iter().map(|m| m.name.as_str()).collect(), s.order.iter().map(String::as_str).collect())).collect();
+        assert_eq!(seen, [("Look", vec!["Look"], vec![]), ("Gun", vec!["Gun", "Lib"], vec!["Lib.esm", "Gun.esp"]), ("Lib", vec!["Lib"], vec!["Lib.esm"])]);
+        assert_eq!(out.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), ["Lost", "Broken"]);
+        assert!(out[0].1.contains("Nowhere.esm"));
+        let all = together(mods[..3].to_vec(), &[], &d, &own).unwrap();
+        assert_eq!((all.id.as_str(), all.title.as_str(), all.order.len()), (TOGETHER, "All 3 mods together", 2));
+        assert_eq!(together(mods[..2].to_vec(), &[], &d, &own).unwrap().title, "Look + Gun");
+        assert!(together(mods[..1].to_vec(), &[], &d, &own).is_none());
         std::fs::remove_dir_all(d).unwrap();
     }
 

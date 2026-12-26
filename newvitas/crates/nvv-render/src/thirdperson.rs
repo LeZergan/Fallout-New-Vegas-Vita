@@ -163,6 +163,10 @@ impl PlayerBody {
     }
 
     /// How much of it shows (a Stealth Boy's cloak): 1 draws it as it is.
+    pub fn textures(&mut self, out: &mut Vec<(f32, usize)>) {
+        self.set.textures_near(None, 0.0, out);
+    }
+
     pub fn set_opacity(&mut self, o: f32) {
         self.set.opacity = if o < 1.0 { HashMap::from([(0, o)]) } else { HashMap::new() };
     }

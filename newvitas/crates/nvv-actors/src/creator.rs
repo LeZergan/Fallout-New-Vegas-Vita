@@ -71,39 +71,86 @@ const SLIDERS: [&str; 14] = [
     "Jaw - wide / thin",
 ];
 
-/// The positions of a cooked model's vertices, batch after batch.
-fn positions(out: &crate::Out, name: &str) -> Option<Vec<f32>> {
-    let bytes = nvv_cooked::texpak::read_actor_file(&out.dir, "models", name)?;
-    Some(crate::positions(&nvv_cooked::actors::ModelFile::from_bytes(&bytes).ok()?))
+/// The name of a model to be cooked with the others at the end, on many threads
+/// ([`crate::Out::bake_queue`]); [`settle`] then takes out those that had nothing to draw.
+fn by_and_by(out: &mut crate::Out, skel: &str, key: &str, sk: &crate::Skeleton, parts: &[PartSpec], hat: bool, skin: &Skin) -> Option<String> {
+    (out.defer, out.named) = (Some(skel.to_string()), false);
+    let name = out.model(key, sk, parts, hat, Some(skin));
+    (out.defer, out.named) = (None, true);
+    name
+}
+
+/// `text` without the models in `empty`: an eye layer goes with its line, another is none (`-`).
+fn settle(text: &str, empty: &HashSet<String>) -> String {
+    let lines = text.lines().filter(|l| !(l.starts_with("eyes ") && l.split(' ').nth(3).is_some_and(|m| empty.contains(m))));
+    lines.map(|l| l.split(' ').map(|w| if empty.contains(w) { "-" } else { w }).collect::<Vec<_>>().join(" ") + "\n").collect()
 }
 
 /// The FaceGen shape modes, 50 symmetric then 30 asymmetric.
 const MODES: usize = 80;
 
-/// What each FaceGen shape mode does to a model: `parts` cooked with `total` (the shape
-/// coefficients the model at `base` was cooked with, own and race) and one mode raised by
-/// one, less `base` (FaceGen is linear), as 1/128 units: u16 modes, u32 vertices, then per
-/// mode the vertices' x, y, z as i16, the model cooked as a hat version (`hat`) as `base`
-/// was. None when a model does not cook or does not fit.
-fn mode_deltas(out: &mut crate::Out, sk: &crate::Skeleton, parts: &[PartSpec], hat: bool, skin: &Skin, total: &fnv_actor::records::FaceGen, base: &[f32]) -> Option<Vec<u8>> {
-    let mut file: Vec<u8> = Vec::with_capacity(6 + MODES * base.len() * 2);
-    file.extend((MODES as u16).to_le_bytes());
-    file.extend(((base.len() / 3) as u32).to_le_bytes());
-    let looks: Vec<(Vec<PartSpec>, Skin)> = (0..MODES)
-        .map(|m| {
-            let mut fg = fnv_actor::creator::full(total);
-            if m < 50 {
-                fg.fggs[m] += 1.0;
-            } else {
-                fg.fgga[m - 50] += 1.0;
+/// A model and what changes of it: for `file`, the differences each look of `looks` makes to
+/// `parts` with `skin`. They are made at the end, many at once ([`changes`]).
+struct Change {
+    file: String,
+    parts: Vec<PartSpec>,
+    skin: Skin,
+    hat: bool,
+    looks: Looks,
+}
+
+enum Looks {
+    /// Each FaceGen shape mode raised by one over these coefficients.
+    Modes(fnv_actor::records::FaceGen),
+    /// Those given (the sliders).
+    These(Vec<(Vec<PartSpec>, Skin)>),
+}
+
+impl Change {
+    /// The differences to the model, as 1/128 units (FaceGen is linear): u16 looks, u32
+    /// vertices, then per look the vertices' x, y, z as i16. None when a look does not cook or
+    /// does not fit.
+    fn made(&self, out: &mut crate::Out, sk: &crate::Skeleton) -> Option<Vec<u8>> {
+        let base = out.positions_of(sk, self.hat, &self.parts, &self.skin)?;
+        let n = match &self.looks {
+            Looks::Modes(_) => MODES,
+            Looks::These(l) => l.len(),
+        };
+        let mut file: Vec<u8> = Vec::with_capacity(6 + n * base.len() * 2);
+        file.extend((n as u16).to_le_bytes());
+        file.extend(((base.len() / 3) as u32).to_le_bytes());
+        match &self.looks {
+            Looks::Modes(total) => {
+                for m in 0..MODES {
+                    let mut fg = fnv_actor::creator::full(total);
+                    if m < 50 {
+                        fg.fggs[m] += 1.0;
+                    } else {
+                        fg.fgga[m - 50] += 1.0;
+                    }
+                    let skin = Skin { shape: Some(fg), ..self.skin.clone() };
+                    deltas(&mut file, &out.positions_of(sk, self.hat, &self.parts, &skin)?, &base)?;
+                }
             }
-            (parts.to_vec(), Skin { shape: Some(fg), ..skin.clone() })
-        })
-        .collect();
-    for pos in out.positions_of(sk, hat, &looks) {
-        deltas(&mut file, &pos?, base)?;
+            Looks::These(looks) => {
+                for (parts, skin) in looks {
+                    deltas(&mut file, &out.positions_of(sk, self.hat, parts, skin)?, &base)?;
+                }
+            }
+        }
+        Some(file)
     }
-    Some(file)
+}
+
+/// Of a hair style or a beard, the model `model`: it has no shape of its own.
+fn plain(model: &str, parts: &[PartSpec], hat: bool) -> Change {
+    Change { file: format!("{model}.fgm"), parts: parts.to_vec(), skin: Skin::default(), hat, looks: Looks::Modes(Default::default()) }
+}
+
+/// Makes `all` into `actors/creator_face`; which of them came out.
+fn changes(out: &mut crate::Out, sk: &crate::Skeleton, all: &[Change]) -> Vec<bool> {
+    let made = |h: &mut crate::Out, c: &Change| c.made(h, sk).map(|file| write_modes(h, &c.file, &file)).is_some();
+    out.on_helpers(all, made)
 }
 
 /// Appends `pos` less `base` as 1/128 units; None when they are not the same vertices.
@@ -159,8 +206,7 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
             text += &format!("fslider {sx} {j} {:.4} {:.4} {:.4} {} {words}\n", sl.range.0, sl.range.1, sl.offset, parts.join(";"));
         }
     }
-    let mut sliders_n = 0;
-    let mut modes_n = 0;
+    let mut all: Vec<Change> = Vec::new();
     let mut egts: HashSet<String> = HashSet::new();
     // The hair colours: the authored faces' commonest, eight of them.
     for (c, _) in cat.hair_colours.iter().take(8) {
@@ -196,30 +242,19 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
                 let key = |what: &str| format!("creator|{:08X}|{what}|{skel}", p.npc.0);
                 let face_parts = pick(&|r: &str| (r.starts_with("head:") && !r.contains("eye")) || r == "head_part");
                 let Some(face_model) = out.model(&key("face"), &sk, &face_parts, false, Some(&skin)) else { continue };
-                let body = out.model(&key("body"), &sk, &pick(&|r: &str| r == "body:upper_body"), false, Some(&skin));
-                let hands = out.model(&key("hands"), &sk, &pick(&|r: &str| r == "body:left_hand" || r == "body:right_hand"), false, Some(&skin));
+                let body = by_and_by(out, &skel, &key("body"), &sk, &pick(&|r: &str| r == "body:upper_body"), false, &skin);
+                let hands = by_and_by(out, &skel, &key("hands"), &sk, &pick(&|r: &str| r == "body:left_hand" || r == "body:right_hand"), false, &skin);
                 // The full FaceGen basis of this face (`<npc>.fgm`) and of its eyes
                 // (`<npc>e.fgm`: every eye colour is the same mesh), for the Vita's own morph;
                 // the head's texture before FaceGen and its `.egt` (`facetex`), for its skin.
                 let total = a.shape_facegen(true).unwrap_or_default();
                 if std::env::var("NVV_NO_MODES").is_err() {
-                    if let Some(base_pos) = positions(out, &face_model) {
-                        if let Some(file) = mode_deltas(out, &sk, &face_parts, false, &skin, &total, &base_pos) {
-                            write_modes(out, &format!("{:08X}.fgm", p.npc.0), &file);
-                            modes_n += 1;
-                        }
-                    }
+                    all.push(Change { file: format!("{:08X}.fgm", p.npc.0), parts: face_parts.clone(), skin: skin.clone(), hat: false, looks: Looks::Modes(total.clone()) });
                     if let Some(e) = race.eyes[sex].first() {
                         let l2 = Look { eyes: Some(e.id), ..look.clone() };
                         if let Ok(a2) = resolver.resolve_as(PLAYER, PLAYER_REF, Some(&[]), Some(&l2)) {
                             let parts: Vec<PartSpec> = a2.parts.iter().filter(|q| q.role.contains("eye")).map(|q| spec(actors, female, q, &skin, &None, None)).collect();
-                            if let Some(m) = out.model(&key(&format!("eyes{:08X}", e.id.0)), &sk, &parts, false, Some(&skin)) {
-                                if let Some(base_pos) = positions(out, &m) {
-                                    if let Some(file) = mode_deltas(out, &sk, &parts, false, &skin, &total, &base_pos) {
-                                        write_modes(out, &format!("{:08X}e.fgm", p.npc.0), &file);
-                                    }
-                                }
-                            }
+                            all.push(Change { file: format!("{:08X}e.fgm", p.npc.0), parts, skin: skin.clone(), hat: false, looks: Looks::Modes(total) });
                         }
                     }
                 }
@@ -241,7 +276,7 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
                     let l2 = Look { eyes: Some(e.id), ..look.clone() };
                     let Ok(a2) = resolver.resolve_as(PLAYER, PLAYER_REF, Some(&[]), Some(&l2)) else { continue };
                     let parts: Vec<PartSpec> = a2.parts.iter().filter(|q| q.role.contains("eye")).map(|q| spec(actors, female, q, &skin, &None, None)).collect();
-                    if let Some(m) = out.model(&key(&format!("eyes{:08X}", e.id.0)), &sk, &parts, false, Some(&skin)) {
+                    if let Some(m) = by_and_by(out, &skel, &key(&format!("eyes{:08X}", e.id.0)), &sk, &parts, false, &skin) {
                         text += &format!("eyes {:08X} {:08X} {m} {}\n", p.npc.0, e.id.0, e.name.replace(' ', "_"));
                         eyes_n += 1;
                     }
@@ -254,34 +289,25 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
                 // units, kept in `actors/creator_face/<npc>.nvd`: u16 sliders, u32 vertices, then
                 // per slider the vertices' x, y, z as i16.
                 if !chosen[sex].is_empty() {
-                    if let Some(base_pos) = positions(out, &face_model) {
-                        let mut file: Vec<u8> = Vec::new();
-                        file.extend((chosen[sex].len() as u16).to_le_bytes());
-                        file.extend(((base_pos.len() / 3) as u32).to_le_bytes());
-                        let looks: Option<Vec<(Vec<PartSpec>, Skin)>> = chosen[sex]
-                            .iter()
-                            .map(|sl| {
-                                let mut fg = p.facegen.clone();
-                                let v0 = sl.value(&fg, None);
-                                sl.set(&mut fg, None, v0 + 1.0);
-                                let look_j = Look { facegen: fg, ..look.clone() };
-                                let aj = resolver.resolve_as(PLAYER, PLAYER_REF, Some(&[]), Some(&look_j)).ok()?;
-                                let mut skin_j = crate::skin_of(out, &aj);
-                                skin_j.shape = aj.shape_facegen(true);
-                                if face.is_some() {
-                                    skin_j.head_mul = None;
-                                }
-                                let parts_j: Vec<PartSpec> = aj.parts.iter().filter(|q| (q.role.starts_with("head:") && !q.role.contains("eye")) || q.role == "head_part").map(|q| spec(actors, female, q, &skin_j, &face, aj.hair_color)).collect();
-                                Some((parts_j, skin_j))
-                            })
-                            .collect();
-                        let ok = looks.is_some_and(|l| out.positions_of(&sk, false, &l).into_iter().all(|pos| pos.and_then(|pos| deltas(&mut file, &pos, &base_pos)).is_some()));
-                        if ok {
-                            let dir = out.dir.join(nvv_cooked::actors::ACTOR_DIR).join("creator_face");
-                            std::fs::create_dir_all(&dir).expect("creator_face dir");
-                            std::fs::write(dir.join(format!("{:08X}.nvd", p.npc.0)), &file).expect("face deltas");
-                            sliders_n += 1;
-                        }
+                    let looks: Option<Vec<(Vec<PartSpec>, Skin)>> = chosen[sex]
+                        .iter()
+                        .map(|sl| {
+                            let mut fg = p.facegen.clone();
+                            let v0 = sl.value(&fg, None);
+                            sl.set(&mut fg, None, v0 + 1.0);
+                            let look_j = Look { facegen: fg, ..look.clone() };
+                            let aj = resolver.resolve_as(PLAYER, PLAYER_REF, Some(&[]), Some(&look_j)).ok()?;
+                            let mut skin_j = crate::skin_of(out, &aj);
+                            skin_j.shape = aj.shape_facegen(true);
+                            if face.is_some() {
+                                skin_j.head_mul = None;
+                            }
+                            let parts_j: Vec<PartSpec> = aj.parts.iter().filter(|q| (q.role.starts_with("head:") && !q.role.contains("eye")) || q.role == "head_part").map(|q| spec(actors, female, q, &skin_j, &face, aj.hair_color)).collect();
+                            Some((parts_j, skin_j))
+                        })
+                        .collect();
+                    if let Some(looks) = looks {
+                        all.push(Change { file: format!("{:08X}.nvd", p.npc.0), parts: face_parts.clone(), skin: skin.clone(), hat: false, looks: Looks::These(looks) });
                     }
                 }
                 let opt = |m: &Option<String>| m.clone().unwrap_or_else(|| "-".into());
@@ -320,23 +346,17 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
                     continue;
                 }
                 let k = format!("creator-hair|{:08X}|{sex}|{skel}", h.id.0);
-                let m = out.model(&k, &sk, &parts, false, None);
-                let hat = out.model(&format!("{k}|hat"), &sk, &parts, true, None);
+                // (With a skin, though it colours nothing: a model without one is a creature's, and its
+                // rigid parts hang from the bone the other way. From 2026-12-21 to 26 the hair stood in
+                // the neck, turned to the side.)
+                let person = Skin::default();
+                let m = out.model(&k, &sk, &parts, false, Some(&person));
+                let hat = out.model(&format!("{k}|hat"), &sk, &parts, true, Some(&person));
                 if let Some(m) = m {
                     // Fitted to the face as it changes: the hair's own FaceGen basis.
                     if std::env::var("NVV_NO_MODES").is_err() {
-                        if let Some(base_pos) = positions(out, &m) {
-                            if let Some(file) = mode_deltas(out, &sk, &parts, false, &Skin::default(), &Default::default(), &base_pos) {
-                                write_modes(out, &format!("{m}.fgm"), &file);
-                            }
-                        }
-                        if let Some(hm) = hat.as_ref() {
-                            if let Some(base_pos) = positions(out, hm) {
-                                if let Some(file) = mode_deltas(out, &sk, &parts, true, &Skin::default(), &Default::default(), &base_pos) {
-                                    write_modes(out, &format!("{hm}.fgm"), &file);
-                                }
-                            }
-                        }
+                        all.push(plain(&m, &parts, false));
+                        all.extend(hat.as_ref().map(|hm| plain(hm, &parts, true)));
                     }
                     text += &format!("hair {:08X} {sex} {:08X} {m} {} {}\n", race.id.0, h.id.0, hat.unwrap_or_else(|| "-".into()), h.name.replace(' ', "_"));
                     hairs_n += 1;
@@ -354,13 +374,9 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
         if parts.is_empty() {
             continue;
         }
-        if let Some(m) = out.model(&format!("creator-beard|{:08X}|{skel}", b.id.0), &sk, &parts, false, None) {
+        if let Some(m) = out.model(&format!("creator-beard|{:08X}|{skel}", b.id.0), &sk, &parts, false, Some(&Skin::default())) {
             if std::env::var("NVV_NO_MODES").is_err() {
-                if let Some(base_pos) = positions(out, &m) {
-                    if let Some(file) = mode_deltas(out, &sk, &parts, false, &Skin::default(), &Default::default(), &base_pos) {
-                        write_modes(out, &format!("{m}.fgm"), &file);
-                    }
-                }
+                all.push(plain(&m, &parts, false));
             }
             text += &format!("beard {:08X} {m} {}\n", b.id.0, b.name.replace(' ', "_"));
             beards_n += 1;
@@ -403,12 +419,31 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
                 flags.push('x');
             }
             let k = format!("outfit-armour|{a:08X}|{female}|{skel}");
-            let layer = out.model(&k, &sk, &parts, ap.hat, Some(&skin));
+            let layer = by_and_by(out, &skel, &k, &sk, &parts, ap.hat, &skin);
             text += &format!("armour {a:08X} {} {} {}\n", female as u8, layer.unwrap_or_else(|| "-".into()), if flags.is_empty() { "-".to_string() } else { flags });
             armour_n += 1;
         }
     }
+    let made = changes(out, &sk, &all);
+    // (Faces: the eyes' files end in `e`, the hairs' are named by their models.)
+    let count = |is: &dyn Fn(&str) -> bool| all.iter().zip(&made).filter(|(c, made)| **made && is(&c.file)).count();
+    let modes_n = count(&|f| f.len() == 12 && f.ends_with(".fgm"));
+    let sliders_n = count(&|f| f.ends_with(".nvd"));
+    let empty = out.bake_queue();
+    if !empty.is_empty() {
+        text = settle(&text, &empty);
+    }
     std::fs::create_dir_all(out.dir.join(nvv_cooked::actors::ACTOR_DIR)).expect("actors dir");
     std::fs::write(out.dir.join(nvv_cooked::actors::ACTOR_DIR).join("creator.txt"), &text).expect("creator.txt");
     format!("creator: {modes_n} faces with the full FaceGen basis, {} texture bases, {sliders_n} faces with sliders,", egts.len()) + &format!(" {} races, {presets} starting faces, {eyes_n} eye layers, {hairs_n} hair styles, {beards_n} beards, {armour_n} armour layers", cat.races.len())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn empty_models_leave_the_menu() {
+        let empty = ["e.nvm".to_string(), "b.nvm".to_string()].into();
+        let text = "eyes 1 2 e.nvm Blue\neyes 1 3 a.nvm Green\npreset 1 0 0 7 f.nvm b.nvm h.nvm x  y\narmour 5 0 b.nvm t\n";
+        assert_eq!(super::settle(text, &empty), "eyes 1 3 a.nvm Green\npreset 1 0 0 7 f.nvm - h.nvm x  y\narmour 5 0 - t\n");
+    }
 }

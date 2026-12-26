@@ -209,6 +209,16 @@ impl Pack {
         self.find(key)
     }
 
+    /// Whether the file is the mods' own ([`crate::files`]).
+    pub fn of_mods(&self, name: &str) -> bool {
+        self.entry(name).is_some_and(|e| e.part >= crate::files::LAYER_PARTS)
+    }
+
+    /// The bytes of all the files the mods bring, as they lie in the parts.
+    pub fn mods_bytes(&self) -> usize {
+        self.entries.iter().filter(|e| e.part >= crate::files::LAYER_PARTS).map(|e| e.len as usize).sum()
+    }
+
     /// The entry of a key.
     pub fn find(&self, key: u64) -> Option<Entry> {
         self.entries.binary_search_by_key(&key, |e| e.key).ok().map(|i| self.entries[i])

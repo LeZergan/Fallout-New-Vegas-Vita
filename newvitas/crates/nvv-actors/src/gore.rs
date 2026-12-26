@@ -143,7 +143,7 @@ fn cook_pieces(out: &mut Out, path: &str) -> Result<Vec<(String, [f32; 3], [f32;
         b.indices = p.indices.iter().map(|&i| i as u16).collect();
         file.batches.push(b);
         let name = format!("{}.nvm", crate::short_hash(&format!("gore|{full}|{k}")));
-        out.write("models", &name, &file.to_packed());
+        out.write_packed("models", &name, file);
         done.push((name, centre, half));
     }
     if done.is_empty() {

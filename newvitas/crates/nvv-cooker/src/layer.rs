@@ -145,6 +145,15 @@ fn pack_of(f: &str) -> Option<&str> {
 /// Files read as one: a layer has both or neither.
 const PAIRS: [[&str; 2]; 2] = [["nav/nvf.idx", "nvf.bin"], ["voice/voices.idx", "voices.times"]];
 
+/// How a folder stands: its files, how long they are and when they were written.
+pub type Standing = Vec<(String, u64, Option<std::time::SystemTime>)>;
+
+/// How `dir` stands. A cook of mods looks at the plain game's before and after: nothing there may change.
+pub fn standing(dir: &Path) -> Standing {
+    let of = |f: String| std::fs::metadata(dir.join(&f)).map_or((f.clone(), 0, None), |m| (f, m.len(), m.modified().ok()));
+    files(dir).into_iter().map(of).collect()
+}
+
 /// What of `work` goes into the layer: files the plain cook lacks or has otherwise; packs whole (the packer left
 /// out what is the same), unless nothing is in them.
 pub fn differing(work: &Path, base: &Path) -> Vec<String> {
@@ -175,7 +184,7 @@ pub fn differing(work: &Path, base: &Path) -> Vec<String> {
 /// Makes `to` the layer: `keep` moved there from `work`, what else it held gone, `layer.txt` last. A file that is
 /// there already as it should be is left alone, so that a copy to the card passes it over. Its single files go
 /// into its pack. Its size in bytes.
-pub fn write(work: &Path, to: &Path, keep: &[String], base_id: &str, texts: &[(&str, String)]) -> io::Result<u64> {
+pub fn write(work: &Path, to: &Path, keep: &[String], base_id: &str, texts: &[(&str, String)], about: &str) -> io::Result<u64> {
     let _ = std::fs::remove_file(to.join("layer.txt"));
     let wanted: HashSet<String> = keep.iter().map(String::as_str).chain(texts.iter().map(|t| t.0)).map(str::to_lowercase).collect();
     for f in files(to).iter().filter(|f| !f.starts_with("data/") && !wanted.contains(&f.to_lowercase())) {
@@ -186,8 +195,12 @@ pub fn write(work: &Path, to: &Path, keep: &[String], base_id: &str, texts: &[(&
         let (from, at) = (work.join(f), to.join(f));
         let len = std::fs::metadata(&from)?.len();
         size += len;
-        id = hash(&len.to_le_bytes(), hash(f.as_bytes(), id));
-        if f.ends_with(".idx") || f.ends_with(".txt") {
+        // (The larger textures come and go with the player's choice: the layer is the same one.)
+        let named = !f.starts_with("textures/fine.");
+        if named {
+            id = hash(&len.to_le_bytes(), hash(f.as_bytes(), id));
+        }
+        if named && (f.ends_with(".idx") || f.ends_with(".txt")) {
             id = hash(&std::fs::read(&from)?, id);
         }
         if !same(&from, &at) {
@@ -203,10 +216,34 @@ pub fn write(work: &Path, to: &Path, keep: &[String], base_id: &str, texts: &[(&
         }
         id = hash(t.as_bytes(), id);
     }
+    id = hash(about.as_bytes(), id);
     datapack::write_anew(to)?;
     empty_folders(to);
-    std::fs::write(to.join("layer.txt"), format!("NVL1\nbase {base_id}\nid {id:016x}\n"))?;
+    std::fs::write(to.join("layer.txt"), format!("NVL1\nbase {base_id}\nid {id:016x}\n{about}size {size}\n"))?;
     Ok(size)
+}
+
+/// How many MiB of textures the layer has, larger ones aside, when that is far over what the game keeps for the
+/// mods' at a time (24 MiB under GameOS, 10 without: nvv_game::detail): the player is told.
+pub fn too_large(to: &Path) -> Option<u64> {
+    let own = std::fs::read_dir(to.join("textures")).into_iter().flatten().flatten().filter(|e| !e.file_name().to_string_lossy().starts_with("fine."));
+    let mib = own.filter_map(|e| Some(e.metadata().ok()?.len())).sum::<u64>() >> 20;
+    (mib > 150).then_some(mib)
+}
+
+/// The larger textures of the layer `to`: in it when `wanted`, else kept in `aside`.
+pub fn finer_kept(to: &Path, aside: &Path, wanted: bool) -> io::Result<()> {
+    let of = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let (from, dest) = if wanted { (of(aside), to.join("textures")) } else { (finer_files(to), aside.to_path_buf()) };
+    if from.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dest)?;
+    for f in &from {
+        std::fs::rename(f, dest.join(f.file_name().unwrap_or_default()))?;
+    }
+    empty_folders(to);
+    Ok(())
 }
 
 fn empty_folders(dir: &Path) {
@@ -220,6 +257,25 @@ fn empty_folders(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layers_larger_textures_come_and_go() {
+        let d = std::env::temp_dir().join(format!("nvv-layer-finer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (to, aside) = (d.join("cooked"), d.join("_work/finer"));
+        std::fs::create_dir_all(to.join("textures")).unwrap();
+        for f in ["fine.idx", "fine.000", "textures.idx"] {
+            std::fs::write(to.join("textures").join(f), f).unwrap();
+        }
+        finer_kept(&to, &aside, true).unwrap();
+        assert_eq!(finer_files(&to).len(), 2);
+        finer_kept(&to, &aside, false).unwrap();
+        finer_kept(&to, &aside, false).unwrap();
+        assert_eq!(files(&to), ["textures/textures.idx"]);
+        finer_kept(&to, &aside, true).unwrap();
+        assert_eq!(files(&to), ["textures/fine.000", "textures/fine.idx", "textures/textures.idx"]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
 
     #[test]
     fn a_layer_holds_what_differs_and_is_written_again_in_place() {
@@ -250,10 +306,11 @@ mod tests {
         let keep = differing(&work, &base);
         assert_eq!(keep, ["actors/b.txt", "nav/nvf.bin", "nav/nvf.idx", "textures/textures.000", "textures/textures.idx"]);
         put("layer/old/gone.txt", "");
-        write(&work, &to, &keep, &id, &[("profile.txt", "name Mods\n".into())]).unwrap();
-        assert_eq!(files(&to), ["data/data.000", "data/data.idx", "layer.txt", "profile.txt", "textures/textures.000", "textures/textures.idx"]);
+        write(&work, &to, &keep, &id, &[("plugins.txt", "A.esm\n".into())], "name Mods\nmod A\n").unwrap();
+        assert_eq!(files(&to), ["data/data.000", "data/data.idx", "layer.txt", "plugins.txt", "textures/textures.000", "textures/textures.idx"]);
+        assert!(std::fs::read_to_string(to.join("layer.txt")).unwrap().ends_with("\nname Mods\nmod A\nsize 13\n"));
         let whole = Whole::of(&to);
-        assert_eq!(whole.files(), ["actors/b.txt", "layer.txt", "nav/nvf.bin", "nav/nvf.idx", "profile.txt", "textures/textures.000", "textures/textures.idx"]);
+        assert_eq!(whole.files(), ["actors/b.txt", "layer.txt", "nav/nvf.bin", "nav/nvf.idx", "plugins.txt", "textures/textures.000", "textures/textures.idx"]);
         assert_eq!((whole.read("actors/b.txt").unwrap(), whole.read("nav/nvf.bin").unwrap()), (b"TWO".to_vec(), b"2".to_vec()));
         // The plain cook in its pack is the same cook, and the same differs from it.
         datapack::write(&base, &base, true).unwrap().unwrap();
@@ -265,11 +322,57 @@ mod tests {
         assert_eq!(seed(&base, &d.join("seeded")).unwrap(), 2);
         assert_eq!(std::fs::read_to_string(d.join("seeded/actors/b.txt")).unwrap(), "two");
         // Another set of mods: nothing of the last one stays.
-        write(&work, &to, &["a.txt".into()], &id, &[]).unwrap();
+        write(&work, &to, &["a.txt".into()], &id, &[], "").unwrap();
         assert_eq!(Whole::of(&to).files(), ["a.txt", "layer.txt"]);
         assert!(std::fs::read_to_string(to.join("layer.txt")).unwrap().starts_with(&format!("NVL1\nbase {id}\n")) && !to.join("old").exists());
         put("base/a.txt", "another");
         assert_ne!(cook_id(&base).unwrap(), id);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Two mods in both orders, one taken away, one changed, over single files and over a pack: the game's cook
+    /// stays the same to the byte and the minute.
+    #[test]
+    fn making_layers_never_touches_the_plain_cook() {
+        let d = std::env::temp_dir().join(format!("nvv-layer-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let put = |f: &str, t: &str| {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), t).unwrap();
+        };
+        for (f, t) in [("a.txt", "one"), ("actors/b.txt", "two"), ("c.jsonl", "{}"), ("textures/textures.idx", "i"), ("textures/textures.000", "picture"), ("cook-id.txt", "id")] {
+            put(&format!("base/{f}"), t);
+        }
+        let base = d.join("base");
+        let bytes = || files(&base).into_iter().map(|f| (std::fs::read(base.join(&f)).unwrap(), f)).collect::<Vec<_>>();
+        for packed in [false, true] {
+            if packed {
+                datapack::write(&base, &base, true).unwrap().unwrap();
+            }
+            let (was, stood) = (bytes(), standing(&base));
+            let id = cook_id(&base).unwrap();
+            let mut layers = Vec::new();
+            for (n, mods) in [["red", "blue"].as_slice(), &["blue", "red"], &["red"], &["red", "green"]].into_iter().enumerate() {
+                let work = d.join(format!("work-{packed}-{n}"));
+                seed(&base, &work).unwrap();
+                for m in mods {
+                    std::fs::write(work.join("a.txt"), m).unwrap();
+                    std::fs::write(work.join(format!("{m}.txt")), m).unwrap();
+                }
+                let to = d.join("mods/Set");
+                let keep = differing(&work, &base);
+                write(&work, &to, &keep, &id, &[], "").unwrap();
+                let whole = Whole::of(&to);
+                assert_eq!(whole.read("a.txt").unwrap(), mods.last().unwrap().as_bytes(), "the later mod wins");
+                assert_eq!(whole.files().len(), mods.len() + 2, "{:?}: only what differs, nothing of the last set", whole.files());
+                layers.push(keep);
+            }
+            assert_eq!(layers[0], layers[1]);
+            assert!(bytes() == was && standing(&base) == stood);
+            assert_eq!(cook_id(&base).unwrap(), id);
+        }
+        put("base/a.txt", "three");
+        assert!(standing(&base).iter().any(|f| f.0 == "a.txt" && f.1 == 5), "a change is seen");
         std::fs::remove_dir_all(d).unwrap();
     }
 }

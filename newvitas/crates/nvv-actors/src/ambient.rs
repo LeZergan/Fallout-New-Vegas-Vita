@@ -62,7 +62,8 @@ fn sound_data(lo: &LoadOrder, s: u32) -> Option<(u32, u8, f32, f32)> {
 pub fn cook(lo: &LoadOrder, schema: &Schema, ix: &WorldIndex, interiors: &HashSet<u32>, worlds: &[u32], resolver: &fnv_actor::Resolver, out: &mut Out) -> String {
     let audio = fnv_world::audio::AudioForms::build(lo, schema);
     // The cooked places' cells.
-    let cells: Vec<u32> = ix.cells.values().filter(|c| c.world.is_some_and(|w| worlds.contains(&w)) || (c.world.is_none() && interiors.contains(&c.form_id))).map(|c| c.form_id).collect();
+    let mut cells: Vec<u32> = ix.cells.values().filter(|c| c.world.is_some_and(|w| worlds.contains(&w)) || (c.world.is_none() && interiors.contains(&c.form_id))).map(|c| c.form_id).collect();
+    cells.sort_unstable();
     let (_, markers) = fnv_world::audio::markers(lo, schema, ix, cells.iter().copied());
     let mut data: HashMap<u32, Option<(u32, u8, f32, f32)>> = HashMap::new();
     let mut named: BTreeSet<u32> = BTreeSet::new();
@@ -185,7 +186,8 @@ pub fn cook(lo: &LoadOrder, schema: &Schema, ix: &WorldIndex, interiors: &HashSe
         }
     }
     if !regions.is_empty() {
-        for (&id, _) in lo.index.iter().filter(|(&id, _)| lo.winner(id).is_some_and(|(_, w)| &w.header.sig == b"WTHR")) {
+        let weathers: BTreeSet<u32> = lo.index.keys().copied().filter(|&id| lo.winner(id).is_some_and(|(_, w)| &w.header.sig == b"WTHR")).collect();
+        for id in weathers {
             if let Some(w) = fnv_world::sky::weather(lo, schema, id) {
                 lines.push_str(&format!("wclass {id:08X} {}\n", w.classification));
             }

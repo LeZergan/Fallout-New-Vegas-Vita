@@ -545,6 +545,8 @@ pub struct World {
     settled: Option<Box<crate::rulesaside::Settle>>,
     /// Milliseconds from the uploads' end to the frame's end, of late, and when they ended.
     after_uploads: f32,
+    /// The larger textures, read after everything else.
+    sharper: nvv_render::sharper::Sharper,
     uploads_end_us: u64,
     frame_from_us: u64,
     /// Fighters' flee checks (`gamecombat::FleeChecks`).
@@ -1487,6 +1489,14 @@ impl World {
         self.sound.fit();
     }
 
+    /// The textures' memory, and whose it is.
+    pub fn texture_report(&self) -> String {
+        let t = &self.renderer.textures;
+        let (mib, mods, sharp) = (|b: usize| b as f32 / MIB as f32, t.mods(), t.sharp());
+        let theirs = if t.of_mods.is_some() { format!("; mods {} textures, {:.1} of their {:.0} MiB", mods.0, mib(mods.1), mib(t.mods_share)) } else { String::new() };
+        format!("textures {:.1} of {:.0} MiB; larger ones {} (+{:.1} MiB){theirs}", mib(t.bytes), mib(t.budget_bytes), sharp.0, mib(sharp.1))
+    }
+
     /// The decoded sound effects held, for the memory line (`main`).
     pub fn sound_cache_report(&self) -> String {
         self.sound.cache_report()
@@ -1722,8 +1732,16 @@ fn load_live(r: &mut Renderer) -> Option<Scene> {
 /// large they are read.
 fn apply_quality(r: &mut Renderer, choice: nvv_game::detail::Choice) -> nvv_game::detail::Detail {
     let on = crate::gameos::on();
-    let d = nvv_game::detail::detail(choice, on);
-    r.textures.budget_bytes = d.textures;
+    let mut d = nvv_game::detail::detail(choice, on);
+    if config::active_profile().is_some() {
+        // (As they lie in the pack: on the GPU they are about half as large again.)
+        if let Some(pack) = nvv_cooked::texpak::pack(Path::new(config::cooked_dir())) {
+            d = d.with_mods(pack.mods_bytes() / 2 * 3, on);
+            r.textures.of_mods = Some(Box::new(move |name| pack.of_mods(name)));
+        }
+        crate::info!("Mods: {} MiB of the textures' memory is theirs", d.mods >> 20);
+    }
+    (r.textures.budget_bytes, r.textures.mods_share) = (d.textures, d.mods);
     nvv_cooked::fine::want(d.people, d.world);
     crate::info!("Quality: {choice:?}{}: people's textures up to x{}, the world's x{}, {} MiB for textures", if on { " under GameOS" } else { "" }, 1 << d.people, 1 << d.world, d.textures >> 20);
     d
@@ -2235,6 +2253,7 @@ pub fn load() -> Option<World> {
         settle_due: None,
         settled: None,
         after_uploads: 12.0,
+        sharper: nvv_render::sharper::Sharper::new(Path::new(config::cooked_dir())),
         uploads_end_us: 0,
         frame_from_us: 0,
         flee_checks: Default::default(),
@@ -4670,6 +4689,7 @@ impl World {
         self.make_room();
         if self.inside.is_some() {
             self.trim(false, real_dt);
+            self.sharpen();
         }
         self.doors_ahead(real_dt);
         if self.inside.is_some() && step_ahead {
@@ -4842,6 +4862,7 @@ impl World {
             self.uploads_end_us = crate::now_us();
         }
         self.trim(cells_freed, real_dt);
+        self.sharpen();
         self.note("stream", t_stream);
         let t_shadow = crate::now_us();
         self.cast_shadows(&viewproj, cam, &light, None, dt);
@@ -9398,7 +9419,11 @@ impl World {
             };
             crate::info!("Barter: {name} ({from} {container:08X}, discount {discount})");
             self.sound.player("menu_ok", 1, 0.6);
-            self.barter = Some(crate::gamebarter::BarterSession::new(merchant, name, container, discount));
+            let s = self.game.barter_begin(merchant, container, discount);
+            if s.also.held.len() + s.also.lying.len() > 0 {
+                crate::info!("Barter: {name} sells from {} more of its own, and {} things that lie about", s.also.held.len(), s.also.lying.len());
+            }
+            self.barter = Some(s);
             return pressed;
         }
         let Some(mut s) = self.barter.take() else { return pressed };
@@ -12952,6 +12977,38 @@ impl World {
         }
     }
 
+    /// One of the mod in slot `slot` of `weapon` given and put on, as from the Pip-Boy (devscript `fit`).
+    #[cfg(feature = "devscript")]
+    pub fn dev_fit(&mut self, weapon: u32, slot: u8) {
+        let item = crate::gamecombat::data().and_then(|c| c.forms.weapons.get(&fnv_sim::FormId(weapon))).and_then(|w| w.mods.iter().find(|m| m.slot == slot)?.item);
+        let Some(item) = item else {
+            crate::warn!("Script: fit: {weapon:08X} takes nothing in slot {slot}");
+            return;
+        };
+        self.dev_give(item.0);
+        let said = self.game.mod_toggle(weapon, item.0);
+        if self.gun.def.id == weapon {
+            self.apply_weapon_mods();
+        }
+        self.refresh_carried();
+        let g = &self.gun;
+        crate::info!("Script: fit {weapon:08X} {slot}: {said:?}; mods on {:03b}, held {} model {:?} view {:?} magazine {}", self.game.weapon_mods_on(weapon), g.def.name, g.def.model, g.def.fp_model, g.def.clip);
+    }
+
+    /// What `merchant` deals in, in the log (devscript `wares`).
+    #[cfg(feature = "devscript")]
+    pub fn dev_wares(&mut self, merchant: u32) {
+        let Some(container) = self.game.merchant_container(merchant).or_else(|| self.vendors.get(&merchant).copied()) else {
+            crate::warn!("Script: wares: {merchant:08X} has no goods");
+            return;
+        };
+        let s = self.game.barter_begin(merchant, container, 0);
+        crate::info!("Script: goods of {merchant:08X}: {:?}, lying {:?}", s.also.held, s.also.lying);
+        let v = self.game.barter_view(&s);
+        let own = v.merchant.iter().filter(|w| w.id >> 24 >= 2).count();
+        crate::info!("Script: wares of {merchant:08X} ({container:08X}): {} kinds, {own} of mods: {:?}", v.merchant.len(), v.merchant.iter().map(|w| format!("{} x{} {}", w.name, w.count, w.price)).collect::<Vec<_>>());
+    }
+
     #[cfg(feature = "devscript")]
     pub fn dev_give(&mut self, item: u32) {
         if let crate::gamelayer::GameLayer::Running(g, ..) = &mut self.game {
@@ -13828,7 +13885,7 @@ impl World {
             if self.menu_status.is_none() && config::refused_profile().is_some_and(|r| r.0 == p.folder) {
                 self.menu_status = Some(format!("{} did not start: see MODS", p.name));
             }
-            menu.profiles.push(nvv_game::mainmenu::ModProfile { name: Some(p.name), folder: p.folder, mods: p.mods, why_not: p.why_not.map(str::to_string) });
+            menu.profiles.push(nvv_game::mainmenu::ModProfile { name: Some(p.name.clone()), folder: p.folder.clone(), mods: p.mods.clone(), size: p.size, why_not: p.why_not.map(str::to_string) });
         }
         // The original game's saves put on the card to import, newest first.
         let mut fos: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(config::IMPORT_DIR)
@@ -22665,6 +22722,56 @@ impl World {
         }
     }
 
+    /// The larger textures of what is near, once nothing else is on its way and the frame has time over
+    /// (`nvv_render::sharper`).
+    fn sharpen(&mut self) {
+        /// How near people and things are whose larger textures show at all: beyond, the GPU takes a level
+        /// the plain ones have.
+        const PEOPLE_NEAR: f32 = 900.0;
+        const THINGS_NEAR: f32 = 700.0;
+        /// What a piece of one takes of a frame, at the most.
+        const PIECE_MS: f32 = 1.5;
+        let here = self.here();
+        let place = match (&self.inside, &self.scene) {
+            (Some((_, w, _, shown)), _) => *shown && w.stats.queued == 0,
+            (None, Loaded::Streamed(w, lod)) => w.stats.queued == 0 && lod.as_ref().is_none_or(|l| l.stats.queued == 0),
+            _ => true,
+        };
+        let people = self.actors.as_ref().is_none_or(|a| a.borrow().all_in(here));
+        let spent = crate::now_us().saturating_sub(self.frame_from_us) as f32 / 1000.0;
+        let quiet = place && people && self.travel_loading.is_none() && !self.loading_was && self.pending_equip.is_none() && spent + self.after_uploads + PIECE_MS + 3.0 < config::FRAME_BUDGET_MS;
+        let on = crate::gameos::on();
+        // (One texture lies whole in the one or the other.)
+        let (vram, ram) = (crate::mem::vram_free_seen(), crate::mem::gl_ram_free_seen());
+        let now = nvv_render::sharper::Now { quiet, free: if on && vram > 0 { vram.max(ram) } else { vram }, seconds: self.seconds };
+        let (actors, hands, body, inside, scene, eye) = (&self.actors, &mut self.hands, &mut self.player_body, &self.inside, &self.scene, self.eye);
+        let near = |out: &mut Vec<usize>| {
+            let mut all = Vec::new();
+            if let Some(h) = hands {
+                h.textures(&mut all);
+            }
+            if let Some(b) = body {
+                b.textures(&mut all);
+            }
+            if let Some(a) = actors {
+                a.borrow_mut().textures_near(Some((here, eye)), PEOPLE_NEAR, &mut all);
+            }
+            match (inside, scene) {
+                (Some((_, w, _, _)), _) | (None, Loaded::Streamed(w, _)) => w.textures_near(eye, THINGS_NEAR, &mut all),
+                _ => {}
+            }
+            all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut seen = std::collections::HashSet::new();
+            out.extend(all.into_iter().map(|t| t.1).filter(|t| seen.insert(*t)));
+        };
+        let t = crate::now_us();
+        self.sharper.frame(&mut self.renderer, now, near, |job| crate::jobs::spawn(job));
+        self.part("str.sharper", t);
+        if self.inside.is_some() {
+            self.uploads_end_us = crate::now_us();
+        }
+    }
+
     /// Gives back what nobody needs now, a step a frame: soon after cells went, else every 15 s.
     /// Indoors too: a casino's crowd filled the video memory and nothing was given back until
     /// the player was out again (the user's Vita, 2026-12-25).
@@ -22686,10 +22793,6 @@ impl World {
             let t_prune = crate::now_us();
             let budget = self.renderer.textures.budget_bytes;
             self.trim_pruned = self.renderer.textures.prune(&self.renderer.gl, budget);
-            // (0: not known yet.)
-            let spare = crate::mem::gl_ram_free_seen();
-            let room = self.renderer.textures.bytes < budget - budget / 8 && (spare == 0 || spare > 8 * MIB as usize);
-            nvv_cooked::fine::room(room);
             self.part("str.prune", t_prune);
         } else if self.trim_step == 3 {
             self.trim_step = 0;

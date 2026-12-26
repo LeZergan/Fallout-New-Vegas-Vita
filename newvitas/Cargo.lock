@@ -1755,6 +1755,7 @@ dependencies = [
  "fnv-nav",
  "fnv-vfs",
  "fnv-world",
+ "nvv-cook",
  "nvv-cooked",
 ]
 

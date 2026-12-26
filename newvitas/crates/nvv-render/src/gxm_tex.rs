@@ -89,6 +89,65 @@ pub fn install(_chain: &[u8], _format: u32, _w: u32, _h: u32, _levels: u32) -> b
     false // desktop GL takes the levels one by one
 }
 
+/// A chain on its way to the GPU in pieces, for one too long to copy in a frame that is played.
+pub struct Pour {
+    #[cfg(target_os = "vita")]
+    at: *mut u8,
+    len: usize,
+    done: usize,
+}
+
+impl Pour {
+    /// Room for `len` bytes; None when there is none (or off the Vita).
+    #[cfg(target_os = "vita")]
+    pub fn begin(len: usize) -> Option<Pour> {
+        let at = unsafe { ffi::vglForceAllocAligned(256, len as u32, 1) }.cast::<u8>();
+        (!at.is_null()).then_some(Pour { at, len, done: 0 })
+    }
+
+    #[cfg(not(target_os = "vita"))]
+    pub fn begin(_len: usize) -> Option<Pour> {
+        None
+    }
+
+    /// Copies up to `n` more bytes of `chain`; whether all are there.
+    pub fn piece(&mut self, chain: &[u8], n: usize) -> bool {
+        let n = n.min(self.len - self.done).min(chain.len().saturating_sub(self.done));
+        // SAFETY: `at` holds `len` bytes nobody else has, and `done + n` is in both.
+        #[cfg(target_os = "vita")]
+        unsafe {
+            core::ptr::copy_nonoverlapping(chain.as_ptr().add(self.done), self.at.add(self.done), n);
+        }
+        self.done += n;
+        self.done == self.len || n == 0
+    }
+
+    /// Into the texture bound to GL_TEXTURE_2D, as [`install`]; false when it is not whole.
+    #[cfg(target_os = "vita")]
+    pub fn install(self, format: u32, w: u32, h: u32, levels: u32) -> bool {
+        if self.done < self.len {
+            return false;
+        }
+        let at = core::mem::ManuallyDrop::new(self).at;
+        // SAFETY: vitaGL has the block from here on.
+        unsafe { ffi::vglSetupTexture(GL_TEXTURE_2D, at.cast(), format, GXM_TEXTURE_SWIZZLED, w as i32, h as i32, levels as i32) };
+        true
+    }
+
+    #[cfg(not(target_os = "vita"))]
+    pub fn install(self, _format: u32, _w: u32, _h: u32, _levels: u32) -> bool {
+        false
+    }
+}
+
+#[cfg(target_os = "vita")]
+impl Drop for Pour {
+    fn drop(&mut self) {
+        // SAFETY: from `begin`, never given to vitaGL.
+        unsafe { ffi::vglFree(self.at.cast()) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

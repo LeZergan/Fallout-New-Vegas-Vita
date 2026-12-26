@@ -1269,6 +1269,16 @@ impl CookedWorld {
         })
     }
 
+    /// The textures of what stands within `reach` of `eye`, each with how far its nearest side is, into `out`.
+    pub fn textures_near(&self, eye: Vec3, reach: f32, out: &mut Vec<(f32, usize)>) {
+        for b in self.cells.values().flat_map(|c| &c.batches) {
+            let far = (b.center.distance(eye) - b.radius).max(0.0);
+            if let Some(t) = b.look.texture.filter(|_| far < reach) {
+                out.push((far, t));
+            }
+        }
+    }
+
     /// The cooked file of a square (or the room's).
     fn file(&self, g: (i32, i32)) -> PathBuf {
         match self.kind {

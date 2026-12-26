@@ -28,6 +28,7 @@ pub mod ui;
 pub mod glass;
 pub mod blastfx;
 pub mod marks;
+pub mod sharper;
 pub mod texture;
 
 use glam::{Mat4, Vec3};

@@ -138,17 +138,19 @@ pub const ANTIALIAS_FILE: &str = "ux0:data/newvitas/antialias.txt";
 /// Goodsprings runs B/B2 held 30 fps at both 720 and 960 without MSAA.
 pub const RESOLUTION_FILE: &str = "ux0:data/newvitas/resolution.txt";
 /// Cooked cells and textures from `nvv-cook` (copy the PC's `cooked` folder here): the plain
-/// game's. A mod profile is a layer over it, or a whole cook of its own (see [`cooked_dir`]).
+/// game's. A mod is a layer over it, or a whole cook of its own (see [`cooked_dir`]).
 pub const BASE_COOKED_DIR: &str = "ux0:data/newvitas/cooked";
-/// The mod profiles: `profiles/<name>/cooked` each (`nvv-cooker --profile <name> --mods ...`),
-/// and the saves played with it in `profiles/<name>/saves`.
-pub const PROFILES_DIR: &str = "ux0:data/newvitas/profiles";
+/// The mods, as `nvv-cooker` makes them: a folder each, `mods/<name>`, and `mods/All together`.
+pub const MODS_DIR: &str = "ux0:data/newvitas/mods";
+/// The saves played with each: `mod-saves/<name>/saves`, apart from the mods so that taking one off the card or
+/// copying a new version of it leaves them.
+pub const MOD_SAVES_DIR: &str = "ux0:data/newvitas/mod-saves";
 /// The original game's saves (`.fos`, with their `.nvse` co-saves) put here from the PC are
 /// offered by the main menu's IMPORT; they are only read.
 pub const IMPORT_DIR: &str = "ux0:data/newvitas/import";
-/// The profile played: its name on the first line; none (or a profile no longer on the card)
+/// The mod played: its folder's name on the first line; none (or one no longer on the card)
 /// is the plain game.
-pub const PROFILE_FILE: &str = "ux0:data/newvitas/profile.txt";
+pub const PROFILE_FILE: &str = "ux0:data/newvitas/playing-mod.txt";
 
 /// The profile played, and the one chosen that cannot be, with why.
 #[derive(Default)]
@@ -193,7 +195,7 @@ fn played() -> &'static Played {
         if !is_profile_name(name) {
             return Played::default();
         }
-        let (cooked, base) = (std::path::Path::new(PROFILES_DIR).join(name).join("cooked"), std::path::Path::new(BASE_COOKED_DIR));
+        let (cooked, base) = (std::path::Path::new(MODS_DIR).join(name), std::path::Path::new(BASE_COOKED_DIR));
         if !cooked.is_dir() {
             // No longer on the card.
             return Played::default();
@@ -229,7 +231,7 @@ pub fn refused_profile() -> Option<(&'static str, &'static str)> {
 pub fn cooked_dir() -> &'static str {
     static DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     DIR.get_or_init(|| match active_profile() {
-        Some(p) => format!("{PROFILES_DIR}/{p}/cooked"),
+        Some(p) => format!("{MODS_DIR}/{p}"),
         None => BASE_COOKED_DIR.to_string(),
     })
 }
@@ -239,7 +241,11 @@ pub fn cooked_dir() -> &'static str {
 pub fn play_data_dir() -> &'static str {
     static DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     DIR.get_or_init(|| match active_profile() {
-        Some(p) => format!("{PROFILES_DIR}/{p}"),
+        Some(p) => {
+            let dir = format!("{MOD_SAVES_DIR}/{p}");
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        }
         None => DATA_DIR.to_string(),
     })
 }
@@ -247,59 +253,52 @@ pub fn play_data_dir() -> &'static str {
 /// A mod profile on the card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
-    /// Its folder in [`PROFILES_DIR`], and the name shown.
+    /// Its folder in [`MODS_DIR`], and the name shown.
     pub folder: String,
     pub name: String,
-    /// Its plugins and archives, in load order.
+    /// The mods in it, in their order, and its size on the card (0: not known).
     pub mods: Vec<String>,
+    pub size: u64,
     /// Why it cannot be played, for the player.
     pub why_not: Option<&'static str>,
 }
 
-/// `profile.txt`: the name shown and the mods. A line each (`mod Some Mod.esp`), as names may
-/// hold spaces; a cook of before has them all on one (`mods a.esp b.esp`).
-fn read_profile(text: &str) -> (Option<String>, Vec<String>) {
-    let lines = || text.trim_start_matches('\u{feff}').lines().map(str::trim_end);
-    let name = lines().find_map(|l| l.strip_prefix("name ")).map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-    let mut mods: Vec<String> = lines().filter_map(|l| l.strip_prefix("mod ")).map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
-    if mods.is_empty() {
-        mods = lines().find_map(|l| l.strip_prefix("mods ")).map(|m| m.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
-    }
-    (name, mods)
-}
+/// What a folder in `mods` is that no cooker finished: a mod as downloaded, or half a copy.
+const NOT_COOKED: &str = "This folder is not a cooked mod, or its copy was cut short. Cook the mod on the PC and copy its folder again.";
 
-/// The mod profiles on the card, by name.
-pub fn list_profiles() -> Vec<Profile> {
-    profiles_in(std::path::Path::new(PROFILES_DIR), std::path::Path::new(BASE_COOKED_DIR))
+/// The mods on the card, by name, all of them together last. Looked for once a run.
+pub fn list_profiles() -> &'static [Profile] {
+    static LIST: std::sync::OnceLock<Vec<Profile>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| profiles_in(std::path::Path::new(MODS_DIR), std::path::Path::new(BASE_COOKED_DIR)))
 }
 
 fn profiles_in(dir: &std::path::Path, base: &std::path::Path) -> Vec<Profile> {
-    let mut out: Vec<Profile> = std::fs::read_dir(dir)
-        .into_iter()
+    use nvv_cooked::files::Refused;
+    // (Each look at the card takes some 57 ms: one a mod, and these for all.)
+    let Ok(folders) = std::fs::read_dir(dir) else { return Vec::new() };
+    let id = nvv_cooked::files::cook_id(base).filter(|_| is_cook(base));
+    let mut out: Vec<Profile> = folders
         .flatten()
-        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| {
-            let folder = e.file_name().to_str().filter(|n| is_profile_name(n))?.to_string();
-            let cooked = e.path().join("cooked");
-            let text = std::fs::read_to_string(cooked.join("profile.txt")).ok();
-            let why_not = startable(&cooked, base).err();
-            // A folder with neither (the saves of a profile taken off the card) is no profile.
-            if text.is_none() && why_not.is_some() && !cooked.join(nvv_cooked::files::LAYER_FILE).is_file() {
-                return None;
-            }
-            let (name, mods) = read_profile(&text.unwrap_or_default());
-            Some(Profile { name: name.unwrap_or_else(|| folder.clone()), folder, mods, why_not })
+            // (`_work` is the cooker's own, copied along by hand.)
+            let folder = e.file_name().to_str().filter(|n| is_profile_name(n) && !n.starts_with(['_', '.']))?.to_string();
+            let (about, why_not) = match nvv_cooked::files::about(&e.path(), id.as_deref()) {
+                Some((a, fits)) => (a, (!fits).then(|| Refused::OtherBase.text())),
+                None => (Default::default(), (!is_cook(&e.path())).then_some(NOT_COOKED)),
+            };
+            let name = if about.name.is_empty() { folder.clone() } else { about.name };
+            Some(Profile { name, folder, mods: about.mods, size: about.size, why_not })
         })
         .collect();
-    out.sort_by(|a, b| (a.name.to_lowercase(), &a.folder).cmp(&(b.name.to_lowercase(), &b.folder)));
+    out.sort_by_key(|p| (p.mods.len() > 1 && p.folder == "All together", p.name.to_lowercase(), p.folder.clone()));
     out
 }
 
 /// Keeps `profile` (None: the plain game) for the next start.
 pub fn choose_profile(profile: Option<&str>) -> std::io::Result<()> {
     match profile {
-        Some(p) => std::fs::write(PROFILE_FILE, format!("{p}
-")),
+        Some(p) => std::fs::write(PROFILE_FILE, format!("{p}\n")),
         None => match std::fs::remove_file(PROFILE_FILE) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -355,17 +354,8 @@ mod profile_tests {
     use super::*;
 
     #[test]
-    fn profile_text_keeps_the_spaces_of_names_and_reads_the_old_line() {
-        let (name, mods) = read_profile("name My Mods\r\nmod Weapon Mods Expanded.esp\r\nmod Big Textures.bsa\r\n");
-        assert_eq!(name.as_deref(), Some("My Mods"));
-        assert_eq!(mods, ["Weapon Mods Expanded.esp", "Big Textures.bsa"]);
-        assert_eq!(read_profile("mods a.esp b.esp\n"), (None, vec!["a.esp".to_string(), "b.esp".to_string()]));
-        assert_eq!(read_profile(""), (None, Vec::new()));
-    }
-
-    #[test]
-    fn each_profile_says_whether_it_can_start() {
-        let d = std::env::temp_dir().join(format!("nvv_profiles_{}", std::process::id()));
+    fn each_mod_has_its_folder_and_says_whether_it_can_start() {
+        let d = std::env::temp_dir().join(format!("nvv_mods_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let put = |rel: &str, text: &str| {
             let p = d.join(rel);
@@ -374,21 +364,24 @@ mod profile_tests {
         };
         put("cooked/game.snap", "x");
         put("cooked/cook-id.txt", "ab12\n");
-        put("profiles/good/cooked/layer.txt", "NVL1\nbase ab12\n");
-        put("profiles/good/cooked/profile.txt", "name A Good One\nmod Some Mod.esp\n");
-        put("profiles/stale/cooked/layer.txt", "NVL1\nbase 9999\n");
-        put("profiles/whole/cooked/game.snap", "y");
-        put("profiles/whole/cooked/profile.txt", "mods a.esp b.esp\n");
-        put("profiles/half/cooked/profile.txt", "name Half\n");
-        put("profiles/only-saves/saves/quick/info.txt", "");
-        let l = profiles_in(&d.join("profiles"), &d.join("cooked"));
-        let seen: Vec<(&str, &str, usize, bool)> = l.iter().map(|p| (p.folder.as_str(), p.name.as_str(), p.mods.len(), p.why_not.is_none())).collect();
-        assert_eq!(seen, [("good", "A Good One", 1, true), ("half", "Half", 0, false), ("stale", "stale", 0, false), ("whole", "whole", 2, true)]);
-        assert!(l[2].why_not.unwrap().contains("Cook the mods again"), "in words the player can act on");
+        put("mods/All together/layer.txt", "NVL1\nbase ab12\nname Big Guns + Red\nmod Big Guns\nmod Red\nsize 30\n");
+        put("mods/Big Guns/layer.txt", "NVL1\r\nbase ab12\r\nname Big Guns\r\nmod Big Guns\r\nsize 20\r\n");
+        put("mods/Red/layer.txt", "NVL1\nbase 9999\nname Red\nmod Red\n");
+        put("mods/Whole/game.snap", "y");
+        put("mods/As downloaded/textures/a.dds", "");
+        put("mods/_work/Big Guns/stamp.txt", "");
+        put("mods/readme.txt", "");
+        let l = profiles_in(&d.join("mods"), &d.join("cooked"));
+        let seen: Vec<(&str, &str, usize, u64, bool)> = l.iter().map(|p| (p.folder.as_str(), p.name.as_str(), p.mods.len(), p.size, p.why_not.is_none())).collect();
+        assert_eq!(
+            seen,
+            [("As downloaded", "As downloaded", 0, 0, false), ("Big Guns", "Big Guns", 1, 20, true), ("Red", "Red", 1, 0, false), ("Whole", "Whole", 0, 0, true), ("All together", "Big Guns + Red", 2, 30, true)]
+        );
+        assert!(l[2].why_not.unwrap().contains("Cook the mods again") && l[0].why_not == Some(NOT_COOKED), "in words the player can act on");
         // Without the plain game's id no layer starts; a whole cook does.
         std::fs::remove_file(d.join("cooked/cook-id.txt")).unwrap();
-        let l = profiles_in(&d.join("profiles"), &d.join("cooked"));
-        assert_eq!(l.iter().map(|p| p.why_not.is_none()).collect::<Vec<_>>(), [false, false, false, true]);
+        let l = profiles_in(&d.join("mods"), &d.join("cooked"));
+        assert_eq!(l.iter().map(|p| p.why_not.is_none()).collect::<Vec<_>>(), [false, false, false, true, false]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

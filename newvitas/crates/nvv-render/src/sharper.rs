@@ -1,0 +1,206 @@
+// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+//! The larger levels of textures (`nvv_cooked::fine`), after everything else.
+//!
+//! A place, its people and what they hold come in with the plain pack's textures, as they do
+//! where there are no larger ones. Only when nothing is on its way any more is one texture at a
+//! time read again with its larger levels, on a worker, what is nearest the eye first; it is
+//! copied to the GPU a piece a frame and takes the plain one's place under the same number.
+//! What lies far off goes back to its plain size when the room is wanted.
+
+use crate::gxm_tex::Pour;
+use crate::Renderer;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
+
+/// Copied to the GPU in a frame.
+const PIECE: usize = 192 << 10;
+/// How many textures are asked about in a frame, whether they have larger levels at all.
+const ASKED: usize = 48;
+/// Seconds between two looks at what is near.
+const LOOK: f32 = 1.0;
+/// Seconds before the next look when there was nothing to do.
+const REST: f32 = 3.0;
+/// What stays free of the GPU's memory.
+const MARGIN: usize = 12 << 20;
+
+/// What the texture of a slot is, for [`Sharper`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Size {
+    /// As it came in; not looked at yet.
+    #[default]
+    Plain,
+    /// There is nothing larger of it.
+    Only,
+    /// With larger levels; the bytes of the plain one.
+    Sharp(usize),
+}
+
+/// One texture's way: read, copied, in place.
+struct Read {
+    id: usize,
+    name: String,
+    /// Back to the plain size.
+    back: bool,
+    bytes: Option<Vec<u8>>,
+}
+
+/// What the frame has to say.
+pub struct Now {
+    /// Nothing is being loaded and the frame has time over.
+    pub quiet: bool,
+    /// Free of the GPU's memory when it was last asked about (0: not known).
+    pub free: usize,
+    pub seconds: f32,
+}
+
+pub struct Sharper {
+    dir: PathBuf,
+    tx: Sender<Read>,
+    rx: Receiver<Read>,
+    reading: bool,
+    read: Option<Read>,
+    pour: Option<Pour>,
+    /// What is near, the nearest first, and how far of it was asked about.
+    near: Vec<usize>,
+    at: usize,
+    look: f32,
+    /// The free memory last told, and what was taken of it since.
+    told: usize,
+    taken: usize,
+    /// One could not be given back just now: a rest before the next.
+    failed: bool,
+    pub made: usize,
+    pub given_back: usize,
+}
+
+impl Sharper {
+    pub fn new(dir: &Path) -> Sharper {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Sharper { dir: dir.to_path_buf(), tx, rx, reading: false, read: None, pour: None, near: Vec::new(), at: 0, look: 0.0, told: 0, taken: 0, failed: false, made: 0, given_back: 0 }
+    }
+
+    /// Whether a texture is on its way.
+    pub fn busy(&self) -> bool {
+        self.reading || self.read.is_some()
+    }
+
+    /// Once a frame. `near`: the textures near the eye, the nearest first (asked for now and
+    /// then); `spawn` runs a job behind everything else.
+    pub fn frame(&mut self, r: &mut Renderer, now: Now, near: impl FnOnce(&mut Vec<usize>), spawn: impl FnOnce(Box<dyn FnOnce() + Send>)) {
+        if now.free != self.told {
+            (self.told, self.taken) = (now.free, 0);
+        }
+        if let Ok(read) = self.rx.try_recv() {
+            self.reading = false;
+            self.read = Some(read);
+        }
+        if !now.quiet {
+            return;
+        }
+        if self.read.is_some() {
+            self.place(r);
+            return;
+        }
+        if std::mem::take(&mut self.failed) {
+            (self.look, self.at) = (now.seconds + REST, self.near.len());
+        }
+        if self.reading || now.seconds < self.look && self.at >= self.near.len() {
+            return;
+        }
+        let wanted = nvv_cooked::fine::wanted();
+        if wanted == (0, 0) && r.textures.sharp().0 == 0 {
+            return;
+        }
+        if now.seconds >= self.look {
+            self.look = now.seconds + LOOK;
+            self.near.clear();
+            self.at = 0;
+            near(&mut self.near);
+        }
+        let Some((id, back, most)) = self.next(r, wanted) else {
+            if self.at >= self.near.len() {
+                self.look = now.seconds + REST;
+            }
+            return;
+        };
+        let Some(name) = r.textures.name(id).map(str::to_string) else { return };
+        self.reading = true;
+        let (dir, tx) = (self.dir.clone(), self.tx.clone());
+        spawn(Box::new(move || {
+            let bytes = if back { nvv_cooked::read_plain_texture(&dir, &name) } else { nvv_cooked::fine::sharper(&dir, &name, most) };
+            let _ = tx.send(Read { id, name, back, bytes });
+        }));
+    }
+
+    /// The next texture to read: its number, whether it goes back, how many steps up it goes.
+    fn next(&mut self, r: &mut Renderer, wanted: (u8, u8)) -> Option<(usize, bool, u8)> {
+        let t = &mut r.textures;
+        // The plain ones ran into their own share, or less is wanted than there is.
+        if t.over_share() || wanted == (0, 0) {
+            if let Some(id) = t.sharp_far(&self.near, true) {
+                return Some((id, true, 0));
+            }
+        }
+        for _ in 0..ASKED {
+            let id = *self.near.get(self.at)?;
+            self.at += 1;
+            let Some(name) = t.plain_name(id) else { continue };
+            let steps = nvv_cooked::fine::steps(&self.dir, name);
+            if steps == 0 {
+                t.set_size(id, Size::Only);
+                continue;
+            }
+            // Each step is four times the bytes; both copies are there for a moment.
+            let plain = t.bytes_of(id);
+            let share = t.room();
+            let free = if self.told == 0 { usize::MAX } else { self.told.saturating_sub(self.taken + MARGIN) };
+            if let Some(most) = (1..=steps).rev().find(|s| (plain << (2 * s)) - plain <= share && plain << (2 * s) <= free) {
+                return Some((id, false, most));
+            }
+            // No room: one that is far off by now gives its own.
+            if let Some(far) = t.sharp_far(&self.near, false) {
+                self.at -= 1;
+                return Some((far, true, 0));
+            }
+        }
+        None
+    }
+
+    /// A piece of the one read, and in place with the last.
+    fn place(&mut self, r: &mut Renderer) {
+        let Some(read) = self.read.take() else { return };
+        let Some(bytes) = read.bytes.as_deref().filter(|_| r.textures.name(read.id) == Some(read.name.as_str())) else {
+            // Gone meanwhile, or not to be read. (One that was to go back stays the large one it is.)
+            self.failed = read.back;
+            if !read.back && r.textures.name(read.id) == Some(read.name.as_str()) {
+                r.textures.set_size(read.id, Size::Only);
+            }
+            self.pour = None;
+            return;
+        };
+        let chain = bytes.get(nvv_cooked::gputex::HEADER..).unwrap_or_default();
+        if let Some(mut p) = self.pour.take().or_else(|| Pour::begin(chain.len())) {
+            if !p.piece(chain, PIECE) {
+                self.pour = Some(p);
+                self.read = Some(read);
+                return;
+            }
+            self.pour = Some(p);
+        }
+        let had = r.textures.bytes_of(read.id);
+        let there = r.textures.resize(&r.gl, read.id, bytes, self.pour.take(), read.back);
+        match (there, read.back) {
+            (true, false) => {
+                self.made += 1;
+                self.taken += r.textures.bytes_of(read.id);
+            }
+            (true, true) => {
+                self.given_back += 1;
+                self.taken = self.taken.saturating_sub(had);
+            }
+            (false, true) => self.failed = true,
+            // No room for it after all: not asked for again before it comes in anew.
+            (false, false) => r.textures.set_size(read.id, Size::Only),
+        }
+    }
+}

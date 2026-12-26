@@ -21,6 +21,8 @@
 //! cast                    Sunny, Cheyenne and two den geckos into the test room
 //! hour h                  the time of day
 //! give <item hex>         one of it for the player (the Pip-Boy: 00015038)
+//! fit <WEAP> n             the mod of its slot n (1..3) given and put on
+//! wares <REF>             what a merchant sells, in the log
 //! term | lock | use <REF hex>  opens a terminal, a lock, or activates
 //! free                    the controls a quest took, given back
 //! walk <REF> [far] [secs]  to the reference on foot along the navmesh, through load doors
@@ -381,7 +383,7 @@ impl Script {
                 }
                 true
             }
-            "near" | "hour" | "free" | "give" | "term" | "lock" | "use" => {
+            "near" | "hour" | "free" | "give" | "term" | "lock" | "use" | "fit" | "wares" => {
                 if let Some(w) = world {
                     // A form ID in hex, or an Editor ID (`near VCG02Gecko1REF 900`).
                     let id = words.get(1).and_then(|n| u32::from_str_radix(n, 16).ok().or_else(|| w.dev_form(n))).unwrap_or(0);
@@ -392,6 +394,8 @@ impl Script {
                         "near" => w.dev_near(id, num(2, 600.0)),
                         "hour" => w.dev_hour(num(1, 12.0)),
                         "give" => w.dev_give(id),
+                        "fit" => w.dev_fit(id, num(2, 1.0) as u8),
+                        "wares" => w.dev_wares(id),
                         "term" | "lock" | "use" => w.dev_use(&words[0], id),
                         _ => w.dev_free(),
                     }

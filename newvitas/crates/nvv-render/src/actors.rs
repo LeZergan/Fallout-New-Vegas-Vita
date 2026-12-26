@@ -1115,6 +1115,23 @@ impl ActorSet {
         self.wanting == (Some(place), 0)
     }
 
+    /// The textures of those within `reach` of `eye` in `place`, each with how far it is, into `out`; of all
+    /// this set has without a place (the player's own).
+    pub fn textures_near(&mut self, place: Option<(Place, Vec3)>, reach: f32, out: &mut Vec<(f32, usize)>) {
+        let Some((place, eye)) = place else {
+            out.extend(self.models.values().flatten().flat_map(|m| &m.tex_ids).map(|&t| (0.0, t)));
+            return;
+        };
+        let mut near = Vec::new();
+        scan_near(&self.placed, &self.states, &self.hidden, place, eye, reach, &mut self.near_buf, &mut near, |_| true, || {});
+        for i in near {
+            let (far, layers) = (self.states[i].pos.distance(eye), self.layers.get(&i));
+            let worn = layers.into_iter().flat_map(|l| l.models.iter().chain(&l.body).chain(&l.hands));
+            let names = std::iter::once(&self.placed[i].model).chain(worn).chain(self.held.get(&i));
+            out.extend(names.filter_map(|n| self.models.get(n)?.as_ref()).flat_map(|m| &m.tex_ids).map(|&t| (far, t)));
+        }
+    }
+
     /// How many the last draw of `place` still wanted; None when it was not drawn.
     pub fn still_out(&self, place: Place) -> Option<usize> {
         (self.wanting.0 == Some(place)).then_some(self.wanting.1)

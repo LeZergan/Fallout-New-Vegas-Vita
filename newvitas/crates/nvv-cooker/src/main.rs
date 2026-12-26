@@ -9,18 +9,20 @@
 //! .esp, .esm or .bsa on its own); `order.txt` there has their order, the last one winning, and a
 //! `-` before a name leaves that mod out. Or drop mods onto the cooker's icon: those make a set of
 //! their own. A mod with an installer gets what it recommends, and its choices are written beside it
-//! (`<mod>.choices.txt`) to be changed. Mods already in the game's Data folder: `--installed`. The Vita picks the set in its
-//! MODS screen; the plain game stays as it is, and mods take only the room of what they change.
+//! (`<mod>.choices.txt`) to be changed. Mods already in the game's Data folder: `--installed`.
+//! Each mod is cooked by itself into a folder of its name in `cooked-mods` (on the Vita: `ux0:data/newvitas/mods`), and
+//! with several there is one more folder, `All together`. The Vita picks one in its MODS screen; the plain game stays as it is, and mods take only the room of what they change.
 //! Data, textures, models, sounds and quests work; script extenders (NVSE, JIP) and ENB cannot.
 //!
 //! Usage: nvv-cooker [mods or the game's folder ...] [options]
 //!   --game <folder>       the game's folder, if it is not found (remembered)
 //!   --out <folder>        where the plain game's data goes (else `cooked` next to the cooker)
 //!   --mods-folder <dir>   another mods folder
-//!   --profile <name>      the name of the set of mods
 //!   --installed           cook the mods that are in the game's own Data folder
 //!   --mods <a.esp,b.esm>  only those of them
 //!   --no-mods             the plain game alone
+//!   --mods-only           the mods alone: the game's own cook is neither changed nor copied
+//!   --update-game         also what this cooker can add to a cook an older one made (its mods are cooked again)
 //!   --copy | --card <X:> | --no-copy   copy to the Vita without asking, to that drive, or never
 //!   --code-page <1252|1251|1250|936>   the language of the text, if it is guessed wrongly
 //!   --for <gameos|clean>  gameos: with the sharper textures GameOS has the memory for (some 450 MB); clean: the
@@ -200,7 +202,7 @@ fn parse_steps(text: &str) -> Result<Vec<Step>, String> {
 }
 
 /// The options that take a value.
-const VALUED: [&str; 13] = ["--for", "--pack-to", "--steps", "--game", "--out", "--from", "--only", "--profile", "--mods", "--mods-folder", "--code-page", "--jobs", "--card"];
+const VALUED: [&str; 12] = ["--for", "--pack-to", "--steps", "--game", "--out", "--from", "--only", "--mods", "--mods-folder", "--code-page", "--jobs", "--card"];
 
 /// What was dropped on the cooker's icon or named without an option.
 fn dropped(args: &[String]) -> Vec<PathBuf> {
@@ -235,7 +237,7 @@ fn main() {
         println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
         return;
     }
-    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look", "--pack"].contains(&a.as_str())) {
+    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look", "--pack", "--mods-only", "--update-game"].contains(&a.as_str())) {
         fail(&format!("{a}: no such option (nvv-cooker --help shows them)"));
     }
     if has("--pack") {
@@ -311,15 +313,27 @@ fn main() {
         page,
         fixed,
         verbose: has("--verbose"),
+        loose: std::env::var_os(fnv_vfs::layers::LOOSE_ENV).is_some_and(|v| v == "1"),
         finer: for_gameos(opt("--for").as_deref()).unwrap_or_else(|e| fail(&e)),
     };
     if has("--look") {
         // For the window: how things stand. Nothing is written but the mods folder and its list.
         make_mods_folder(&folder);
+        let ours = out.parent().unwrap_or(&here).join("cooked-mods");
+        let mut wait = 0;
         for (on, name) in mods::listed(&folder) {
-            report::tell("mod", &[if on { "1" } else { "0" }, &name]);
+            // Its room on the Vita, when it is cooked and still as it was then.
+            let size = mods::cooked_size(&folder.join(&name), &ours, &out).unwrap_or(0);
+            wait += u32::from(on && size == 0);
+            report::tell("mod", &[if on { "1" } else { "0" }, &name, &size.to_string()]);
         }
+        // (And all of them together, when there are several.)
+        let wait = if wait > 0 && mods::ordered(&folder).len() > 1 { wait + 1 } else { wait };
+        report::tell("mods", &[&format!("{:.0}", k.mods_take() * wait as f32)]);
         let (ready, secs, other) = k.look(&out, &plugins).unwrap_or_else(|e| fail(&e));
+        if let Some(l) = k.standing(&out, &plugins).ok().flatten().filter(|l| !l.is_empty() && k.marked(&out)) {
+            report::tell("newer", &[&l.len().to_string()]);
+        }
         report::tell("cooked", &[if ready { "1" } else { "0" }, &format!("{secs:.0}"), if other { "1" } else { "0" }]);
         report::tell("room", &[&kitchen::ROOM_NEEDED.to_string()]);
         for c in vita_cards() {
@@ -330,7 +344,9 @@ fn main() {
     }
 
     // The mods.
-    let set = if has("--no-mods") { None } else { mod_set(&here, &folder, &data, &plugins, &given, opt("--mods"), has("--installed"), opt("--profile")) };
+    let ours = out.parent().unwrap_or(&here).join("cooked-mods");
+    let (mods, installed) = if has("--no-mods") { Default::default() } else { taken(&ours, &folder, &data, &plugins, &given, opt("--mods"), has("--installed")) };
+    let any = !mods.is_empty() || !installed.is_empty();
 
     let (from, only) = (opt("--from"), opt("--only"));
     if let Some(n) = from.as_ref().or(only.as_ref()) {
@@ -339,29 +355,60 @@ fn main() {
         }
     }
     let total = Instant::now();
-    if !k.game(&out, &plugins, from.as_deref(), only.as_deref()).unwrap_or_else(|e| fail(&e)) {
-        return; // One step alone, and the packing left for later: said there.
+    // Mods over a finished cook of the game: that is left as it is, whatever steps this cooker has that it lacks.
+    let mods_only = has("--mods-only");
+    let on_the_game = only.is_some() || from.is_some() || has("--update-game");
+    if mods_only && on_the_game {
+        fail("--mods-only leaves the game's cook alone: not with --only, --from or --update-game");
     }
-    let mut made: Option<String> = None;
-    if let Some(set) = set.filter(|_| only.is_none()) {
-        k.mods(&out, &here.join("profiles").join(&set.id), &plugins, &set).unwrap_or_else(|e| fail(&e));
-        made = Some(set.id);
+    if has("--update-game") && !k.marked(&out) && out.join("cook-id.txt").is_file() {
+        fail(&format!("--update-game: {} does not say how it was made (its _work folder is missing), so all of it would be cooked. For that, cook into an empty folder.", out.display()));
+    }
+    let standing = k.standing(&out, &plugins).unwrap_or_else(|e| fail(&e)).filter(|_| !on_the_game);
+    match standing {
+        Some(lacks) => {
+            println!("\nThe game is cooked already and is left as it is: {}", out.display());
+            if !lacks.is_empty() && k.marked(&out) {
+                println!("  (This cooker could add to it: {}. --update-game does; mods are then cooked again.)", lacks.join(", "));
+            }
+            if !any && mods_only {
+                fail("--mods-only: there are no mods to cook");
+            }
+            if !mods_only {
+                k.choose(&out, &plugins).unwrap_or_else(|e| fail(&e));
+            }
+        }
+        _ if mods_only => fail(&format!("--mods-only: the game is not cooked in {} yet. Cook it once without it.", out.display())),
+        _ => {
+            if !k.game(&out, &plugins, from.as_deref(), only.as_deref()).unwrap_or_else(|e| fail(&e)) {
+                return; // One step alone, and the packing left for later: said there.
+            }
+        }
+    }
+    let made = if any && only.is_none() { cook_mods(&k, &out, &ours, &plugins, mods, &installed) } else { Vec::new() };
+    if any && only.is_none() && made.is_empty() {
+        fail("None of the mods could be cooked (why is said above). The game itself is as it was.");
     }
     println!("\nEverything is ready ({}).", duration(total.elapsed().as_secs_f32()));
-    let layer = made.as_ref().map(|p| here.join("profiles").join(p).join("cooked"));
+    if !made.is_empty() {
+        let old = left_over(&ours, &made);
+        if !old.is_empty() {
+            println!("(Still in {} from an earlier time, not cooked or copied now: {}. Delete what you no longer want.)", ours.display(), old.join(", "));
+        }
+    }
 
     // Straight to the Vita when it is connected (VitaShell's USB), or the card named.
     let copied = card_to_copy(opt("--card"), has("--copy"), has("--no-copy"))
-        .is_some_and(|card| copy_to_card(&out, &card, None) && made.as_ref().zip(layer.as_ref()).is_none_or(|(p, l)| copy_to_card(l, &card, Some(p))));
+        .is_some_and(|card| (if mods_only { card_has(&out, &card) } else { copy_to_card(&out, &card, None) }) && made.iter().all(|l| copy_to_card(l, &card, l.file_name().and_then(|n| n.to_str()))));
     if !copied {
         println!("\nTo the Vita (VitaShell: SELECT for USB, then run the cooker again and say yes; or by FTP):");
         println!("  {}  ->  ux0:data/newvitas/cooked   (without its _work folder)", out.display());
-        if let (Some(p), Some(l)) = (&made, &layer) {
-            println!("  {}  ->  ux0:data/newvitas/profiles/{p}/cooked", l.display());
+        for l in &made {
+            println!("  {}  ->  ux0:data/newvitas/mods/{}", l.display(), l.file_name().unwrap_or_default().to_string_lossy());
         }
     }
     report::tell("ready", &[&out.to_string_lossy(), if copied { "copied" } else { "" }]);
-    if made.is_some() {
+    if !made.is_empty() {
         println!("On the Vita, choose the mods in the main menu's MODS screen.");
     }
     wait_if_own_window();
@@ -376,27 +423,6 @@ fn for_gameos(given: Option<&str>) -> Result<bool, String> {
     }
 }
 
-/// A profile's name as given, if it is one: 1 to 24 letters, digits, `-` or `_` (it names a
-/// folder on the Vita's card).
-fn profile_name(n: &str) -> Option<String> {
-    let ok = (1..=24).contains(&n.len()) && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    ok.then(|| n.to_string())
-}
-
-/// The folder name for a set called `text`.
-fn profile_id(text: &str) -> String {
-    let id: String = text.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    let id = id.split('_').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("_");
-    // A name in other letters keeps a number of its own, or two such sets would share a folder.
-    let other = text.chars().any(|c| c.is_alphanumeric() && !c.is_ascii());
-    let id: String = id.chars().take(if other { 15 } else { 24 }).collect();
-    let id = id.trim_matches('_');
-    match (other, id.is_empty()) {
-        (false, _) => id.to_string(),
-        (true, empty) => format!("{}_{:08x}", if empty { "Set" } else { id }, layer::hash(text.as_bytes(), layer::HASH) as u32),
-    }
-}
-
 /// Makes the mods folder if there is none; whether it was made.
 fn make_mods_folder(folder: &Path) -> bool {
     let first = !folder.exists();
@@ -408,11 +434,11 @@ fn make_mods_folder(folder: &Path) -> bool {
 }
 
 /// The mods to cook: those dropped, those in the game's folder when asked, else those of the mods folder.
-#[allow(clippy::too_many_arguments)]
-fn mod_set(here: &Path, folder: &Path, data: &Path, own: &[&str], given: &[PathBuf], named: Option<String>, installed: bool, profile: Option<String>) -> Option<mods::Set> {
+/// Second: the plugins of those in the game's folder. `ours`: where cooked mods go.
+fn taken(ours: &Path, folder: &Path, data: &Path, own: &[&str], given: &[PathBuf], named: Option<String>, installed: bool) -> (Vec<mods::Mod>, Vec<String>) {
     let first = make_mods_folder(folder);
     let sources = if given.is_empty() { mods::ordered(folder) } else { given.to_vec() };
-    let unpacked = here.join("profiles").join(layer::WORK);
+    let unpacked = ours.join(layer::WORK).join("_unpacked");
     let mut taken = Vec::new();
     if !sources.is_empty() {
         println!("\nMods{}:", if given.is_empty() { format!(" (in {})", folder.display()) } else { String::new() });
@@ -448,26 +474,55 @@ fn mod_set(here: &Path, folder: &Path, data: &Path, own: &[&str], given: &[PathB
             Vec::new()
         }
     };
-    if taken.is_empty() && there.is_empty() {
-        if first {
-            println!("\nNo mods. To add some, put them in {} and run the cooker again.", folder.display());
+    if taken.is_empty() && there.is_empty() && first {
+        println!("\nNo mods. To add some, put them in {} and run the cooker again.", folder.display());
+    }
+    mods::name_apart(&mut taken);
+    (taken, there)
+}
+
+/// Cooks each mod into its own folder in `ours`, then those that went well all together. A mod that does not work is
+/// left out and said so: the others go on. The folders, for the Vita.
+fn cook_mods(k: &kitchen::Kitchen, out: &Path, ours: &Path, own: &[&str], mods: Vec<mods::Mod>, installed: &[String]) -> Vec<PathBuf> {
+    let (mut sets, bad) = mods::alone(&mods, &k.data, own);
+    if !installed.is_empty() {
+        sets.push(mods::Set::new(mods::INSTALLED.to_string(), mods::INSTALLED.to_string(), Vec::new(), installed, &k.data, own));
+    }
+    for (m, why) in &bad {
+        println!("  LEFT OUT: {m}: {why}");
+    }
+    let mut left: Vec<String> = bad.into_iter().map(|b| b.0).collect();
+    let (mut made, mut from_game) = (Vec::new(), installed);
+    let all = sets.len() + usize::from(sets.len() > 1);
+    for (i, set) in sets.iter().enumerate() {
+        for (p, lacks) in &set.lacking {
+            println!("  {}: without {p}, which needs {lacks}", set.title);
         }
-        return None;
+        report::tell("set", &[&set.title, &(i + 1).to_string(), &all.to_string()]);
+        match k.mods(out, ours, own, set) {
+            Ok(to) => made.push(to),
+            Err(e) => {
+                println!("  LEFT OUT: {} could not be cooked.{}", set.title, if e.starts_with('\n') { e } else { format!(" {e}") });
+                report::tell("left", &[&set.title]);
+                left.push(set.id.clone());
+                if set.id == mods::INSTALLED {
+                    from_game = &[];
+                }
+            }
+        }
     }
-    let title = profile.unwrap_or_else(|| match (given.is_empty(), taken.first()) {
-        (false, Some(m)) => m.name.clone(),
-        _ if taken.is_empty() => "Installed".to_string(),
-        _ => "Mods".to_string(),
-    });
-    let id = Some(profile_id(&title)).filter(|i| profile_name(i).is_some()).unwrap_or_else(|| "Mods".to_string());
-    let set = mods::Set::new(id, title, taken, &there, data, own);
-    for (p, lacks) in &set.lacking {
-        println!("  LEFT OUT: {p} needs {lacks}, which is not here");
+    let good: Vec<mods::Mod> = mods.into_iter().filter(|m| !left.contains(&m.name)).collect();
+    // (One that needs all the others is all of them already.)
+    let whole = sets.iter().any(|s| !left.contains(&s.id) && s.mods.len() == good.len() && from_game.is_empty());
+    if let Some(set) = mods::together(good, from_game, &k.data, own).filter(|_| !whole) {
+        println!("  Together, in this order: {}", if set.order.is_empty() { "(no plugins)".to_string() } else { set.order.join(", ") });
+        report::tell("set", &[&set.title, &all.to_string(), &all.to_string()]);
+        match k.mods(out, ours, own, &set) {
+            Ok(to) => made.push(to),
+            Err(e) => println!("  The mods work one by one, not all together.{e}"),
+        }
     }
-    if !set.order.is_empty() {
-        println!("  Load order: {}", set.order.join(", "));
-    }
-    Some(set)
+    made
 }
 
 fn yes(question: &str) -> bool {
@@ -509,6 +564,13 @@ fn vita_cards() -> Vec<String> {
         .collect();
     found.sort();
     found.into_iter().map(|(_, d)| d).collect()
+}
+
+/// The folders of cooked mods in `ours` that are none of `made`.
+fn left_over(ours: &Path, made: &[PathBuf]) -> Vec<String> {
+    let mut old: Vec<String> = std::fs::read_dir(ours).into_iter().flatten().flatten().filter(|e| e.path().join("layer.txt").is_file() && !made.iter().any(|m| m.file_name() == Some(&e.file_name()))).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    old.sort();
+    old
 }
 
 /// A drive as `X:` (`E`, `e:`, `E:\` given).
@@ -554,13 +616,23 @@ fn card_to_copy(given: Option<String>, copy: bool, never: bool) -> Option<String
     }
 }
 
+/// Whether the game's data on the card is the cook in `out`, so that mods made over it can go there alone.
+fn card_has(out: &Path, card: &str) -> bool {
+    let id = |f: &Path| std::fs::read_to_string(f.join("cook-id.txt")).ok().map(|t| t.trim().to_string());
+    let same = id(out).is_some() && id(out) == id(Path::new(&format!("{card}\\data\\newvitas\\cooked")));
+    if !same {
+        println!("\nThe game's data on the Vita is another cook than the one these mods are for: copy the game too (without --mods-only).");
+    }
+    same
+}
+
 /// Copies the cooked folder to the card with robocopy: the files that changed, without the
 /// work folder, the loose models, clips and parts the packs hold, nor backups and logs. What says
 /// that the data is whole (`layer.txt`, `cook-id.txt`) goes last, so that a copy cut short is not
 /// played. Of mods, files the card has from before and the set has no longer go too.
 fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> bool {
     let dest = match profile {
-        Some(p) => format!("{card}\\data\\newvitas\\profiles\\{p}\\cooked"),
+        Some(p) => format!("{card}\\data\\newvitas\\mods\\{p}"),
         None => format!("{card}\\data\\newvitas\\cooked"),
     };
     println!("\nCopying {} to the Vita: {dest} (only what changed) ...", if profile.is_some() { "the mods" } else { "the game" });
@@ -862,12 +934,16 @@ mod tests {
     }
 
     #[test]
-    fn sets_named_in_other_letters_have_folders_of_their_own() {
-        assert_eq!((profile_id("My Mods 1.2").as_str(), profile_id("---").as_str()), ("My_Mods_1_2", ""));
-        let (a, b) = (profile_id("Русский перевод"), profile_id("Русская озвучка"));
-        assert!(a != b && a.starts_with("Set_") && profile_name(&a).is_some() && profile_name(&b).is_some());
-        let long = profile_id("Spolszczenie całej gry i wszystkich dodatków");
-        assert!(long.starts_with("Spolszczenie_ca") && profile_name(&long).is_some(), "{long}");
+    fn mods_switched_off_are_named_as_left_over() {
+        let d = std::env::temp_dir().join(format!("nvv-left-{}", std::process::id()));
+        for m in ["Big Guns", "Red", "_work"] {
+            std::fs::create_dir_all(d.join(m)).unwrap();
+        }
+        for m in ["Big Guns", "Red"] {
+            std::fs::write(d.join(m).join("layer.txt"), "").unwrap();
+        }
+        assert_eq!(left_over(&d, &[d.join("Red")]), ["Big Guns"]);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -889,7 +965,6 @@ mod tests {
             return;
         }
         assert_eq!(mods::header(&dm).unwrap().needs, vec!["FalloutNV.esm".to_string()]);
-        assert!(profile_name("My_Mods-1").is_some() && profile_name("").is_none() && profile_name("a b").is_none());
     }
 }
 

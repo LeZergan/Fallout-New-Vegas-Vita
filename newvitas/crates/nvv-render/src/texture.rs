@@ -10,7 +10,8 @@
 //! never evicted by [`TextureCache::prune`]; streamed world and actor textures are
 //! reference-counted (`retain`/`release`) and evicted in LRU order once `refs == 0`.
 
-use crate::gxm_tex;
+use crate::gxm_tex::{self, Pour};
+use crate::sharper::Size;
 use nvv_cooked::gputex::{full_chain, GpuTexture};
 use glow::HasContext;
 use std::collections::{HashMap, HashSet};
@@ -26,8 +27,6 @@ pub struct TextureStats {
     pub direct_chains: usize,
     /// Textures uploaded with their top level only.
     pub single_level: usize,
-    /// Textures uploaded larger than the plain pack has them.
-    pub finer: usize,
 }
 
 struct Slot<T> {
@@ -37,6 +36,9 @@ struct Slot<T> {
     refs: u32,
     pinned: bool,
     last_used: u64,
+    size: Size,
+    /// A mod's.
+    mods: bool,
 }
 
 struct SlotTable<T> {
@@ -91,6 +93,8 @@ impl<T: Copy> SlotTable<T> {
             refs: 0,
             pinned,
             last_used: now,
+            size: Size::Plain,
+            mods: false,
         };
         let id = if let Some(idx) = self.free_slots.pop() {
             self.slots[idx] = slot;
@@ -130,6 +134,21 @@ impl<T: Copy> SlotTable<T> {
         s.last_used = now;
         self.bytes = self.bytes.saturating_sub(old_bytes) + new_bytes;
         Some(old_tex)
+    }
+
+    /// The texture with larger levels that has gone longest without a user or a name in `near`: for the
+    /// room it takes. With `near_too`, else the last in `near`.
+    fn sharp_far(&self, near: &[usize], near_too: bool) -> Option<usize> {
+        let sharp = |i: usize| self.slots.get(i).is_some_and(|s| s.tex.is_some() && matches!(s.size, Size::Sharp(_)));
+        let far = (0..self.slots.len()).filter(|&i| sharp(i) && !near.contains(&i)).min_by_key(|&i| self.slots[i].last_used);
+        far.or_else(|| near.iter().rev().copied().find(|&i| near_too && sharp(i)))
+    }
+
+    fn sharp(&self) -> (usize, usize) {
+        self.slots.iter().filter(|s| s.tex.is_some()).fold((0, 0), |(n, b), s| match s.size {
+            Size::Sharp(plain) => (n + 1, b + s.bytes.saturating_sub(plain)),
+            _ => (n, b),
+        })
     }
 
     fn add_bytes(&mut self, index: usize, extra: usize) {
@@ -211,6 +230,9 @@ pub struct TextureCache {
     /// Soft cap for streamed textures before [`Self::prune`] evicts unused (`refs == 0`) slots.
     /// `usize::MAX` on desktop; set to `38 MiB` on the Vita.
     pub budget_bytes: usize,
+    /// What of the budget is kept for the textures mods bring, and which those are by their names.
+    pub mods_share: usize,
+    pub of_mods: Option<Box<dyn Fn(&str) -> bool>>,
     /// Most mip levels uploaded per texture through glCompressedTexImage2D. 1 on the Vita:
     /// vitaGL grows a compressed texture's storage with sceClibMspaceRealloc for each level
     /// above 0, and that copy ran past the end of the VRAM pool (two core dumps on the user's Vita).
@@ -250,6 +272,8 @@ impl TextureCache {
             white,
             bytes: 0,
             budget_bytes: usize::MAX,
+            mods_share: 0,
+            of_mods: None,
             max_levels: u32::MAX,
             gxm_direct: false,
             no_room: false,
@@ -469,6 +493,7 @@ impl TextureCache {
             return None;
         };
         let id = self.table.insert(path, tex, uploaded_bytes, true);
+        self.mark_mods(id);
         self.bytes = self.table.bytes;
         Some(id)
     }
@@ -490,6 +515,7 @@ impl TextureCache {
             return None;
         };
         let id = self.table.insert(path, tex, uploaded_bytes, false);
+        self.mark_mods(id);
         self.bytes = self.table.bytes;
         Some(id)
     }
@@ -514,6 +540,99 @@ impl TextureCache {
         }
     }
 
+    fn mark_mods(&mut self, id: usize) {
+        let Some(slot) = self.table.slots.get_mut(id) else { return };
+        slot.mods = self.of_mods.as_ref().zip(slot.path.as_deref()).is_some_and(|(of, path)| of(path));
+    }
+
+    /// How many textures of mods are on the GPU, and their bytes without larger levels.
+    pub fn mods(&self) -> (usize, usize) {
+        let own = self.table.slots.iter().filter(|s| s.tex.is_some() && s.mods);
+        own.fold((0, 0), |(n, b), s| (n + 1, b + if let Size::Sharp(plain) = s.size { plain } else { s.bytes }))
+    }
+
+    /// The cooked name of streamed or kept texture `id`.
+    pub fn name(&self, id: usize) -> Option<&str> {
+        self.table.slots.get(id).filter(|s| s.tex.is_some())?.path.as_deref()
+    }
+
+    /// The name of texture `id` when nobody has looked yet whether there is a larger one of it.
+    pub fn plain_name(&self, id: usize) -> Option<&str> {
+        self.table.slots.get(id).filter(|s| s.tex.is_some() && s.size == Size::Plain)?.path.as_deref()
+    }
+
+    pub fn set_size(&mut self, id: usize, size: Size) {
+        if let Some(s) = self.table.slots.get_mut(id) {
+            s.size = size;
+        }
+    }
+
+    pub fn bytes_of(&self, id: usize) -> usize {
+        self.table.slots.get(id).map_or(0, |s| s.bytes)
+    }
+
+    /// How many textures have larger levels now, and the bytes those take over the plain ones.
+    pub fn sharp(&self) -> (usize, usize) {
+        self.table.sharp()
+    }
+
+    /// Whether the plain textures have come into the last sixteenth of the budget while others have
+    /// larger levels.
+    pub fn over_share(&self) -> bool {
+        self.bytes > self.budget_bytes - self.budget_bytes / 16
+    }
+
+    /// See [`SlotTable::sharp_far`].
+    pub fn sharp_far(&self, near: &[usize], near_too: bool) -> Option<usize> {
+        self.table.sharp_far(near, near_too)
+    }
+
+    /// Texture `id` made of `bytes`, the same picture at another size (`poured`: its chain, on the GPU
+    /// already), under the same number. False, and it stays as it was, without the room.
+    pub fn resize(&mut self, gl: &glow::Context, id: usize, bytes: &[u8], poured: Option<Pour>, plain: bool) -> bool {
+        let (Some(t), had) = (GpuTexture::parse(bytes), self.bytes_of(id)) else { return false };
+        let before = match self.table.slots.get(id).map(|s| s.size) {
+            Some(Size::Sharp(plain)) => plain,
+            Some(_) => had,
+            None => return false,
+        };
+        if self.no_room {
+            return false;
+        }
+        let new = match poured {
+            Some(p) => unsafe {
+                let Ok(tex) = gl.create_texture() else { return false };
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                Self::set_sampling(gl, true);
+                if !p.install(Self::formats(t.dxt).1, t.width, t.height, t.levels) {
+                    gl.delete_texture(tex);
+                    return false;
+                }
+                Self::set_sampling(gl, true);
+                Some((tex, t.chain.len()))
+            },
+            // On the Vita it did not get its room.
+            None if cfg!(target_os = "vita") => None,
+            None => self.upload_stored(gl, &t),
+        };
+        let Some((tex, len)) = new else { return false };
+        if let Some(old) = self.table.replace(id, tex, len) {
+            unsafe { gl.delete_texture(old) };
+        }
+        self.bytes = self.table.bytes;
+        self.set_size(id, if plain { Size::Plain } else { Size::Sharp(before) });
+        true
+    }
+
+    /// The block format as GL and as the GPU name it.
+    fn formats(dxt: u8) -> (u32, u32) {
+        match dxt {
+            1 => (DXT1_RGBA, gxm_tex::GXM_UBC1_ABGR),
+            3 => (DXT3, gxm_tex::GXM_UBC2_ABGR),
+            _ => (DXT5, gxm_tex::GXM_UBC3_ABGR),
+        }
+    }
+
     unsafe fn set_sampling(gl: &glow::Context, mipmapped: bool) {
         let min = if mipmapped { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR };
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min as i32);
@@ -530,21 +649,16 @@ impl TextureCache {
         None
     }
 
-    /// The bytes a texture may still have before the larger levels (`nvv_cooked::fine`) are
-    /// left off: the budget is the plain levels' first.
-    fn room(&self) -> usize {
-        (self.budget_bytes - self.budget_bytes / 8).saturating_sub(self.bytes)
+    /// The bytes the larger levels (`nvv_cooked::fine`) may still take: the last eighth of the
+    /// budget is the plain levels', and what is left of the mods' share theirs.
+    pub fn room(&self) -> usize {
+        let theirs = if self.mods_share == 0 { 0 } else { self.mods_share.saturating_sub(self.mods().1) };
+        (self.budget_bytes - self.budget_bytes / 8).saturating_sub(self.bytes + theirs)
     }
 
     /// A texture stored for the GPU (`nvv_cooked::gputex`): on the Vita one copy.
     fn upload_stored(&mut self, gl: &glow::Context, t: &GpuTexture) -> Option<(glow::Texture, usize)> {
-        let t = &t.within(self.room());
-        self.stats.finer += (t.extra > 0) as usize;
-        let (glf, gxmf) = match t.dxt {
-            1 => (DXT1_RGBA, gxm_tex::GXM_UBC1_ABGR),
-            3 => (DXT3, gxm_tex::GXM_UBC2_ABGR),
-            _ => (DXT5, gxm_tex::GXM_UBC3_ABGR),
-        };
+        let (glf, gxmf) = Self::formats(t.dxt);
         unsafe {
             let tex = gl.create_texture().ok()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
@@ -697,6 +811,26 @@ impl TextureCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn larger_levels_go_back_the_farthest_first() {
+        let mut t: SlotTable<u32> = SlotTable::new();
+        let ids: Vec<usize> = (0..4).map(|k| t.insert(&format!("{k}.dds"), k, 100, false)).collect();
+        assert_eq!(t.sharp_far(&ids, true), None);
+        for &i in &ids[..3] {
+            t.slots[i].size = Size::Sharp(100);
+            t.replace(i, 9, 400);
+        }
+        assert_eq!((t.sharp(), t.bytes), ((3, 900), 1300));
+        // Those near the eye keep theirs, unless the plain ones need the room.
+        assert_eq!(t.sharp_far(&[ids[0], ids[3]], false), Some(ids[1]));
+        assert_eq!(t.sharp_far(&ids, false), None);
+        assert_eq!(t.sharp_far(&ids, true), Some(ids[2]));
+        // One that comes in anew under the number is a plain one.
+        t.take(ids[1]);
+        let again = t.insert("5.dds", 5, 100, false);
+        assert_eq!((again, t.slots[again].size, t.sharp()), (ids[1], Size::Plain, (2, 600)));
+    }
 
     #[test]
     fn slot_table_evicts_lru_unpinned_and_reuses_slots() {

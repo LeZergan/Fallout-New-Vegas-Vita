@@ -169,6 +169,10 @@ pub struct FirstPersonRig {
 
 impl FirstPersonRig {
     /// How much of it shows (a Stealth Boy's cloak): 1 draws it as it is.
+    pub fn textures(&mut self, out: &mut Vec<(f32, usize)>) {
+        self.set.textures_near(None, 0.0, out);
+    }
+
     pub fn set_opacity(&mut self, o: f32) {
         self.set.opacity = if o < 1.0 { (0..self.set.placed.len()).map(|i| (i, o)).collect() } else { Default::default() };
     }

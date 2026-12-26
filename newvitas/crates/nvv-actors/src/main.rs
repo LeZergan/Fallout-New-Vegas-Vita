@@ -47,6 +47,7 @@ mod looks;
 mod loose;
 mod objects;
 mod outfits;
+mod packing;
 mod opening;
 mod imads;
 mod weapon;
@@ -127,6 +128,9 @@ struct Model {
 /// Whether the model `j` asks for is in the plain game's cook as it would be made now: its key names all it is made
 /// from (parts, textures, colours, the face's shape), so it is, but for files a mod has.
 fn stands(o: &nvv_cook::over::Over, j: &Job) -> bool {
+    if !j.named {
+        return false;
+    }
     let folders: Vec<&str> = j.parts.iter().map(|p| p.model.rsplit_once('\\').map_or(p.model.as_str(), |(f, _)| f)).collect();
     if o.touches_skeletons() || o.touches_in(&folders) {
         return false;
@@ -148,6 +152,8 @@ struct Job {
     parts: Vec<PartSpec>,
     hat: bool,
     skin: Option<Skin>,
+    /// Its key names all it is made from ([`stands`]). The race menu's do not: they name whose face it is.
+    named: bool,
 }
 
 struct Out {
@@ -157,7 +163,9 @@ struct Out {
     skeletons: HashMap<String, Option<(String, Skeleton)>>,
     models: HashMap<String, Option<String>>,
     anims: HashMap<String, Option<String>>,
-    weapon_rigs: HashMap<String, weapon_motion::Rig>,
+    weapon_rigs: HashMap<String, std::sync::Arc<weapon_motion::Rig>>,
+    /// What this and its helpers make once for all of them.
+    made: std::sync::Arc<Made>,
     /// Clips sampled ahead ([`Out::clips_ahead`]), by path, until they are asked for.
     sampled: HashMap<String, Option<Sampled>>,
     /// Faces are painted later, all at once ([`Out::paint_faces`]).
@@ -166,6 +174,9 @@ struct Out {
     /// The face pictures and their tints read so far, by path, and how each shines.
     face_bases: HashMap<String, Option<std::sync::Arc<FaceBase>>>,
     egts: HashMap<String, Option<std::sync::Arc<fnv_actor::facegen::Egt>>>,
+    /// The mean colours of the skin pictures read so far, and the tones made of them.
+    means: HashMap<String, Option<[f32; 3]>>,
+    tones: HashMap<(String, String, Vec<u64>), Option<[f32; 3]>>,
     /// Where a cooked clip came from, by cooked name (the weapon's own parts are baked from it).
     clip_paths: HashMap<String, String>,
     /// A cooked clip's length and text keys (seconds from its start), by cooked name.
@@ -207,19 +218,45 @@ struct Out {
     measuring: bool,
     /// Set (to the skeleton's path) while models are only listed for [`Out::bake_queue`].
     defer: Option<String>,
+    /// Whether the models listed so name all they are made from ([`Job::named`]).
+    named: bool,
     queue: Vec<Job>,
     /// What sequences change of the cooked models' looks. Added to `actors/looks.txt` when
     /// this goes.
     looks: nvv_cooked::looks::Looks,
 }
 
+/// What the helpers of one cook share ([`Out::made`]).
+#[derive(Default)]
+struct Made {
+    clips: nvv_cook::shared::Memo<String, Option<Sampled>>,
+    /// The weapons', loose things' and effects' models ([`weapon::model_swapped`]).
+    models: nvv_cook::shared::Memo<String, Result<weapon::Made, String>>,
+    /// The motions of a weapon's own parts.
+    motions: nvv_cook::shared::Memo<String, Option<String>>,
+}
+
 /// An animation file sampled for a skeleton.
+#[derive(Clone)]
 struct Sampled {
     name: String,
-    file: Vec<u8>,
+    /// Until it is written.
+    file: Option<AnimFile>,
     len: f32,
     keys: Vec<(f32, String)>,
     speed: Option<f32>,
+}
+
+/// Tells a skeleton from the others: its bones and how they stand.
+fn mark(sk: &Skeleton) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    for b in &sk.bones {
+        (&b.name, b.parent).hash(&mut h);
+        let p = pose_of(&b.local);
+        p.t.iter().chain(&p.q).chain([&p.s]).for_each(|v| v.to_bits().hash(&mut h));
+    }
+    h.finish()
 }
 
 /// The clip `c` sampled for `sk`; none when it can not be read or moves none of its bones.
@@ -283,7 +320,7 @@ fn sample_clip(vfs: &nvv_cook::Vfs, schema: &fnv_nif::schema::Schema, c: &str, s
         );
     }
     let name = format!("{}.nvk", if shot { short_hash(&format!("{c}|30")) } else { short_hash(c) });
-    let file = AnimFile { fps, bones, frames }.to_packed();
+    let file = Some(AnimFile { fps, bones, frames });
     let root = seq.tracks.iter().find(|t| t.node_name.is_some() && t.node_name == seq.accum_root_name).and_then(|t| match &t.data {
         fnv_nif::anim::TrackData::Transform(tt) => {
             let (a, b) = (tt.translation.sample(seq.start_time)?, tt.translation.sample(seq.stop_time)?);
@@ -298,6 +335,9 @@ fn sample_clip(vfs: &nvv_cook::Vfs, schema: &fnv_nif::schema::Schema, c: &str, s
 
 impl Drop for Out {
     fn drop(&mut self) {
+        if !std::thread::panicking() {
+            packing::done();
+        }
         nvv_cooked::wanted::add(&self.dir, &self.wanted).expect("the textures' sizes");
         // (Clips never cooked, of a creature's folder that has more, are left out as the parts are joined.)
         use nvv_cooked::lists;
@@ -330,11 +370,14 @@ impl Out {
             models: HashMap::new(),
             anims: HashMap::new(),
             weapon_rigs: HashMap::new(),
+            made: Default::default(),
             sampled: HashMap::new(),
             faces_later: false,
             face_jobs: Vec::new(),
             face_bases: HashMap::new(),
             egts: HashMap::new(),
+            means: HashMap::new(),
+            tones: HashMap::new(),
             clip_paths: HashMap::new(),
             clip_keys: HashMap::new(),
             speeds: HashMap::new(),
@@ -353,6 +396,7 @@ impl Out {
             helpers: Vec::new(),
             measuring: false,
             defer: None,
+            named: true,
             queue: Vec::new(),
             looks: Default::default(),
         }
@@ -374,7 +418,7 @@ impl Out {
 
     /// Samples and writes these clips (each that [`Out::clip`] is asked for next) on many threads.
     fn clips_ahead(&mut self, clips: &[(String, Skeleton)]) {
-        let made = self.on_helpers(clips, |h, (c, sk)| sample_clip(&h.vfs, &h.schema, c, sk).inspect(|m| h.write("anims", &m.name, &m.file)));
+        let made = self.on_helpers(clips, |h, (c, sk)| h.sample(c, sk));
         self.sampled.extend(clips.iter().map(|(c, _)| c.clone()).zip(made));
     }
 
@@ -383,7 +427,9 @@ impl Out {
     fn on_helpers<T: Sync, R: Send>(&mut self, items: &[T], job: impl Fn(&mut Out, &T) -> R + Sync) -> Vec<R> {
         let n = nvv_cook::shared::threads().min(items.len());
         while self.helpers.len() < n {
-            self.helpers.push(Out::new(self.dir.clone(), self.vfs.reopen(), self.schema.clone()));
+            let mut h = Out::new(self.dir.clone(), self.vfs.reopen(), self.schema.clone());
+            h.made = self.made.clone();
+            self.helpers.push(h);
         }
         let mut helpers = std::mem::take(&mut self.helpers);
         for h in &mut helpers[..n] {
@@ -416,17 +462,15 @@ impl Out {
         done.into_iter().map(|(_, r)| r).collect()
     }
 
-    /// The vertex positions (x, y, z, batch after batch) [`Out::model`] would cook for each
-    /// of `looks`, in their order, without writing a model. The creator compares hundreds of
-    /// shapes of each face this way.
-    pub(crate) fn positions_of(&mut self, sk: &Skeleton, hat: bool, looks: &[(Vec<PartSpec>, Skin)]) -> Vec<Option<Vec<f32>>> {
-        self.on_helpers(looks, |h, (parts, skin)| {
-            h.measuring = true;
-            let shapes = h.shapes(sk, parts, hat, Some(skin));
-            let at = shapes.map(|s| positions(&h.model_file(sk, &s).file));
-            h.measuring = false;
-            at
-        })
+    /// The vertex positions (x, y, z, batch after batch) of the model [`Out::model`] would cook
+    /// of these, without writing one. The creator compares hundreds of shapes of each face this
+    /// way.
+    pub(crate) fn positions_of(&mut self, sk: &Skeleton, hat: bool, parts: &[PartSpec], skin: &Skin) -> Option<Vec<f32>> {
+        self.measuring = true;
+        let shapes = self.shapes(sk, parts, hat, Some(skin));
+        let at = shapes.map(|s| positions(&self.model_file(sk, &s).file));
+        self.measuring = false;
+        at
     }
 
     /// Bakes the models listed while `defer` was set. Their names were given out already;
@@ -540,6 +584,30 @@ impl Out {
         nvv_cook::over::write_whole(&p.join(name), bytes).expect("actor file");
     }
 
+    /// Has a file packed and written by a worker (`packing`): not at all when mods are cooked
+    /// and it is as the plain game's.
+    pub(crate) fn write_packed(&self, sub: &'static str, name: &str, file: impl packing::Packed) {
+        let name = name.to_string();
+        packing::write(self.dir.join(fmt::ACTOR_DIR).join(sub).join(&name), move || {
+            let was = nvv_cook::over::over().and_then(|o| nvv_cooked::texpak::read_actor_file(&o.base, sub, &name));
+            match was {
+                Some(was) => file.over(&was),
+                None => Some(file.packed()),
+            }
+        });
+    }
+
+    /// The clip `c` sampled for `sk`, and written.
+    fn sample(&self, c: &str, sk: &Skeleton) -> Option<Sampled> {
+        self.made.clips.get(format!("{c}|{}", mark(sk)), || {
+            let mut m = sample_clip(&self.vfs, &self.schema, c, sk)?;
+            if let Some(file) = m.file.take() {
+                self.write_packed("anims", &m.name, file);
+            }
+            Some(m)
+        })
+    }
+
     fn texture(&mut self, path: &str) -> Option<String> {
         if let Some(k) = self.textures.get(path) {
             return k.clone();
@@ -601,7 +669,7 @@ impl Out {
             let file = SkeletonFile {
                 bones: sk.bones.iter().map(|b| SkeletonBone { name: b.name.clone(), parent: b.parent.map(|p| p as u16), bind: pose_of(&b.local) }).collect(),
             };
-            self.write("skeletons", &name, &file.to_packed());
+            self.write_packed("skeletons", &name, file);
             (name, sk)
         });
         if let (Some(b), Some((name, _))) = (&bytes, &r) {
@@ -781,7 +849,7 @@ impl Out {
         for c in candidates {
             let made = match self.sampled.remove(c) {
                 Some(ahead) => ahead,
-                None => sample_clip(&self.vfs, &self.schema, c, sk).inspect(|m| self.write("anims", &m.name, &m.file)),
+                None => self.sample(c, sk),
             };
             let Some(m) = made else { continue };
             self.clip_paths.insert(m.name.clone(), c.clone());
@@ -813,7 +881,7 @@ impl Out {
         }
         if let Some(skeleton) = &self.defer {
             let name = model_name(key);
-            self.queue.push(Job { key: key.to_string(), skeleton: skeleton.clone(), parts: parts.to_vec(), hat, skin: skin.cloned() });
+            self.queue.push(Job { key: key.to_string(), skeleton: skeleton.clone(), parts: parts.to_vec(), hat, skin: skin.cloned(), named: self.named });
             self.models.insert(key.to_string(), Some(name.clone()));
             return Some(name);
         }
@@ -971,11 +1039,11 @@ impl Out {
         for (b, first, n, set) in face_parts {
             self.face_lines.push(format!("{name} {b} {first} {n} {set}"));
         }
-        self.write("models", &name, &file.to_packed());
+        self.write_packed("models", &name, file);
         // The sidecar: only where something can go (a skinned body: partitions seen).
         if parts.iter().any(|b| b.iter().any(|&p| p != fmt::NO_PART)) {
             let stem = name.trim_end_matches(".nvm");
-            self.write("parts", &format!("{stem}.nvp"), &nvv_cooked::actors::PartsFile { batches: parts }.to_packed());
+            self.write_packed("parts", &format!("{stem}.nvp"), nvv_cooked::actors::PartsFile { batches: parts });
             self.bump("models with body parts");
         }
         self.bump("models");
@@ -1424,9 +1492,30 @@ fn dds_mean(bytes: &[u8]) -> Option<[f32; 3]> {
 /// 449 of the game's 2,802 people were too pale; over 1 a vertex colour cannot say). An
 /// approximation of adding the offset image to the texture (NVForever `facegen::add_offset`)
 /// until per-actor face textures are cooked.
+///
+/// The game's people share a few heads and skins: each is read once (reading them again for
+/// everyone was 190 of the people's 222 s, 2026-12-26).
 fn tone(out: &mut Out, egt_path: &str, texture: Option<&str>, fgts: &[f64]) -> Option<[f32; 3]> {
-    let egt = fnv_actor::facegen::Egt::parse(&out.vfs.read(egt_path)?).ok()?;
-    let mean = dds_mean(&out.vfs.read(texture?)?)?;
+    let texture = texture?;
+    let key = (egt_path.to_string(), texture.to_string(), fgts.iter().map(|v| v.to_bits()).collect());
+    if let Some(t) = out.tones.get(&key) {
+        return *t;
+    }
+    let t = tone_of(out, egt_path, texture, fgts);
+    out.tones.insert(key, t);
+    t
+}
+
+fn tone_of(out: &mut Out, egt_path: &str, texture: &str, fgts: &[f64]) -> Option<[f32; 3]> {
+    let egt = out.egt(egt_path)?;
+    let mean = match out.means.get(texture) {
+        Some(m) => *m,
+        None => {
+            let m = out.vfs.read(texture).and_then(|b| dds_mean(&b));
+            out.means.insert(texture.to_string(), m);
+            m
+        }
+    }?;
     let off = egt.offset(fgts, &[]);
     let n = off.len().max(1) as f32;
     let mut m = [0f32; 3];
@@ -2120,7 +2209,10 @@ fn main() {
         let cdir = out_dir.join("combat");
         std::fs::create_dir_all(&cdir).unwrap();
         std::fs::write(cdir.join("rules.json"), serde_json::json!({ "rules": rules, "tuning": tuning }).to_string()).unwrap();
-        let lines = |m: Vec<(FormId, String)>| m.into_iter().map(|(id, j)| format!("{:08X} {j}\n", id.0)).collect::<String>();
+        let lines = |mut m: Vec<(FormId, String)>| {
+            m.sort_by_key(|(id, _)| id.0);
+            m.into_iter().map(|(id, j)| format!("{:08X} {j}\n", id.0)).collect::<String>()
+        };
         std::fs::write(cdir.join("weapons.jsonl"), lines(combat.weapons.iter().map(|(id, w)| (*id, serde_json::to_string(w).unwrap())).collect())).unwrap();
         std::fs::write(cdir.join("armor.jsonl"), lines(combat.armor.iter().map(|(id, a)| (*id, serde_json::to_string(a).unwrap())).collect())).unwrap();
         write_ammo_effects(&cdir, &combat).expect("write ammo effects");
@@ -2145,45 +2237,49 @@ fn main() {
         let actor_forms = ActorForms::build(&lo, &schema);
         let form_store = FormStore::build(&lo, &schema);
         let resolver = Resolver { actors: &actor_forms, forms: &form_store };
-        let mut list = String::new();
-        for id in ids {
-            let Some(w) = combat.weapons.get(&id) else { continue };
-            match weapon::cook_weapon_with(&lo, &schema, &combat, &mut out, id, &listing, &soun_edids) {
+        // Many at once; what they say is put together in their order.
+        let made = out.on_helpers(&ids, |out, &id| {
+            let w = combat.weapons.get(&id)?;
+            match weapon::cook_weapon_with(&lo, &schema, &combat, out, id, &listing, &soun_edids) {
                 Ok(t) => {
                     let ap = fnv_combat::vats::shot_ap_cost(w, &rules.ap_attack);
                     let actor = fnv_combat::spread::vats_actor_spread(&rules, &tuning, w, &stance);
                     let cone = fnv_combat::spread::cone_deg(actor, 0.0, w, &[]);
                     let modl = fnv_world::fields::winner(&lo, id.0).and_then(|(_, rec)| rec.subrecords().ok()).and_then(|s| s.iter().find(|s| &s.sig == b"MODL").map(|s| s.data.split(|&b| b == 0).next().unwrap_or(&[]).iter().map(|&b| b as char).collect::<String>())).unwrap_or_default();
-                    let (clips_text, reload_clip) = firstperson::weapon_clips_with_reload(&mut out, w);
-                    let mut reload_sounds = reload_clip.as_deref().map(|c| weapon::cook_reload_sounds_from_clip(&lo, &mut out, c, &soun_edids, &listing)).unwrap_or_default();
+                    let (clips_text, reload_clip) = firstperson::weapon_clips_with_reload(out, w);
+                    let mut reload_sounds = reload_clip.as_deref().map(|c| weapon::cook_reload_sounds_from_clip(&lo, out, c, &soun_edids, &listing)).unwrap_or_default();
                     if reload_sounds.is_empty() {
                         let edid_str = w.edid.as_deref().unwrap_or("");
-                        reload_sounds = weapon::cook_reload_sounds_fallback(&lo, &mut out, edid_str, &soun_edids, &listing);
+                        reload_sounds = weapon::cook_reload_sounds_fallback(&lo, out, edid_str, &soun_edids, &listing);
                     }
                     // A thrown weapon with no shot sound of its own: its attack clip's.
                     let thrown = w.anim_type.as_deref().is_some_and(|a| fnv_sim::forms::THROWN_ANIM_TYPES.contains(&a));
                     if thrown && !t.lines().any(|l| l.starts_with("sound fire ")) {
                         let attack: Vec<&str> = clips_text.lines().filter_map(|l| l.strip_prefix("fp_attack ").or_else(|| l.strip_prefix("tp_attack "))).collect();
-                        reload_sounds += &weapon::cook_throw_sound(&lo, &mut out, &attack, &soun_edids, &listing);
+                        reload_sounds += &weapon::cook_throw_sound(&lo, out, &attack, &soun_edids, &listing);
                     }
-                    let worn = firstperson::weapon_addon_layer(&actor_forms, &resolver, &mut out, id.0).map_or(String::new(), |m| format!("fp_worn {m}\n"));
+                    let worn = firstperson::weapon_addon_layer(&actor_forms, &resolver, out, id.0).map_or(String::new(), |m| format!("fp_worn {m}\n"));
                     // The bolt, lever or pump worked after the shot (a melee swing's own sound is
                     // its `fire`).
                     if !clips_text.lines().any(|l| l.starts_with("melee ")) && !thrown {
                         if let Some(c) = clips_text.lines().find_map(|l| l.strip_prefix("fp_attack ")) {
-                            reload_sounds += &weapon::cook_clip_sounds(&lo, &mut out, c, "attack", &soun_edids, &listing);
+                            reload_sounds += &weapon::cook_clip_sounds(&lo, out, c, "attack", &soun_edids, &listing);
                         }
                     }
-                    let motion = weapon_motion::cook(&mut out, &t, &clips_text);
-                    let text = t + &motion + &reload_sounds + &format!("vats {ap:.1} {cone:.3}\n") + &clips_text + &worn + &weapon::weapon_fx(&lo, &combat, &fx, &mut out, id, w, &modl, &listing);
+                    let motion = weapon_motion::cook(out, &t, &clips_text);
+                    let text = t + &motion + &reload_sounds + &format!("vats {ap:.1} {cone:.3}\n") + &clips_text + &worn + &weapon::weapon_fx(&lo, &combat, &fx, out, id, w, &modl, &listing);
                     let name = text.lines().find_map(|l| l.strip_prefix("name ")).unwrap_or("?").to_string();
                     std::fs::write(out_dir.join("weapon").join(format!("{:08X}.txt", id.0)), &text).unwrap();
                     println!("{:08X} {name}: {} clips", id.0, text.lines().filter(|l| l.starts_with("fp_") || l.starts_with("tp_")).count());
-                    list += &format!("{:08X} {name}\n", id.0);
+                    Some(format!("{:08X} {name}\n", id.0))
                 }
-                Err(e) => eprintln!("{:08X}: {e}", id.0),
+                Err(e) => {
+                    eprintln!("{:08X}: {e}", id.0);
+                    None
+                }
             }
-        }
+        });
+        let list: String = made.into_iter().flatten().collect();
         std::fs::write(out_dir.join("weapon").join("list.txt"), &list).unwrap();
         println!("{:?}", out.stats);
         return;
@@ -2421,7 +2517,9 @@ fn main() {
             }
         }
     };
-    refs.extend(templates.iter().map(|(&b, &sig)| (b, sig, spawns::TEMPLATE_CELL)));
+    let mut made: Vec<(u32, [u8; 4], u32)> = templates.iter().map(|(&b, &sig)| (b, sig, spawns::TEMPLATE_CELL)).collect();
+    made.sort();
+    refs.extend(made);
     // The people whose clothes the game changes (`outfits.rs`): cooked in layers too.
     let dressers = {
         let functions = Path::new(&args[1]).join("..").join("script").join("functions.json");

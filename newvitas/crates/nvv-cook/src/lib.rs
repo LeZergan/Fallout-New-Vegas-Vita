@@ -1428,38 +1428,42 @@ impl<'a> Cooker<'a> {
         let mut data = WaterData::default();
         let mut type_index: HashMap<u32, Option<u16>> = HashMap::new();
         let mut depth = nvv_cooked::water::DepthMap { tiles: Vec::new() };
-        for y in -64..64 {
-            for x in -64..64 {
-                let Some(cell) = self.store.exterior_cell(world, x, y) else { continue };
-                let rec = self.store.read(&cell.record)?;
-                let info = nvv_esm::typed::cell_info(&rec);
-                if info.flags & 2 == 0 {
-                    continue;
-                }
-                stats.cells_with_water += 1;
-                // XCLW 3.4e38 means "no height of its own" [observed: NVForever world.md].
-                let Some(height) = info.water_height.filter(|h| *h < 1e30).or(default_height) else { continue };
-                let Some(ty) = esm::cell_water_type(&rec, &self.store.remapper(rec.plugin)).or(default_type) else { continue };
-                let scene = self.store.load_scene_cell(cell)?;
-                let lowest = scene.land.as_ref().and_then(|l| l.heights.as_ref()).map(|h| h.iter().copied().fold(f32::MAX, f32::min));
-                if lowest.is_some_and(|m| m >= height) {
-                    continue; // under the land everywhere
-                }
-                let look = match type_index.get(&ty) {
-                    Some(known) => *known,
-                    None => {
-                        let look = self.water_look(ty)?.map(|l| {
-                            data.types.push(l);
-                            (data.types.len() - 1) as u16
-                        });
-                        type_index.insert(ty, look);
-                        look
-                    }
-                };
-                let Some(look) = look else { continue };
-                data.cells.push(WaterCell { grid: (x, y), height, look });
-                depth.tiles.extend(nvv_cooked::water::DepthMap::tile(scene.land.as_ref().and_then(|l| l.heights.as_deref()), height));
+        // Each cell's water and the land under it: read on many threads, put together in the cells' order.
+        let store = &*self.store;
+        let wet = |&(x, y): &(i32, i32)| -> std::io::Result<Option<(f32, u32, Option<Box<[f32]>>)>> {
+            let Some(cell) = store.exterior_cell(world, x, y) else { return Ok(None) };
+            let rec = store.read(&cell.record)?;
+            let info = nvv_esm::typed::cell_info(&rec);
+            if info.flags & 2 == 0 {
+                return Ok(None);
             }
+            // XCLW 3.4e38 means "no height of its own" [observed: NVForever world.md].
+            let height = info.water_height.filter(|h| *h < 1e30).or(default_height);
+            let ty = esm::cell_water_type(&rec, &store.remapper(rec.plugin)).or(default_type);
+            let (Some(height), Some(ty)) = (height, ty) else { return Ok(Some((f32::MIN, 0, None))) };
+            Ok(Some((height, ty, store.load_scene_cell(cell)?.land.and_then(|l| l.heights))))
+        };
+        let grid: Vec<(i32, i32)> = (-64..64).flat_map(|y| (-64..64).map(move |x| (x, y))).collect();
+        for ((x, y), found) in grid.iter().copied().zip(shared::each(&grid, wet)) {
+            let Some((height, ty, heights)) = found? else { continue };
+            stats.cells_with_water += 1;
+            if ty == 0 || heights.as_ref().is_some_and(|h| h.iter().copied().fold(f32::MAX, f32::min) >= height) {
+                continue; // none, or under the land everywhere
+            }
+            let look = match type_index.get(&ty) {
+                Some(known) => *known,
+                None => {
+                    let look = self.water_look(ty)?.map(|l| {
+                        data.types.push(l);
+                        (data.types.len() - 1) as u16
+                    });
+                    type_index.insert(ty, look);
+                    look
+                }
+            };
+            let Some(look) = look else { continue };
+            data.cells.push(WaterCell { grid: (x, y), height, look });
+            depth.tiles.extend(nvv_cooked::water::DepthMap::tile(heights.as_deref(), height));
         }
         stats.cells_written = data.cells.len();
         stats.types = data.types.len();

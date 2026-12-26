@@ -76,8 +76,12 @@ fn main() {
     for (&t, &k) in &key_of_tri {
         by_key.entry(k).or_default().push(t);
     }
-    let (mut bytes, mut tris, mut seams, mut too_big, mut cover) = (0usize, 0usize, 0usize, 0usize, 0usize);
-    for (key, mut list) in by_key {
+    // Each cell's file on a thread of its own: what it packs to, its triangles, seams and cover edges.
+    let places: Vec<(Key, Vec<u32>)> = by_key.into_iter().collect();
+    let made = nvv_cook::shared::each(&places, |(key, list)| {
+        let key = *key;
+        let (mut seams, mut cover) = (0usize, 0usize);
+        let mut list = list.clone();
         list.sort();
         let mut file = NavFile::default();
         let mut local: HashMap<u32, u16> = HashMap::new();
@@ -118,8 +122,7 @@ fn main() {
             file.tris.push(NavTri { id: t, v, next, flags });
         }
         if !ok {
-            too_big += 1;
-            continue;
+            return (None, seams, cover);
         }
         let rel = match key {
             Key::Ext(w, x, y) => exterior_path(w, x, y),
@@ -128,9 +131,17 @@ fn main() {
         let path = cooked.join(&rel);
         std::fs::create_dir_all(path.parent().unwrap()).expect("nav folder");
         let b = file.to_packed();
-        bytes += b.len();
-        tris += file.tris.len();
+        let size = (b.len(), file.tris.len());
         std::fs::write(&path, b).expect("nav file");
+        (Some(size), seams, cover)
+    });
+    let (mut bytes, mut tris, mut seams, mut too_big, mut cover) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for (size, s, c) in made {
+        (seams, cover) = (seams + s, cover + c);
+        match size {
+            Some((b, t)) => (bytes, tris) = (bytes + b, tris + t),
+            None => too_big += 1,
+        }
     }
     let exteriors = key_of_tri.values().filter(|k| matches!(k, Key::Ext(..))).count();
     println!(

@@ -5,7 +5,7 @@
 //! size, and most of the world at more than 512 texels; under GameOS some 100 MiB lie unused. So
 //! what is over the plain pack's size is a pack of its own, a level an entry: a player who has
 //! no use for it never reads it, and one who has gets it laid before the texture's plain levels
-//! ([`with`]). A surface far off is drawn from the same levels as ever; one looked at
+//! ([`sharper`]), after everything else is in (`nvv_render::sharper`). A surface far off is drawn from the same levels as ever; one looked at
 //! closely is read by the GPU from a larger level, and under GameOS mostly from main memory, for video
 //! memory is full there. What that costs a frame has not been measured on the Vita.
 //!
@@ -17,7 +17,7 @@
 use crate::gputex::{self, GpuTexture};
 use crate::texpak::{self, Entry, Pack};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub const STEM: &str = "fine";
@@ -28,8 +28,6 @@ pub const STEPS: u8 = 2;
 /// Steps wanted of people's textures, and of all others.
 static PEOPLE: AtomicU8 = AtomicU8::new(0);
 static WORLD: AtomicU8 = AtomicU8::new(0);
-/// The GPU has room for more.
-static ROOM: AtomicBool = AtomicBool::new(true);
 
 /// How many steps over the plain size textures are read at from now on.
 pub fn want(people: u8, world: u8) {
@@ -39,11 +37,6 @@ pub fn want(people: u8, world: u8) {
 
 pub fn wanted() -> (u8, u8) {
     (PEOPLE.load(Ordering::Relaxed), WORLD.load(Ordering::Relaxed))
-}
-
-/// Told by who holds the GPU's memory: without room nothing more is read for it.
-pub fn room(there: bool) {
-    ROOM.store(there, Ordering::Relaxed);
 }
 
 /// Whose picture a texture is, by its path in the game: people's (what walks, and what it wears).
@@ -107,21 +100,30 @@ fn unpacked(b: Arc<Vec<u8>>) -> Option<Vec<u8>> {
     crate::unpack_shared(b).filter(|b| b.get(..4) == Some(MAGIC) && b.len() > gputex::HEADER)
 }
 
-/// `plain`, the texture `name` as the plain pack has it, with the larger levels wanted now laid
-/// before it; as it is where there are none, no room, or anything is not as it should be.
-pub fn with(cooked: &Path, name: &str, plain: Vec<u8>) -> Vec<u8> {
+/// How many steps over its plain size the texture `name` is wanted at now and has (read from the pack's
+/// index alone).
+pub fn steps(cooked: &Path, name: &str) -> u8 {
     let (people, world) = wanted();
-    if people.max(world) == 0 || !ROOM.load(Ordering::Relaxed) {
-        return plain;
-    }
-    larger(cooked, name, &plain, people, world).unwrap_or(plain)
+    let Some((pack, k)) = pack(cooked).zip(texpak::key_of(name)) else { return 0 };
+    entries(&pack, k, people, world).len() as u8
+}
+
+/// The texture `name` with its larger levels, at most `most` of those wanted now, laid before the plain
+/// ones; None where there are none or anything is not as it should be.
+pub fn sharper(cooked: &Path, name: &str, most: u8) -> Option<Vec<u8>> {
+    let (people, world) = wanted();
+    larger(cooked, name, &crate::read_plain_texture(cooked, name)?, people.min(most), world.min(most))
+}
+
+fn entries(pack: &Pack, k: u64, people: u8, world: u8) -> Vec<Entry> {
+    let of = |step: u8| -> Option<Entry> { [(true, people), (false, world)].into_iter().filter(|(_, most)| step <= *most).find_map(|(who, _)| pack.find(key(k, step, who))) };
+    (1..=STEPS).map_while(of).collect()
 }
 
 fn larger(cooked: &Path, name: &str, plain: &[u8], people: u8, world: u8) -> Option<Vec<u8>> {
     let t = GpuTexture::parse(plain).filter(|t| t.extra == 0)?;
     let (pack, k) = (pack(cooked)?, texpak::key_of(name)?);
-    let of = |step: u8| -> Option<Entry> { [(true, people), (false, world)].into_iter().filter(|(_, most)| step <= *most).find_map(|(who, _)| pack.find(key(k, step, who))) };
-    let entries: Vec<Entry> = (1..=STEPS).map_while(of).collect();
+    let entries = entries(&pack, k, people, world);
     if entries.is_empty() {
         return None;
     }

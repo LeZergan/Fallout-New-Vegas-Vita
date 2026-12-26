@@ -55,7 +55,7 @@ blastfx[objects]       nvv-actors    {data} {esm} {nif} {out} --explosion-fx {pl
 # The particles of what shots strike.
 impactfx[survey]       nvv-actors    {data} {esm} {nif} {out} --impact-fx {plugins}
 # The particles of placed objects: fires, smoke, steam, dust.
-placedfx[survey]       nvv-actors    {data} {esm} {nif} {out} --placed-fx {plugins}
+placedfx[objects]      nvv-actors    {data} {esm} {nif} {out} --placed-fx {plugins}
 firstperson[weapons]   nvv-actors    {data} {esm} {nif} {out} --firstperson WeapNV9mmPistol {plugins}
 arms[hostility+weapons] nvv-actors    {data} {esm} {nif} {out} --arms {plugins}
 pipboy[world]          nvv-actors    {data} {esm} {nif} {out} --pipboy {plugins}

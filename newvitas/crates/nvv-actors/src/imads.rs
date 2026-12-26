@@ -69,8 +69,8 @@ pub fn cook(lo: &LoadOrder) -> String {
 /// docs/spec-notes/screen-splatter.md §3; the combination its hypothesis].
 pub fn cook_screen_blood(lo: &LoadOrder, vfs: &mut nvv_cook::Vfs, ui: &std::path::Path) -> String {
     let mut settings = String::new();
-    for (&g, defs) in &lo.index {
-        let _ = g;
+    // (In the forms' order: the same game cooks to the same bytes.)
+    for (_, defs) in lo.index.iter().collect::<std::collections::BTreeMap<_, _>>() {
         let Some(d) = defs.last() else { continue };
         let r = lo.records[d.plugin as usize][d.ordinal as usize];
         if &r.header.sig != b"GMST" {

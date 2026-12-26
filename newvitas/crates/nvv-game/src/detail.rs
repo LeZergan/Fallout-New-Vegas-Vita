@@ -30,6 +30,9 @@ pub struct Detail {
     pub world: u8,
     /// The GPU's memory textures may take.
     pub textures: usize,
+    /// What of it is the mods' alone, whatever else is wanted: their textures come before the
+    /// larger ones of the game's ([`Detail::with_mods`]).
+    pub mods: usize,
     /// How much farther small objects are drawn.
     pub small: f32,
     /// Shadows of people outdoors, over the usual two.
@@ -39,7 +42,7 @@ pub struct Detail {
 /// The textures' share before there was a choice: 38 MiB, so that with some 38 MiB of the
 /// world's and people's shapes and the screen's own pictures they stay inside the Vita's 95 MiB
 /// of video memory. Under GameOS there are 16 MiB more of it.
-const PLAIN: Detail = Detail { people: 0, world: 0, textures: 38 * MIB, small: 1.0, shadows: 0 };
+const PLAIN: Detail = Detail { people: 0, world: 0, textures: 38 * MIB, mods: 0, small: 1.0, shadows: 0 };
 const PLAIN_GAMEOS: Detail = Detail { textures: 52 * MIB, ..PLAIN };
 
 /// What `choice` means here. The memory: a console under GameOS had 67 MiB of the GPU's share
@@ -50,11 +53,26 @@ pub fn detail(choice: Choice, gameos: bool) -> Detail {
         (false, Choice::High) => Detail { people: 1, textures: 48 * MIB, ..PLAIN },
         (true, Choice::Standard) => PLAIN_GAMEOS,
         (true, Choice::Auto) => Detail { people: 1, textures: 76 * MIB, small: 1.15, ..PLAIN_GAMEOS },
-        (true, Choice::High) => Detail { people: 2, world: 1, textures: 100 * MIB, small: 1.3, shadows: 1 },
+        (true, Choice::High) => Detail { people: 2, world: 1, textures: 100 * MIB, small: 1.3, shadows: 1, mods: 0 },
     }
 }
 
+/// The most the mods' share of the textures' memory is. Without GameOS it is what High asks for
+/// over the plain textures; under GameOS what Auto does.
+pub const MODS_MOST: usize = 10 * MIB;
+pub const MODS_MOST_GAMEOS: usize = 24 * MIB;
+
 impl Detail {
+    /// With mods that bring `bytes` of textures: a share of the memory for them, as large as they
+    /// are up to [`MODS_MOST`]. Over the plain textures' own where there is room for it, else out
+    /// of the larger ones'; and with a full share nothing is drawn farther off than usual.
+    pub fn with_mods(self, bytes: usize, gameos: bool) -> Detail {
+        let (plain, most) = if gameos { (PLAIN_GAMEOS, MODS_MOST_GAMEOS) } else { (PLAIN, MODS_MOST) };
+        let mods = bytes.min(most);
+        let left = 1.0 - mods as f32 / most as f32;
+        Detail { textures: self.textures.max(plain.textures + mods), mods, small: 1.0 + (self.small - 1.0) * left, shadows: if mods == most { 0 } else { self.shadows }, ..self }
+    }
+
     /// What is over the usual view distance and shadows goes first where frames come late:
     /// `at` is `Quality::at`, all of it at 1 and none two steps down.
     pub fn extra(&self, at: f32) -> (f32, usize) {
@@ -73,6 +91,23 @@ mod tests {
         assert_eq!((d.extra(1.0), d.extra(0.5), d.extra(0.0)), ((1.3, 1), (1.0, 0), (1.0, 0)));
         assert!(d.extra(0.75).0 < 1.16 && d.extra(0.75).1 == 0);
         assert_eq!(detail(Choice::Auto, false).extra(1.0), (1.0, 0));
+    }
+
+    #[test]
+    fn mods_have_a_share_of_their_own() {
+        for on in [false, true] {
+            let (most, high) = (if on { MODS_MOST_GAMEOS } else { MODS_MOST }, detail(Choice::High, on));
+            for (_, c) in CHOICES {
+                let d = detail(c, on);
+                assert_eq!(d.with_mods(0, on), d, "without textures of theirs all is as before");
+                let few = d.with_mods(3 << 20, on);
+                assert_eq!((few.mods, few.people), (3 << 20, d.people));
+                let many = d.with_mods(usize::MAX, on);
+                assert_eq!((many.mods, many.small, many.shadows), (most, 1.0, 0));
+                // Never more memory than some setting takes without mods; the game's plain ones keep theirs.
+                assert!(many.textures <= high.textures && many.textures - many.mods >= detail(Choice::Standard, on).textures);
+            }
+        }
     }
 
     #[test]

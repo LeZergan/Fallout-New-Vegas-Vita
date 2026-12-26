@@ -116,15 +116,17 @@ pub const ENTRIES: [(Entry, &str); 8] = [
     (Entry::Quit, "QUIT"),
 ];
 
-/// A mod profile on the card (`ux0:data/newvitas/profiles/<name>/cooked`, made by
+/// A mod on the card, or all of them together (`ux0:data/newvitas/mods/<name>`, made by
 /// `nvv-cooker`), or the plain game (no name).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModProfile {
     pub name: Option<String>,
-    /// Its folder in `profiles`.
+    /// Its folder in `mods`.
     pub folder: String,
-    /// Its mods, in load order.
+    /// The mods in it, in their order.
     pub mods: Vec<String>,
+    /// Its bytes on the card (0: not known).
+    pub size: u64,
     /// Why it cannot be started, for the player: it is listed all the same.
     pub why_not: Option<String>,
 }
@@ -143,7 +145,11 @@ impl ModProfile {
             return vec!["The game and its add-ons, no mods".to_string()];
         }
         let n = self.mods.len();
-        let mut l = vec![if n == 1 { "1 mod:".to_string() } else { format!("{n} mods:") }];
+        let size = if self.size == 0 { String::new() } else { format!("{} MB. ", (self.size >> 20).max(1)) };
+        if n < 2 {
+            return nvv_cooked::text::wrap(&format!("{size}It has saves of its own. The game starts again with it."), width, measure);
+        }
+        let mut l = vec![format!("{size}{n} mods, the last one wins:")];
         // The last line says how many more when they do not all fit.
         let room = ABOUT_LINES - 1;
         let shown = if n > room { room - 1 } else { n };
@@ -746,8 +752,8 @@ impl MainMenu {
                     // this page even with none on the card).
                     _ if self.profiles.len() <= 1 => vec![
                         "No mods on the card yet.".to_string(),
-                        "Cook them on the PC, then copy the folder".to_string(),
-                        "\"profiles\" to ux0:data/newvitas".to_string(),
+                        "Cook them on the PC, then copy their folders".to_string(),
+                        "into ux0:data/newvitas/mods".to_string(),
                     ],
                     Some(p) => p.about((SAVES_WIDTH - 25.0) * k, |s| ui.measure(FONT, k, s)),
                     None => Vec::new(),
@@ -1130,7 +1136,8 @@ mod tests {
         assert_eq!(m.profiles[1].about(12.0, wide).join(" "), why);
         // What is in one that can: every mod while they fit, else how many more.
         let of = |n: usize| ModProfile { name: Some("A".into()), mods: (0..n).map(|i| format!("Mod {i}.esp")).collect(), ..Default::default() }.about(100.0, wide);
-        assert_eq!(of(1), ["1 mod:", "Mod 0.esp"]);
+        assert_eq!(of(1).join(" "), "It has saves of its own. The game starts again with it.");
+        assert_eq!(of(2), ["2 mods, the last one wins:", "Mod 0.esp", "Mod 1.esp"]);
         assert_eq!((of(6).len(), of(6).last().unwrap().as_str()), (ABOUT_LINES, "Mod 5.esp"));
         assert_eq!((of(9).len(), of(9).last().unwrap().as_str()), (ABOUT_LINES, "and 4 more"));
     }

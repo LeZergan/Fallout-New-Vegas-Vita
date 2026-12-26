@@ -118,7 +118,10 @@ fn main() {
     println!("built in {:.1} s, live {:.1} MiB, peak {:.1} MiB", t.elapsed().as_secs_f32(), mib(LIVE.load(Ordering::Relaxed)), mib(PEAK.load(Ordering::Relaxed)));
     slim(&mut state);
     let t = Instant::now();
+    // (The same game always cooks to the same bytes.)
+    fnv_snap::sorted(true);
     let bytes = fnv_snap::to_vec(&state);
+    fnv_snap::sorted(false);
     std::fs::write(&out, &bytes).expect("write snapshot");
     println!("snapshot: {:.1} MiB written in {:.1} s to {}", mib(bytes.len()), t.elapsed().as_secs_f32(), out.display());
     let before = probe(&state.0, &state.1, &state.2);

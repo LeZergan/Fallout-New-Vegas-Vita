@@ -116,11 +116,14 @@ pub fn cook(out: &mut Out, models: &str, clips: &str) -> String {
         text += &format!("fp_rig_{model} {}\n", model_file(model));
         for (key, clip) in clips.lines().filter_map(|l| l.split_once(' ')).filter(|(k, _)| nvv_cooked::actors::WEAPON_MOTIONS.iter().any(|m| k.get(3..) == Some(*m)) && if k.starts_with("fp_") { fp } else { tp }) {
             let Some(path) = out.clip_paths.get(clip) else { continue };
-            let Some(bytes) = out.vfs.read(path) else { continue };
-            let Some(anim) = bake(rig, &bytes, &out.schema) else { continue };
-            if still(&anim) { continue; }
-            let name = format!("{}.nvk", short_hash(&format!("joint|{model}|{clip}")));
-            out.write("anims", &name, &anim.to_packed());
+            let made = out.made.motions.get(format!("{model}|{clip}"), || {
+                let anim = bake(rig, &out.vfs.read(path)?, &out.schema)?;
+                if still(&anim) { return None; }
+                let name = format!("{}.nvk", short_hash(&format!("joint|{model}|{clip}")));
+                out.write_packed("anims", &name, anim);
+                Some(name)
+            });
+            let Some(name) = made else { continue };
             let line = format!("{}_parts_{model}_{clip} {name}\n", &key[..2]);
             if !text.contains(&line) { text += &line; }
         }

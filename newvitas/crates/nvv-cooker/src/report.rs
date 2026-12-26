@@ -41,6 +41,18 @@ const USUAL: [(&str, f32); 49] = [
     ("weatherfx", 1.0), ("loading", 1.0), ("lamps", 2.0), ("texpak", 151.0), ("pictures", 2.0), ("finer", 38.0),
 ];
 
+/// The same for mods with a plugin, over the game's finished cook (2026-12-26, Weapon Mods Expanded; the others as [`USUAL`]).
+const USUAL_MODS: [(&str, f32); 46] = [
+    ("logic", 1.0), ("pictures", 1.0), ("navpieces", 2.0), ("survey", 3.0), ("gamesnap", 6.0), ("pools", 3.0),
+    ("scopes", 2.0), ("impactfx", 1.0), ("marks", 1.0), ("radio", 10.0), ("opening", 2.0), ("spawns", 2.0),
+    ("idles", 4.0), ("footsteps", 8.0), ("objects", 13.0), ("destruct", 2.0), ("soun", 16.0), ("blastfx", 2.0),
+    ("actors", 27.0), ("creator", 15.0), ("weapons", 28.0), ("firstperson", 4.0), ("ambient", 20.0),
+    ("hostility", 6.0), ("arms", 4.0), ("lockpick", 4.0), ("loose", 11.0), ("gore", 2.0), ("loot", 14.0),
+    ("world", 32.0), ("places", 2.0), ("lamps", 4.0), ("music", 7.0), ("creatureattacks", 13.0), ("placedfx", 30.0),
+    ("imads", 1.0), ("air", 5.0), ("navcook", 14.0), ("pipboy", 5.0), ("cjkfont", 1.0), ("weatherfx", 1.0),
+    ("lockmat", 1.0), ("dialogue", 34.0), ("loading", 7.0), ("texpak", 6.0), ("finer", 1.0),
+];
+
 /// How long the steps take here: as the last cook on this PC had them, else [`USUAL`].
 pub struct Times {
     secs: HashMap<String, f32>,
@@ -51,7 +63,7 @@ impl Times {
     /// `kind`: the plain game's and the mods' are not alike.
     pub fn read(here: &Path, kind: &str) -> Times {
         let file = here.join(format!("times-{kind}.txt"));
-        let mut secs: HashMap<String, f32> = USUAL.iter().map(|(n, s)| (n.to_string(), *s)).collect();
+        let mut secs: HashMap<String, f32> = USUAL.iter().chain(USUAL_MODS.iter().filter(|_| kind == "mods")).map(|(n, s)| (n.to_string(), *s)).collect();
         for l in std::fs::read_to_string(&file).unwrap_or_default().lines() {
             if let Some((n, s)) = l.split_once(' ').and_then(|(n, s)| Some((n, s.trim().parse::<f32>().ok().filter(|s| (0.0..1e5).contains(s))?))) {
                 secs.insert(n.to_string(), s);

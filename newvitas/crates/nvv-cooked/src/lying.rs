@@ -174,12 +174,18 @@ pub fn write(cooked: &Path) -> std::io::Result<(usize, usize)> {
     // Mods over the plain game's cook: its lines for the cells they leave as they are.
     if let Some(under) = std::env::var_os(crate::texpak::UNDER_ENV) {
         let own: std::collections::HashSet<String> = cells(cooked).iter().filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned())).collect();
-        let was = std::fs::read_to_string(Path::new(&under).join(FILE)).unwrap_or_default();
-        lines.extend(was.lines().filter(|l| !own.contains(l.split(' ').next().unwrap_or_default())).map(|l| (format!("{l}\n"), 0)));
+        lines.extend(kept(Path::new(&under), &own));
     }
     lines.sort();
     std::fs::write(cooked.join(FILE), lines.iter().map(|l| l.0.as_str()).collect::<String>())?;
     Ok((lines.len(), lines.iter().map(|l| l.1).sum()))
+}
+
+/// The lines of the plain cook in `under`, single files or packed, for the cells not in `own`.
+fn kept(under: &Path, own: &std::collections::HashSet<String>) -> Vec<(String, usize)> {
+    crate::datapack::mount(under);
+    let was = crate::files::read_to_string(under.join(FILE)).unwrap_or_default();
+    was.lines().filter(|l| !own.contains(l.split(' ').next().unwrap_or_default())).map(|l| (format!("{l}\n"), 0)).collect()
 }
 
 type Lists = HashMap<String, (usize, Vec<(u16, u8)>)>;
@@ -254,6 +260,24 @@ mod tests {
         // A mat on the rug, and a road wider than the ground it is on.
         assert_eq!(find(&cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.0, Small), (2, 40.0, 10.0, Small)])), [(1, 1), (2, 2)]);
         assert_eq!(find(&cell(&[(0, 100.0, 10.0, TerrainBase), (1, 512.0, 10.0, Large)])), [(1, 1)]);
+    }
+
+    #[test]
+    fn the_plain_cooks_lines_are_kept_from_its_pack_too() {
+        let d = std::env::temp_dir().join(format!("nvv-lying-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let own = std::collections::HashSet::from(["B.nvc".to_string()]);
+        for packed in [false, true] {
+            let dir = d.join(if packed { "packed" } else { "single" });
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(FILE), "A.nvc 3 1:1\nB.nvc 2 1:1\n").unwrap();
+            if packed {
+                crate::datapack::write(&dir, &dir, true).unwrap().unwrap();
+                assert!(!dir.join(FILE).exists());
+            }
+            assert_eq!(kept(&dir, &own), [("A.nvc 3 1:1\n".to_string(), 0)]);
+        }
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

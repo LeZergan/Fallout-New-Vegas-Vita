@@ -551,6 +551,7 @@ fn main() {
             mem::report_kept();
             if let Some(w) = world.as_ref() {
                 info!("MEM {}", w.sound_cache_report());
+                info!("MEM {}", w.texture_report());
             }
             memory_due = false;
         }

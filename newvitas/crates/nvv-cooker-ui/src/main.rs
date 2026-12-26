@@ -202,7 +202,7 @@ impl App {
         let (t, at) = (ctx.input(|i| i.time), var("NVV_SHOT_AT").parse::<f64>().unwrap_or(2.0));
         let act = var("NVV_SHOT_DO");
         if t > 0.8 && self.cooker.sample.is_none() && matches!(self.cooker.stage, Stage::Ready) && !act.is_empty() {
-            self.cooker.cook(act == "copy");
+            self.cooker.cook(act == "copy", &[]);
         }
         if act == "stop" && t > at - 1.0 && self.cooker.busy() {
             self.asked = Some(false);
@@ -228,12 +228,17 @@ impl App {
             Stage::Stopped => ("Stopped".to_string(), l.text, "Finished steps are kept: Cook goes on from there.".to_string()),
             Stage::Failed(why) => ("It did not work".to_string(), l.bad, why.clone()),
             _ if k.game.is_empty() => ("Where is the game?".to_string(), l.text, "Fallout: New Vegas was not found. Choose its folder.".to_string()),
-            _ if k.ready => ("The game is cooked".to_string(), l.text, "Cook again after changing mods: only what changed is done.".to_string()),
+            _ if k.ready && k.any_mods() && k.mods_guess > 0.0 => ("The game is cooked".to_string(), l.text, format!("The new mods take {}. The game's data stays as it is.", about(k.mods_guess))),
+            _ if k.ready && k.any_mods() => ("The game and the mods are cooked".to_string(), l.text, "Copy them to the Vita, then choose a mod there under MODS.".to_string()),
+            _ if k.ready => ("The game is cooked".to_string(), l.text, "Add mods below, or copy it to the Vita.".to_string()),
             _ if k.replaces => ("Ready to cook".to_string(), l.text, format!("{}. The data there is of another copy of the game and will be replaced.", first_up(&about(k.guess)))),
             _ => ("Ready to cook".to_string(), l.text, format!("{} on this PC. You can go on using it meanwhile.", first_up(&about(k.guess)))),
         };
         ui.label(RichText::new(head).size(30.0).color(color));
         ui.label(RichText::new(under).color(l.dim));
+        if !k.left.is_empty() {
+            ui.label(RichText::new(format!("Left out, because it did not cook: {}. The log says why.", k.left.join(", "))).color(l.bad));
+        }
         ui.add_space(14.0);
 
         let (mut game, mut out, mut open) = (false, false, None);
@@ -271,9 +276,9 @@ impl App {
         if k.mods.is_empty() {
             ui.label(RichText::new("None. Drop mods or a translation here (.zip, .7z, .rar, .esp).").color(l.dim));
         } else if k.mods.len() > 1 {
-            ui.label(RichText::new("Where two change the same thing, the lower one wins.").size(13.0).color(l.dim));
+            ui.label(RichText::new("Each gets a folder of its own, and one more holds all of them together. Where two change the same thing, the lower one wins.").size(13.0).color(l.dim));
         }
-        for (i, (on, name)) in k.mods.iter().enumerate() {
+        for (i, (on, name, bytes)) in k.mods.iter().enumerate() {
             let mut now = *on;
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -284,6 +289,9 @@ impl App {
                                 shift = Some((i, down));
                             }
                         }
+                    }
+                    if *bytes > 0 {
+                        ui.label(RichText::new(format!("cooked, {}", size(*bytes as f64))).size(13.0).color(l.good));
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if ui.add(egui::Checkbox::new(&mut now, name)).changed() {
@@ -298,19 +306,25 @@ impl App {
         }
         ui.add_space(16.0);
 
-        let (mut cook, mut copy) = (false, false);
+        let (mut cook, mut copy, mut only, mut newer) = (false, false, false, false);
         if !k.game.is_empty() && !k.adding() {
             let label = match k.shown() {
                 Stage::Failed(_) => "Try again",
                 Stage::Stopped => "Go on",
-                _ if k.ready => "Cook again",
+                _ if k.ready => "Cook the mods",
                 _ => "Cook",
             };
             let first = !k.ready || k.card.is_none();
             if let (true, Some(card)) = (k.ready, &k.card) {
                 copy = wide(ui, &format!("Copy to the Vita ({card})"), true);
             }
-            cook = wide(ui, label, first);
+            // With the game cooked there is nothing to do without mods.
+            if !k.ready || k.any_mods() {
+                cook = wide(ui, label, first);
+            }
+            if k.ready && k.any_mods() && k.card.is_some() {
+                only = ui.button("Copy only the mods").on_hover_text("When the game's data is on the Vita already").clicked();
+            }
             if k.ready && k.card.is_none() {
                 ui.label(RichText::new("To copy: on the Vita open VitaShell, press SELECT, connect USB.").color(l.dim));
             }
@@ -319,6 +333,9 @@ impl App {
             ui.horizontal(|ui| {
                 if k.ready && ui.button("Show the files").clicked() {
                     open = Some(k.out.clone());
+                }
+                if k.ready && k.newer > 0 {
+                    newer = ui.button("Update the game's data").on_hover_text("This cooker can add to it. Not needed to play; mods are cooked again afterwards.").clicked();
                 }
                 let log = k.out.join("cook-log.txt");
                 if log.is_file() && ui.button("Show the log").clicked() {
@@ -347,8 +364,12 @@ impl App {
             if let Some(p) = rfd::FileDialog::new().set_title("Where the Vita's data goes").pick_folder() {
                 self.cooker.save_to(&p);
             }
+        } else if only {
+            self.cooker.cook(true, &["--mods-only"]);
+        } else if newer {
+            self.cooker.cook(false, &["--update-game", "--no-mods"]);
         } else if cook || copy {
-            self.cooker.cook(copy);
+            self.cooker.cook(copy, &[]);
         }
     }
 
@@ -365,7 +386,7 @@ impl App {
                     ui.with_layout(Layout::top_down(Align::Max), |ui| {
                         let left = if known { format!("{} left", first_up(&about(s.left))) } else { "Getting ready ...".to_string() };
                         ui.label(RichText::new(left).size(18.0));
-                        ui.label(RichText::new(if copying { "Copying to the Vita" } else if k.over_mods { "Cooking the mods" } else { "Cooking the game" }).color(l.dim));
+                        ui.label(RichText::new(if copying { "Copying to the Vita".to_string() } else if k.over_mods { k.mod_line() } else { "Cooking the game".to_string() }).color(l.dim));
                     });
                 });
             });

@@ -28,6 +28,9 @@ fn bad(m: &str) -> io::Error {
 
 /// `payload` packed, standing for `len` bytes once its filter is undone.
 pub fn seal(len: usize, filter: u8, payload: &[u8]) -> Vec<u8> {
+    if LIKE.with_borrow_mut(|l| l.as_mut().is_some_and(|l| l.is(len, filter, payload))) {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(payload.len() / 3 + HEADER);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&(len as u32).to_le_bytes());
@@ -35,6 +38,33 @@ pub fn seal(len: usize, filter: u8, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     compress(payload, &mut out);
     out
+}
+
+/// A packed file undone, while the one to take its place is made ([`unless_same`]).
+struct Like {
+    was: (u8, usize, Vec<u8>),
+    same: bool,
+}
+
+impl Like {
+    fn is(&mut self, len: usize, filter: u8, payload: &[u8]) -> bool {
+        self.same = self.was.0 == filter && self.was.1 == len && self.was.2 == payload;
+        self.same
+    }
+}
+
+thread_local! {
+    static LIKE: std::cell::RefCell<Option<Like>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The one packed file `make` makes, or None when `was` holds the same: undoing a file is a
+/// hundred times quicker than packing one, and a cook of mods makes much that comes out as the
+/// game's own.
+pub fn unless_same(was: &[u8], make: impl FnOnce() -> Vec<u8>) -> Option<Vec<u8>> {
+    LIKE.set(open(was).ok().flatten().map(|was| Like { was, same: false }));
+    let made = make();
+    let same = LIKE.take().is_some_and(|l| l.same);
+    (!same && made != was).then_some(made)
 }
 
 /// The filter, the unpacked length and the payload of a packed file; None for another file.
@@ -418,42 +448,90 @@ const WINDOW: usize = 65535;
 const DEPTH: usize = 128;
 const LONG: usize = 256;
 
-/// Appends `src` as one LZ4 block. Slow and small (it runs on the PC, once): the longest match
-/// at every place, then the cheapest way through them, from the end backwards.
+/// How many bytes from `a` and from `b` (later) are the same, `b` up to `end`.
+fn same(src: &[u8], a: usize, b: usize, end: usize) -> usize {
+    let (x, y) = (&src[a..a + (end - b)], &src[b..end]);
+    let mut n = 0;
+    for (p, q) in x.chunks_exact(8).zip(y.chunks_exact(8)) {
+        let d = u64::from_le_bytes(p.try_into().unwrap()) ^ u64::from_le_bytes(q.try_into().unwrap());
+        if d != 0 {
+            return n + d.trailing_zeros() as usize / 8;
+        }
+        n += 8;
+    }
+    n + x[n..].iter().zip(&y[n..]).take_while(|(p, q)| p == q).count()
+}
+
+/// The first of the least in `costs`, and where.
+fn least(costs: &[u32]) -> (u32, usize) {
+    let min = costs.iter().fold(u32::MAX, |m, &c| m.min(c));
+    (min, costs.iter().position(|&c| c == min).unwrap_or(0))
+}
+
+/// Appends `src` as one LZ4 block. Small (it runs on the PC, once): the longest match at
+/// every place, then the cheapest way through them, from the end backwards.
+///
+/// It is much of a cook's work, so it looks at memory little: the places with the same four
+/// bytes are linked by distance in a ring no longer than the window, four bytes are compared
+/// before a match is measured, and eight at a time then. What comes out is what the plain
+/// search (the tests' `compress_plainly`) finds, byte for byte.
 pub fn compress(src: &[u8], out: &mut Vec<u8>) {
     let n = src.len();
     // The longest match starting at each place: (length, distance).
     let mut best: Vec<(u32, u16)> = vec![(0, 0); n];
     if n > LAST_START {
-        let hash = |i: usize| (u32::from_le_bytes(src[i..i + 4].try_into().unwrap()).wrapping_mul(2654435761) >> 16) as usize;
+        let four = |i: usize| u32::from_le_bytes(src[i..i + 4].try_into().unwrap());
         let mut head = vec![u32::MAX; 1 << 16];
-        let mut prev = vec![u32::MAX; n];
+        // How far back the place before it with its hash is, by the place's low bits; 0 for
+        // none in the window.
+        let mut back = vec![0u16; 1 << 16];
         let end = n - LAST_LITERALS;
         let mut skip = 0;
         for i in 0..=n - LAST_START {
-            let h = hash(i);
+            let here = four(i);
+            let h = (here.wrapping_mul(2654435761) >> 16) as usize;
+            let step = match head[h] {
+                u32::MAX => 0,
+                at => u16::try_from(i - at as usize).unwrap_or(0),
+            };
             if skip > 0 {
                 // Inside a long match: the rest of it is a match too.
                 skip -= 1;
                 let (l, d) = best[i - 1];
                 best[i] = (l - 1, d);
             } else {
-                let (mut at, mut len, mut dist) = (head[h], 0usize, 0usize);
-                for _ in 0..DEPTH {
-                    if at == u32::MAX || i - at as usize > WINDOW {
-                        break;
-                    }
-                    let a = at as usize;
-                    if i + len < end && src[a + len] == src[i + len] {
-                        let l = src[a..].iter().zip(&src[i..end]).take_while(|(x, y)| x == y).count();
-                        if l > len {
-                            (len, dist) = (l, i - a);
-                            if l >= LONG {
-                                break;
+                // The match before this place, less its first byte, is one here, found again if it
+                // is not too many places back: a shorter one is not worth measuring. Only when it
+                // was not found again (`sure` too long) is the search made once more for any.
+                let sure = if i > 0 { (best[i - 1].0 as usize).saturating_sub(1) } else { 0 };
+                let (mut len, mut dist) = (0usize, 0usize);
+                for least in [sure, MIN_MATCH] {
+                    // `tail`: the last four bytes a match worth it has to have.
+                    let need = least.max(MIN_MATCH);
+                    let (mut a, mut step, mut need, mut off) = (i, step as usize, need, need - 4);
+                    let mut tail = four(i + off);
+                    for _ in 0..DEPTH {
+                        if step == 0 || i - a + step > WINDOW {
+                            break;
+                        }
+                        a -= step;
+                        if four(a + off) == tail {
+                            let l = same(src, a, i, end);
+                            if l >= need {
+                                (len, dist) = (l, i - a);
+                                if l >= LONG || i + l >= end {
+                                    break;
+                                }
+                                need = l + 1;
+                                off = need - 4;
+                                tail = four(i + off);
                             }
                         }
+                        step = back[a & 0xFFFF] as usize;
                     }
-                    at = prev[a];
+                    if len > 0 || least <= MIN_MATCH {
+                        break;
+                    }
                 }
                 if len >= MIN_MATCH {
                     best[i] = (len as u32, dist as u16);
@@ -462,25 +540,33 @@ pub fn compress(src: &[u8], out: &mut Vec<u8>) {
                     }
                 }
             }
-            prev[i] = head[h];
+            back[i & 0xFFFF] = step;
             head[h] = i as u32;
         }
     }
     // The bytes from each place to the end, and the match taken there (0: a literal).
-    let match_cost = |l: usize| 3 + if l >= 19 { (l - 19) / 255 + 1 } else { 0 };
+    // A match costs 3 bytes, one more from 19 on, and another each 255.
     let mut cost = vec![0u32; n + 1];
     let mut take = vec![0u32; n];
     for i in (0..n).rev() {
-        cost[i] = cost[i + 1] + 1;
+        let (mut c, mut t) = (cost[i + 1] + 1, 0);
         let max = best[i].0 as usize;
         if max >= MIN_MATCH {
-            for l in (MIN_MATCH..=max.min(80)).chain((max > 80).then_some(max)) {
-                let c = cost[i + l] + match_cost(l) as u32;
-                if c < cost[i] {
-                    (cost[i], take[i]) = (c, l as u32);
+            let mut try_from = |from: usize, to: usize, more: u32| {
+                if from <= to {
+                    let (m, k) = least(&cost[i + from..=i + to]);
+                    if m + more < c {
+                        (c, t) = (m + more, (from + k) as u32);
+                    }
                 }
+            };
+            try_from(MIN_MATCH, max.min(18), 3);
+            try_from(19, max.min(80), 4);
+            if max > 80 {
+                try_from(max, max, 4 + (max as u32 - 19) / 255);
             }
         }
+        (cost[i], take[i]) = (c, t);
     }
     let run = |out: &mut Vec<u8>, mut l: usize| {
         while l >= 255 {
@@ -516,6 +602,144 @@ pub fn compress(src: &[u8], out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`compress`] as it was first written (what the cooked files are packed with): the answer key.
+    fn compress_plainly(src: &[u8], out: &mut Vec<u8>) {
+        let n = src.len();
+        // The longest match starting at each place: (length, distance).
+        let mut best: Vec<(u32, u16)> = vec![(0, 0); n];
+        if n > LAST_START {
+            let hash = |i: usize| (u32::from_le_bytes(src[i..i + 4].try_into().unwrap()).wrapping_mul(2654435761) >> 16) as usize;
+            let mut head = vec![u32::MAX; 1 << 16];
+            let mut prev = vec![u32::MAX; n];
+            let end = n - LAST_LITERALS;
+            let mut skip = 0;
+            for i in 0..=n - LAST_START {
+                let h = hash(i);
+                if skip > 0 {
+                    // Inside a long match: the rest of it is a match too.
+                    skip -= 1;
+                    let (l, d) = best[i - 1];
+                    best[i] = (l - 1, d);
+                } else {
+                    let (mut at, mut len, mut dist) = (head[h], 0usize, 0usize);
+                    for _ in 0..DEPTH {
+                        if at == u32::MAX || i - at as usize > WINDOW {
+                            break;
+                        }
+                        let a = at as usize;
+                        if i + len < end && src[a + len] == src[i + len] {
+                            let l = src[a..].iter().zip(&src[i..end]).take_while(|(x, y)| x == y).count();
+                            if l > len {
+                                (len, dist) = (l, i - a);
+                                if l >= LONG {
+                                    break;
+                                }
+                            }
+                        }
+                        at = prev[a];
+                    }
+                    if len >= MIN_MATCH {
+                        best[i] = (len as u32, dist as u16);
+                        if len >= LONG {
+                            skip = len - LONG;
+                        }
+                    }
+                }
+                prev[i] = head[h];
+                head[h] = i as u32;
+            }
+        }
+        // The bytes from each place to the end, and the match taken there (0: a literal).
+        let match_cost = |l: usize| 3 + if l >= 19 { (l - 19) / 255 + 1 } else { 0 };
+        let mut cost = vec![0u32; n + 1];
+        let mut take = vec![0u32; n];
+        for i in (0..n).rev() {
+            cost[i] = cost[i + 1] + 1;
+            let max = best[i].0 as usize;
+            if max >= MIN_MATCH {
+                for l in (MIN_MATCH..=max.min(80)).chain((max > 80).then_some(max)) {
+                    let c = cost[i + l] + match_cost(l) as u32;
+                    if c < cost[i] {
+                        (cost[i], take[i]) = (c, l as u32);
+                    }
+                }
+            }
+        }
+        let run = |out: &mut Vec<u8>, mut l: usize| {
+            while l >= 255 {
+                out.push(255);
+                l -= 255;
+            }
+            out.push(l as u8);
+        };
+        let (mut i, mut from) = (0, 0);
+        loop {
+            while i < n && take[i] == 0 {
+                i += 1;
+            }
+            let lits = i - from;
+            let len = if i < n { take[i] as usize } else { 0 };
+            out.push((lits.min(15) << 4) as u8 | len.saturating_sub(MIN_MATCH).min(15) as u8);
+            if lits >= 15 {
+                run(out, lits - 15);
+            }
+            out.extend_from_slice(&src[from..i]);
+            if len == 0 {
+                return;
+            }
+            out.extend_from_slice(&best[i].1.to_le_bytes());
+            if len >= MIN_MATCH + 15 {
+                run(out, len - MIN_MATCH - 15);
+            }
+            i += len;
+            from = i;
+        }
+    }
+
+    #[test]
+    fn only_what_differs_is_packed() {
+        let (a, b) = (pack_runs(&[7; 300], &[(200, 4)]), pack_runs(&[8; 300], &[(200, 4)]));
+        assert_eq!(unless_same(&a, || pack_runs(&[7; 300], &[(200, 4)])), None);
+        assert_eq!(unless_same(&a, || pack_runs(&[8; 300], &[(200, 4)])), Some(b));
+        assert_eq!(unless_same(b"no", || pack_runs(&[7; 300], &[(200, 4)])), Some(a.clone()));
+        assert_eq!(pack_runs(&[7; 300], &[(200, 4)]), a);
+    }
+
+    #[test]
+    fn the_fast_search_packs_as_the_plain_one() {
+        let mut seed = 7u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 16
+        };
+        let mut kinds: Vec<Vec<u8>> = vec![Vec::new(), vec![5; 11], vec![5; 12], vec![5; 13], vec![0; 70_000], (0..=255).collect()];
+        for (letters, len) in [(2, 5_000), (3, 90_000), (17, 90_000), (256, 40_000)] {
+            kinds.push((0..len).map(|_| (next() % letters) as u8).collect());
+        }
+        // Pieces seen before, some just inside and just past the window, with a few bytes changed.
+        for reach in [300, 65_000, 65_600] {
+            let mut v: Vec<u8> = (0..reach).map(|_| (next() % 9) as u8).collect();
+            while v.len() < 200_000 {
+                let (back, len) = (reach - (next() as usize % 200), 3 + next() as usize % 700);
+                for _ in 0..len {
+                    v.push(v[v.len() - back]);
+                }
+                v.push(next() as u8);
+            }
+            kinds.push(v);
+        }
+        for v in &kinds {
+            for cut in [0, 1, 7] {
+                let v = &v[..v.len().saturating_sub(cut)];
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                compress(v, &mut a);
+                compress_plainly(v, &mut b);
+                assert!(a == b, "{} bytes", v.len());
+                assert_eq!(lz4_flex::block::decompress(&a, v.len()).unwrap(), v);
+            }
+        }
+    }
 
     fn samples() -> Vec<Vec<u8>> {
         let mut seed = 1u32;

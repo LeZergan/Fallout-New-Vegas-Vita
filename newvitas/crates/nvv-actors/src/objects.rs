@@ -251,7 +251,7 @@ fn cook_model_with(out: &mut Out, path: &str, swaps: &[nvv_mesh::swaps::Swap], e
     let key = short_hash(&format!("obj|{path}"));
     let skeleton = format!("{key}.nvb");
     let file = SkeletonFile { bones: sk.bones.iter().map(|b| SkeletonBone { name: b.name.clone(), parent: b.parent.map(|p| p as u16), bind: pose_of(&b.local) }).collect() };
-    out.write("skeletons", &skeleton, &file.to_packed());
+    out.write_packed("skeletons", &skeleton, file);
     let model = out.write_model(&format!("obj|{path}{swapped}"), &sk, &shapes)?;
     let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
     for s in &shapes {
@@ -350,7 +350,7 @@ fn cook_model_with(out: &mut Out, path: &str, swaps: &[nvv_mesh::swaps::Swap], e
     for (s, file) in seqs.iter_mut().zip(posed) {
         if let Some(file) = file {
             let name = clip_name(&s.name);
-            out.write("anims", &name, &file.to_packed());
+            out.write_packed("anims", &name, file);
             s.clip = Some(name);
         }
     }

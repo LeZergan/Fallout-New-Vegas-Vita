@@ -55,8 +55,23 @@ pub fn model_with_bounds(out: &mut Out, modl: &str, glow: Glow) -> Result<(Strin
     model_swapped(out, modl, glow, &[])
 }
 
-/// [`model_with_bounds`] with the record's texture swaps.
+/// A model cooked: its file, its bounds, and the parts of it that move.
+#[derive(Clone)]
+pub struct Made(String, [f32; 3], [f32; 3], Option<std::sync::Arc<crate::weapon_motion::Rig>>);
+
+/// [`model_with_bounds`] with the record's texture swaps. Made once: a weapon's variants, and
+/// the view and the hand, show the same models.
 pub fn model_swapped(out: &mut Out, modl: &str, glow: Glow, swaps: &[nvv_mesh::swaps::Swap]) -> Result<(String, [f32; 3], [f32; 3]), String> {
+    let key = format!("{}|{}|{}", modl.to_ascii_lowercase().replace('/', "\\"), glow as u8, nvv_mesh::swaps::key(swaps));
+    let made = out.made.clone();
+    let Made(name, min, max, rig) = made.models.get(key, || make_model(out, modl, glow, swaps))?;
+    if let Some(rig) = rig {
+        out.weapon_rigs.insert(name.clone(), rig);
+    }
+    Ok((name, min, max))
+}
+
+fn make_model(out: &mut Out, modl: &str, glow: Glow, swaps: &[nvv_mesh::swaps::Swap]) -> Result<Made, String> {
     let additive = glow == Glow::All;
     let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
     let bytes = out.vfs.read(&path).ok_or_else(|| format!("missing {path}"))?;
@@ -119,10 +134,10 @@ pub fn model_swapped(out: &mut Out, modl: &str, glow: Glow, swaps: &[nvv_mesh::s
         Glow::Blended => "|glow",
     };
     let model_name = format!("{}.nvm", crate::short_hash(&format!("weapon|{path}{tag}{}", nvv_mesh::swaps::key(swaps))));
-    if !rig.chains.is_empty() {
+    let moves = !rig.chains.is_empty();
+    if moves {
         file.palette = (0..=rig.chains.len() as u16).collect();
-        out.write("models", &crate::weapon_motion::model_file(&model_name), &file.to_packed());
-        out.weapon_rigs.insert(model_name.clone(), rig);
+        out.write_packed("models", &crate::weapon_motion::model_file(&model_name), file.clone());
         // Keep the original rigid file usable by pickups and older executables.
         file.palette.truncate(1);
         for b in &mut file.batches {
@@ -131,9 +146,9 @@ pub fn model_swapped(out: &mut Out, modl: &str, glow: Glow, swaps: &[nvv_mesh::s
             }
         }
     }
-    out.write("models", &model_name, &file.to_packed());
+    out.write_packed("models", &model_name, file);
 
-    Ok((model_name, model.min, model.max))
+    Ok(Made(model_name, model.min, model.max, moves.then(|| rig.into())))
 }
 
 /// Cooks the weapon `edid`; returns the lines written.

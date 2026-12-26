@@ -307,9 +307,10 @@ impl Builder {
         // so the last of each run is the winner.
         self.records.sort_by_key(|l| l.form_id);
         let mut winners: Vec<Loc> = Vec::with_capacity(self.records.len());
+        let mut replaced: Vec<Loc> = Vec::new();
         for loc in self.records {
             match winners.last_mut() {
-                Some(last) if last.form_id == loc.form_id => *last = loc,
+                Some(last) if last.form_id == loc.form_id => replaced.push(std::mem::replace(last, loc)),
                 _ => winners.push(loc),
             }
         }
@@ -319,6 +320,9 @@ impl Builder {
                 self.cells[i as usize].children.push(span);
             }
         }
-        crate::Store::from_parts(plugins, winners, self.cells, cache_budget, self.stats)
+        let mut store = crate::Store::from_parts(plugins, winners, self.cells, cache_budget, self.stats);
+        replaced.shrink_to_fit();
+        store.replaced = replaced;
+        store
     }
 }

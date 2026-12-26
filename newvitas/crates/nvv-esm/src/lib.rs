@@ -114,6 +114,11 @@ pub struct RecordData {
 }
 
 impl RecordData {
+    /// The record's flags, but whether it lies packed in its file.
+    pub fn flags(&self) -> u32 {
+        self.header.flags & !fnv_esm::raw::record_flags::COMPRESSED
+    }
+
     /// Calls `f` for each subrecord (XXXX-extended sizes handled by fnv-esm).
     pub fn visit(&self, mut f: impl FnMut(&[u8; 4], &[u8])) -> io::Result<()> {
         fnv_esm::raw::visit_subrecords(&self.payload, |s, d| f(s, d))
@@ -164,6 +169,9 @@ pub struct Store {
     pub plugins: Vec<Plugin>,
     /// Sorted by form_id, one entry per FormID (the last plugin's).
     records: Vec<Loc>,
+    /// The records later plugins replace, by form_id, then load order (for the cook: an index
+    /// loaded from a file, the game's, has none).
+    replaced: Vec<Loc>,
     pub cells: Vec<Cell>,
     cell_by_id: HashMap<u32, u32>,
     exterior: HashMap<(u32, i32, i32), u32>,
@@ -214,7 +222,8 @@ impl Store {
             Ok(None) => {}
             Err(_) => {} // damaged or older format: rebuilt below
         }
-        let store = Store::open(dir, plugins, cache_budget)?;
+        let mut store = Store::open(dir, plugins, cache_budget)?;
+        store.replaced = Vec::new();
         index_cache::save(&store, dir, path)?;
         Ok((store, false))
     }
@@ -237,12 +246,24 @@ impl Store {
                 exterior.insert((c.world, x, y), i as u32);
             }
         }
-        Store { plugins, records, cells, cell_by_id, exterior, cache: Mutex::new(cache::Lru::new(cache_budget)), scan_stats }
+        Store { plugins, records, replaced: Vec::new(), cells, cell_by_id, exterior, cache: Mutex::new(cache::Lru::new(cache_budget)), scan_stats }
     }
 
     /// The winning location of a load-order FormID.
     pub fn locate(&self, form_id: u32) -> Option<Loc> {
         self.records.binary_search_by_key(&form_id, |l| l.form_id).ok().map(|i| self.records[i])
+    }
+
+    /// The records of a FormID that later plugins replace, the earliest first.
+    pub fn replaced(&self, form_id: u32) -> &[Loc] {
+        let from = self.replaced.partition_point(|l| l.form_id < form_id);
+        let n = self.replaced[from..].partition_point(|l| l.form_id == form_id);
+        &self.replaced[from..from + n]
+    }
+
+    /// Every record a later plugin replaces.
+    pub fn all_replaced(&self) -> &[Loc] {
+        &self.replaced
     }
 
     pub fn record_count(&self) -> usize {

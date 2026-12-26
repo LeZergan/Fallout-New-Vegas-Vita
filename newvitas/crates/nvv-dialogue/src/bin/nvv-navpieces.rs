@@ -79,8 +79,10 @@ fn main() {
             positions.push((d, p.position));
         }
     }
-    let locks: Vec<(u32, fnv_nav::graph::DoorLock)> = full.door_locks.iter().map(|(d, l)| (*d, *l)).collect();
-    let disabled: Vec<u32> = full.disabled_doors.iter().copied().collect();
+    let mut locks: Vec<(u32, fnv_nav::graph::DoorLock)> = full.door_locks.iter().map(|(d, l)| (*d, *l)).collect();
+    let mut disabled: Vec<u32> = full.disabled_doors.iter().copied().collect();
+    locks.sort_by_key(|l| l.0);
+    disabled.sort();
 
     std::fs::create_dir_all(&out).expect("nav folder");
     let mut bin: Vec<u8> = Vec::new();

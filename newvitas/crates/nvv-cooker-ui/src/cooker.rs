@@ -43,8 +43,10 @@ pub struct Cooker {
     page: String,
     translated: bool,
     pub addons: (u32, u32),
-    /// On or off, and the name.
-    pub mods: Vec<(bool, String)>,
+    /// On or off, the name, and the bytes it takes on the Vita (0: not cooked yet).
+    pub mods: Vec<(bool, String, u64)>,
+    /// Seconds the ticked mods not cooked yet may take.
+    pub mods_guess: f32,
     pub ready: bool,
     /// This look has found the game.
     found: bool,
@@ -60,6 +62,12 @@ pub struct Cooker {
     pub card: Option<String>,
     pub out: PathBuf,
     pub over_mods: bool,
+    /// The mod being cooked: its name, which one of how many.
+    pub set: (String, u32, u32),
+    /// Mods this run left out.
+    pub left: Vec<String>,
+    /// Things this cooker can add to the game's data that an older one made without them.
+    pub newer: u32,
     pub sample: Option<Sample>,
     pub speeds: Vec<f32>,
     /// Its last line for anyone.
@@ -109,11 +117,15 @@ impl Cooker {
             note: String::new(),
             replaces: false,
             guess: 0.0,
+            mods_guess: 0.0,
             room: None,
             free: None,
             card: None,
             out,
             over_mods: false,
+            set: Default::default(),
+            left: Vec::new(),
+            newer: 0,
             sample: None,
             speeds: Vec::new(),
             said: String::new(),
@@ -235,19 +247,36 @@ impl Cooker {
         });
     }
 
-    pub fn cook(&mut self, copy: bool) {
+    /// What is being cooked of the mods.
+    pub fn mod_line(&self) -> String {
+        match &self.set {
+            (name, i, n) if *n > 1 => format!("{name}  ({i} of {n})"),
+            (name, _, _) if !name.is_empty() => name.clone(),
+            _ => "Cooking the mods".to_string(),
+        }
+    }
+
+    /// Whether a mod is ticked.
+    pub fn any_mods(&self) -> bool {
+        self.mods.iter().any(|m| m.0)
+    }
+
+    /// Cooks what is missing; `more`: options of the cooker's.
+    pub fn cook(&mut self, copy: bool, more: &[&str]) {
         self.note.clear();
         self.stage = Stage::Cooking;
         self.sample = None;
         self.before = None;
         self.speeds.clear();
         self.over_mods = false;
+        self.left.clear();
+        self.set = Default::default();
         self.said = "Getting ready ...".to_string();
         let card = self.card.clone().unwrap_or_default();
         if copy {
-            self.start(&["--copy", "--card", &card]);
+            self.start(&[&["--copy", "--card", &card], more].concat());
         } else {
-            self.start(&["--no-copy"]);
+            self.start(&[&["--no-copy"], more].concat());
         }
     }
 
@@ -297,7 +326,7 @@ impl Cooker {
     /// Switches a mod on or off in the mods folder's order.txt (a `-` before its name).
     pub fn switch(&mut self, i: usize, on: bool) {
         let file = self.mods_dir().join("order.txt");
-        let Some((now, name)) = self.mods.get_mut(i) else { return };
+        let Some((now, name, _)) = self.mods.get_mut(i) else { return };
         let Ok(text) = std::fs::read_to_string(&file) else { return };
         if std::fs::write(&file, switched(&text, name, on)).is_ok() {
             *now = on;
@@ -374,11 +403,16 @@ impl Cooker {
                 self.found = true;
                 self.mods.clear();
                 self.card = None;
+                self.newer = 0;
             }
             "text" => (self.page, self.translated) = (at(1).to_string(), !at(2).is_empty()),
             "addons" => self.addons = (num(1) as u32, num(2) as u32),
-            "mod" => self.mods.push((at(1) == "1", at(2).to_string())),
+            "mod" => self.mods.push((at(1) == "1", at(2).to_string(), num(3) as u64)),
+            "mods" => self.mods_guess = num(1) as f32,
             "cooked" => (self.ready, self.guess, self.replaces) = (at(1) == "1", num(2) as f32, at(3) == "1"),
+            "newer" => self.newer = num(1) as u32,
+            "set" => self.set = (at(1).to_string(), num(2) as u32, num(3) as u32),
+            "left" => self.left.push(at(1).to_string()),
             "room" => self.room = at(1).parse().ok(),
             "card" if self.card.is_none() => self.card = Some(at(1).to_string()),
             "cook" => {
@@ -593,6 +627,10 @@ mod tests {
         k.heard("@game\tD:\\Игра");
         k.heard("@at\t10\t90\t1\t40\t0\t0\t0\t1000\tworld,actors");
         k.heard("@at\t12\t188\t1\t40\t20000000\t20000000\t2\t1000\tworld");
+        k.heard("@mod\t1\tБольшие пушки.7z\t257000000");
+        k.heard("@mod\t0\tb.zip");
+        k.heard("@mods\t90");
+        assert_eq!((&k.mods[0], k.mods[1].2, k.mods_guess), (&(true, "Большие пушки.7z".to_string(), 257_000_000), 0, 90.0));
         let s = k.sample.as_ref().unwrap();
         assert_eq!(k.game, "D:\\Игра");
         assert_eq!((s.part, s.speed, s.now.len()), (0.1, 2e7, 1));

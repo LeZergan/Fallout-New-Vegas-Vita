@@ -37,7 +37,7 @@ Remove-Item Env:\CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
 # Only a folder this script made before is replaced, and never one that holds a cook or mods.
 if (Test-Path $Out) {
     if (-not (Test-Path "$Out\nvv-cooker.exe")) { throw "$Out is there and is not an earlier cooker folder" }
-    foreach ($kept in "cooked", "mods", "profiles") { if (Test-Path "$Out\$kept") { throw "$Out holds '$kept': move it first" } }
+    foreach ($kept in "cooked", "cooked-mods", "mods", "profiles") { if (Test-Path "$Out\$kept") { throw "$Out holds '$kept': move it first" } }
     Remove-Item $Out -Recurse -Force
 }
 New-Item -ItemType Directory -Force $Out | Out-Null
@@ -75,8 +75,8 @@ for your own use only: do not share it. The tools need nothing else installed.
    it again: it goes on from where it was, and later runs do only what changed.
    Mods: put them in the "mods" folder here, just as you downloaded them (.zip, .7z, .rar,
    folders, .esp, .esm, .bsa), and run it again. order.txt there has their order (the last one
-   wins; a - before a name leaves it out). They go into "profiles", and the Vita's main menu
-   gets a MODS entry to pick them. Mods that need NVSE, JIP or ENB cannot work on the Vita.
+   wins; a - before a name leaves it out). Each is cooked into a folder of its own in "cooked-mods" (and all of them
+   together into one more), and the Vita's main menu gets a MODS entry to pick one. Mods that need NVSE, JIP or ENB cannot work on the Vita.
    A mod with an installer gets what it recommends; its choices are then in the mods folder as
    <mod>.choices.txt: mark others with [x] and run it again.
    Optional, before cooking: the pad's button pictures in the key hints. Download the
@@ -87,8 +87,9 @@ for your own use only: do not share it. The tools need nothing else installed.
    The intro film is not made by the cooker; the game starts without it.
 2. With the Vita connected (VitaShell: SELECT for USB, ux0:) the cooker offers to copy
    everything at the end (only what changed). By hand: the "cooked" folder without its _work
-   folder to ux0:data/newvitas/cooked, and profiles\Mods\cooked to
-   ux0:data/newvitas/profiles/Mods/cooked.
+   folder to ux0:data/newvitas/cooked, and what is in "cooked-mods" (without its
+   _work folder) to ux0:data/newvitas/mods: a folder for each mod. To take a mod off the
+   Vita delete its folder there; its saves stay (ux0:data/newvitas/mod-saves).
 3. PS Vita prerequisites:
    - HENkaku / Enso with "Enable Unsafe Homebrew" turned on in HENkaku Settings.
    - ur0:data/libshacccg.suprx installed (e.g. via ShaRKBR33D or PIB Configuration);

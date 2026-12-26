@@ -1,6 +1,6 @@
 // New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
 //! Where a file of the cooked folder lies on the card. Mods are a layer over the plain game's
-//! cooked folder: `profiles/<name>/cooked` holds only what differs, under the same names. The
+//! cooked folder: `mods/<name>` holds only what differs, under the same names. The
 //! game asks for every cooked file by its path in the folder it plays (the layer's), and the
 //! functions here open the layer's file if it has one, else the plain game's.
 //!
@@ -13,6 +13,8 @@
 //! NVL1
 //! base <hex id>              (the plain cook it was made over: its cook-id.txt)
 //! gone <relative path>       (a loose file of the plain game that is not there with the mods)
+//! name <text>, mod <text>    (what the player calls it, and each mod in it)
+//! size <bytes>
 //! ```
 //! Files of a pack (`<stem>.idx` and `<stem>.000`...): the layer's index and parts have the
 //! same names as the plain game's. A part asked for by its plain number is the plain game's;
@@ -60,11 +62,20 @@ impl Refused {
     }
 }
 
+/// What a layer says of itself, for the player.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct About {
+    pub name: String,
+    pub mods: Vec<String>,
+    pub size: u64,
+}
+
 /// `layer.txt`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Text {
     base: String,
     gone: HashSet<String>,
+    about: About,
 }
 
 impl Text {
@@ -80,6 +91,9 @@ impl Text {
                 Some(("gone", path)) => {
                     out.gone.insert(path.trim_end().replace('\\', "/").to_lowercase());
                 }
+                Some(("name", n)) => out.about.name = n.trim().to_string(),
+                Some(("mod", n)) => out.about.mods.push(n.trim().to_string()),
+                Some(("size", n)) => out.about.size = n.trim().parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -87,20 +101,37 @@ impl Text {
     }
 }
 
+fn layer_text(top: &Path) -> io::Result<String> {
+    std::fs::read_to_string(top.join(LAYER_FILE))
+}
+
 /// Reads and checks `top`'s `layer.txt` against the plain game's cook in `base`: its text and
 /// what it says, or None when `top` is a whole cook of its own.
 fn look(top: &Path, base: &Path) -> Result<Option<(String, Text)>, Refused> {
-    let text = match std::fs::read_to_string(top.join(LAYER_FILE)) {
+    let text = match layer_text(top) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Refused::Damaged),
     };
     let parsed = Text::parse(&text).ok_or(Refused::Damaged)?;
-    let id = std::fs::read_to_string(base.join(COOK_ID_FILE)).unwrap_or_default();
-    if id.trim_start_matches('\u{feff}').trim().to_ascii_lowercase() != parsed.base {
+    if cook_id(base).is_none_or(|id| id != parsed.base) {
         return Err(Refused::OtherBase);
     }
     Ok(Some((text, parsed)))
+}
+
+/// The plain game's cook in `base`, as its layers name it.
+pub fn cook_id(base: &Path) -> Option<String> {
+    let id = std::fs::read_to_string(base.join(COOK_ID_FILE)).ok()?;
+    Some(id.trim_start_matches('\u{feff}').trim().to_ascii_lowercase())
+}
+
+/// What the layer in `top` says of itself (None: its `layer.txt` is not there or does not read), and whether it was
+/// made over the cook `id`. One look at the card.
+pub fn about(top: &Path, id: Option<&str>) -> Option<(About, bool)> {
+    let t = Text::parse(&layer_text(top).ok()?)?;
+    let fits = id == Some(t.base.as_str());
+    Some((t.about, fits))
 }
 
 /// Whether the cooked folder `top` is a layer that can be played over `base` (false: a whole

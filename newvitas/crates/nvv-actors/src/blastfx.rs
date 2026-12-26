@@ -115,7 +115,7 @@ pub fn cook_placed(lo: &fnv_esm::LoadOrder, esm: &fnv_esm::Schema, ix: &fnv_worl
     let mut unsupported = BTreeSet::new();
     std::fs::create_dir_all(out.join(TEXTURES)).map_err(|e| e.to_string())?;
     // An object that moves draws the whole of its model itself.
-    let moving = std::fs::read_to_string(out.join(nvv_cooked::actors::ACTOR_DIR).join("objects.txt")).map(|t| nvv_cooked::objects::Objects::refs(&t)).unwrap_or_default();
+    let moving = std::fs::read_to_string(out.join(nvv_cooked::actors::ACTOR_DIR).join("objects.txt")).map(|t| nvv_cooked::objects::Objects::refs(&t)).map_err(|e| format!("objects.txt (cook --objects first): {e}"))?;
     let mut carded = HashMap::<String, Option<usize>>::new();
     let mut refs: Vec<(u32, u32)> = ix.refs.iter().filter(|(_, e)| &e.sig == b"REFR").map(|(&r, e)| (r, e.cell)).collect();
     refs.sort();

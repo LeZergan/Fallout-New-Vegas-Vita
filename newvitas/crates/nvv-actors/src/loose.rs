@@ -99,11 +99,8 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
     refs.sort();
     // Those scripts disable or enable (`nvv-actors --objects` writes the list).
     let scripted = nvv_cooked::loose::ScriptToggled::load(&out.dir);
-    // Per model path: its collision counts and mass, and its cooked model with its bounds.
-    let mut counted: HashMap<String, (Bodies, f32)> = HashMap::new();
-    let mut cooked: HashMap<String, Option<(String, [f32; 3], [f32; 3])>> = HashMap::new();
-    let mut text = String::new();
-    let (mut items, mut held, mut disabled, mut no_model, mut fixed_n) = (0, 0, 0, 0, 0);
+    // What stands in a cooked place with a model of its own.
+    let mut placed = Vec::new();
     for (r, cell) in refs {
         let Some(c) = ix.cells.get(&cell) else { continue };
         let place = match c.world {
@@ -126,7 +123,29 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
         if path.ends_with(".spt") || nvv_cook::is_marker_model(&path) {
             continue;
         }
-        let (b, mass) = *counted.entry(path.clone()).or_insert_with(|| bodies(out, &path));
+        placed.push((r, base, sig, p, place, modl, path));
+    }
+    // Every item the player can carry, as it lies once dropped: many lie nowhere at the start.
+    let mut bases: Vec<FormId> = forms.bases.keys().copied().filter(|&b| forms.item(b).is_some_and(|i| !i.non_playable)).collect();
+    bases.sort();
+    // (With its own textures over the model's: many kinds of a thing share one model.)
+    let swaps_of = |base: u32, sig: [u8; 4]| crate::to_swaps(&fnv_world::alt_textures::alt_textures_of(lo, schema, base, if &sig == b"ARMO" { b"MOD2" } else { b"MODL" }));
+    let carried = bases.into_iter().filter_map(|base| {
+        let sig = forms.sig(base)?;
+        let modl = model_path(lo, base.0, sig)?;
+        let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
+        (!path.ends_with(".spt") && !nvv_cook::is_marker_model(&path)).then(|| (base, modl, path, swaps_of(base.0, sig)))
+    });
+    let carried: Vec<(FormId, String, String, Vec<nvv_mesh::swaps::Swap>)> = carried.collect();
+    // Per model path: its collision counts and mass.
+    let paths: std::collections::BTreeSet<&str> = placed.iter().map(|p| p.6.as_str()).chain(carried.iter().map(|c| c.2.as_str())).collect();
+    let paths: Vec<&str> = paths.into_iter().collect();
+    let counts = out.on_helpers(&paths, |h, p| bodies(h, p));
+    let counted: HashMap<&str, (Bodies, f32)> = paths.iter().copied().zip(counts).collect();
+    let mut shown = Vec::new();
+    for (r, base, sig, p, place, modl, path) in &placed {
+        let (r, base, sig) = (*r, *base, *sig);
+        let (b, mass) = counted[path.as_str()];
         let posed = fnv_world::xrgd::stored(lo, r).is_some();
         let off = p.flags & fnv_world::placed::ref_flags::INITIALLY_DISABLED != 0;
         // Shown and hidden by the game (initially disabled, or following an enable parent):
@@ -142,6 +161,18 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
             None if switched && !posed => (false, false, true),
             None => continue,
         };
+        let swaps = swaps_of(base, sig);
+        shown.push((r, base, p, place, modl, swaps, mass, item, holdable, fixed, off));
+    }
+    // The models, many at once ([`weapon::model_swapped`] makes each once and remembers it).
+    let mut models: Vec<(&str, &[nvv_mesh::swaps::Swap])> = shown.iter().map(|s| (s.4.as_str(), s.5.as_slice())).chain(carried.iter().map(|c| (c.1.as_str(), c.3.as_slice()))).collect();
+    let mut asked = HashSet::new();
+    models.retain(|(modl, swaps)| asked.insert((modl.to_ascii_lowercase().replace('/', "\\"), nvv_mesh::swaps::key(swaps))));
+    out.on_helpers(&models, |h, (modl, swaps)| drop(weapon::model_swapped(h, modl, weapon::Glow::None, swaps)));
+    let mut text = String::new();
+    let mut looked: HashSet<String> = HashSet::new();
+    let (mut items, mut held, mut disabled, mut no_model, mut fixed_n) = (0, 0, 0, 0, 0);
+    for (r, base, p, place, modl, swaps, mass, item, holdable, fixed, off) in shown {
         // Hidden at the start: its own flag, or its parent's state (the opposite of it when
         // the reference follows the parent the other way round).
         let parent_off = p.enable_parent.map(|(parent, opposite)| {
@@ -149,13 +180,11 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
             off != opposite
         });
         let hidden = off || parent_off.unwrap_or(false);
-        let sub = if &sig == b"ARMO" { b"MOD2" } else { b"MODL" };
-        let swaps = crate::to_swaps(&fnv_world::alt_textures::alt_textures_of(lo, schema, base, sub));
-        let model = cooked.entry(format!("{path}{}", nvv_mesh::swaps::key(&swaps))).or_insert_with(|| weapon::model_swapped(out, &modl, weapon::Glow::None, &swaps).ok()).clone();
-        let Some((model, min, max)) = model else {
+        let Ok((model, min, max)) = weapon::model_swapped(out, modl, weapon::Glow::None, &swaps) else {
             no_model += 1;
             continue;
         };
+        looked.insert(model.clone());
         let centre = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5];
         let half = [((max[0] - min[0]) * 0.5).max(0.5), ((max[1] - min[1]) * 0.5).max(0.5), ((max[2] - min[2]) * 0.5).max(0.5)];
         // Its shown name; none (`-`) for a nameless one (an editor ID is not shown text).
@@ -163,7 +192,7 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
         let l = Loose {
             form_id: r,
             base,
-            place,
+            place: place.clone(),
             pos: p.position,
             rot: p.rotation,
             scale: if p.scale > 0.0 && p.scale.is_finite() { p.scale } else { 1.0 },
@@ -184,24 +213,17 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
         disabled += hidden as usize;
         fixed_n += fixed as usize;
     }
-    // Every item the player can carry, as it lies once dropped: many lie nowhere at the start.
-    let mut bases: Vec<FormId> = forms.bases.keys().copied().filter(|&b| forms.item(b).is_some_and(|i| !i.non_playable)).collect();
-    bases.sort();
     let mut looks = String::new();
     let mut unseen = 0;
-    for base in bases {
-        let Some(modl) = forms.sig(base).and_then(|sig| model_path(lo, base.0, sig)) else { continue };
-        let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
-        if path.ends_with(".spt") || nvv_cook::is_marker_model(&path) {
-            continue;
-        }
-        let (_, mass) = *counted.entry(path.clone()).or_insert_with(|| bodies(out, &path));
-        let Some((model, min, max)) = cooked.entry(path).or_insert_with(|| weapon::model_with_bounds(out, &modl, weapon::Glow::None).ok()).clone() else {
+    for (base, modl, path, swaps) in carried.iter() {
+        let (_, mass) = counted[path.as_str()];
+        let Ok((model, min, max)) = weapon::model_swapped(out, modl, weapon::Glow::None, swaps) else {
             unseen += 1;
             continue;
         };
-        looks += &ItemLook { base: base.0, model, mass, centre: std::array::from_fn(|k| (min[k] + max[k]) * 0.5), half: std::array::from_fn(|k| ((max[k] - min[k]) * 0.5).max(0.5)) }.line();
+        looks += &ItemLook { base: base.0, model: model.clone(), mass, centre: std::array::from_fn(|k| (min[k] + max[k]) * 0.5), half: std::array::from_fn(|k| ((max[k] - min[k]) * 0.5).max(0.5)) }.line();
         looks.push('\n');
+        looked.insert(model);
     }
     std::fs::create_dir_all(out.dir.join(nvv_cooked::actors::ACTOR_DIR)).expect("actors dir");
     std::fs::write(out.dir.join(nvv_cooked::actors::ACTOR_DIR).join(ItemLook::FILE), &looks).expect("item_looks.txt");
@@ -210,7 +232,7 @@ pub fn cook(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &WorldIndex, forms: &F
     format!(
         "loose: {} objects ({items} taken with Activate, {held} that can be held, {fixed_n} shown and hidden by the game, {disabled} hidden at the start), {} models, {no_model} without a usable model",
         text.lines().count(),
-        cooked.values().filter(|m| m.is_some()).count()
+        looked.len()
     )
 }
 
