@@ -118,7 +118,7 @@ fn plain(step: &str) -> &str {
         "gore" | "marks" | "blastfx" | "placedfx" | "impactfx" | "weatherfx" | "imads" => "effects",
         "dialogue" => "conversations",
         "world" | "places" | "air" | "lamps" | "opening" => "the world",
-        "texpak" => "textures",
+        "texpak" | "newer" => "textures",
         "finer" => "sharper textures",
         "pipboy" | "loading" | "pictures" | "cjkfont" | "achievements" => "screens",
         "copy" => "copying to the Vita",

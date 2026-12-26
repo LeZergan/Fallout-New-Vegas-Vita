@@ -6,6 +6,7 @@ pub mod cutout;
 pub mod dxt;
 pub mod fine;
 pub mod grass;
+pub mod newer;
 pub mod over;
 pub mod people;
 pub mod relief;

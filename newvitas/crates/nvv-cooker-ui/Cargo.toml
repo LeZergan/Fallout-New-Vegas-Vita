@@ -1,7 +1,7 @@
 [package]
 name = "nvv-cooker-ui"
 description = "New Vitas's cooker in a window: what it will do, how fast it goes, how long it takes"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false

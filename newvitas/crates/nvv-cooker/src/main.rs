@@ -42,6 +42,7 @@
 //! pointed at, for that player's own use. The game's folder is only read.
 
 mod achievements;
+mod check;
 mod find;
 mod fomod;
 mod kitchen;
@@ -255,6 +256,8 @@ fn main() {
     println!("It makes the Vita's data from your own copy of Fallout: New Vegas. The game's folder is only read.\n");
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
 
+    check::tools(&here, &steps).unwrap_or_else(|e| fail(&e));
+
     // The game: named, dropped, named before, or where the shops put it.
     let (games, given): (Vec<PathBuf>, Vec<PathBuf>) = dropped(&args).into_iter().partition(|p| find::is_game(p));
     let kept = here.join("game-folder.txt");
@@ -304,7 +307,7 @@ fn main() {
     let schemas = [here.join("schemas"), here.join("..").join("schemas"), here.join("../../../nvforever/schemas")]
         .into_iter()
         .find(|p| p.join("fnv").is_dir() && p.join("nif").is_dir())
-        .unwrap_or_else(|| fail(&format!("NVForever's schemas (schemas/fnv and schemas/nif) are not next to {}", here.display())));
+        .unwrap_or_else(|| fail(&check::unpack_again(&here, "the schemas folder")));
 
     let folder = opt("--mods-folder").map_or_else(|| here.join("mods"), PathBuf::from);
     let out = opt("--out").map_or_else(|| here.join("cooked"), PathBuf::from);
@@ -339,13 +342,21 @@ fn main() {
             report::tell("newer", &[&l.len().to_string()]);
         }
         report::tell("cooked", &[if ready { "1" } else { "0" }, &format!("{secs:.0}"), if other { "1" } else { "0" }]);
-        report::tell("room", &[&kitchen::ROOM_NEEDED.to_string()]);
+        report::tell("room", &[&kitchen::room_needed(&out).to_string()]);
         for c in vita_cards() {
             report::tell("card", &[&c]);
         }
         report::tell("looked", &[]);
         return;
     }
+
+    let without = check::game(&data).unwrap_or_else(|e| fail(&e));
+    if !without.is_empty() {
+        println!("Warning: this copy of the game lacks {}: some sounds or pictures will be missing. The shop's \"verify files\" brings them back.", without.join(", "));
+    }
+    check::apart(&out, &data).unwrap_or_else(|e| fail(&e));
+    // Kept to the end: no second cooker writes there meanwhile.
+    let _taken = check::take(&out).unwrap_or_else(|e| fail(&e));
 
     // The mods.
     let ours = out.parent().unwrap_or(&here).join("cooked-mods");
@@ -404,14 +415,31 @@ fn main() {
     }
 
     // Straight to the Vita when it is connected (VitaShell's USB), or the card named.
-    let copied = card_to_copy(opt("--card"), has("--copy"), has("--no-copy"))
-        .is_some_and(|card| (if mods_only { card_has(&out, &card) } else { copy_to_card(&out, &card, None) }) && made.iter().all(|l| copy_to_card(l, &card, l.file_name().and_then(|n| n.to_str()))));
+    let sent = card_to_copy(opt("--card"), has("--copy"), has("--no-copy")).and_then(|card| {
+        let Some(card) = card else { return Ok(false) };
+        if mods_only {
+            card_has(&out, &card)?;
+        } else {
+            copy_to_card(&out, &card, None)?;
+        }
+        made.iter().try_for_each(|l| copy_to_card(l, &card, l.file_name().and_then(|n| n.to_str())))?;
+        Ok(true)
+    });
+    let copied = sent == Ok(true);
+    if let Err(e) = &sent {
+        println!("\nNOT COPIED: {e}\nThe data is whole on this PC: run the cooker again to copy it, only what is missing goes.");
+    }
     if !copied {
         println!("\nTo the Vita (VitaShell: SELECT for USB, then run the cooker again and say yes; or by FTP):");
         println!("  {}  ->  ux0:data/newvitas/cooked   (without its _work folder)", out.display());
         for l in &made {
             println!("  {}  ->  ux0:data/newvitas/mods/{}", l.display(), l.file_name().unwrap_or_default().to_string_lossy());
         }
+    }
+    if let Err(e) = sent {
+        report::tell("failed", &[&format!("The data is ready, but it was not copied to the Vita: {e}").replace('\n', " ")]);
+        wait_if_own_window();
+        std::process::exit(3);
     }
     report::tell("ready", &[&out.to_string_lossy(), if copied { "copied" } else { "" }]);
     if !made.is_empty() {
@@ -586,62 +614,67 @@ fn drive_name(d: &str) -> Option<String> {
 }
 
 /// The card to copy to: `--card`'s, else the one VitaShell shows (with `--copy`, or when the
-/// player says yes in the cooker's own window); none with `--no-copy`.
-fn card_to_copy(given: Option<String>, copy: bool, never: bool) -> Option<String> {
+/// player says yes in the cooker's own window); none with `--no-copy`. An error: one was asked for and is not there.
+fn card_to_copy(given: Option<String>, copy: bool, never: bool) -> Result<Option<String>, String> {
     if never {
-        return None;
+        return Ok(None);
     }
-    if let Some(g) = given {
-        let Some(d) = drive_name(&g) else {
-            println!("--card {g}: not a drive letter (E: for one); not copied.");
-            return None;
-        };
+    // (The window gives an empty one when no Vita was seen.)
+    if let Some(g) = given.filter(|g| !g.is_empty()) {
+        let d = drive_name(&g).ok_or_else(|| format!("--card {g}: not a drive letter (E: for one)."))?;
         if !PathBuf::from(format!("{d}\\")).is_dir() {
-            println!("--card {d}: no such drive now (VitaShell: SELECT for USB); not copied.");
-            return None;
+            return Err(format!("the Vita is not at {d} any more (VitaShell: SELECT for USB)."));
         }
-        return Some(d);
+        return Ok(Some(d));
     }
     let cards = vita_cards();
     match cards.as_slice() {
-        [] => {
-            if copy {
-                println!("--copy: no Vita connected (VitaShell: SELECT, USB, ux0:); not copied.");
-            }
-            None
-        }
-        [one] if copy => Some(one.clone()),
+        [] if copy => Err("no Vita is connected (VitaShell: SELECT, USB, ux0:).".to_string()),
+        [] => Ok(None),
+        [one] if copy => Ok(Some(one.clone())),
         [one] if own_console() => {
-            yes(&format!("\nA Vita is connected through VitaShell ({one}). Copy the cooked data to it now?")).then(|| one.clone())
+            Ok(yes(&format!("\nA Vita is connected through VitaShell ({one}). Copy the cooked data to it now?")).then(|| one.clone()))
         }
-        [_] => None,
+        [_] => Ok(None),
+        many if copy => Err(format!("there is more than one Vita drive ({}): run again with --card <its letter>.", many.join(", "))),
         many => {
             println!("More than one Vita drive ({}): run again with --card <its letter> to copy.", many.join(", "));
-            None
+            Ok(None)
         }
     }
 }
 
 /// Whether the game's data on the card is the cook in `out`, so that mods made over it can go there alone.
-fn card_has(out: &Path, card: &str) -> bool {
+fn card_has(out: &Path, card: &str) -> Result<(), String> {
     let id = |f: &Path| std::fs::read_to_string(f.join("cook-id.txt")).ok().map(|t| t.trim().to_string());
     let same = id(out).is_some() && id(out) == id(Path::new(&format!("{card}\\data\\newvitas\\cooked")));
-    if !same {
-        println!("\nThe game's data on the Vita is another cook than the one these mods are for: copy the game too (without --mods-only).");
-    }
-    same
+    if same { Ok(()) } else { Err("the game's data on the Vita is another cook than the one these mods are for. Copy the game too (without --mods-only).".to_string()) }
+}
+
+/// What a copy of `from` over `to` has to write, and how much more room it takes there (bytes): files `to` lacks or has in
+/// another size (about: one changed in place counts not).
+fn to_write(from: &Path, to: &Path) -> (u64, u64) {
+    let size = |p: PathBuf| std::fs::metadata(p).map(|m| m.len()).ok();
+    let loose = ["actors/models/", "actors/anims/", "actors/parts/"];
+    let sizes = layer::files(from).into_iter().filter(|f| !loose.iter().any(|l| f.starts_with(l))).filter_map(|f| Some((size(from.join(&f))?, size(to.join(&f)))));
+    sizes.filter(|(new, old)| *old != Some(*new)).fold((0, 0), |(all, more), (new, old)| (all + new, more + new.saturating_sub(old.unwrap_or(0))))
 }
 
 /// Copies the cooked folder to the card with robocopy: the files that changed, without the
 /// work folder, the loose models, clips and parts the packs hold, nor backups and logs. What says
 /// that the data is whole (`layer.txt`, `cook-id.txt`) goes last, so that a copy cut short is not
 /// played. Of mods, files the card has from before and the set has no longer go too.
-fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> bool {
+fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> Result<(), String> {
     let dest = match profile {
         Some(p) => format!("{card}\\data\\newvitas\\mods\\{p}"),
         None => format!("{card}\\data\\newvitas\\cooked"),
     };
     println!("\nCopying {} to the Vita: {dest} (only what changed) ...", if profile.is_some() { "the mods" } else { "the game" });
+    // Before anything there is touched.
+    let more = to_write(out, Path::new(&dest)).1;
+    if let Some(free) = find::free_bytes(Path::new(&format!("{card}\\"))).filter(|f| *f < more) {
+        return Err(format!("the Vita's card has {} free and {} more are needed. Nothing there was changed.", kitchen::gib(free), kitchen::gib(more)));
+    }
     let last = ["data/data.idx", "layer.txt", "cook-id.txt"];
     for f in last {
         let (from, to) = (std::fs::read(out.join(f)).ok(), Path::new(&dest).join(f));
@@ -662,23 +695,16 @@ fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> bool {
         Ok(code) if code < 8 => {
             for f in last.iter().filter(|f| out.join(f).is_file()) {
                 if let Err(e) = std::fs::copy(out.join(f), Path::new(&dest).join(f)) {
-                    println!("The copy to the Vita failed at its last file ({e}).");
-                    return false;
+                    return Err(format!("the copy failed at its last file ({e})."));
                 }
             }
             tidy_card(out, Path::new(&dest));
             tidy_finer(out, Path::new(&dest));
             println!("Copied to the Vita ({dest}).");
-            true
+            Ok(())
         }
-        Ok(code) => {
-            println!("The copy to the Vita failed (robocopy {code}): is the card still connected and has it room?");
-            false
-        }
-        Err(e) => {
-            println!("robocopy did not run ({e}); copy the folder by hand.");
-            false
-        }
+        Ok(code) => Err(format!("the copy was cut short (robocopy {code}). Is the Vita still connected?")),
+        Err(e) => Err(format!("Windows' robocopy did not run ({e}). Copy the folder by hand.")),
     }
 }
 
@@ -736,10 +762,7 @@ fn copied(copy: &mut Command, from: &Path, to: &Path) -> std::io::Result<std::pr
     if !report::on() {
         return copy.status();
     }
-    // What has to go: files the card lacks or has in another size (about: one changed in place counts not).
-    let size = |p: PathBuf| std::fs::metadata(p).map(|m| m.len()).ok();
-    let loose = ["actors/models/", "actors/anims/", "actors/parts/"];
-    let whole: u64 = layer::files(from).iter().filter(|f| !loose.iter().any(|l| f.starts_with(l))).filter_map(|f| size(from.join(f)).filter(|s| size(to.join(f)) != Some(*s))).sum();
+    let whole = to_write(from, to).0;
     report::tell("copy", &[&whole.to_string()]);
     let start = Instant::now();
     let mut child = copy.stdout(std::process::Stdio::null()).spawn()?;
@@ -959,7 +982,7 @@ mod tests {
         assert_eq!(drive_name("f:/"), Some("F:".to_string()));
         assert_eq!(drive_name("EE:"), None);
         assert_eq!(drive_name("1:"), None);
-        assert_eq!(card_to_copy(Some("E:".into()), false, true), None);
+        assert_eq!(card_to_copy(Some("E:".into()), false, true), Ok(None));
     }
 
     /// Dead Money names FalloutNV.esm as its master (run where the game is installed).
@@ -981,9 +1004,9 @@ mod step_tests {
     #[test]
     fn the_built_in_list_is_sound() {
         let steps = parse_steps(STEPS).unwrap();
-        // 48, `pictures` and `finer`; without `furniture`, which `loot` writes too, and `voicepak`, which `voices` does;
+        // 48, `pictures`, `newer` and `finer`; without `furniture`, which `loot` writes too, and `voicepak`, which `voices` does;
         // and `impactfx` (what shots strike).
-        assert_eq!(steps.len(), 49);
+        assert_eq!(steps.len(), 50);
         let k = |n: &str| steps.iter().position(|s| s.name == n).unwrap();
         for n in ["placedfx", "air", "ambient", "pools", "marks", "pictures", "impactfx"] {
             k(n);
@@ -1032,6 +1055,19 @@ mod step_tests {
         tidy_finer(&out, &card);
         assert!(layer::finer_files(&card).is_empty() && card.join("textures/near.pak").is_file());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_copy_knows_what_it_writes_and_a_missing_vita_is_an_error() {
+        let d = std::env::temp_dir().join(format!("nvv-room-{}", std::process::id()));
+        for (f, n) in [("a/same", 5), ("a/grown", 9), ("a/new", 3), ("b/same", 5), ("b/grown", 4), ("a/_work/x", 99), ("b/other", 7)] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), vec![0; n]).unwrap();
+        }
+        assert_eq!(to_write(&d.join("a"), &d.join("b")), (12, 8));
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(card_to_copy(Some("xx".to_string()), true, false).is_err());
+        assert_eq!(card_to_copy(Some("xx".to_string()), true, true), Ok(None));
     }
 
     #[test]

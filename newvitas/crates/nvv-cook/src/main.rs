@@ -90,6 +90,8 @@ fn main() {
     let pictures = args.iter().position(|a| a == "--pictures").map(|i| args.remove(i)).is_some();
     // --fine: the larger levels of the packed textures (`nvv_cook::fine`), after `nvv-texpak`.
     let fine = args.iter().position(|a| a == "--fine").map(|i| args.remove(i)).is_some();
+    // --newer-textures: those of an older cooker's pack this one makes otherwise (`nvv_cook::newer`), before `nvv-texpak`.
+    let newer = args.iter().position(|a| a == "--newer-textures").map(|i| args.remove(i)).is_some();
     let survey = args.iter().position(|a| a == "--survey").map(|i| args.remove(i)).is_some();
     let interiors: Option<usize> = opt_interiors(&mut args);
     if args.len() < 4 {
@@ -102,6 +104,14 @@ fn main() {
     let plugins: Vec<&str> = args[3..].iter().map(|s| s.as_str()).collect();
 
     let t = Instant::now();
+    if newer {
+        let made = nvv_cook::newer::remake(&Vfs::open(&data, &plugins), &out).unwrap_or_else(|e| {
+            eprintln!("nvv-cook --newer-textures: {e}");
+            std::process::exit(1);
+        });
+        println!("newer textures: {} with a relief, {} cut-outs, {} made otherwise and left, in {:.1} s", made.relief, made.thinner, made.other, t.elapsed().as_secs_f32());
+        return;
+    }
     if fine {
         let made = nvv_cook::fine::cook(&Vfs::open(&data, &plugins), &out).unwrap_or_else(|e| {
             eprintln!("nvv-cook --fine: {e}");

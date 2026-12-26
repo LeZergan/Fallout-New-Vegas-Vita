@@ -1,8 +1,9 @@
 # Builds New Vitas's cooker and the tools it runs (Windows, release) and gathers them, with
 # NVForever's schemas, in dist\newvitas-cooker\: the folder a player unzips and runs
 # nvv-cooker.exe from. Nothing of the game goes in it (the tools read the player's own copy).
-# Usage: powershell -File package-cooker.ps1 [-Out dist\newvitas-cooker]
-param([string]$Out = "dist\newvitas-cooker")
+# Usage: powershell -File package-cooker.ps1 [-Out dist\newvitas-cooker] [-Zip]
+#   -Zip: also <Out>-<version>.zip, for a release, and its SHA-256.
+param([string]$Out = "dist\newvitas-cooker", [switch]$Zip)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -24,7 +25,23 @@ $bins = @(
 # missing). Given with --target, the flag reaches the tools only, not the build scripts and
 # proc-macros, which are built for the host apart (target\release stays as it was).
 $triple = "x86_64-pc-windows-msvc"
-$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
+# The builder's folders (and with them the Windows user's name) stay out of the programs: rustc writes
+# the source files' paths into them, for its error messages (2026-12-26: hundreds in every tool).
+$version = (Select-String -Path crates\nvv-cooker\Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+$rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { "$env:USERPROFILE\.rustup" }
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "$root\target" }
+$flags = @("-Ctarget-feature=+crt-static", "-Clink-arg=/PDBALTPATH:%_PDB%")
+# (The last that fits is taken.)
+foreach ($p in @(@($env:USERPROFILE, "home"), @($rustupHome, "rustup"), @($cargoHome, "cargo"), @((Split-Path -Parent $root), "src"), @($targetDir, "target"))) {
+    foreach ($w in @($p[0].Replace("/", "\"), $p[0].Replace("\", "/")) | Select-Object -Unique) { $flags += "--remap-path-prefix=$w=$($p[1])" }
+}
+$env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+# C and C++ sources write theirs in assert(), which a release has no use for.
+$env:CFLAGS_x86_64_pc_windows_msvc = "/DNDEBUG"
+$env:CXXFLAGS_x86_64_pc_windows_msvc = "/DNDEBUG"
+$env:CARGO_PROFILE_RELEASE_DEBUG = "0"
+$env:CARGO_PROFILE_RELEASE_STRIP = "symbols"
 $args = @("build", "--release", "--target", $triple)
 foreach ($b in $bins) { $args += @("-p", $b[0], "--bin", $b[1]) }
 & cargo @args
@@ -32,7 +49,7 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 # The window over it: a workspace of its own.
 & cargo build --release --target $triple --manifest-path crates\nvv-cooker-ui\Cargo.toml --target-dir $(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" })
 if ($LASTEXITCODE -ne 0) { throw "cargo build of the window failed" }
-Remove-Item Env:\CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
+Remove-Item Env:\CFLAGS_x86_64_pc_windows_msvc, Env:\CXXFLAGS_x86_64_pc_windows_msvc, Env:\CARGO_ENCODED_RUSTFLAGS, Env:\CARGO_PROFILE_RELEASE_DEBUG, Env:\CARGO_PROFILE_RELEASE_STRIP
 
 # Only a folder this script made before is replaced, and never one that holds a cook or mods.
 if (Test-Path $Out) {
@@ -43,16 +60,17 @@ if (Test-Path $Out) {
 New-Item -ItemType Directory -Force $Out | Out-Null
 # Built where CARGO_TARGET_DIR says (another drive when this one is full), else .\target.
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
-foreach ($b in $bins) {
-    $exe = "$target\$triple\release\$($b[1]).exe"
-    Copy-Item $exe $Out
-    # None may need the Visual C++ runtime.
-    $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes((Resolve-Path $exe)))
-    if ($text -match "VCRUNTIME140") { throw "$($b[1]).exe still needs VCRUNTIME140.dll" }
+# What no program may hold: the Visual C++ runtime's name (it would need it installed), the builder's name and folders.
+$never = @("VCRUNTIME140", "\Users\$env:USERNAME", "/Users/$env:USERNAME", $root, $root.Replace("\", "/"), $targetDir.Replace("/", "\"), $targetDir.Replace("\", "/"))
+function Add-Program([string]$From, [string]$To) {
+    $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $From))
+    # As bytes, and as Windows' own wide letters, at even and odd places.
+    $texts = @([System.Text.Encoding]::GetEncoding(28591).GetString($bytes), [System.Text.Encoding]::Unicode.GetString($bytes), [System.Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1))
+    foreach ($n in $never) { foreach ($t in $texts) { if ($t.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$From holds '$n'" } } }
+    Copy-Item $From $To
 }
-$window = "$target\$triple\release\nvv-cooker-ui.exe"
-if ([System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes((Resolve-Path $window))) -match "VCRUNTIME140") { throw "the window still needs VCRUNTIME140.dll" }
-Copy-Item $window "$Out\New Vitas Cooker.exe"
+foreach ($b in $bins) { Add-Program "$target\$triple\release\$($b[1]).exe" "$Out\$($b[1]).exe" }
+Add-Program "$target\$triple\release\nvv-cooker-ui.exe" "$Out\New Vitas Cooker.exe"
 # NVForever's schemas (GPL-3.0, its clean-room format descriptions), read by the tools.
 New-Item -ItemType Directory -Force "$Out\schemas" | Out-Null
 Copy-Item "..\nvforever\schemas\fnv" "$Out\schemas\fnv" -Recurse
@@ -62,69 +80,73 @@ Copy-Item "..\nvforever\schemas\script" "$Out\schemas\script" -Recurse
 # GPL-3.0 (New Vitas links NVForever, GPL-3.0): the licence's text goes with the tools.
 if (Test-Path "LICENSE") { Copy-Item "LICENSE" $Out } else { Copy-Item "..\nvforever\LICENSE" "$Out\LICENSE.txt" }
 @"
-New Vitas cooker
+New Vitas cooker $version
 
-Makes the data New Vitas needs on the PS Vita from YOUR OWN copy of Fallout: New Vegas
-(Steam, GOG or Epic Games). Nothing of the game comes with New Vitas; the data you make is
-for your own use only: do not share it. The tools need nothing else installed.
+Makes the data New Vitas needs on the PS Vita from YOUR OWN copy of Fallout: New Vegas (Steam, GOG or
+Epic Games). Nothing of the game comes with it. What you make is for your own use: do not share it.
+Needs Windows 10 or later (64-bit) and nothing else installed.
 
-1. Double-click "New Vitas Cooker.exe" and press Cook. It finds the game by itself; if not,
-   choose the game's folder. It shows how far it is, the speed and about how long is left.
-   (nvv-cooker.exe is the same without a window of buttons.) The data goes to the "cooked" folder here. It needs about 14 GiB free while
-   cooking (an estimate); what is left is about 5 GB, more with the add-ons. If it stops, run
-   it again: it goes on from where it was, and later runs do only what changed.
-   Mods: put them in the "mods" folder here, just as you downloaded them (.zip, .7z, .rar,
-   folders, .esp, .esm, .bsa), and run it again. order.txt there has their order (the last one
-   wins; a - before a name leaves it out). Each is cooked into a folder of its own in "cooked-mods" (and all of them
-   together into one more), and the Vita's main menu gets a MODS entry to pick one. Mods that need NVSE, JIP or ENB cannot work on the Vita.
-   A mod with an installer gets what it recommends; its choices are then in the mods folder as
-   <mod>.choices.txt: mark others with [x] and run it again.
-   Optional, before cooking: the pad's button pictures in the key hints. Download the
-   "PlayStation Prompts" mod (Nexus Mods, Fallout New Vegas, mod 86805) yourself and put
-   its interfaceshared0.dds here as
-       newvitas-mods\playstation-prompts\interfaceshared0.dds
-   (next to the "cooked" folder). Without it the hints are written as words.
-   The intro film is not made by the cooker; the game starts without it.
-2. With the Vita connected (VitaShell: SELECT for USB, ux0:) the cooker offers to copy
-   everything at the end (only what changed). By hand: the "cooked" folder without its _work
-   folder to ux0:data/newvitas/cooked, and what is in "cooked-mods" (without its
-   _work folder) to ux0:data/newvitas/mods: a folder for each mod. To take a mod off the
-   Vita delete its folder there; its saves stay (ux0:data/newvitas/mod-saves).
-3. PS Vita prerequisites:
-   - HENkaku / Enso with "Enable Unsafe Homebrew" turned on in HENkaku Settings.
-   - ur0:data/libshacccg.suprx installed (e.g. via ShaRKBR33D or PIB Configuration);
-     vitaGL needs it to compile shaders.
-   - Recommended kernel plugins under *KERNEL in ur0:tai/config.txt:
-       * DMR.skprx (unlocks up to 381 MiB main RAM for the full Mojave + game.snap)
-       * CapUnlocker.skprx (unlocks the 4th CPU core for streaming and audio)
+QUICK START
+1. Unpack the whole .zip into a folder of its own (not Program Files, not the game's folder).
+2. Double-click "New Vitas Cooker.exe" and press Cook. It finds the game by itself; if not, choose the
+   game's folder. Have about 14 GB free; about 6 GB stay (a little less for Clean).
+   You can use the PC meanwhile. If it stops, run it again: it goes on from there.
+3. On the Vita open VitaShell, press SELECT and connect USB; then press "Copy to the Vita".
 4. Install newvitas.vpk with VitaShell and play.
+Windows may warn of an unknown program, because it is not signed: "More info", then "Run anyway".
 
-nvv-cooker.exe --help shows the options.
-
-The cooker asks one thing, what the data is for:
+GAMEOS OR CLEAN
    GameOS  sharper people, clothes and walls (about 450 MB more), used by the game by itself.
-   Clean   the game alone, no additions. What an earlier cook for GameOS added is taken away.
-In nvv-cooker.exe: --for gameos (without a word too) or --for clean.
+   Clean   the game alone, for a Vita without GameOS.
+You can change it later; the game is not cooked again for it.
 
-Bringing a save of the original (vanilla + add-ons; not one made with mods) to the Vita:
-    nvv-fosimport.exe "<Documents>\My Games\FalloutNV\Saves\Save 12 ... .fos" cooked
-It writes a new numbered slot in the "saves" folder next to "cooked"; copy that slot's
-folder to ux0:data/newvitas/saves/. The original save is only read.
-Translations: a Russian, Polish or Czech copy (its *_lang.esp plugins and fonts) and a
-simplified Chinese translation are found by themselves (the cooker says "Text: windows-1251",
-"windows-1250" or "windows-936"); --code-page 1251, 1250 or 936 names it when it guesses
-wrong (Hungarian and Romanian need 1250). English, German, French, Italian and Spanish need
-nothing. Where the shop installed one copy a language, the English one is cooked; give
---game "<folder of another>" for that one. For Chinese, the
-characters are drawn from a Chinese font of this PC (Microsoft YaHei, which Windows has;
-set NVV_CJK_FONT to the file of another). A translation made as an .esp is
-a mod: put it in the mods folder; the letters it needs are found from it.
-New Vitas's own few words (its settings, the MODS screen) are in English or Russian.
-Overclocking the Vita (e.g. PSVshell) is up to you: it raises heat and wear.
+MODS
+Drop them on the window, or put them in the "mods" folder as you downloaded them (.zip, .7z, .rar,
+.esp, .esm, .bsa, folders), and press Cook. Each gets a folder of its own, and with several there is one
+more with all of them; pick one on the Vita under MODS in the main menu. The game's data stays as it is.
+Mods that need NVSE, JIP or ENB cannot work on the Vita. A mod with an installer gets what it recommends;
+its choices are then in the mods folder as <mod>.choices.txt: mark others with [x] and cook again.
 
-New Vitas and these tools are free software under the GNU GPL version 3 (LICENSE.txt); they
-use NVForever (GPL-3.0). The source code: https://github.com/elpepi21/NVForever/tree/newvitas-source
+WHAT THE VITA NEEDS
+- HENkaku or Enso, with "Enable Unsafe Homebrew" on in HENkaku Settings.
+- ur0:data/libshacccg.suprx (made by ShaRKBR33D, for one).
+- Recommended, under *KERNEL in ur0:tai/config.txt: DMR.skprx (more memory) and CapUnlocker.skprx (the
+  fourth processor core).
+
+IF SOMETHING GOES WRONG
+- "Show the log" in the window, or cooked\cook-log.txt. It names folders of your PC: look it over before you
+  post it.
+- Parts missing: unpack the .zip again; an antivirus program may have taken a file away.
+- The game is not whole: let Steam, GOG or Epic check its files.
+
+COPYING BY HAND (FTP)
+   cooked  (without its _work folder)              ->  ux0:data/newvitas/cooked
+   each folder in cooked-mods  (without _work)     ->  ux0:data/newvitas/mods/<its name>
+To take a mod off the Vita delete its folder there; its saves stay in ux0:data/newvitas/mod-saves.
+
+MORE
+- nvv-cooker.exe is the same without the window; nvv-cooker.exe --help shows its options.
+- Languages: English, German, French, Italian and Spanish need nothing. Russian, Polish, Czech and simplified
+  Chinese are found by themselves; if not, nvv-cooker.exe --code-page 1251, 1250 or 936. A translation made
+  as an .esp is a mod. Where the shop installed one copy a language, English is cooked: choose the folder of
+  another for that one. New Vitas's own few words are in English or Russian.
+- A save of the PC game (made without mods):
+     nvv-fosimport.exe "<Documents>\My Games\FalloutNV\Saves\<save>.fos" cooked
+  makes a new folder in "saves" next to "cooked": copy it to ux0:data/newvitas/saves/. The save is only read.
+- The pad's button pictures in the key hints: "PlayStation Prompts" (Nexus Mods, Fallout New Vegas, mod
+  86805). Before cooking put its interfaceshared0.dds here as
+     newvitas-mods\playstation-prompts\interfaceshared0.dds
+  Without it the hints are words.
+
+New Vitas and these tools are free software under the GNU GPL version 3 (LICENSE.txt); they use NVForever
+(GPL-3.0). The source code: https://github.com/elpepi21/NVForever/tree/newvitas-source
 New Vitas is not made by or affiliated with Bethesda Softworks or Microsoft.
 "@ | Set-Content "$Out\README.txt" -Encoding UTF8
 $size = (Get-ChildItem $Out -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
 Write-Host ("Cooker in {0} ({1:N0} MiB)" -f (Resolve-Path $Out), $size)
+if ($Zip) {
+    $file = "$Out-$version.zip"
+    if (Test-Path $file) { throw "$file is there already" }
+    Compress-Archive -Path $Out -DestinationPath $file
+    Write-Host ("{0} ({1:N0} MiB)  SHA-256 {2}" -f $file, ((Get-Item $file).Length / 1MB), (Get-FileHash $file -Algorithm SHA256).Hash)
+}

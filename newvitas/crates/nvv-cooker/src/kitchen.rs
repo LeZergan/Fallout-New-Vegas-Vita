@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 pub const ROOM_NEEDED: u64 = 14 << 30;
 /// Goes up when mods have to be cooked again though they are the same.
 const FORMAT: u32 = 4;
+/// No step begins with less room than this (bytes): a tool that fills the drive ends in the middle of a file.
+const ROOM_LEAST: u64 = 2 << 30;
 
 /// For mods without a plugin: what in the game's files each step reads. A step that is not here reads records
 /// alone, which such mods leave as they are.
@@ -61,7 +63,7 @@ fn needed(step: &str, plugins: bool, files: &[String]) -> bool {
     let any = |starts: &[&str]| files.iter().any(|f| starts.iter().any(|s| f.starts_with(s)));
     match step {
         "texpak" => true,
-        "achievements" => false,
+        "achievements" | "newer" => false,
         "pictures" | "finer" => any(&["textures\\"]),
         v if VOICES.contains(&v) => any(&["sound\\voice\\"]),
         _ if plugins => true,
@@ -95,6 +97,23 @@ struct Cook<'a> {
     /// The plain cook under the mods.
     under: Option<&'a Path>,
     log: Mutex<Option<std::fs::File>>,
+    log_dir: &'a Path,
+}
+
+/// About how much more room the cook in `out` may take (bytes): less when a part of it is there.
+pub fn room_needed(out: &Path) -> u64 {
+    let there: u64 = layer::files(out).iter().filter_map(|f| std::fs::metadata(out.join(f)).ok()).map(|m| m.len()).sum();
+    ROOM_NEEDED.saturating_sub(there).max(ROOM_LEAST)
+}
+
+pub fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// Why a cook into a drive with `free` bytes stops here; None: there is room.
+fn no_room(out: &Path, free: Option<u64>) -> Option<String> {
+    let free = free.filter(|f| *f < ROOM_LEAST)?;
+    Some(format!("Only {} are free on the drive of {}. Make room, or save to another drive.", gib(free), out.display()))
 }
 
 fn said(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
@@ -137,13 +156,14 @@ impl Kitchen {
             println!("\nThe game is cooked already: {}", out.display());
         } else {
             println!("\nCooking the game into {}", out.display());
-            if let Some(free) = free_bytes(out).filter(|f| *f < ROOM_NEEDED && old.is_empty()) {
-                println!("Warning: {:.1} GiB are free there, and about {:.0} may be needed.", free as f64 / (1u64 << 30) as f64, ROOM_NEEDED as f64 / (1u64 << 30) as f64);
+            let need = room_needed(out);
+            if let Some(free) = free_bytes(out).filter(|f| *f < need) {
+                println!("Warning: {} are free there, and about {} may be needed. It stops by itself before the drive is full.", gib(free), gib(need));
             }
             let _ = std::fs::remove_file(&id);
             // The tools read and write single files.
             nvv_cooked::datapack::unpack(out).map_err(said(out))?;
-            let cook = Cook { k: self, out, plugins, under: None, log: log(out) };
+            let cook = Cook { k: self, out, plugins, under: None, log: log(out), log_dir: out };
             cook.run(&steps, state, Some(&done_dir)).map_err(|e| format!("{e}\nRun the cooker again to go on from there (what is done is kept)."))?;
             // The logic copies are work files: dropped once every step is done.
             if steps.iter().all(|s| s.name == "pictures" || s.name == "finer" || done_dir.join(&s.name).exists()) {
@@ -204,7 +224,7 @@ impl Kitchen {
         let done = out.join(layer::WORK).join("done");
         std::fs::create_dir_all(&done).map_err(said(&done))?;
         let _ = std::fs::remove_file(done.join("finer"));
-        Cook { k: self, out, plugins, under: None, log: log(out) }.run(&steps, state, Some(&done))
+        Cook { k: self, out, plugins, under: None, log: log(out), log_dir: out }.run(&steps, state, Some(&done))
     }
 
     /// For the window, before anything is cooked: whether the game is cooked in `out` already, about how long
@@ -287,7 +307,7 @@ impl Kitchen {
         let theirs = set.files(&self.data);
         let steps = parse_steps(&self.steps)?;
         let state = steps.iter().map(|s| if needed(&s.name, !changed.is_empty() || page != self.page, &theirs) { State::Waiting } else { State::Done }).collect();
-        let cook = Cook { k: self, out: &work, plugins: &plugins, under: Some(base), log: log(&private) };
+        let cook = Cook { k: self, out: &work, plugins: &plugins, under: Some(base), log: log(&private), log_dir: &private };
         cook.run(&steps, state, None)?;
 
         if layer::standing(base) != stood {
@@ -392,6 +412,8 @@ impl Cook<'_> {
     /// Runs the steps waiting, side by side as far as they do not need each other.
     fn run(&self, steps: &[Step], mut state: Vec<State>, done_dir: Option<&Path>) -> Result<(), String> {
         let whole = state.iter().filter(|s| **s == State::Waiting).count();
+        // The log is what a player sends when something went wrong.
+        self.note(&format!("== New Vitas cooker {}: {whole} steps, {} side by side, {} free; {}", env!("CARGO_PKG_VERSION"), self.k.jobs, free_bytes(self.out).map_or("?".to_string(), gib), self.plugins.join(" ")));
         let logic_dir = self.out.join(layer::WORK).join("logic");
         let live = std::io::stdout().is_terminal();
         let mut times = report::Times::read(&self.k.here, if self.under.is_some() { "mods" } else { "game" });
@@ -410,6 +432,10 @@ impl Cook<'_> {
                     let ready = |k: &usize| state[*k] == State::Waiting && steps[*k].after.iter().all(|&a| state[a] == State::Done);
                     let Some(k) = order.iter().copied().find(ready) else { break };
                     let s = &steps[k];
+                    if let Some(why) = no_room(self.out, free_bytes(self.out)) {
+                        failed = Some((k, why));
+                        break;
+                    }
                     // A step reading the logic plugins where they are not (dropped after a whole cook, or not
                     // needed by the mods): they are made first (a second's work).
                     if s.tool != "@logic" && s.args.iter().any(|a| a.contains("{logic}")) && !logic_dir.join(self.plugins[0]).is_file() {
@@ -487,7 +513,10 @@ impl Cook<'_> {
             println!("  (left out, not needed to play: {})", without.join(", "));
         }
         if let Some((k, e)) = failed {
-            return Err(format!("\nThe step {} failed:\n{e}\nAll it said is in cook-log.txt.", steps[k].name));
+            self.note(&format!("== stopped at {}: {e}", steps[k].name));
+            // A tool that found the drive full says so in Windows' words, or not at all.
+            let full = no_room(self.out, free_bytes(self.out)).filter(|w| *w != e).map(|w| format!("\n{w}")).unwrap_or_default();
+            return Err(format!("\nStopped at the step {}:\n{e}{full}\nAll it said is in {}", steps[k].name, self.log_dir.join("cook-log.txt").display()));
         }
         // Steps run alone, without the packing: the lists are joined here.
         if steps.iter().zip(&state).all(|(s, _)| s.name != "texpak") || done_dir.is_some_and(|d| !d.join("texpak").exists()) {
@@ -631,6 +660,14 @@ mod tests {
         for (a, b) in reads {
             assert!(waits(&steps, at(a), at(b)), "{a} reads what {b} writes");
         }
+    }
+
+    #[test]
+    fn a_cook_stops_before_the_drive_is_full() {
+        let out = Path::new("D:/cooked");
+        assert!(no_room(out, Some(ROOM_LEAST)).is_none() && no_room(out, None).is_none());
+        assert!(no_room(out, Some(3 << 29)).is_some_and(|w| w.contains("1.5 GiB") && w.contains("D:/cooked")));
+        assert_eq!(room_needed(Path::new("nowhere")), ROOM_NEEDED);
     }
 
     #[test]
