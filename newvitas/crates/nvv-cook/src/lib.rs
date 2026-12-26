@@ -124,6 +124,10 @@ pub struct Cooker<'a> {
     /// `nvv-actors --objects`): doors that open where they stand, activators scripts
     /// animate. Their look and collision stay out of the cells' bake.
     pub animated: Arc<std::collections::HashSet<u32>>,
+    /// Whether a model has shapes only the editor shows ([`Self::stands_wrong`]).
+    bare: HashMap<String, bool>,
+    /// Baking what stands in for a place seen from far off, and nothing else.
+    imposters: bool,
     /// Models asked for glow cards ([`Self::has_cards`]).
     carded: HashMap<String, bool>,
     /// References scripts disable or enable (`actors/script_toggled.txt`): drawn as loose
@@ -308,6 +312,8 @@ impl<'a> Cooker<'a> {
             spare: Vec::new(),
             animated: std::fs::read_to_string(out.join(nvv_cooked::actors::ACTOR_DIR).join("objects.txt")).map(|t| nvv_cooked::objects::Objects::refs(&t)).unwrap_or_default().into(),
             carded: HashMap::new(),
+            imposters: false,
+            bare: HashMap::new(),
             script_toggled: Arc::new(nvv_cooked::loose::ScriptToggled::load(&out)),
             out,
             collision_stats: Default::default(),
@@ -329,6 +335,8 @@ impl<'a> Cooker<'a> {
             spare: Vec::new(),
             animated: self.animated.clone(),
             carded: HashMap::new(),
+            imposters: false,
+            bare: HashMap::new(),
             script_toggled: self.script_toggled.clone(),
             collision_stats: Default::default(),
             stats: Default::default(),
@@ -731,7 +739,8 @@ impl<'a> Cooker<'a> {
         for p in placements {
             // Shown and hidden by the game: drawn as a loose object (`nvv-actors --loose`);
             // moving in place: drawn as an animated object (`nvv-actors --objects`).
-            if p.initially_disabled() || p.primitive || self.is_toggled(p) || self.animated.contains(&p.form_id) {
+            // Standing in for a place seen from far off: in a file of its own (`cook_imposters`).
+            if p.initially_disabled() || p.primitive || self.is_toggled(p) || self.animated.contains(&p.form_id) || p.imposter != self.imposters {
                 continue;
             }
             let Some(path) = self.store.model_of(p.base).ok().flatten() else { continue };
@@ -2072,6 +2081,78 @@ impl<'a> Cooker<'a> {
             Some(t) => own.under(&t, flags),
             None => own,
         }))
+    }
+
+    /// Bakes what the regions show from far off (`nvv_cooked::imposters`): how many files, of how
+    /// many references.
+    pub fn cook_imposters(&mut self) -> std::io::Result<(usize, usize)> {
+        use nvv_cooked::imposters::{self, Area, SQUARE};
+        use std::collections::BTreeMap;
+        let mut ids: Vec<u32> = self.store.of_type(b"REGN").map(|l| l.form_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut regions = Vec::new();
+        for id in ids {
+            let Some(r) = self.store.get(id)? else { continue };
+            regions.extend(nvv_esm::typed::region_imposters(&r, &self.store.remapper(r.plugin)).filter(|r| !r.1.is_empty()));
+        }
+        // By what shows them: those the same regions show, a file a square.
+        let mut listed: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (k, r) in regions.iter().enumerate() {
+            for id in &r.2 {
+                let by = listed.entry(*id).or_default();
+                if !by.contains(&k) {
+                    by.push(k);
+                }
+            }
+        }
+        let mut files: BTreeMap<(Vec<usize>, i32, i32), Vec<Placement>> = BTreeMap::new();
+        let mut own = vec![Vec::new(); regions.len()];
+        for (id, by) in listed {
+            let Some(r) = self.store.get(id)? else { continue };
+            let Some(p) = nvv_esm::typed::placement(&r, &self.store.remapper(r.plugin)).filter(|p| p.imposter && !p.deleted()) else { continue };
+            if self.is_toggled(&p) || self.animated.contains(&id) {
+                by.iter().for_each(|k| own[*k].push(id));
+                continue;
+            }
+            files.entry((by, (p.pos[0] / SQUARE).floor() as i32, (p.pos[1] / SQUARE).floor() as i32)).or_default().push(p);
+        }
+        let mut shows = vec![Vec::new(); regions.len()];
+        let (mut n, dir) = (0, self.out.join("interiors"));
+        std::fs::create_dir_all(&dir)?;
+        self.imposters = true;
+        let mut made = 0;
+        for ((by, x, y), refs) in files {
+            let low = refs.iter().map(|p| p.pos[2]).fold(f32::MAX, f32::min).round();
+            let origin = [(x as f32 + 0.5) * SQUARE, (y as f32 + 0.5) * SQUARE, low];
+            let baked = self.bake(0, (0, 0), origin, None, &refs, 0, None);
+            if baked.batches.is_empty() {
+                continue;
+            }
+            let id = refs[0].form_id;
+            write_file(&dir.join(nvv_cooked::interiors::file_name(id)), &baked.to_packed()?)?;
+            by.iter().for_each(|k| shows[*k].push(id));
+            (made, n) = (made + 1, n + refs.len());
+        }
+        self.imposters = false;
+        let areas: Vec<Area> = regions.into_iter().zip(shows.into_iter().zip(own)).filter(|(_, (s, o))| !s.is_empty() || !o.is_empty())
+            .flat_map(|((world, areas, _), (shows, own))| areas.into_iter().map(move |corners| Area { world, shows: shows.clone(), own: own.clone(), corners })).collect();
+        over::write_anew(&self.out.join(imposters::FILE), imposters::write(&areas).as_bytes())?;
+        Ok((made, n))
+    }
+
+    /// Whether a cell cooked before imposters and bare figures were known shows either.
+    pub fn stands_wrong(&mut self, p: &Placement) -> bool {
+        if p.imposter {
+            return true;
+        }
+        let Some(path) = self.store.model_of(p.base).ok().flatten().filter(|p| p.ends_with(".nif")) else { return false };
+        if let Some(b) = self.bare.get(&path) {
+            return *b;
+        }
+        let b = self.vfs.read(&path).is_some_and(|d| nvv_mesh::has_bare(&d, &self.schema));
+        self.bare.insert(path, b);
+        b
     }
 
     /// Bakes interior `id` (its geometry with its lights baked in, `interiors/<id>.nvc`)

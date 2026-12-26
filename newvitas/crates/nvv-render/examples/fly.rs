@@ -1033,7 +1033,7 @@ fn main() {
                             let m = &set.models[o.model];
                             let clip = m.seq(&seq).and_then(|s| Some((s.clip.clone()?, t, s.clamp)));
                             println!("  object {:08X} {} ({:?}) at {:?}: {}", o.form_id, o.name, o.kind, o.pos, clip.as_ref().map_or("stored pose".to_string(), |c| format!("{} at {t}", c.0)));
-                            nvv_render::actors::AnimObject { place: Place::Interior(i.cell), world: nvv_game::loose::placement(o.pos, o.rot, o.scale), skeleton: m.skeleton.clone(), model: m.model.clone(), clip, shown: true }
+                            nvv_render::actors::AnimObject { place: Place::Interior(i.cell), world: nvv_game::loose::placement(o.pos, o.rot, o.scale), skeleton: m.skeleton.clone(), model: m.model.clone(), clip, shown: true, afar: false }
                         })
                         .collect();
                     {

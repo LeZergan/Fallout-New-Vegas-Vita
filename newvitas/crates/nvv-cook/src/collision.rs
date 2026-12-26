@@ -210,7 +210,7 @@ impl<'a> Cooker<'a> {
         let mut out: Vec<MatTri> = Vec::new();
         let mut clear: Vec<MatTri> = Vec::new();
         for p in placements {
-            if p.initially_disabled() || p.primitive || self.is_toggled(p) || self.animated.contains(&p.form_id) {
+            if p.initially_disabled() || p.primitive || self.is_toggled(p) || self.animated.contains(&p.form_id) || p.imposter {
                 continue;
             }
             let Some(path) = self.store.model_of(p.base).ok().flatten() else { continue };

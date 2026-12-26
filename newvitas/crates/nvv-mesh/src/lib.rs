@@ -399,7 +399,31 @@ pub(crate) fn left_out(dec: &Decoded, o: &SceneObject, by_block: &HashMap<usize,
         }
         cur = c.parent.and_then(|p| by_block.get(&p).copied());
     }
-    false
+    bare(dec, o, by_block)
+}
+
+/// Editor geometry copied into a model: a shape with no property at all on itself or a node above
+/// it, in a model that has shaded ones. The game draws none (the white sitting figures, capsules
+/// and frames in the loungers at the Tops' pool; the user's report, 2026-12-26)
+/// [NVForever nif.md section 6 "Shapes with no property at all", `Props::is_helper`].
+fn bare(dec: &Decoded, o: &SceneObject, by_block: &HashMap<usize, &SceneObject>) -> bool {
+    let mut cur = Some(o);
+    while let Some(c) = cur {
+        if dec.get(c.block as i32).is_some_and(|s| s.refs("properties").is_some_and(|p| p.iter().any(|&p| p >= 0))) {
+            return false;
+        }
+        cur = c.parent.and_then(|p| by_block.get(&p).copied());
+    }
+    by_block.keys().any(|&b| dec.get(b as i32).and_then(|s| s.refs("properties")).is_some_and(|p| p.iter().any(|&p| p >= 0 && dec.is_a(p as usize, "BSShaderProperty"))))
+}
+
+/// Whether a NIF holds such shapes.
+pub fn has_bare(data: &[u8], schema: &Schema) -> bool {
+    let Ok(file) = NifFile::parse(data, Some(schema)) else { return false };
+    let dec = Decoded::new(&file, data, schema);
+    let objects = scene_objects(&file, &dec);
+    let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
+    objects.iter().any(|o| !o.is_node && bare(&dec, o, &by_block))
 }
 
 /// [`extract_swapped`] of what stands in a baked cell: without its glow cards ([`cards`]).

@@ -810,6 +810,40 @@ impl Kind {
     }
 }
 
+/// What stands in for places seen from far off (`nvv_cooked::imposters`), a file each.
+struct Imposters {
+    areas: Vec<nvv_cooked::imposters::Area>,
+    /// Those the region the camera is in shows.
+    at: Vec<(u32, CookedWorld)>,
+}
+
+impl Imposters {
+    fn update(&mut self, dir: &Path, r: &mut Renderer, camera: Vec3, budget: f32, idle: bool, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
+        let shown = nvv_cooked::imposters::shown(&self.areas, camera.x, camera.y);
+        self.at.retain_mut(|(id, w)| {
+            let stays = shown.contains(id);
+            if !stays {
+                w.clear(r);
+            }
+            stays
+        });
+        for id in shown {
+            if !self.at.iter().any(|a| a.0 == id) {
+                self.at.push((id, CookedWorld::new_interior(dir, id, StreamConfig { radius: 0, unload_radius: 0, upload_budget_ms: budget, max_in_flight: 1 })));
+            }
+        }
+        // One after the other, behind the cells.
+        if let Some((_, w)) = self.at.iter_mut().find(|(_, w)| !w.settled(camera)).filter(|_| idle) {
+            w.set_upload_budget(budget);
+            w.update(r, camera, spawn);
+        }
+    }
+
+    fn cells(&self) -> impl Iterator<Item = &Cell> {
+        self.at.iter().flat_map(|(_, w)| w.cells.values())
+    }
+}
+
 pub struct CookedWorld {
     dir: PathBuf,
     world: u32,
@@ -838,6 +872,8 @@ pub struct CookedWorld {
     pub stats: StreamStats,
     /// Past the distant squares, the rest of the land; whether all of it is in.
     horizon: Option<Box<CookedWorld>>,
+    /// What the player's region shows from far off.
+    imposters: Option<Imposters>,
     whole: bool,
     /// How far the grid stands from whole multiples of its step, in cells ([`Self::new_lod`]).
     from: (i32, i32),
@@ -845,7 +881,9 @@ pub struct CookedWorld {
 
 impl CookedWorld {
     pub fn new(dir: &Path, world: u32, cfg: StreamConfig) -> CookedWorld {
-        CookedWorld::with_kind(dir, world, cfg, Kind::Cells)
+        let areas = nvv_cooked::imposters::load(dir, world);
+        let imposters = (!areas.is_empty()).then(|| Imposters { areas, at: Vec::new() });
+        CookedWorld { imposters, ..CookedWorld::with_kind(dir, world, cfg, Kind::Cells) }
     }
 
     /// One interior, read on a worker and uploaded within the frame budget like a cell
@@ -890,6 +928,7 @@ impl CookedWorld {
             dying: Vec::new(),
             stats: StreamStats::default(),
             horizon: None,
+            imposters: None,
             whole: false,
             from: (0, 0),
         }
@@ -921,6 +960,9 @@ impl CookedWorld {
     pub fn clear(&mut self, r: &mut Renderer) {
         if let Some(h) = &mut self.horizon {
             h.clear(r);
+        }
+        if let Some(i) = &mut self.imposters {
+            i.at.drain(..).for_each(|(_, mut w)| w.clear(r));
         }
         self.whole = false;
         self.settled_grids = None;
@@ -1001,6 +1043,9 @@ impl CookedWorld {
         // currently resident and re-read any that were evicted.
         if !Arc::ptr_eq(&self.known_textures, &r.textures.resident_set()) {
             self.known_textures = r.textures.resident_set();
+        }
+        if let Some(i) = &mut self.imposters {
+            i.update(&self.dir, r, camera, self.cfg.upload_budget_ms, self.stats.queued == 0, spawn);
         }
         for c in self.cells.values_mut() {
             if let Some(born) = c.born {
@@ -1423,6 +1468,9 @@ pub fn draw_world(
     };
     let horizon_view = View::new(viewproj, &planes, camera, [light.fog_far; 3], nvv_cooked::HORIZON_LOD_ERRORS, LOD_PIXELS);
     let blocks: Vec<&Cell> = lod.and_then(|l| l.horizon.as_ref()).map_or(Vec::new(), |h| h.cells.values().collect());
+    // At any distance, and coarser as it grows like the cells they were baked as.
+    let imposter_view = View::new(viewproj, &planes, camera, [light.fog_far; 3], nvv_cooked::LOD_ERRORS, LOD_PIXELS);
+    let imposters: Vec<&Cell> = near.imposters.iter().flat_map(|i| i.cells()).collect();
     let nearer = |block: &Cell, id: u8| {
         let side = nvv_cooked::LOD_CELLS;
         let g = (block.grid.0 + (id >> 2) as i32 * side, block.grid.1 + (id & 3) as i32 * side);
@@ -1433,11 +1481,12 @@ pub fn draw_world(
     // What each pass of each cell draws, worked out on all the cores at once (the frame's
     // helpers, `par`), then given to the GPU from this thread in the order it always was: the
     // same draws (2026-12-16, about 7 ms of the Vita's frame was this choosing, on one core).
-    let mut tasks: Vec<Task> = Vec::with_capacity(3 * cells.len() + 3 * squares.len() + 2 * blocks.len());
+    let mut tasks: Vec<Task> = Vec::with_capacity(3 * cells.len() + 3 * squares.len() + 2 * blocks.len() + 3 * imposters.len());
     let mut ends = [0usize; 12];
     // The main thread draws the two near opaque passes directly while the
     // helpers plan the remaining passes. Both use the same runs() traversal.
     tasks.extend(squares.iter().map(|&c| Task::NotReplaced(c, Pass::Objects)).filter(Task::has_batches));
+    tasks.extend(imposters.iter().map(|&c| Task::All(&imposter_view, c, Pass::Objects)).filter(Task::has_batches));
     ends[3] = tasks.len();
     if !squares.is_empty() {
         tasks.extend(squares.iter().map(|&c| Task::All(&far_view, c, Pass::Terrain)).filter(Task::has_batches));
@@ -1448,12 +1497,14 @@ pub fn draw_world(
     tasks.extend(cells.iter().map(|&c| Task::All(&view, c, Pass::Cutout)).filter(Task::has_batches));
     tasks.extend(squares.iter().map(|&c| Task::NotReplaced(c, Pass::Cutout)).filter(Task::has_batches));
     tasks.extend(blocks.iter().map(|&c| Task::NotNearer(c)).filter(Task::has_batches));
+    tasks.extend(imposters.iter().map(|&c| Task::All(&imposter_view, c, Pass::Cutout)).filter(Task::has_batches));
     ends[6] = tasks.len();
     ends[7] = tasks.len();
     tasks.extend(cells.iter().map(|&c| Task::All(&view, c, Pass::TerrainLayers)).filter(Task::has_batches));
     ends[8] = tasks.len();
     ends[9] = tasks.len();
     ends[10] = tasks.len();
+    tasks.extend(imposters.iter().map(|&c| Task::All(&imposter_view, c, Pass::Blended)).filter(Task::has_batches));
     tasks.extend(cells.iter().rev().map(|&c| Task::All(&view, c, Pass::Blended)).filter(Task::has_batches));
     ends[11] = tasks.len();
     // Each task's runs go into its own part of one list sized here: a run begins at a batch,

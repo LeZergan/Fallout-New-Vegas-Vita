@@ -108,6 +108,20 @@ pub fn steps(cooked: &Path, name: &str) -> u8 {
     entries(&pack, k, people, world).len() as u8
 }
 
+/// As [`steps`], of people's textures one looks at from a step away: as many as there are, where
+/// larger ones are wanted at all.
+pub fn steps_close(cooked: &Path, name: &str) -> u8 {
+    let (people, world) = wanted();
+    let Some((pack, k)) = pack(cooked).zip(texpak::key_of(name)).filter(|_| people > 0) else { return 0 };
+    entries(&pack, k, STEPS, world).len() as u8
+}
+
+/// The texture `name` with its larger levels up to `most`, whatever is wanted of others
+/// ([`steps_close`]).
+pub fn sharper_close(cooked: &Path, name: &str, most: u8) -> Option<Vec<u8>> {
+    larger(cooked, name, &crate::read_plain_texture(cooked, name)?, most, wanted().1.min(most))
+}
+
 /// The texture `name` with its larger levels, at most `most` of those wanted now, laid before the plain
 /// ones; None where there are none or anything is not as it should be.
 pub fn sharper(cooked: &Path, name: &str, most: u8) -> Option<Vec<u8>> {

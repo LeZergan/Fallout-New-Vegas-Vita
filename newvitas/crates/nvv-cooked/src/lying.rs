@@ -4,7 +4,10 @@
 //! many in the very plane of it, and the two flashed through one another as the view moved (the
 //! Lucky 38's rugs, the user's play of 2026-12-24). Which they are is found once on the PC from the
 //! cooked cells ([`find`]) and kept in one text file ([`FILE`]); the renderer lifts them as it
-//! does decals (`LIFT` in its shader), by [`Batch::lies`](crate::Batch::lies) steps.
+//! does decals (`LIFT` in its shader), by [`Batch::lies`](crate::Batch::lies) steps. Cut-outs and
+//! blended pieces (stains, signs, litter) lie one step off by themselves; those on a rug or a road
+//! that is lifted are in the list too, a step over it: level with it they flashed (the Strip's and
+//! Freeside's streets, the user's play of 2026-12-26).
 
 use crate::{worldpak, AlphaKind, Batch, CookedCell, Tier, POS_SCALE, VERTEX_BYTES};
 use std::collections::HashMap;
@@ -14,7 +17,7 @@ use std::sync::{Mutex, OnceLock};
 /// `<cell file's name> <its number of batches> <batch>:<steps> ...`, a line for each cell with any.
 pub const FILE: &str = "lying.txt";
 /// The most steps one is lifted by: what lies on what lies on a floor is two.
-pub const MOST: u8 = 3;
+pub const MOST: u8 = 4;
 /// Surfaces are compared at points so far apart, units.
 const GRID: f32 = 8.0;
 /// As near as this along the axis they face, two surfaces are in one plane: the rounding of one step.
@@ -36,14 +39,24 @@ fn corner(vertices: &[u8], i: u16) -> [f32; 3] {
     std::array::from_fn(|k| i16::from_le_bytes([vertices[at + k * 2], vertices[at + k * 2 + 1]]) as f32 * POS_SCALE)
 }
 
-/// The pairs of batches of a cell that share a plane, and each batch's whole surface.
+/// What is drawn over what by itself: solid surfaces, what is cut out, what is blended.
+fn rank(a: AlphaKind) -> u8 {
+    match a {
+        AlphaKind::Opaque => 0,
+        AlphaKind::Test => 1,
+        _ => 2,
+    }
+}
+
+/// The pairs of batches of a cell that share a plane, and each batch's whole surface. The ground's
+/// blended layers are left out: they are half a step over the ground, under all else.
 pub fn pairs(c: &CookedCell) -> (Vec<Pair>, Vec<f32>) {
     // (axis, place on the grid and batch in one number, how high there, the way it faces): a cell has
     // millions, so they are sorted as numbers.
     let mut at: Vec<(u64, f32, [f32; 3])> = Vec::new();
     let place = |axis: usize, iu: i32, iw: i32, k: usize| (axis as u64) << 62 | ((iu + (1 << 19)) as u64 & 0xF_FFFF) << 42 | ((iw + (1 << 19)) as u64 & 0xF_FFFF) << 22 | k as u64;
     let mut surface = vec![0.0f32; c.batches.len()];
-    for (k, b) in c.batches.iter().enumerate().filter(|(_, b)| b.alpha == AlphaKind::Opaque) {
+    for (k, b) in c.batches.iter().enumerate().filter(|(_, b)| b.tier != Tier::TerrainLayer) {
         let p = &c.pages[b.page as usize];
         let span = b.lods[0];
         for t in p.indices[span.first as usize..][..span.count as usize].chunks_exact(3) {
@@ -65,7 +78,9 @@ pub fn pairs(c: &CookedCell) -> (Vec<Pair>, Vec<f32>) {
                     let (x, y) = ((iu as f32 + 0.5) * GRID, (iw as f32 + 0.5) * GRID);
                     let side = |p: [f32; 3], q: [f32; 3]| (q[u] - p[u]) * (y - p[w]) - (q[w] - p[w]) * (x - p[u]);
                     let s = [side(p0, p1), side(p1, p2), side(p2, p0)];
-                    if s.iter().all(|s| *s >= 0.0) || s.iter().all(|s| *s <= 0.0) {
+                    // Inside, not on an edge: the land's pieces meet along lines through these
+                    // points, lie on nothing, and were lifted level with their own layers.
+                    if s.iter().all(|s| *s > 0.0) || s.iter().all(|s| *s < 0.0) {
                         at.push((place(axis, iu, iw, k), p0[axis] - (n[u] * (x - p0[u]) + n[w] * (y - p0[w])) / n[axis], n));
                     }
                 }
@@ -115,12 +130,18 @@ pub fn find(c: &CookedCell) -> Vec<(u16, u8)> {
     let ground = |b: &Batch| b.tier == Tier::TerrainBase;
     let over: Vec<(usize, usize)> = pairs
         .iter()
-        .filter(|p| c.batches[p.a].texture != c.batches[p.b].texture)
+        .filter(|p| {
+            let (a, b) = (&c.batches[p.a], &c.batches[p.b]);
+            // Two of the ground's, or two that leave no depth, do not fight.
+            a.texture != b.texture && !(ground(a) && ground(b)) && !(rank(a.alpha) == 2 && rank(b.alpha) == 2)
+        })
         .map(|p| {
             let (a, b) = (&c.batches[p.a], &c.batches[p.b]);
             let mean = p.ahead / (p.shared / (GRID * GRID));
             let a_over = if ground(a) != ground(b) {
                 ground(b)
+            } else if rank(a.alpha) != rank(b.alpha) {
+                rank(a.alpha) > rank(b.alpha)
             } else if mean.abs() > 0.02 {
                 mean > 0.0
             } else {
@@ -129,13 +150,14 @@ pub fn find(c: &CookedCell) -> Vec<(u16, u8)> {
             if a_over { (p.a, p.b) } else { (p.b, p.a) }
         })
         .collect();
-    let mut steps = vec![0u8; c.batches.len()];
+    let own: Vec<u8> = c.batches.iter().map(|b| u8::from(rank(b.alpha) > 0)).collect();
+    let mut steps = own.clone();
     for _ in 0..MOST {
         for &(a, b) in &over {
             steps[a] = steps[a].max((steps[b] + 1).min(MOST));
         }
     }
-    steps.iter().enumerate().filter(|(_, s)| **s > 0).map(|(i, s)| (i as u16, *s)).collect()
+    steps.iter().enumerate().filter(|(i, s)| **s > own[*i]).map(|(i, s)| (i as u16, *s)).collect()
 }
 
 /// Every cooked cell there is: the rooms, and the worldspaces' cells.
@@ -263,6 +285,20 @@ mod tests {
     }
 
     #[test]
+    fn a_stain_lies_on_the_rug_it_is_on_and_the_ground_on_nothing() {
+        use Tier::*;
+        let mut c = cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.0, Small), (2, 40.0, 10.0, Small), (3, 40.0, 10.0, Small)]);
+        (c.batches[2].alpha, c.batches[3].alpha) = (AlphaKind::Test, AlphaKind::Blend);
+        assert_eq!(find(&c), [(1, 1), (2, 2), (3, 3)]);
+        // On the bare floor they lie as they do by themselves.
+        let mut c = cell(&[(0, 512.0, 10.0, Large), (2, 40.0, 10.0, Small)]);
+        c.batches[1].alpha = AlphaKind::Test;
+        assert!(find(&c).is_empty());
+        // The ground's pieces and layers: none is lifted, whatever they share.
+        assert!(find(&cell(&[(0, 512.0, 10.0, TerrainBase), (1, 100.0, 10.0, TerrainBase), (2, 300.0, 10.0, TerrainLayer)])).is_empty());
+    }
+
+    #[test]
     fn the_plain_cooks_lines_are_kept_from_its_pack_too() {
         let d = std::env::temp_dir().join(format!("nvv-lying-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -284,6 +320,6 @@ mod tests {
     fn the_list_is_only_for_the_cell_it_was_made_of() {
         let l = read("A.nvc 3 1:1 2:9\nbroken\nB.nvc 2 x\n");
         assert_eq!(l.len(), 1);
-        assert_eq!(l["A.nvc"], (3, vec![(1, 1), (2, MOST)]));
+        assert_eq!(l["A.nvc"], (3, vec![(1, 1), (2, MOST)]), "no more than {MOST}");
     }
 }

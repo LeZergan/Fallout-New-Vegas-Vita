@@ -93,6 +93,9 @@ uniform highp vec4 u_fade;
 // A view-angle falloff: (the first angle's cosine, 1 / the way to the last's, the opacity
 // at the first, what the last's adds).
 uniform highp vec4 u_fade;
+// (how far it is drawn, 1 / the band it fades over, the share that shows, below 0 for what
+// multiplies the picture, the steps it is lifted).
+uniform highp vec4 u_lies;
 #endif
 void main() {
     // About the origin (`about_origin`): small numbers, so near surfaces keep their order
@@ -115,7 +118,7 @@ void main() {
 #if defined(FADE) || defined(LIES)
     highp float lift = u_fade.w;
 #else
-    highp float lift = 1.0;
+    highp float lift = u_lies.w;
 #endif
     rp.xyz -= n * (sign(dot(n, rp.xyz)) * 0.75 * lift);
 #endif
@@ -146,6 +149,11 @@ void main() {
     // [NOLIGHT006.vso] (`nvv_cooked::falloff::opacity`).
     highp float side = clamp((abs(dot(n, (wp.xyz - u_camera) / max(away, 0.001))) - u_fade.x) * u_fade.y, 0.0, 1.0);
     v_col = vec4(a_col.rgb, a_col.a * (u_fade.z + u_fade.w * side * side * (3.0 - 2.0 * side)));
+    // It goes at the end of its reach, and comes with its cell, bit by bit: a light's glow on a
+    // floor came and went at once as one walked. What multiplies the picture goes to white, as in fog.
+    mediump float keep = clamp((u_lies.x - away) * u_lies.y, 0.0, abs(u_lies.z));
+    v_col.a *= keep;
+    v_fog = mix(v_fog, 1.0, (1.0 - keep) * step(u_lies.z, 0.0));
 #endif
 #ifdef FADE
     v_keep = clamp((u_fade.x - away) * u_fade.y, 0.0, u_fade.z);
@@ -385,6 +393,7 @@ struct Uniforms {
     uv_scale: Option<glow::UniformLocation>,
     /// The fading program only.
     fade: Option<glow::UniformLocation>,
+    lies: Option<glow::UniformLocation>,
     ambient: Option<glow::UniformLocation>,
     sun_col: Option<glow::UniformLocation>,
     fog_col: Option<glow::UniformLocation>,
@@ -493,7 +502,7 @@ impl Renderer {
             let prelude = if vita { PRELUDE_VITA } else { PRELUDE_DESKTOP };
             let plain = build_program(&gl, prelude, vita, "")?;
             let cutout = build_program(&gl, prelude, vita, "#define CUTOUT\n")?;
-            let packed_programs = [build_program(&gl, prelude, vita, "#define PACKED\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FADE\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FALL\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define LIES\n#define LIFT\n")?];
+            let packed_programs = [build_program(&gl, prelude, vita, "#define PACKED\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n#define LIES\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FADE\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FALL\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define LIES\n#define LIFT\n")?];
             let sky = build_sky_program(&gl, prelude, vita)?;
             let mut textures = texture::TextureCache::new(&gl);
             if vita {
@@ -1064,6 +1073,7 @@ unsafe fn build_program(gl: &glow::Context, prelude: &str, vita: bool, defines: 
         tex_alpha: loc("u_tex_alpha"),
         uv_scale: loc("u_uv_scale"),
         fade: loc("u_fade"),
+        lies: loc("u_lies"),
         ambient: loc("u_ambient"),
         sun_col: loc("u_sun_col"),
         fog_col: loc("u_fog_col"),
@@ -1195,6 +1205,15 @@ mod depth_precision_tests {
                 for gap in [-0.5, 0.0, 0.05, 0.3] {
                     assert!(lies(gap, true) < under, "{gap} at {away}, {across}");
                 }
+                // A road one step over the ground covers the ground's layers, half a step over it,
+                // and a stain two steps over it the road, also where the cook's rounding is against it.
+                let at = |gap: f32, lift: f32| {
+                    let mut p = floor + Vec3::Z * gap;
+                    p -= Vec3::Z * (Vec3::Z.dot(p).signum() * 0.75 * lift);
+                    let c = vp * p.extend(1.0);
+                    (((c.z - (0.001 + 0.0000015 * c.w) * lift) / c.w * 0.5 + 0.5) as f64 * ((1u32 << 24) - 1) as f64).round() as u32
+                };
+                assert!(at(0.0, 0.5) < under && at(-0.25, 1.0) < at(0.0, 0.5) && at(-0.25, 2.0) < at(0.0, 1.0), "{away}, {across}");
             }
         }
     }

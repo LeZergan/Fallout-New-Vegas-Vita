@@ -148,6 +148,12 @@ impl GameLayer {
     pub fn flesh_of(&self, r: u32) -> Flesh {
         let crate::gamelayer::GameLayer::Running(g, ..) = self else { return Flesh::default() };
         let r = FormId(r);
+        // What cannot be hurt loses no blood: Actor::CreateBlood shows a hit only when it did
+        // damage (actor.cpp @fnv 0x0088e8d0), and one that is Invulnerable or a ghost takes none
+        // (Actor::IsInvulnerable @fnv 0x008bd700). Mr House's screen bled (2026-12-26).
+        if g.is_immune(r) {
+            return Flesh { material: "", bleeds: false };
+        }
         Flesh::new(g.creature_type(r), g.no_blood(r))
     }
 

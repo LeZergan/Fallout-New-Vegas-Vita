@@ -551,6 +551,13 @@ impl GameLayer {
         g.anims.asked(FormId(r)).map(|(c, n)| (c, n.to_string()))
     }
 
+    /// Runs the script of `r`, a thing far off that the player's region shows.
+    pub fn run_shown_far(&mut self, r: u32) {
+        if let GameLayer::Running(g, ..) = self {
+            g.run_shown_far(FormId(r));
+        }
+    }
+
     /// Whether the game has door `r` open (GetOpenState); `default` when the game is not
     /// running or does not know it.
     pub fn ref_open(&self, r: u32, default: bool) -> bool {

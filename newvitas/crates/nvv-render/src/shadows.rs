@@ -80,7 +80,28 @@ impl View {
         let r = Vec3::splat(self.radius);
         (a.min(b) - r, a.max(b) + r)
     }
+
+    /// Boxes one after the other along the way it falls, that take in all [`Self::takes`] does.
+    pub fn reaches(&self, slack: f32) -> [(Vec3, Vec3); PIECES] {
+        // The map's square is as far from its middle as its corner.
+        let r = Vec3::splat(self.radius * std::f32::consts::SQRT_2 + slack);
+        let at = |k: usize| self.centre + self.dir * (self.radius * (BEFORE + (BEHIND - BEFORE) * k as f32 / PIECES as f32));
+        std::array::from_fn(|k| (at(k).min(at(k + 1)) - r, at(k).max(at(k + 1)) + r))
+    }
+
+    /// Whether the shadow, moved by no more than `slack`, may fall on `t`: false for one wholly
+    /// to one side of it.
+    pub fn takes(&self, t: &[Vec3; 3], slack: f32) -> bool {
+        let p = t.map(|p| p - self.centre);
+        let past = |axis: Vec3, most: f32| p.iter().all(|p| p.dot(axis) > most);
+        let r = self.radius + slack;
+        !(past(self.right, r) || past(-self.right, r) || past(self.up, r) || past(-self.up, r)
+            || past(self.dir, self.radius * BEHIND + slack) || past(-self.dir, slack - self.radius * BEFORE))
+    }
 }
+
+/// The pieces a shadow's way is looked along in.
+const PIECES: usize = 5;
 
 /// Surfaces are shaded from a little before the body's middle (its feet, under a low sun) to
 /// this many of its radii behind it, fading over the last part.
@@ -418,6 +439,40 @@ pub fn land(height: &dyn Fn(f32, f32) -> Option<f32>, lo: Vec3, hi: Vec3, out: &
 mod tests {
     use super::*;
     use crate::lamps::Lamp;
+
+    #[test]
+    fn a_shadow_falls_the_same_on_the_ground_it_may_fall_on_as_on_all_of_it() {
+        let mut n = 7u32;
+        let mut roll = |most: f32| {
+            n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (n >> 8) as f32 / (1 << 24) as f32 * most * 2.0 - most
+        };
+        let all: Vec<[Vec3; 3]> = (0..6000)
+            .map(|_| {
+                let at = Vec3::new(roll(1500.0), roll(1500.0), roll(900.0));
+                std::array::from_fn(|_| at + Vec3::new(roll(120.0), roll(120.0), roll(60.0)))
+            })
+            .collect();
+        for light in [Vec3::new(900.0, 200.0, 250.0), Vec3::new(0.0, 0.0, 1000.0), Vec3::new(-300.0, 500.0, 400.0)] {
+            let view = View::new(Vec3::ZERO, 90.0, light);
+            // As the game picks them: near one of the boxes along its way, and not to one side.
+            let boxes = view.reaches(24.0);
+            let near = |t: &[Vec3; 3]| {
+                let (a, b) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
+                boxes.iter().any(|&(lo, hi)| a.cmple(hi).all() && b.cmpge(lo).all())
+            };
+            let some: Vec<_> = all.iter().copied().filter(|t| near(t) && view.takes(t, 24.0)).collect();
+            assert!(some.len() * 5 < all.len(), "{} of {}", some.len(), all.len());
+            // The same picture, and from a little way off its place too.
+            for (moved, turned) in [(Vec3::ZERO, light), (Vec3::new(8.0, -6.0, 3.0), light + Vec3::new(8.0, -6.0, 3.0))] {
+                let now = View::new(moved, 90.0, turned);
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                fall(&now, &all, 1.0, Vec3::new(0.0, -800.0, 300.0), &mut a);
+                fall(&now, &some, 1.0, Vec3::new(0.0, -800.0, 300.0), &mut b);
+                assert!(!a.is_empty() && a.iter().map(|v| v.to_bits()).eq(b.iter().map(|v| v.to_bits())));
+            }
+        }
+    }
 
     #[test]
     fn the_map_is_centred_on_the_body() {

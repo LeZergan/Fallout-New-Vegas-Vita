@@ -417,6 +417,24 @@ impl CollisionWorld {
         out
     }
 
+    /// The triangles `keep` takes of those whose boxes meet any of `boxes`, each once: what lies
+    /// along a slanted line, where one box round it all takes in most of a town.
+    pub fn triangles_along(&self, boxes: &[(Vec3, Vec3)], keep: impl Fn(&[Vec3; 3]) -> bool) -> Vec<[Vec3; 3]> {
+        let mut out = Vec::new();
+        for m in self.cells.values().flatten() {
+            for (k, &(lo, hi)) in boxes.iter().enumerate() {
+                m.any_near(lo, hi, false, &mut |t| {
+                    let (a, b) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
+                    if !boxes[..k].iter().any(|&(l, h)| a.cmple(h).all() && b.cmpge(l).all()) && keep(t) {
+                        out.push(*t);
+                    }
+                    false
+                });
+            }
+        }
+        out
+    }
+
     /// The Havok material code of the loaded solid surface nearest `p` within `reach` (what
     /// a shot struck there), none in an older cook's collision or off the collision (the
     /// landscape, the caller's).

@@ -65,6 +65,8 @@ pub struct Sharper {
     /// What is near, the nearest first, and how far of it was asked about.
     near: Vec<usize>,
     at: usize,
+    /// So many of them are looked at from a step away.
+    close: usize,
     look: f32,
     /// The free memory last told, and what was taken of it since.
     told: usize,
@@ -81,7 +83,7 @@ pub struct Sharper {
 impl Sharper {
     pub fn new(dir: &Path) -> Sharper {
         let (tx, rx) = std::sync::mpsc::channel();
-        Sharper { dir: dir.to_path_buf(), tx, rx, reading: false, read: None, pour: None, near: Vec::new(), at: 0, look: 0.0, told: 0, taken: 0, failed: None, asked: (0, 0), old: Vec::new(), made: 0, given_back: 0 }
+        Sharper { dir: dir.to_path_buf(), tx, rx, reading: false, read: None, pour: None, near: Vec::new(), at: 0, close: 0, look: 0.0, told: 0, taken: 0, failed: None, asked: (0, 0), old: Vec::new(), made: 0, given_back: 0 }
     }
 
     /// Whether a texture is on its way.
@@ -90,8 +92,8 @@ impl Sharper {
     }
 
     /// Once a frame. `near`: the textures near the eye, the nearest first (asked for now and
-    /// then); `spawn` runs a job behind everything else.
-    pub fn frame(&mut self, r: &mut Renderer, now: Now, near: impl FnOnce(&mut Vec<usize>), spawn: impl FnOnce(Box<dyn FnOnce() + Send>)) {
+    /// then), and how many of them are a step away; `spawn` runs a job behind everything else.
+    pub fn frame(&mut self, r: &mut Renderer, now: Now, near: impl FnOnce(&mut Vec<usize>) -> usize, spawn: impl FnOnce(Box<dyn FnOnce() + Send>)) {
         if now.free != self.told {
             (self.told, self.taken) = (now.free, 0);
         }
@@ -125,9 +127,9 @@ impl Sharper {
             self.look = now.seconds + LOOK;
             self.near.clear();
             self.at = 0;
-            near(&mut self.near);
+            self.close = near(&mut self.near);
         }
-        let Some((id, back, most)) = self.next(r, wanted) else {
+        let Some((id, back, most, close)) = self.next(r, wanted) else {
             if self.at >= self.near.len() {
                 self.look = now.seconds + REST;
             }
@@ -137,45 +139,52 @@ impl Sharper {
         self.reading = true;
         let (dir, tx) = (self.dir.clone(), self.tx.clone());
         spawn(Box::new(move || {
-            let bytes = if back { nvv_cooked::read_plain_texture(&dir, &name) } else { nvv_cooked::fine::sharper(&dir, &name, most) };
+            let bytes = if back { nvv_cooked::read_plain_texture(&dir, &name) } else { if close { nvv_cooked::fine::sharper_close(&dir, &name, most) } else { nvv_cooked::fine::sharper(&dir, &name, most) } };
             let _ = tx.send(Read { id, name, back, bytes });
         }));
     }
 
-    /// The next texture to read: its number, whether it goes back, how many steps up it goes.
-    fn next(&mut self, r: &mut Renderer, wanted: (u8, u8)) -> Option<(usize, bool, u8)> {
+    /// The next texture to read: its number, whether it goes back, how many steps up it goes, whether
+    /// it is one of those a step away.
+    fn next(&mut self, r: &mut Renderer, wanted: (u8, u8)) -> Option<(usize, bool, u8, bool)> {
         let t = &mut r.textures;
         // The plain ones ran into their own share, or less is wanted than there is.
         if t.over_share() || wanted == (0, 0) {
             if let Some(id) = t.sharp_far(&self.near, true) {
-                return Some((id, true, 0));
+                return Some((id, true, 0, false));
             }
         }
         while let Some(id) = self.old.pop() {
             if t.is_sharp(id) {
-                return Some((id, true, 0));
+                return Some((id, true, 0, false));
             }
         }
         for _ in 0..ASKED {
             let id = *self.near.get(self.at)?;
             self.at += 1;
-            let Some(name) = t.plain_name(id) else { continue };
-            let steps = nvv_cooked::fine::steps(&self.dir, name);
-            if steps == 0 {
-                t.set_size(id, Size::Only);
+            // (At one step up already it may go up another; its bytes tell which it is at.)
+            let close = self.at <= self.close;
+            let plain = t.plain_bytes(id);
+            let up = (t.bytes_of(id) / plain.max(1)).max(1).ilog2() as u8 / 2;
+            let name = if close && up > 0 { t.name(id) } else { t.plain_name(id) };
+            let Some(name) = name else { continue };
+            let steps = if close { nvv_cooked::fine::steps_close(&self.dir, name) } else { nvv_cooked::fine::steps(&self.dir, name) };
+            if steps <= up {
+                if up == 0 {
+                    t.set_size(id, Size::Only);
+                }
                 continue;
             }
             // Each step is four times the bytes; both copies are there for a moment.
-            let plain = t.bytes_of(id);
             let share = t.room();
             let free = if self.told == 0 { usize::MAX } else { self.told.saturating_sub(self.taken + MARGIN) };
-            if let Some(most) = (1..=steps).rev().find(|s| (plain << (2 * s)) - plain <= share && plain << (2 * s) <= free) {
-                return Some((id, false, most));
+            if let Some(most) = (up + 1..=steps).rev().find(|s| (plain << (2 * s)) - plain <= share && plain << (2 * s) <= free) {
+                return Some((id, false, most, close));
             }
             // No room: one that is far off by now gives its own.
             if let Some(far) = t.sharp_far(&self.near, false) {
                 self.at -= 1;
-                return Some((far, true, 0));
+                return Some((far, true, 0, false));
             }
         }
         None

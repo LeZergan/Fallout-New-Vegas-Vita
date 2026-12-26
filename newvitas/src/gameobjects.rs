@@ -31,6 +31,11 @@ pub struct ObjectDriver {
     hidden: Vec<bool>,
     /// Each model: whether its sequences change its look (`actors/looks.txt`).
     neon: Vec<bool>,
+    /// What the player's region shows from far off, at any distance and only then
+    /// (`nvv_cooked::imposters`): every region's areas, and each such object's.
+    areas: Vec<nvv_cooked::imposters::Area>,
+    far: std::collections::HashMap<usize, Vec<usize>>,
+    far_turn: usize,
     /// The place shown and the objects in it (their index in `ActorSet::animated` is
     /// their position here).
     shown: Option<Place>,
@@ -58,7 +63,14 @@ impl ObjectDriver {
         let anims = ObjAnims::new(&objs);
         let looks = &nvv_render::actors::looks(dir).models;
         let neon = objs.models.iter().map(|m| looks.contains_key(&m.model)).collect();
-        ObjectDriver { objs, anims, places, worlds, hidden, neon, shown: None, in_place: Vec::new(), here: Vec::new(), near_in: 0.0, enabled_in: 0.0, elsewhere: 0, swung: Vec::new(), played: 0, logged: Default::default() }
+        let areas = nvv_cooked::imposters::load_all(dir);
+        let mut far: std::collections::HashMap<usize, Vec<usize>> = Default::default();
+        for (k, a) in areas.iter().enumerate() {
+            for i in a.own.iter().filter_map(|r| anims.index(*r)) {
+                far.entry(i).or_default().push(k);
+            }
+        }
+        ObjectDriver { objs, anims, places, worlds, hidden, neon, areas, far, far_turn: 0, shown: None, in_place: Vec::new(), here: Vec::new(), near_in: 0.0, enabled_in: 0.0, elsewhere: 0, swung: Vec::new(), played: 0, logged: Default::default() }
     }
 
     /// A game was loaded: the objects here are shown again as it has them (the doors at
@@ -123,7 +135,10 @@ impl ObjectDriver {
         self.near_in -= dt;
         if self.near_in <= 0.0 {
             self.near_in = NEAR_EVERY;
-            let near: Vec<usize> = self.in_place.iter().copied().filter(|&i| self.worlds[i].w_axis.truncate().distance(ear) < self.reach(i)).collect();
+            let near: Vec<usize> = self.in_place.iter().copied().filter(|&i| match self.far.get(&i) {
+                Some(of) => of.iter().any(|&k| self.areas[k].holds(ear.x, ear.y)),
+                None => self.worlds[i].w_axis.truncate().distance(ear) < self.reach(i),
+            }).collect();
             if near != self.here {
                 for &i in near.iter().filter(|i| !self.here.contains(i)) {
                     let r = self.objs.objs[i].form_id;
@@ -139,10 +154,19 @@ impl ObjectDriver {
                     .iter()
                     .map(|&i| {
                         let m = &self.objs.models[self.objs.objs[i].model];
-                        AnimObject { place, world: self.worlds[i], skeleton: m.skeleton.clone(), model: m.model.clone(), clip: None, shown: !self.hidden[i] }
+                        AnimObject { place, world: self.worlds[i], skeleton: m.skeleton.clone(), model: m.model.clone(), clip: None, shown: !self.hidden[i], afar: self.far.contains_key(&i) }
                     })
                     .collect();
                 self.enabled_in = 0.0;
+            }
+        }
+        // Scripts of what the region shows from far off, one a frame (the frame's own runs
+        // are of the loaded cells only).
+        if !self.far.is_empty() && !self.here.is_empty() {
+            self.far_turn = (self.far_turn + 1) % self.here.len();
+            let i = self.here[self.far_turn];
+            if self.far.contains_key(&i) {
+                game.run_shown_far(self.objs.objs[i].form_id);
             }
         }
         // The groups scripts asked for.

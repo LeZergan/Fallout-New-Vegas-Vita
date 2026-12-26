@@ -33,7 +33,8 @@ pub struct Look {
     pub unlit: bool,
     /// What its colour comes from (`nvv_cooked::Batch::emit`).
     pub emit: u16,
-    /// Solid, and lying on another surface (`nvv_cooked::lying`): the steps it is lifted off it.
+    /// Lying on another surface (`nvv_cooked::lying`): the steps it is lifted off it, 0 for what
+    /// is not in its list.
     pub lies: u8,
     /// How its opacity follows the angle it is seen at (`nvv_cooked::falloff`), 0: not.
     pub falloff: u8,
@@ -49,6 +50,9 @@ struct Given {
     uv_scale: f32,
     /// The fade of what comes and goes, or a view-angle falloff.
     fade: [f32; 4],
+    /// What is blended: how far it is drawn, 1 / the band it fades over, the share that shows
+    /// (below 0: it multiplies the picture), its lift.
+    lies: [f32; 4],
     /// Unlit, how it is put on the picture, its emittance source, and the lamp that lights it.
     mood: (bool, Onto, u16, u8),
 }
@@ -160,13 +164,14 @@ impl Renderer {
             return;
         }
         let blend = look.alpha.blended().then_some(Onto::of(look.alpha));
-        let fade = self.packed.fade.filter(|_| blend.is_none());
+        let fade = self.packed.fade;
         let falloff = nvv_cooked::falloff::of(look.falloff).filter(|_| blend.is_some());
         // What is blended lies on something as a cut-out does (`LIFT` in the shader): the falloff's
         // program with none.
         let program = if blend.is_some() { 3 } else if fade.is_some() { 2 } else if look.lies > 0 && !tested { 4 } else { usize::from(tested || !self.split_alpha) };
-        // How far a program that is given it lifts: a cut-out by one step, as its own program does.
-        let lift = if tested { 1.0 } else { look.lies as f32 };
+        // How far it is lifted: the ground's layers half a step, so that a road on the ground (one)
+        // is over them; a cut-out or a stain one, or more on what is lifted itself.
+        let lift = if look.layer { 0.5 } else { look.lies.max(u8::from(tested || blend.is_some())) as f32 };
         let texture = look.texture.map_or(self.textures.white(), |i| self.textures.get(i));
         let give = Given {
             model: crate::model_about(model, self.origin).to_cols_array(),
@@ -181,6 +186,13 @@ impl Renderer {
                 Some([first, last, from, to]) => [first, 1.0 / (last - first), from, to - from],
                 None if blend.is_some() => [0.0, 0.0, 1.0, 0.0],
                 None => fade.map_or([0.0, 0.0, 0.0, lift], |(reach, share)| [reach, 1.0 / FADE_BAND, share, lift]),
+            },
+            lies: match blend {
+                Some(onto) => {
+                    let (reach, share) = fade.unwrap_or((1e6, 1.0));
+                    [reach, 1.0 / FADE_BAND, if onto == Onto::Times { -share.max(1e-3) } else { share }, lift]
+                }
+                None => [0.0; 4],
             },
             mood: (look.unlit, Onto::of(look.alpha), look.emit, if look.unlit { crate::lamps::NONE } else { self.packed.lamp }),
         };
@@ -198,9 +210,12 @@ impl Renderer {
             if differs(&|g| g.model != give.model) {
                 gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &give.model);
             }
-            let cuts = tested || fade.is_some();
-            if program >= 2 && differs(&|g| g.fade != give.fade) {
+            let cuts = tested || program == 2;
+            if program >= 1 && differs(&|g| g.fade != give.fade) {
                 gl.uniform_4_f32(u.fade.as_ref(), give.fade[0], give.fade[1], give.fade[2], give.fade[3]);
+            }
+            if program == 3 && differs(&|g| g.lies != give.lies) {
+                gl.uniform_4_f32(u.lies.as_ref(), give.lies[0], give.lies[1], give.lies[2], give.lies[3]);
             }
             if cuts && differs(&|g| g.alpha_ref != give.alpha_ref) {
                 gl.uniform_1_f32(u.alpha_ref.as_ref(), give.alpha_ref);

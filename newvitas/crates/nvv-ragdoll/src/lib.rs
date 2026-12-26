@@ -134,6 +134,9 @@ pub struct BodyDef {
     pub frame: Iso,
     /// The shapes in the body's frame.
     pub shapes: Vec<(Iso, ShapeDef)>,
+    /// What it takes to turn it: kg times game units squared, rows of a 3 x 3 in the body's
+    /// frame. None in older cooks: worked out from the shapes.
+    pub inertia: Option<[f32; 9]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -179,7 +182,13 @@ impl RagdollDef {
                     angular_damping: f(6),
                     frame: iso(7),
                     shapes: Vec::new(),
+                    inertia: None,
                 }),
+                Some("inertia") if w.len() >= 10 => {
+                    if let Some(b) = d.bodies.last_mut() {
+                        b.inertia = Some(std::array::from_fn(|k| f(1 + k)));
+                    }
+                }
                 Some("shape") if w.len() >= 14 => {
                     let at = iso(2);
                     let s = match w[1] {
@@ -442,6 +451,29 @@ impl RagdollWorld {
     }
 }
 
+/// fnv-phys's `set_inertia` (nvforever/crates/fnv-phys/src/ragdoll.rs): a body turns with
+/// `inertia` (kg m², rows, its own frame) about its mass centre; its mass and centre stay and
+/// its shapes carry none. Changes nothing when the tensor's moments are not all positive.
+fn set_inertia(w: &mut PhysicsWorld, body: RigidBodyHandle, inertia: [f32; 9]) -> bool {
+    if let Some(b) = w.bodies.get_mut(body) {
+        b.recompute_mass_properties_from_colliders(&w.colliders);
+    }
+    let Some(b) = w.bodies.get(body) else { return false };
+    let mp = b.mass_properties().local_mprops;
+    let props = MassProperties::with_inertia_matrix(mp.local_com, mp.mass(), Matrix::from_cols_array(&inertia).transpose());
+    let moments = props.principal_inertia();
+    if !(mp.mass() > 0.0 && moments.is_finite() && moments.min_element() > 0.0) {
+        return false;
+    }
+    for c in b.colliders().to_vec() {
+        w.colliders[c].set_density(0.0);
+    }
+    let b = &mut w.bodies[body];
+    b.set_additional_mass_properties(props, true);
+    b.recompute_mass_properties_from_colliders(&w.colliders);
+    true
+}
+
 /// Where the middles of those of `bodies` awake are.
 fn places(w: &PhysicsWorld, bodies: impl Iterator<Item = RigidBodyHandle>) -> Vec<(RigidBodyHandle, Vector)> {
     bodies.filter_map(|h| w.bodies.get(h).filter(|b| !b.is_sleeping()).map(|b| (h, b.position().translation))).collect()
@@ -614,6 +646,9 @@ impl RagdollWorld {
                     .collision_groups(InteractionGroups::new(body_group, ground_group, InteractionTestMode::And))
                     .build();
                 self.w.insert_collider(c, Some(h));
+            }
+            if let Some(t) = b.inertia {
+                set_inertia(&mut self.w, h, t.map(|v| v * metres * metres));
             }
             by_def[k] = Some((h, metres));
             handles.push((b.bone, h, bone_from_body));
@@ -979,6 +1014,28 @@ joint 1 0 0 0 0 30 0 0 ball\n";
         assert_eq!(d.bodies[0].shapes.len(), 1);
         assert!(matches!(d.bodies[1].shapes[0].1, ShapeDef::Box(h) if h == [15.0, 6.0, 6.0]));
         assert_eq!((d.joints[0].a, d.joints[0].b, d.joints[0].pivot_b), (1, 0, [30.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_body_turns_with_its_stored_inertia_and_keeps_its_mass() {
+        let with = TWO.replacen("shape", "inertia 9000 0 0 0 8000 0 0 0 7000\nshape", 1);
+        let (plain, d) = (RagdollDef::parse(TWO), RagdollDef::parse(&with));
+        assert_eq!((plain.bodies[0].inertia, d.bodies[1].inertia), (None, None));
+        let bones = [Mat4::from_translation(Vec3::Z * 100.0), Mat4::from_translation(Vec3::new(30.0, 0.0, 100.0))];
+        let of = |d: &RagdollDef| {
+            let mut w = RagdollWorld::new();
+            w.spawn_hit(1, d, &bones, Vec3::ZERO, &[], None, Vec3::ZERO);
+            w.update(1.0 / 30.0);
+            let b = &w.w.bodies[w.active[&1].bodies[0].1];
+            let mut m = b.mass_properties().local_mprops.principal_inertia().to_array();
+            m.sort_by(f32::total_cmp);
+            (b.mass(), m)
+        };
+        let ((mass, small), (same, turns)) = (of(&plain), of(&d));
+        assert!((mass - same).abs() < 1e-3, "{mass} {same}");
+        for (v, want) in turns.iter().zip([7000.0, 8000.0, 9000.0]) {
+            assert!((v - want * K * K).abs() < 0.01, "{turns:?} (from the shapes {small:?})");
+        }
     }
 
     #[test]

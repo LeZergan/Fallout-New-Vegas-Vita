@@ -47,12 +47,14 @@ const PLAIN_GAMEOS: Detail = Detail { textures: 52 * MIB, ..PLAIN };
 
 /// What `choice` means here. The memory: a console under GameOS had 67 MiB of the GPU's share
 /// of main memory unused in play, one on its own system 23 (the user's logs, 2026-12-24).
+/// Auto had 76 under GameOS: in Freeside the plain textures alone came within 2 MiB of what the larger ones
+/// may have, and most clothes stayed at their plain 256 texels, with 44 MiB unused (the user's log, 2026-12-26).
 pub fn detail(choice: Choice, gameos: bool) -> Detail {
     match (gameos, choice) {
         (false, Choice::Auto | Choice::Standard) => PLAIN,
         (false, Choice::High) => Detail { people: 1, textures: 48 * MIB, ..PLAIN },
         (true, Choice::Standard) => PLAIN_GAMEOS,
-        (true, Choice::Auto) => Detail { people: 1, textures: 76 * MIB, small: 1.15, ..PLAIN_GAMEOS },
+        (true, Choice::Auto) => Detail { people: 1, textures: 96 * MIB, small: 1.15, ..PLAIN_GAMEOS },
         (true, Choice::High) => Detail { people: 2, world: 1, textures: 100 * MIB, small: 1.3, shadows: 1, mods: 0 },
     }
 }

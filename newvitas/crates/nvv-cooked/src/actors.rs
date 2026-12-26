@@ -495,9 +495,30 @@ pub fn read_hurt(text: &str) -> std::collections::HashMap<String, HurtClips> {
         .collect()
 }
 
+/// The clip each skeleton's creatures die with, where it changes how they look (`FILE`:
+/// "<skeleton> <clip>"; its tracks are in `looks.txt`): a Securitron's screen goes out.
+pub mod deaths {
+    pub const FILE: &str = "deaths.txt";
+
+    pub fn write(clips: &std::collections::BTreeMap<String, String>) -> String {
+        clips.iter().map(|(s, c)| format!("{s} {c}\n")).collect()
+    }
+
+    pub fn read(text: &str) -> std::collections::HashMap<String, String> {
+        text.lines().filter_map(|l| l.trim().split_once(' ')).map(|(s, c)| (s.to_string(), c.to_string())).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deaths_round_trip() {
+        let clips = [("s1.nvb".to_string(), "d.nvk".to_string())];
+        assert_eq!(deaths::read(&deaths::write(&clips.clone().into())), clips.into());
+        assert!(deaths::read("").is_empty());
+    }
 
     #[test]
     fn hurt_clips_round_trip() {

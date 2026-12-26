@@ -304,6 +304,8 @@ struct ModelRt {
     center: Vec3,
     radius: f32,
     body_size: (f32, f32),
+    /// Half its size along its own axes.
+    half: Vec3,
     /// Its blended batches add their light (a muzzle flash; cooked alpha 3).
     additive: bool,
     /// Every cooked batch's texture and alpha (the dismemberment caps, not uploaded, too).
@@ -439,6 +441,8 @@ pub struct AnimObject {
     /// sequence); none: its stored pose.
     pub clip: Option<(String, f32, bool)>,
     pub shown: bool,
+    /// Shown from far off by the player's region (`nvv_cooked::imposters`): at any distance.
+    pub afar: bool,
 }
 
 /// The models an actor is drawn from when its clothes changed in play.
@@ -530,6 +534,10 @@ pub struct ActorSet {
     pub walk: Vec<Option<String>>,
     /// The limping walk and run by skeleton (`actors/hurt.txt`), when cooked.
     pub hurt: HashMap<String, fmt::HurtClips>,
+    /// The clip whose look the dead of a skeleton have (`actors/deaths.txt`), and when each
+    /// living actor with one was last drawn (its set's clock).
+    deaths: HashMap<String, String>,
+    lived: HashMap<usize, f32>,
     /// Actors on a crippled leg (set by the game, `World::npc_ai`): the share of
     /// their speed the legs leave them ([`leg_speed_mult`]). They move on their skeleton's
     /// limping clips where it has them, else on their usual ones (NVForever
@@ -779,7 +787,7 @@ impl ActorSet {
         let (lo, hi) = (Vec3::from(f.min), Vec3::from(f.max));
         let m = ModelRt { palette: Vec::new(), batches: Vec::new(), tex_ids: Vec::new(), custom: false, file_index: Vec::new(), levels: Vec::new(),
             unlit: Vec::new(), skin: Vec::new(), shine: Vec::new(), falloff: Vec::new(), looks: Vec::new(), center: (lo + hi) * 0.5, radius: (hi - lo).length() * 0.5,
-            body_size: body_size(hi - lo), additive: false, file_batches: Vec::new() };
+            body_size: body_size(hi - lo), half: (hi - lo) * 0.5, additive: false, file_batches: Vec::new() };
         self.models.insert(name.to_string(), Some(Rc::new(m)));
         true
     }
@@ -796,6 +804,7 @@ impl ActorSet {
         let walk: Vec<Option<String>> = placed.iter().map(|p| walks.get(&p.form_id).cloned()).collect();
         // Limping clips by skeleton (`nvv-actors`: `actors/hurt.txt`; none in older cooks).
         let hurt = fmt::read_hurt(&nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("hurt.txt")).unwrap_or_default());
+        let deaths = fmt::deaths::read(&nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join(fmt::deaths::FILE)).unwrap_or_default());
         // Initially disabled (`actors/disabled.txt`): hidden until the game enables them.
         let disabled: std::collections::HashSet<u32> = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("disabled.txt"))
             .unwrap_or_default()
@@ -872,6 +881,8 @@ impl ActorSet {
             placed,
             walk,
             hurt,
+            deaths,
+            lived: HashMap::new(),
             limping: HashMap::new(),
             no_run: HashSet::new(),
             pace: HashMap::new(),
@@ -954,6 +965,8 @@ impl ActorSet {
             placed: Vec::new(),
             walk: Vec::new(),
             hurt: HashMap::new(),
+            deaths: HashMap::new(),
+            lived: HashMap::new(),
             limping: HashMap::new(),
             no_run: HashSet::new(),
             pace: HashMap::new(),
@@ -1739,6 +1752,19 @@ impl ActorSet {
         Some((w.transform_point3(m.center), m.radius * p.scale.abs()))
     }
 
+    /// How far a round body of `radius`, its feet at `feet` and so `tall`, is to go along the floor
+    /// to be out of the box round actor `i`'s model: None when it is not in it. For the ones that
+    /// stand like furniture (Mr House's screens are wider than any circle at their middle).
+    pub fn out_of_box(&self, i: usize, feet: Vec3, radius: f32, tall: f32) -> Option<glam::Vec2> {
+        let p = self.placed.get(i)?;
+        let m = self.models.get(&p.model)?.as_ref()?;
+        let w = state_matrix(p, &self.states[i]);
+        let (c, h) = (w.transform_point3(m.center), m.half * p.scale.abs());
+        let axis = |v: Vec3| w.transform_vector3(v).normalize_or_zero();
+        let (x, y, z) = (axis(Vec3::X), axis(Vec3::Y), axis(Vec3::Z));
+        out_of_box(c, [x * h.x, y * h.y, z * h.z], feet, radius, tall)
+    }
+
     /// Horizontal radius and height for movement around actors, separate from hit volumes.
     pub fn movement_body_size(&self, i: usize) -> (f32, f32) {
         let p = &self.placed[i];
@@ -2479,7 +2505,15 @@ impl ActorSet {
             let fade = 1.0 - self.opacity.get(&i).copied().unwrap_or(1.0);
             let screen = self.screen_face.get(&i).map(|&to| (self.screen_faces.as_slice(), to));
             // The clips that show, the one on top first.
-            let playing: Vec<(&str, f32, bool)> = idle.iter().map(|(_, c, t, _)| (c.as_str(), *t, false)).chain(clip_name.map(|c| (c, base_t, st.dead))).collect();
+            // The dead: only what their skeleton's death clip leaves (the original plays its
+            // `Death` group and no idle), so a Securitron's screen goes out and a Mister
+            // Gutsy's jets with it. Found dead: as the clip ends.
+            let death = self.deaths.get(&p.skeleton);
+            let died = death.filter(|_| st.dead).map(|c| (c.as_str(), self.lived.get(&i).map_or(f32::MAX, |t| (seconds - t).max(0.0)), true));
+            if death.is_some() && !st.dead {
+                self.lived.insert(i, seconds);
+            }
+            let playing: Vec<(&str, f32, bool)> = if let Some(d) = died { vec![d] } else { idle.iter().map(|(_, c, t, _)| (c.as_str(), *t, false)).chain(clip_name.map(|c| (c, base_t, st.dead))).collect() };
             let look = |model: &ModelRt, tint: Option<[f32; 3]>| {
                 let glow = highlight.map(|(_, part, strength, colour)| {
                     (pack_part_mask(&model.palette, &sk.parents, part), [colour[0], colour[1], colour[2], strength])
@@ -2606,13 +2640,13 @@ impl ActorSet {
         self.carried_to.clear();
         for (k, o) in animated.iter().enumerate().filter(|(_, o)| o.shown && o.place == place) {
             let d = o.world.w_axis.truncate().distance(camera);
-            if d > SCENE_DISTANCE {
+            if d > SCENE_DISTANCE && !o.afar {
                 continue;
             }
             let (Some(sk), Some(m)) = (self.draw_rig(&o.skeleton, spawn), self.model(r, &o.model, spawn)) else { continue };
             let scale = o.world.x_axis.truncate().length();
             let mut rad = m.radius * scale;
-            if (rad < SMALL_RADIUS && d > SMALL_DISTANCE) || (rad < BIG_RADIUS && d > LOOSE_DISTANCE) || (rad < SCENE_RADIUS && m.looks.is_empty() && d > ACTOR_DISTANCE) {
+            if !o.afar && ((rad < SMALL_RADIUS && d > SMALL_DISTANCE) || (rad < BIG_RADIUS && d > LOOSE_DISTANCE) || (rad < SCENE_RADIUS && m.looks.is_empty() && d > ACTOR_DISTANCE)) {
                 continue;
             }
             let carried = self.carried(&sk, &m, o, spawn) * scale;
@@ -3321,7 +3355,7 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
     let (lo, hi) = (Vec3::from(f.min), Vec3::from(f.max));
     let size = hi - lo;
     let body_size = body_size(size);
-    ModelRt { palette: f.palette.iter().map(|&p| p as usize).collect(), batches, tex_ids: retained_tex, custom, file_index, levels, unlit, skin, shine, falloff, looks: Vec::new(), center: (lo + hi) * 0.5, radius: size.length() * 0.5, body_size, additive: f.batches.iter().any(|b| b.alpha & 0x0F == 3), file_batches }
+    ModelRt { palette: f.palette.iter().map(|&p| p as usize).collect(), batches, tex_ids: retained_tex, custom, file_index, levels, unlit, skin, shine, falloff, looks: Vec::new(), center: (lo + hi) * 0.5, radius: size.length() * 0.5, body_size, half: size * 0.5, additive: f.batches.iter().any(|b| b.alpha & 0x0F == 3), file_batches }
 }
 
 /// How far off a person or a thing may look for its distance, in pixels.
@@ -3828,6 +3862,29 @@ fn placement_at(pos: [f32; 3], rot: [f32; 3], scale: f32) -> Mat4 {
 /// `ActorSet`, `FirstPersonRig`, `PlayerBody`, `PipBoyRig`, and `ViewModel`.
 /// A model's movement body (radius, height) from its bounds' size. The narrower horizontal
 /// dimension avoids counting arms or tails as body width.
+/// The shortest way out along the floor for an upright round body from the box about `c` with these
+/// half axes, one of them upright or nearly (`ActorSet::out_of_box`).
+fn out_of_box(c: Vec3, half: [Vec3; 3], feet: Vec3, radius: f32, tall: f32) -> Option<glam::Vec2> {
+    let up = half.iter().map(|a| a.z.abs()).sum::<f32>();
+    if feet.z >= c.z + up || feet.z + tall <= c.z - up {
+        return None;
+    }
+    // The two axes that lie flattest make its outline on the floor.
+    let mut flat = half.map(|a| a.truncate());
+    flat.sort_by(|a, b| b.length_squared().total_cmp(&a.length_squared()));
+    let off = (feet - c).truncate();
+    [flat[0], flat[1]]
+        .into_iter()
+        .map(|a| {
+            let (n, h) = (a.normalize_or_zero(), a.length() + radius);
+            let along = off.dot(n);
+            n * (h - along.abs()) * if along < 0.0 { -1.0 } else { 1.0 }
+        })
+        .zip([flat[0], flat[1]].map(|a| (off.dot(a.normalize_or_zero())).abs() < a.length() + radius))
+        .try_fold(None::<glam::Vec2>, |best, (way, inside)| inside.then(|| Some(best.filter(|b| b.length_squared() <= way.length_squared()).unwrap_or(way))))
+        .flatten()
+}
+
 fn body_size(size: Vec3) -> (f32, f32) {
     ((size.z * 0.17).max(size.x.min(size.y) * 0.375), size.z)
 }
@@ -3931,6 +3988,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_whole_of_a_wide_screen_stands_in_the_way() {
+        // 400 wide, 40 deep, 300 high, turned by a quarter of a half turn.
+        let q = std::f32::consts::FRAC_1_SQRT_2;
+        let half = [Vec3::new(q, q, 0.0) * 200.0, Vec3::new(-q, q, 0.0) * 20.0, Vec3::Z * 150.0];
+        let c = Vec3::new(1000.0, 0.0, 150.0);
+        // Before its far end, 10 units into it: straight out of its front, no more than needed.
+        let feet = Vec3::new(1000.0, 0.0, 0.0) + Vec3::new(q, q, 0.0) * 180.0 + Vec3::new(-q, q, 0.0) * 28.0;
+        let way = out_of_box(c, half, feet, 18.0, 100.0).expect("in it");
+        assert!((way - glam::Vec2::new(-q, q) * 10.0).length() < 0.01, "{way}");
+        assert_eq!(out_of_box(c, half, feet + (way * 1.001).extend(0.0), 18.0, 100.0), None);
+        // Under it, over it, past its end.
+        for off in [Vec3::Z * -101.0, Vec3::Z * 301.0, Vec3::new(q, q, 0.0) * 45.0] {
+            assert_eq!(out_of_box(c, half, feet + off, 18.0, 100.0), None);
+        }
+    }
+
+    #[test]
     fn rig_reads_deduplicate_and_preserve_a_live_pose() {
         let mut reads = RigReads::new();
         let jobs = std::cell::RefCell::new(Vec::new());
@@ -4002,7 +4076,7 @@ mod tests {
         });
         let model = || Rc::new(ModelRt { palette: vec![1, 0], batches: Vec::new(), tex_ids: Vec::new(), custom: false, file_index: Vec::new(), levels: Vec::new(),
             unlit: Vec::new(), skin: Vec::new(), shine: Vec::new(), falloff: Vec::new(), looks: Vec::new(), center: Vec3::X, radius: 1.0,
-            body_size: (1.0, 1.0), additive: false, file_batches: Vec::new() });
+            body_size: (1.0, 1.0), half: Vec3::ONE, additive: false, file_batches: Vec::new() });
         let m = model();
         let anim = || Rc::new(AnimRt { fps: 10.0, bones: vec![1], frames: vec![vec![pose(10.0, 0.0)], vec![pose(12.0, 0.4)], vec![pose(15.0, 1.1)]] });
         let (a, b) = (anim(), anim());

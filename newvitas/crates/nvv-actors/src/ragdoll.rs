@@ -91,6 +91,17 @@ pub fn cook(bytes: &[u8], schema: &fnv_nif::schema::Schema, sk: &Skeleton) -> Op
         );
         iso(&mut text, &b.object.body_transform);
         text.push('\n');
+        // What it takes to turn it (kg times game units squared, rows of a 3 x 3 in the body's
+        // frame), for the mass above: the shapes alone give a seventeenth to a sixty-seventh of
+        // it for a neck, and the dead lay with twisted hips (NVForever ragdoll.md §2, §4).
+        if let Some(t) = b.inertia {
+            let up = b.object.mass.max(0.1) / b.object.mass.max(1e-3);
+            text.push_str("inertia");
+            for v in t {
+                let _ = write!(text, " {:.6e}", v * up);
+            }
+            text.push('\n');
+        }
         let mut count = 0;
         shapes(&mut text, &Iso { translation: [0.0; 3], rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }, &b.object.shape, &mut count);
         if count == 0 {

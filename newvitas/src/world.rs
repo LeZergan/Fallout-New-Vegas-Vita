@@ -546,6 +546,8 @@ pub struct World {
     /// Milliseconds from the uploads' end to the frame's end, of late, and when they ended.
     after_uploads: f32,
     /// The larger textures, read after everything else.
+    /// Frames since the start, for [`Self::sharpen`]'s turns.
+    sharp_turn: u32,
     sharper: nvv_render::sharper::Sharper,
     uploads_end_us: u64,
     frame_from_us: u64,
@@ -1134,6 +1136,8 @@ pub struct World {
     /// whether the coming frame's step is already done (`crate::rulesaside`).
     rules_aside: Option<crate::rulesaside::RulesAside>,
     rules_lent: Option<crate::gamelayer::Lent>,
+    /// [`Self::active_scope`] as the game was lent.
+    scope_kept: Option<bool>,
     rules_ahead: bool,
     /// The main menu while it is up (at boot), the save its Continue restores, its art, and
     /// whether Quit was chosen.
@@ -2253,6 +2257,7 @@ pub fn load() -> Option<World> {
         settle_due: None,
         settled: None,
         after_uploads: 12.0,
+        sharp_turn: 0,
         sharper: nvv_render::sharper::Sharper::new(Path::new(config::cooked_dir())),
         uploads_end_us: 0,
         frame_from_us: 0,
@@ -2604,6 +2609,7 @@ pub fn load() -> Option<World> {
         #[cfg(not(feature = "devscript"))]
         rules_aside: crate::rulesaside::RulesAside::start(),
         rules_lent: None,
+        scope_kept: None,
         rules_ahead: false,
         menu: None,
         import_files: Vec::new(),
@@ -4892,7 +4898,6 @@ impl World {
         self.note("draw", t_draw);
         self.take_draw_parts();
         self.record("draw.plan", nvv_render::cooked::PLAN_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
-        self.rules_back();
         // The player's body, effects, gun and V.A.T.S. overlay, each its own part of the frame
         // (late-frame lines and the stats line); "body" stays their sum, recorded only.
         let t_body = crate::now_us();
@@ -4919,6 +4924,9 @@ impl World {
         self.draw_gun(dir, &light, hand_pose);
         let t_vats = crate::now_us();
         self.note_span("body.gun", t_gun, t_vats);
+        // Nothing drawn before this asks the game (the scope: `scope_kept`); V.A.T.S. does.
+        self.rules_back();
+        let t_vats = crate::now_us();
         self.draw_vats(&viewproj);
         let t_end = crate::now_us();
         self.note_span("body.vats", t_vats, t_end);
@@ -6622,13 +6630,18 @@ impl World {
         // Disarmed: what it carries is looked at again.
         self.carried_tried.remove(&r);
         let model = self.combat.arms.guns.get(&w).map(|g| g.model.clone());
+        let mut falls = false;
         if let Some(k) = self.loose.add_made(d.reference, d.base, place, Vec3::from(d.pos), d.rot, &d.name, model.as_deref()) {
             if let Some((_, rot, _)) = hand {
                 self.loose.objs[k].rot = rot;
             }
             self.loose_check = 0.0;
+            // It falls from the hand at once, as what the player lets go of does. Before, it
+            // hung where the hand had been until something pushed it (15 of 16 guns in the
+            // user's fight on the Strip, 2026-12-26).
+            falls = self.loose_wake(k);
         }
-        crate::info!("Disarm: {name} ({why:?}) drops its {} ({w:08X}): reference {:08X}", d.name, d.reference);
+        crate::info!("Disarm: {name} ({why:?}) drops its {} ({w:08X}){}: reference {:08X}", d.name, if falls { ", falling" } else { "" }, d.reference);
     }
 
     fn knockouts_frame(&mut self, dt: f32) {
@@ -7160,6 +7173,9 @@ impl World {
                 let m = near.len();
                 let mut budget = attack_checks(m);
                 let mut looked = 0;
+                // Nothing in this loop changes what the checks read: the player's side of them is
+                // worked out once for all of them.
+                g.begin_detection_round();
                 while budget > 0 && looked < m {
                     let i = near[self.attack_next % m];
                     self.attack_next = self.attack_next.wrapping_add(1);
@@ -7209,6 +7225,7 @@ impl World {
                         }
                     }
                 }
+                g.end_detection_round();
             }
             // Who fights whom among the actors near, as NVForever's combat AI has it (not the
             // player: that fight is above): New Vitas's fight moves them and lands their
@@ -11224,6 +11241,8 @@ impl World {
         // in the original moves it (NVForever `Ai::stands` / `Ai::push`); the rest the player.
         let mut gai = self.gai.as_mut();
         let mut game = self.game.game_mut();
+        // The ones that stand like furniture (Mr House's screens): out of the whole of their model,
+        // and none of them gives way. Their models hold no collision of their own.
         for (k, &i) in list.iter().enumerate() {
             // Every actor of the place is asked each frame (thousands outside): the position
             // first, the two map lookups only for those within reach. In the other order this
@@ -11231,10 +11250,19 @@ impl World {
             nvv_render::actors::prefetch(list.get(k + 8).and_then(|&j| a.states.get(j)));
             let (dead, at) = (a.states[i].dead, a.states[i].pos);
             let flat = (pos - at).truncate();
-            if dead || flat.length_squared() > 200.0 * 200.0 || (at.z - feet.z).abs() > 100.0 {
+            if dead || flat.length_squared() > FIXTURE_REACH * FIXTURE_REACH || (at.z - feet.z).abs() > FIXTURE_REACH {
                 continue;
             }
             if a.hidden.contains(&i) || a.ragdoll.contains_key(&i) {
+                continue;
+            }
+            if let Some(way) = a.out_of_box(i, Vec3::new(pos.x, pos.y, feet.z), nvv_phys::RADIUS, 100.0) {
+                if game.as_deref().is_some_and(|g| g.is_fixture(fnv_sim::FormId(a.placed[i].form_id))) {
+                    pos += way.extend(0.0);
+                    continue;
+                }
+            }
+            if flat.length_squared() > 200.0 * 200.0 || (at.z - feet.z).abs() > 100.0 {
                 continue;
             }
             let r = a.bounds(i).map_or(21.0, |(_, r)| (r * 0.3).clamp(14.0, 90.0)) + nvv_phys::RADIUS;
@@ -14081,6 +14109,7 @@ impl World {
         let lamps: Vec<nvv_render::lamps::Lamp> = cell.and_then(|c| actors.borrow().lamps.get(&c).cloned()).unwrap_or_default();
         let sun_power = light.sun_col.element_sum() / 3.0;
         let mut shadowed = std::mem::take(&mut self.shadowed);
+        let mut looked = false;
         for s in &mut shadowed {
             let light_at = |centre: Vec3| shadows::light_at(centre, light.sun_dir, sun_power, &lamps);
             let seen = |c: Vec3, r: f32| planes.iter().all(|pl| pl.truncate().dot(c) + pl.w >= -r * pl.truncate().length());
@@ -14098,14 +14127,25 @@ impl World {
             };
             let Some(view) = view else { continue };
             // What it falls on, looked for again when it has moved.
+            // (A light turned by as much as is let by, 3.6 degrees, moves its far end by a quarter
+            // of the body's radius.)
             const SLACK: f32 = 24.0;
-            if s.from.distance(view.centre) > SLACK * 0.5 || s.dir.dot(view.dir) < 0.998 {
+            let slack = SLACK + 0.26 * view.radius;
+            let moved = s.from.distance(view.centre);
+            // One a frame, when the others' still holds all they fall on.
+            if (moved > SLACK * 0.5 || s.dir.dot(view.dir) < 0.998) && !(looked && moved < SLACK && s.dir.dot(view.dir) > 0.998) {
+                looked = true;
                 let (lo, hi) = view.reach();
                 let (lo, hi) = (lo - SLACK, hi + SLACK);
-                let mut ground = self.collision.triangles_in(lo, hi);
+                // Along its slanted way alone: a low sun's box took in most of a town (17 to 37 ms
+                // on the Vita in the user's fights, 2026-12-26).
+                let mut ground = self.collision.triangles_along(&view.reaches(slack), |t| view.takes(t, slack));
                 if cell.is_none() {
                     let scene = &self.scene;
+                    let built = ground.len();
                     shadows::land(&|x, y| scene.height_at(x, y), lo, hi, &mut ground);
+                    let land = ground.split_off(built);
+                    ground.extend(land.into_iter().filter(|t| view.takes(t, slack)));
                 }
                 (s.from, s.dir, s.ground) = (view.centre, view.dir, std::rc::Rc::new(ground));
             }
@@ -14356,6 +14396,7 @@ impl World {
         if dt <= 0.0 {
             return;
         }
+        self.scope_kept = self.active_scope();
         if let Some(aside) = self.rules_aside.as_ref() {
             let settle = self.settle_due.take();
             // The people's step with it, when the wait for the screen has no room for it.
@@ -14640,6 +14681,10 @@ impl World {
 
     /// Active scope overlay when aiming down a scoped weapon in first-person (`Some(night_vision)`).
     fn active_scope(&self) -> Option<bool> {
+        // The game knows, and is with its step: as it was a moment ago in this same frame.
+        if self.rules_lent.is_some() {
+            return self.scope_kept;
+        }
         if !self.walking
             || self.third_person
             || self.inventory_hides_weapon()
@@ -18651,7 +18696,13 @@ impl World {
             let a = actors.borrow();
             for &(i, killed) in &ev.hit_actors {
                 let at = a.bounds(i).map_or(a.states[i].pos, |b| b.0);
-                self.sound.player("impact_flesh", 3, 0.5);
+                // Of flesh only: a robot and what cannot be hurt have no such sound.
+                let material = self.game.flesh_of(a.placed[i].form_id).material;
+                if material.starts_with("organic") {
+                    self.sound.player("impact_flesh", 3, 0.5);
+                } else if material.is_empty() && !killed {
+                    continue;
+                }
                 self.sound.creature(a.placed[i].form_id, if killed { "death" } else { "hit" }, at, self.eye, dir);
             }
             for &(i, _) in &ev.bite_actors {
@@ -22739,6 +22790,11 @@ impl World {
         /// the plain ones have.
         const PEOPLE_NEAR: f32 = 900.0;
         const THINGS_NEAR: f32 = 700.0;
+        /// Looked at from a step away, as in a talk: people's at the size the game has them.
+        const CLOSE: f32 = 260.0;
+        /// Where frames have no time over, every so manieth has a piece all the same: in a crowd none
+        /// ever had, and those nearest kept their plain clothes (the user's report, 2026-12-26).
+        const TURN: u32 = 6;
         /// What a piece of one takes of a frame, at the most.
         const PIECE_MS: f32 = 1.5;
         let here = self.here();
@@ -22749,7 +22805,9 @@ impl World {
         };
         let people = self.actors.as_ref().is_none_or(|a| a.borrow().all_in(here));
         let spent = crate::now_us().saturating_sub(self.frame_from_us) as f32 / 1000.0;
-        let quiet = place && people && self.travel_loading.is_none() && !self.loading_was && self.pending_equip.is_none() && spent + self.after_uploads + PIECE_MS + 3.0 < config::FRAME_BUDGET_MS;
+        self.sharp_turn = self.sharp_turn.wrapping_add(1);
+        let time = spent + self.after_uploads + PIECE_MS + 3.0 < config::FRAME_BUDGET_MS || self.sharp_turn % TURN == 0;
+        let quiet = place && people && self.travel_loading.is_none() && !self.loading_was && self.pending_equip.is_none() && time;
         let on = crate::gameos::on();
         // (One texture lies whole in the one or the other.)
         let (vram, ram) = (crate::mem::vram_free_seen(), crate::mem::gl_ram_free_seen());
@@ -22772,7 +22830,9 @@ impl World {
             }
             all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             let mut seen = std::collections::HashSet::new();
-            out.extend(all.into_iter().map(|t| t.1).filter(|t| seen.insert(*t)));
+            all.retain(|t| seen.insert(t.1));
+            out.extend(all.iter().map(|t| t.1));
+            all.partition_point(|t| t.0 < CLOSE)
         };
         let t = crate::now_us();
         self.sharper.frame(&mut self.renderer, now, near, |job| crate::jobs::spawn(job));
@@ -24205,6 +24265,8 @@ struct Nearby {
 /// the game's messages, 2 s, and a quarter second's fade at each end [NVForever
 /// corner-messages.md §5].
 const NOTICE_TIME: f32 = 2.5;
+/// Within this the player is asked to stand clear of what stands like furniture, units.
+const FIXTURE_REACH: f32 = 400.0;
 /// How long the shield of armour that stopped a blow stays [design].
 const SHIELD_TIME: f32 = 2.0;
 

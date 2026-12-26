@@ -38,6 +38,8 @@ destruct[objects]      nvv-actors    {data} {esm} {nif} {out} --destruct {plugin
 # Pip-Boy's map, the player's sounds; the worldspaces the doors lead to (Freeside, The
 # Strip...) and the add-ons' own; the interiors the doors of all of those reach.
 world[destruct]        nvv-cook      {data} {nif} {out} --all --collision --lod --sky --water --places --ui --map --sounds --worlds --dlc --interiors 5000 {plugins}
+# What stands in for places seen from far off is made with the worlds; older cooks had it in the cells.
+imposters[world]       nvv-cook      {data} {nif} {out} --radius -1 --imposters --dlc {plugins}
 places[world]          nvv-cook      {data} {nif} {out} --radius -1 --places --worlds-meta --dlc {plugins}
 # The placed waters (pools, flooded rooms), which the cells leave out.
 pools[survey]          nvv-cook      {data} {nif} {out} --radius -1 --placed-water {plugins}
@@ -68,6 +70,8 @@ opening[survey]        nvv-actors    {data} {esm} {nif} {out} --opening {plugins
 lockpick[objects]      nvv-actors    {data} {esm} {nif} {out} --lockpick {plugins}
 spawns[survey]         nvv-actors    {data} {esm} {nif} {out} --spawns {plugins}
 gore[actors]           nvv-actors    {data} {esm} {nif} {out} --gore {plugins}
+# How the dead fall and look (older cooks have neither their limbs' weight nor their screens).
+bodies[gore+arms]      nvv-actors    {data} {esm} {nif} {out} --bodies {plugins}
 idles[survey]          nvv-actors    {data} {esm} {nif} {out} --idles {plugins}
 creatureattacks[actors+weapons] nvv-actors    {data} {esm} {nif} {out} --creature-attacks {plugins}
 soun[survey]           nvv-actors    {data} {esm} {nif} {out} --soun {plugins}

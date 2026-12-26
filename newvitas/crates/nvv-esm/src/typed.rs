@@ -56,6 +56,9 @@ pub struct Placement {
     pub radius: f32,
     /// XEMI: the light or region its glow takes its colour from (0 = none).
     pub emittance: u32,
+    /// XSRF bit 1: stands in for something seen from far off, and is shown by the player's region
+    /// instead of its cell (`nvv_cooked::imposters`) [documented: xEdit REFR].
+    pub imposter: bool,
 }
 
 impl Placement {
@@ -117,6 +120,7 @@ pub fn placement(r: &RecordData, remap: &dyn Fn(u32) -> u32) -> Option<Placement
         primitive: false,
         radius: 0.0,
         emittance: 0,
+        imposter: false,
     };
     let (mut saw_name, mut saw_data, mut saw_scale, mut saw_esp) = (false, false, false, false);
     r.visit(|sig, d| match sig {
@@ -140,6 +144,7 @@ pub fn placement(r: &RecordData, remap: &dyn Fn(u32) -> u32) -> Option<Placement
         }
         b"XRDS" if d.len() >= 4 => p.radius = f32_at(d, 0),
         b"XEMI" if d.len() >= 4 => p.emittance = remap(u32_at(d, 0)),
+        b"XSRF" if d.len() >= 4 => p.imposter = u32_at(d, 0) & 2 != 0,
         b"XESP" if !saw_esp && d.len() >= 5 => {
             p.enable_parent = remap(u32_at(d, 0));
             p.enable_opposite = d[4] & 1 != 0;
@@ -451,6 +456,7 @@ mod tests {
             primitive: false,
             radius: 0.0,
             emittance: 0,
+            imposter: false,
         };
         let m = p.rotation();
         // +x goes to −y under a clockwise quarter turn about z.
@@ -534,6 +540,24 @@ pub fn region_weathers(r: &RecordData, remap: &dyn Fn(u32) -> u32) -> Vec<(u32, 
         return Vec::new();
     }
     r.find(b"RDWT").map_or(Vec::new(), |d| d.chunks_exact(12).map(|w| (remap(u32_at(w, 0)), u32_at(w, 4))).filter(|w| w.0 != 0).collect())
+}
+
+/// What a region with a list of imposters shows: its worldspace, its areas' corners and the
+/// references (RDID after an RDAT of type 8) [`fnv_world::imposter::ImposterRegions::build`].
+pub fn region_imposters(r: &RecordData, remap: &dyn Fn(u32) -> u32) -> Option<(u32, Vec<Vec<[f32; 2]>>, Vec<u32>)> {
+    if &r.header.sig != b"REGN" || r.header.flags & ref_flags::DELETED != 0 {
+        return None;
+    }
+    let (mut world, mut areas, mut refs, mut kind) = (0, Vec::new(), Vec::new(), 0);
+    r.visit(|sig, d| match sig {
+        b"WNAM" if d.len() >= 4 => world = remap(u32_at(d, 0)),
+        b"RPLD" => areas.push(d.chunks_exact(8).map(|c| [f32_at(c, 0), f32_at(c, 4)]).collect::<Vec<_>>()),
+        b"RDAT" if d.len() >= 4 => kind = u32_at(d, 0),
+        b"RDID" if kind == 8 => refs.extend(d.chunks_exact(4).map(|c| remap(u32_at(c, 0)))),
+        _ => {}
+    });
+    areas.retain(|a| a.len() >= 3);
+    (!refs.is_empty()).then_some((world, areas, refs))
 }
 
 pub fn light(r: &RecordData) -> Option<Light> {

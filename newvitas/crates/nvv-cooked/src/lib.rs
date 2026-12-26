@@ -613,6 +613,7 @@ pub mod cjk;
 pub mod text;
 pub mod words;
 pub mod collision;
+pub mod imposters;
 pub mod interiors;
 pub mod loose;
 pub mod looks;

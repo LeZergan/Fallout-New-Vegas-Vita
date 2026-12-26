@@ -577,6 +577,11 @@ impl TextureCache {
         self.table.slots.get(id).map_or(0, |s| s.bytes)
     }
 
+    /// The bytes of texture `id` without its larger levels.
+    pub fn plain_bytes(&self, id: usize) -> usize {
+        self.table.slots.get(id).map_or(0, |s| if let Size::Sharp(plain) = s.size { plain } else { s.bytes })
+    }
+
     /// Whether texture `id` has larger levels now.
     pub fn is_sharp(&self, id: usize) -> bool {
         self.table.slots.get(id).is_some_and(|s| s.tex.is_some() && matches!(s.size, Size::Sharp(_)))

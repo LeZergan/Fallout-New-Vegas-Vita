@@ -38,6 +38,23 @@ pub struct Raws {
     pub length: f32,
     times: Vec<f32>,
     shapes: HashMap<String, Raw>,
+    /// Nodes it shows (1) and hides (0), one a sample.
+    nodes: HashMap<String, Vec<f32>>,
+}
+
+/// How the clips a creature dies with end (`mtdeath.kf`, `death.kf`).
+pub const DEATH: &str = "death.kf";
+
+impl Raws {
+    /// Notes the nodes `s` shows and hides (`NiVisController`): a dead Mister Gutsy's jets.
+    fn hide(&mut self, s: &Sequence) {
+        for t in &s.tracks {
+            let (Some(name), Some(b)) = (&t.node_name, &t.bools) else { continue };
+            if let Some(v) = self.times.iter().map(|&x| b.at(s.start_time + x).map(|on| if on { 1.0 } else { 0.0 })).collect::<Option<Vec<f32>>>().filter(|v| v.contains(&0.0)) {
+                self.nodes.insert(name.clone(), v);
+            }
+        }
+    }
 }
 
 pub fn raws(s: &Sequence) -> Raws {
@@ -72,12 +89,14 @@ pub fn raws(s: &Sequence) -> Raws {
             to.scale[k] = raw.scale[k].take().or(to.scale[k].take());
         }
     }
-    Raws { length, times, shapes }
+    Raws { length, times, shapes, nodes: HashMap::new() }
 }
 
 /// An unlit shape's colour from its emissive colours times their multipliers.
 fn unlit(colours: &[[f32; 3]]) -> Vec<[f32; 3]> {
-    let as_seen: Vec<[f32; 3]> = colours.iter().map(|c| if c.iter().all(|v| v.abs() < 0.004) { [1.0; 3] } else { c.map(|v| v.max(0.0)) }).collect();
+    // Exactly black, as the original asks: a Securitron's screen that goes out as it dies ends
+    // a hair above black, and is dark.
+    let as_seen: Vec<[f32; 3]> = colours.iter().map(|c| if c.iter().all(|v| v.abs() < 1e-6) { [1.0; 3] } else { c.map(|v| v.max(0.0)) }).collect();
     let most = |c: &[f32; 3]| c.iter().copied().fold(0.0, f32::max);
     let brightest = as_seen.iter().map(most).fold(1.0, f32::max);
     as_seen
@@ -153,6 +172,10 @@ pub fn assign(shapes: &mut [ActorShape], seqs: &[(String, Raws)], every_alpha: b
                 to.mult = to.mult.take().or_else(|| other.mult.clone());
                 to.alpha = to.alpha.take().or_else(|| other.alpha.clone());
             }
+            // A shape goes with its node (`##JetFlames:0` is `##JetFlames`' shape).
+            if let Some(v) = s.name.rsplit_once(':').and_then(|(node, _)| r.nodes.get(node)) {
+                raw.get_or_insert_with(Raw::default).alpha = Some(v.clone());
+            }
             raw
         };
         let alpha = every_alpha || s.alpha.is_some_and(|a| a.blended());
@@ -205,7 +228,14 @@ pub fn of_folder(out: &mut crate::Out, folder: &str) -> Arc<Vec<(String, Raws)>>
         let Some(bytes) = out.vfs.read(&p) else { continue };
         let Ok(file) = fnv_nif::file::NifFile::parse(&bytes, Some(&out.schema)) else { continue };
         let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &out.schema);
-        let Some(r) = fnv_nif::anim::sequences(&file, &dec).first().map(raws).filter(|r| !r.shapes.is_empty()) else { continue };
+        let seqs = fnv_nif::anim::sequences(&file, &dec);
+        let Some(mut r) = seqs.first().map(raws) else { continue };
+        if p.ends_with(DEATH) {
+            r.hide(&seqs[0]);
+        }
+        if r.shapes.is_empty() && r.nodes.is_empty() {
+            continue;
+        }
         all.push((format!("{}.nvk", crate::short_hash(&p)), r));
     }
     let all = Arc::new(all);
@@ -223,7 +253,7 @@ mod tests {
     }
 
     fn seq(name: &str, shape: &str, raw: Raw) -> (String, Raws) {
-        (name.into(), Raws { length: 1.0, times: vec![0.0, 1.0], shapes: HashMap::from([(shape.to_string(), raw)]) })
+        (name.into(), Raws { length: 1.0, times: vec![0.0, 1.0], shapes: HashMap::from([(shape.to_string(), raw)]), nodes: HashMap::new() })
     }
 
     #[test]
@@ -234,6 +264,17 @@ mod tests {
         assert!(v[1][0] > 0.2 && v[1][0] < 0.4);
         assert_eq!(unlit(&[[0.0; 3]]), vec![[1.0; 3]]);
         assert_eq!(unlit(&[[-0.2, 0.0, 0.0]]), vec![[0.0; 3]]);
+    }
+
+    #[test]
+    fn a_hidden_node_takes_its_shape_with_it_and_almost_black_is_dark() {
+        let mut s = [neon("##Jet:0", 1), neon("Body:0", 2)];
+        let dies = Raws { length: 1.0, times: vec![0.0, 1.0], shapes: HashMap::new(), nodes: HashMap::from([("##Jet".to_string(), vec![0.0, 0.0])]) };
+        let clips = assign(&mut s, &[("dies.nvk".into(), dies)], true);
+        assert_eq!(clips["dies.nvk"].tracks[0].1.alpha, vec![(0.0, [0.0])]);
+        assert!(s[0].look.is_some() && s[1].look.is_none());
+        let v = unlit(&[[25.0; 3], [0.003; 3]]);
+        assert!(v[0][0] > 0.99 && v[1][0] < 0.05, "{v:?}");
     }
 
     #[test]

@@ -713,6 +713,21 @@ impl Out {
         self.clip(&folder, "idle", &[format!("{folder}\\locomotion\\mtidle.kf"), format!("{folder}\\mtidle.kf")], sk)
     }
 
+    /// The clip a skeleton's creatures die with, when it changes how they look
+    /// (`looks::of_folder`): the original plays its `Death` group as they fall, and the
+    /// ragdoll takes the bones. The weapon types' clips say the same; the plain one first.
+    fn death(&mut self, skeleton_path: &str, sk: &Skeleton) -> Option<String> {
+        let folder = skeleton_path.rsplit_once('\\').map_or("", |(f, _)| f).to_string();
+        if !folder.contains("\\creatures\\") {
+            return None;
+        }
+        let known = looks::of_folder(self, &folder);
+        let start = format!("{folder}\\");
+        let mut files: Vec<String> = self.vfs.list(&start).into_iter().filter(|p| p.ends_with(looks::DEATH) && !p[start.len()..].contains('\\') && known.iter().any(|(n, _)| *n == format!("{}.nvk", short_hash(p)))).collect();
+        files.sort_by_key(|p| (!matches!(&p[start.len()..], "mtdeath.kf" | "death.kf"), p.clone()));
+        if files.is_empty() { None } else { self.clip(&folder, "death", &files, sk) }
+    }
+
     /// Running: the fast forward clip, else the forward one.
     fn run(&mut self, skeleton_path: &str, sk: &Skeleton) -> Option<String> {
         let folder = skeleton_path.rsplit_once('\\').map_or("", |(f, _)| f).to_string();
@@ -1855,6 +1870,7 @@ fn main() {
     });
     let wind_only = args.iter().position(|a| a == "--wind").map(|i| args.remove(i)).is_some();
     let weatherfx_only = args.iter().position(|a| a == "--weatherfx").map(|i| args.remove(i)).is_some();
+    let bodies_only = args.iter().position(|a| a == "--bodies").map(|i| args.remove(i)).is_some();
     let creator_only = args.iter().position(|a| a == "--creator").map(|i| args.remove(i)).is_some();
     let weapon: Option<String> = args.iter().position(|a| a == "--weapon").and_then(|i| {
         let v = args.get(i + 1)?.clone();
@@ -1879,6 +1895,28 @@ fn main() {
     if holsters_only {
         let mut out = Out::new(out_dir, nvv_cook::Vfs::open(&data, &names), nif_schema);
         println!("{}", holsters::cook(&mut out).expect("holsters"));
+        return;
+    }
+    if bodies_only {
+        // What the dead need, for the skeletons a cook has: how they fall and how they look.
+        nvv_cooked::datapack::mount(&out_dir);
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
+        let kept = out_dir.join(fmt::ACTOR_DIR);
+        let has = |p: &str| {
+            let h = short_hash(p);
+            nvv_cooked::files::exists(kept.join("ragdolls").join(format!("{h}.txt"))) || nvv_cooked::files::exists(kept.join("skeletons").join(format!("{h}.nvb")))
+        };
+        let mut deaths: BTreeMap<String, String> = fmt::deaths::read(&nvv_cooked::files::read_to_string(kept.join(fmt::deaths::FILE)).unwrap_or_default()).into_iter().collect();
+        let paths: Vec<String> = out.vfs.list("meshes\\").into_iter().filter(|p| p.ends_with(".nif") && has(p)).collect();
+        for p in &paths {
+            let Some((name, sk)) = out.skeleton(p) else { continue };
+            if let Some(d) = out.death(p, &sk) {
+                deaths.insert(name, d);
+            }
+        }
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join(fmt::deaths::FILE), fmt::deaths::write(&deaths)).unwrap();
+        println!("bodies: {} skeletons, {} ragdolls, {} that look different dead", paths.len(), out.stats.get("ragdolls").copied().unwrap_or(0), deaths.len());
         return;
     }
     if creature_attacks_only {
@@ -2491,6 +2529,7 @@ fn main() {
     let mut walk_txt = String::new();
     // Each cooked skeleton's limping clips, by its cooked name.
     let mut hurt: BTreeMap<String, fmt::HurtClips> = BTreeMap::new();
+    let mut deaths: BTreeMap<String, String> = BTreeMap::new();
     // The poses the designers left corpses in (`actors/poses.txt`), and each skeleton's
     // ragdoll bodies (their nodes, in the file's order).
     let mut poses_txt = String::new();
@@ -2721,6 +2760,9 @@ fn main() {
         if !hurt.contains_key(&skel_name) {
             let h = out.hurt(&skel_path, &sk);
             hurt.insert(skel_name.clone(), h);
+            if let Some(d) = out.death(&skel_path, &sk) {
+                deaths.insert(skel_name.clone(), d);
+            }
         }
         let attack = if &sig == b"ACRE" { out.attack(&skel_path, &sk) } else { None };
         let st = combat_stats(&lo, resolved_base, &sig);
@@ -2802,6 +2844,7 @@ fn main() {
     let hurt_txt: String = hurt.iter().filter(|(_, h)| h.walk.is_some() || h.run.is_some()).map(|(s, h)| fmt::hurt_line(s, h)).collect();
     println!("limping clips: {} skeletons", hurt_txt.lines().count());
     std::fs::write(out_dir.join(fmt::ACTOR_DIR).join("hurt.txt"), &hurt_txt).unwrap();
+    std::fs::write(out_dir.join(fmt::ACTOR_DIR).join(fmt::deaths::FILE), fmt::deaths::write(&deaths)).unwrap();
     std::fs::write(out_dir.join(fmt::ACTOR_DIR).join("gore_map.txt"), gore_map.iter().map(|(b, p)| format!("{b:08X} {p:08X}\n")).collect::<String>()).unwrap();
     std::fs::write(out_dir.join(fmt::ACTOR_DIR).join("outfits.txt"), &outfits_txt).unwrap();
     println!("outfits: {} people in layers, {} armour layers", outfits_txt.lines().filter(|l| l.starts_with("npc ")).count(), outfits_txt.lines().filter(|l| l.starts_with("wear ")).count());

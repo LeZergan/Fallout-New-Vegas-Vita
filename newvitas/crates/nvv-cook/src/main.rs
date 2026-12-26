@@ -64,6 +64,9 @@ fn main() {
     // --cards: likewise those with a glow card (`nvv_mesh::cards`) or a view-angle falloff
     // (`nvv_cooked::falloff`), for a cook from before those.
     let cards = args.iter().position(|a| a == "--cards").map(|i| args.remove(i)).is_some();
+    // --imposters: what the regions show from far off (`nvv_cooked::imposters`), and the cells and
+    // interiors that had it or an editor's figure in them cooked again, for a cook from before that.
+    let imposters = args.iter().position(|a| a == "--imposters").map(|i| args.remove(i)).is_some();
     // --pools: the placed waters (`water/placed.txt`), and the cells and interiors that hold
     // one cooked again without their bare squares.
     let pools = args.iter().position(|a| a == "--pools").map(|i| args.remove(i)).is_some();
@@ -402,8 +405,20 @@ fn main() {
             .expect("cook the interiors with switched lamps");
         println!("switched lamps: {} interiors cooked again, in {:.1} s", rooms.iter().filter(|r| **r).count(), t.elapsed().as_secs_f32());
     }
-    if swapped || multiplied || cards {
-        let holds = |c: &mut nvv_cook::Cooker, p: &nvv_esm::typed::Placement| swapped && !c.swaps_of(p.base).is_empty() || multiplied && c.multiplies(p.base) || cards && (c.has_cards(p.base) || c.falls_off(p.base));
+    if other_worlds && !worlds_meta {
+        let (files, refs) = cooker.cook_imposters().expect("cook the imposters");
+        println!("imposters: {refs} in {files} files");
+    }
+    let late = imposters && !nvv_cooked::files::exists(out.join(nvv_cooked::imposters::FILE));
+    if imposters && !late {
+        // The cells are without them: only their own files again.
+        let (files, refs) = cooker.cook_imposters().expect("cook the imposters");
+        cooker.write_wanted().expect("wanted.txt");
+        println!("imposters: {refs} in {files} files; the cells were cooked without them");
+        return;
+    }
+    if swapped || multiplied || cards || late {
+        let holds = |c: &mut nvv_cook::Cooker, p: &nvv_esm::typed::Placement| swapped && !c.swaps_of(p.base).is_empty() || multiplied && c.multiplies(p.base) || cards && (c.has_cards(p.base) || c.falls_off(p.base)) || late && c.stands_wrong(p);
         let t = Instant::now();
         let mut worlds: Vec<u32> = nvv_cooked::worlds::load(&out).iter().map(|w| w.id).collect();
         if !worlds.contains(&world) {
@@ -419,6 +434,9 @@ fn main() {
                     return Ok(false);
                 }
                 c.cook_cell(w, &scene)?;
+                if late {
+                    c.cook_collision_cell(w, &scene)?;
+                }
                 Ok(true)
             })
             .expect("cook the cells that hold them");
@@ -439,7 +457,12 @@ fn main() {
             })
             .expect("cook the interiors that hold them");
         let done = |v: &[bool]| v.iter().filter(|r| **r).count();
-        println!("swapped textures or darkening shapes: {} exterior cells and {} interiors cooked again, in {:.1} s", done(&cells), done(&rooms), t.elapsed().as_secs_f32());
+        if late {
+            // Last: its list says that all of this is done.
+            let (files, refs) = cooker.cook_imposters().expect("cook the imposters");
+            println!("imposters: {refs} in {files} files");
+        }
+        println!("{} exterior cells and {} interiors cooked again, in {:.1} s", done(&cells), done(&rooms), t.elapsed().as_secs_f32());
     }
     if animated {
         let t = Instant::now();
