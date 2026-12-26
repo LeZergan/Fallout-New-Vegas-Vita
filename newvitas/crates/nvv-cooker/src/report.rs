@@ -30,10 +30,10 @@ pub fn tell(word: &str, values: &[&str]) {
 
 /// Each step's seconds in a full cook (Ryzen, 16 threads, 5 side by side, 2026-12-25): the first guess on a PC that
 /// has not cooked yet.
-const USUAL: [(&str, f32); 52] = [
+const USUAL: [(&str, f32); 53] = [
     ("logic", 1.0), ("survey", 3.0), ("navpieces", 5.0), ("lips", 7.0), ("gamesnap", 8.0), ("voices", 10.0),
     ("scopes", 1.0), ("pools", 2.0), ("footsteps", 1.0), ("marks", 1.0), ("opening", 4.0), ("spawns", 2.0),
-    ("placedfx", 16.0), ("impactfx", 3.0), ("idles", 10.0), ("soun", 4.0), ("ambient", 12.0), ("objects", 38.0), ("destruct", 7.0),
+    ("placedfx", 16.0), ("impactfx", 3.0), ("idles", 10.0), ("soun", 4.0), ("levels", 3.0), ("ambient", 12.0), ("objects", 38.0), ("destruct", 7.0),
     ("navcook", 42.0), ("blastfx", 6.0), ("loot", 19.0), ("weapons", 189.0), ("firstperson", 6.0), ("lockpick", 8.0),
     ("music", 10.0), ("loose", 127.0), ("achievements", 1.0), ("radio", 21.0), ("actors", 397.0), ("gore", 12.0),
     ("hostility", 12.0), ("arms", 12.0), ("creatureattacks", 50.0), ("dialogue", 126.0), ("creator", 559.0), ("world", 556.0),
@@ -43,10 +43,10 @@ const USUAL: [(&str, f32); 52] = [
 ];
 
 /// The same for mods with a plugin, over the game's finished cook (2026-12-26, Weapon Mods Expanded; the others as [`USUAL`]).
-const USUAL_MODS: [(&str, f32); 48] = [
+const USUAL_MODS: [(&str, f32); 49] = [
     ("logic", 1.0), ("pictures", 1.0), ("navpieces", 2.0), ("survey", 3.0), ("gamesnap", 6.0), ("pools", 3.0),
     ("scopes", 2.0), ("impactfx", 1.0), ("marks", 1.0), ("radio", 10.0), ("opening", 2.0), ("spawns", 2.0),
-    ("idles", 4.0), ("footsteps", 8.0), ("objects", 13.0), ("destruct", 2.0), ("soun", 16.0), ("blastfx", 2.0),
+    ("idles", 4.0), ("footsteps", 8.0), ("objects", 13.0), ("destruct", 2.0), ("soun", 16.0), ("levels", 4.0), ("blastfx", 2.0),
     ("actors", 27.0), ("creator", 15.0), ("weapons", 28.0), ("firstperson", 4.0), ("ambient", 20.0),
     ("hostility", 6.0), ("arms", 4.0), ("lockpick", 4.0), ("loose", 11.0), ("gore", 2.0), ("loot", 14.0),
     ("world", 32.0), ("places", 2.0), ("lamps", 4.0), ("music", 7.0), ("creatureattacks", 13.0), ("placedfx", 30.0),

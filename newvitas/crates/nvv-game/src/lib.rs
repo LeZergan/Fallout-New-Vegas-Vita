@@ -30,6 +30,7 @@ pub mod mainmenu;
 pub mod menus;
 pub mod tables;
 pub mod sound;
+pub mod levels;
 pub mod music;
 pub mod nav;
 pub mod projectiles;

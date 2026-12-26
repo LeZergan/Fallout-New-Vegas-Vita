@@ -6,7 +6,7 @@
 //! the free turns. Simulated in metres (70 game units a metre, as fnv-phys) at 60 steps a
 //! second against the ground near the body (the caller's triangles).
 //!
-//! Made for a handheld: at most [`MAX_ACTIVE`] ragdolls move at once (the calmest free one is
+//! Made for a handheld: [`MAX_ACTIVE`] ragdolls move at once, or up to [`MOST_ACTIVE`] still falling (the calmest free one is
 //! frozen where it lies), and a ragdoll at rest (or after [`MAX_SECONDS`]) is frozen: its
 //! bodies leave the world and its last pose is kept.
 //!
@@ -38,6 +38,9 @@ use std::collections::HashMap;
 pub const K: f32 = 1.0 / 70.0;
 /// Ragdolls moving at once.
 pub const MAX_ACTIVE: usize = 3;
+/// So many while the others are still falling: one stopped in the air to make room hung there
+/// (three killed by one blast, or in a big fight) [design].
+pub const MOST_ACTIVE: usize = 6;
 /// A ragdoll is frozen this long after it fell at the latest.
 pub const MAX_SECONDS: f32 = 4.5;
 /// Rest: the bones' net motion over a window, game units and radians a second, held for
@@ -58,6 +61,10 @@ pub const LANDED_SPEED: f32 = 40.0;
 pub const LANDED_TIME: f32 = 1.0;
 /// The damping added by then, per second [design].
 const LANDED_DAMPING: f32 = 10.0;
+/// The fastest a body goes and turns, units and radians a second [NVForever's ragdoll.rs
+/// `LIFTED_SPEED` and `LIFTED_SPIN`, design there].
+pub const FASTEST: f32 = 1200.0;
+pub const FASTEST_SPIN: f32 = 20.0;
 /// The share of the shot's shove the bodies it did not strike get [design].
 pub const SHOVE_REST: f32 = 0.25;
 const STEP: f32 = 1.0 / 60.0;
@@ -161,9 +168,56 @@ pub struct JointDef {
 pub struct RagdollDef {
     pub bodies: Vec<BodyDef>,
     pub joints: Vec<JointDef>,
+    /// Which bodies meet one another, a bit each ([`RagdollDef::learn`]).
+    meets: std::sync::OnceLock<Vec<u64>>,
 }
 
 impl RagdollDef {
+    /// Works out, once, which of the bodies meet one another from the skeleton's bones as it
+    /// stands (`bind`, by bone, game units): those not joined whose shapes are more than
+    /// [`SELF_COLLISION_GAP`] apart there [NVForever fnv-phys ragdoll.rs `build_ragdoll`].
+    pub fn learn(&self, bind: &[Mat4]) {
+        self.meets.get_or_init(|| {
+            let n = self.bodies.len().min(64);
+            let at: Vec<Option<Vec<(Pose, SharedShape)>>> = self.bodies.iter().take(n).map(|b| bind.get(b.bone).and_then(|m| placed_shapes(b, m))).collect();
+            let mut out = vec![0u64; n];
+            for i in 0..n {
+                for j in i + 1..n {
+                    if self.joints.iter().any(|k| (k.a, k.b) == (i, j) || (k.a, k.b) == (j, i)) {
+                        continue;
+                    }
+                    if let (Some(a), Some(b)) = (&at[i], &at[j]) {
+                        if apart(a, b, SELF_COLLISION_GAP * K) {
+                            out[i] |= 1 << j;
+                            out[j] |= 1 << i;
+                        }
+                    }
+                }
+            }
+            out
+        });
+    }
+
+    /// How deep, in game units, the worst of the bodies that may meet lie in one another with
+    /// the bones at `bones` (0 before [`Self::learn`]).
+    pub fn pressed(&self, bones: &[Mat4]) -> f32 {
+        let meets = self.meets.get().map_or(&[][..], |m| m);
+        let at: Vec<_> = self.bodies.iter().map(|b| bones.get(b.bone).and_then(|m| placed_shapes(b, m)).unwrap_or_default()).collect();
+        let mut worst = 0.0f32;
+        for i in 0..meets.len() {
+            for j in (i + 1..meets.len()).filter(|&j| meets[i] & 1 << j != 0) {
+                for (pa, sa) in &at[i] {
+                    for (pb, sb) in &at[j] {
+                        if let Ok(Some(c)) = rapier3d::parry::query::contact(pa, sa.as_ref(), pb, sb.as_ref(), 0.0) {
+                            worst = worst.max(-c.dist / K);
+                        }
+                    }
+                }
+            }
+        }
+        worst
+    }
+
     /// Reads a cooked ragdoll file (`nvv-actors`' `ragdoll.rs` writes it).
     pub fn parse(text: &str) -> RagdollDef {
         let mut d = RagdollDef::default();
@@ -346,8 +400,78 @@ fn mat_of(p: &Pose) -> Mat4 {
     Mat4::from_rotation_translation(Quat::from_xyzw(q.x, q.y, q.z, q.w), Vec3::new(t.x / K, t.y / K, t.z / K))
 }
 
+/// Bodies of one ragdoll closer than this as it stands never meet each other, game units
+/// [NVForever fnv-phys ragdoll.rs `SELF_COLLISION_GAP`, design there].
+pub const SELF_COLLISION_GAP: f32 = 1.0;
+
+/// A body's shape in its own frame, in metres (`metres` a unit).
+fn body_shapes(b: &BodyDef, metres: f32) -> Vec<(Pose, SharedShape)> {
+    let mut out = Vec::with_capacity(b.shapes.len());
+    for (at, s) in &b.shapes {
+        let shape = match s {
+            ShapeDef::Box(h) => SharedShape::cuboid((h[0] * metres).max(1e-3), (h[1] * metres).max(1e-3), (h[2] * metres).max(1e-3)),
+            ShapeDef::Sphere(r) => SharedShape::ball((r * metres).max(1e-3)),
+            ShapeDef::Capsule(a, c, r) => SharedShape::capsule(vec(*a) * metres, vec(*c) * metres, (r * metres).max(1e-3)),
+            ShapeDef::Hull(p) => match SharedShape::convex_hull(&p.iter().map(|q| vec(*q) * metres).collect::<Vec<_>>()) {
+                Some(s) => s,
+                None => continue,
+            },
+        };
+        let Some(mut local) = pose_of(&at.mat4()) else { continue };
+        local.translation *= metres / K;
+        out.push((local, shape));
+    }
+    out
+}
+
+/// A body's shapes in the world, its bone at `bone` (game units). None for a pose without one.
+fn placed_shapes(b: &BodyDef, bone: &Mat4) -> Option<Vec<(Pose, SharedShape)>> {
+    let m = *bone * b.frame.mat4();
+    let scale = m.x_axis.truncate().length();
+    let pose = pose_of(&m).filter(|_| scale.is_finite() && scale > 1e-6)?;
+    Some(body_shapes(b, scale * K).into_iter().map(|(at, s)| (pose * at, s)).collect())
+}
+
+/// Whether all of `a` is more than `gap` metres from all of `b`.
+fn apart(a: &[(Pose, SharedShape)], b: &[(Pose, SharedShape)], gap: f32) -> bool {
+    a.iter().all(|(pa, sa)| b.iter().all(|(pb, sb)| rapier3d::parry::query::distance(pa, sa.as_ref(), pb, sb.as_ref()).is_ok_and(|d| d.distance > gap)))
+}
+
+/// A joint gives a little: held as hard as rapier can, one that starts past its limits threw
+/// its limb round in a single step.
+fn soft(mut j: GenericJoint) -> GenericJoint {
+    j.softness = SpringCoefficients::new(120.0, 2.0);
+    j
+}
+
+/// A body's mark: its ragdoll's slot and its place among the bodies.
+fn mark(slot: usize, k: usize) -> u128 {
+    1 << 64 | (slot as u128) << 16 | k as u128
+}
+
+/// Lets the bodies of one ragdoll meet that may ([`Active::meets`]).
+struct Meets<'a>([Option<&'a [u64]>; MOST_ACTIVE]);
+
+impl PhysicsHooks for Meets<'_> {
+    fn filter_contact_pair(&self, c: &PairFilterContext) -> Option<SolverFlags> {
+        let of = |h: Option<RigidBodyHandle>| h.and_then(|h| c.bodies.get(h)).map(|b| b.user_data).filter(|m| m >> 64 != 0).map(|m| ((m >> 16 & 0xFFFF) as usize, (m & 0xFFFF) as usize));
+        let yes = match (of(c.rigid_body1), of(c.rigid_body2)) {
+            (Some((s, a)), Some((t, b))) => s == t && b < 64 && self.0.get(s).copied().flatten().and_then(|m| m.get(a)).is_some_and(|m| m & 1 << b != 0),
+            _ => true,
+        };
+        yes.then_some(SolverFlags::COMPUTE_RIGID_IMPULSES)
+    }
+}
+
 struct Active {
     slot: usize,
+    /// Which bodies meet one another now, a bit each, by the definition's order; and the pairs
+    /// that will once they are apart: the pose it died in may have an arm in the chest, and
+    /// limbs pushed out of there flew off as if cut (2026-11-28) [design].
+    meets: Vec<u64>,
+    waits: Vec<(usize, usize)>,
+    /// The bodies by the definition's order.
+    order: Vec<Option<RigidBodyHandle>>,
     /// (bone, body, the original scaled bone in the rigid body's local frame).
     bodies: Vec<(usize, RigidBodyHandle, Mat4)>,
     age: f32,
@@ -542,6 +666,11 @@ impl RagdollWorld {
     pub fn new() -> RagdollWorld {
         let mut w = PhysicsWorld::new();
         w.integration_parameters.dt = STEP;
+        // Swept collision ran for every body; a ray for its middle instead ([`hold_back`]).
+        w.integration_parameters.max_ccd_substeps = 0;
+        // Twice rapier's passes: 1.6 of a hundred joints lay over 15 degrees past their limits
+        // where 2.5 did (39 skeletons, 24 falls each, example `limits`, 2026-12-26).
+        w.integration_parameters.num_solver_iterations = 8;
         w.gravity = Vector::new(0.0, 0.0, -9.81);
         RagdollWorld {
             w,
@@ -587,9 +716,11 @@ impl RagdollWorld {
         });
         // Prefer a resting body to one still falling. Never evict a held body.
         while self.active.len() >= MAX_ACTIVE {
+            let full = self.active.len() >= MOST_ACTIVE;
             let Some(&old) = self.active.iter()
-                .filter(|(id, _)| Some(**id) != self.gripping())
-                .max_by(|a, b| a.1.calm.total_cmp(&b.1.calm)
+                .filter(|(id, a)| Some(**id) != self.gripping() && (full || a.landed.is_some() || a.settling.is_some()))
+                .max_by(|a, b| (a.1.landed.is_some() || a.1.settling.is_some()).cmp(&(b.1.landed.is_some() || b.1.settling.is_some()))
+                    .then_with(|| a.1.calm.total_cmp(&b.1.calm))
                     .then_with(|| a.1.age.total_cmp(&b.1.age))
                     .then_with(|| a.0.cmp(b.0)))
                 .map(|(k, _)| k) else { break };
@@ -597,7 +728,7 @@ impl RagdollWorld {
         }
         // Each patch belongs to one fall. Overlapping copies of a floor must
         // never apply duplicate contacts or support a neighbour on a different deck.
-        let slot = (0..MAX_ACTIVE).find(|s| !self.active.values().any(|a| a.slot == *s)).unwrap();
+        let slot = (0..MOST_ACTIVE).find(|s| !self.active.values().any(|a| a.slot == *s)).unwrap();
         let body_group = Group::from_bits_truncate(1 << (2 * slot));
         let ground_group = Group::from_bits_truncate(2 << (2 * slot));
         let mut handles = Vec::new();
@@ -620,30 +751,21 @@ impl RagdollWorld {
                 .linvel(v)
                 .linear_damping(b.linear_damping.clamp(0.0, 10.0))
                 .angular_damping(b.angular_damping.clamp(0.0, 10.0).max(0.5))
+                .user_data(mark(slot, k))
                 .build();
             let h = self.w.insert_body(rb);
+            let shapes = body_shapes(b, metres);
             let n = b.shapes.len().max(1) as f32;
-            for (at, s) in &b.shapes {
-                let shape = match s {
-                    ShapeDef::Box(h) => SharedShape::cuboid((h[0] * metres).max(1e-3), (h[1] * metres).max(1e-3), (h[2] * metres).max(1e-3)),
-                    ShapeDef::Sphere(r) => SharedShape::ball((r * metres).max(1e-3)),
-                    ShapeDef::Capsule(a, c, r) => SharedShape::capsule(vec(*a) * metres, vec(*c) * metres, (r * metres).max(1e-3)),
-                    ShapeDef::Hull(p) => match SharedShape::convex_hull(&p.iter().map(|q| vec(*q) * metres).collect::<Vec<_>>()) {
-                        Some(s) => s,
-                        None => continue,
-                    },
-                };
-                let Some(mut local) = pose_of(&at.mat4()) else { continue };
-                local.translation *= scale;
+            for (local, shape) in shapes {
                 let c = ColliderBuilder::new(shape)
                     .position(local)
                     .mass(b.mass.max(0.1) / n)
                     .friction(b.friction.clamp(0.0, MAX_FRICTION))
-                    .restitution(b.restitution.clamp(0.0, 0.5))
-                    // The bodies of a ragdoll meet the ground only, not one another: shapes
-                    // that start overlapping (an arm in the torso in the pose it died in)
-                    // pushed limbs off at speed, as if cut off (seen 2026-11-28).
-                    .collision_groups(InteractionGroups::new(body_group, ground_group, InteractionTestMode::And))
+                    // None, as NVForever's fnv-phys: the stored 0.8 to 0.9 threw corpses up again.
+                    .restitution(0.0)
+                    // The ground, and those of its own bodies it may meet (`Meets`).
+                    .collision_groups(InteractionGroups::new(body_group, ground_group | body_group, InteractionTestMode::And))
+                    .active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS)
                     .build();
                 self.w.insert_collider(c, Some(h));
             }
@@ -656,8 +778,8 @@ impl RagdollWorld {
         }
         for j in &def.joints {
             let (Some((ha, a)), Some((hb, b))) = (by_def[j.a], by_def[j.b]) else { continue };
-            self.w.insert_impulse_joint(hb, ha, joint(j, [a, b]));
-            for c in cone_joints(j, [a, b]) {
+            self.w.insert_impulse_joint(hb, ha, soft(joint(j, [a, b])));
+            for c in cone_joints(j, [a, b]).into_iter().map(soft) {
                 self.w.insert_impulse_joint(hb, ha, c);
             }
         }
@@ -672,8 +794,36 @@ impl RagdollWorld {
         }
         let n = handles.len();
         let marks = handles.iter().map(|(_, h, _)| self.body_at(*h)).collect();
-        self.active.insert(id, Active { slot, bodies: handles, age: 0.0, marks, window: 0.0, calm: 0.0, settling: None, landed: None, damping });
+        // Those that may meet, and are apart now.
+        let order: Vec<Option<RigidBodyHandle>> = by_def.iter().map(|b| b.map(|b| b.0)).collect();
+        let may = def.meets.get().map_or(&[][..], |m| m);
+        let waits = (0..may.len()).flat_map(|i| (i + 1..may.len()).filter(move |&j| may[i] & 1 << j != 0).map(move |j| (i, j))).filter(|&(i, j)| order[i].is_some() && order[j].is_some()).collect();
+        let meets = vec![0; may.len()];
+        self.active.insert(id, Active { slot, meets, waits, order, bodies: handles, age: 0.0, marks, window: 0.0, calm: 0.0, settling: None, landed: None, damping });
+        self.part_ways(id);
         n
+    }
+
+    /// The pairs of ragdoll `id` that have come apart meet from now on.
+    fn part_ways(&mut self, id: u32) {
+        let Some(a) = self.active.get_mut(&id).filter(|a| !a.waits.is_empty()) else { return };
+        let shapes: Vec<Vec<(Pose, SharedShape)>> = a
+            .order
+            .iter()
+            .map(|h| {
+                let of = h.and_then(|h| self.w.bodies.get(h));
+                of.map_or(Vec::new(), |b| b.colliders().iter().filter_map(|&c| self.w.colliders.get(c)).map(|c| (*b.position() * *c.position_wrt_parent().unwrap_or(&Pose::IDENTITY), c.shared_shape().clone())).collect())
+            })
+            .collect();
+        let meets = &mut a.meets;
+        a.waits.retain(|&(i, j)| {
+            let far = apart(&shapes[i], &shapes[j], SELF_COLLISION_GAP * K);
+            if far {
+                meets[i] |= 1 << j;
+                meets[j] |= 1 << i;
+            }
+            !far
+        });
     }
 
     /// A body's place and turn (game units).
@@ -708,7 +858,20 @@ impl RagdollWorld {
             let t = std::time::Instant::now();
             self.w.integration_parameters.dt = h;
             self.drive(h);
-            self.w.step();
+            let from = places(&self.w, self.active.values().flat_map(|a| a.bodies.iter().map(|b| b.1)));
+            let mut meets = Meets([None; MOST_ACTIVE]);
+            for a in self.active.values() {
+                meets.0[a.slot] = Some(&a.meets);
+            }
+            self.w.step_with_events(&meets, &());
+            self.hold_speeds();
+            // Its own ground, no other's: a patch belongs to one fall.
+            for (id, a) in &self.active {
+                if let Some(&g) = self.ground.get(id) {
+                    let own: Vec<_> = from.iter().copied().filter(|(h, _)| a.bodies.iter().any(|b| b.1 == *h)).collect();
+                    hold_back(&mut self.w, &own, || std::iter::once(g));
+                }
+            }
             self.step_ms = self.step_ms.max(t.elapsed().as_secs_f32() * 1000.0);
         }
         self.w.integration_parameters.dt = STEP;
@@ -717,6 +880,9 @@ impl RagdollWorld {
         if simulated == 0.0 { return; }
         let mut done = Vec::new();
         let ids: Vec<u32> = self.active.keys().copied().collect();
+        for &id in &ids {
+            self.part_ways(id);
+        }
         for id in ids {
             let Some(a) = self.active.get(&id) else { continue };
             let (age, window) = (a.age + simulated, a.window + simulated);
@@ -781,6 +947,20 @@ impl RagdollWorld {
         }
         for id in done {
             self.freeze(id);
+        }
+    }
+
+    /// No body flies or spins faster than anything falls: what is, a joint or the ground threw.
+    fn hold_speeds(&mut self) {
+        for &(_, h, _) in self.active.values().flat_map(|a| &a.bodies) {
+            let Some(b) = self.w.bodies.get_mut(h) else { continue };
+            let (v, s) = (b.linvel(), b.angvel());
+            if v.length_squared() > (FASTEST * K).powi(2) {
+                b.set_linvel(v.clamp_length_max(FASTEST * K), true);
+            }
+            if s.length_squared() > FASTEST_SPIN * FASTEST_SPIN {
+                b.set_angvel(s.clamp_length_max(FASTEST_SPIN), true);
+            }
         }
     }
 
@@ -1001,6 +1181,76 @@ impl RagdollWorld {
 mod tests {
     use super::*;
 
+    /// Three rods in a row, each hanging from the one before, the third bent back over the first.
+    fn bent() -> (RagdollDef, Vec<Mat4>, Vec<Mat4>) {
+        let body = |k: usize| format!("body {k} 10 0.5 0.8 0 0.1 0 0 0 1 0 0 0 1 0 0 0 1\nshape capsule 0 0 0 1 0 0 0 1 0 0 0 1 4 0 0 26 0 0 4\n");
+        let def = RagdollDef::parse(&format!("{}{}{}joint 1 0 0 0 0 30 0 0 ball\njoint 2 1 0 0 0 30 0 0 ball\n", body(0), body(1), body(2)));
+        let at = |x: f32, y: f32, turn: f32| Mat4::from_rotation_translation(Quat::from_rotation_z(turn), Vec3::new(x, y, 60.0));
+        let straight = vec![at(0.0, 0.0, 0.0), at(30.0, 0.0, 0.0), at(60.0, 0.0, 0.0)];
+        // Out, a short way across, and back along the first: its rod lies in the first one's.
+        let folded = vec![at(0.0, 0.0, 0.0), at(30.0, 0.0, 3.05), at(30.0 + 30.0 * 3.05f32.cos(), 30.0 * 3.05f32.sin(), 0.05)];
+        (def, straight, folded)
+    }
+
+    #[test]
+    fn limbs_meet_one_another_once_they_are_apart() {
+        let (def, straight, folded) = bent();
+        def.learn(&straight);
+        assert_eq!(def.meets.get().unwrap(), &[0b100, 0, 0b001], "the first and the third; those joined never do");
+        assert!(def.pressed(&folded) > 1.0 && def.pressed(&straight) == 0.0);
+        let ground = [[Vec3::new(-900.0, -900.0, 0.0), Vec3::new(900.0, -900.0, 0.0), Vec3::new(0.0, 900.0, 0.0)]];
+        // In one another as it starts: they wait, and nothing is thrown.
+        let mut w = RagdollWorld::new();
+        w.spawn(1, &def, &folded, Vec3::ZERO, &ground);
+        assert_eq!((w.active[&1].waits.len(), w.active[&1].meets[0]), (1, 0));
+        w.update(1.0 / 30.0);
+        for &(_, h, _) in &w.active[&1].bodies {
+            assert!(w.w.bodies[h].linvel().length() < 120.0 * K, "{:?}", w.w.bodies[h].linvel());
+        }
+        // Apart as it starts: they meet from the first step, and lie beside each other.
+        let mut w = RagdollWorld::new();
+        w.spawn(1, &def, &straight, Vec3::ZERO, &ground);
+        assert_eq!((w.active[&1].waits.len(), w.active[&1].meets[0]), (0, 0b100));
+        let ends = [w.active[&1].bodies[0].1, w.active[&1].bodies[2].1];
+        w.w.bodies[ends[1]].set_linvel(Vector::new(-300.0 * K, 60.0 * K, 0.0), true);
+        while w.moving() > 0 {
+            w.update(1.0 / 30.0);
+        }
+        let mut lies = vec![Mat4::IDENTITY; 3];
+        for (b, m) in w.poses(1).unwrap() {
+            lies[b] = m;
+        }
+        assert!(def.pressed(&lies) < 0.5, "{}", def.pressed(&lies));
+    }
+
+    #[test]
+    fn no_limb_flies_off_faster_than_anything_falls() {
+        let (def, straight, _) = bent();
+        let mut w = RagdollWorld::new();
+        w.spawn(1, &def, &straight, Vec3::ZERO, &[]);
+        let h = w.active[&1].bodies[2].1;
+        w.w.bodies[h].set_linvel(Vector::new(0.0, 9000.0 * K, 0.0), true);
+        w.w.bodies[h].set_angvel(Vector::new(0.0, 0.0, 400.0), true);
+        w.update(1.0 / 60.0 + 1e-4);
+        for &(_, h, _) in &w.active[&1].bodies {
+            assert!(w.w.bodies[h].linvel().length() <= FASTEST * K * 1.001 && w.w.bodies[h].angvel().length() <= FASTEST_SPIN * 1.001);
+        }
+    }
+
+    #[test]
+    fn those_still_falling_are_not_stopped_in_the_air_for_another() {
+        let (def, straight, _) = bent();
+        let mut w = RagdollWorld::new();
+        for id in 0..MOST_ACTIVE as u32 {
+            w.spawn(id, &def, &straight, Vec3::ZERO, &[]);
+        }
+        assert_eq!(w.moving(), MOST_ACTIVE);
+        // More than the most: the first goes; and one that is down goes before those that fall.
+        w.active.get_mut(&3).unwrap().landed = Some(0.5);
+        w.spawn(99, &def, &straight, Vec3::ZERO, &[]);
+        assert!(!w.is_active(3) && w.moving() < MOST_ACTIVE + 1 && w.is_active(5));
+    }
+
     const TWO: &str = "body 0 10 0.5 0.1 0 0.1 0 0 0 1 0 0 0 1 0 0 0 1\n\
 shape capsule 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 30 0 0 6\n\
 body 1 10 0.5 0.1 0 0.1 0 0 0 1 0 0 0 1 0 0 0 1\n\
@@ -1119,11 +1369,11 @@ joint 1 0 0 0 0 30 0 0 ball\n";
         }
         let gp = w.grip_point().unwrap();
         assert!(gp.z > p0.z + 30.0, "held up: {gp}");
-        for id in 10..10 + MAX_ACTIVE as u32 {
+        for id in 10..10 + MOST_ACTIVE as u32 {
             w.spawn(id, &d, &bones, Vec3::ZERO, &[]);
         }
         assert!(w.is_active(7) && w.gripping() == Some(7));
-        assert_eq!(w.moving(), MAX_ACTIVE);
+        assert_eq!(w.moving(), MOST_ACTIVE);
         w.run_all(vec![Request::Release(None)], 1.0 / 30.0);
         assert!(w.gripping().is_none());
     }

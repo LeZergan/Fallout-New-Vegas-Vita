@@ -778,6 +778,8 @@ pub struct Combat {
     pub flee_distance: HashMap<u32, f32>,
     /// Seconds since each gunman's last shot (its attack clip shows for a moment).
     since_shot: HashMap<usize, f32>,
+    /// Where the attack clip of those firing a weapon that spins is ([`crate::arms::NpcGun::spin`]).
+    spinning: HashMap<usize, f32>,
     magazines: HashMap<usize, Magazine>,
     magazine_defs: HashMap<u32, Magazine>,
     reload_tuning: Option<fnv_combat::CombatTuning>,
@@ -984,7 +986,7 @@ impl Combat {
     }
 
     pub fn new() -> Combat {
-        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), aimed_cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), stances: Default::default(), fixed: Default::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), flee_from: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), player_fights: Default::default(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), rules_decide: false, tilted: HashMap::new(), healing: Default::default(), using_weapon: Default::default(), flinches: HashMap::new(), player_attacking: false, player_blocking: false, searching: Default::default(), given_up: HashMap::new(), drawing: Default::default(), target_look: (usize::MAX, 0.0, false), player_harmless: false, turn_rates: HashMap::new(), stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), flee_distance: HashMap::new(), since_shot: HashMap::new(), magazines: HashMap::new(), magazine_defs: HashMap::new(), reload_tuning: None, weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
+        Combat { health: PLAYER_HEALTH, max_health: PLAYER_HEALTH, dead_for: None, target: None, hit_flash: 0.0, bitten: Vec::new(), kills: 0, engaged: 0, sneaking: false, danger: 0, detect: HashMap::new(), detect_live: false, cones: HashMap::new(), aimed_cones: HashMap::new(), chases: HashMap::new(), lost: HashMap::new(), paths: (0, 0), arms: Arms::default(), natural_attacks: HashMap::new(), creature_catalogue: Catalogue::default(), stances: Default::default(), fixed: Default::default(), creature_swings: HashMap::new(), peaceful: Default::default(), fleeing: HashMap::new(), flee_from: HashMap::new(), fetch: HashMap::new(), rivals: HashMap::new(), player_fights: Default::default(), tactics: HashMap::new(), strikers: HashMap::new(), npc_blocking: Default::default(), rules_decide: false, tilted: HashMap::new(), healing: Default::default(), using_weapon: Default::default(), flinches: HashMap::new(), player_attacking: false, player_blocking: false, searching: Default::default(), given_up: HashMap::new(), drawing: Default::default(), target_look: (usize::MAX, 0.0, false), player_harmless: false, turn_rates: HashMap::new(), stepping: HashMap::new(), aim: HashMap::new(), burst: HashMap::new(), delay_mult: HashMap::new(), flee_distance: HashMap::new(), since_shot: HashMap::new(), spinning: HashMap::new(), magazines: HashMap::new(), magazine_defs: HashMap::new(), reload_tuning: None, weapon_attacks: HashMap::new(), parts: HashMap::new(), queued_parts: Vec::new(), pellets: Vec::new(), shot_range: None, near: Vec::new(), bodies: Vec::new(), near_age: 0.0, near_key: None, rng: 0x2545_f491 }
     }
 
     /// A recycled render slot has no relationship to its last occupant.
@@ -998,6 +1000,7 @@ impl Combat {
         self.aim.remove(&i);
         self.burst.remove(&i);
         self.since_shot.remove(&i);
+        self.spinning.remove(&i);
         self.magazines.remove(&i);
         self.bitten.retain(|&(actor, _)| actor != i);
         self.queued_parts.retain(|(_, hit)| hit.actor != i);
@@ -1873,7 +1876,11 @@ impl Combat {
                 let over = match clips {
                     // An automatic's loop runs on through its burst; one shot's clip plays out.
                     (Some(a), _) if own_clips && g.automatic && since < ATTACK_SHOWN => Some((a.clone(), s.anim_t % g.attack_length.unwrap_or(1.0))),
-                    (Some(a), _) if since < g.attack_length.unwrap_or(ATTACK_SHOWN) => Some((a.clone(), since)),
+                    // One that spins goes round between its keys through the shots, then runs down;
+                    // it starts at the first shot, a person not spinning it up first [as
+                    // NVForever attack_anims.rs, `LOOP_HOLD`].
+                    (Some(a), _) if !own_clips && g.spin.is_some_and(|k| spin_on(&mut self.spinning, i, k, g.attack_length, since, dt)) => Some((a.clone(), self.spinning[&i])),
+                    (Some(a), _) if (own_clips || g.spin.is_none()) && since < g.attack_length.unwrap_or(ATTACK_SHOWN) => Some((a.clone(), since)),
                     (_, Some(a)) => Some((a.clone(), s.anim_t)),
                     _ => None,
                 };
@@ -2003,6 +2010,9 @@ impl Combat {
                     self.rng ^= self.rng << 5;
                     let unit = (self.rng % 10_000) as f32 / 10_000.0;
                     let mult = self.delay_mult.get(&form_id).copied().unwrap_or((1.0, 1.0));
+                    // What this frame ran past the shot counts toward a burst's next one, as the
+                    // player's (`Gun::update`) [UpdateAutoFire @fnv 0x00929df0].
+                    let past = (-*t).clamp(0.0, dt.min(g.delay));
                     *t = if !g.paced {
                         g.delay * FIRE_SLOWER + AIM_TIME
                     } else if g.automatic {
@@ -2013,7 +2023,7 @@ impl Combat {
                             *fired = 0;
                             g.delay + fnv_combat::burst::pause(mult, unit)
                         } else {
-                            g.delay
+                            g.delay - past
                         }
                     } else {
                         // The weapon's cycle, then its Semi-Automatic Fire Delay [NVForever
@@ -2262,6 +2272,21 @@ impl Combat {
         self.weapon_attacks.clear();
         self.creature_swings.clear();
     }
+}
+
+/// Actor `i`'s spinning weapon's clip a frame on, `since` seconds after its last shot; false once
+/// it has run down.
+fn spin_on(at: &mut HashMap<usize, f32>, i: usize, (fire, again): (f32, f32), length: Option<f32>, since: f32, dt: f32) -> bool {
+    /// Shots no farther apart keep it turning [NVForever attack_anims.rs `LOOP_HOLD`, design].
+    const HOLD: f32 = 0.4;
+    let Some(t) = at.get(&i).map(|t| t + dt).or_else(|| (since < HOLD).then_some(fire)) else { return false };
+    let t = if since < HOLD && t >= again { fire + (t - fire) % (again - fire) } else { t };
+    if t >= length.unwrap_or(again + 0.8) {
+        at.remove(&i);
+        return false;
+    }
+    at.insert(i, t);
+    true
 }
 
 /// A fresh shot changes the action sound used to decide who detected

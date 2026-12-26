@@ -120,7 +120,11 @@ void main() {
 #else
     highp float lift = u_lies.w;
 #endif
-    rp.xyz -= n * (sign(dot(n, rp.xyz)) * 0.75 * lift);
+    // From afar the floor and what is on it are each drawn off by up to a pixel or so
+    // (`cooked::LOD_PIXELS`), 2 units at 854: stains sank into the floor and came up as one
+    // walked (user's playtest, 2026-12-26). As much more, never past the farthest level's.
+    highp float far = min(length(rp.xyz) * 0.0025, 8.0);
+    rp.xyz -= n * (sign(dot(n, rp.xyz)) * max(0.75, far) * lift);
 #endif
     highp vec4 wp = rp + vec4(u_origin, 0.0);
     // Distant terrain under the loaded cells sinks out of sight (u_sink is 0 for the rest).
@@ -1184,6 +1188,7 @@ mod depth_precision_tests {
     fn what_lies_on_a_floor_covers_it_near_and_far() {
         let proj = Mat4::perspective_rh_gl(65f32.to_radians(), 960.0 / 544.0, 10.0, 302_000.0);
         let eye = Vec3::new(0.0, 0.0, 60.0);
+        let up = |p: Vec3| (p.length() * 0.0025).clamp(0.75, 8.0);
         for away in [100.0f32, 400.0, 1_000.0, 3_000.0, 5_000.0] {
             let look = (Vec3::new(away, 0.0, 0.0) - eye).normalize();
             let vp = super::about_origin(&(proj * Mat4::look_to_rh(eye, look, Vec3::Z)), eye);
@@ -1193,7 +1198,7 @@ mod depth_precision_tests {
                 let lies = |gap: f32, lifted: bool| {
                     let mut p = floor + Vec3::Z * gap;
                     if lifted {
-                        p -= Vec3::Z * (Vec3::Z.dot(p).signum() * 0.75);
+                        p -= Vec3::Z * (Vec3::Z.dot(p).signum() * up(p));
                     }
                     let mut c = vp * p.extend(1.0);
                     if lifted {
@@ -1202,6 +1207,11 @@ mod depth_precision_tests {
                     ((c.z / c.w * 0.5 + 0.5) as f64 * ((1u32 << 24) - 1) as f64).round() as u32
                 };
                 assert!(lies(-0.5, false) >= under, "without the lift the floor wins");
+                // The floor and the stain each at a level a pixel off (544 lines, 65 degrees).
+                let pixel = away * (65f32.to_radians() * 0.5).tan() * 2.0 / 544.0;
+                if away >= 854.0 {
+                    assert!(lies(-pixel, true) < under, "a pixel under it at {away}, {across}");
+                }
                 for gap in [-0.5, 0.0, 0.05, 0.3] {
                     assert!(lies(gap, true) < under, "{gap} at {away}, {across}");
                 }
@@ -1209,7 +1219,7 @@ mod depth_precision_tests {
                 // and a stain two steps over it the road, also where the cook's rounding is against it.
                 let at = |gap: f32, lift: f32| {
                     let mut p = floor + Vec3::Z * gap;
-                    p -= Vec3::Z * (Vec3::Z.dot(p).signum() * 0.75 * lift);
+                    p -= Vec3::Z * (Vec3::Z.dot(p).signum() * up(p) * lift);
                     let c = vp * p.extend(1.0);
                     (((c.z - (0.001 + 0.0000015 * c.w) * lift) / c.w * 0.5 + 0.5) as f64 * ((1u32 << 24) - 1) as f64).round() as u32
                 };

@@ -195,8 +195,32 @@ pub fn npc_in_reach_among(actors: &ActorSet, candidates: impl IntoIterator<Item 
 
 /// Splits `text` into lines no wider than `width` in `font` at `scale`.
 /// At the spaces, and between Chinese characters (their text has none).
+///
+/// The last texts split are kept: a menu asks for the same ones every frame, and a terminal's
+/// page took 28 ms of each (22 fps for 35 s, user's session 2026-12-26, 1006 s).
 pub fn wrap(ui: &Ui, font: u32, scale: f32, width: f32, text: &str) -> Vec<String> {
-    nvv_cooked::text::wrap(text, width, |s| ui.measure(font, scale, s))
+    /// Texts kept: a menu's rows and its long one.
+    const KEPT: usize = 48;
+    type Key = (*const Ui, u32, u32, u32, String);
+    thread_local!(static LAST: std::cell::RefCell<std::collections::VecDeque<(Key, Vec<String>)>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) });
+    let short = (ui as *const Ui, font, scale.to_bits(), width.to_bits());
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        let same = |k: &Key| (k.0, k.1, k.2, k.3) == short && k.4 == text;
+        if let Some(at) = last.iter().position(|(k, _)| same(k)) {
+            // Asked for last, let go of last.
+            let hit = last.remove(at).unwrap_or_else(|| ((short.0, font, short.2, short.3, String::new()), Vec::new()));
+            let lines = hit.1.clone();
+            last.push_back(hit);
+            return lines;
+        }
+        let lines = nvv_cooked::text::wrap(text, width, |s| ui.measure(font, scale, s));
+        if last.len() >= KEPT {
+            last.pop_front();
+        }
+        last.push_back(((short.0, font, short.2, short.3, text.to_string()), lines.clone()));
+        lines
+    })
 }
 
 /// What a conversation box shows: a line, or the choices (text, chosen before) with the

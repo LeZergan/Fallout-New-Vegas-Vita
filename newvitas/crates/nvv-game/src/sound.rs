@@ -9,6 +9,7 @@
 
 use glam::Vec3;
 use nvv_audio::{Mixer, Shared, Sound, Volume};
+use crate::levels::{Levels, EFFECTS, FOOT};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -177,9 +178,25 @@ pub struct GameSound {
     done: (Sender<Decoded>, Mutex<Receiver<Decoded>>),
     generation: u32,
     rng: u32,
+    /// How loud each sound is by its record (`crate::levels`).
+    pub levels: Arc<Levels>,
+    /// The weapons being fired that sound on ([`Self::hold_loop`]), by who holds them.
+    held: HashMap<u64, HeldLoop>,
 }
 
-/// Volumes of the kinds of sound [hypothesis: to taste until the game's settings are in].
+/// A weapon's looping sound while it is fired.
+struct HeldLoop {
+    weapon: u32,
+    /// The mixer's id, once its file is decoded.
+    id: Option<u32>,
+    gain: f32,
+    pan: f32,
+    /// Seconds it goes on unless held again.
+    left: f32,
+}
+
+/// Volumes of the kinds of sound for a cook without `sound/levels.txt`, and for the few files
+/// that are no SOUN's.
 pub const GUN_GAIN: f32 = 0.45;
 pub const CREATURE_GAIN: f32 = 0.9;
 pub const VOICE_GAIN: f32 = 1.0;
@@ -263,7 +280,7 @@ impl GameSound {
                 scripted.insert(id, Kind { min, max, files: l.str(3).split(',').map(|s| format!("sound/{s}")).collect() });
             }
         }
-        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, quiet: None, note: None, creatures, footsteps, feet, creature_feet, scripted, items, item_generic, doors, blasts, voice: Mutex::new(VoiceState::None), done: { let (tx, rx) = channel(); (tx, Mutex::new(rx)) }, generation: 0, rng: 0x1234_5678 }
+        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, quiet: None, note: None, creatures, footsteps, feet, creature_feet, scripted, items, item_generic, doors, blasts, voice: Mutex::new(VoiceState::None), done: { let (tx, rx) = channel(); (tx, Mutex::new(rx)) }, generation: 0, rng: 0x1234_5678, levels: Levels::of(dir), held: HashMap::new() }
     }
 
     /// Gives reference `new` the creature sounds cooked for `like` (a spawn template: the
@@ -301,6 +318,118 @@ impl GameSound {
     /// The attenuation distances of SOUN `id`, when cooked.
     pub fn sound_range(&self, id: u32) -> Option<(f32, f32)> {
         self.scripted.get(&id).map(|k| (k.min, k.max))
+    }
+
+    /// The gain and pan of SOUN `id` at `at` for a listener at `ear`; `old` its gain at its
+    /// nearest in a cook that does not know it.
+    pub fn heard(&self, id: u32, old: f32, at: Vec3, ear: Vec3, forward: Vec3) -> (f32, f32) {
+        let (min, max) = self.sound_range(id).unwrap_or((100.0, 2000.0));
+        match self.levels.sound(id) {
+            Some(l) => {
+                let (g, pan) = nvv_audio::spatial_on(ear, forward, at, min, max.max(min + 1.0), &l.curve);
+                (g * l.at(EFFECTS), pan)
+            }
+            None => {
+                let (g, pan) = nvv_audio::spatial(ear, forward, at, min, max.max(min + 1.0));
+                (g * old, pan)
+            }
+        }
+    }
+
+    /// SOUN `id`'s gain where it is not placed, or at its nearest.
+    pub fn loudness(&self, id: u32, old: f32) -> f32 {
+        self.levels.sound(id).map_or(old, |l| l.at(EFFECTS))
+    }
+
+    /// The gain of a file's sound at its nearest, and its curve when it has one of its own.
+    fn loud(&self, files: &[String], old: f32, volume: Volume) -> (f32, Option<[f32; 5]>) {
+        let base = if volume == Volume::Footsteps { FOOT } else { EFFECTS };
+        files.first().and_then(|f| self.levels.file(f)).map_or((old, None), |l| (l.at(base), Some(l.curve)))
+    }
+
+    /// Holder `who`'s weapon goes on sounding for `seconds` (NAM7, TESObjectWEAP::pAttackLoop,
+    /// include/TESObjectWEAP.h +0x228): its loop starts, or goes on from where it is; let go,
+    /// it plays its end ([`nvv_audio::Mixer::finish`]). False: it has no such sound.
+    pub fn hold_loop(&mut self, who: u64, weapon: u32, at: Option<Vec3>, ear: Vec3, forward: Vec3, seconds: f32) -> bool {
+        let levels = self.levels.clone();
+        let Some(s) = levels.weapon(weapon, "loop") else { return false };
+        let (g, pan) = at.map_or((1.0, 0.0), |p| nvv_audio::spatial_on(ear, forward, p, s.min, s.max, &s.loud.curve));
+        let gain = g * s.loud.at(EFFECTS);
+        if self.held.get(&who).is_some_and(|h| h.weapon != weapon) {
+            self.let_go(who);
+        }
+        let known = self.held.get(&who).and_then(|h| h.id);
+        // Out of hearing: nothing starts.
+        if known.is_none() && gain <= 0.001 {
+            return true;
+        }
+        let id = known.or_else(|| s.files.first().and_then(|f| self.decoded(f)).map(|snd| self.mixer().play_on(snd, gain, pan, true, Volume::Effects)));
+        if let Some(id) = id {
+            self.mixer().set(id, gain, pan);
+        }
+        self.held.insert(who, HeldLoop { weapon, id, gain, pan, left: seconds });
+        true
+    }
+
+    fn let_go(&mut self, who: u64) {
+        if let Some(id) = self.held.remove(&who).and_then(|h| h.id) {
+            self.mixer().finish(id);
+        }
+    }
+
+    /// Lets go of the weapons no longer fired; once a frame, menus too.
+    pub fn loops_frame(&mut self, dt: f32) {
+        for h in self.held.values_mut() {
+            h.left -= dt;
+        }
+        let over: Vec<u64> = self.held.iter().filter(|(_, h)| h.left <= 0.0).map(|(k, _)| *k).collect();
+        for who in over {
+            self.let_go(who);
+        }
+        // Its file was still being decoded when it was held.
+        let late: Vec<(u64, u32, f32, f32)> = self.held.iter().filter(|(_, h)| h.id.is_none()).map(|(k, h)| (*k, h.weapon, h.gain, h.pan)).collect();
+        for (who, weapon, gain, pan) in late {
+            let Some(f) = self.levels.weapon(weapon, "loop").and_then(|s| s.files.first().cloned()) else { continue };
+            if let Some(snd) = self.decoded(&f) {
+                let id = self.mixer().play_on(snd, gain, pan, true, Volume::Effects);
+                if let Some(h) = self.held.get_mut(&who) {
+                    h.id = Some(id);
+                }
+            }
+        }
+    }
+
+    /// Somebody else's shot with `weapon` at `at`: as others hear it (SNAM), else `files` between
+    /// `min` and `max`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gun_at(&mut self, weapon: u32, (files, min, max): (&[String], f32, f32), at: Vec3, ear: Vec3, forward: Vec3) {
+        let levels = self.levels.clone();
+        match levels.weapon(weapon, "fire3d").or_else(|| levels.weapon(weapon, "fire")) {
+            Some(s) => {
+                let (g, pan) = nvv_audio::spatial_on(ear, forward, at, s.min, s.max, &s.loud.curve);
+                self.one_of(&s.files, g * s.loud.at(EFFECTS), pan, Volume::Effects);
+            }
+            // It sounds by its loop alone.
+            None if levels.weapon(weapon, "loop").is_some() => {}
+            None => self.effect_at(files, at, min, max, ear, forward, 1.0),
+        }
+    }
+
+    fn one_of(&mut self, files: &[String], gain: f32, pan: f32, volume: Volume) {
+        if gain > 0.001 && !files.is_empty() {
+            let pick = files[self.random(files.len())].clone();
+            self.play(&pick, gain, pan, volume);
+        }
+    }
+
+    /// `rel` decoded; else asked for.
+    fn decoded(&mut self, rel: &str) -> Option<Arc<Sound>> {
+        self.frame();
+        let known = self.cache.lock().unwrap_or_else(|p| p.into_inner()).get(rel);
+        if known.is_none() {
+            self.preload_async(&[rel.to_string()]);
+        }
+        known.flatten()
     }
 
     /// SOUN `id`'s first file looping at `gain`, `pan` (`crate::ambient`): its mixer id, or
@@ -352,10 +481,15 @@ impl GameSound {
     pub fn scripted(&mut self, id: u32, at: Option<Vec3>, ear: Vec3, forward: Vec3) -> bool {
         let Some(k) = self.scripted.get(&id) else { return false };
         let (min, max, files) = (k.min, k.max, k.files.clone());
-        match at {
-            Some(p) => self.effect_at(&files, p, min, max.max(min + 1.0), ear, forward, CREATURE_GAIN),
-            None => self.effect(&files, CREATURE_GAIN),
-        }
+        let l = self.levels.sound(id);
+        let (g, pan) = match at.filter(|_| !l.is_some_and(|l| l.everywhere)) {
+            Some(p) => match l {
+                Some(l) => nvv_audio::spatial_on(ear, forward, p, min, max.max(min + 1.0), &l.curve),
+                None => nvv_audio::spatial(ear, forward, p, min, max.max(min + 1.0)),
+            },
+            None => (1.0, 0.0),
+        };
+        self.one_of(&files, g * self.loudness(id, CREATURE_GAIN), pan, Volume::Effects);
         true
     }
 
@@ -364,7 +498,7 @@ impl GameSound {
     pub fn sting(&mut self, id: u32, gain: f32) -> bool {
         let Some(k) = self.scripted.get(&id) else { return false };
         let files = k.files.clone();
-        self.effect_on(&files, gain, Volume::Music);
+        self.one_of(&files, gain, 0.0, Volume::Music);
         true
     }
 
@@ -627,8 +761,8 @@ impl GameSound {
         if files.is_empty() {
             return;
         }
-        let pick = files[self.random(files.len())].clone();
-        self.play(&pick, gain, 0.0, volume);
+        let gain = self.loud(files, gain, volume).0;
+        self.one_of(files, gain, 0.0, volume);
     }
 
     /// One of `files` at `at`, heard from `ear` facing `forward`, attenuated between `min`
@@ -643,12 +777,12 @@ impl GameSound {
         if files.is_empty() {
             return;
         }
-        let (g, pan) = nvv_audio::spatial(ear, forward, at, min, max);
-        if g <= 0.001 {
-            return;
-        }
-        let pick = files[self.random(files.len())].clone();
-        self.play(&pick, g * gain, pan, volume);
+        let (gain, curve) = self.loud(files, gain, volume);
+        let (g, pan) = match curve {
+            Some(c) => nvv_audio::spatial_on(ear, forward, at, min, max, &c),
+            None => nvv_audio::spatial(ear, forward, at, min, max),
+        };
+        self.one_of(files, g * gain, pan, volume);
     }
 
     /// The sounds scripts play, weapon sounds, etc.
@@ -676,11 +810,17 @@ impl GameSound {
         match def.sounds.get(&kind) {
             Some(files) => {
                 let files = files.clone();
+                // By the weapon where its record says how loud: several share a file.
+                if let Some(l) = self.levels.weapon(def.id, &kind).map(|s| s.loud) {
+                    self.one_of(&files, l.at(EFFECTS) * if gain_mul < 1.0 { gain_mul } else { 1.0 }, 0.0, Volume::Effects);
+                    return;
+                }
                 let base = if kind == "fire" || kind == "fire_silenced" { GUN_GAIN } else { GUN_GAIN * 1.4 };
                 self.effect(&files, base * gain_mul);
             }
             // A gun's stand-in shot; a thrown weapon without its own throw is silent.
-            None if kind == "fire" && !def.thrown => self.player("gun_fire", 4, GUN_GAIN * gain_mul),
+            // (One that sounds on while fired has its loop: [`Self::hold_loop`].)
+            None if kind == "fire" && !def.thrown && !def.sounds.contains_key("loop") => self.player("gun_fire", 4, GUN_GAIN * gain_mul),
             None => {}
         }
     }
@@ -690,12 +830,7 @@ impl GameSound {
         let Some(k) = self.creatures.get(&form_id).and_then(|c| c.get(kind)) else { return };
         let (min, max, n) = (k.min, k.max, k.files.len());
         let file = k.files[0..n].to_vec();
-        let pick = file[self.random(n)].clone();
-        let (gain, pan) = nvv_audio::spatial(ear, forward, at, min, max);
-        if gain <= 0.001 {
-            return;
-        }
-        self.play(&pick, gain * CREATURE_GAIN, pan, Volume::Effects);
+        self.placed(&file, at, (min, max), ear, forward, CREATURE_GAIN, Volume::Effects);
     }
 
     /// Starts a voice file (relative to the cooked folder), stopping the one before. Decoded by
@@ -789,7 +924,7 @@ mod cache_tests {
     use super::*;
 
     fn snd(bytes: usize) -> Option<Arc<Sound>> {
-        Some(Arc::new(Sound { rate: 22050, channels: 1, data: vec![0; bytes / 2].into() }))
+        Some(Arc::new(Sound { rate: 22050, channels: 1, region: None, data: vec![0; bytes / 2].into() }))
     }
 
     #[test]

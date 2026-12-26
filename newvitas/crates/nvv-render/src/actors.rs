@@ -1309,6 +1309,12 @@ impl ActorSet {
         Some((p.skeleton.clone(), w.iter().map(|b| world_m * Mat4::from(*b)).collect()))
     }
 
+    /// The bones of skeleton `name`, if it is in, as it stands of itself (its own space).
+    pub fn bind_world(&self, name: &str) -> Option<Vec<Mat4>> {
+        let sk = self.skeletons.get(name)?.as_ref()?;
+        Some(sk.inv_bind_world.iter().map(|m| Mat4::from(m.inverse())).collect())
+    }
+
     /// Actor `i`'s weapon hangs from `bone` at `place` and `turn` (w, x, y, z).
     pub fn put_away(&mut self, i: usize, bone: &str, place: [f32; 3], turn: [f32; 4]) {
         let Some(sk) = self.placed.get(i).map(|p| p.skeleton.clone()).and_then(|s| self.skeleton(&s)) else { return };

@@ -324,6 +324,14 @@ impl WeaponDef {
             Some(text) => {
                 let mut w = WeaponDef::parse(&text);
                 w.id = id;
+                // What its own file does not say: the sound it goes on with while fired, and a
+                // blow's (the power fists' only one).
+                let levels = crate::levels::Levels::of(dir);
+                for kind in ["loop", "fire"] {
+                    if let Some(s) = levels.weapon(id, kind).filter(|_| !w.sounds.contains_key(kind)) {
+                        w.sounds.insert(kind.to_string(), s.files.clone());
+                    }
+                }
                 Some(w)
             }
             None if id == FISTS_ID => {
@@ -406,6 +414,9 @@ pub struct Gun {
     pub equip_rate: f32,
     /// Rotary spin-up seconds before first shot on spin weapons (`Minigun`, `Gatling Laser`).
     pub spin_up: f32,
+    /// Between which times its attack clip goes round while it is fired: from its `Fire` key
+    /// to its `Loop` key (`crate::levels`).
+    pub spin_loop: Option<(f32, f32)>,
     /// Jam duration added on low condition reloads (`WEAP DNAM jam_time`).
     pub jam_time: f32,
     /// Normalized weapon condition `0.0..=1.0`.
@@ -428,6 +439,8 @@ pub struct Gun {
     /// semi-automatic weapon plays its attack clip.
     pub clip_speed: f32,
     cooldown: f32,
+    /// How far into this frame the next shot of held automatic fire was due, seconds.
+    past_due: f32,
     /// Active reload phase, if any.
     reloading: Option<ReloadState>,
     /// 1 right after a shot, easing to 0.
@@ -448,6 +461,8 @@ pub struct Gun {
     spin_left: f32,
     /// True once spun up on the current hold.
     spun: bool,
+    /// The attack clip's time from the pull on, for one that spins ([`Self::spin_loop`]).
+    spin_at: Option<f32>,
     /// Seconds accumulated toward the next regenerated round.
     regen_bank: f32,
     /// Shots fired counter (used for `free_fourth_shot`).
@@ -512,6 +527,7 @@ impl Gun {
             equip_rate: 1.0,
             attack_rate: 1.0,
             spin_up: 0.0,
+            spin_loop: None,
             jam_time: 0.0,
             condition: 1.0,
             broken: false,
@@ -522,6 +538,7 @@ impl Gun {
             attack_chain: None,
             clip_speed: 1.0,
             cooldown: 0.0,
+            past_due: 0.0,
             reloading: None,
             recoil: 0.0,
             draw: Draw::Away,
@@ -533,6 +550,7 @@ impl Gun {
             semi_queued: None,
             spin_left: 0.0,
             spun: false,
+            spin_at: None,
             regen_bank: 0.0,
             shots: 0,
             last_shot_spent: true,
@@ -552,6 +570,45 @@ impl Gun {
 
     pub fn was_trigger_down(&self) -> bool {
         self.was_trigger_down
+    }
+
+    /// A shot left: the arms show its clip. One that spins turns through all its shots
+    /// ([`Self::step_spin`]); in V.A.T.S., nobody pulling, from its `Fire` key.
+    fn shown_shot(&mut self) {
+        self.since_shot = match self.spin_loop {
+            Some((fire, _)) if self.spin_up > 0.0 => {
+                self.spin_at = self.spin_at.or(Some(fire));
+                None
+            }
+            _ => Some(0.0),
+        };
+    }
+
+    /// Whether the trigger is held on an automatic weapon that can fire: spinning up, or firing.
+    pub fn firing(&self) -> bool {
+        self.automatic && self.was_trigger_down && self.draw == Draw::Out && self.reloading.is_none() && !self.broken && self.has_round()
+    }
+
+    /// The attack clip of a weapon that spins: from its start at the pull, round between the
+    /// two keys while the trigger is held, and on to its end once let go [as NVForever
+    /// player_body.rs `attack_loop`]. Started anew at every shot, it threw the arms back
+    /// twenty times a second and never turned the barrels up (user's playtest 2026-12-26).
+    fn step_spin(&mut self, fresh: bool, dt: f32) {
+        let Some((fire, again)) = self.spin_loop.filter(|_| self.spin_up > 0.0) else {
+            self.spin_at = None;
+            return;
+        };
+        if self.reloading.is_some() || self.draw != Draw::Out {
+            self.spin_at = None;
+        } else if self.firing() {
+            // (A pull while it runs down starts it again, as the first shot waits again.)
+            let t = if fresh { 0.0 } else { self.spin_at.map_or(0.0, |t| t + dt) };
+            self.spin_at = Some(if t >= again { fire + (t - fire) % (again - fire) } else { t });
+        } else if let Some(t) = self.spin_at {
+            // Let go before it was up: down from as fast as it turned.
+            let t = if t < fire { again + (fire - t) } else { t };
+            self.spin_at = Some(t + dt).filter(|t| self.attack_clip.is_none_or(|len| *t < len));
+        }
     }
 
     fn next_roll(&mut self) -> f32 {
@@ -729,9 +786,10 @@ impl Gun {
         self.shots = self.shots.wrapping_add(1);
         self.mag = self.mag.saturating_sub(need);
         self.last_shot_spent = need > 0;
-        self.cooldown = self.shot_delay();
+        // At most a shot a frame: what is left beyond one is due with the next.
+        self.cooldown = (self.shot_delay() - std::mem::take(&mut self.past_due)).max(0.0);
         self.recoil = 1.0;
-        self.since_shot = Some(0.0);
+        self.shown_shot();
         ev.push(GunEvent::Shot);
         true
     }
@@ -747,6 +805,10 @@ impl Gun {
             self.spun = false;
             self.spin_left = self.spin_up;
         }
+        // The time a frame ran past a shot of held automatic fire counts toward the next one
+        // (fallout/ai/middlehighprocess.cpp UpdateAutoFire @fnv 0x00929df0 adds the interval to
+        // what is left). Lost, a minigun's 20 a second were 15 at 30 frames.
+        self.past_due = if self.automatic && trigger_down && !fresh && self.cooldown > 0.0 { (dt - self.cooldown).max(0.0) } else { 0.0 };
         self.cooldown = (self.cooldown - dt).max(0.0);
         self.recoil = (self.recoil - dt * 7.0).max(0.0);
         self.semi_queued = self.semi_queued.map(|q| q - dt).filter(|&q| q > 0.0);
@@ -805,6 +867,8 @@ impl Gun {
         let moving = (speed / 400.0).clamp(0.0, 1.0);
         self.sway_amount += (moving - self.sway_amount) * (dt * 6.0).min(1.0);
         self.sway += dt * (4.0 + 6.0 * moving);
+
+        self.step_spin(fresh, dt);
 
         if let Some(mut state) = self.reloading.take() {
             let rel_rate = self.effective_reload_rate();
@@ -961,7 +1025,7 @@ impl Gun {
         self.last_shot_spent = need > 0;
         self.cooldown = self.shot_delay();
         self.recoil = 1.0;
-        self.since_shot = Some(0.0);
+        self.shown_shot();
         true
     }
 
@@ -997,6 +1061,9 @@ impl Gun {
             Draw::Unequipping(t) => return HandsPose::Unequipping(t),
             Draw::Away => return HandsPose::Unequipping(self.clips.unequip),
             Draw::Out => {}
+        }
+        if let Some(t) = self.spin_at {
+            return if t < shot_len { HandsPose::Shot(t) } else { HandsPose::Held };
         }
         match self.since_shot {
             Some(t) => {
@@ -1168,6 +1235,59 @@ mod tests {
             assert!((t - expected).abs() < 1e-5, "{t} vs {expected}");
         }
         assert_eq!(g.mag, 2);
+    }
+
+    /// The minigun's clip: `Fire` at 0.967, `Loop` at 1.633, 2.5 long (`2hhattackspin.kf`).
+    #[test]
+    fn a_spinning_gun_turns_up_before_its_first_shot_and_does_not_start_again_at_each() {
+        let mut g = drawn();
+        (g.automatic, g.spin_up, g.spin_loop, g.attack_clip) = (true, 0.967, Some((0.967, 1.633)), Some(2.5));
+        g.def.delay = 0.05;
+        g.def.clip = 240;
+        g.mag = 240;
+        g.spin_left = g.spin_up;
+        let dt = 1.0 / 30.0;
+        let (mut last, mut first, mut shots) = (-dt, None, 0);
+        for f in 0..90 {
+            let ev = g.update(true, false, true, 0.0, dt);
+            shots += ev.iter().filter(|e| **e == GunEvent::Shot).count();
+            if shots > 0 && first.is_none() {
+                first = Some(f as f32 * dt);
+            }
+            let HandsPose::Shot(t) = g.hands(2.5) else { panic!("frame {f}: {:?}", g.hands(2.5)) };
+            // On by a frame, or back by just the loop.
+            assert!((t - last - dt).abs() < 0.04 || (last - t - 0.666 + dt).abs() < 0.04, "frame {f}: {last} to {t}");
+            assert!(t < 1.634);
+            last = t;
+        }
+        assert!((0.9..1.05).contains(&first.unwrap()), "{first:?}");
+        assert!(shots > 30 && g.firing());
+        // Let go, it runs down to its end and is held again.
+        let mut left = 0;
+        while let HandsPose::Shot(t) = { g.update(false, false, true, 0.0, dt); g.hands(2.5) } {
+            assert!(t > last);
+            (last, left) = (t, left + 1);
+        }
+        assert!((20..60).contains(&left) && !g.firing());
+        // Another pull waits again.
+        assert!(!g.update(true, false, true, 0.0, dt).contains(&GunEvent::Shot));
+        assert_eq!(g.hands(2.5), HandsPose::Shot(0.0));
+    }
+
+    #[test]
+    fn held_automatic_fire_keeps_its_rate_at_any_frame_rate() {
+        for (frames, delay) in [(30.0, 0.05), (30.0, 0.0909), (60.0, 0.05), (24.0, 0.0667)] {
+            let mut g = drawn();
+            g.automatic = true;
+            g.def.delay = delay;
+            (g.def.clip, g.mag) = (1000, 1000);
+            let shots: usize = (0..(10.0 * frames) as u32).map(|_| g.update(true, false, true, 0.0, 1.0 / frames).iter().filter(|e| **e == GunEvent::Shot).count()).sum();
+            assert!((shots as f32 - 10.0 / delay).abs() < 3.0, "{frames} frames a second: {shots} shots of {}", 10.0 / delay);
+            // Taps are not faster for it: each pull waits its whole delay.
+            g.update(false, false, true, 0.0, delay);
+            assert_eq!(g.update(true, false, true, 0.0, 0.001), [GunEvent::Shot]);
+            assert!(g.update(true, false, true, 0.0, delay * 0.9).is_empty());
+        }
     }
 
     #[test]

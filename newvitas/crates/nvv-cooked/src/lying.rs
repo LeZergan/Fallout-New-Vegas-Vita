@@ -132,7 +132,8 @@ pub fn find(c: &CookedCell) -> Vec<(u16, u8)> {
         .iter()
         .filter(|p| {
             let (a, b) = (&c.batches[p.a], &c.batches[p.b]);
-            // Two of the ground's, or two that leave no depth, do not fight.
+            // Two of the ground's, or two that leave no depth, do not fight. One texture on
+            // itself is parted below.
             a.texture != b.texture && !(ground(a) && ground(b)) && !(rank(a.alpha) == 2 && rank(b.alpha) == 2)
         })
         .map(|p| {
@@ -150,9 +151,25 @@ pub fn find(c: &CookedCell) -> Vec<(u16, u8)> {
             if a_over { (p.a, p.b) } else { (p.b, p.a) }
         })
         .collect();
+    // Pieces of one texture that share a plane, a street's slabs laid over each other: their
+    // light and their places in the texture differ, and they flashed over one another. Either
+    // may be on top, always the same one.
+    let alike: Vec<(usize, usize)> = pairs
+        .iter()
+        .filter(|p| {
+            let (a, b) = (&c.batches[p.a], &c.batches[p.b]);
+            a.texture == b.texture && !(ground(a) && ground(b)) && !(rank(a.alpha) == 2 && rank(b.alpha) == 2)
+        })
+        .map(|p| (p.a.min(p.b), p.a.max(p.b)))
+        .collect();
     let own: Vec<u8> = c.batches.iter().map(|b| u8::from(rank(b.alpha) > 0)).collect();
     let mut steps = own.clone();
     for _ in 0..MOST {
+        for &(a, b) in &alike {
+            if steps[a] == steps[b] {
+                steps[b] = (steps[b] + 1).min(MOST);
+            }
+        }
         for &(a, b) in &over {
             steps[a] = steps[a].max((steps[b] + 1).min(MOST));
         }
@@ -279,6 +296,8 @@ mod tests {
         assert_eq!(find(&cell(&[(1, 100.0, 10.1, Small), (0, 512.0, 10.0, Large)])), [(0, 1)]);
         // Half a unit over it the depth keeps them apart; a table is no rug.
         assert!(find(&cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.5, Small)])).is_empty());
+        // Two slabs of one texture, one over the other's edge.
+        assert_eq!(find(&cell(&[(0, 512.0, 10.0, Large), (0, 100.0, 10.0, Large)])), [(1, 1)]);
         // A mat on the rug, and a road wider than the ground it is on.
         assert_eq!(find(&cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.0, Small), (2, 40.0, 10.0, Small)])), [(1, 1), (2, 2)]);
         assert_eq!(find(&cell(&[(0, 100.0, 10.0, TerrainBase), (1, 512.0, 10.0, Large)])), [(1, 1)]);

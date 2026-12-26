@@ -42,6 +42,35 @@ pub fn take_report() -> Option<String> {
     })
 }
 
+/// What is played, both sides as one, kept for a script (`hear`): the samples, and how many.
+static HEARD: Mutex<Option<(Vec<i16>, usize)>> = Mutex::new(None);
+static HEARING: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the next `seconds` of what is played.
+pub fn hear(seconds: f32) {
+    let n = (seconds.clamp(0.1, 20.0) * nvv_audio::RATE as f32) as usize;
+    *HEARD.lock().unwrap_or_else(|p| p.into_inner()) = Some((Vec::with_capacity(n + GRAIN), n));
+    HEARING.store(true, Ordering::Release);
+}
+
+/// What was kept, once it is whole.
+pub fn heard() -> Option<Vec<i16>> {
+    if HEARING.load(Ordering::Acquire) {
+        return None;
+    }
+    HEARD.lock().unwrap_or_else(|p| p.into_inner()).take().map(|h| h.0)
+}
+
+fn keep(buf: &[i16]) {
+    if let Some((had, want)) = HEARD.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        had.extend(buf.chunks_exact(2).map(|s| ((i32::from(s[0]) + i32::from(s[1])) / 2) as i16));
+        if had.len() < *want {
+            return;
+        }
+    }
+    HEARING.store(false, Ordering::Release);
+}
+
 /// Frames a buffer: 512 at 48 kHz is 10.7 ms [documented: VitaSDK, the port's length is a
 /// multiple of 64].
 const GRAIN: usize = 512;
@@ -133,6 +162,9 @@ pub fn start(mixer: nvv_audio::Shared) {
             }
             // The lock is free here: a frame that begins or moves a sound does not wait.
             desk.mix(buf);
+            if HEARING.load(Ordering::Relaxed) {
+                keep(buf);
+            }
             {
                 let mut m = mixer.lock().unwrap_or_else(|p| p.into_inner());
                 desk.end(&mut m);

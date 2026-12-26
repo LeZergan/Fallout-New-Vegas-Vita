@@ -21,7 +21,7 @@ const ROOM_LEAST: u64 = 2 << 30;
 
 /// For mods without a plugin: what in the game's files each step reads. A step that is not here reads records
 /// alone, which such mods leave as they are.
-pub const READS: [(&str, &[&str]); 34] = [
+pub const READS: [(&str, &[&str]); 35] = [
     ("pictures", &["textures\\"]),
     ("world", &["meshes\\", "textures\\", "trees\\", "lodsettings\\", "sound\\fx\\"]),
     ("objects", &["meshes\\", "sound\\"]),
@@ -48,6 +48,7 @@ pub const READS: [(&str, &[&str]); 34] = [
     ("idles", &["meshes\\"]),
     ("creatureattacks", &["meshes\\"]),
     ("soun", &["sound\\"]),
+    ("levels", &["sound\\"]),
     ("ambient", &["sound\\"]),
     ("air", &["textures\\interface\\"]),
     ("imads", &["textures\\"]),

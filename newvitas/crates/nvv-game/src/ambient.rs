@@ -31,9 +31,11 @@ pub const MOST_RANDOM: usize = 6;
 pub const MOST_LIVING: usize = 6;
 /// Seconds a background loop takes to give way [design, NVForever `BED_FADE`].
 pub const BED_FADE: f32 = 2.0;
-/// The background loop's loudness [hypothesis: to taste].
+/// Not heard at its nearest: 44 dB down.
+const SILENT: f32 = 0.0063;
+/// The background loop's loudness in a cook without `sound/levels.txt` ([`crate::levels`]).
 pub const BED_GAIN: f32 = 0.5;
-/// The markers' loudness at their inner radius [hypothesis: to taste].
+/// The markers' at their inner radius, the same.
 pub const MARKER_GAIN: f32 = 0.8;
 /// Exterior cell size, game units.
 const CELL: f32 = 4096.0;
@@ -123,6 +125,8 @@ pub struct Ambient {
     random: HashMap<usize, u32>,
     /// The background loop: (SOUN, mixer id, gain now).
     bed: Option<(u32, u32, f32)>,
+    /// How loud the background loop is, faded in.
+    bed_loud: f32,
     fading: Vec<(u32, f32)>,
     look_in: f32,
     rng: u32,
@@ -298,13 +302,12 @@ impl Ambient {
         self.living.retain(|(r, k), (id, at, unwanted)| {
             // A step's pause does not cut the movement's loop.
             *unwanted += dt;
-            let range = creatures.get(r).and_then(|l| l[*k]).and_then(|s| snd.sound_range(s));
-            let (Some((min, max)), true) = (range, *unwanted < 0.35) else {
+            let (Some(s), true) = (creatures.get(r).and_then(|l| l[*k]).filter(|s| snd.sound_range(*s).is_some()), *unwanted < 0.35) else {
                 snd.stop_handle(*id);
                 return false;
             };
-            let (g, pan) = nvv_audio::spatial(ear, forward, *at, min, max.max(min + 1.0));
-            snd.set_handle(*id, g * MARKER_GAIN, pan);
+            let (g, pan) = snd.heard(s, MARKER_GAIN, *at, ear, forward);
+            snd.set_handle(*id, g, pan);
             true
         });
     }
@@ -362,10 +365,9 @@ impl Ambient {
             }
         }
         if let Some((s, id, at)) = self.water {
-            let (min, max) = snd.sound_range(s).unwrap_or((100.0, 2000.0));
-            let (g, pan) = nvv_audio::spatial(ear, forward, at, min, max.max(min + 1.0));
+            let (g, pan) = snd.heard(s, MARKER_GAIN, at, ear, forward);
             let two_d = self.data.get(&s).is_some_and(|d| d.flags & TWO_D != 0);
-            snd.set_handle(id, g * MARKER_GAIN, if two_d { 0.0 } else { pan });
+            snd.set_handle(id, g, if two_d { 0.0 } else { pan });
         }
     }
 
@@ -416,20 +418,22 @@ impl Ambient {
         let want = self.bed_at(place, ear, hour);
         if self.bed.map(|b| b.0) != want {
             if let Some((_, id, g)) = self.bed.take() {
-                self.fading.push((id, g));
+                self.fading.push((id, g * self.bed_loud));
             }
             if let Some(s) = want {
                 if let Some(id) = snd.loop_handle(s, 0.0, 0.0) {
                     self.bed = Some((s, id, 0.0));
+                    self.bed_loud = snd.loudness(s, BED_GAIN);
                 }
             }
         }
         if let Some((_, id, g)) = self.bed.as_mut() {
-            *g = (*g + dt / BED_FADE * BED_GAIN).min(BED_GAIN);
-            snd.set_handle(*id, *g, 0.0);
+            *g = (*g + dt / BED_FADE).min(1.0);
+            snd.set_handle(*id, *g * self.bed_loud, 0.0);
         }
+        let step = dt / BED_FADE * self.bed_loud.max(0.05);
         self.fading.retain_mut(|(id, g)| {
-            *g -= dt / BED_FADE * BED_GAIN;
+            *g -= step;
             if *g <= 0.0 {
                 snd.stop_handle(*id);
                 false
@@ -441,10 +445,9 @@ impl Ambient {
         // The placed loops follow the listener.
         for (&k, &id) in &self.loops {
             let m = &self.markers[k];
-            let (min, max) = snd.sound_range(m.sound).unwrap_or((100.0, 2000.0));
             let two_d = self.data.get(&m.sound).is_some_and(|d| d.flags & TWO_D != 0);
-            let (g, pan) = nvv_audio::spatial(ear, forward, m.pos, min, max.max(min + 1.0));
-            snd.set_handle(id, g * MARKER_GAIN, if two_d { 0.0 } else { pan });
+            let (g, pan) = snd.heard(m.sound, MARKER_GAIN, m.pos, ear, forward);
+            snd.set_handle(id, g, if two_d { 0.0 } else { pan });
         }
         self.random.retain(|_, id| snd.handle_playing(*id));
         self.look_in -= dt;
@@ -476,7 +479,8 @@ impl Ambient {
             let Some(d) = self.data.get(&m.sound) else { continue };
             let (_, max) = snd.sound_range(m.sound).unwrap_or((100.0, 2000.0));
             let dist = m.pos.distance(ear);
-            if dist > max || !d.at_hour(hour) || !enabled(m.reference).unwrap_or(!m.disabled) {
+            // (Many hums are all but silent in the game: they take no voice here.)
+            if dist > max || snd.loudness(m.sound, 1.0) < SILENT || !d.at_hour(hour) || !enabled(m.reference).unwrap_or(!m.disabled) {
                 continue;
             }
             near.push((dist, k));
@@ -506,9 +510,8 @@ impl Ambient {
                 break;
             }
             if self.roll() * 100.0 < d.chance {
-                let (min, max) = snd.sound_range(m.sound).unwrap_or((100.0, 2000.0));
-                let (g, pan) = nvv_audio::spatial(ear, forward, m.pos, min, max.max(min + 1.0));
-                if let Some(id) = snd.once_handle(m.sound, g * MARKER_GAIN, if d.flags & TWO_D != 0 { 0.0 } else { pan }) {
+                let (g, pan) = snd.heard(m.sound, MARKER_GAIN, m.pos, ear, forward);
+                if let Some(id) = snd.once_handle(m.sound, g, if d.flags & TWO_D != 0 { 0.0 } else { pan }) {
                     self.random.insert(k, id);
                 }
             }

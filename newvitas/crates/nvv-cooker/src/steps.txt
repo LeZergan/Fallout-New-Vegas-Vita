@@ -74,6 +74,8 @@ gore[actors]           nvv-actors    {data} {esm} {nif} {out} --gore {plugins}
 bodies[gore+arms]      nvv-actors    {data} {esm} {nif} {out} --bodies {plugins}
 idles[survey]          nvv-actors    {data} {esm} {nif} {out} --idles {plugins}
 creatureattacks[actors+weapons] nvv-actors    {data} {esm} {nif} {out} --creature-attacks {plugins}
+# How loud each sound is, and what a weapon sounds like while it is fired (older cooks: all alike).
+levels[weapons]        nvv-actors    {data} {esm} {nif} {out} --levels {plugins}
 soun[survey]           nvv-actors    {data} {esm} {nif} {out} --soun {plugins}
 ambient[survey]        nvv-actors    {data} {esm} {nif} {out} --ambient {plugins}
 air[world]             nvv-actors    {data} {esm} {nif} {out} --air {plugins}

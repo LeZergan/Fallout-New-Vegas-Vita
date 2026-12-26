@@ -1006,7 +1006,7 @@ mod step_tests {
         let steps = parse_steps(STEPS).unwrap();
         // 48, `pictures`, `newer` and `finer`; without `furniture`, which `loot` writes too, and `voicepak`, which `voices` does;
         // and `impactfx` (what shots strike) and `imposters` (for older cooks).
-        assert_eq!(steps.len(), 52);
+        assert_eq!(steps.len(), 53);
         let k = |n: &str| steps.iter().position(|s| s.name == n).unwrap();
         for n in ["placedfx", "air", "ambient", "pools", "marks", "pictures", "impactfx"] {
             k(n);

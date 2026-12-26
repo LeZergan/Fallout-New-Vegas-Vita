@@ -42,7 +42,18 @@ pub struct Sound {
     pub rate: u32,
     pub channels: u16,
     pub data: Samples,
+    /// The frames a loop goes round (first, one past the last), where the file marks them
+    /// (WAV `smpl`): what is before is its start, played once, what is after its end, played
+    /// when the loop is let go ([`Mixer::finish`]). A motor's spin-up and run-down.
+    pub region: Option<(usize, usize)>,
 }
+
+/// The same decoded file sounding at once at most, and all the decoded sounds: one more of a
+/// file fades its oldest out within a buffer [NVForever nvf-play sfx.rs `MAX_SAME`,
+/// `MAX_VOICES`: 8 of a SOUN, whose takes are some three files]. An automatic's shots, each
+/// longer than ten of them apart, piled up to 81 sounds (user's session 2026-12-26).
+pub const MAX_SAME: usize = 4;
+pub const MAX_VOICES: usize = 64;
 
 /// Samples in a piece of [`Samples`]: 32 KiB.
 const PIECE: usize = 1 << 14;
@@ -264,7 +275,40 @@ pub fn decode(bytes: Vec<u8>, ext: &str) -> Result<Sound, String> {
 pub fn decode_file(path: &std::path::Path, ext: &str) -> Result<Sound, String> {
     let file = nvv_cooked::files::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
-    whole(Source::File(TrackFile(Arc::new(std::sync::Mutex::new(file)), len)).reader(ext)?)
+    let mut file = TrackFile(Arc::new(std::sync::Mutex::new(file)), len);
+    let region = if ext == "wav" { loop_region(&mut file) } else { None };
+    let mut s = whole(Source::File(file).reader(ext)?)?;
+    s.region = region.map(|(a, b)| (a, b.min(s.frames()))).filter(|(a, b)| a < b);
+    Ok(s)
+}
+
+/// The first loop of a WAV's `smpl` chunk: its first frame, and one past its last (stored as
+/// played, "inclusive") [documented: the RIFF WAVE sampler chunk; NVForever sfx.rs].
+fn loop_region(f: &mut (impl Read + Seek)) -> Option<(usize, usize)> {
+    let mut head = [0u8; 12];
+    f.seek(SeekFrom::Start(0)).ok()?;
+    f.read_exact(&mut head).ok()?;
+    if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
+        return None;
+    }
+    for _ in 0..32 {
+        let mut h = [0u8; 8];
+        f.read_exact(&mut h).ok()?;
+        let len = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
+        if &h[..4] != b"smpl" {
+            f.seek(SeekFrom::Current(i64::from(len) + i64::from(len & 1))).ok()?;
+            continue;
+        }
+        // 36 bytes of the sampler, then 24 a loop: its id, kind, start, end, fraction, count.
+        let mut d = [0u8; 52];
+        if len < 60 {
+            return None;
+        }
+        f.read_exact(&mut d).ok()?;
+        let at = |o: usize| u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize;
+        return (at(28) > 0 && at(44) < at(48)).then(|| (at(44), at(48) + 1));
+    }
+    None
 }
 
 fn whole(mut r: Reader) -> Result<Sound, String> {
@@ -277,7 +321,7 @@ fn whole(mut r: Reader) -> Result<Sound, String> {
     if data.is_empty() {
         return Err("no samples".into());
     }
-    Ok(Sound { rate: r.rate, channels: r.channels, data })
+    Ok(Sound { rate: r.rate, channels: r.channels, data, region: None })
 }
 
 /// A sound decoded as it plays (music): a window of decoded samples ahead of the play point.
@@ -488,6 +532,34 @@ struct Playing {
     /// Left and right gain wanted, and those of the last mix (ramped between).
     target: [f32; 2],
     current: [f32; 2],
+    /// On its way out: gone with the buffer that brings it to silence.
+    leaving: bool,
+}
+
+impl Playing {
+    /// Falls silent within the next buffer and goes.
+    fn leave(&mut self) {
+        (self.leaving, self.target) = (true, [0.0; 2]);
+    }
+
+    /// Goes round no more: a marked loop goes to its end at once, any other leaves. Every sound
+    /// of the game with such marks is of the fast kind (SOUN flag 0x200, all 39; none has the
+    /// slow kind's 0x400): its buffer is stopped and given the part after the loop
+    /// (src/staging/blk_00ae0000_od.cpp UpdateStreamBuffer @fnv 0x00aee580, state 4). Played
+    /// round to the mark first, a minigun was heard firing for two seconds after the trigger.
+    fn let_go(&mut self) {
+        let region = match &self.body {
+            Body::Clip(s) => s.region,
+            _ => None,
+        };
+        match region {
+            Some((_, b)) if self.looping => {
+                self.looping = false;
+                self.pos = b as f64;
+            }
+            _ => self.leave(),
+        }
+    }
 }
 
 /// The sounds playing and their mix.
@@ -513,6 +585,10 @@ struct Away {
     id: u32,
     target: Option<[f32; 2]>,
     stopped: bool,
+    leave: bool,
+    let_go: bool,
+    /// Which decoded file (its address), not looping: for [`MAX_SAME`].
+    file: usize,
 }
 
 /// Mixes a shared mixer with its lock held only at the start and the end. A mix of 40 to 50
@@ -541,8 +617,9 @@ impl Desk {
         self.acc.resize(frames * 2, 0.0);
         m.away.clear();
         for p in m.playing.drain(..) {
-            if matches!(p.body, Body::Clip(_)) {
-                m.away.push(Away { id: p.id, target: None, stopped: false });
+            if let Body::Clip(s) = &p.body {
+                let file = if p.looping || p.leaving { 0 } else { Arc::as_ptr(s) as usize };
+                m.away.push(Away { id: p.id, target: None, stopped: false, leave: false, let_go: false, file });
                 self.clips.push(p);
             } else {
                 self.streams.push(p);
@@ -564,8 +641,16 @@ impl Desk {
             match m.away.iter().find(|a| a.id == p.id) {
                 Some(a) if a.stopped => self.stopped.push(p),
                 a => {
-                    if let Some(t) = a.and_then(|a| a.target) {
-                        p.target = t;
+                    if let Some(a) = a {
+                        if let Some(t) = a.target.filter(|_| !p.leaving) {
+                            p.target = t;
+                        }
+                        if a.let_go {
+                            p.let_go();
+                        }
+                        if a.leave {
+                            p.leave();
+                        }
                     }
                     m.playing.push(p);
                 }
@@ -654,7 +739,7 @@ impl Mixer {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let s = sides(gain, pan);
         let volume_gain = self.volumes[Volume::Master as usize] * self.volumes[volume as usize];
-        self.playing.push(Playing { id, volume, body, pos: 0.0, looping, target: s, current: s.map(|x| x * volume_gain) });
+        self.playing.push(Playing { id, volume, body, pos: 0.0, looping, target: s, current: s.map(|x| x * volume_gain), leaving: false });
         id
     }
 
@@ -664,7 +749,43 @@ impl Mixer {
     }
 
     pub fn play_on(&mut self, sound: Arc<Sound>, gain: f32, pan: f32, looping: bool, volume: Volume) -> u32 {
+        if !looping {
+            self.make_room(Arc::as_ptr(&sound) as usize);
+        }
         self.add(Body::Clip(sound), gain, pan, looping, volume)
+    }
+
+    /// Before one more of decoded `file`: the oldest of it leaves at [`MAX_SAME`], else the
+    /// oldest single sound of all at [`MAX_VOICES`] [design: a shot fired now is heard].
+    fn make_room(&mut self, file: usize) {
+        let here = self.playing.iter().filter(|p| !p.looping && !p.leaving).filter_map(|p| match &p.body {
+            Body::Clip(s) => Some((p.id, Arc::as_ptr(s) as usize)),
+            _ => None,
+        });
+        let away = self.away.iter().filter(|a| a.file != 0 && !a.stopped && !a.leave).map(|a| (a.id, a.file));
+        let (mut same, mut all) = ((0, u32::MAX), (0, u32::MAX));
+        for (id, f) in here.chain(away) {
+            all = (all.0 + 1, all.1.min(id));
+            if f == file {
+                same = (same.0 + 1, same.1.min(id));
+            }
+        }
+        let gone = if same.0 >= MAX_SAME { same.1 } else if all.0 >= MAX_VOICES { all.1 } else { return };
+        if let Some(p) = self.playing.iter_mut().find(|p| p.id == gone) {
+            p.leave();
+        } else if let Some(a) = self.away.iter_mut().find(|a| a.id == gone) {
+            a.leave = true;
+        }
+    }
+
+    /// Lets go of a looping sound: a marked loop ([`Sound::region`]) plays its end, any other
+    /// fades out within a buffer.
+    pub fn finish(&mut self, id: u32) {
+        if let Some(p) = self.playing.iter_mut().find(|p| p.id == id) {
+            p.let_go();
+        } else if let Some(a) = self.away.iter_mut().find(|a| a.id == id) {
+            a.let_go = true;
+        }
     }
 
     /// Opens a stream (and passes `seconds` into it) without the mixer: the work that held the
@@ -732,7 +853,9 @@ impl Mixer {
     /// Changes a playing sound's gain and pan (ramped over the next mix).
     pub fn set(&mut self, id: u32, gain: f32, pan: f32) {
         if let Some(p) = self.playing.iter_mut().find(|p| p.id == id) {
-            p.target = sides(gain, pan);
+            if !p.leaving {
+                p.target = sides(gain, pan);
+            }
         } else if let Some(a) = self.away.iter_mut().find(|a| a.id == id) {
             a.target = Some(sides(gain, pan));
         }
@@ -850,7 +973,11 @@ fn mix_all(playing: &mut Vec<Playing>, acc: &mut [f32], volumes: &[f32; Volume::
                 &q.pcm[q.consumed..]
             }
         };
-        let total = whole.as_ref().map_or(data.len(), |s| s.data.len()) / channels.max(1);
+        // Where it turns back to while it loops, and the end it plays to.
+        let (again, total) = match &whole {
+            Some(s) => s.region.filter(|_| p.looping).unwrap_or((0, s.data.len() / channels.max(1))),
+            None => (0, data.len() / channels.max(1)),
+        };
         if total == 0 {
             starved |= short && frames > 0;
             return short;
@@ -864,7 +991,9 @@ fn mix_all(playing: &mut Vec<Playing>, acc: &mut [f32], volumes: &[f32; Volume::
             let (piece, base) = match &whole {
                 Some(s) => {
                     let per = PIECE / channels.max(1);
-                    (s.data.pieces.get(i / per).map_or(&[] as &[i16], |p| &p[..]), i / per * per)
+                    let base = i / per * per;
+                    let to = total.saturating_sub(base) * channels;
+                    (s.data.pieces.get(i / per).map_or(&[] as &[i16], |p| &p[..p.len().min(to)]), base)
                 }
                 None => (data, 0),
             };
@@ -880,7 +1009,7 @@ fn mix_all(playing: &mut Vec<Playing>, acc: &mut [f32], volumes: &[f32; Volume::
             let mut i = pos as usize;
             if i >= total {
                 if clip && p.looping {
-                    pos -= total as f64;
+                    pos -= (total - again) as f64;
                     i = pos as usize;
                 } else {
                     starved |= short;
@@ -889,7 +1018,7 @@ fn mix_all(playing: &mut Vec<Playing>, acc: &mut [f32], volumes: &[f32; Volume::
                 }
             }
             let frac = (pos - i as f64) as f32;
-            let j = if i + 1 < total { i + 1 } else if clip && p.looping { 0 } else { i };
+            let j = if i + 1 < total { i + 1 } else if clip && p.looping { again } else { i };
             let t = f as f32 * inv_frames;
             let gl = g0[0] + (g1[0] - g0[0]) * t;
             let gr = g0[1] + (g1[1] - g0[1]) * t;
@@ -909,7 +1038,7 @@ fn mix_all(playing: &mut Vec<Playing>, acc: &mut [f32], volumes: &[f32; Volume::
         }
         p.pos = pos;
         p.current = g1;
-        alive_after = !ended;
+        alive_after = !ended && !p.leaving;
         alive_after
     });
     starved
@@ -970,12 +1099,31 @@ fn write_out(acc: &[f32], out: &mut [i16]) {
 /// within `min` units, falling linearly to silence at `max` [hypothesis: a stand-in for the
 /// game's attenuation curve].
 pub fn spatial(ear: glam::Vec3, forward: glam::Vec3, at: glam::Vec3, min: f32, max: f32) -> (f32, f32) {
+    let d = at.distance(ear);
+    let gain = if d <= min { 1.0 } else if d >= max { 0.0 } else { 1.0 - (d - min) / (max - min) };
+    (gain * gain, side(ear, forward, at))
+}
+
+/// As [`spatial`] by a sound's own curve: its five shares stand evenly between `min` and `max`,
+/// straight lines between them [as NVForever nvf-play sfx.rs `distance_gain`, `curve_gain`].
+pub fn spatial_on(ear: glam::Vec3, forward: glam::Vec3, at: glam::Vec3, min: f32, max: f32, curve: &[f32; 5]) -> (f32, f32) {
+    let d = at.distance(ear);
+    let gain = if d >= max.max(min) || !d.is_finite() {
+        0.0
+    } else {
+        let x = ((d - min) / (max - min).max(1.0)).clamp(0.0, 1.0) * 4.0;
+        let i = (x as usize).min(3);
+        curve[i] + (curve[i + 1] - curve[i]) * (x - i as f32)
+    };
+    (gain, side(ear, forward, at))
+}
+
+/// Which side of the listener `at` is on.
+fn side(ear: glam::Vec3, forward: glam::Vec3, at: glam::Vec3) -> f32 {
     let to = at - ear;
     let d = to.length();
-    let gain = if d <= min { 1.0 } else if d >= max { 0.0 } else { 1.0 - (d - min) / (max - min) };
     let right = glam::Vec3::new(forward.y, -forward.x, 0.0).normalize_or_zero();
-    let pan = if d > 1.0 { (to / d).dot(right) * 0.8 } else { 0.0 };
-    (gain * gain, pan)
+    if d > 1.0 { (to / d).dot(right) * 0.8 } else { 0.0 }
 }
 
 /// A WAV file (16-bit stereo at [`RATE`]) of interleaved samples, for the PC tests.
@@ -1040,7 +1188,88 @@ mod tests {
 
     fn tone(rate: u32, seconds: f32) -> Sound {
         let n = (rate as f32 * seconds) as usize;
-        Sound { rate, channels: 1, data: (0..n).map(|i| ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 10000.0) as i16).collect::<Vec<_>>().into() }
+        Sound { rate, channels: 1, region: None, data: (0..n).map(|i| ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 10000.0) as i16).collect::<Vec<_>>().into() }
+    }
+
+    /// A sound of its frames' numbers, looping over 100..200 of 300.
+    fn marked() -> Arc<Sound> {
+        Arc::new(Sound { rate: RATE, channels: 1, region: Some((100, 200)), data: (0..300).map(|i| i as i16 * 10 + 10).collect::<Vec<_>>().into() })
+    }
+
+    fn mono(m: &mut Mixer, frames: usize) -> Vec<i32> {
+        let mut b = vec![0i16; frames * 2];
+        m.mix(&mut b);
+        // Middle pan: cos 45 degrees each side.
+        b.chunks(2).map(|f| ((f[0] as f32 / std::f32::consts::FRAC_1_SQRT_2 - 10.0) / 10.0).round() as i32).collect()
+    }
+
+    #[test]
+    fn a_marked_loop_starts_once_goes_round_its_middle_and_ends_when_let_go() {
+        let mut m = Mixer::new();
+        let id = m.play(marked(), 1.0, 0.0, true);
+        let heard = mono(&mut m, 450);
+        for (f, h) in heard.iter().enumerate() {
+            assert_eq!(*h, if f < 200 { f } else { 100 + (f - 100) % 100 } as i32, "frame {f}");
+        }
+        m.finish(id);
+        // At 150: straight to what lies after the mark, then silence.
+        let heard = mono(&mut m, 200);
+        assert_eq!(heard[..100], (200..300).collect::<Vec<i32>>()[..]);
+        assert_eq!(heard[100], -1);
+        mono(&mut m, 1);
+        assert!(!m.is_playing(id));
+    }
+
+    #[test]
+    fn a_loop_without_marks_goes_round_whole_and_leaves_when_let_go() {
+        let mut m = Mixer::new();
+        let whole = Arc::new(Sound { region: None, ..Arc::into_inner(marked()).unwrap() });
+        let id = m.play(whole, 1.0, 0.0, true);
+        assert_eq!(mono(&mut m, 301)[299..], [299, 0]);
+        m.finish(id);
+        mono(&mut m, 64);
+        assert!(!m.is_playing(id));
+    }
+
+    #[test]
+    fn a_burst_does_not_pile_up_on_the_desk_or_off_it() {
+        let shot = Arc::new(tone(RATE, 2.0));
+        let mut m = Mixer::new();
+        let mut desk = Desk::default();
+        let mut out = vec![0i16; 1024];
+        let looped = m.play(shot.clone(), 0.1, 0.0, true);
+        let mut last = 0;
+        for _ in 0..40 {
+            last = m.play(shot.clone(), 0.1, 0.0, false);
+            desk.begin(&mut m, 512);
+            last = last.max(m.play(shot.clone(), 0.1, 0.0, false));
+            desk.mix(&mut out);
+            desk.end(&mut m);
+            assert!(m.count() <= MAX_SAME + 3, "{} at once", m.count());
+        }
+        assert!(m.is_playing(last) && m.is_playing(looped));
+    }
+
+    #[test]
+    fn a_sounds_own_curve_is_kept_between_its_distances() {
+        let heard = |d: f32| spatial_on(glam::Vec3::ZERO, glam::Vec3::Y, glam::Vec3::X * d, 100.0, 500.0, &[1.0, 0.5, 0.2, 0.05, 0.0]).0;
+        for (d, g) in [(0.0, 1.0), (100.0, 1.0), (150.0, 0.75), (200.0, 0.5), (300.0, 0.2), (400.0, 0.05), (500.0, 0.0), (9000.0, 0.0)] {
+            assert!((heard(d) - g).abs() < 1e-5, "{d}: {}", heard(d));
+        }
+        assert!(spatial_on(glam::Vec3::ZERO, glam::Vec3::Y, glam::Vec3::X * 9.0, 100.0, 500.0, &[1.0; 5]).1 > 0.7);
+    }
+
+    #[test]
+    fn the_marks_are_read_from_the_file() {
+        let mut w = wav(1000);
+        w.extend_from_slice(b"smpl");
+        w.extend_from_slice(&60u32.to_le_bytes());
+        for v in [0u32, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0, 200, 799, 0, 0] {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(loop_region(&mut Cursor::new(w)), Some((200, 800)));
+        assert_eq!(loop_region(&mut Cursor::new(wav(1000))), None);
+        assert_eq!(loop_region(&mut Cursor::new(b"OggS".to_vec())), None);
     }
 
     #[test]
@@ -1090,7 +1319,7 @@ mod tests {
             for (rate, looping) in [(22_050, false), (44_100, true), (48_000, true)] {
                 // Across several pieces, over its end.
                 let n = (PIECE * 2 + 700) * channels as usize;
-                let sound = Arc::new(Sound { rate, channels, data: (0..n).map(|i| ((i * 7919) % 20_011) as i16 - 10_000).collect::<Vec<_>>().into() });
+                let sound = Arc::new(Sound { rate, channels, region: None, data: (0..n).map(|i| ((i * 7919) % 20_011) as i16 - 10_000).collect::<Vec<_>>().into() });
                 let mut m = Mixer::new();
                 let id = m.play(sound.clone(), 0.2, 0.3, looping);
                 let (mut pos, mut g0) = (0.0, sides(0.2, 0.3));

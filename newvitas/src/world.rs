@@ -2938,10 +2938,14 @@ fn stick(v: u8) -> f32 {
     if x.abs() < DEAD { 0.0 } else { x.signum() * (x.abs() - DEAD) / (1.0 - DEAD) }
 }
 
+/// Seconds somebody else's weapon sounds on after a shot: longer than between two of a burst's.
+const NPC_LOOP_HOLD: f32 = 0.3;
+
 impl World {
     pub fn frame(&mut self, pad: &sys::SceCtrlData, touch: Option<(f32, f32)>, back_tap: bool, dt: f32) -> FrameInfo {
         self.frame_from_us = crate::now_us();
         self.sound.frame();
+        self.sound.loops_frame(dt);
         let buttons = pad.buttons;
         // The test room's own work (scene reloads, timed lines) timed apart from the game's,
         // so a lab build's late frame names it instead of "untracked".
@@ -6781,8 +6785,7 @@ impl World {
             if let Some(b) = self.player_body.as_mut() {
                 b.update(self.body.pos, self.yaw, nvv_render::thirdperson::Legs::Idle, nvv_render::thirdperson::Arms::None, 0.0);
                 let dir = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
-                if let Some(mut r) = Self::start_ragdoll_set(&mut self.ragdoll_defs, &mut self.collision, &self.scene, outside, b.set_mut(), 0, PLAYER_RAG, dir, None) {
-                    r.velocity = self.body.vel * 0.5 + shove;
+                if let Some(r) = Self::start_ragdoll_set(&mut self.ragdoll_defs, &mut self.collision, &self.scene, outside, b.set_mut(), 0, PLAYER_RAG, dir, None, self.body.vel * 0.5 + shove) {
                     self.rag_queue.push(nvv_ragdoll::Request::Spawn(r));
                     self.player_rag = true;
                 }
@@ -11086,11 +11089,7 @@ impl World {
                     continue;
                 }
                 let outside = self.inside.is_none();
-                if let Some(mut r) = Self::start_ragdoll(&mut self.ragdoll_defs, &mut self.collision, &self.scene, outside, actors, i, dir, hit_bone) {
-                    // Thrown by a blast: the whole body moves off with it.
-                    if let Some(v) = blast {
-                        r.velocity = v;
-                    }
+                if let Some(r) = Self::start_ragdoll(&mut self.ragdoll_defs, &mut self.collision, &self.scene, outside, actors, i, dir, hit_bone, blast.unwrap_or(Vec3::ZERO)) {
                     if !self.ragdolled.contains(&i) {
                         self.ragdolled.push(i);
                     }
@@ -11107,8 +11106,7 @@ impl World {
                     b.update(self.body.pos, self.yaw, nvv_render::thirdperson::Legs::Idle, nvv_render::thirdperson::Arms::None, 0.0);
                     let outside = self.inside.is_none();
                     let hit = Some(0usize).filter(|_| self.combat.hit_flash > 0.0);
-                    if let Some(mut r) = Self::start_ragdoll_set(&mut self.ragdoll_defs, &mut self.collision, &self.scene, outside, b.set_mut(), 0, PLAYER_RAG, -dir, hit) {
-                        r.velocity = self.body.vel * 0.5;
+                    if let Some(r) = Self::start_ragdoll_set(&mut self.ragdoll_defs, &mut self.collision, &self.scene, outside, b.set_mut(), 0, PLAYER_RAG, -dir, hit, self.body.vel * 0.5) {
                         self.rag_queue.push(nvv_ragdoll::Request::Spawn(r));
                         self.player_rag = true;
                     }
@@ -11174,16 +11172,20 @@ impl World {
 
     /// The ground a ragdoll around `c` lies on: the collision's triangles near it and, out of
     /// doors, a grid of the land's heights.
-    fn ragdoll_ground(collision: &mut nvv_phys::CollisionWorld, scene: &Loaded, outside: bool, c: Vec3) -> Vec<[Vec3; 3]> {
+    fn ragdoll_ground(collision: &mut nvv_phys::CollisionWorld, scene: &Loaded, outside: bool, c: Vec3, thrown: Vec3) -> Vec<[Vec3; 3]> {
         let r = Vec3::new(260.0, 260.0, 220.0);
-        let mut ground = collision.triangles_in(c - r, c + r);
+        // Where it is thrown to as well (a second's flight): off its patch of ground a body
+        // killed by a blast fell out of the world.
+        let to = c + (thrown.truncate() * 1.0).clamp_length_max(600.0).extend(0.0);
+        let (lo, hi) = (c.min(to) - r, c.max(to) + r);
+        let mut ground = collision.triangles_in(lo, hi);
         // The land under it (outside): a grid of its heights.
         if outside {
-            const N: i32 = 6;
             const STEP: f32 = 90.0;
+            let cells = |d: f32| (d / STEP).round() as i32;
             let h = |x: f32, y: f32| scene.height_at(x, y);
-            for gx in -N / 2..N / 2 {
-                for gy in -N / 2..N / 2 {
+            for gx in cells(lo.x - c.x)..cells(hi.x - c.x) {
+                for gy in cells(lo.y - c.y)..cells(hi.y - c.y) {
                     let (x0, y0) = (c.x + gx as f32 * STEP, c.y + gy as f32 * STEP);
                     let (x1, y1) = (x0 + STEP, y0 + STEP);
                     if let (Some(a), Some(b), Some(cc), Some(d)) = (h(x0, y0), h(x1, y0), h(x1, y1), h(x0, y1)) {
@@ -11364,7 +11366,7 @@ impl World {
         hit.truncate(nvv_ragdoll::MAX_ACTIVE);
         for &(d, i, p) in &hit {
             let Some((bones, def, c)) = self.corpse_bones(i) else { continue };
-            let ground = Self::ragdoll_ground(&mut self.collision, &self.scene, outside, c);
+            let ground = Self::ragdoll_ground(&mut self.collision, &self.scene, outside, c, Vec3::ZERO);
             if !self.ragdolled.contains(&i) {
                 self.ragdolled.push(i);
             }
@@ -11410,7 +11412,7 @@ impl World {
         let Some((bones, def, c)) = self.corpse_bones(i) else { return false };
         let active = self.ragdolls.try_lock().ok().map(|w| w.is_active(i as u32));
         let Some(active) = active else { return false };
-        let ground = if active { Vec::new() } else { Self::ragdoll_ground(&mut self.collision, &self.scene, outside, c) };
+        let ground = if active { Vec::new() } else { Self::ragdoll_ground(&mut self.collision, &self.scene, outside, c, Vec3::ZERO) };
         if !self.ragdolled.contains(&i) {
             self.ragdolled.push(i);
         }
@@ -11444,8 +11446,14 @@ impl World {
         i: usize,
         dir: Vec3,
         hit_bone: Option<usize>,
+        thrown: Vec3,
     ) -> Option<nvv_ragdoll::SpawnRequest> {
-        Self::start_ragdoll_set(defs, collision, scene, outside, &mut actors.borrow_mut(), i, i as u32, dir, hit_bone)
+        let mut actors = actors.borrow_mut();
+        let r = Self::start_ragdoll_set(defs, collision, scene, outside, &mut actors, i, i as u32, dir, hit_bone, thrown)?;
+        // Shown so until the worker's first poses come: a dead actor's clip is another pose.
+        let bones = r.def.bodies.iter().filter_map(|b| Some((b.bone, *r.bones.get(b.bone)?))).collect();
+        actors.publish_body(i, bones);
+        Some(r)
     }
 
     /// [`Self::start_ragdoll`] for actor `i` of any set (the player's own body too), as
@@ -11461,8 +11469,12 @@ impl World {
         id: u32,
         dir: Vec3,
         hit_bone: Option<usize>,
+        thrown: Vec3,
     ) -> Option<nvv_ragdoll::SpawnRequest> {
-        let (skel, bones) = actors.bones_world(i)?;
+        // From the pose last drawn, the aim, the blow or the flinch in it: from the base clip
+        // alone the body jumped to another pose as it died (the player's own is not always
+        // drawn, and is posed for this).
+        let (skel, bones) = if id == PLAYER_RAG { actors.bones_world(i)? } else { actors.bones_drawn(i)? };
         let def = defs
             .entry(skel.clone())
             .or_insert_with(|| {
@@ -11471,8 +11483,11 @@ impl World {
             })
             .clone();
         let def = def?;
+        if let Some(bind) = actors.bind_world(&skel) {
+            def.learn(&bind);
+        }
         let c = bones.iter().map(|m| m.w_axis.truncate()).fold(Vec3::ZERO, |s, p| s + p) / bones.len().max(1) as f32;
-        let ground = Self::ragdoll_ground(collision, scene, outside, c);
+        let ground = Self::ragdoll_ground(collision, scene, outside, c, thrown);
         // The killing shot's shove on the part it struck (the rest of the body a share of
         // it): the corpse crumples about the hit; nothing to start with but gravity when
         // the death came from elsewhere.
@@ -11481,7 +11496,7 @@ impl World {
             None => Vec3::ZERO,
         };
         crate::info!("Ragdoll: {} falls with {} bodies on {} ground triangles", actors.placed[i].name, def.bodies.len(), ground.len());
-        Some(nvv_ragdoll::SpawnRequest { id, def, bones, velocity: Vec3::ZERO, ground, hit_bone, shove })
+        Some(nvv_ragdoll::SpawnRequest { id, def, bones, velocity: thrown, ground, hit_bone, shove })
     }
 
     /// VATS starts on the closest actor to the crosshair. L/R cycles in screen order.
@@ -12395,7 +12410,7 @@ impl World {
             let def = self.npc_weapons.entry(h.weapon).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), h.weapon)).clone();
             if let Some(files) = def.as_ref().and_then(|d| d.sounds.get("fire")).cloned() {
                 let (ear, fwd) = self.view_ray();
-                self.sound.effect_at(&files, h.at + Vec3::Z * VATS_HELPER_EYE, 400.0, 6000.0, ear, fwd, nvv_game::sound::GUN_GAIN);
+                self.sound.gun_at(h.weapon, (&files, 400.0, 6000.0), h.at + Vec3::Z * VATS_HELPER_EYE, ear, fwd);
             }
             let roll = self.roll();
             let r = self.game.rules_hit(h.reference, h.weapon, None, h.target, &h.part, h.mult, 1, false, true, roll, false, 1.0);
@@ -14569,7 +14584,7 @@ impl World {
         }
         self.pipboy_heard = now;
         match (now.is_some(), self.pipboy_hum) {
-            (true, None) => self.pipboy_hum = self.sound.scripted_loop(PIPBOY_HUM, nvv_game::sound::CREATURE_GAIN),
+            (true, None) => self.pipboy_hum = self.sound.scripted_loop(PIPBOY_HUM, self.sound.loudness(PIPBOY_HUM, nvv_game::sound::CREATURE_GAIN)),
             (false, Some(p)) => {
                 self.sound.stop_playing(p);
                 self.pipboy_hum = None;
@@ -14607,14 +14622,15 @@ impl World {
     /// out over a second.
     fn step_heartbeat(&mut self, dt: f32) {
         use nvv_game::heartbeat::{Beat, FADE_SECONDS};
-        const GAIN: f32 = nvv_game::sound::CREATURE_GAIN;
         // UIHealthHeartbeatALP, UIHealthHeartbeatBLP (FalloutNV.esm).
         const SOUNDS: [u32; 2] = [0x0008_C21B, 0x0008_C532];
+        let loud = |s: &nvv_game::sound::GameSound, id: u32| s.loudness(id, nvv_game::sound::CREATURE_GAIN);
         if let Some(left) = self.heartbeat.fading {
             let left = left - dt;
             match self.heartbeat.playing {
                 Some(p) if left > 0.0 => {
-                    self.sound.set_gain(p, GAIN * left / FADE_SECONDS);
+                    let gain = loud(&self.sound, SOUNDS[0]) * left / FADE_SECONDS;
+                    self.sound.set_gain(p, gain);
                     self.heartbeat.fading = Some(left);
                 }
                 Some(p) => {
@@ -14628,7 +14644,8 @@ impl World {
         }
         if let (Some(b), None) = (self.heartbeat.want, self.heartbeat.playing) {
             let id = SOUNDS[if b == Beat::Slow { 0 } else { 1 }];
-            self.heartbeat.playing = self.sound.scripted_loop(id, GAIN);
+            let gain = loud(&self.sound, id);
+            self.heartbeat.playing = self.sound.scripted_loop(id, gain);
             if self.heartbeat.playing.is_some() {
                 crate::info!("Heartbeat: loop {id:08X} playing");
             }
@@ -14864,6 +14881,8 @@ impl World {
         }
         if let Some((_, t)) = self.swing.as_mut() {
             *t += dt;
+            // A chainsaw, a ripper.
+            self.sound.hold_loop(0x14, self.gun.def.id, None, self.eye, Vec3::X, 0.25);
         }
         let scale = strike?;
         self.strike_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
@@ -15844,6 +15863,7 @@ impl World {
         if let Some(spin) = key("fp_spin_up") {
             self.gun.spin_up = spin.max(0.0);
         }
+        self.gun.spin_loop = self.sound.levels.spin(id);
         self.gun.round_reload = None;
         let reload_len = h.length(Pose::Reload);
         self.gun.reload_clip = (reload_len > 0.1).then_some(reload_len);
@@ -16202,7 +16222,7 @@ impl World {
         let def = self.npc_weapons.entry(weapon).or_insert_with(|| nvv_game::weapon::WeaponDef::load_id(Path::new(config::cooked_dir()), weapon)).clone();
         if let Some(files) = def.as_ref().and_then(|d| d.sounds.get("fire")).cloned() {
             let (ear, fwd) = self.view_ray();
-            self.sound.effect_at(&files, origin, 400.0, 6000.0, ear, fwd, nvv_game::sound::GUN_GAIN);
+            self.sound.gun_at(weapon, (&files, 400.0, 6000.0), origin, ear, fwd);
         }
         // A flying projectile goes off along the line.
         if self.launch_for(Some(from), weapon, origin, dir) {
@@ -18115,6 +18135,10 @@ impl World {
         // sync_ammo consumes the last round and selects the next stack.
         let gev = self.gun.update(pull, reload, armed && self.combat.dead_for.is_none(), self.speed, dt / self.turbo);
         self.sync_ammo();
+        // It sounds from the pull on: spinning up, then firing.
+        if self.gun.firing() {
+            self.sound.hold_loop(0x14, self.gun.def.id, None, self.eye, Vec3::X, 0.05);
+        }
         let mut shot = None;
         for e in &gev {
             self.sound.gun_with_silence(&self.gun.def, e, self.gun.silenced);
@@ -18292,11 +18316,13 @@ impl World {
                 let facing = a.states[h.target].rot_z;
                 let front = !h.shot && fnv_combat::damage::from_front([facing.sin(), facing.cos()],
                     (a.states[h.target].pos - a.states[h.attacker].pos).to_array());
-                let sound = h.weapon.filter(|_| h.shot && !h.echo).and_then(|w| self.combat.arms.guns.get(&w)).map(|g| (g.files.clone(), g.min, g.max));
+                let sound = h.weapon.filter(|_| h.shot && !h.echo).and_then(|w| self.combat.arms.guns.get(&w)).zip(h.weapon).map(|(g, w)| (w, g.files.clone(), g.min, g.max));
                 (a.placed[h.attacker].form_id, a.placed[h.target].form_id, pick, mult, traced.map(|p| p.bone), front, sound, a.states[h.attacker].pos, a.placed[h.attacker].name.clone(), a.placed[h.target].name.clone())
             };
-            if let Some((files, min, max)) = gun_sound {
-                self.sound.effect_at(&files, at + Vec3::new(0.0, 0.0, 110.0), min, max, self.eye, dir, 1.0);
+            if let Some((w, files, min, max)) = gun_sound {
+                let at = at + Vec3::new(0.0, 0.0, 110.0);
+                self.sound.gun_at(w, (&files, min, max), at, self.eye, dir);
+                self.sound.hold_loop(u64::from(attacker), w, Some(at), self.eye, dir, NPC_LOOP_HOLD);
             } else if !h.echo {
                 self.sound.creature(attacker, "attack", at, self.eye, dir);
             }
@@ -18711,7 +18737,10 @@ impl World {
             for &(i, hit, dmg, _) in &ev.npc_shots {
                 if let Some(g) = self.combat.arms.gun_of(a.placed[i].form_id) {
                     let (files, min, max) = (g.files.clone(), g.min, g.max);
-                    self.sound.effect_at(&files, a.states[i].pos + Vec3::new(0.0, 0.0, 110.0), min, max, self.eye, dir, 1.0);
+                    let (r, at) = (a.placed[i].form_id, a.states[i].pos + Vec3::new(0.0, 0.0, 110.0));
+                    let w = self.combat.arms.hostile.get(&r).copied().flatten().unwrap_or(0);
+                    self.sound.gun_at(w, (&files, min, max), at, self.eye, dir);
+                    self.sound.hold_loop(u64::from(r), w, Some(at), self.eye, dir, NPC_LOOP_HOLD);
                 }
                 if hit {
                     crate::info!("{} shoots: hit, -{dmg:.0}, player health {:.0}", a.placed[i].name, self.combat.health);
@@ -20916,6 +20945,7 @@ impl World {
             stem: nvv_game::stances::attack_stem(stats.attack_anim.as_deref()),
             attack_length: None,
             reload_clip: None,
+            spin: self.sound.levels.spin(id),
         });
         true
     }
@@ -24778,7 +24808,7 @@ impl World {
         let near = |g: Vec3| g.distance(sp.at) <= 200.0;
         if !self.gore_ground.as_ref().map_or_else(|| self.gore_phys.ground_centre().is_some_and(near), |g| near(g.0)) {
             let outside = self.inside.is_none();
-            let tris = Self::ragdoll_ground(&mut self.collision, &self.scene, outside, sp.at);
+            let tris = Self::ragdoll_ground(&mut self.collision, &self.scene, outside, sp.at, Vec3::ZERO);
             let (at, (tx, rx)) = (sp.at, std::sync::mpsc::channel());
             crate::jobs::spawn_first(Box::new(move || {
                 let _ = tx.send(nvv_ragdoll::loose::Ground::new(&tris, vec![at]));

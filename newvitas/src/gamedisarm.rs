@@ -116,7 +116,9 @@ impl GameLayer {
     pub fn npc_drop_weapon(&mut self, actor: u32, item: u32, at: Option<[f32; 3]>, killed: bool) -> Option<Dropped> {
         let GameLayer::Running(g, ..) = self else { return None };
         let (actor, item) = (FormId(actor), FormId(item));
-        let name = g.data.name(item);
+        // As the game shows it; its editor's name (Weap10mmPistol) came up on the screen for
+        // the guns the dead let go of (user's playtest 2026-12-26).
+        let name = g.world.forms.get(item).and_then(|f| f.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| g.data.name(item));
         if g.world.forms.item(item).is_some_and(|it| it.cant_drop) {
             crate::info!("Disarm: {actor}'s {name} can't be dropped and stays in its hand");
             return None;

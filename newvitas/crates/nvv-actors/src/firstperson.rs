@@ -497,6 +497,22 @@ pub const THIRD_PERSON_ACTIONS: &[&str] = &[
     "tp_attackpower", "tp_attack_hit", "tp_block", "tp_aimis", "tp_aimisup", "tp_aimisdown", "tp_attackis",
 ];
 
+/// The `Fire` and `Loop` keys of `w`'s attack clip in the arms, where it has both: what it
+/// goes round between while fired [documented: GECK wiki NiTextKeyExtraData; NVForever
+/// combat.md §4.2].
+pub fn spin_keys(out: &mut Out, w: &fnv_combat::data::WeaponStats) -> Option<(f32, f32)> {
+    let (_, sk) = out.skeleton(first_person::SKELETON)?;
+    let folder = first_person::SKELETON.rsplit_once('\\').map_or("", |(f, _)| f).to_string();
+    let prefix = w.anim_type.as_deref().and_then(AnimType::from_name).map_or("1hp", |a| a.prefix());
+    let attack = player_clips::attack_stem(w.attack_anim.as_deref());
+    let cands: Vec<String> = player_clips::attack_clips(Stance::Stand, prefix, &attack, false).into_iter().map(|n| format!("{folder}\\{n}")).collect();
+    let memo = format!("fp_{prefix}_attack_{}", short_hash(&cands.join("|")));
+    let clip = out.clip(&folder, &memo, &cands, &sk)?;
+    let (_, keys) = out.clip_keys.get(&clip)?;
+    let at = |name: &str| keys.iter().find(|(_, k)| k.trim().eq_ignore_ascii_case(name)).map(|(t, _)| *t);
+    at("fire").zip(at("loop")).filter(|(fire, again)| fire < again)
+}
+
 pub fn thirdperson_action_clips(out: &mut Out, w: &fnv_combat::data::WeaponStats) -> String {
     use player_clips::Aim;
     let Some((_, skeleton)) = out.skeleton(BODY_SKELETON) else { return String::new() };

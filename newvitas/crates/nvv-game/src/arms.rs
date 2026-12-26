@@ -90,6 +90,8 @@ pub struct NpcGun {
     pub stem: String,
     pub attack_length: Option<f32>,
     pub reload_clip: Option<String>,
+    /// Between which times its attack clip goes round while it is fired (`crate::levels`).
+    pub spin: Option<(f32, f32)>,
 }
 
 #[derive(Default)]

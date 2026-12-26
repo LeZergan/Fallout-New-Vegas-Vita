@@ -41,6 +41,7 @@ mod footsteps;
 mod gore;
 mod holsters;
 mod idles;
+mod levels;
 mod loot;
 mod marks;
 mod looks;
@@ -1679,6 +1680,37 @@ pub(crate) fn creature_sounds_of(lo: &LoadOrder, base: u32, kinds: &[u32]) -> Ve
     Vec::new()
 }
 
+/// The game's paths of a sound record's files (its FNAM under `sound\`: a file, or those
+/// directly in a folder, at most the six that are cooked) and its attenuation distances.
+pub(crate) fn sound_sources(lo: &LoadOrder, soun: u32, listing: &[String]) -> Option<(f32, f32, Vec<String>)> {
+    let (_, rec) = fnv_world::fields::winner(lo, soun)?;
+    let subs = rec.subrecords().ok()?;
+    let fnam = subs.iter().find(|s| &s.sig == b"FNAM")?;
+    let name: String = fnam.data.split(|&b| b == 0).next()?.iter().map(|&b| b as char).collect::<String>().to_ascii_lowercase().replace('/', "\\");
+    let (min, max) = subs.iter().find(|s| &s.sig == b"SNDD").map_or((100.0, 2000.0), |s| (s.data.first().copied().unwrap_or(20) as f32 * 5.0, s.data.get(1).copied().unwrap_or(20) as f32 * 100.0));
+    let path = format!("sound\\{name}");
+    let files = if name.ends_with(".wav") || name.ends_with(".ogg") {
+        vec![path]
+    } else {
+        let folder = if path.ends_with('\\') { path } else { path + "\\" };
+        listing.iter().filter(|p| p.starts_with(&folder) && !p[folder.len()..].contains('\\')).take(6).cloned().collect()
+    };
+    Some((min, max, files))
+}
+
+/// A sound's file, and the one the engine takes in its place: a file named .wav that the
+/// archives hold as .ogg, or the other way [observed: MUSDeath names fx\mus\mus_death.wav,
+/// Fallout - Sound.bsa holds mus_death.ogg].
+pub(crate) fn either_kind(f: &str) -> Vec<String> {
+    let other = f.strip_suffix(".wav").map(|s| format!("{s}.ogg")).or_else(|| f.strip_suffix(".ogg").map(|s| format!("{s}.wav")));
+    std::iter::once(f.to_string()).chain(other).collect()
+}
+
+/// What a sound's file is called under the cooked `sound/`.
+pub(crate) fn sound_name(f: &str) -> String {
+    format!("{}.{}", nvv_cook::hash_name(f).trim_end_matches(".dds"), if f.ends_with(".ogg") { "ogg" } else { "wav" })
+}
+
 /// A sound record's files, cooked: its FNAM under `sound\` is a file, or a folder whose
 /// files the game picks from at random [documented: xEdit's SOUN; observed: the creature
 /// sounds name folders]. Returns `min max file,file,...` (attenuation distances from SNDD:
@@ -1691,42 +1723,14 @@ pub(crate) fn sound_files(lo: &LoadOrder, out: &mut Out, soun: u32, cache: &mut 
         eprintln!("SOUN {soun:08X} winner {:?}", fnv_world::fields::winner(lo, soun).map(|(p, r)| (p, String::from_utf8_lossy(&r.header.sig).to_string())));
     }
     let found = (|| {
-        let (_, rec) = fnv_world::fields::winner(lo, soun)?;
-        let subs = rec.subrecords().ok()?;
+        let (min, max, files) = sound_sources(lo, soun, listing)?;
         if std::env::var("NVV_DEBUG_SOUND").is_ok() {
-            eprintln!("SOUN {soun:08X} {:?}: {:?}", String::from_utf8_lossy(&rec.header.sig), subs.iter().map(|s| String::from_utf8_lossy(&s.sig).to_string()).collect::<Vec<_>>());
+            eprintln!("SOUN {soun:08X}: {files:?} ({} listed)", listing.len());
         }
-        let fnam = subs.iter().find(|s| &s.sig == b"FNAM")?;
-        let name: String = fnam.data.split(|&b| b == 0).next()?.iter().map(|&b| b as char).collect::<String>().to_ascii_lowercase().replace('/', "\\");
-        let (min, max) = subs.iter().find(|s| &s.sig == b"SNDD").map_or((100.0, 2000.0), |s| (s.data.first().copied().unwrap_or(20) as f32 * 5.0, s.data.get(1).copied().unwrap_or(20) as f32 * 100.0));
-        let path = format!("sound\\{name}");
-        if std::env::var("NVV_DEBUG_SOUND").is_ok() {
-            eprintln!("SOUN {soun:08X}: {path} ({} listed)", listing.len());
-        }
-        let files: Vec<String> = if name.ends_with(".wav") || name.ends_with(".ogg") {
-            vec![path]
-        } else {
-            let folder = if path.ends_with('\\') { path } else { path + "\\" };
-            // Files directly in the folder.
-            listing.iter().filter(|p| p.starts_with(&folder) && !p[folder.len()..].contains('\\')).cloned().collect()
-        };
         let mut cooked = Vec::new();
-        for f in files.iter().take(6) {
-            // A file named .wav that the archives hold as .ogg (or the other way): the
-            // engine takes the other [observed: MUSDeath names fx\mus\mus_death.wav,
-            // Fallout - Sound.bsa holds mus_death.ogg].
-            let other = f.strip_suffix(".wav").map(|s| format!("{s}.ogg")).or_else(|| f.strip_suffix(".ogg").map(|s| format!("{s}.wav")));
-            let (f, bytes) = match out.vfs.read(f) {
-                Some(b) => (f.clone(), b),
-                None => match other.and_then(|o| out.vfs.read(&o).map(|b| (o, b))) {
-                    Some(x) => x,
-                    None => continue,
-                },
-            };
-            let f = &f;
-            let h = nvv_cook::hash_name(f).trim_end_matches(".dds").to_string();
-            let ext = if f.ends_with(".ogg") { "ogg" } else { "wav" };
-            let rel = format!("{h}.{ext}");
+        for f in &files {
+            let Some((f, bytes)) = either_kind(f).into_iter().find_map(|f| out.vfs.read(&f).map(|b| (f, b))) else { continue };
+            let rel = sound_name(&f);
             let dir = out.dir.join("sound");
             std::fs::create_dir_all(&dir).ok()?;
             std::fs::write(dir.join(&rel), bytes).ok()?;
@@ -1851,6 +1855,7 @@ fn main() {
     let scopes_only = args.iter().position(|a| a == "--scopes").map(|i| args.remove(i)).is_some();
     let thirdperson_only = args.iter().position(|a| a == "--thirdperson-animations").map(|i| args.remove(i)).is_some();
     let creature_attacks_only = args.iter().position(|a| a == "--creature-attacks").map(|i| args.remove(i)).is_some();
+    let levels_only = args.iter().position(|a| a == "--levels").map(|i| args.remove(i)).is_some();
     let imads_only = args.iter().position(|a| a == "--imads").map(|i| args.remove(i)).is_some();
     let idles_only = args.iter().position(|a| a == "--idles").map(|i| args.remove(i)).is_some();
     let soun_only = args.iter().position(|a| a == "--soun").map(|i| args.remove(i)).is_some();
@@ -2001,6 +2006,13 @@ fn main() {
         // The HUD's breath meter: `ui/hud/air_meter.txt` and its texture (`airmeter`).
         let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
         println!("{}", airmeter::cook(&mut out));
+        return;
+    }
+    if levels_only {
+        // How loud every sound is, and the weapons' looping ones: `sound/levels.txt`.
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
+        let combat = fnv_combat::data::CombatForms::build(&lo, &schema);
+        println!("{}", levels::cook(&lo, &combat, &mut out));
         return;
     }
     if soun_only {

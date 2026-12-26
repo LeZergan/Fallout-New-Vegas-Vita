@@ -33,6 +33,7 @@
 //! until-menu <code|0> [secs]     until the game has that menu open (0: none)
 //! state                   the player's place and the quests' objectives in the log
 //! shot name               ux0:data/newvitas/shots/name.tga
+//! hear name [secs]        what is played, ux0:data/newvitas/shots/name.wav (one side, 48 kHz)
 //! glow x | imod <IMAD>    the glow's strength; an image space modifier put on
 //! say words               a line in the log
 //! quit
@@ -414,6 +415,28 @@ impl Script {
                     self.black = 0;
                 }
                 self.shot.is_none()
+            }
+            "hear" => {
+                if t <= dt {
+                    crate::audio::hear(num(2, 8.0));
+                }
+                match crate::audio::heard() {
+                    Some(s) => {
+                        let mut wav = Vec::with_capacity(44 + s.len() * 2);
+                        let bytes = (s.len() * 2) as u32;
+                        let rate = nvv_audio::RATE;
+                        for part in [&b"RIFF"[..], &(36 + bytes).to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &1u16.to_le_bytes(), &1u16.to_le_bytes(), &rate.to_le_bytes(), &(rate * 2).to_le_bytes(), &2u16.to_le_bytes(), &16u16.to_le_bytes(), b"data", &bytes.to_le_bytes()] {
+                            wav.extend_from_slice(part);
+                        }
+                        wav.extend(s.iter().flat_map(|v| v.to_le_bytes()));
+                        let dir = format!("{}/shots", config::DATA_DIR);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let r = std::fs::write(format!("{dir}/{}.wav", words.get(1).map_or("heard", |s| s.as_str())), wav);
+                        info!("Script: heard {} s: {r:?}", s.len() as f32 / rate as f32);
+                        true
+                    }
+                    None => late(t, num(2, 8.0) + 10.0, &words),
+                }
             }
             "stagger" => {
                 if let Some(w) = world {
