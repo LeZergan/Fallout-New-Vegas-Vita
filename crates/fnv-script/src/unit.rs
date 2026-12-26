@@ -180,6 +180,9 @@ impl fnv_snap::Snap for PluginName {
     fn get(r: &mut fnv_snap::Reader) -> Result<Self, fnv_snap::Error> {
         r.shared().map(PluginName)
     }
+    fn shape(_: &mut fnv_snap::Shapes) -> fnv_snap::Shape {
+        fnv_snap::Shape::Text
+    }
 }
 
 /// One compiled script with everything it needs to be decoded and run.

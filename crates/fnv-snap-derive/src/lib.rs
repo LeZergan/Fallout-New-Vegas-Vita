@@ -1,13 +1,16 @@
 //! `#[derive(Snap)]`: every field of a struct, or a variant's index then its fields, in
 //! declaration order (`fnv_snap::Snap`). No field is skipped and serde's attributes are
 //! ignored: the snapshot holds what the program holds.
+//!
+//! `#[snap(new)]` on a field: snapshots from before it are read with its `Default` there;
+//! `#[snap(new = <expression>)]`: with that value (`fnv_snap::shape`).
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Ts};
 use quote::quote;
 use syn::{parse_macro_input, Data, DeriveInput, Fields, GenericParam, Ident, Index};
 
-#[proc_macro_derive(Snap)]
+#[proc_macro_derive(Snap, attributes(snap))]
 pub fn derive_snap(input: TokenStream) -> TokenStream {
     let mut ast = parse_macro_input!(input as DeriveInput);
     for p in ast.generics.params.iter_mut() {
@@ -17,14 +20,16 @@ pub fn derive_snap(input: TokenStream) -> TokenStream {
     }
     let name = &ast.ident;
     let (imp, ty, wh) = ast.generics.split_for_impl();
-    let (put, get) = match &ast.data {
+    let (put, get, kind) = match &ast.data {
         Data::Struct(s) => {
             let (put, build) = fields(&s.fields, true);
-            (put, quote! { Ok(#name #build) })
+            let shape = shapes(&s.fields);
+            (put, quote! { Ok(#name #build) }, quote! { ::fnv_snap::Kind::Struct(#shape) })
         }
         Data::Enum(e) => {
             let mut puts = Vec::new();
             let mut gets = Vec::new();
+            let mut kinds = Vec::new();
             for (k, v) in e.variants.iter().enumerate() {
                 let vn = &v.ident;
                 let k = k as u64;
@@ -32,6 +37,8 @@ pub fn derive_snap(input: TokenStream) -> TokenStream {
                 puts.push(quote! { #name::#vn #pat => { ::fnv_snap::put_len(w, #k as usize); #put_fields } });
                 let (_, build) = fields(&v.fields, false);
                 gets.push(quote! { #k => Ok(#name::#vn #build), });
+                let shape = shapes(&v.fields);
+                kinds.push(quote! { (stringify!(#vn).to_string(), #shape) });
             }
             (
                 quote! { match self { #(#puts)* } },
@@ -41,6 +48,7 @@ pub fn derive_snap(input: TokenStream) -> TokenStream {
                         v => Err(::fnv_snap::Error::new(format!("{}: no variant {v}", stringify!(#name)))),
                     }
                 },
+                quote! { ::fnv_snap::Kind::Enum(vec![#(#kinds),*]) },
             )
         }
         Data::Union(_) => panic!("Snap: unions are not supported"),
@@ -51,9 +59,41 @@ pub fn derive_snap(input: TokenStream) -> TokenStream {
             fn put(&self, w: &mut Vec<u8>) { #put }
             #[allow(unused_variables)]
             fn get(r: &mut ::fnv_snap::Reader) -> Result<Self, ::fnv_snap::Error> { #get }
+            #[allow(unused_variables)]
+            fn shape(s: &mut ::fnv_snap::Shapes) -> ::fnv_snap::Shape { s.named::<Self>(|s| #kind) }
         }
     }
     .into()
+}
+
+/// The fields as `fnv_snap::shape::Field`s.
+fn shapes(f: &Fields) -> Ts {
+    let all = f.iter().enumerate().map(|(k, x)| {
+        let name = x.ident.as_ref().map_or_else(|| k.to_string(), |n| n.to_string());
+        let name = name.trim_start_matches("r#");
+        let ty = &x.ty;
+        let mut new = quote! { None };
+        for a in x.attrs.iter().filter(|a| a.path().is_ident("snap")) {
+            let read = a.parse_nested_meta(|m| {
+                if !m.path.is_ident("new") {
+                    return Err(m.error("snap: only `new` is known"));
+                }
+                let value = if m.input.peek(syn::Token![=]) {
+                    let e: syn::Expr = m.value()?.parse()?;
+                    quote! { #e }
+                } else {
+                    quote! { ::core::default::Default::default() }
+                };
+                new = quote! { Some({ let v: #ty = #value; ::fnv_snap::to_vec(&v) }) };
+                Ok(())
+            });
+            if let Err(e) = read {
+                new = e.to_compile_error();
+            }
+        }
+        quote! { ::fnv_snap::shape::Field { name: #name.to_string(), shape: <#ty as ::fnv_snap::Snap>::shape(s), new: #new } }
+    });
+    quote! { vec![#(#all),*] }
 }
 
 /// A struct's field writes (from `self`) and its construction from reads.

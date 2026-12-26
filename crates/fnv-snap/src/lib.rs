@@ -6,10 +6,13 @@
 //! The format: integers and lengths as LEB128 varints (signed ones zig-zagged), floats as
 //! their little-endian bits, strings as a length and UTF-8 bytes, sequences and maps as a
 //! length and their items (maps in their iteration order: a `HashMap` read back holds the
-//! same entries). It is tied to the program that wrote it: read it with the same build of
-//! the types.
+//! same entries). The values say nothing of their types: [`shape`] writes those before them, for
+//! data that programs with other versions of the types read too.
+
+pub mod shape;
 
 pub use fnv_snap_derive::Snap;
+pub use shape::{Kind, Shape, Shapes};
 
 // The derive names `::fnv_snap`; inside this crate that is itself.
 extern crate self as fnv_snap;
@@ -193,6 +196,8 @@ pub fn from_reader<T: Snap>(src: impl std::io::Read) -> Result<T, Error> {
 pub trait Snap: Sized {
     fn put(&self, w: &mut Vec<u8>);
     fn get(r: &mut Reader) -> Result<Self, Error>;
+    /// What [`Snap::put`] writes.
+    fn shape(s: &mut Shapes) -> Shape;
 
     /// `n` of them one after another (bytes: in one copy).
     fn get_many(r: &mut Reader, n: usize) -> Result<Vec<Self>, Error> {
@@ -285,6 +290,7 @@ macro_rules! unsigned {
                 let v = get_u64(r)?;
                 <$t>::try_from(v).map_err(|_| Error::new(concat!("out of range for ", stringify!($t))))
             }
+            fn shape(_: &mut Shapes) -> Shape { Shape::Uint }
         }
     )*};
 }
@@ -302,6 +308,7 @@ macro_rules! signed {
                 let v = ((u >> 1) as i64) ^ -((u & 1) as i64);
                 <$t>::try_from(v).map_err(|_| Error::new(concat!("out of range for ", stringify!($t))))
             }
+            fn shape(_: &mut Shapes) -> Shape { Shape::Int }
         }
     )*};
 }
@@ -317,6 +324,9 @@ impl Snap for u8 {
     fn get_many(r: &mut Reader, n: usize) -> Result<Vec<u8>, Error> {
         Ok(r.take(n)?.to_vec())
     }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::U8
+    }
 }
 
 impl Snap for i8 {
@@ -325,6 +335,9 @@ impl Snap for i8 {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(r.byte()? as i8)
+    }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::I8
     }
 }
 
@@ -335,6 +348,9 @@ impl Snap for u128 {
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(u128::from_le_bytes(r.take(16)?.try_into().unwrap()))
     }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::U128
+    }
 }
 
 impl Snap for bool {
@@ -343,6 +359,9 @@ impl Snap for bool {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(r.byte()? != 0)
+    }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::Bool
     }
 }
 
@@ -353,6 +372,9 @@ impl Snap for f32 {
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(f32::from_le_bytes(r.take(4)?.try_into().unwrap()))
     }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::F32
+    }
 }
 
 impl Snap for f64 {
@@ -361,6 +383,9 @@ impl Snap for f64 {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(f64::from_le_bytes(r.take(8)?.try_into().unwrap()))
+    }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::F64
     }
 }
 
@@ -371,12 +396,18 @@ impl Snap for char {
     fn get(r: &mut Reader) -> Result<Self, Error> {
         char::from_u32(get_u64(r)? as u32).ok_or_else(|| Error::new("bad char"))
     }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::Char
+    }
 }
 
 impl Snap for () {
     fn put(&self, _: &mut Vec<u8>) {}
     fn get(_: &mut Reader) -> Result<Self, Error> {
         Ok(())
+    }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::Unit
     }
 }
 
@@ -389,6 +420,9 @@ impl Snap for String {
         let n = get_len(r)?;
         String::from_utf8(r.take(n)?.to_vec()).map_err(|_| Error::new("bad UTF-8"))
     }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::Text
+    }
 }
 
 impl Snap for Box<str> {
@@ -398,6 +432,9 @@ impl Snap for Box<str> {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(String::get(r)?.into_boxed_str())
+    }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::Text
     }
 }
 
@@ -409,6 +446,9 @@ impl Snap for Arc<str> {
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(Arc::from(String::get(r)?))
     }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::Text
+    }
 }
 
 impl Snap for Rc<str> {
@@ -418,6 +458,9 @@ impl Snap for Rc<str> {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(Rc::from(String::get(r)?))
+    }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::Text
     }
 }
 
@@ -440,6 +483,9 @@ impl Snap for &'static str {
         set.insert(k);
         Ok(k)
     }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::Text
+    }
 }
 
 impl Snap for std::path::PathBuf {
@@ -448,6 +494,9 @@ impl Snap for std::path::PathBuf {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(std::path::PathBuf::from(String::get(r)?))
+    }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::Text
     }
 }
 
@@ -466,6 +515,9 @@ impl<T: Snap> Snap for Option<T> {
             0 => None,
             _ => Some(T::get(r)?),
         })
+    }
+    fn shape(s: &mut Shapes) -> Shape {
+        s.maybe::<T>()
     }
 }
 
@@ -488,6 +540,9 @@ impl<T: Snap, E: Snap> Snap for Result<T, E> {
             _ => Err(E::get(r)?),
         })
     }
+    fn shape(s: &mut Shapes) -> Shape {
+        let (ok, err) = (T::shape(s), E::shape(s)); s.either(ok, err)
+    }
 }
 
 impl<T: Snap> Snap for Box<T> {
@@ -496,6 +551,9 @@ impl<T: Snap> Snap for Box<T> {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(Box::new(T::get(r)?))
+    }
+    fn shape(s: &mut Shapes) -> Shape {
+        T::shape(s)
     }
 }
 
@@ -506,6 +564,9 @@ impl<T: Snap> Snap for Arc<T> {
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(Arc::new(T::get(r)?))
     }
+    fn shape(s: &mut Shapes) -> Shape {
+        T::shape(s)
+    }
 }
 
 impl<T: Snap> Snap for Rc<T> {
@@ -514,6 +575,9 @@ impl<T: Snap> Snap for Rc<T> {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(Rc::new(T::get(r)?))
+    }
+    fn shape(s: &mut Shapes) -> Shape {
+        T::shape(s)
     }
 }
 
@@ -527,6 +591,9 @@ impl<T: Snap> Snap for Arc<[T]> {
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(Vec::<T>::get(r)?.into())
     }
+    fn shape(s: &mut Shapes) -> Shape {
+        s.many::<T>()
+    }
 }
 
 impl<T: Snap> Snap for Box<[T]> {
@@ -538,6 +605,9 @@ impl<T: Snap> Snap for Box<[T]> {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(Vec::<T>::get(r)?.into_boxed_slice())
+    }
+    fn shape(s: &mut Shapes) -> Shape {
+        s.many::<T>()
     }
 }
 
@@ -552,6 +622,9 @@ impl<T: Snap> Snap for Vec<T> {
         let n = get_len(r)?;
         T::get_many(r, n)
     }
+    fn shape(s: &mut Shapes) -> Shape {
+        s.many::<T>()
+    }
 }
 
 impl<T: Snap> Snap for VecDeque<T> {
@@ -563,6 +636,9 @@ impl<T: Snap> Snap for VecDeque<T> {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(Vec::<T>::get(r)?.into())
+    }
+    fn shape(s: &mut Shapes) -> Shape {
+        s.many::<T>()
     }
 }
 
@@ -581,6 +657,9 @@ impl<T: Snap, const N: usize> Snap for [T; N] {
             None => Ok(v.map(|x| x.expect("read above"))),
         }
     }
+    fn shape(s: &mut Shapes) -> Shape {
+        s.array::<T>(N)
+    }
 }
 
 impl<K: Snap + Eq + Hash, V: Snap, S: BuildHasher + Default> Snap for HashMap<K, V, S> {
@@ -596,6 +675,9 @@ impl<K: Snap + Eq + Hash, V: Snap, S: BuildHasher + Default> Snap for HashMap<K,
         }
         Ok(m)
     }
+    fn shape(s: &mut Shapes) -> Shape {
+        s.pairs::<K, V>()
+    }
 }
 
 impl<K: Snap + Eq + Hash, S: BuildHasher + Default> Snap for HashSet<K, S> {
@@ -609,6 +691,9 @@ impl<K: Snap + Eq + Hash, S: BuildHasher + Default> Snap for HashSet<K, S> {
             m.insert(K::get(r)?);
         }
         Ok(m)
+    }
+    fn shape(s: &mut Shapes) -> Shape {
+        s.many::<K>()
     }
 }
 
@@ -633,6 +718,9 @@ impl<K: Snap + Ord, V: Snap> Snap for BTreeMap<K, V> {
         }
         Ok(v.into_iter().collect())
     }
+    fn shape(s: &mut Shapes) -> Shape {
+        s.pairs::<K, V>()
+    }
 }
 
 impl<K: Snap + Ord> Snap for BTreeSet<K> {
@@ -651,6 +739,9 @@ impl<K: Snap + Ord> Snap for BTreeSet<K> {
         }
         Ok(v.into_iter().collect())
     }
+    fn shape(s: &mut Shapes) -> Shape {
+        s.many::<K>()
+    }
 }
 
 impl<T: Snap> Snap for std::ops::Range<T> {
@@ -660,6 +751,9 @@ impl<T: Snap> Snap for std::ops::Range<T> {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(T::get(r)?..T::get(r)?)
+    }
+    fn shape(s: &mut Shapes) -> Shape {
+        <(T, T)>::shape(s)
     }
 }
 
@@ -671,6 +765,9 @@ impl<T: Snap> Snap for std::ops::RangeInclusive<T> {
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(T::get(r)?..=T::get(r)?)
     }
+    fn shape(s: &mut Shapes) -> Shape {
+        <(T, T)>::shape(s)
+    }
 }
 
 impl Snap for std::time::Duration {
@@ -681,6 +778,9 @@ impl Snap for std::time::Duration {
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(std::time::Duration::new(u64::get(r)?, u32::get(r)?))
     }
+    fn shape(s: &mut Shapes) -> Shape {
+        <(u64, u32)>::shape(s)
+    }
 }
 
 /// JSON values (kept as text).
@@ -690,6 +790,9 @@ impl Snap for serde_json::Value {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         serde_json::from_str(&String::get(r)?).map_err(|e| Error::new(e.to_string()))
+    }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::Text
     }
 }
 
@@ -702,6 +805,9 @@ impl Snap for bytes::Bytes {
     fn get(r: &mut Reader) -> Result<Self, Error> {
         let n = get_len(r)?;
         Ok(bytes::Bytes::copy_from_slice(r.take(n)?))
+    }
+    fn shape(s: &mut Shapes) -> Shape {
+        s.many::<u8>()
     }
 }
 
@@ -723,6 +829,9 @@ impl<T: Snap> Snap for std::sync::OnceLock<T> {
         }
         Ok(c)
     }
+    fn shape(s: &mut Shapes) -> Shape {
+        s.maybe::<T>()
+    }
 }
 
 /// A value behind a lock (a cache filled as the game runs): written as it is now.
@@ -733,6 +842,9 @@ impl<T: Snap> Snap for std::sync::RwLock<T> {
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(std::sync::RwLock::new(T::get(r)?))
     }
+    fn shape(s: &mut Shapes) -> Shape {
+        T::shape(s)
+    }
 }
 
 impl<T: Snap> Snap for std::sync::Mutex<T> {
@@ -741,6 +853,9 @@ impl<T: Snap> Snap for std::sync::Mutex<T> {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         Ok(std::sync::Mutex::new(T::get(r)?))
+    }
+    fn shape(s: &mut Shapes) -> Shape {
+        T::shape(s)
     }
 }
 
@@ -761,12 +876,18 @@ impl<T: Snap> Snap for std::cell::OnceCell<T> {
         }
         Ok(c)
     }
+    fn shape(s: &mut Shapes) -> Shape {
+        s.maybe::<T>()
+    }
 }
 
 impl<T> Snap for std::marker::PhantomData<T> {
     fn put(&self, _: &mut Vec<u8>) {}
     fn get(_: &mut Reader) -> Result<Self, Error> {
         Ok(std::marker::PhantomData)
+    }
+    fn shape(_: &mut Shapes) -> Shape {
+        Shape::Unit
     }
 }
 
@@ -775,6 +896,7 @@ macro_rules! tuples {
         impl<$($t: Snap),*> Snap for ($($t,)*) {
             fn put(&self, w: &mut Vec<u8>) { $( self.$n.put(w); )* }
             fn get(r: &mut Reader) -> Result<Self, Error> { Ok(($($t::get(r)?,)*)) }
+            fn shape(s: &mut Shapes) -> Shape { let of = vec![$($t::shape(s)),*]; s.tuple(of) }
         }
     )*};
 }
