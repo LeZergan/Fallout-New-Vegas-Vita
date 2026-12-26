@@ -89,7 +89,7 @@ fn auto_compile_uses_the_masters_remote_variables_without_replacing_the_winning_
     assert!(source_result(&data).error.is_none(), "{:?}", source_result(&data).error);
     assert_targets(&data, &[(1, 7, VarLetter::Short), (2, 7, VarLetter::Short), (1, 1, VarLetter::Float)]);
     let winning = data.unit(data.scripts[&FormId(TARGET_SCRIPT)]);
-    assert_eq!(winning.unit.plugin, "Later.esp", "metadata indexing must not change execution's winner");
+    assert_eq!(&*winning.unit.plugin, "Later.esp", "metadata indexing must not change execution's winner");
     assert_eq!(winning.unit.variables.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["shared", "overrideFlag"]);
 }
 

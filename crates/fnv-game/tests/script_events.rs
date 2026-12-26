@@ -438,6 +438,18 @@ fn an_actor_out_of_the_loaded_cells_runs_its_game_mode_when_processed() {
     assert_eq!(count(&g, NEAR_REF, 1), 0.0);
 }
 
+/// What the player's region shows from far off (an imposter) runs its GameMode block when
+/// asked while its cell is not loaded, whatever the block tests.
+#[test]
+fn a_thing_shown_from_far_off_runs_its_game_mode_when_asked() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert!(!g.run_shown_far(FormId(NEAR_REF)), "its cell is loaded");
+    g.set_loaded(Default::default());
+    assert!(g.run_shown_far(FormId(NEAR_REF)));
+    assert_eq!(count(&g, NEAR_REF, 1), 1.0);
+}
+
 /// #2433: a harmless hit (a Use Weapon package's Do No Damage) runs the target's OnHit
 /// block, which may do what it likes (G.I. Blues' thugs fall in theirs), and deals no
 /// damage of its own; a target without the block is not touched.

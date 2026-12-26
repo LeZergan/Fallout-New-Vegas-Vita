@@ -8127,10 +8127,28 @@ impl<'a> Game<'a> {
         if !self.data.script(script).is_some_and(|u| u.tests_away_from_player()) {
             return false;
         }
-        let key = InstKey::Ref { reference: actor };
-        self.mark_run(key, Some(script));
-        self.run_event(key, script, event::GAME_MODE, None, RunCtx { self_ref: Some(actor), ..Default::default() });
+        self.run_out_of_cells(actor, script);
         true
+    }
+
+    /// One run of the GameMode block of `r`, a thing out of the loaded cells that the
+    /// player's region shows from far off (an imposter reference, `fnv_world::imposter`):
+    /// the lights of the Strip's signs are switched by the hour in their own scripts
+    /// (SCPT 0x0011B039) [design: the original shows them lit from the Mojave at night].
+    /// Not while its cell is loaded (the frame's own run has it) or a menu holds the game.
+    pub fn run_shown_far(&mut self, r: FormId) -> bool {
+        if self.in_menu() || self.cell_of(r).is_none_or(|c| self.loaded_cells.contains(&c)) || self.world.peek(r).is_some_and(|s| s.deleted()) {
+            return false;
+        }
+        let Some(script) = self.ref_script(r) else { return false };
+        self.run_out_of_cells(r, script);
+        true
+    }
+
+    fn run_out_of_cells(&mut self, r: FormId, script: FormId) {
+        let key = InstKey::Ref { reference: r };
+        self.mark_run(key, Some(script));
+        self.run_event(key, script, event::GAME_MODE, None, RunCtx { self_ref: Some(r), ..Default::default() });
     }
 
     /// Scripted references that run per-frame blocks now: in a loaded cell and not
