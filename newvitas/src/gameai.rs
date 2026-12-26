@@ -262,7 +262,7 @@ impl Pieces {
             }
         }
         keys.extend(request.route.iter().copied());
-        let Ok(mut f) = std::fs::File::open(&self.bin) else { return Vec::new() };
+        let Ok(mut f) = nvv_cooked::files::open(&self.bin) else { return Vec::new() };
         // In the file's order, neighbours in one read: each piece on its own waited for the card
         // behind the loaders, 160 ms apiece, 4.5 s for 28 of them (the Vita, 2026-12-25).
         let wanted: Vec<(u64, u32)> = keys.iter().filter_map(|k| self.index.get(k).copied()).collect();
@@ -468,18 +468,11 @@ impl fnv_sim::furniture_facts::FurnitureFacts for Markers {
 
 /// The reference and marker of each cooked piece of furniture (`actors/furniture.txt`).
 fn read_markers(cooked: &Path) -> Vec<(u32, u8)> {
-    let text = std::fs::read_to_string(cooked.join("actors").join("furniture.txt")).unwrap_or_default();
-    parse_markers(&text)
+    parse_markers(nvv_cooked::files::lines(cooked.join("actors").join("furniture.txt")).unwrap_or_default().lines())
 }
 
-fn parse_markers(text: &str) -> Vec<(u32, u8)> {
-    text.lines()
-        .filter_map(|l| {
-            let mut f = l.split_whitespace();
-            let r = u32::from_str_radix(f.next()?, 16).ok()?;
-            Some((r, f.nth(5)?.parse().ok()?))
-        })
-        .collect()
+fn parse_markers(lines: nvv_cooked::table::Lines) -> Vec<(u32, u8)> {
+    lines.filter_map(|l| Some((l.hex(0)?, l.int(6)?))).collect()
 }
 
 #[cfg(test)]
@@ -487,7 +480,7 @@ mod marker_tests {
     #[test]
     fn a_furniture_line_gives_its_reference_and_marker() {
         let text = "0007F69E I0007EA61 -575 -4060 8258 4.712 12 s Chair\nbad\n0007F6A0 W000DA726 1 2 3 0.5 10 s Cross\n";
-        assert_eq!(super::parse_markers(text), vec![(0x7F69E, 12), (0x7F6A0, 10)]);
+        assert_eq!(super::parse_markers(nvv_cooked::table::lines(text)), vec![(0x7F69E, 12), (0x7F6A0, 10)]);
     }
 }
 
@@ -500,7 +493,7 @@ impl GameAi {
         // Whose way takes long is said in the log (`World::people_back`).
         fnv_nav::path::probe::enable();
         let dir = cooked.join("nav");
-        let bytes = std::fs::read(dir.join("nvf.idx")).ok()?;
+        let bytes = nvv_cooked::files::read(dir.join("nvf.idx")).ok()?;
         let (entries, (tele, pos, locks, disabled)): Index = fnv_snap::from_slice(&bytes).ok()?;
         let pieces = Pieces {
             bin: dir.join("nvf.bin"),

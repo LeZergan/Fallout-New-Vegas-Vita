@@ -38,8 +38,10 @@ fn corner(vertices: &[u8], i: u16) -> [f32; 3] {
 
 /// The pairs of batches of a cell that share a plane, and each batch's whole surface.
 pub fn pairs(c: &CookedCell) -> (Vec<Pair>, Vec<f32>) {
-    // (axis and place on the grid, batch, how high there, the way it faces).
-    let mut at: Vec<([i32; 3], u32, f32, [f32; 3])> = Vec::new();
+    // (axis, place on the grid and batch in one number, how high there, the way it faces): a cell has
+    // millions, so they are sorted as numbers.
+    let mut at: Vec<(u64, f32, [f32; 3])> = Vec::new();
+    let place = |axis: usize, iu: i32, iw: i32, k: usize| (axis as u64) << 62 | ((iu + (1 << 19)) as u64 & 0xF_FFFF) << 42 | ((iw + (1 << 19)) as u64 & 0xF_FFFF) << 22 | k as u64;
     let mut surface = vec![0.0f32; c.batches.len()];
     for (k, b) in c.batches.iter().enumerate().filter(|(_, b)| b.alpha == AlphaKind::Opaque) {
         let p = &c.pages[b.page as usize];
@@ -64,26 +66,35 @@ pub fn pairs(c: &CookedCell) -> (Vec<Pair>, Vec<f32>) {
                     let side = |p: [f32; 3], q: [f32; 3]| (q[u] - p[u]) * (y - p[w]) - (q[w] - p[w]) * (x - p[u]);
                     let s = [side(p0, p1), side(p1, p2), side(p2, p0)];
                     if s.iter().all(|s| *s >= 0.0) || s.iter().all(|s| *s <= 0.0) {
-                        at.push(([axis as i32, iu, iw], k as u32, p0[axis] - (n[u] * (x - p0[u]) + n[w] * (y - p0[w])) / n[axis], n));
+                        at.push((place(axis, iu, iw, k), p0[axis] - (n[u] * (x - p0[u]) + n[w] * (y - p0[w])) / n[axis], n));
                     }
                 }
             }
         }
     }
-    at.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2)));
+    at.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     let mut found: HashMap<(u32, u32), (f32, f32)> = HashMap::new();
-    for l in at.chunk_by(|a, b| a.0 == b.0) {
+    for l in at.chunk_by(|a, b| a.0 >> 22 == b.0 >> 22) {
+        // One batch alone there lies on nothing.
+        if l[0].0 == l[l.len() - 1].0 {
+            continue;
+        }
+        let batch = |p: &(u64, f32, [f32; 3])| (p.0 & 0x3F_FFFF) as u32;
         let mut met: Vec<(u32, u32)> = Vec::new();
         for (i, p) in l.iter().enumerate() {
             for q in &l[i + 1..] {
-                let alike = (0..3).map(|k| p.3[k] * q.3[k]).sum::<f32>();
-                if p.1 == q.1 || (p.2 - q.2).abs() > NEAR || alike < 0.995 || met.contains(&(p.1, q.1)) {
+                if p.0 == q.0 || (p.1 - q.1).abs() > NEAR {
                     continue;
                 }
-                met.push((p.1, q.1));
-                let f = found.entry((p.1, q.1)).or_default();
+                let alike = (0..3).map(|k| p.2[k] * q.2[k]).sum::<f32>();
+                let two = (batch(p), batch(q));
+                if alike < 0.995 || met.contains(&two) {
+                    continue;
+                }
+                met.push(two);
+                let f = found.entry(two).or_default();
                 f.0 += GRID * GRID;
-                f.1 += (p.2 - q.2) * p.3[l[0].0[0] as usize].signum();
+                f.1 += (p.1 - q.1) * p.2[(l[0].0 >> 62) as usize].signum();
             }
         }
     }
@@ -146,7 +157,7 @@ pub fn write(cooked: &Path) -> std::io::Result<(usize, usize)> {
     let next = Mutex::new(cells(cooked).into_iter());
     let lines = Mutex::new(Vec::new());
     std::thread::scope(|s| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
             s.spawn(|| loop {
                 let Some(path) = next.lock().unwrap_or_else(|e| e.into_inner()).next() else { break };
                 let Some(c) = worldpak::read(cooked, &path).and_then(|b| CookedCell::from_bytes(&b).ok()) else { continue };
@@ -160,6 +171,12 @@ pub fn write(cooked: &Path) -> std::io::Result<(usize, usize)> {
         }
     });
     let mut lines = lines.into_inner().unwrap_or_else(|e| e.into_inner());
+    // Mods over the plain game's cook: its lines for the cells they leave as they are.
+    if let Some(under) = std::env::var_os(crate::texpak::UNDER_ENV) {
+        let own: std::collections::HashSet<String> = cells(cooked).iter().filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned())).collect();
+        let was = std::fs::read_to_string(Path::new(&under).join(FILE)).unwrap_or_default();
+        lines.extend(was.lines().filter(|l| !own.contains(l.split(' ').next().unwrap_or_default())).map(|l| (format!("{l}\n"), 0)));
+    }
     lines.sort();
     std::fs::write(cooked.join(FILE), lines.iter().map(|l| l.0.as_str()).collect::<String>())?;
     Ok((lines.len(), lines.iter().map(|l| l.1).sum()))
@@ -181,7 +198,7 @@ fn read(text: &str) -> Lists {
 /// the loader that asks first; without one, or for a cell cooked otherwise since, nothing is marked.
 pub fn mark(cooked: &Path, path: &Path, batches: &mut [Batch]) {
     static LISTS: OnceLock<Lists> = OnceLock::new();
-    let lists = LISTS.get_or_init(|| read(&std::fs::read_to_string(cooked.join(FILE)).unwrap_or_default()));
+    let lists = LISTS.get_or_init(|| read(&crate::files::read_to_string(cooked.join(FILE)).unwrap_or_default()));
     if let Some((_, list)) = path.file_name().and_then(|n| n.to_str()).and_then(|n| lists.get(n)).filter(|l| l.0 == batches.len()) {
         for &(i, steps) in list {
             if let Some(b) = batches.get_mut(i as usize) {

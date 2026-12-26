@@ -75,11 +75,11 @@ pub fn file(dir: &Path, npc: u32) -> std::path::PathBuf {
 /// The references that have a cooked conversation.
 pub fn scan(dir: &Path) -> HashSet<u32> {
     let mut out = HashSet::new();
-    let Ok(shards) = std::fs::read_dir(dir.join("dialogue")) else { return out };
-    for s in shards.flatten() {
-        let Ok(files) = std::fs::read_dir(s.path()) else { continue };
-        for f in files.flatten() {
-            let name = f.file_name().to_string_lossy().to_string();
+    let Ok(shards) = nvv_cooked::files::list(dir.join("dialogue")) else { return out };
+    for s in shards {
+        let Ok(files) = nvv_cooked::files::list(s) else { continue };
+        for f in files {
+            let name = nvv_cooked::files::name(&f);
             if let Some(r) = name.strip_suffix(".txt").and_then(|h| u32::from_str_radix(h, 16).ok()) {
                 out.insert(r);
             }

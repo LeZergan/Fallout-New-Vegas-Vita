@@ -426,43 +426,42 @@ impl Placed {
     }
 
     pub fn parse(line: &str) -> Option<Placed> {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 19 {
+        Placed::of(&crate::table::line(line))
+    }
+
+    pub fn of(l: &crate::table::Line) -> Option<Placed> {
+        if l.len() < 19 {
             return None;
         }
-        let num = |i: usize| f[i].parse::<f32>().ok();
-        let place = {
-            let (k, h) = f[1].split_at(1);
-            let v = u32::from_str_radix(h, 16).ok()?;
-            match k {
-                "W" => crate::interiors::Place::Exterior(v),
-                "I" => crate::interiors::Place::Interior(v),
-                _ => return None,
-            }
-        };
+        let num = |i: usize| l.f32(i);
+        let clip = |i: usize| l.some(i).map(|c| c.into_owned());
         Some(Placed {
-            form_id: u32::from_str_radix(f[0], 16).ok()?,
-            place,
+            form_id: l.hex(0)?,
+            place: l.place(1)?,
             pos: [num(2)?, num(3)?, num(4)?],
             rot: [num(5)?, num(6)?, num(7)?],
             scale: num(8)?,
-            skeleton: f[9].to_string(),
-            model: f[10].to_string(),
-            anim: (f[11] != "-").then(|| f[11].to_string()),
-            run: (f[12] != "-").then(|| f[12].to_string()),
-            attack: (f[13] != "-").then(|| f[13].to_string()),
-            health: f[14].parse().ok()?,
-            damage: f[15].parse().ok()?,
-            aggression: f[16].parse().ok()?,
-            aggro_radius: f[17].parse().ok()?,
-            name: if f[18] == "-" { String::new() } else { f[18..].join(" ") },
+            skeleton: l.str(9).into_owned(),
+            model: l.str(10).into_owned(),
+            anim: clip(11),
+            run: clip(12),
+            attack: clip(13),
+            health: l.int(14)?,
+            damage: l.int(15)?,
+            aggression: l.int(16)?,
+            aggro_radius: l.int(17)?,
+            name: if l.is(18, "-") { String::new() } else { l.rest(18) },
         })
     }
 }
 
 /// Reads `actors.txt`.
 pub fn read_placed(text: &str) -> Vec<Placed> {
-    text.lines().filter_map(Placed::parse).collect()
+    placed(crate::table::lines(text))
+}
+
+pub fn placed(lines: crate::table::Lines) -> Vec<Placed> {
+    lines.filter_map(|l| Placed::of(&l)).collect()
 }
 
 /// A skeleton's limping clips (`actors/hurt.txt`), from its `locomotion\hurt\` folder:

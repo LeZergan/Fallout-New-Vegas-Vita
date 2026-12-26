@@ -7,7 +7,7 @@
 //! the list stays as it was written.
 
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 fn list(cooked: &Path) -> PathBuf {
@@ -36,9 +36,7 @@ pub fn add(cooked: &Path, wanted: &HashMap<String, u32>) -> io::Result<()> {
     }
     let mut lines: Vec<String> = wanted.iter().map(|(n, s)| format!("{} {s}\n", n.trim_end_matches(".dds"))).collect();
     lines.sort();
-    std::fs::create_dir_all(cooked.join(crate::TEXTURE_DIR))?;
-    // In one write: steps run beside each other.
-    std::fs::OpenOptions::new().create(true).append(true).open(list(cooked))?.write_all(lines.concat().as_bytes())
+    crate::lists::add(cooked, crate::lists::WANTED, &lines.concat())
 }
 
 /// What all steps want, by texture key.

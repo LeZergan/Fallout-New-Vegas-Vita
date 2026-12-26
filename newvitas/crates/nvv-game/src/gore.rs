@@ -46,7 +46,7 @@ pub struct GoreData {
 
 fn jsonl<T: serde::de::DeserializeOwned>(path: &Path, unreadable: &mut usize) -> HashMap<u32, T> {
     let mut out = HashMap::new();
-    let Ok(text) = std::fs::read_to_string(path) else { return out };
+    let Ok(text) = nvv_cooked::files::read_to_string(path) else { return out };
     for l in text.lines() {
         let Some((id, json)) = l.split_once(' ') else { continue };
         let Ok(id) = u32::from_str_radix(id, 16) else { continue };
@@ -67,7 +67,7 @@ impl GoreData {
         let mut d = GoreData { settings: Settings::default(), ..Default::default() };
         d.parts = jsonl(&cooked.join("combat").join("body_parts.jsonl"), &mut d.unreadable);
         d.debris = jsonl(&cooked.join("combat").join("debris.jsonl"), &mut d.unreadable);
-        if let Ok(t) = std::fs::read_to_string(cooked.join("actors").join("gore_map.txt")) {
+        if let Ok(t) = nvv_cooked::files::read_to_string(cooked.join("actors").join("gore_map.txt")) {
             for l in t.lines() {
                 let mut f = l.split(' ');
                 if let (Some(Ok(b)), Some(Ok(p))) = (f.next().map(|x| u32::from_str_radix(x, 16)), f.next().map(|x| u32::from_str_radix(x.trim(), 16))) {
@@ -75,7 +75,7 @@ impl GoreData {
                 }
             }
         }
-        if let Ok(t) = std::fs::read_to_string(cooked.join("actors").join("gore_pieces.txt")) {
+        if let Ok(t) = nvv_cooked::files::read_to_string(cooked.join("actors").join("gore_pieces.txt")) {
             for l in t.lines() {
                 let f: Vec<&str> = l.split(' ').collect();
                 if f.len() != 8 {

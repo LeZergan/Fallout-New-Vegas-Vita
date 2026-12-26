@@ -68,6 +68,8 @@ const SAVES_TOP: f32 = 521.0;
 const SAVES_WIDTH: f32 = 650.0;
 /// The save's details, each line's top [documented: `saveload_playername` etc.].
 const DETAIL_TOPS: [f32; 3] = [347.0, 388.0, 429.0];
+/// The most lines told of a mod profile: more than three begin higher up.
+const ABOUT_LINES: usize = 7;
 /// The confirm box's width [documented: `confirm_question` wrapwidth 520, plus its margins].
 const CONFIRM_WIDTH: f32 = 560.0;
 
@@ -115,17 +117,41 @@ pub const ENTRIES: [(Entry, &str); 8] = [
 ];
 
 /// A mod profile on the card (`ux0:data/newvitas/profiles/<name>/cooked`, made by
-/// `nvv-cooker --profile <name> --mods ...`), or the plain game (no name).
+/// `nvv-cooker`), or the plain game (no name).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModProfile {
     pub name: Option<String>,
-    /// Its plugins after the game's own.
+    /// Its folder in `profiles`.
+    pub folder: String,
+    /// Its mods, in load order.
     pub mods: Vec<String>,
+    /// Why it cannot be started, for the player: it is listed all the same.
+    pub why_not: Option<String>,
 }
 
 impl ModProfile {
     pub fn label(&self) -> &str {
         self.name.as_deref().unwrap_or("Fallout: New Vegas (no mods)")
+    }
+
+    /// What is told of it above the list, a line each: what is in it, or why it cannot start.
+    fn about(&self, width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
+        if let Some(why) = &self.why_not {
+            return nvv_cooked::text::wrap(why, width, measure);
+        }
+        if self.name.is_none() {
+            return vec!["The game and its add-ons, no mods".to_string()];
+        }
+        let n = self.mods.len();
+        let mut l = vec![if n == 1 { "1 mod:".to_string() } else { format!("{n} mods:") }];
+        // The last line says how many more when they do not all fit.
+        let room = ABOUT_LINES - 1;
+        let shown = if n > room { room - 1 } else { n };
+        l.extend(self.mods.iter().take(shown).cloned());
+        if n > shown {
+            l.push(format!("and {} more", n - shown));
+        }
+        l
     }
 }
 
@@ -549,7 +575,10 @@ impl MainMenu {
                 if input.back || tapped == Some(Hit::Back) {
                     self.back();
                 } else if let Some(j) = picked {
-                    if j == self.active_profile {
+                    if self.profiles.get(j).is_some_and(|p| p.why_not.is_some()) {
+                        // Why is written above the list.
+                        self.sounds.push("menu_cancel");
+                    } else if j == self.active_profile {
                         self.back();
                     } else {
                         self.leave(Choice::Profile(j));
@@ -710,33 +739,37 @@ impl MainMenu {
                 let x1 = left;
                 let x0 = x1 - SAVES_WIDTH * k;
                 ui.rect(x0 - 50.0 * k, 0.0, SAVES_WIDTH * k + 50.0 * k, 544.0, [0.0, 0.0, 0.0, 0.63 * a]);
-                // The picked profile's plugins above the list.
+                // What is in the picked profile, above the list.
                 let picked = self.profiles.get(self.profile_sel);
                 let about: Vec<String> = match picked {
-                    Some(p) if p.name.is_some() => {
-                        let mut l = vec![format!("{} mods", p.mods.len())];
-                        l.extend(p.mods.iter().take(DETAIL_TOPS.len() - 1).cloned());
-                        l
-                    }
-                    // Only the plain game: how to make a profile (the LiveArea's Mods
-                    // button opens this page even with none on the card).
+                    // Only the plain game: how to add mods (the LiveArea's Mods button opens
+                    // this page even with none on the card).
                     _ if self.profiles.len() <= 1 => vec![
-                        "No mod profiles on the card yet.".to_string(),
-                        "PC: nvv-cooker --profile <name> --mods <a.esp,...>".to_string(),
-                        "Copy to ux0:data/newvitas/profiles/<name>/cooked".to_string(),
+                        "No mods on the card yet.".to_string(),
+                        "Cook them on the PC, then copy the folder".to_string(),
+                        "\"profiles\" to ux0:data/newvitas".to_string(),
                     ],
-                    _ => vec!["The game and its add-ons, no mods".to_string()],
+                    Some(p) => p.about((SAVES_WIDTH - 25.0) * k, |s| ui.measure(FONT, k, s)),
+                    None => Vec::new(),
                 };
-                for (j, d) in about.iter().enumerate().take(DETAIL_TOPS.len()) {
-                    ui.text(FONT, x0 + 10.0 * k, DETAIL_TOPS[j] * k, k, amber(1.0), Align::Left, d);
+                let up = about.len().min(ABOUT_LINES).saturating_sub(DETAIL_TOPS.len());
+                for (j, d) in about.iter().enumerate().take(ABOUT_LINES) {
+                    let y = DETAIL_TOPS[0] + (j as f32 - up as f32) * (DETAIL_TOPS[1] - DETAIL_TOPS[0]);
+                    ui.text(FONT, x0 + 10.0 * k, y * k, k, amber(1.0), Align::Left, d);
                 }
-                for (j, p) in self.profiles.iter().enumerate().take(SAVE_ROWS) {
-                    let y = SAVES_TOP * k + j as f32 * item;
+                let first = self.profile_sel.saturating_sub(SAVE_ROWS - 1);
+                for (j, p) in self.profiles.iter().enumerate().skip(first).take(SAVE_ROWS) {
+                    let y = SAVES_TOP * k + (j - first) as f32 * item;
                     if j == self.profile_sel {
                         highlight(ui, x0, y, SAVES_WIDTH * k - 5.0 * k, item);
                     }
-                    let row = if j == self.active_profile { format!("{}  (playing)", p.label()) } else { p.label().to_string() };
-                    ui.text(FONT, x1 - TEXT_IN * k, y + TEXT_DOWN * k, k, if j == self.profile_sel { amber(1.0) } else { amber(0.7) }, Align::Right, &row);
+                    let row = match (j == self.active_profile, &p.why_not) {
+                        (true, _) => format!("{}  (playing)", p.label()),
+                        (false, Some(_)) => format!("{}  (cannot start)", p.label()),
+                        (false, None) => p.label().to_string(),
+                    };
+                    let color = if p.why_not.is_some() { dim(1.0) } else if j == self.profile_sel { amber(1.0) } else { amber(0.7) };
+                    ui.text(FONT, x1 - TEXT_IN * k, y + TEXT_DOWN * k, k, color, Align::Right, &row);
                     self.hits.push(([x0, y, SAVES_WIDTH * k, item], Hit::Profile(j)));
                 }
             }
@@ -839,7 +872,7 @@ const SLIDE_LIMIT: u64 = 2 * 1024 * 1024;
 
 fn read_slide(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = nvv_cooked::files::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     if !(128..=SLIDE_LIMIT).contains(&size) {
         return None;
@@ -864,7 +897,7 @@ impl MenuArt {
     /// screen's background stands in.
     pub fn load(r: &mut Renderer, cooked: &Path, seed: u32) -> MenuArt {
         let menu = cooked.join("ui").join("menu");
-        let mut files: Vec<PathBuf> = (1..=99).map(|i| menu.join(format!("slide{i:02}.dds"))).take_while(|p| p.exists()).collect();
+        let mut files: Vec<PathBuf> = (1..=99).map(|i| menu.join(format!("slide{i:02}.dds"))).take_while(|p| nvv_cooked::files::exists(p)).collect();
         if files.is_empty() {
             files.push(cooked.join("ui").join("menu_bg.dds"));
         }
@@ -892,7 +925,7 @@ impl MenuArt {
             art.slide = r.textures.load_dds(gl, "main_menu_slide", &bytes, 0);
         }
         art.new_pan();
-        if let Ok(bytes) = std::fs::read(menu.join("title.dds")) {
+        if let Ok(bytes) = nvv_cooked::files::read(menu.join("title.dds")) {
             art.title_size = dds_size(&bytes).unwrap_or((512.0, 128.0));
             let gl = &r.gl;
             art.title = r.textures.load_dds(gl, "main_menu_title", &bytes, 0);
@@ -1062,7 +1095,7 @@ mod tests {
         let mut m = MainMenu::new(Vec::new());
         let mods = ENTRIES.iter().position(|(e, _)| *e == Entry::Mods).unwrap();
         assert!(!m.listed(mods) && !m.enabled(mods), "no profile: no MODS");
-        m.profiles.push(ModProfile { name: Some("Tweaks".into()), mods: vec!["Tweaks.esp".into()] });
+        m.profiles.push(ModProfile { name: Some("Tweaks".into()), mods: vec!["Tweaks.esp".into()], ..Default::default() });
         assert!(m.listed(mods) && m.enabled(mods));
         m.age = OPEN_AT + 1.0;
         m.open_mods();
@@ -1078,6 +1111,28 @@ mod tests {
             choice = choice.or(m.update(Input::default(), 0.016));
         }
         assert_eq!(choice, Some(Choice::Profile(1)));
+    }
+
+    #[test]
+    fn a_profile_that_cannot_start_is_listed_with_why_and_not_taken() {
+        let mut m = MainMenu::new(Vec::new());
+        let why = "Cook the mods again on the PC.";
+        m.profiles.push(ModProfile { name: Some("Old".into()), why_not: Some(why.into()), ..Default::default() });
+        m.age = OPEN_AT + 1.0;
+        m.open_mods();
+        m.update(Input { down: true, ..Default::default() }, 0.016);
+        m.update(Input { ok: true, ..Default::default() }, 0.016);
+        for _ in 0..200 {
+            assert_eq!(m.update(Input::default(), 0.016), None);
+        }
+        assert_eq!(m.page, Page::Mods);
+        let wide = |s: &str| s.len() as f32;
+        assert_eq!(m.profiles[1].about(12.0, wide).join(" "), why);
+        // What is in one that can: every mod while they fit, else how many more.
+        let of = |n: usize| ModProfile { name: Some("A".into()), mods: (0..n).map(|i| format!("Mod {i}.esp")).collect(), ..Default::default() }.about(100.0, wide);
+        assert_eq!(of(1), ["1 mod:", "Mod 0.esp"]);
+        assert_eq!((of(6).len(), of(6).last().unwrap().as_str()), (ABOUT_LINES, "Mod 5.esp"));
+        assert_eq!((of(9).len(), of(9).last().unwrap().as_str()), (ABOUT_LINES, "and 4 more"));
     }
 
     #[test]

@@ -223,7 +223,7 @@ impl Radio {
 
     /// Reads `radio/stations.txt` under the cooked folder (no stations without it).
     pub fn load(dir: &Path, mixer: Shared) -> Radio {
-        let text = std::fs::read_to_string(dir.join("radio").join("stations.txt")).unwrap_or_default();
+        let text = nvv_cooked::files::read_to_string(dir.join("radio").join("stations.txt")).unwrap_or_default();
         Radio::parse(&text, dir, mixer)
     }
 

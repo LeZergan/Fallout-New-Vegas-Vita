@@ -28,7 +28,7 @@ pub struct Outfits {
 impl Outfits {
     pub fn load(cooked: &std::path::Path) -> Outfits {
         let mut people: HashMap<u32, Person> = HashMap::new();
-        let text = std::fs::read_to_string(cooked.join("actors").join("outfits.txt")).unwrap_or_default();
+        let text = nvv_cooked::files::read_to_string(cooked.join("actors").join("outfits.txt")).unwrap_or_default();
         let opt = |s: &str| (s != "-").then(|| s.to_string());
         for l in text.lines() {
             let f: Vec<&str> = l.split(' ').collect();

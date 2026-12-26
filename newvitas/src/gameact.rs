@@ -235,7 +235,7 @@ pub fn read_look(dir: &std::path::Path, needs: Vec<LookFile>) -> LookRead {
             LookFile::Raw { key, actor, path } => {
                 let b = match (actor, path) {
                     (Some((sub, name)), _) => nvv_cooked::texpak::read_actor_file(dir, sub, &name),
-                    (None, Some(p)) => std::fs::read(p).ok(),
+                    (None, Some(p)) => nvv_cooked::files::read(p).ok(),
                     (None, None) => None,
                 };
                 out.raw.insert(key, b);

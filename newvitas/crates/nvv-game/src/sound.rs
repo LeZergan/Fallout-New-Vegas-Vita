@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex};
 struct Kind {
     min: f32,
     max: f32,
-    files: Vec<String>,
+    /// Shared by all that have the same: 4,900 creatures' sounds are 49 lists.
+    files: Arc<[String]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -190,18 +191,18 @@ impl GameSound {
     /// Reads `actors/sounds.txt` under the cooked folder `dir` (missing: no creature sounds).
     pub fn load(dir: &Path, mixer: Shared) -> GameSound {
         let mut creatures: HashMap<u32, HashMap<String, Kind>> = HashMap::new();
-        if let Ok(t) = std::fs::read_to_string(dir.join("actors").join("sounds.txt")) {
-            for l in t.lines() {
-                let f: Vec<&str> = l.split(' ').collect();
-                let (Some(r), Some(kind), Some(min), Some(max), Some(files)) = (f.first().and_then(|r| u32::from_str_radix(r, 16).ok()), f.get(1), f.get(2).and_then(|v| v.parse().ok()), f.get(3).and_then(|v| v.parse().ok()), f.get(4)) else { continue };
-                creatures.entry(r).or_default().insert(kind.to_string(), Kind { min, max, files: files.split(',').map(|s| format!("sound/{s}")).collect() });
+        if let Ok(t) = nvv_cooked::files::lines(dir.join("actors").join("sounds.txt")) {
+            let mut lists = nvv_cooked::table::Same::<Arc<[String]>>::default();
+            for l in t.lines().filter(|l| l.len() > 4) {
+                let (Some(r), Some(min), Some(max)) = (l.hex(0), l.f32(2), l.f32(3)) else { continue };
+                creatures.entry(r).or_default().insert(l.str(1).into_owned(), Kind { min, max, files: lists.of(&l, 4, |w| w.split(',').map(|s| format!("sound/{s}")).collect()) });
             }
         }
         let (mut footsteps, mut feet, mut creature_feet) = (HashMap::new(), HashMap::<u32, HashMap<u32, Kind>>::new(), HashMap::new());
-        if let Ok(t) = std::fs::read_to_string(dir.join("sound").join("footsteps.txt")) {
+        if let Ok(t) = nvv_cooked::files::read_to_string(dir.join("sound").join("footsteps.txt")) {
             for l in t.lines() {
                 let f: Vec<&str> = l.split(' ').collect();
-                let files = |w: &str| w.split(',').map(|s| format!("sound/{s}")).collect::<Vec<_>>();
+                let files = |w: &str| w.split(',').map(|s| format!("sound/{s}")).collect::<Arc<[String]>>();
                 let far = |w: Option<&&str>, or: f32| w.and_then(|w| w.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(or);
                 match f[..] {
                     ["fst", material, kind, takes, ..] => {
@@ -228,38 +229,38 @@ impl GameSound {
         let (mut items, mut item_generic) = (HashMap::new(), (None, None));
         let mut doors = HashMap::new();
         let mut blasts = HashMap::new();
-        let soun = |w: Option<&&str>| w.and_then(|w| u32::from_str_radix(w, 16).ok());
         for file in ["script_sounds.txt", "object_sounds.txt", "weather_sounds.txt", "item_sounds.txt", "ambient.txt"] {
-            let Ok(t) = std::fs::read_to_string(dir.join("sound").join(file)) else { continue };
+            let Ok(t) = nvv_cooked::files::lines(dir.join("sound").join(file)) else { continue };
             for l in t.lines() {
-                let f: Vec<&str> = l.split(' ').collect();
-                match f.first() {
-                    Some(&"item") => {
-                        if let Some(base) = soun(f.get(1)) {
-                            items.insert(base, (soun(f.get(2)), soun(f.get(3))));
+                match &*l.str(0) {
+                    "item" => {
+                        if let Some(base) = l.hex(1) {
+                            items.insert(base, (l.hex(2), l.hex(3)));
                         }
                         continue;
                     }
-                    Some(&"blast") => {
-                        if let Some(expl) = soun(f.get(1)) {
-                            blasts.insert(expl, f[2..].iter().filter_map(|s| soun(Some(s))).collect());
+                    "blast" => {
+                        if let Some(expl) = l.hex(1) {
+                            blasts.insert(expl, (2..l.len()).filter_map(|k| l.hex(k)).collect());
                         }
                         continue;
                     }
-                    Some(&"door") => {
-                        if let (Some(base), Some(s)) = (soun(f.get(1)), soun(f.get(2))) {
+                    "door" => {
+                        if let (Some(base), Some(s)) = (l.hex(1), l.hex(2)) {
                             doors.insert(base, s);
                         }
                         continue;
                     }
-                    Some(&"generic") => {
-                        item_generic = (soun(f.get(1)), soun(f.get(2)));
+                    "generic" => {
+                        item_generic = (l.hex(1), l.hex(2));
                         continue;
                     }
                     _ => {}
                 }
-                let (Some(id), Some(min), Some(max), Some(files)) = (f.first().and_then(|r| u32::from_str_radix(r, 16).ok()), f.get(1).and_then(|v| v.parse().ok()), f.get(2).and_then(|v| v.parse().ok()), f.get(3)) else { continue };
-                scripted.insert(id, Kind { min, max, files: files.split(',').map(|s| format!("sound/{s}")).collect() });
+                // (Most lines of the world's own sounds are not sounds: their first word says so.)
+                let Some(id) = l.hex(0).filter(|_| l.len() > 3) else { continue };
+                let (Some(min), Some(max)) = (l.f32(1), l.f32(2)) else { continue };
+                scripted.insert(id, Kind { min, max, files: l.str(3).split(',').map(|s| format!("sound/{s}")).collect() });
             }
         }
         GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, quiet: None, note: None, creatures, footsteps, feet, creature_feet, scripted, items, item_generic, doors, blasts, voice: Mutex::new(VoiceState::None), done: { let (tx, rx) = channel(); (tx, Mutex::new(rx)) }, generation: 0, rng: 0x1234_5678 }
@@ -717,7 +718,7 @@ impl GameSound {
         spawn(Box::new(move || {
             let bytes = match slice {
                 Some((_, off, len)) => read_slice(&path, off, len),
-                None => std::fs::read(&path).ok(),
+                None => nvv_cooked::files::read(&path).ok(),
             };
             let sound = bytes.and_then(|b| nvv_audio::decode(b, "ogg").ok());
             let _ = done.send(Decoded::Voice(gen, sound.map(Arc::new)));
@@ -756,7 +757,7 @@ impl GameSound {
 /// `len` bytes of a file from `off` (a voice in a part of the voice pack).
 pub fn read_slice(path: &std::path::Path, off: u64, len: usize) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = nvv_cooked::files::open(path).ok()?;
     f.seek(SeekFrom::Start(off)).ok()?;
     let mut b = vec![0u8; len];
     f.read_exact(&mut b).ok()?;

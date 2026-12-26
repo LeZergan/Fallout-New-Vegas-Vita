@@ -87,7 +87,7 @@ pub fn write(data: &Path, out: &Path, plugins: &[&str]) -> Result<Vec<String>, S
     let lower: Vec<String> = plugins.iter().map(|p| p.to_ascii_lowercase()).collect();
     let mut all = Vec::new();
     for (i, name) in plugins.iter().enumerate() {
-        let bytes = std::fs::read(data.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        let bytes = std::fs::read(fnv_vfs::layers::file(data, name)).map_err(|e| format!("{name}: {e}"))?;
         if bytes.len() < 24 {
             return Err(format!("{name}: not a plugin"));
         }

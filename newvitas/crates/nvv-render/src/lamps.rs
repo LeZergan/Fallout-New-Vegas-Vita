@@ -29,15 +29,14 @@ impl Lamp {
 /// (`<cell> <x> <y> <z> <radius> <brightest channel> <r> <g> <b>`); a cook from before the
 /// colours gives white ones.
 pub fn read(cooked: &Path) -> HashMap<u32, Vec<Lamp>> {
-    parse(&std::fs::read_to_string(cooked.join("interiors").join("lights.txt")).unwrap_or_default())
+    parse(nvv_cooked::files::lines(cooked.join("interiors").join("lights.txt")).unwrap_or_default().lines())
 }
 
-fn parse(text: &str) -> HashMap<u32, Vec<Lamp>> {
+fn parse(lines: nvv_cooked::table::Lines) -> HashMap<u32, Vec<Lamp>> {
     let mut out: HashMap<u32, Vec<Lamp>> = HashMap::new();
-    for l in text.lines() {
-        let mut words = l.split(' ');
-        let Some(cell) = words.next().and_then(|c| u32::from_str_radix(c, 16).ok()) else { continue };
-        let f: Vec<f32> = words.filter_map(|v| v.parse().ok()).collect();
+    for l in lines {
+        let Some(cell) = l.hex(0) else { continue };
+        let f: Vec<f32> = (1..l.len()).filter_map(|k| l.f32(k)).collect();
         if f.len() < 5 || f[3] <= 0.0 {
             continue;
         }
@@ -57,15 +56,13 @@ pub struct Outdoor {
 
 /// The worldspaces' lamps, from the cook's `world/lights.txt`
 /// (`<world> <x> <y> <z> <radius> <r> <g> <b> <reference> <starts disabled>`).
-pub fn read_outdoor(text: &str) -> HashMap<u32, Vec<Outdoor>> {
+pub fn read_outdoor(lines: nvv_cooked::table::Lines) -> HashMap<u32, Vec<Outdoor>> {
     let mut out: HashMap<u32, Vec<Outdoor>> = HashMap::new();
-    for l in text.lines() {
-        let w: Vec<&str> = l.split(' ').collect();
-        let id = |i: usize| w.get(i).and_then(|v| u32::from_str_radix(v, 16).ok());
-        let num = |i: usize| w.get(i).and_then(|v| v.parse::<f32>().ok());
+    for l in lines {
+        let (id, num) = (|i: usize| l.hex(i), |i: usize| l.f32(i));
         let at = |i: usize| Some(Vec3::new(num(i)?, num(i + 1)?, num(i + 2)?));
         if let (Some(world), Some(place), Some(radius), Some(colour), Some(reference)) = (id(0), at(1), num(4).filter(|r| *r > 0.0), at(5), id(8)) {
-            out.entry(world).or_default().push(Outdoor { lamp: Lamp { at: place, radius, colour }, reference, disabled: w.get(9) == Some(&"1") });
+            out.entry(world).or_default().push(Outdoor { lamp: Lamp { at: place, radius, colour }, reference, disabled: l.is(9, "1") });
         }
     }
     out
@@ -161,7 +158,7 @@ mod tests {
 
     #[test]
     fn both_lamp_files_read() {
-        let m = parse("000F3DD3 196 44 48 87 0.900 0.9 0.5 0.1\n000F3DD3 1 2 3 24 0.5\nnonsense\n00000001 1 2 3 0 0.5\n");
+        let m = parse(nvv_cooked::table::lines("000F3DD3 196 44 48 87 0.900 0.9 0.5 0.1\n000F3DD3 1 2 3 24 0.5\nnonsense\n00000001 1 2 3 0 0.5\n"));
         assert_eq!(m.len(), 1);
         let l = &m[&0xF3DD3];
         assert_eq!((l[0].at, l[0].radius, l[0].colour), (Vec3::new(196.0, 44.0, 48.0), 87.0, Vec3::new(0.9, 0.5, 0.1)));
@@ -170,7 +167,7 @@ mod tests {
 
     #[test]
     fn the_outdoor_lamps_read_and_the_nearest_lights_a_piece() {
-        let m = read_outdoor("000DA726 100 200 300 512 0.9 0.8 0.7 0010ABCD 1\n000DA726 1 2 3 0 1 1 1 00000001 0\nnonsense\n");
+        let m = read_outdoor(nvv_cooked::table::lines("000DA726 100 200 300 512 0.9 0.8 0.7 0010ABCD 1\n000DA726 1 2 3 0 1 1 1 00000001 0\nnonsense\n"));
         assert_eq!(m[&0xDA726], [Outdoor { lamp: Lamp { at: Vec3::new(100.0, 200.0, 300.0), radius: 512.0, colour: Vec3::new(0.9, 0.8, 0.7) }, reference: 0x10ABCD, disabled: true }]);
         let two = [lamp(0.0, 1.0), lamp(300.0, 1.0)];
         assert_eq!(reaching(&two, Vec3::new(120.0, 0.0, 0.0), 30.0), 1);

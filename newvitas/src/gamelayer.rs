@@ -150,7 +150,7 @@ struct Progress {
 }
 
 impl Progress {
-    fn new(mut file: std::fs::File, size: u64) -> Progress {
+    fn new(mut file: nvv_cooked::files::Cooked, size: u64) -> Progress {
         let (tx, pieces) = std::sync::mpsc::sync_channel(AHEAD_PIECES);
         let spawned = std::thread::Builder::new().name("nv_gamesnap_read".into()).stack_size(64 * 1024).spawn(move || {
             crate::cpu::background();
@@ -242,7 +242,7 @@ impl GameLayer {
             return GameLayer::Ready(state, 0.0);
         }
         let path = dir.join("game.snap");
-        let Ok(file) = std::fs::File::open(&path) else {
+        let Ok(file) = nvv_cooked::files::open(&path) else {
             return off("no cooked/game.snap".into());
         };
         let (tx, rx) = channel();
@@ -272,6 +272,7 @@ impl GameLayer {
                 crate::info!("Game layer: reading game.snap on its own thread");
                 crate::jobs::spawn(|| {
                     crate::gametalk::prepared_starts();
+                    crate::gametalk::own_times();
                     if crate::gametalk::prepared_times().is_some() {
                         let parts = crate::gametalk::parts_present().len();
                         crate::info!("Voices: timing table and {parts} parts ready on loader");
@@ -324,7 +325,7 @@ impl GameLayer {
         let GameLayer::Ready(state, _) = *self else { return Ok(None) };
         // A saved game is made on its own thread; the loading screen goes on until it is in.
         let restored = match save {
-            Some(s) => match poll_ahead(s.game_file(), s.game_checksum()) {
+            Some(s) => match poll_ahead(s.game_file(), s.game_checksum(), &s.meta.plugins) {
                 Some(r) => Some(r?),
                 None => return Ok(None),
             },
@@ -1242,12 +1243,12 @@ static AHEAD_TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// the world and the game as saved. On the main thread that held one frame 3.5-4.3 s of
 /// Continue on the Vita (2026-12-22). [`GameLayer::begin`] takes it.
 pub fn read_ahead(s: &nvv_game::saves::Slot) {
-    if let Err(e) = start_ahead(s.game_file(), s.game_checksum()) {
+    if let Err(e) = start_ahead(s.game_file(), s.game_checksum(), &s.meta.plugins) {
         crate::warn!("Game layer: the save's thread did not start ({e})");
     }
 }
 
-fn start_ahead(path: std::path::PathBuf, checksum: Option<u32>) -> std::io::Result<()> {
+fn start_ahead(path: std::path::PathBuf, checksum: Option<u32>, plugins: &[String]) -> std::io::Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     let (tx, rx) = channel();
     let file = path.clone();
@@ -1259,9 +1260,9 @@ fn start_ahead(path: std::path::PathBuf, checksum: Option<u32>) -> std::io::Resu
     // [ScePhyMemPartGame]"); the game's snapshot is decoded on 1 MiB.
     let mut started = Err(std::io::Error::other("not tried"));
     for stack in [2, 1] {
-        let (tx, file) = (tx.clone(), file.clone());
+        let (tx, file, plugins) = (tx.clone(), file.clone(), plugins.to_vec());
         started = std::thread::Builder::new().name("nv_saveread".into()).stack_size(stack * 1024 * 1024).spawn(move || {
-            if let Some(made) = make_saved(&file, checksum, || AHEAD_TURN.load(Relaxed) == turn) {
+            if let Some(made) = make_saved(&file, checksum, &plugins, || AHEAD_TURN.load(Relaxed) == turn) {
                 let _ = tx.send(made);
             }
         });
@@ -1276,7 +1277,7 @@ fn start_ahead(path: std::path::PathBuf, checksum: Option<u32>) -> std::io::Resu
 
 /// The game of this slot once made; None while its thread works (started here when it is
 /// not the slot read ahead).
-fn poll_ahead(path: std::path::PathBuf, checksum: Option<u32>) -> Option<Restored> {
+fn poll_ahead(path: std::path::PathBuf, checksum: Option<u32>, plugins: &[String]) -> Option<Restored> {
     use std::sync::mpsc::TryRecvError;
     let mut ahead = AHEAD.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(a) = ahead.as_ref().filter(|a| a.path == path && a.checksum == checksum) {
@@ -1289,19 +1290,19 @@ fn poll_ahead(path: std::path::PathBuf, checksum: Option<u32>) -> Option<Restore
         return Some(r);
     }
     drop(ahead);
-    match start_ahead(path.clone(), checksum) {
+    match start_ahead(path.clone(), checksum, plugins) {
         Ok(()) => None,
         // No thread to be had: made here, with a pause, rather than the load refused.
         Err(e) => {
             crate::warn!("Game layer: no thread for the save ({e}), made on this one");
-            make_saved(&path, checksum, || false)
+            make_saved(&path, checksum, plugins, || false)
         }
     }
 }
 
 /// The game saved at `file`: read, decoded, its world and the game on it. None when the
 /// game's data is not in and `wanted` says to stop waiting.
-fn make_saved(file: &std::path::Path, checksum: Option<u32>, wanted: impl Fn() -> bool) -> Option<Restored> {
+fn make_saved(file: &std::path::Path, checksum: Option<u32>, plugins: &[String], wanted: impl Fn() -> bool) -> Option<Restored> {
     let t = crate::now_us();
     let snap = match read_game_snapshot(file, checksum) {
         Ok(snap) => snap,
@@ -1319,6 +1320,11 @@ fn make_saved(file: &std::path::Path, checksum: Option<u32>, wanted: impl Fn() -
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
     let t_state = crate::now_us();
+    let fitted = FITTED.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let snap = match fit_game(snap, (file, checksum), plugins, fitted.as_deref(), &state.2.load_order) {
+        Ok(snap) => snap,
+        Err(e) => return Some(Err(e)),
+    };
     // The world as saved (its references, inventories, globals, the player's place),
     // then the game on it: a fresh world lost all of that on every Continue (the
     // clock back at 12:00, the inventory as new; found 2026-11-29 by the save probe).
@@ -1330,6 +1336,75 @@ fn make_saved(file: &std::path::Path, checksum: Option<u32>, wanted: impl Fn() -
         Ok((Box::new(g), format!("save read {:.0} ms, waited for the data {:.0}, world {:.0}, game {:.0}", ms(t, t_read), ms(t_read, t_state), ms(t_state, t_world), ms(t_world, crate::now_us()))))
     });
     Some(made.map_err(|e| format!("saved game did not restore ({e})")))
+}
+
+/// The load order the last save's world half was fitted to ([`fit_save`]); None: not known then.
+static FITTED: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+/// The plugins played, in load order: the game's data's, or before that is read the cook's list
+/// of them. None when neither says (a cook of before).
+fn plugins_now() -> Option<Vec<String>> {
+    if let Some(state) = STATE.get() {
+        return Some(state.2.load_order.clone());
+    }
+    let (cooked, list) = (std::path::Path::new(crate::config::cooked_dir()), nvv_cooked::files::PLUGINS_FILE);
+    // The plain game's list says nothing of the mods.
+    if nvv_cooked::files::stamp() != 0 && !nvv_cooked::files::layer_has(&cooked.join(list)) {
+        return None;
+    }
+    let names: Vec<String> = nvv_cooked::small::text(cooked, "", list)?.trim_start_matches('\u{feff}').lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    (!names.is_empty()).then_some(names)
+}
+
+/// Fits the world half `sv` of a save made with `plugins` to the ones played, or says to the
+/// player why it cannot be loaded. NVForever's half is fitted when it is made ([`fit_game`]).
+pub fn fit_save(plugins: &[String], sv: &mut nvv_game::save::SaveGame) -> Result<(), String> {
+    use nvv_game::save::Fit;
+    let now = if plugins.is_empty() { None } else { plugins_now() };
+    if let Some(now) = &now {
+        match nvv_game::save::fit(plugins, now) {
+            Fit::AsIs => {}
+            Fit::Missing(m) => return Err(nvv_game::save::missing_text(&m)),
+            Fit::Moved(r) => {
+                if !sv.remap(&r) {
+                    return Err("This save does not fit the plugins it lists".into());
+                }
+                crate::info!("Load: the save's {} plugins are in another order now, its forms moved", plugins.len());
+            }
+        }
+    }
+    *FITTED.lock().unwrap_or_else(|p| p.into_inner()) = now;
+    Ok(())
+}
+
+/// The game of a save made with `plugins`, fitted to the order `now` of the data read. The world
+/// half was fitted to `fitted`: the two must agree, or neither is loaded.
+fn fit_game(snap: fnv_game::game::GameSnapshot, (path, checksum): (&std::path::Path, Option<u32>), plugins: &[String], fitted: Option<&[String]>, now: &[String]) -> Result<fnv_game::game::GameSnapshot, String> {
+    use nvv_game::save::Fit;
+    if plugins.is_empty() {
+        return Ok(snap);
+    }
+    let fit = nvv_game::save::fit(plugins, now);
+    if fitted.is_some_and(|f| nvv_game::save::fit(plugins, f) != fit) {
+        return Err(format!("{} does not list the plugins of the game's data", nvv_cooked::files::PLUGINS_FILE));
+    }
+    let r = match fit {
+        Fit::AsIs => return Ok(snap),
+        Fit::Missing(m) => return Err(nvv_game::save::missing_text(&m)),
+        Fit::Moved(_) if fitted.is_none() => return Err(format!("the save's plugins are in another order now, and {} is missing", nvv_cooked::files::PLUGINS_FILE)),
+        Fit::Moved(r) => r,
+    };
+    drop(snap);
+    let bytes = nvv_game::saves::read_game_bytes(path, checksum)?;
+    let mut v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("cannot decode {} ({e})", path.display()))?;
+    drop(bytes);
+    nvv_game::save::remap_game(&mut v, &r, &fnv_game::game::SAVE_PAIR_FIELDS)?;
+    let mut snap: fnv_game::game::GameSnapshot = serde_json::from_value(v).map_err(|e| format!("cannot decode {} ({e})", path.display()))?;
+    let dropped = snap.drop_gone(|id| nvv_game::save::is_gone(id.0));
+    if dropped > 0 {
+        crate::warn!("Load: {dropped} things of the save were of no plugin it lists, left out");
+    }
+    Ok(snap)
 }
 
 fn read_game_snapshot(path: &std::path::Path, checksum: Option<u32>) -> Result<fnv_game::game::GameSnapshot, String> {
@@ -1361,19 +1436,29 @@ fn a_slot_read_ahead_is_the_slot_begun() {
         std::fs::write(slot(name), b"{}").unwrap();
     }
     let wait = |name: &str| loop {
-        if let Some(r) = poll_ahead(slot(name), None) {
+        if let Some(r) = poll_ahead(slot(name), None, &[]) {
             break r.err().unwrap();
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     };
-    start_ahead(slot("save0001"), None).unwrap();
+    start_ahead(slot("save0001"), None, &[]).unwrap();
     // Another slot never gets it, and the error names the file asked for.
     assert!(wait("save0002").contains("save0002"));
-    start_ahead(slot("save0001"), None).unwrap();
+    start_ahead(slot("save0001"), None, &[]).unwrap();
     assert!(wait("save0001").contains("save0001"));
     // Taken once: a load of the same slot later reads it again.
     assert!(AHEAD.lock().unwrap().is_none());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+impl GameLayer {
+    /// The game's word for `key`, else `english`.
+    pub fn word_of(&self, key: &str, english: &str) -> String {
+        match self {
+            GameLayer::Running(g, ..) => crate::gamewords::said(g, key, english),
+            _ => english.to_string(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1413,16 +1498,6 @@ fn door_use(flags: u32, name: Option<&str>, offered: bool) -> DoorUse {
         DoorUse::None
     } else {
         DoorUse::Free
-    }
-}
-
-impl GameLayer {
-    /// The game's word for `key`, else `english`.
-    pub fn word_of(&self, key: &str, english: &str) -> String {
-        match self {
-            GameLayer::Running(g, ..) => crate::gamewords::said(g, key, english),
-            _ => english.to_string(),
-        }
     }
 }
 

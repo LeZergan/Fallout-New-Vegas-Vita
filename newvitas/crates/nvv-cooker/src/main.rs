@@ -1,46 +1,58 @@
-//! nvv-cooker: makes New Vitas's cooked data from the player's own copy of Fallout: New Vegas
-//! (Steam, GOG or the Epic Games Store), for copying to the Vita's `ux0:data/newvitas/cooked`. It finds the game,
-//! picks the load order from the plugins there, and runs every cook step in order (the list in
-//! `steps.txt`, built in; the tools are the executables next to this one). The game's files are
-//! only read. A finished step is not run again: a cook cut short goes on where it stopped.
+//! nvv-cooker: makes New Vitas's data from your own copy of Fallout: New Vegas (Steam, GOG or
+//! Epic), and from your mods.
 //!
-//! Usage: nvv-cooker [--game <Fallout New Vegas folder or its Data>] [--out <folder>]
-//!                   [--from <step>] [--only <step>] [--steps <file>] [--list]
-//!                   [--profile <name> --mods <a.esp,b.esm,...>] [--code-page <1252|1251|1250|936>]
-//!                   [--jobs <n>] [--card <X:> | --copy | --no-copy]
+//! The simple way: double-click it. It finds the game, cooks it, cooks what lies in the `mods`
+//! folder next to it, and copies both to the Vita if one is connected through VitaShell's USB.
+//! Run it again whenever you like: only what changed is done.
 //!
-//! Steps that do not need each other run side by side, `--jobs` of them at most (each holds the
-//! game's records in memory, up to 2 GB), and the long ones use every processor themselves.
+//! Mods: put them in the `mods` folder as you downloaded them (.zip, .7z, .rar, a folder, or an
+//! .esp, .esm or .bsa on its own); `order.txt` there has their order, the last one winning, and a
+//! `-` before a name leaves that mod out. Or drop mods onto the cooker's icon: those make a set of
+//! their own. A mod with an installer gets what it recommends, and its choices are written beside it
+//! (`<mod>.choices.txt`) to be changed. Mods already in the game's Data folder: `--installed`. The Vita picks the set in its
+//! MODS screen; the plain game stays as it is, and mods take only the room of what they change.
+//! Data, textures, models, sounds and quests work; script extenders (NVSE, JIP) and ENB cannot.
 //!
-//! The Vita: at the end it looks for the card VitaShell shows over USB (ux0: as a drive) and,
-//! run in its own window, asks whether to copy the cooked folder to it (robocopy: only what
-//! changed, without the work files). `--card X:` copies to that drive, `--copy` to the one
-//! found without asking, `--no-copy` never copies.
+//! Usage: nvv-cooker [mods or the game's folder ...] [options]
+//!   --game <folder>       the game's folder, if it is not found (remembered)
+//!   --out <folder>        where the plain game's data goes (else `cooked` next to the cooker)
+//!   --mods-folder <dir>   another mods folder
+//!   --profile <name>      the name of the set of mods
+//!   --installed           cook the mods that are in the game's own Data folder
+//!   --mods <a.esp,b.esm>  only those of them
+//!   --no-mods             the plain game alone
+//!   --copy | --card <X:> | --no-copy   copy to the Vita without asking, to that drive, or never
+//!   --code-page <1252|1251|1250|936>   the language of the text, if it is guessed wrongly
+//!   --for <gameos|clean>  gameos: with the sharper textures GameOS has the memory for (some 450 MB); clean: the
+//!                         game alone, no additions, and those of an earlier cook are taken away. Else gameos
+//!   --jobs <n>            steps side by side (else as many as the PC's memory allows)
+//!   --verbose             everything the tools say, on the screen too (it is in cook-log.txt)
+//!   --ui, --look          for the window over it (New Vitas Cooker.exe)
+//!   --list, --only <step>, --from <step>, --steps <file>   for work on the cooker itself
 //!
 //! Translations: a Russian copy's language plugins (`<master>_lang.esp`) are loaded after the
-//! masters, and the code page of the text (Windows-1251 for Russian, 936/GBK for simplified
-//! Chinese) is read from the plugins' text (NVForever's guess) unless `--code-page` (or
-//! `NVF_CODE_PAGE`) names it. A copy in another code page than English's also has its Data
-//! folder's loose files read (its fonts and translated files are loose); a Chinese text has
-//! its characters drawn from a font of this PC (`nvv-cjkfont`; `NVV_CJK_FONT` names another).
+//! masters, and the text's code page is read from the plugins (Russian, Polish, Czech, Chinese; the
+//! Western languages need none). A translation made as a mod sets the code page of its set of mods. Where
+//! the shop installed the game once a language, the English one is cooked unless `--game` names another. A Chinese text has its characters
+//! drawn from a font of this PC (`NVV_CJK_FONT` names another).
 //!
-//! Mods: `--profile Name --mods A.esp,B.esm` cooks a mod profile, the game with those plugins
-//! loaded after its own (masters first, then in the order given), with the Data folder's loose
-//! files over the archives as in the game. It goes to `profiles/<Name>/cooked` next to the
-//! cooker (copied to the Vita as `ux0:data/newvitas/profiles/<Name>/cooked`), a whole cook of
-//! its own, and the Vita picks it in its Mods screen. Only mods made of data and assets work:
-//! nothing that needs NVSE, JIP or other script extenders, nor ENB.
-//!
-//! Nothing of the game is in New Vitas or in this program: what it writes comes from the copy
-//! it is pointed at, for that player's own use.
+//! Nothing of the game is in New Vitas or in this program: what it writes comes from the copy it is
+//! pointed at, for that player's own use. The game's folder is only read.
 
 mod achievements;
+mod find;
+mod fomod;
+mod kitchen;
+mod layer;
 mod logic;
+mod mods;
+mod report;
+mod speed;
+mod unzip;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::process::Command;
 use std::time::Instant;
 
 /// The steps, built in (`--steps` reads another list).
@@ -60,9 +72,6 @@ const LOAD_ORDER: [&str; 10] = [
     "TribalPack.esm",
     "CaravanPack.esm",
 ];
-
-/// About how much room the cooked folder takes (bytes), and the work files besides.
-const ROOM_NEEDED: u64 = 14 << 30;
 
 struct Step {
     name: String,
@@ -190,247 +199,181 @@ fn parse_steps(text: &str) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
+/// The options that take a value.
+const VALUED: [&str; 13] = ["--for", "--pack-to", "--steps", "--game", "--out", "--from", "--only", "--profile", "--mods", "--mods-folder", "--code-page", "--jobs", "--card"];
+
+/// What was dropped on the cooker's icon or named without an option.
+fn dropped(args: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut words = args.iter();
+    while let Some(a) = words.next() {
+        if VALUED.contains(&a.as_str()) {
+            words.next();
+        } else if !a.starts_with("--") {
+            out.push(PathBuf::from(a));
+        }
+    }
+    out
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let has = |name: &str| args.iter().any(|a| a == name);
     let steps_text = match opt("--steps") {
         Some(p) => std::fs::read_to_string(&p).unwrap_or_else(|e| fail(&format!("cannot read {p}: {e}"))),
         None => STEPS.to_string(),
     };
-    let mut steps = parse_steps(&steps_text).unwrap_or_else(|e| fail(&e));
-    if args.iter().any(|a| a == "--list") {
+    let steps = parse_steps(&steps_text).unwrap_or_else(|e| fail(&e));
+    if has("--list") {
         for s in &steps {
             println!("{}{:12} {} {}", if s.optional { "?" } else { " " }, s.name, s.tool, s.args.join(" "));
         }
         return;
     }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!").trim_start()).collect::<Vec<_>>().join("\n"));
+    if has("--help") || has("-h") {
+        println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
         return;
     }
+    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look", "--pack"].contains(&a.as_str())) {
+        fail(&format!("{a}: no such option (nvv-cooker --help shows them)"));
+    }
+    if has("--pack") {
+        return pack(opt("--out").as_deref().map(Path::new).unwrap_or_else(|| fail("--pack: which folder? (--out <cooked folder>)")), opt("--pack-to").as_deref().map(Path::new));
+    }
+    if has("--ui") {
+        report::turn_on();
+    }
+    speed::own();
     println!("New Vitas cooker {}", env!("CARGO_PKG_VERSION"));
-    println!("It reads your own copy of Fallout: New Vegas and writes the data the Vita needs.");
-    println!("Nothing of the game is in New Vitas: this is made from your copy, for your own use.\n");
+    println!("It makes the Vita's data from your own copy of Fallout: New Vegas. The game's folder is only read.\n");
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
 
-    // The game.
-    let data = match opt("--game") {
-        Some(g) => data_dir(Path::new(&g)).unwrap_or_else(|| fail(&format!("no FalloutNV.esm under {g} (give the game's folder or its Data folder)"))),
-        None => find_game().unwrap_or_else(|| fail("Fallout: New Vegas was not found (Steam, GOG or Epic Games). Give its folder: nvv-cooker --game \"C:\\...\\Fallout New Vegas\"")),
+    // The game: named, dropped, named before, or where the shops put it.
+    let (games, given): (Vec<PathBuf>, Vec<PathBuf>) = dropped(&args).into_iter().partition(|p| find::is_game(p));
+    let kept = here.join("game-folder.txt");
+    let named = opt("--game").map(PathBuf::from).or_else(|| games.into_iter().next());
+    let data = match &named {
+        Some(g) => {
+            let d = find::data_dir(g).unwrap_or_else(|| fail(&format!("no FalloutNV.esm under {} (give the game's folder or its Data folder)", g.display())));
+            let _ = std::fs::write(&kept, d.to_string_lossy().as_bytes());
+            d
+        }
+        None => std::fs::read_to_string(&kept)
+            .ok()
+            .and_then(|t| find::data_dir(Path::new(t.trim())))
+            .or_else(find::game)
+            .unwrap_or_else(|| fail("Fallout: New Vegas was not found (Steam, GOG or Epic Games).\nDrop the game's folder onto the cooker's icon, or run: nvv-cooker --game \"C:\\...\\Fallout New Vegas\"")),
     };
-    println!("Game: {}", data.display());
+    println!("Game:    {}", data.display());
+    let others = find::other_languages(&data);
+    if !others.is_empty() {
+        println!("Other languages here (--game \"<one of these>\" cooks it instead):");
+        others.iter().for_each(|o| println!("  {}", o.display()));
+    }
     let base: Vec<&str> = LOAD_ORDER.iter().copied().filter(|p| data.join(p).is_file()).collect();
     let missing: Vec<&str> = LOAD_ORDER.iter().copied().filter(|p| !base.contains(p)).collect();
-    // A mod profile: the plugins after the game's own.
-    let profile = opt("--profile").map(|n| profile_name(&n).unwrap_or_else(|| fail(&format!("the profile name {n:?} must be 1-24 letters, digits, - or _"))));
-    let mods = opt("--mods").map(|m| mod_list(&data, &base, &m)).unwrap_or_default();
-    if !mods.is_empty() && profile.is_none() {
-        fail("--mods needs --profile <name>: a mod profile is cooked apart from the plain game");
-    }
-    if !mods.is_empty() {
-        // The tools read the Data folder's loose files too (nvv_cook::Vfs), as the game does.
-        std::env::set_var("NVV_LOOSE_DATA", "1");
-    }
     // A translated copy's language plugins (a Russian copy: the text of each master in
     // `<master>_lang.esp`, fonts.md §2.1), after the masters, as NVForever loads them.
-    let langs: Vec<String> = base
-        .iter()
-        .map(|m| format!("{}_lang.esp", m.trim_end_matches(".esm")))
-        .filter(|l| data.join(l).is_file() && !mods.iter().any(|m| m.eq_ignore_ascii_case(l)))
-        .collect();
-    let plugins: Vec<&str> = base.iter().copied().chain(langs.iter().map(String::as_str)).chain(mods.iter().map(String::as_str)).collect();
+    let langs: Vec<String> = base.iter().map(|m| format!("{}_lang.esp", m.trim_end_matches(".esm"))).filter(|l| data.join(l).is_file()).collect();
+    let plugins: Vec<&str> = base.iter().copied().chain(langs.iter().map(String::as_str)).collect();
     println!("Plugins: {}", plugins.join(", "));
+    if !missing.is_empty() {
+        println!("Not in this copy (left out): {}", missing.join(", "));
+    }
     // The code page of their text, for every tool (fnv_util::text reads NVF_CODE_PAGE).
-    let page = code_page(opt("--code-page"), &data, &plugins);
+    let (page, fixed) = code_page(opt("--code-page"), &data, &plugins);
     std::env::set_var(fnv_util::text::ENV, page.number().to_string());
     if page != fnv_util::text::CodePage::Windows1252 || !langs.is_empty() {
         // A translation's fonts and files are loose in the Data folder (a Russian copy's
         // fonts, fonts.md §2.1): read over the archives, as the game does.
-        std::env::set_var("NVV_LOOSE_DATA", "1");
-    }
-    if let Some(p) = &profile {
-        println!("Mod profile: {p} ({} mods)", mods.len());
-    }
-    if !missing.is_empty() {
-        println!("Not in this copy (left out): {}", missing.join(", "));
+        std::env::set_var(fnv_vfs::layers::LOOSE_ENV, "1");
     }
 
+    report::tell("game", &[&data.to_string_lossy()]);
+    report::tell("text", &[&page.number().to_string(), if langs.is_empty() { "" } else { "translated" }]);
+    report::tell("addons", &[&base.iter().filter(|p| !p.eq_ignore_ascii_case("FalloutNV.esm")).count().to_string(), &(LOAD_ORDER.len() - 1).to_string()]);
+
     // Where the tools and NVForever's schemas are: next to this program.
-    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
     let schemas = [here.join("schemas"), here.join("..").join("schemas"), here.join("../../../nvforever/schemas")]
         .into_iter()
         .find(|p| p.join("fnv").is_dir() && p.join("nif").is_dir())
         .unwrap_or_else(|| fail(&format!("NVForever's schemas (schemas/fnv and schemas/nif) are not next to {}", here.display())));
 
-    // Where the cooked data goes.
-    let default_out = match &profile {
-        Some(p) => here.join("profiles").join(p).join("cooked"),
-        None => here.join("cooked"),
+    let folder = opt("--mods-folder").map_or_else(|| here.join("mods"), PathBuf::from);
+    let out = opt("--out").map_or_else(|| here.join("cooked"), PathBuf::from);
+    let k = kitchen::Kitchen {
+        here: here.clone(),
+        schemas,
+        data: data.clone(),
+        steps: steps_text,
+        jobs: opt("--jobs").and_then(|n| n.parse::<usize>().ok()).unwrap_or_else(speed::jobs).max(1),
+        page,
+        fixed,
+        verbose: has("--verbose"),
+        finer: for_gameos(opt("--for").as_deref()).unwrap_or_else(|e| fail(&e)),
     };
-    let out = PathBuf::from(opt("--out").unwrap_or_else(|| default_out.to_string_lossy().into_owned()));
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| fail(&format!("cannot make {}: {e}", out.display())));
-    // What the Vita's Mods screen shows of it.
-    if let Some(p) = &profile {
-        let text = format!("name {p}
-mods {}
-", mods.join(" "));
-        std::fs::write(out.join("profile.txt"), text).unwrap_or_else(|e| fail(&format!("cannot write profile.txt: {e}")));
-    }
-    let work = out.join("_work");
-    let done_dir = work.join("done");
-    std::fs::create_dir_all(&done_dir).unwrap_or_else(|e| fail(&format!("cannot make {}: {e}", done_dir.display())));
-    let logic_dir = work.join("logic");
-    println!("Cooked data: {}", out.display());
-    if let Some(free) = free_bytes(&out) {
-        println!("Free there: {:.1} GiB (about {:.0} GiB are needed)", free as f64 / (1u64 << 30) as f64, ROOM_NEEDED as f64 / (1u64 << 30) as f64);
-        if free < ROOM_NEEDED {
-            println!("Warning: that may not be enough room.");
+    if has("--look") {
+        // For the window: how things stand. Nothing is written but the mods folder and its list.
+        make_mods_folder(&folder);
+        for (on, name) in mods::listed(&folder) {
+            report::tell("mod", &[if on { "1" } else { "0" }, &name]);
         }
+        let (ready, secs, other) = k.look(&out, &plugins).unwrap_or_else(|e| fail(&e));
+        report::tell("cooked", &[if ready { "1" } else { "0" }, &format!("{secs:.0}"), if other { "1" } else { "0" }]);
+        report::tell("room", &[&kitchen::ROOM_NEEDED.to_string()]);
+        for c in vita_cards() {
+            report::tell("card", &[&c]);
+        }
+        report::tell("looked", &[]);
+        return;
     }
 
-    // A different copy or load order than the cook already there: start again.
-    let manifest = manifest_text(&data, &plugins, page);
-    let old = std::fs::read_to_string(out.join("cook-manifest.txt")).unwrap_or_default();
-    if !old.is_empty() && first_lines(&old) != first_lines(&manifest) {
-        println!("The folder holds a cook of another copy or load order: every step runs again.");
-        let _ = std::fs::remove_dir_all(&done_dir);
-        let _ = std::fs::create_dir_all(&done_dir);
-    }
-    std::fs::write(out.join("cook-manifest.txt"), &manifest).unwrap_or_else(|e| fail(&format!("cannot write the manifest: {e}")));
-    // The Vita reads its text in the same code page.
-    nvv_cooked::text::write(&out, page).unwrap_or_else(|e| fail(&format!("cannot write {}: {e}", nvv_cooked::text::FILE)));
+    // The mods.
+    let set = if has("--no-mods") { None } else { mod_set(&here, &folder, &data, &plugins, &given, opt("--mods"), has("--installed"), opt("--profile")) };
 
-    let from = opt("--from");
-    let only = opt("--only");
+    let (from, only) = (opt("--from"), opt("--only"));
     if let Some(n) = from.as_ref().or(only.as_ref()) {
         if !steps.iter().any(|s| &s.name == n) {
             fail(&format!("no step named {n} (nvv-cooker --list shows them)"));
         }
     }
-    let log: Log = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(out.join("cook-log.txt")).ok());
-    let fill = |a: &str| -> Vec<String> {
-        if a == "{plugins}" {
-            return plugins.iter().map(|p| p.to_string()).collect();
-        }
-        vec![a
-            .replace("{data}", &data.to_string_lossy())
-            .replace("{esm}", &schemas.join("fnv").to_string_lossy())
-            .replace("{nif}", &schemas.join("nif").to_string_lossy())
-            .replace("{out}", &out.to_string_lossy())
-            .replace("{logic}", &logic_dir.to_string_lossy())]
-    };
-
     let total = Instant::now();
-    let (mut state, deferred_pack) = schedule(&mut steps, &out, &done_dir, only.as_deref(), from.as_deref())
-        .unwrap_or_else(|e| fail(&format!("cannot invalidate cook marker: {e}")));
-    let jobs = opt("--jobs").and_then(|n| n.parse::<usize>().ok()).unwrap_or_else(default_jobs).max(1);
-    let run_step = |k: usize| -> (bool, f32) {
-        let s = &steps[k];
-        let args: Vec<String> = s.args.iter().flat_map(|a| fill(a)).collect();
-        println!("\n[{}/{}] {} ...", k + 1, steps.len(), s.name);
-        note(&log, &format!("== step {} ({} {})", s.name, s.tool, args.join(" ")));
-        let t = Instant::now();
-        let result = match s.tool.as_str() {
-            "@achievements" => achievements::schema_file(&steam_dirs())
-                .ok_or_else(|| "Steam's copy of the game's achievement list is not on this PC".to_string())
-                .and_then(|f| achievements::write(&f, &out))
-                .map(|l| vec![l]),
-            "@logic" => logic::write(&data, &logic_dir, &plugins).map_err(|e| format!("error: {e}")),
-            tool => run_tool(&here, tool, &args, &s.name, &log).then(Vec::new).ok_or_else(String::new),
-        };
-        let result = result.and_then(|lines| {
-            if full_weapons(s) && !has_weapon_motion(&out) {
-                Err("no weapon motion found in output. Check the nvv-actors build and source data.".to_string())
-            } else {
-                Ok(lines)
-            }
-        });
-        let ok = result.is_ok();
-        for l in result.unwrap_or_else(|e| vec![e]).iter().filter(|l| !l.is_empty()) {
-            say(&s.name, l, &log);
-        }
-        (ok, t.elapsed().as_secs_f32())
-    };
-    let mut skipped_optional = Vec::new();
-    let mut failed: Option<(usize, f32)> = None;
-    std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::channel::<(usize, bool, f32)>();
-        let mut running = 0;
-        loop {
-            // A step that failed lets those running end, and starts no other.
-            while failed.is_none() && running < jobs {
-                let ready = |k: &usize| state[*k] == State::Waiting && steps[*k].after.iter().all(|&a| state[a] == State::Done);
-                let Some(k) = (0..steps.len()).find(ready) else { break };
-                let s = &steps[k];
-                // A step reading the logic plugins after they were dropped (a cook done, run
-                // again with --from): they are made again first (a second's work).
-                if s.tool != "@logic" && s.args.iter().any(|a| a.contains("{logic}")) && !logic_dir.join(plugins[0]).is_file() {
-                    println!("  (the logic plugins are made again first)");
-                    if let Err(e) = logic::write(&data, &logic_dir, &plugins) {
-                        fail(&format!("the logic plugins: {e}"));
-                    }
-                }
-                state[k] = State::Running;
-                running += 1;
-                let (tx, run_step) = (tx.clone(), &run_step);
-                scope.spawn(move || {
-                    let (ok, secs) = run_step(k);
-                    let _ = tx.send((k, ok, secs));
-                });
-            }
-            if running == 0 {
-                break;
-            }
-            let Ok((k, ok, secs)) = rx.recv() else { break };
-            running -= 1;
-            state[k] = State::Done;
-            let s = &steps[k];
-            if ok {
-                let _ = std::fs::write(done_dir.join(&s.name), format!("{secs:.0} s\n"));
-                let left = state.iter().filter(|st| **st != State::Done).count();
-                println!("  {} done in {} ({left} to go)", s.name, duration(secs));
-                note(&log, &format!("{} done in {secs:.0} s", s.name));
-            } else if s.optional {
-                println!("  {} did not work; going on without it", s.name);
-                skipped_optional.push(s.name.clone());
-            } else if failed.is_none() {
-                failed = Some((k, secs));
-                if running > 0 {
-                    println!("\nThe step {} failed; waiting for the others running ...", s.name);
-                }
-            }
-        }
-    });
-    if let Some((k, secs)) = failed {
-        println!("\nThe step {} failed after {}. Its output is in {}.", steps[k].name, duration(secs), out.join("cook-log.txt").display());
-        println!("Run nvv-cooker again to go on from there (the steps done are kept).");
-        wait_if_own_window();
-        std::process::exit(1);
+    if !k.game(&out, &plugins, from.as_deref(), only.as_deref()).unwrap_or_else(|e| fail(&e)) {
+        return; // One step alone, and the packing left for later: said there.
     }
-    // The logic copies are work files (`hostility` reads them too): dropped once every step is done.
-    if steps.iter().all(|s| done_dir.join(&s.name).exists()) {
-        let _ = std::fs::remove_dir_all(&logic_dir);
+    let mut made: Option<String> = None;
+    if let Some(set) = set.filter(|_| only.is_none()) {
+        k.mods(&out, &here.join("profiles").join(&set.id), &plugins, &set).unwrap_or_else(|e| fail(&e));
+        made = Some(set.id);
     }
-    println!("\nThe cook is done in {}.", duration(total.elapsed().as_secs_f32()));
-    if !skipped_optional.is_empty() {
-        println!("Left out: {}", skipped_optional.join(", "));
-    }
-    if deferred_pack {
-        println!("Weapons changed. Run --only texpak before copying the cooked data.");
-        return;
-    }
+    println!("\nEverything is ready ({}).", duration(total.elapsed().as_secs_f32()));
+    let layer = made.as_ref().map(|p| here.join("profiles").join(p).join("cooked"));
+
     // Straight to the Vita when it is connected (VitaShell's USB), or the card named.
-    let copied = match card_to_copy(opt("--card"), args.iter().any(|a| a == "--copy"), args.iter().any(|a| a == "--no-copy")) {
-        Some(card) => copy_to_card(&out, &card, profile.as_deref()),
-        None => false,
-    };
+    let copied = card_to_copy(opt("--card"), has("--copy"), has("--no-copy"))
+        .is_some_and(|card| copy_to_card(&out, &card, None) && made.as_ref().zip(layer.as_ref()).is_none_or(|(p, l)| copy_to_card(l, &card, Some(p))));
     if !copied {
-        match &profile {
-            Some(p) => println!("Copy the folder {} to the Vita as ux0:data/newvitas/profiles/{p}/cooked", out.display()),
-            None => println!("Copy the folder {} to the Vita as ux0:data/newvitas/cooked", out.display()),
+        println!("\nTo the Vita (VitaShell: SELECT for USB, then run the cooker again and say yes; or by FTP):");
+        println!("  {}  ->  ux0:data/newvitas/cooked   (without its _work folder)", out.display());
+        if let (Some(p), Some(l)) = (&made, &layer) {
+            println!("  {}  ->  ux0:data/newvitas/profiles/{p}/cooked", l.display());
         }
-        println!("(VitaShell: USB or FTP; leave out its _work folder; or run the cooker again with the Vita connected and --copy).");
+    }
+    report::tell("ready", &[&out.to_string_lossy(), if copied { "copied" } else { "" }]);
+    if made.is_some() {
+        println!("On the Vita, choose the mods in the main menu's MODS screen.");
     }
     wait_if_own_window();
+}
+
+/// The player's one choice: whether the data is for GameOS, with its additions, or clean.
+fn for_gameos(given: Option<&str>) -> Result<bool, String> {
+    match given {
+        None | Some("gameos") => Ok(true),
+        Some("clean") => Ok(false),
+        Some(other) => Err(format!("--for {other}: gameos or clean")),
+    }
 }
 
 /// A profile's name as given, if it is one: 1 to 24 letters, digits, `-` or `_` (it names a
@@ -440,64 +383,99 @@ fn profile_name(n: &str) -> Option<String> {
     ok.then(|| n.to_string())
 }
 
-/// The mods of `--mods` (comma-separated plugin names in the Data folder), in load order:
-/// the master files (.esm) first, then the others, each as given; each one's masters must be
-/// loaded before it.
-fn mod_list(data: &Path, base: &[&str], list: &str) -> Vec<String> {
-    let mut mods: Vec<String> = Vec::new();
-    for m in list.split(',').map(str::trim).filter(|m| !m.is_empty()) {
-        let lower = m.to_ascii_lowercase();
-        if !(lower.ends_with(".esp") || lower.ends_with(".esm")) {
-            fail(&format!("{m} is not a plugin (.esp or .esm)"));
-        }
-        if !data.join(m).is_file() {
-            fail(&format!("{m} is not in {}", data.display()));
-        }
-        if base.iter().any(|p| p.eq_ignore_ascii_case(m)) || mods.iter().any(|p| p.eq_ignore_ascii_case(m)) {
-            continue;
-        }
-        mods.push(m.to_string());
+/// The folder name for a set called `text`.
+fn profile_id(text: &str) -> String {
+    let id: String = text.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let id = id.split('_').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("_");
+    // A name in other letters keeps a number of its own, or two such sets would share a folder.
+    let other = text.chars().any(|c| c.is_alphanumeric() && !c.is_ascii());
+    let id: String = id.chars().take(if other { 15 } else { 24 }).collect();
+    let id = id.trim_matches('_');
+    match (other, id.is_empty()) {
+        (false, _) => id.to_string(),
+        (true, empty) => format!("{}_{:08x}", if empty { "Set" } else { id }, layer::hash(text.as_bytes(), layer::HASH) as u32),
     }
-    // Masters before plugins (the game loads them so), else as given.
-    mods.sort_by_key(|m| !m.to_ascii_lowercase().ends_with(".esm"));
-    let mut loaded: Vec<String> = base.iter().map(|p| p.to_ascii_lowercase()).collect();
-    for m in &mods {
-        let masters = plugin_masters(&data.join(m)).unwrap_or_else(|e| fail(&format!("{m}: {e}")));
-        let lacking: Vec<&String> = masters.iter().filter(|x| !loaded.contains(&x.to_ascii_lowercase())).collect();
-        if !lacking.is_empty() {
-            fail(&format!("{m} needs {} loaded before it (add it to --mods, or it is not in this copy)", lacking.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
-        }
-        loaded.push(m.to_ascii_lowercase());
-    }
-    mods
 }
 
-/// The masters a plugin names in its header (TES4's MAST fields).
-fn plugin_masters(path: &Path) -> Result<Vec<String>, String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut head = [0u8; 24];
-    f.read_exact(&mut head).map_err(|e| e.to_string())?;
-    if &head[..4] != b"TES4" {
-        return Err("not a Fallout: New Vegas plugin (no TES4 header)".into());
+/// Makes the mods folder if there is none; whether it was made.
+fn make_mods_folder(folder: &Path) -> bool {
+    let first = !folder.exists();
+    if first {
+        let _ = std::fs::create_dir_all(folder);
+        let _ = std::fs::write(folder.join("PUT MODS HERE.txt"), mods::README);
     }
-    let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
-    let mut body = vec![0u8; size];
-    f.read_exact(&mut body).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    let mut p = 0;
-    while p + 6 <= body.len() {
-        let sig = &body[p..p + 4];
-        let n = u16::from_le_bytes([body[p + 4], body[p + 5]]) as usize;
-        let end = (p + 6 + n).min(body.len());
-        if sig == b"MAST" {
-            let s = &body[p + 6..end];
-            let s = s.split(|b| *b == 0).next().unwrap_or(s);
-            out.push(String::from_utf8_lossy(s).into_owned());
+    first
+}
+
+/// The mods to cook: those dropped, those in the game's folder when asked, else those of the mods folder.
+#[allow(clippy::too_many_arguments)]
+fn mod_set(here: &Path, folder: &Path, data: &Path, own: &[&str], given: &[PathBuf], named: Option<String>, installed: bool, profile: Option<String>) -> Option<mods::Set> {
+    let first = make_mods_folder(folder);
+    let sources = if given.is_empty() { mods::ordered(folder) } else { given.to_vec() };
+    let unpacked = here.join("profiles").join(layer::WORK);
+    let mut taken = Vec::new();
+    if !sources.is_empty() {
+        println!("\nMods{}:", if given.is_empty() { format!(" (in {})", folder.display()) } else { String::new() });
+    }
+    for s in &sources {
+        match mods::take(s, &unpacked, own) {
+            Ok(m) => {
+                println!("  {}", m.name);
+                for n in &m.notes {
+                    println!("    note: {n}");
+                }
+                taken.push(m);
+            }
+            Err(e) => println!("  LEFT OUT: {e}"),
         }
-        p = end;
     }
-    Ok(out)
+    // In the game's own folder.
+    let there: Vec<String> = mods::in_the_games_folder(data, own);
+    let ask = !installed && named.is_none() && sources.is_empty() && !there.is_empty();
+    let there = match named {
+        Some(list) => {
+            let list: Vec<String> = list.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
+            if let Some(m) = list.iter().find(|m| !data.join(m).is_file()) {
+                fail(&format!("{m} is not in {}", data.display()));
+            }
+            list
+        }
+        None if installed || (ask && own_console() && yes(&format!("\nThe game's own folder has mods: {}.\nCook them for the Vita too?", there.join(", ")))) => there,
+        None => {
+            if ask {
+                println!("\nThe game's own folder has mods ({}): --installed cooks them too.", there.join(", "));
+            }
+            Vec::new()
+        }
+    };
+    if taken.is_empty() && there.is_empty() {
+        if first {
+            println!("\nNo mods. To add some, put them in {} and run the cooker again.", folder.display());
+        }
+        return None;
+    }
+    let title = profile.unwrap_or_else(|| match (given.is_empty(), taken.first()) {
+        (false, Some(m)) => m.name.clone(),
+        _ if taken.is_empty() => "Installed".to_string(),
+        _ => "Mods".to_string(),
+    });
+    let id = Some(profile_id(&title)).filter(|i| profile_name(i).is_some()).unwrap_or_else(|| "Mods".to_string());
+    let set = mods::Set::new(id, title, taken, &there, data, own);
+    for (p, lacks) in &set.lacking {
+        println!("  LEFT OUT: {p} needs {lacks}, which is not here");
+    }
+    if !set.order.is_empty() {
+        println!("  Load order: {}", set.order.join(", "));
+    }
+    Some(set)
+}
+
+fn yes(question: &str) -> bool {
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "s" | "si" | "sí" | "sì" | "д" | "да" | "t" | "tak" | "a" | "ano" | "j" | "ja" | "o" | "oui")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -507,85 +485,9 @@ enum State {
     Done,
 }
 
-/// The cook's log file, written by every step running.
-type Log = Mutex<Option<std::fs::File>>;
-
-/// Steps run side by side: three, fewer on a small processor (they come on top of the cell
-/// cook, which uses every processor).
-fn default_jobs() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 3)
-}
-
-/// A step's line, on the screen and in the log.
-fn say(step: &str, line: &str, log: &Log) {
-    println!("  {step}: {line}");
-    note(log, &format!("{step}: {line}"));
-}
-
-/// Runs `tool` (an executable next to the cooker) with `args` for `step`, its output shown and
-/// logged.
-fn run_tool(here: &Path, tool: &str, args: &[String], step: &str, log: &Log) -> bool {
-    let exe = here.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
-    if !exe.is_file() {
-        println!("  {} is missing next to the cooker", exe.display());
-        note(log, &format!("missing tool {}", exe.display()));
-        return false;
-    }
-    let mut command = Command::new(&exe);
-    // The small development fixture must never replace a complete cook.
-    if step == "weapons" { command.env_remove("NVV_WEAPONS_FEW"); }
-    let child = command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-    let mut child = match child {
-        Ok(c) => c,
-        Err(e) => {
-            println!("  {tool} did not start: {e}");
-            return false;
-        }
-    };
-    // Both streams to the screen (the last lines) and the log (all of it).
-    let (out, err) = (child.stdout.take(), child.stderr.take());
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let readers: Vec<_> = [out.map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), err.map(|e| Box::new(e) as Box<dyn std::io::Read + Send>)]
-        .into_iter()
-        .flatten()
-        .map(|r| {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                use std::io::BufRead;
-                for l in std::io::BufReader::new(r).lines().map_while(Result::ok) {
-                    let _ = tx.send(l);
-                }
-            })
-        })
-        .collect();
-    drop(tx);
-    for l in rx {
-        say(step, &l, log);
-    }
-    for r in readers {
-        let _ = r.join();
-    }
-    match child.wait() {
-        Ok(s) if s.success() => true,
-        Ok(s) => {
-            note(log, &format!("{tool} ended with {s}"));
-            false
-        }
-        Err(e) => {
-            note(log, &format!("{tool}: {e}"));
-            false
-        }
-    }
-}
-
-fn note(log: &Log, line: &str) {
-    if let Some(f) = log.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        let _ = writeln!(f, "{line}");
-    }
-}
-
 fn fail(msg: &str) -> ! {
     eprintln!("{msg}");
+    report::tell("failed", &[&msg.trim().replace('\n', " ")]);
     wait_if_own_window();
     std::process::exit(2)
 }
@@ -642,11 +544,7 @@ fn card_to_copy(given: Option<String>, copy: bool, never: bool) -> Option<String
         }
         [one] if copy => Some(one.clone()),
         [one] if own_console() => {
-            print!("\nA Vita is connected through VitaShell ({one}). Copy the cooked data to it now? [y/N] ");
-            let _ = std::io::stdout().flush();
-            let mut answer = String::new();
-            let _ = std::io::stdin().read_line(&mut answer);
-            matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "s" | "si" | "sí").then(|| one.clone())
+            yes(&format!("\nA Vita is connected through VitaShell ({one}). Copy the cooked data to it now?")).then(|| one.clone())
         }
         [_] => None,
         many => {
@@ -657,27 +555,41 @@ fn card_to_copy(given: Option<String>, copy: bool, never: bool) -> Option<String
 }
 
 /// Copies the cooked folder to the card with robocopy: the files that changed, without the
-/// work folder, the loose models, clips and parts the packs hold, nor backups and logs.
+/// work folder, the loose models, clips and parts the packs hold, nor backups and logs. What says
+/// that the data is whole (`layer.txt`, `cook-id.txt`) goes last, so that a copy cut short is not
+/// played. Of mods, files the card has from before and the set has no longer go too.
 fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> bool {
     let dest = match profile {
         Some(p) => format!("{card}\\data\\newvitas\\profiles\\{p}\\cooked"),
         None => format!("{card}\\data\\newvitas\\cooked"),
     };
-    println!("\nCopying to the Vita: {dest} (only what changed; the first time takes a while) ...");
+    println!("\nCopying {} to the Vita: {dest} (only what changed) ...", if profile.is_some() { "the mods" } else { "the game" });
+    let last = ["data/data.idx", "layer.txt", "cook-id.txt"];
+    for f in last {
+        let (from, to) = (std::fs::read(out.join(f)).ok(), Path::new(&dest).join(f));
+        if from.is_none() || std::fs::read(&to).ok() != from {
+            let _ = std::fs::remove_file(to);
+        }
+    }
     let actors = out.join("actors");
-    let status = Command::new("robocopy")
-        .arg(out)
-        .arg(&dest)
-        .args(["/E", "/MT:8", "/R:2", "/W:2", "/NFL", "/NDL", "/NJH", "/NP", "/XD"])
-        .arg(out.join("_work"))
-        .arg(actors.join("models"))
-        .arg(actors.join("anims"))
-        .arg(actors.join("parts"))
-        .args(["/XF", "*.bak*", "*.zip", "cook-log.txt"])
-        .status();
-    match status.map(|s| s.code().unwrap_or(16)) {
+    let mut copy = Command::new("robocopy");
+    copy.arg(out).arg(&dest).args(["/E", "/MT:8", "/R:2", "/W:2", "/FFT", "/NFL", "/NDL", "/NJH", "/NP"]);
+    if profile.is_some() {
+        copy.arg("/PURGE");
+    }
+    copy.arg("/XD").arg(out.join("_work")).arg(actors.join("models")).arg(actors.join("anims")).arg(actors.join("parts"));
+    copy.args(["/XF", "*.bak*", "*.zip", "*.new", "cook-log.txt", "cook-manifest.txt", "data.idx"]).args(&last[1..]);
+    match copied(&mut copy, out, Path::new(&dest)).map(|s| s.code().unwrap_or(16)) {
         // robocopy: 0 to 7 are success (what it copied, skipped or found extra).
         Ok(code) if code < 8 => {
+            for f in last.iter().filter(|f| out.join(f).is_file()) {
+                if let Err(e) = std::fs::copy(out.join(f), Path::new(&dest).join(f)) {
+                    println!("The copy to the Vita failed at its last file ({e}).");
+                    return false;
+                }
+            }
+            tidy_card(out, Path::new(&dest));
+            tidy_finer(out, Path::new(&dest));
             println!("Copied to the Vita ({dest}).");
             true
         }
@@ -689,6 +601,79 @@ fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> bool {
             println!("robocopy did not run ({e}); copy the folder by hand.");
             false
         }
+    }
+}
+
+/// Takes the larger textures off the card when the cook has none any more.
+fn tidy_finer(out: &Path, dest: &Path) {
+    let (made, there) = (layer::finer_files(out), layer::finer_files(dest));
+    if made.is_empty() && there.iter().filter(|f| std::fs::remove_file(f).is_ok()).count() > 0 {
+        println!("The GameOS textures of an earlier copy were removed from the card.");
+    }
+}
+
+/// Takes away the single files an earlier copy put on the card that lie in the pack now. Others there are left.
+fn tidy_card(out: &Path, dest: &Path) {
+    let Some(pack) = nvv_cooked::datapack::DataPack::open(out) else { return };
+    let names: Vec<String> = pack.files().iter().map(|(n, _)| n.to_string()).collect();
+    let gone = names.iter().filter(|n| std::fs::remove_file(dest.join(n)).is_ok()).count();
+    if gone > 0 {
+        nvv_cooked::datapack::empty_folders(dest, &names);
+        println!("{gone} single files of an earlier copy are in the pack now and were removed from the card.");
+    }
+}
+
+/// `--pack`: puts the single files of a cook made before into its pack; with `--pack-to` into a new folder, the
+/// cook left as it is and its big files shared with the new one (hard links) where the disk allows.
+fn pack(out: &Path, to: Option<&Path>) {
+    let Some(to) = to else {
+        return kitchen::together(out).unwrap_or_else(|e| fail(&e));
+    };
+    let done = || -> std::io::Result<()> {
+        if to.exists() && std::fs::read_dir(to)?.next().is_some() {
+            return Err(std::io::Error::other(format!("{} is not empty", to.display())));
+        }
+        let start = Instant::now();
+        std::fs::create_dir_all(to)?;
+        let Some(m) = nvv_cooked::datapack::write(out, to, false)? else {
+            return Err(std::io::Error::other("there is no cook with single files"));
+        };
+        for f in layer::files(out).iter().filter(|f| !nvv_cooked::datapack::takes(f) && !f.starts_with("data/") && !["actors/models/", "actors/anims/", "actors/parts/", "cook-log"].iter().any(|d| f.starts_with(d)) && !f.contains(".bak") && !f.ends_with(".new")) {
+            let at = to.join(f);
+            std::fs::create_dir_all(at.parent().unwrap_or(to))?;
+            // The small ones are written over by later cooks: copies.
+            let big = std::fs::metadata(out.join(f))?.len() > 1 << 20;
+            if !big || std::fs::hard_link(out.join(f), &at).is_err() {
+                std::fs::copy(out.join(f), &at)?;
+            }
+        }
+        println!("{} files put into {} ({:.0} MiB, {} big lists as tables, {} packed, {} kept once for several names), in {}: {}", m.files, m.parts + 1, m.bytes as f64 / f64::from(1 << 20), m.tables, m.packed, m.twins, duration(start.elapsed().as_secs_f32()), to.display());
+        Ok(())
+    };
+    done().unwrap_or_else(|e| fail(&e.to_string()));
+}
+
+/// Runs `copy`, telling the window how far it is.
+fn copied(copy: &mut Command, from: &Path, to: &Path) -> std::io::Result<std::process::ExitStatus> {
+    if !report::on() {
+        return copy.status();
+    }
+    // What has to go: files the card lacks or has in another size (about: one changed in place counts not).
+    let size = |p: PathBuf| std::fs::metadata(p).map(|m| m.len()).ok();
+    let loose = ["actors/models/", "actors/anims/", "actors/parts/"];
+    let whole: u64 = layer::files(from).iter().filter(|f| !loose.iter().any(|l| f.starts_with(l))).filter_map(|f| size(from.join(f)).filter(|s| size(to.join(f)) != Some(*s))).sum();
+    report::tell("copy", &[&whole.to_string()]);
+    let start = Instant::now();
+    let mut child = copy.stdout(std::process::Stdio::null()).spawn()?;
+    loop {
+        if let Some(s) = child.try_wait()? {
+            return Ok(s);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let used = speed::of_child(&child);
+        let (gone, sent) = (start.elapsed().as_secs_f32(), used.written);
+        let left = if sent > 0 { gone * whole.saturating_sub(sent) as f32 / sent as f32 } else { 0.0 };
+        kitchen::progress(used, gone, left, (sent >> 20) as usize, (whole >> 20) as usize, &["copy"]);
     }
 }
 
@@ -711,7 +696,7 @@ fn own_console() -> bool {
     let mut ids = [0u32; 4];
     // SAFETY: the list has room for `count` process ids, as the function asks.
     let n = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
-    n == 1
+    n == 1 && !report::on()
 }
 
 #[cfg(not(windows))]
@@ -730,199 +715,76 @@ fn duration(secs: f32) -> String {
     }
 }
 
-/// What the cook was made from: the cooker's version, the copy, the plugins and their sizes.
+/// What the cook was made from: the copy, the plugins and archives and their sizes.
 fn manifest_text(data: &Path, plugins: &[&str], page: fnv_util::text::CodePage) -> String {
     let mut t = format!("data {}\nplugins {}\ntext {}\n", data.display(), plugins.join(" "), page.number());
+    let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
     for p in plugins {
-        let size = std::fs::metadata(data.join(p)).map(|m| m.len()).unwrap_or(0);
-        t += &format!("plugin {p} {size}\n");
+        t += &format!("plugin {p} {}\n", size(&data.join(p)));
     }
-    t += &format!("cooker {}\n", env!("CARGO_PKG_VERSION"));
-    t
+    let stems: Vec<String> = plugins.iter().map(|p| p.rsplit_once('.').map_or(*p, |(s, _)| s).to_ascii_lowercase()).collect();
+    let mut archives: Vec<(String, u64)> = std::fs::read_dir(data)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().to_ascii_lowercase(), e.path()))
+        .filter(|(n, _)| n.ends_with(".bsa") && (n.starts_with("fallout - ") || n == "update.bsa" || stems.iter().any(|s| n.starts_with(s.as_str()))))
+        .map(|(n, p)| (n, size(&p)))
+        .collect();
+    archives.sort();
+    for (n, size) in archives {
+        t += &format!("archive {size} {n}\n");
+    }
+    t + &format!("cooker {}\n", env!("CARGO_PKG_VERSION"))
 }
 
-/// The lines naming the copy and its plugins (not the cooker's version).
-fn first_lines(t: &str) -> String {
-    t.lines().filter(|l| l.starts_with("data ") || l.starts_with("plugin") || l.starts_with("text ")).collect::<Vec<_>>().join("\n")
+/// Whether a cook made from `old` has to be made again for `new` (a line an older cooker did not write, and the
+/// cooker's version, are no reason; nor is where the game lies: its files' names and sizes tell one copy from another,
+/// and the same folder can be written in several ways).
+fn another_copy(old: &str, new: &str) -> bool {
+    let of = |t: &str, kind: &str| t.lines().filter(|l| l.split(' ').next() == Some(kind)).map(str::to_string).collect::<Vec<_>>();
+    ["plugins", "plugin", "text", "archive"].iter().any(|k| {
+        let was = of(old, k);
+        !was.is_empty() && was != of(new, k)
+    })
 }
 
 /// The code page of the plugins' text: `--code-page`, else `NVF_CODE_PAGE`, else guessed
 /// from their names and lines (NVForever's `fnv_esm::text_guess`: Cyrillic in 1251, GBK
-/// Chinese in 936), else Windows-1252 (English, and the Western European languages).
-fn code_page(given: Option<String>, data: &Path, plugins: &[&str]) -> fnv_util::text::CodePage {
+/// Chinese in 936, Polish and Czech in 1250), else Windows-1252 (English, and the Western European
+/// languages). Second: whether the player named it, so that mods do not change it.
+fn code_page(given: Option<String>, data: &Path, plugins: &[&str]) -> (fnv_util::text::CodePage, bool) {
     use fnv_util::text::CodePage;
     if let Some(n) = given {
         let page = CodePage::from_name(&n).unwrap_or_else(|| fail(&format!("--code-page {n}: not one of 1252, 1251, 1250 or 936 (gbk)")));
         println!("Text: {page} (--code-page)");
-        return page;
+        return (page, true);
     }
     match fnv_util::text::configured(None) {
         Ok(Some(page)) => {
             println!("Text: {page} ({})", fnv_util::text::ENV);
-            return page;
+            return (page, true);
         }
         Ok(None) => {}
         Err(e) => fail(&e),
     }
-    let opened: Vec<fnv_esm::Plugin> = plugins.iter().filter_map(|p| fnv_esm::Plugin::open(data.join(p)).ok()).collect();
-    let guess = fnv_esm::text_guess::guess(&opened);
-    match guess.code_page {
-        Some(page) => {
-            println!("Text: {page} (read from {})", guess.supporting_plugins().join(", "));
-            page
+    match guessed_page(plugins.iter().map(|p| data.join(p))) {
+        Some((page, from)) => {
+            println!("Text: {page} (read from {from})");
+            (page, false)
         }
         None => {
             println!("Text: {} (--code-page names another)", CodePage::Windows1252);
-            CodePage::Windows1252
+            (CodePage::Windows1252, false)
         }
     }
 }
 
-/// The Data folder of a game folder (or the Data folder itself).
-fn data_dir(p: &Path) -> Option<PathBuf> {
-    [p.to_path_buf(), p.join("Data")].into_iter().find(|d| d.join("FalloutNV.esm").is_file())
-}
-
-/// The game where Steam, GOG or the Epic Games Store put it: the install's registry keys,
-/// else Steam's libraries, else the Epic Games launcher's installs.
-fn find_game() -> Option<PathBuf> {
-    find_game_registry_or_steam().or_else(find_game_epic)
-}
-
-/// The Epic Games Store's copy: each game the launcher installed has a manifest
-/// (`%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item`, JSON) naming its
-/// `InstallLocation`; the one with FalloutNV.esm is the game. Else its usual folders.
-fn find_game_epic() -> Option<PathBuf> {
-    let program_data = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    let manifests = program_data.join("Epic").join("EpicGamesLauncher").join("Data").join("Manifests");
-    if let Ok(dir) = std::fs::read_dir(&manifests) {
-        for e in dir.flatten() {
-            let p = e.path();
-            if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("item")) {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
-            if let Some(d) = json_string(&text, "InstallLocation").and_then(|loc| data_dir(Path::new(&loc))) {
-                return Some(d);
-            }
-        }
-    }
-    let drives = ["C", "D", "E", "F"];
-    for drive in drives {
-        for sub in [r"Program Files\Epic Games", "Epic Games"] {
-            for name in ["FalloutNewVegas", "Fallout New Vegas", "FalloutNV"] {
-                if let Some(d) = data_dir(&PathBuf::from(format!(r"{drive}:\{sub}\{name}"))) {
-                    return Some(d);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// The string value of `key` in a JSON text (its first occurrence), its escapes undone:
-/// enough for the launcher's manifests without a JSON reader.
-fn json_string(text: &str, key: &str) -> Option<String> {
-    let at = text.find(&format!("\"{key}\""))?;
-    let rest = &text[at + key.len() + 2..];
-    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
-                }
-                other => out.push(other),
-            },
-            c => out.push(c),
-        }
-    }
-    None
-}
-
-/// The game where Steam or GOG put it: the install's registry keys, else Steam's libraries.
-fn find_game_registry_or_steam() -> Option<PathBuf> {
-    let keys = [
-        (r"HKLM\SOFTWARE\WOW6432Node\Bethesda Softworks\FalloutNV", "Installed Path"),
-        (r"HKLM\SOFTWARE\Bethesda Softworks\FalloutNV", "Installed Path"),
-        (r"HKLM\SOFTWARE\WOW6432Node\GOG.com\Games\1454587428", "path"),
-        (r"HKLM\SOFTWARE\GOG.com\Games\1454587428", "path"),
-    ];
-    for (key, value) in keys {
-        if let Some(d) = reg_value(key, value).and_then(|p| data_dir(Path::new(&p))) {
-            return Some(d);
-        }
-    }
-    for steam in steam_dirs() {
-        let vdf = std::fs::read_to_string(steam.join("steamapps").join("libraryfolders.vdf")).unwrap_or_default();
-        let mut libraries = vec![steam.clone()];
-        for l in vdf.lines() {
-            let l = l.trim();
-            if let Some(rest) = l.strip_prefix("\"path\"") {
-                let p = rest.trim().trim_matches('"').replace("\\\\", "\\");
-                libraries.push(PathBuf::from(p));
-            }
-        }
-        for lib in libraries {
-            if let Some(d) = data_dir(&lib.join("steamapps").join("common").join("Fallout New Vegas")) {
-                return Some(d);
-            }
-        }
-    }
-    None
-}
-
-/// Where Steam is installed (from the registry, else its usual folder).
-fn steam_dirs() -> Vec<PathBuf> {
-    let mut steams: Vec<PathBuf> = Vec::new();
-    for (key, value) in [(r"HKCU\Software\Valve\Steam", "SteamPath"), (r"HKLM\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath")] {
-        if let Some(p) = reg_value(key, value) {
-            steams.push(PathBuf::from(p));
-        }
-    }
-    steams.push(PathBuf::from(r"C:\Program Files (x86)\Steam"));
-    steams.retain(|p| p.is_dir());
-    steams.dedup();
-    steams
-}
-
-/// A registry value read with Windows' own `reg query` (no crate, no rights needed).
-fn reg_value(key: &str, value: &str) -> Option<String> {
-    if !cfg!(windows) {
-        return None;
-    }
-    let out = Command::new("reg").args(["query", key, "/v", value]).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines().find_map(|l| {
-        let l = l.trim();
-        let rest = l.strip_prefix(value)?.trim_start();
-        let rest = rest.strip_prefix("REG_SZ").or_else(|| rest.strip_prefix("REG_EXPAND_SZ"))?;
-        Some(rest.trim().to_string())
-    })
-}
-
-/// Free room on the drive holding `p`, from Windows' `fsutil` (None elsewhere or if it is
-/// not told).
-fn free_bytes(p: &Path) -> Option<u64> {
-    if !cfg!(windows) {
-        return None;
-    }
-    let full = std::fs::canonicalize(p).ok()?;
-    let s = full.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-    let drive = s.get(..2)?;
-    let out = Command::new("fsutil").args(["volume", "diskfree", drive]).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    // The first number on the "free bytes" line (the wording follows Windows' language; the
-    // first line is the free bytes available to the caller).
-    let line = text.lines().next()?;
-    let digits: String = line.split(':').nth(1)?.split('(').next()?.chars().filter(char::is_ascii_digit).collect();
-    digits.parse().ok()
+/// The code page the plugins' text is in, and the plugins that say so; None when nothing speaks against 1252.
+fn guessed_page(plugins: impl Iterator<Item = PathBuf>) -> Option<(fnv_util::text::CodePage, String)> {
+    let opened: Vec<fnv_esm::Plugin> = plugins.filter_map(|p| fnv_esm::Plugin::open(p).ok()).collect();
+    let guess = fnv_esm::text_guess::guess(&opened);
+    guess.code_page.map(|page| (page, guess.supporting_plugins().join(", ")))
 }
 
 #[cfg(test)]
@@ -999,13 +861,13 @@ mod tests {
         assert!(!resume_weapons(s, true, true, false));
     }
 
-    /// An Epic Games manifest's install folder, its backslashes escaped as JSON writes them.
     #[test]
-    fn reads_an_epic_manifests_install_folder() {
-        let text = r#"{ "FormatVersion": 0, "DisplayName": "Fallout: New Vegas", "InstallLocation" : "D:\\Epic Games\\FalloutNewVegas", "x": "\u00e9" }"#;
-        assert_eq!(json_string(text, "InstallLocation").as_deref(), Some(r"D:\Epic Games\FalloutNewVegas"));
-        assert_eq!(json_string(text, "x").as_deref(), Some("\u{e9}"));
-        assert_eq!(json_string(text, "Missing"), None);
+    fn sets_named_in_other_letters_have_folders_of_their_own() {
+        assert_eq!((profile_id("My Mods 1.2").as_str(), profile_id("---").as_str()), ("My_Mods_1_2", ""));
+        let (a, b) = (profile_id("Русский перевод"), profile_id("Русская озвучка"));
+        assert!(a != b && a.starts_with("Set_") && profile_name(&a).is_some() && profile_name(&b).is_some());
+        let long = profile_id("Spolszczenie całej gry i wszystkich dodatków");
+        assert!(long.starts_with("Spolszczenie_ca") && profile_name(&long).is_some(), "{long}");
     }
 
     #[test]
@@ -1021,12 +883,12 @@ mod tests {
     /// Dead Money names FalloutNV.esm as its master (run where the game is installed).
     #[test]
     fn reads_a_plugins_masters() {
-        let Some(game) = find_game() else { return };
-        let dm = game.join("Data/DeadMoney.esm");
+        let Some(data) = find::game() else { return };
+        let dm = data.join("DeadMoney.esm");
         if !dm.is_file() {
             return;
         }
-        assert_eq!(plugin_masters(&dm).unwrap(), vec!["FalloutNV.esm".to_string()]);
+        assert_eq!(mods::header(&dm).unwrap().needs, vec!["FalloutNV.esm".to_string()]);
         assert!(profile_name("My_Mods-1").is_some() && profile_name("").is_none() && profile_name("a b").is_none());
     }
 }
@@ -1038,24 +900,57 @@ mod step_tests {
     #[test]
     fn the_built_in_list_is_sound() {
         let steps = parse_steps(STEPS).unwrap();
-        // 43, then placedfx (1e09d182f), air (the HUD's breath meter), ambient (6163a739c), pools
-        // (94528252d), marks (5588fb1f9) and impactfx (what shots strike).
+        // 48, `pictures` and `finer`; without `furniture`, which `loot` writes too, and `voicepak`, which `voices` does;
+        // and `impactfx` (what shots strike).
         assert_eq!(steps.len(), 49);
         let k = |n: &str| steps.iter().position(|s| s.name == n).unwrap();
-        for n in ["placedfx", "air", "ambient", "pools", "marks", "impactfx"] {
+        for n in ["placedfx", "air", "ambient", "pools", "marks", "pictures", "impactfx"] {
             k(n);
         }
         // Every step waits only for steps above it, so every one gets its turn.
         assert!(steps.iter().enumerate().all(|(i, s)| s.after.iter().all(|&a| a < i)));
-        assert_eq!(steps[k("gamesnap")].after, [k("logic")]);
-        // The main line goes on past the steps beside it.
-        assert_eq!(steps[k("survey")].after, [k("logic")]);
-        assert_eq!(steps[k("loading")].after, [k("creator")]);
+        let after = |n: &str| steps[k(n)].after.iter().map(|&a| steps[a].name.as_str()).collect::<Vec<_>>();
+        assert_eq!((after("gamesnap"), after("survey")), (vec!["logic"], vec!["logic"]));
         // The cells leave out what the objects' lists name, and those need the survey's.
-        assert_eq!((&steps[k("objects")].after[..], &steps[k("destruct")].after[..]), (&[k("survey")][..], &[k("objects")][..]));
-        assert_eq!(steps[k("world")].after, [k("destruct")]);
-        assert_eq!(steps[k("texpak")].after.len(), steps.len() - 1);
+        assert_eq!((after("objects"), after("destruct"), after("world")), (vec!["survey"], vec!["objects"], vec!["destruct"]));
+        // Who carries what is read by the arms, and the stances go into the weapons' files.
+        assert_eq!((after("arms"), after("creatureattacks")), (vec!["hostility", "weapons"], vec!["actors", "weapons"]));
+        // The packing waits for every step but the one that goes by the pack.
+        assert_eq!((steps[k("texpak")].after.len(), after("finer"), k("finer")), (k("texpak"), vec!["texpak"], steps.len() - 1));
         assert!(steps[k("achievements")].optional);
+        assert!(kitchen::READS.iter().all(|(n, _)| steps.iter().any(|s| s.name == *n)));
+    }
+
+    #[test]
+    fn another_copy_is_noticed_and_an_older_cookers_manifest_kept() {
+        let (old, new) = ("data D\nplugins a\nplugin a 5\ncooker 0.0.9\n", "data D\nplugins a\nplugin a 5\narchive 9 fallout - meshes.bsa\ncooker 0.1.0\n");
+        assert!(!another_copy(old, new) && !another_copy(new, new));
+        assert!(!another_copy(new, &new.replace("data D", "data E:/moved")));
+        assert!(another_copy(new, &new.replace("archive 9", "archive 8")) && another_copy(old, &new.replace("a 5", "a 6")));
+    }
+
+    #[test]
+    fn the_player_has_two_choices_and_clean_leaves_no_larger_textures() {
+        assert_eq!((for_gameos(None), for_gameos(Some("gameos")), for_gameos(Some("clean"))), (Ok(true), Ok(true), Ok(false)));
+        assert!(for_gameos(Some("both")).is_err());
+        let d = std::env::temp_dir().join(format!("nvv-two-{}", std::process::id()));
+        let (out, card) = (d.join("out"), d.join("card"));
+        for f in [&out, &card] {
+            std::fs::create_dir_all(f.join("textures")).unwrap();
+            std::fs::create_dir_all(f.join("_work/done")).unwrap();
+            for n in ["textures/fine.idx", "textures/fine.0.pak", "textures/near.pak", "_work/done/finer", "_work/done/texpak"] {
+                std::fs::write(f.join(n), "x").unwrap();
+            }
+        }
+        tidy_finer(&out, &card);
+        assert_eq!(layer::finer_files(&card).len(), 2, "a cook for GameOS keeps them on the card");
+        assert!(kitchen::leave_out_finer(&out).unwrap());
+        assert!(layer::finer_files(&out).is_empty() && !out.join("_work/done/finer").exists());
+        assert!(out.join("textures/near.pak").is_file() && out.join("_work/done/texpak").is_file());
+        assert!(!kitchen::leave_out_finer(&out).unwrap(), "nothing left to take");
+        tidy_finer(&out, &card);
+        assert!(layer::finer_files(&card).is_empty() && card.join("textures/near.pak").is_file());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

@@ -784,22 +784,19 @@ impl ActorSet {
     }
 
     fn load_with(dir: &Path, programs: impl FnOnce() -> Result<[(glow::Program, Uniforms); PROGRAMS], String>) -> Option<Result<ActorSet, String>> {
-        let text = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("actors.txt")).ok()?;
-        let placed = fmt::read_placed(&text);
+        let placed = fmt::placed(nvv_cooked::files::lines(dir.join(fmt::ACTOR_DIR).join("actors.txt")).ok()?.lines());
         // Walk clips by reference (`nvv-actors`: `actors/walk.txt`, "REF clip" a line).
-        let walks: HashMap<u32, String> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("walk.txt"))
+        let walks: HashMap<u32, String> = nvv_cooked::files::lines(dir.join(fmt::ACTOR_DIR).join("walk.txt"))
             .unwrap_or_default()
             .lines()
-            .filter_map(|l| {
-                let (r, c) = l.split_once(' ')?;
-                Some((u32::from_str_radix(r, 16).ok()?, c.trim().to_string()))
-            })
+            .filter(|l| l.len() > 1)
+            .filter_map(|l| Some((l.hex(0)?, l.rest(1))))
             .collect();
         let walk: Vec<Option<String>> = placed.iter().map(|p| walks.get(&p.form_id).cloned()).collect();
         // Limping clips by skeleton (`nvv-actors`: `actors/hurt.txt`; none in older cooks).
-        let hurt = fmt::read_hurt(&std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("hurt.txt")).unwrap_or_default());
+        let hurt = fmt::read_hurt(&nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("hurt.txt")).unwrap_or_default());
         // Initially disabled (`actors/disabled.txt`): hidden until the game enables them.
-        let disabled: std::collections::HashSet<u32> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("disabled.txt"))
+        let disabled: std::collections::HashSet<u32> = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("disabled.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| u32::from_str_radix(l.trim(), 16).ok())
@@ -826,7 +823,7 @@ impl ActorSet {
         let (tx, rx) = channel();
         let (clip_tx, clip_rx) = channel();
         // The seated loop by skeleton (`nvv-actors --opening`): "<skeleton> <clip> ...".
-        let sit_text = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("sit.txt")).unwrap_or_default();
+        let sit_text = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("sit.txt")).unwrap_or_default();
         let sit: HashMap<String, String> = sit_text
             .lines()
             .filter_map(|l| {
@@ -835,7 +832,7 @@ impl ActorSet {
             })
             .collect();
         // Movement clips' speeds ("<clip> <units a second>"; a later line wins).
-        let speeds: HashMap<String, f32> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("clip_speeds.txt"))
+        let speeds: HashMap<String, f32> = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("clip_speeds.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {
@@ -843,7 +840,7 @@ impl ActorSet {
                 Some((n.to_string(), v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)?))
             })
             .collect();
-        let bounds: HashMap<String, [f32; 3]> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("bounds.txt"))
+        let bounds: HashMap<String, [f32; 3]> = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("bounds.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {
@@ -853,7 +850,7 @@ impl ActorSet {
                 Some((n, [half()?, half()?, half()?]))
             })
             .collect();
-        let forward: HashMap<String, f32> = std::fs::read_to_string(dir.join(fmt::ACTOR_DIR).join("forward.txt"))
+        let forward: HashMap<String, f32> = nvv_cooked::files::read_to_string(dir.join(fmt::ACTOR_DIR).join("forward.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {
@@ -3838,7 +3835,7 @@ static SHINE: std::sync::OnceLock<HashMap<String, (f32, f32)>> = std::sync::Once
 /// environment map a mirror of the ambient and sun light].
 fn shine_of(dir: Option<&Path>, name: Option<&str>) -> [f32; 3] {
     let table = SHINE.get_or_init(|| {
-        dir.and_then(|d| std::fs::read_to_string(d.join(fmt::ACTOR_DIR).join("shine.txt")).ok())
+        dir.and_then(|d| nvv_cooked::files::read_to_string(d.join(fmt::ACTOR_DIR).join("shine.txt")).ok())
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {

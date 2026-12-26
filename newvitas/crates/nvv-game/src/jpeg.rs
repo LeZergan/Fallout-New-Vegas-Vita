@@ -504,7 +504,7 @@ fn scan(data: &[u8], comps: &mut [Comp], q: &[[f32; 64]; 4], dc: &[Option<Huff>;
 /// The film file: `NVJ1`, then width, height, frames a second times 1000 and the number of
 /// pictures (each a u32 little endian), then per picture its offset and length, then the JPEGs.
 pub struct Film {
-    file: std::fs::File,
+    file: nvv_cooked::files::Cooked,
     pub w: usize,
     pub h: usize,
     pub fps: f32,
@@ -608,7 +608,7 @@ impl<T> Playback<T> {
 
 impl Film {
     pub fn open(path: &std::path::Path) -> Result<Film, String> {
-        let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut file = nvv_cooked::files::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut head = [0u8; 20];
         file.read_exact(&mut head).map_err(|e| e.to_string())?;
         if &head[0..4] != b"NVJ1" {

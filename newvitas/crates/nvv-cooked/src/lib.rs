@@ -551,8 +551,17 @@ pub fn read_texture(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
     if let Some(b) = texpak::prefetched_texture(name) {
         return Some(b);
     }
-    let packed = texpak::pack(dir).and_then(|p| p.shared(p.entry(name)?));
-    unpack_shared(packed.or_else(|| std::fs::read(texture_path(dir, name)).ok().map(Into::into))?)
+    Some(fine::with(dir, name, read_plain_texture(dir, name)?))
+}
+
+/// [`read_texture`] at the plain pack's size, whatever is wanted (`fine`).
+pub fn read_plain_texture(dir: &std::path::Path, name: &str) -> Option<Vec<u8>> {
+    let pack = texpak::pack(dir);
+    let packed = pack.as_ref().and_then(|p| p.shared(p.entry(name)?));
+    if packed.is_none() && pack.is_some_and(|p| p.is_gone(name)) {
+        return None;
+    }
+    unpack_shared(packed.or_else(|| files::read(texture_path(dir, name)).ok().map(Into::into))?)
 }
 
 /// A texture file's bytes, unpacked when it is packed.
@@ -573,7 +582,7 @@ pub fn read_textures(dir: &std::path::Path, names: &[String]) -> Vec<Option<Vec<
         let entries: Vec<texpak::Entry> = found.iter().map(|f| f.0).collect();
         for run in texpak::runs(&entries) {
             for (b, (_, i)) in p.read_run(&entries[run.clone()]).into_iter().flatten().zip(&found[run]) {
-                out[*i] = unpack_shared(b);
+                out[*i] = unpack_shared(b).map(|b| fine::with(dir, &names[*i], b));
             }
         }
     }
@@ -587,6 +596,10 @@ pub fn read_textures(dir: &std::path::Path, names: &[String]) -> Vec<Option<Vec<
 
 pub mod again;
 pub mod codec;
+pub mod datapack;
+pub mod files;
+pub mod fine;
+pub mod lists;
 pub mod lying;
 pub mod falloff;
 pub mod gputex;
@@ -607,6 +620,7 @@ pub mod objects;
 pub mod nav;
 pub mod sky;
 pub mod emittance;
+pub mod table;
 pub mod texpak;
 pub mod voice_times;
 pub mod lips;

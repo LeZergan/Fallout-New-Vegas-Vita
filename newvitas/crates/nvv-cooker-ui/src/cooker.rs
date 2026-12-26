@@ -1,0 +1,611 @@
+// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+//! nvv-cooker.exe as the window runs it, and what it tells (nvv-cooker's report.rs).
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+pub enum Stage {
+    /// Finding the game and the mods.
+    Looking,
+    Ready,
+    Cooking,
+    Done { copied: bool, secs: f32 },
+    Stopped,
+    Failed(String),
+}
+
+/// How the cook goes now.
+#[derive(Default)]
+pub struct Sample {
+    pub gone: f32,
+    pub left: f32,
+    /// The part done of the time it takes, 0 to 1.
+    pub part: f32,
+    pub done: usize,
+    pub whole: usize,
+    pub memory: f64,
+    /// The part of the PC's processors used.
+    pub processor: f64,
+    /// Bytes a second, read and written.
+    pub speed: f64,
+    pub now: Vec<String>,
+}
+
+pub struct Cooker {
+    here: PathBuf,
+    /// Options for every run.
+    given: Vec<String>,
+    pub stage: Stage,
+    pub game: String,
+    page: String,
+    translated: bool,
+    pub addons: (u32, u32),
+    /// On or off, and the name.
+    pub mods: Vec<(bool, String)>,
+    pub ready: bool,
+    /// This look has found the game.
+    found: bool,
+    /// Mods being copied into the folder, and what is to say about them.
+    adding: Option<Receiver<String>>,
+    pub note: String,
+    /// The data in the folder is of another copy of the game.
+    pub replaces: bool,
+    /// Seconds what is missing may take.
+    pub guess: f32,
+    pub room: Option<u64>,
+    pub free: Option<u64>,
+    pub card: Option<String>,
+    pub out: PathBuf,
+    pub over_mods: bool,
+    pub sample: Option<Sample>,
+    pub speeds: Vec<f32>,
+    /// Its last line for anyone.
+    pub said: String,
+    /// Bytes and processor seconds told before, and when.
+    before: Option<(f64, f64, f64)>,
+    /// A finished cook's word, kept while the folder is looked over again.
+    after: Option<Stage>,
+    copied: bool,
+    why: Option<String>,
+    started: Instant,
+    run: Option<(Child, Receiver<String>, tie::Job)>,
+}
+
+/// What the window remembers: the data's folder, and on a line of its own [`CLEAN`] when it is chosen.
+const KEPT: &str = "cooker-window.txt";
+/// The second of the two choices (`--for clean`), as it is kept.
+const CLEAN: &str = "clean";
+
+/// The folder and whether [`CLEAN`] in what was kept.
+fn kept(text: &str) -> (Option<PathBuf>, bool) {
+    let mut lines = text.lines().map(str::trim);
+    (lines.next().map(PathBuf::from).filter(|p| p.is_absolute()), lines.any(|l| l == CLEAN))
+}
+
+impl Cooker {
+    pub fn new(here: PathBuf, given: Vec<String>) -> Cooker {
+        let named = given.iter().position(|a| a == "--out").and_then(|i| given.get(i + 1)).map(PathBuf::from);
+        let (folder, clean) = kept(&std::fs::read_to_string(here.join(KEPT)).unwrap_or_default());
+        let mut given = given;
+        if clean && !given.iter().any(|a| a == "--for") {
+            given.extend(["--for".to_string(), CLEAN.to_string()]);
+        }
+        let out = named.or(folder).unwrap_or_else(|| here.join("cooked"));
+        Cooker {
+            here,
+            given,
+            stage: Stage::Ready,
+            game: String::new(),
+            page: String::new(),
+            translated: false,
+            addons: (0, 0),
+            mods: Vec::new(),
+            ready: false,
+            found: false,
+            adding: None,
+            note: String::new(),
+            replaces: false,
+            guess: 0.0,
+            room: None,
+            free: None,
+            card: None,
+            out,
+            over_mods: false,
+            sample: None,
+            speeds: Vec::new(),
+            said: String::new(),
+            before: None,
+            after: None,
+            copied: false,
+            why: None,
+            started: Instant::now(),
+            run: None,
+        }
+    }
+
+    /// What the window says: while it looks again, what it said before.
+    pub fn shown(&self) -> &Stage {
+        match (&self.stage, &self.after) {
+            (Stage::Looking, Some(a)) => a,
+            (s, _) => s,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        matches!(self.stage, Stage::Cooking)
+    }
+
+    pub fn mods_dir(&self) -> PathBuf {
+        self.given.iter().position(|a| a == "--mods-folder").and_then(|i| self.given.get(i + 1)).map_or_else(|| self.here.join("mods"), PathBuf::from)
+    }
+
+    /// The game's text, as a player would name it.
+    pub fn text(&self) -> &'static str {
+        match self.page.as_str() {
+            "1251" => "Russian text",
+            "1250" => "Polish or Czech text",
+            "936" => "Chinese text",
+            _ if self.translated => "translated text",
+            _ => "Western text",
+        }
+    }
+
+    fn start(&mut self, more: &[&str]) {
+        let mut c = Command::new(self.here.join("nvv-cooker.exe"));
+        c.args(&self.given).arg("--ui").args(more).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if !self.given.iter().any(|a| a == "--out") {
+            c.arg("--out").arg(&self.out);
+        }
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+        self.why = None;
+        self.copied = false;
+        self.started = Instant::now();
+        match c.spawn() {
+            Ok(mut child) => {
+                let job = tie::Job::of(&child);
+                let (tx, rx) = channel();
+                let streams: [Option<Box<dyn std::io::Read + Send>>; 2] = [child.stdout.take().map(|s| Box::new(s) as _), child.stderr.take().map(|s| Box::new(s) as _)];
+                for s in streams.into_iter().flatten() {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        let mut s = BufReader::new(s);
+                        let mut line = Vec::new();
+                        // By bytes: a line in odd letters does not end the reading.
+                        while matches!(s.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                            if tx.send(String::from_utf8_lossy(&line).trim_end().to_string()).is_err() {
+                                return;
+                            }
+                            line.clear();
+                        }
+                    });
+                }
+                self.run = Some((child, rx, job));
+            }
+            Err(e) => self.stage = Stage::Failed(format!("nvv-cooker.exe did not start ({e}). It must be next to this program.")),
+        }
+    }
+
+    /// Finds the game (in `game` when given) and how things stand.
+    pub fn look(&mut self, game: Option<&Path>) {
+        self.stage = Stage::Looking;
+        self.found = false;
+        let game = game.map(|g| g.to_string_lossy().into_owned());
+        let mut more = vec!["--look"];
+        if let Some(g) = &game {
+            more.extend(["--game", g.as_str()]);
+        }
+        self.start(&more);
+    }
+
+    /// Looks again without a word: what the player did in the folders meanwhile, a Vita just connected.
+    pub fn look_again(&mut self) {
+        if !matches!(self.stage, Stage::Looking | Stage::Cooking) && self.started.elapsed() > Duration::from_secs(2) {
+            self.after = Some(std::mem::replace(&mut self.stage, Stage::Looking));
+            self.look(None);
+        }
+    }
+
+    pub fn adding(&self) -> bool {
+        self.adding.is_some()
+    }
+
+    /// Copies what was dropped on the window into the mods folder (what is there already is not written over).
+    pub fn add_mods(&mut self, from: Vec<PathBuf>) {
+        if from.is_empty() || self.adding() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let to = self.mods_dir();
+        self.adding = Some(rx);
+        self.note = "Adding mods ...".to_string();
+        std::thread::spawn(move || {
+            let mut said = Vec::new();
+            for f in from {
+                let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match add(&f, &to) {
+                    Ok(()) => said.push(format!("Added {name}.")),
+                    Err(e) => said.push(format!("Not added: {name} ({e}).")),
+                }
+            }
+            let _ = tx.send(said.join(" "));
+        });
+    }
+
+    pub fn cook(&mut self, copy: bool) {
+        self.note.clear();
+        self.stage = Stage::Cooking;
+        self.sample = None;
+        self.before = None;
+        self.speeds.clear();
+        self.over_mods = false;
+        self.said = "Getting ready ...".to_string();
+        let card = self.card.clone().unwrap_or_default();
+        if copy {
+            self.start(&["--copy", "--card", &card]);
+        } else {
+            self.start(&["--no-copy"]);
+        }
+    }
+
+    /// The data's folder from now on: `dir`, or a "cooked" folder in it when it holds other things.
+    pub fn save_to(&mut self, dir: &Path) {
+        let ours = dir.join("cook-manifest.txt").is_file() || dir.join("cook-id.txt").is_file();
+        let empty = std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
+        self.out = if ours || empty { dir.to_path_buf() } else { dir.join("cooked") };
+        if let Some(i) = self.given.iter().position(|a| a == "--out") {
+            self.given.drain(i..(i + 2).min(self.given.len()));
+        }
+        self.keep();
+        self.look(None);
+    }
+
+    fn keep(&self) {
+        let _ = std::fs::write(self.here.join(KEPT), format!("{}\n{}", self.out.display(), if self.gameos() { "" } else { CLEAN }));
+    }
+
+    /// The player's choice: for GameOS, else clean.
+    pub fn gameos(&self) -> bool {
+        !self.given.windows(2).any(|a| a[0] == "--for" && a[1] == CLEAN)
+    }
+
+    pub fn set_gameos(&mut self, on: bool) {
+        if let Some(i) = self.given.iter().position(|a| a == "--for") {
+            self.given.drain(i..(i + 2).min(self.given.len()));
+        }
+        if !on {
+            self.given.extend(["--for".to_string(), CLEAN.to_string()]);
+        }
+        self.keep();
+        self.look(None);
+    }
+
+    /// Stops the cooker and its tools.
+    pub fn stop(&mut self) {
+        if let Some((mut child, _, job)) = self.run.take() {
+            job.end();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.after = Some(Stage::Stopped);
+        self.look(None);
+    }
+
+    /// Switches a mod on or off in the mods folder's order.txt (a `-` before its name).
+    pub fn switch(&mut self, i: usize, on: bool) {
+        let file = self.mods_dir().join("order.txt");
+        let Some((now, name)) = self.mods.get_mut(i) else { return };
+        let Ok(text) = std::fs::read_to_string(&file) else { return };
+        if std::fs::write(&file, switched(&text, name, on)).is_ok() {
+            *now = on;
+        }
+    }
+
+    /// Moves a mod one place up in order.txt, or down: a later one wins.
+    pub fn shift(&mut self, i: usize, down: bool) {
+        let file = self.mods_dir().join("order.txt");
+        let j = if down { i + 1 } else { i.wrapping_sub(1) };
+        let (Some(a), Some(b)) = (self.mods.get(i), self.mods.get(j)) else { return };
+        let Ok(text) = std::fs::read_to_string(&file) else { return };
+        if let Some(t) = swapped(&text, &a.1, &b.1) {
+            if std::fs::write(&file, t).is_ok() {
+                self.mods.swap(i, j);
+            }
+        }
+    }
+
+    /// Takes in what the cooker has told since.
+    pub fn listen(&mut self) {
+        if let Some(said) = self.adding.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.adding = None;
+            self.note = said;
+            if !self.busy() {
+                self.look(None);
+            }
+        }
+        loop {
+            let Some((_, rx, _)) = &self.run else { return };
+            match rx.try_recv() {
+                Ok(l) => self.heard(&l),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        // Its output is over: so is it.
+        let ok = self.run.take().is_some_and(|(mut c, _, _)| c.wait().is_ok_and(|s| s.success()));
+        let looked = matches!(self.stage, Stage::Looking);
+        if looked {
+            if !self.found {
+                (self.game, self.ready, self.card) = (String::new(), false, None);
+                self.mods.clear();
+            }
+            self.stage = match (self.after.take(), ok || !self.found) {
+                (Some(a), true) => a,
+                (_, true) => Stage::Ready,
+                (_, false) => Stage::Failed(self.why.take().unwrap_or_else(|| "The cooker ended without a word.".to_string())),
+            };
+            self.free = std::iter::successors(Some(self.out.as_path()), |p| p.parent()).find(|p| p.is_dir()).and_then(tie::free);
+        } else {
+            self.after = Some(if ok {
+                Stage::Done { copied: self.copied, secs: self.started.elapsed().as_secs_f32() }
+            } else {
+                Stage::Failed(self.why.take().unwrap_or_else(|| "The cooker ended without a word.".to_string()))
+            });
+            self.look(None);
+        }
+    }
+
+    fn heard(&mut self, line: &str) {
+        let Some(told) = line.strip_prefix('@') else {
+            if !line.trim().is_empty() {
+                self.said = line.trim().to_string();
+            }
+            return;
+        };
+        let v: Vec<&str> = told.split('\t').collect();
+        let at = |i: usize| v.get(i).copied().unwrap_or_default();
+        let num = |i: usize| at(i).parse::<f64>().unwrap_or(0.0);
+        match v[0] {
+            "game" => {
+                self.game = at(1).to_string();
+                self.found = true;
+                self.mods.clear();
+                self.card = None;
+            }
+            "text" => (self.page, self.translated) = (at(1).to_string(), !at(2).is_empty()),
+            "addons" => self.addons = (num(1) as u32, num(2) as u32),
+            "mod" => self.mods.push((at(1) == "1", at(2).to_string())),
+            "cooked" => (self.ready, self.guess, self.replaces) = (at(1) == "1", num(2) as f32, at(3) == "1"),
+            "room" => self.room = at(1).parse().ok(),
+            "card" if self.card.is_none() => self.card = Some(at(1).to_string()),
+            "cook" => {
+                self.over_mods = at(1) == "mods";
+                (self.sample, self.before) = (None, None);
+            }
+            "copy" => (self.sample, self.before) = (None, None),
+            "ready" => self.copied = !at(2).is_empty(),
+            "failed" => self.why = Some(at(1).to_string()),
+            "at" => {
+                let (gone, left) = (num(1), num(2));
+                let (bytes, processor) = (num(5) + num(6), num(7));
+                let last = self.sample.take().unwrap_or_default();
+                let part = if gone + left > 0.0 { (gone / (gone + left)) as f32 } else { 0.0 };
+                let mut s = Sample {
+                    gone: gone as f32,
+                    left: left as f32,
+                    // Never backwards, however the guess changes.
+                    part: part.max(last.part),
+                    done: num(3) as usize,
+                    whole: num(4) as usize,
+                    memory: num(8),
+                    now: at(9).split(',').filter(|n| !n.is_empty()).map(str::to_string).collect(),
+                    processor: last.processor,
+                    speed: last.speed,
+                };
+                if let Some((t, b, p)) = self.before.filter(|b| gone > b.0 + 0.3) {
+                    let dt = gone - t;
+                    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+                    // About the last five seconds.
+                    let k = if self.speeds.is_empty() { 1.0 } else { (dt / 5.0).min(1.0) };
+                    s.speed += ((bytes - b).max(0.0) / dt - s.speed) * k;
+                    s.processor += (((processor - p).max(0.0) / dt / threads).min(1.0) - s.processor) * k;
+                    self.speeds.push(s.speed as f32);
+                    if self.speeds.len() > 600 {
+                        // A long cook: every two become one.
+                        self.speeds = self.speeds.chunks(2).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect();
+                    }
+                }
+                if self.before.is_none_or(|b| gone > b.0 + 0.3) {
+                    self.before = Some((gone, bytes, processor));
+                }
+                self.sample = Some(s);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn switched(text: &str, name: &str, on: bool) -> String {
+    let mut out = String::new();
+    let mut found = false;
+    for l in text.lines() {
+        let t = l.trim();
+        if !found && (t == name || t.strip_prefix('-').is_some_and(|r| r.trim() == name)) {
+            found = true;
+            out += &if on { name.to_string() } else { format!("-{name}") };
+        } else {
+            out += l;
+        }
+        out += "\r\n";
+    }
+    out
+}
+
+/// The line of a mod in order.txt.
+fn line_of(lines: &[&str], name: &str) -> Option<usize> {
+    lines.iter().position(|l| l.trim() == name || l.trim().strip_prefix('-').is_some_and(|r| r.trim() == name))
+}
+
+fn swapped(text: &str, a: &str, b: &str) -> Option<String> {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let (i, j) = (line_of(&lines, a)?, line_of(&lines, b)?);
+    lines.swap(i, j);
+    Some(lines.iter().map(|l| format!("{l}\r\n")).collect())
+}
+
+/// A file or a folder copied into `to` whole, or not at all.
+fn add(from: &Path, to: &Path) -> Result<(), String> {
+    let name = from.file_name().ok_or("no name")?;
+    let known = from.extension().is_some_and(|e| ["zip", "7z", "rar", "esp", "esm", "bsa"].iter().any(|k| e.eq_ignore_ascii_case(k)));
+    if !from.is_dir() && !known {
+        return Err("not a mod: .zip, .7z, .rar, .esp, .esm, .bsa or a folder".to_string());
+    }
+    let whole = to.join(name);
+    if whole.exists() {
+        return Err("one of that name is there already".to_string());
+    }
+    if from.is_dir() && to.starts_with(from) {
+        return Err("the mods folder is inside it".to_string());
+    }
+    // Beside the mods folder until it is whole: a half one is never taken for a mod.
+    let part = to.with_file_name(format!("mods-adding-{}", std::process::id()));
+    let copied = std::fs::create_dir_all(to).and_then(|()| copy(from, &part)).and_then(|()| std::fs::rename(&part, &whole));
+    copied.map_err(|e| {
+        let _ = if part.is_dir() { std::fs::remove_dir_all(&part) } else { std::fs::remove_file(&part) };
+        e.to_string()
+    })
+}
+
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !from.is_dir() {
+        return std::fs::copy(from, to).map(|_| ());
+    }
+    std::fs::create_dir(to)?;
+    for f in std::fs::read_dir(from)? {
+        let f = f?;
+        copy(&f.path(), &to.join(f.file_name()))?;
+    }
+    Ok(())
+}
+
+/// Opens a folder or a file as Windows would.
+pub fn show(p: &Path) {
+    let _ = std::fs::metadata(p).map(|_| Command::new("explorer.exe").arg(p).spawn());
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+/// The cooker and its tools end with the window (a Windows job object), and the room on a drive.
+#[cfg(windows)]
+mod tie {
+    use std::ffi::c_void;
+    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(security: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, size: u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn GetDiskFreeSpaceExW(dir: *const u16, free: *mut u64, whole: *mut u64, all: *mut u64) -> i32;
+    }
+
+    /// JOBOBJECT_EXTENDED_LIMIT_INFORMATION: 64-bit, its flags at byte 16.
+    #[repr(C, align(8))]
+    struct Limits([u32; 36]);
+
+    pub struct Job(*mut c_void);
+
+    impl Job {
+        pub fn of(child: &std::process::Child) -> Job {
+            let mut limits = Limits([0; 36]);
+            limits.0[4] = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            // SAFETY: a new job of our own; the structure has the size told; the child's handle is alive.
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                SetInformationJobObject(job, 9, (&raw const limits).cast(), std::mem::size_of::<Limits>() as u32);
+                AssignProcessToJobObject(job, child.as_raw_handle().cast());
+                Job(job)
+            }
+        }
+
+        pub fn end(&self) {
+            // SAFETY: our own job.
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: our own handle, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    pub fn free(dir: &std::path::Path) -> Option<u64> {
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0;
+        // SAFETY: a zero-ended name; what is not asked for may be null.
+        (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0).then_some(free)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mod_is_switched_in_its_line_and_the_rest_stays() {
+        let t = "# order\r\nA mod\r\n-B mod\r\n";
+        assert_eq!(switched(t, "A mod", false), "# order\r\n-A mod\r\n-B mod\r\n");
+        assert_eq!(swapped(t, "A mod", "B mod").unwrap(), "# order\r\n-B mod\r\nA mod\r\n");
+        assert_eq!(switched(t, "B mod", true), "# order\r\nA mod\r\nB mod\r\n");
+    }
+
+    #[test]
+    fn the_window_remembers_the_folder_and_the_choice() {
+        assert_eq!(kept("C:\\Data\\cooked"), (Some(PathBuf::from("C:\\Data\\cooked")), false));
+        assert_eq!(kept("C:\\Data\r\nclean"), (Some(PathBuf::from("C:\\Data")), true));
+        assert_eq!(kept(""), (None, false));
+    }
+
+    #[test]
+    fn dropped_mods_are_copied_and_none_is_written_over() {
+        let d = std::env::temp_dir().join(format!("nvv-ui-add-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("from/Мод/meshes")).unwrap();
+        std::fs::write(d.join("from/Мод/meshes/a.nif"), "a").unwrap();
+        std::fs::write(d.join("from/note.txt"), "a").unwrap();
+        assert_eq!(add(&d.join("from/Мод"), &d.join("mods")), Ok(()));
+        assert!(d.join("mods/Мод/meshes/a.nif").is_file());
+        assert!(add(&d.join("from/Мод"), &d.join("mods")).is_err());
+        assert!(add(&d.join("from/note.txt"), &d.join("mods")).is_err());
+        assert!(add(&d, &d.join("mods")).is_err());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn speed_and_part_come_from_what_is_told() {
+        let mut k = Cooker::new(PathBuf::from("."), Vec::new());
+        k.heard("@game\tD:\\Игра");
+        k.heard("@at\t10\t90\t1\t40\t0\t0\t0\t1000\tworld,actors");
+        k.heard("@at\t12\t188\t1\t40\t20000000\t20000000\t2\t1000\tworld");
+        let s = k.sample.as_ref().unwrap();
+        assert_eq!(k.game, "D:\\Игра");
+        assert_eq!((s.part, s.speed, s.now.len()), (0.1, 2e7, 1));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_job_ends_what_runs_in_it() {
+        let mut c = Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        let t = Instant::now();
+        drop(tie::Job::of(&c));
+        c.wait().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(tie::free(Path::new("C:\\")).is_some());
+    }
+}

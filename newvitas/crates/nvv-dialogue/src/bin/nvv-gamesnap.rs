@@ -104,7 +104,7 @@ fn main() {
     let names: Vec<&str> = args[3..].iter().map(|s| s.as_str()).collect();
     let t = Instant::now();
     let mut state: State = {
-        let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
+        let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(fnv_vfs::layers::file(&data, n)).expect("plugin")).collect();
         let lo = LoadOrder::new(&plugins).expect("load order");
         let schema = Schema::load_dir(&schema_dir).expect("schema");
         let tp = schema_dir.join("..").join("script").join("functions.json");

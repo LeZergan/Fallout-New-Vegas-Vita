@@ -9,94 +9,97 @@
 #   {logic}    the logic plugins' folder (`@logic` writes it under {out}/_work)
 #   {plugins}  the load order found in {data}, masters first
 # A step marked `?` before its name may fail without stopping the cook (it is reported).
-# A step waits for the one before it in this list. Words in brackets after its name change
-# that: `name[a+b]` waits for those steps only and runs beside the others, `name[*]` waits for
-# every step above it. A step may run beside others only when they write no file in common and
-# it names every step whose files it reads (the steps of nvv-cook and nvv-actors share
-# models and textures, so they stay one after the other).
+# `name[a+b]` waits for those steps and runs beside the others, `name[*]` waits for every step
+# above it; without brackets it waits for the one before it in this list. A step must name every
+# step whose files it reads or writes over. Models and textures many steps make are the same
+# whoever makes them, and are written whole; the lists many add to are kept a part a step and
+# joined in the order of this list (`nvv_cooked::lists`).
 # A finished step leaves `{out}/_work/done/<name>`; a new run goes on from the first step
 # without one (`--from <name>` runs that step and every one after it again, `--only <name>`
 # runs one step).
 
 # NVForever's game data for the Vita (its quests, scripts, dialogue): the plugins without the
 # landscape, navmeshes and set dressing, then one snapshot file.
-logic        @logic       {data} {logic} {plugins}
-gamesnap[logic] nvv-gamesnap {logic} {esm} {out}/game.snap {plugins}
+logic                  @logic        {data} {logic} {plugins}
+gamesnap[logic]        nvv-gamesnap  {logic} {esm} {out}/game.snap {plugins}
 
 # Which worldspaces and interiors the cook holds: lists only, no cells yet.
-survey       nvv-cook     {data} {nif} {out} --survey --dlc --interiors 5000 {plugins}
+survey[logic]          nvv-cook      {data} {nif} {out} --survey --dlc --interiors 5000 {plugins}
+# Cooking mods: the game's pictures they change (what shows them stays as it is).
+pictures[logic]        nvv-cook      {data} {nif} {out} --pictures {plugins}
 # What is drawn on its own and so stays out of the cells: doors and objects that move in
 # place, what scripts enable or disable, what breaks (before the cells, which are then baked
 # once, and before `loose`, which lists the same references).
-objects      nvv-actors   {data} {esm} {nif} {out} --objects {plugins}
-destruct     nvv-actors   {data} {esm} {nif} {out} --destruct {plugins}
+objects[survey]        nvv-actors    {data} {esm} {nif} {out} --objects {plugins}
+destruct[objects]      nvv-actors    {data} {esm} {nif} {out} --destruct {plugins}
 
 # In one run, so that a model or texture is read once: every exterior cell of the Mojave and
 # its collision, the distant land, sky, water, map markers, interface text and fonts, the
 # Pip-Boy's map, the player's sounds; the worldspaces the doors lead to (Freeside, The
 # Strip...) and the add-ons' own; the interiors the doors of all of those reach.
-world        nvv-cook     {data} {nif} {out} --all --collision --lod --sky --water --places --ui --map --sounds --worlds --dlc --interiors 5000 {plugins}
-places       nvv-cook     {data} {nif} {out} --radius -1 --places --worlds-meta --dlc {plugins}
-# The placed waters (pools, flooded rooms): after the cells, which leave them out.
-pools        nvv-cook     {data} {nif} {out} --radius -1 --pools {plugins}
-lamps        nvv-cook     {data} {nif} {out} --radius -1 --lights {plugins}
+world[destruct]        nvv-cook      {data} {nif} {out} --all --collision --lod --sky --water --places --ui --map --sounds --worlds --dlc --interiors 5000 {plugins}
+places[world]          nvv-cook      {data} {nif} {out} --radius -1 --places --worlds-meta --dlc {plugins}
+# The placed waters (pools, flooded rooms), which the cells leave out.
+pools[survey]          nvv-cook      {data} {nif} {out} --radius -1 --placed-water {plugins}
+lamps[world]           nvv-cook      {data} {nif} {out} --radius -1 --lights {plugins}
 
 # The placed NPCs and creatures (models, clips, faces), then what goes with them.
-actors       nvv-actors   {data} {esm} {nif} {out} {plugins}
+actors[survey]         nvv-actors    {data} {esm} {nif} {out} {plugins}
 # Who is hostile at the start and with what (read by --arms).
-hostility    nvv-hostility {logic} {esm} {out} {plugins}
-weapons      nvv-actors   {data} {esm} {nif} {out} --weapons {plugins}
+hostility[actors+logic] nvv-hostility {logic} {esm} {out} {plugins}
+weapons[survey]        nvv-actors    {data} {esm} {nif} {out} --weapons {plugins}
 # The scoped weapons' pictures (MOD3): every shape, for the Vita's scope view.
-scopes       nvv-actors   {data} {esm} {nif} {out} --scopes {plugins}
+scopes[survey]         nvv-actors    {data} {esm} {nif} {out} --scopes {plugins}
 # The explosions' own particle effects (their EXPL models' systems).
-blastfx      nvv-actors   {data} {esm} {nif} {out} --explosion-fx {plugins}
+blastfx[objects]       nvv-actors    {data} {esm} {nif} {out} --explosion-fx {plugins}
 # The particles of what shots strike.
-impactfx     nvv-actors   {data} {esm} {nif} {out} --impact-fx {plugins}
+impactfx[survey]       nvv-actors    {data} {esm} {nif} {out} --impact-fx {plugins}
 # The particles of placed objects: fires, smoke, steam, dust.
-placedfx     nvv-actors   {data} {esm} {nif} {out} --placed-fx {plugins}
-firstperson  nvv-actors   {data} {esm} {nif} {out} --firstperson WeapNV9mmPistol {plugins}
-arms         nvv-actors   {data} {esm} {nif} {out} --arms {plugins}
-pipboy       nvv-actors   {data} {esm} {nif} {out} --pipboy {plugins}
-footsteps    nvv-actors   {data} {esm} {nif} {out} --footsteps {plugins}
+placedfx[survey]       nvv-actors    {data} {esm} {nif} {out} --placed-fx {plugins}
+firstperson[weapons]   nvv-actors    {data} {esm} {nif} {out} --firstperson WeapNV9mmPistol {plugins}
+arms[hostility+weapons] nvv-actors    {data} {esm} {nif} {out} --arms {plugins}
+pipboy[world]          nvv-actors    {data} {esm} {nif} {out} --pipboy {plugins}
+footsteps[survey]      nvv-actors    {data} {esm} {nif} {out} --footsteps {plugins}
 # The marks shots and explosions leave on what they strike.
-marks        nvv-actors   {data} {esm} {nif} {out} --marks {plugins}
-loot         nvv-actors   {data} {esm} {nif} {out} --loot {plugins}
-furniture    nvv-actors   {data} {esm} {nif} {out} --furniture {plugins}
-loose        nvv-actors   {data} {esm} {nif} {out} --loose {plugins}
-opening      nvv-actors   {data} {esm} {nif} {out} --opening {plugins}
-lockpick     nvv-actors   {data} {esm} {nif} {out} --lockpick {plugins}
-spawns       nvv-actors   {data} {esm} {nif} {out} --spawns {plugins}
-gore         nvv-actors   {data} {esm} {nif} {out} --gore {plugins}
-idles        nvv-actors   {data} {esm} {nif} {out} --idles {plugins}
-creatureattacks nvv-actors {data} {esm} {nif} {out} --creature-attacks {plugins}
-soun         nvv-actors   {data} {esm} {nif} {out} --soun {plugins}
-ambient      nvv-actors   {data} {esm} {nif} {out} --ambient {plugins}
-air          nvv-actors   {data} {esm} {nif} {out} --air {plugins}
-imads        nvv-actors   {data} {esm} {nif} {out} --imads {plugins}
-weatherfx    nvv-actors   {data} {esm} {nif} {out} --weatherfx {plugins}
-creator      nvv-actors   {data} {esm} {nif} {out} --creator {plugins}
+marks[survey]          nvv-actors    {data} {esm} {nif} {out} --marks {plugins}
+loot[objects]          nvv-actors    {data} {esm} {nif} {out} --loot {plugins}
+loose[destruct]        nvv-actors    {data} {esm} {nif} {out} --loose {plugins}
+opening[survey]        nvv-actors    {data} {esm} {nif} {out} --opening {plugins}
+lockpick[objects]      nvv-actors    {data} {esm} {nif} {out} --lockpick {plugins}
+spawns[survey]         nvv-actors    {data} {esm} {nif} {out} --spawns {plugins}
+gore[actors]           nvv-actors    {data} {esm} {nif} {out} --gore {plugins}
+idles[survey]          nvv-actors    {data} {esm} {nif} {out} --idles {plugins}
+creatureattacks[actors+weapons] nvv-actors    {data} {esm} {nif} {out} --creature-attacks {plugins}
+soun[survey]           nvv-actors    {data} {esm} {nif} {out} --soun {plugins}
+ambient[survey]        nvv-actors    {data} {esm} {nif} {out} --ambient {plugins}
+air[world]             nvv-actors    {data} {esm} {nif} {out} --air {plugins}
+imads[world]           nvv-actors    {data} {esm} {nif} {out} --imads {plugins}
+weatherfx[world]       nvv-actors    {data} {esm} {nif} {out} --weatherfx {plugins}
+creator[survey]        nvv-actors    {data} {esm} {nif} {out} --creator {plugins}
 
 # The NPCs' paths, who is hostile at the start, their conversations.
-navcook[world] nvv-navcook  {data} {esm} {out} {plugins}
-navpieces[logic] nvv-navpieces {data} {esm} {out} {plugins}
-dialogue[actors] nvv-dialogue {data} {esm} {out} {plugins}
+navcook[survey]        nvv-navcook   {data} {esm} {out} {plugins}
+navpieces[logic]       nvv-navpieces {data} {esm} {out} {plugins}
+dialogue[actors]       nvv-dialogue  {data} {esm} {out} {plugins}
 
 # Music, radio, loading screens and the main menu, the map's and HUD's pictures.
-music[world] nvv-music    {data} {esm} {out} {plugins}
-radio[logic] nvv-radio    {data} {esm} {out} {plugins}
-loading      nvv-loading  {data} {out} --menu {esm} {plugins}
+music[survey]          nvv-music     {data} {esm} {out} {plugins}
+radio[logic]           nvv-radio     {data} {esm} {out} {plugins}
+loading[world]         nvv-loading   {data} {out} --menu {esm} {plugins}
 # A Chinese translation's characters, drawn from a font of this PC (the game's fonts have
 # none); nothing for a text in another code page.
-cjkfont      nvv-cjkfont  {data} {out} {plugins}
+cjkfont[world]         nvv-cjkfont   {data} {out} {plugins}
 # The lock's metal for the lockpicking screen.
-lockmat      nvv-actors   --lockpick-material {data} {out}
+lockmat[world]         nvv-actors    --lockpick-material {data} {out}
 # The achievements' names and descriptions, from Steam's own cache of the game's stats schema
 # (a Steam copy only: a GOG copy has none, and the game plays without them).
-?achievements @achievements {out}
+?achievements[logic] @achievements {out}
 
 # The voices and their lip sync, then everything packed into a few big files (the Vita's
 # card opens a file in a folder of thousands slowly).
-voices[dialogue] nvv-voices   {data} {out} {plugins}
-lips[logic] nvv-lips     {data} {out} {plugins}
-voicepak[voices] nvv-voicepak {out}
-texpak[*] nvv-texpak   {out}
+voices[logic]          nvv-voices    {data} {out} {plugins}
+lips[logic]            nvv-lips      {data} {out} {plugins}
+texpak[*]              nvv-texpak    {out}
+# The larger levels of what the packed textures leave out (`nvv_cook::fine`), for the higher
+# Quality settings: the Vita reads them only where it has the memory (GameOS, most of all).
+finer[texpak]          nvv-cook      {data} {nif} {out} --fine {plugins}

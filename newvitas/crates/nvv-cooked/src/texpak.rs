@@ -90,7 +90,7 @@ pub static ONE_AT_A_TIME: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// it back with no lock around the three: two readers got each other's bytes, which `keep` then
 /// kept (a cell read over and over behind a loading picture for 27 s, run92; and 10 and 25 s in
 /// run80 and run76). A package for it reads one at a time ([`ONE_AT_A_TIME`]).
-fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<()> {
+pub(crate) fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<()> {
     static ALONE: Mutex<()> = Mutex::new(());
     let _alone = ONE_AT_A_TIME.load(Ordering::Relaxed).then(|| ALONE.lock().unwrap_or_else(|p| p.into_inner()));
     #[cfg(unix)]
@@ -138,7 +138,11 @@ pub struct Pack {
     stem: String,
     any_ext: bool,
     entries: Vec<Entry>,
+    /// Keys the layer played says are gone ([`crate::files`]), in order.
+    gone: Vec<u64>,
+    /// One past the last part's number, and how many parts there are.
     part_count: usize,
+    parts: usize,
     /// All packs' ([`OPEN_PARTS`]).
     pool: Arc<OpenParts>,
     // Serialize cold opens only. A hit never waits on the card under the pool lock.
@@ -152,10 +156,22 @@ impl Pack {
     }
 
     /// The pack of folder `dir` whose index is `<stem>.idx` (`any_ext`: every hash-named file).
+    /// With mods as a layer, the two folders' indexes in one ([`over`]).
     pub fn open_stem(dir: &Path, stem: &str, any_ext: bool) -> Option<Pack> {
-        let bytes = std::fs::read(dir.join(format!("{stem}.idx"))).ok()?;
-        let entries = parse_index(&bytes)?;
-        let part_count = entries.iter().map(|e| e.part as usize + 1).max().unwrap_or(0);
+        let index = dir.join(format!("{stem}.idx"));
+        let entries_of = |at: &Path| parse_index(&std::fs::read(at).ok()?);
+        let last = |entries: &[Entry]| entries.iter().map(|e| e.part as usize + 1).max().unwrap_or(0);
+        let base = entries_of(&crate::files::below(&index));
+        let mut parts = base.as_deref().map_or(0, last);
+        let (entries, gone) = if crate::files::layer_has(&index) {
+            // One that does not read is no pack at all: never the plain game's in its place.
+            let own = entries_of(&crate::files::at(&index))?;
+            parts += last(&own);
+            over(own, base.unwrap_or_default())
+        } else {
+            (base?, Vec::new())
+        };
+        let part_count = last(&entries);
         static NEXT: AtomicU32 = AtomicU32::new(0);
         Some(Pack {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -163,7 +179,9 @@ impl Pack {
             stem: stem.to_string(),
             any_ext,
             entries,
+            gone,
             part_count,
+            parts,
             pool: OPEN_PARTS.get_or_init(Default::default).clone(),
             opening: Mutex::new(()),
         })
@@ -178,7 +196,12 @@ impl Pack {
     }
 
     pub fn parts(&self) -> usize {
-        self.part_count
+        self.parts
+    }
+
+    /// Whether the mods played took the file away: it is not looked for loose either.
+    pub fn is_gone(&self, name: &str) -> bool {
+        !self.gone.is_empty() && key_of_any(name).is_some_and(|k| self.gone.binary_search(&k).is_ok())
     }
 
     pub fn entry(&self, name: &str) -> Option<Entry> {
@@ -221,6 +244,15 @@ impl Pack {
 
     /// A run of entries ([`runs`]) in one read, each kept if there is room for it.
     pub fn read_run(&self, run: &[Entry]) -> Option<Vec<Arc<Vec<u8>>>> {
+        let out = self.read_once(run)?;
+        for (e, b) in run.iter().zip(&out) {
+            crate::keep::put((self.id, e.key), b);
+        }
+        Some(out)
+    }
+
+    /// As [`Self::read_run`], not kept: what is read once and stays on the GPU.
+    pub fn read_once(&self, run: &[Entry]) -> Option<Vec<Arc<Vec<u8>>>> {
         let (a, b) = (run.first()?, run.last()?);
         let t = std::time::Instant::now();
         let file = self.part(a.part)?;
@@ -234,9 +266,6 @@ impl Pack {
             [_] => vec![Arc::new(all)],
             _ => run.iter().map(|e| Arc::new(all[(e.offset - a.offset) as usize..][..e.len as usize].to_vec())).collect(),
         };
-        for (e, b) in run.iter().zip(&out) {
-            crate::keep::put((self.id, e.key), b);
-        }
         Some(out)
     }
 
@@ -267,7 +296,7 @@ impl Pack {
     fn part(&self, part: u16) -> Option<Arc<File>> {
         self.part_with(part, || {
             crate::keep::count_open();
-            File::open(self.dir.join(part_of(&self.stem, part))).ok()
+            crate::files::open_beside(self.dir.join(part_of(&self.stem, part))).ok()
         })
     }
 
@@ -305,6 +334,28 @@ impl Pack {
 /// Textures `names` read into memory for later, until `go` says no (then false).
 pub fn ahead(cooked: &Path, names: &[String], go: &dyn Fn() -> bool) -> bool {
     pack(cooked).is_none_or(|p| p.ahead(names.iter().filter_map(|n| p.entry(n)).collect(), go))
+}
+
+/// A layer's entries over the plain game's: those of both by key, the layer's where both have
+/// one, its parts numbered from [`crate::files::LAYER_PARTS`]; and the keys it says are gone (a
+/// size of 0). Both come by key.
+fn over(own: Vec<Entry>, base: Vec<Entry>) -> (Vec<Entry>, Vec<u64>) {
+    let mut out = Vec::with_capacity(own.len() + base.len());
+    let mut gone = Vec::new();
+    let mut base = base.into_iter().peekable();
+    for e in own {
+        while let Some(b) = base.next_if(|b| b.key < e.key) {
+            out.push(b);
+        }
+        base.next_if(|b| b.key == e.key);
+        if e.len == 0 {
+            gone.push(e.key);
+        } else {
+            out.push(Entry { part: e.part.saturating_add(crate::files::LAYER_PARTS), ..e });
+        }
+    }
+    out.extend(base);
+    (out, gone)
 }
 
 fn parse_index(b: &[u8]) -> Option<Vec<Entry>> {
@@ -356,7 +407,20 @@ pub fn read_actor_file(cooked: &Path, sub: &str, name: &str) -> Option<Vec<u8>> 
     }
     let dir = cooked.join(crate::actors::ACTOR_DIR).join(sub);
     let pack = cached_pack(&FOLDER_PACKS, &dir, || Pack::open_stem(&cooked.join(PACK_DIR), sub, true));
-    pack.and_then(|p| p.read(name)).or_else(|| std::fs::read(dir.join(name)).ok())
+    if let Some(b) = pack.as_ref().and_then(|p| p.read(name)) {
+        return Some(b);
+    }
+    if pack.is_some_and(|p| p.is_gone(name)) {
+        return None;
+    }
+    crate::files::read(dir.join(name)).ok()
+}
+
+/// Whether a cook has file `name` of a packed actor folder, loose or in its pack.
+pub fn has_actor_file(cooked: &Path, sub: &str, name: &str) -> bool {
+    let dir = cooked.join(crate::actors::ACTOR_DIR).join(sub);
+    let pack = cached_pack(&FOLDER_PACKS, &dir, || Pack::open_stem(&cooked.join(PACK_DIR), sub, true));
+    pack.is_some_and(|p| p.entry(name).is_some()) || crate::files::metadata(dir.join(name)).is_ok()
 }
 
 /// Files read ahead on a worker (`prefetch`), by folder (`models`, `anims`, `parts`,
@@ -540,7 +604,7 @@ pub fn write_folder_as(dir: &Path, out: &Path, stem: &str, clean_loose: bool, co
 /// interiors), so that what a cell needs lies together. In the order of their hashes a cell's
 /// textures were spread over every part, and each part opened costs the Vita some 57 ms.
 /// A texture no cell names is left out (it goes last).
-fn place_order(cooked: &Path) -> HashMap<u64, u32> {
+pub fn place_order(cooked: &Path) -> HashMap<u64, u32> {
     use crate::worldpak;
     let mut order = HashMap::new();
     let mut take = |cell: &[u8]| {
@@ -585,6 +649,9 @@ pub type Convert<'a> = &'a (dyn Fn(u64, &[u8]) -> Option<Vec<u8>> + Sync);
 /// after it, as it lay), each stored as `convert` makes it. A loose file that replaces one of
 /// the pack's takes its place, when the pack keeps files it does not replace: a recook of one
 /// kind (the collision alone) keeps each beside its place's other files.
+/// The plain game's cook under the mods being packed (`nvv-texpak` for `nvv-cooker`).
+pub const UNDER_ENV: &str = "NVV_PACK_UNDER";
+
 pub(crate) fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files: Vec<(u64, PathBuf, u64)>, clean_loose: bool, order: &HashMap<u64, u32>, convert: Option<Convert>) -> io::Result<Made> {
     let out = out.to_path_buf();
     loose_files.sort_by_key(|f| f.0);
@@ -605,13 +672,14 @@ pub(crate) fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files
     let first = |k: &u64| if partial && lay.contains_key(k) { u32::MAX } else { order.get(k).copied().unwrap_or(u32::MAX) };
     items.sort_by_key(|(k, _)| (first(k), lay.get(k).copied().unwrap_or(usize::MAX), *k));
 
-    let mut made = Made { textures: items.len(), ..Made::default() };
-    let mut entries: Vec<Entry> = Vec::with_capacity(items.len());
-
-    let mut part: u16 = 0;
-    let mut buf: Vec<u8> = Vec::with_capacity(PART_BYTES as usize);
-    let mut staged: Vec<(u16, PathBuf)> = Vec::new();
-    let load = |(key, src): &(u64, Source)| -> io::Result<Vec<u8>> {
+    // Packing mods over the plain game's cook: what it has just so is left out.
+    let under = std::env::var_os(UNDER_ENV).and_then(|b| Pack::open_stem(&PathBuf::from(b).join(out.file_name()?), stem, any_ext));
+    let there = |key: u64, b: &[u8]| {
+        let e = under.as_ref().and_then(|u| u.entries.binary_search_by_key(&key, |e| e.key).ok().map(|i| u.entries[i]));
+        e.is_some_and(|e| e.len as usize == b.len()) && under.as_ref().zip(e).and_then(|(u, e)| u.read_entry(e)).is_some_and(|was| was == b)
+    };
+    let mut to = Writer::new(&out, stem);
+    let load = |(key, src): &(u64, Source)| -> io::Result<Option<Vec<u8>>> {
         let b = match src {
             Source::Loose(path, expected) => {
                 let b = std::fs::read(path)?;
@@ -625,13 +693,14 @@ pub(crate) fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files
                 .and_then(|p| p.read_entry(*e))
                 .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, format!("cannot read entry {key:016x} from existing {stem} pack")))?,
         };
-        Ok(convert.and_then(|c| c(*key, &b)).unwrap_or(b))
+        let b = convert.and_then(|c| c(*key, &b)).unwrap_or(b);
+        Ok((!there(*key, &b)).then_some(b))
     };
     // Read and converted many at once, put in one after the other.
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
     for group in items.chunks(threads * 16) {
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let loaded: Vec<OnceLock<io::Result<Vec<u8>>>> = group.iter().map(|_| OnceLock::new()).collect();
+        let loaded: Vec<OnceLock<io::Result<Option<Vec<u8>>>>> = group.iter().map(|_| OnceLock::new()).collect();
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
@@ -645,71 +714,117 @@ pub(crate) fn write_files(out: &Path, stem: &str, any_ext: bool, mut loose_files
             }
         });
         for ((key, _), bytes) in group.iter().zip(loaded) {
-            let bytes = bytes.into_inner().expect("every file of the group was loaded")?;
-            if !buf.is_empty() && buf.len() as u64 + bytes.len() as u64 > PART_BYTES {
-                if let Some(p) = stage_part(&out, stem, part, &buf)? {
-                    staged.push((part, p));
-                    made.written += 1;
-                }
-                part += 1;
-                buf.clear();
-            }
-            entries.push(Entry { key: *key, part, offset: buf.len() as u32, len: bytes.len() as u32 });
-            made.bytes += bytes.len() as u64;
-            buf.extend_from_slice(&bytes);
+            let Some(bytes) = bytes.into_inner().expect("every file of the group was loaded")? else { continue };
+            to.put(*key, &bytes)?;
         }
-    }
-    if !buf.is_empty() {
-        if let Some(p) = stage_part(&out, stem, part, &buf)? {
-            staged.push((part, p));
-            made.written += 1;
-        }
-        made.parts = part as usize + 1;
     }
     // Close all open handles to old part files before renaming staged `.new` files on Windows.
     drop(old_pack);
-    for (p, tmp) in staged {
-        let dst = out.join(part_of(stem, p));
-        if dst.exists() {
-            let _ = std::fs::remove_file(&dst);
-        }
-        std::fs::rename(&tmp, &dst)?;
-    }
-    for stale in made.parts..old_parts {
-        let _ = std::fs::remove_file(out.join(part_of(stem, stale as u16)));
-    }
-    // The index last (by key, whatever the files' order), renamed into place whole.
-    entries.sort_by_key(|e| e.key);
-    let mut idx: Vec<u8> = Vec::with_capacity(12 + entries.len() * ENTRY_BYTES);
-    idx.extend_from_slice(MAGIC);
-    idx.extend_from_slice(&VERSION.to_le_bytes());
-    idx.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for e in &entries {
-        idx.extend_from_slice(&e.key.to_le_bytes());
-        idx.extend_from_slice(&e.part.to_le_bytes());
-        idx.extend_from_slice(&0u16.to_le_bytes());
-        idx.extend_from_slice(&e.offset.to_le_bytes());
-        idx.extend_from_slice(&e.len.to_le_bytes());
-    }
-    let tmp = out.join(format!("{stem}.idx.tmp"));
-    std::fs::File::create(&tmp)?.write_all(&idx)?;
-    let idx_dst = out.join(format!("{stem}.idx"));
-    if idx_dst.exists() {
-        let _ = std::fs::remove_file(&idx_dst);
-    }
-    std::fs::rename(&tmp, &idx_dst)?;
+    let mut made = to.finish(old_parts)?;
 
     if clean_loose && !loose_files.is_empty() {
-        let verified = Pack::open_stem(&out, stem, any_ext).is_some_and(|p| p.len() == items.len());
+        let verified = Pack::open_stem(&out, stem, any_ext).is_some_and(|p| p.len() == made.textures);
         if verified {
-            for (_, path, _) in &loose_files {
-                if std::fs::remove_file(path).is_ok() {
-                    made.cleaned += 1;
+            // Many at once: one after the other they took as long as the packing.
+            let gone = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for some in loose_files.chunks(loose_files.len().div_ceil(threads)) {
+                    s.spawn(|| gone.fetch_add(some.iter().filter(|f| std::fs::remove_file(&f.1).is_ok()).count(), Ordering::Relaxed));
                 }
-            }
+            });
+            made.cleaned = gone.into_inner();
         }
     }
     Ok(made)
+}
+
+/// A pack being written: its parts beside the old ones, all put in their places at the end.
+struct Writer {
+    out: PathBuf,
+    stem: String,
+    part: u16,
+    buf: Vec<u8>,
+    entries: Vec<Entry>,
+    staged: Vec<(u16, PathBuf)>,
+    made: Made,
+}
+
+impl Writer {
+    fn new(out: &Path, stem: &str) -> Writer {
+        Writer { out: out.to_path_buf(), stem: stem.to_string(), part: 0, buf: Vec::with_capacity(PART_BYTES as usize), entries: Vec::new(), staged: Vec::new(), made: Made::default() }
+    }
+
+    fn stage(&mut self) -> io::Result<()> {
+        if let Some(p) = stage_part(&self.out, &self.stem, self.part, &self.buf)? {
+            self.staged.push((self.part, p));
+            self.made.written += 1;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, key: u64, bytes: &[u8]) -> io::Result<()> {
+        if !self.buf.is_empty() && self.buf.len() as u64 + bytes.len() as u64 > PART_BYTES {
+            self.stage()?;
+            self.part += 1;
+            self.buf.clear();
+        }
+        self.entries.push(Entry { key, part: self.part, offset: self.buf.len() as u32, len: bytes.len() as u32 });
+        self.made.bytes += bytes.len() as u64;
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// The parts and their index in the place of the pack there was, of `old_parts` parts.
+    fn finish(mut self, old_parts: usize) -> io::Result<Made> {
+        if !self.buf.is_empty() {
+            self.stage()?;
+            self.made.parts = self.part as usize + 1;
+        }
+        self.made.textures = self.entries.len();
+        let Writer { out, stem, mut entries, staged, made, .. } = self;
+        for (p, tmp) in staged {
+            let dst = out.join(part_of(&stem, p));
+            if dst.exists() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            std::fs::rename(&tmp, &dst)?;
+        }
+        for stale in made.parts..old_parts {
+            let _ = std::fs::remove_file(out.join(part_of(&stem, stale as u16)));
+        }
+        // The index last (by key, whatever the files' order), renamed into place whole.
+        entries.sort_by_key(|e| e.key);
+        let mut idx: Vec<u8> = Vec::with_capacity(12 + entries.len() * ENTRY_BYTES);
+        idx.extend_from_slice(MAGIC);
+        idx.extend_from_slice(&VERSION.to_le_bytes());
+        idx.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for e in &entries {
+            idx.extend_from_slice(&e.key.to_le_bytes());
+            idx.extend_from_slice(&e.part.to_le_bytes());
+            idx.extend_from_slice(&0u16.to_le_bytes());
+            idx.extend_from_slice(&e.offset.to_le_bytes());
+            idx.extend_from_slice(&e.len.to_le_bytes());
+        }
+        let tmp = out.join(format!("{stem}.idx.tmp"));
+        std::fs::File::create(&tmp)?.write_all(&idx)?;
+        let idx_dst = out.join(format!("{stem}.idx"));
+        if idx_dst.exists() {
+            let _ = std::fs::remove_file(&idx_dst);
+        }
+        std::fs::rename(&tmp, &idx_dst)?;
+        Ok(made)
+    }
+}
+
+/// Writes the pack `<stem>` in `out` anew, of `files` (key, bytes) as they come.
+pub fn write_new(out: &Path, stem: &str, files: &mut dyn Iterator<Item = (u64, Vec<u8>)>) -> io::Result<Made> {
+    std::fs::create_dir_all(out)?;
+    let old_parts = Pack::open_stem(out, stem, true).map_or(0, |p| p.parts());
+    let mut to = Writer::new(out, stem);
+    for (key, bytes) in files {
+        to.put(key, &bytes)?;
+    }
+    to.finish(old_parts)
 }
 
 /// Stages a part into `<stem>.<part:03>.new` unless the existing part already has identical bytes.
@@ -863,7 +978,7 @@ mod tests {
     fn cold_part_open_does_not_block_a_hit_or_duplicate_an_open() {
         let pack = Pack {
             id: 0, dir: PathBuf::new(), stem: String::new(), any_ext: false,
-            entries: Vec::new(), part_count: 2,
+            entries: Vec::new(), gone: Vec::new(), part_count: 2, parts: 2,
             pool: Default::default(), opening: Mutex::new(()),
         };
         let open = || File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).ok();

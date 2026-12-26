@@ -43,7 +43,7 @@ impl Scopes {
     /// The list of `<cooked>/weapon/scopes/list.txt`; empty without one.
     pub fn load(cooked: &Path) -> Scopes {
         let dir = cooked.join("weapon").join("scopes");
-        let text = std::fs::read_to_string(dir.join("list.txt")).unwrap_or_default();
+        let text = nvv_cooked::files::read_to_string(dir.join("list.txt")).unwrap_or_default();
         let by_weapon = text
             .lines()
             .filter_map(|l| {
@@ -62,7 +62,7 @@ impl Scopes {
     pub fn picture(&mut self, weapon: u32) -> Option<&Picture> {
         let key = self.by_weapon.get(&weapon)?.clone();
         let dir = self.dir.clone();
-        self.pictures.entry(key.clone()).or_insert_with(|| parse(&key, &std::fs::read_to_string(dir.join(format!("{key}.txt"))).ok()?)).as_ref()
+        self.pictures.entry(key.clone()).or_insert_with(|| parse(&key, &nvv_cooked::files::read_to_string(dir.join(format!("{key}.txt"))).ok()?)).as_ref()
     }
 
     /// Draws `weapon`'s picture; false when it has none (the plain lens is drawn instead).

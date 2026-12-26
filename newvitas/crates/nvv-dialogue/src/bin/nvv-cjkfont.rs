@@ -44,7 +44,7 @@ fn main() {
     }
     let mut chars: BTreeSet<char> = ALWAYS.chars().collect();
     for name in &args[2..] {
-        let Ok(p) = Plugin::open(data.join(name)) else {
+        let Ok(p) = Plugin::open(fnv_vfs::layers::file(&data, name)) else {
             println!("{name}: not read");
             continue;
         };
@@ -58,7 +58,7 @@ fn main() {
         });
         println!("{name}: {} characters", chars.len() - before);
     }
-    if let Ok(b) = std::fs::read(data.join("Credits.txt")) {
+    if let Ok(b) = std::fs::read(fnv_vfs::layers::file(&data, "Credits.txt")) {
         chars.extend(fnv_util::text::decode(&b).chars().filter(|&c| needs_glyph(c)));
     }
     let Some((path, bytes)) = font_file() else {

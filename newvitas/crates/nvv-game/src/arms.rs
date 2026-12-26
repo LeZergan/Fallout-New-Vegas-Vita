@@ -152,7 +152,7 @@ impl Arms {
     }
 
     pub fn load(dir: &Path) -> Arms {
-        Arms::parse(&std::fs::read_to_string(dir.join("actors").join("arms.txt")).unwrap_or_default())
+        Arms::parse(&nvv_cooked::files::read_to_string(dir.join("actors").join("arms.txt")).unwrap_or_default())
     }
 
     /// The gun actor `form_id` fights with, if it is hostile and has one.

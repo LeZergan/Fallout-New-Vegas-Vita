@@ -58,7 +58,7 @@ pub struct Stances {
 
 impl Stances {
     pub fn load(cooked: &Path) -> Self {
-        Self::parse(&std::fs::read_to_string(cooked.join("actors").join("stances.txt")).unwrap_or_default())
+        Self::parse(&nvv_cooked::files::read_to_string(cooked.join("actors").join("stances.txt")).unwrap_or_default())
     }
 
     pub fn parse(text: &str) -> Self {

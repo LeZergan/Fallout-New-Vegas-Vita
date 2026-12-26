@@ -218,14 +218,14 @@ pub struct WaterLight {
 impl Water {
     /// Loads `dir/water/water.txt`, builds and uploads the blocks; None when there is none.
     pub fn load(r: &mut Renderer, dir: &Path) -> Option<Result<Water, String>> {
-        let text = std::fs::read_to_string(dir.join("water").join("water.txt")).ok()?;
+        let text = nvv_cooked::files::read_to_string(dir.join("water").join("water.txt")).ok()?;
         Some(Self::load_from(r, dir, &text))
     }
 
     fn load_from(r: &mut Renderer, dir: &Path, text: &str) -> Result<Water, String> {
         let mut data = WaterData::read(text).map_err(|e| e.to_string())?;
         // The placed waters come with looks of their own.
-        if let Ok(text) = std::fs::read_to_string(dir.join("water").join("placed.txt")) {
+        if let Ok(text) = nvv_cooked::files::read_to_string(dir.join("water").join("placed.txt")) {
             let placed = WaterData::read(&text).map_err(|e| format!("placed {e}"))?;
             let first = data.types.len() as u16;
             data.types.extend(placed.types);
@@ -233,7 +233,7 @@ impl Water {
             data.pools.iter_mut().for_each(|p| p.look += first);
         }
         let atlas = Atlas::of(data.cells.len());
-        let map = std::fs::read(dir.join(DepthMap::FILE)).ok().and_then(|b| DepthMap::read(&b)).filter(|m| m.tiles.len() == data.cells.len() * DepthMap::TILE * DepthMap::TILE);
+        let map = nvv_cooked::files::read(dir.join(DepthMap::FILE)).ok().and_then(|b| DepthMap::read(&b)).filter(|m| m.tiles.len() == data.cells.len() * DepthMap::TILE * DepthMap::TILE);
         let depths = map.and_then(|m| r.textures.load_grey(&r.gl, "water depths", atlas.side, atlas.side, &atlas.pixels(&m)));
         let mut groups: BTreeMap<(i32, i32, u16), Vec<(usize, i32, i32, f32)>> = BTreeMap::new();
         for (tile, c) in data.cells.iter().enumerate() {

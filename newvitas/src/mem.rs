@@ -31,6 +31,19 @@ pub fn vram_free_seen() -> usize {
     VRAM_FREE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static GL_RAM_FREE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What vitaGL's share of main memory had free at the last [`report`].
+pub fn gl_ram_free_seen() -> usize {
+    GL_RAM_FREE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`vram_low`], but under GameOS what does not fit in video memory goes into the large share
+/// of main memory there: only when that runs short too.
+pub fn gpu_low(vram_free: usize, ram_free: usize, gameos: bool) -> bool {
+    vram_low(vram_free) && !(gameos && ram_free > 24 * MIB as usize)
+}
+
 /// Whether so little is free (0: not known) that textures nobody draws now should go.
 pub fn vram_low(free: usize) -> bool {
     free > 0 && free < 10 * MIB as usize
@@ -129,6 +142,7 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
     // Never 0 once asked: a pool with nothing left counted as "not known", so nothing was
     // given back when it was needed most (2026-12-25).
     VRAM_FREE.store(gl_vram_free.max(1), std::sync::atomic::Ordering::Relaxed);
+    GL_RAM_FREE.store(gl_ram_free.max(1), std::sync::atomic::Ordering::Relaxed);
     let gl_ram = (gl_ram_pool as usize).saturating_sub(gl_ram_free);
     let gl_vram = (gl_vram_pool as usize).saturating_sub(gl_vram_free);
 

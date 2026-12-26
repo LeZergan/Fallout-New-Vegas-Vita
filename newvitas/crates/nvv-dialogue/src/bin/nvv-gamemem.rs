@@ -71,7 +71,7 @@ fn main() {
     let data = std::path::PathBuf::from(&args[0]);
     let schema_dir = std::path::PathBuf::from(&args[1]);
     let names: Vec<&str> = args[2..].iter().map(|s| s.as_str()).collect();
-    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
+    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(fnv_vfs::layers::file(&data, n)).expect("plugin")).collect();
     step("plugins read");
     let lo = LoadOrder::new(&plugins).expect("load order");
     step("load order");

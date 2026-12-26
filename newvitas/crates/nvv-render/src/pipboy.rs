@@ -102,9 +102,9 @@ pub struct PipBoyRig {
 impl PipBoyRig {
     /// Reads `actors/pipboy.txt` and `ui/pipboy.txt` under the cooked folder `dir`.
     pub fn load(r: &mut Renderer, dir: &Path) -> Result<PipBoyRig, String> {
-        let text = std::fs::read_to_string(dir.join("actors").join("pipboy.txt")).map_err(|e| format!("actors/pipboy.txt (nvv-actors --pipboy): {e}"))?;
+        let text = nvv_cooked::files::read_to_string(dir.join("actors").join("pipboy.txt")).map_err(|e| format!("actors/pipboy.txt (nvv-actors --pipboy): {e}"))?;
         let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string())).ok_or(format!("pipboy.txt: no {k}"));
-        let mut layout = std::fs::read_to_string(dir.join("ui").join("pipboy.txt")).ok().and_then(|t| Layout::parse(&t)).unwrap_or(GAME_LAYOUT);
+        let mut layout = nvv_cooked::files::read_to_string(dir.join("ui").join("pipboy.txt")).ok().and_then(|t| Layout::parse(&t)).unwrap_or(GAME_LAYOUT);
         // Where the glass and the buttons are once zoomed.
         let (x0, y0) = zoomed(layout.glass[0], layout.glass[1]);
         let (x1, y1) = zoomed(layout.glass[2], layout.glass[3]);
@@ -138,7 +138,7 @@ impl PipBoyRig {
         // Read now, not on the first open (a 567 ms frame on the Vita, observed 2026-11-28).
         set.preload(r);
         let len = set.clip_length(0, Clip::Idle).unwrap_or(0.73);
-        let glow = std::fs::read(dir.join("ui").join("pipboy_btnglow.dds")).ok().and_then(|b| {
+        let glow = nvv_cooked::files::read(dir.join("ui").join("pipboy_btnglow.dds")).ok().and_then(|b| {
             let gl = &r.gl;
             r.textures.load_dds(gl, "pipboy_btnglow", &b, 0)
         });

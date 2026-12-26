@@ -154,17 +154,17 @@ fn open(bytes: Arc<[u8]>, ext: &str) -> Result<Reader, String> {
 // One handle per track. Only the decoder uses its cursor. Looping resets
 // it before building the replacement reader, without reopening the card.
 #[derive(Clone)]
-struct TrackFile(std::sync::Arc<std::fs::File>, u64);
+struct TrackFile(Arc<std::sync::Mutex<nvv_cooked::files::Cooked>>, u64);
 
 impl Read for TrackFile {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        (&*self.0).read(out)
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).read(out)
     }
 }
 
 impl Seek for TrackFile {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        (&*self.0).seek(pos)
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).seek(pos)
     }
 }
 
@@ -262,9 +262,9 @@ pub fn decode(bytes: Vec<u8>, ext: &str) -> Result<Sound, String> {
 
 /// As [`decode`], the file read as it is decoded: never whole in memory.
 pub fn decode_file(path: &std::path::Path, ext: &str) -> Result<Sound, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file = nvv_cooked::files::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
-    whole(Source::File(TrackFile(Arc::new(file), len)).reader(ext)?)
+    whole(Source::File(TrackFile(Arc::new(std::sync::Mutex::new(file)), len)).reader(ext)?)
 }
 
 fn whole(mut r: Reader) -> Result<Sound, String> {
@@ -683,12 +683,12 @@ impl Mixer {
 
     /// The caller can impose a smaller input limit, e.g. for movie soundtracks.
     pub fn prepare_file_bounded(path: &std::path::Path, ext: &str, seconds: f32, limit: u64) -> Result<Prepared, String> {
-        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let file = nvv_cooked::files::open(path).map_err(|e| e.to_string())?;
         let len = file.metadata().map_err(|e| e.to_string())?.len();
         if !(1..=limit.min(64 * 1024 * 1024)).contains(&len) {
             return Err(format!("invalid audio file size {len}"));
         }
-        let mut p = Self::prepare(Source::File(TrackFile(Arc::new(file), len)), ext, seconds)?;
+        let mut p = Self::prepare(Source::File(TrackFile(Arc::new(std::sync::Mutex::new(file)), len)), ext, seconds)?;
         p.prime();
         if p.0.buf.is_empty() {
             return Err("no playable samples".into());

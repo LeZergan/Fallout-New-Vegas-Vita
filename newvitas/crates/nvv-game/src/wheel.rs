@@ -83,7 +83,7 @@ impl WheelArt {
         }
         let mut pictures = HashMap::new();
         for n in names {
-            let Ok(bytes) = std::fs::read(dir.join(format!("{n}.dds"))) else { continue };
+            let Ok(bytes) = nvv_cooked::files::read(dir.join(format!("{n}.dds"))) else { continue };
             let gl = &r.gl;
             // Keep DXT compression instead of expanding 512x512 wheel sheets to RGBA8 + mipmaps (~15.5 MiB saved).
             if let Some(t) = r.textures.load_dds(gl, &format!("wheel_{n}"), &bytes, 0) {

@@ -10,7 +10,7 @@
 //! The `.fos` is only read.
 
 use fnv_game::actor_values as av;
-use fnv_save::{PluginEntry, SaveKind};
+use fnv_save::{PluginEntry, PluginRemap, SaveKind};
 use fnv_sim::FormId;
 use nvv_cooked::interiors::Place;
 use std::path::{Path, PathBuf};
@@ -18,19 +18,6 @@ use std::path::{Path, PathBuf};
 /// NVForever's game data as `nvv-gamesnap` writes it (`cooked/game.snap`).
 pub type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
 
-/// The load order New Vitas cooks and the Vita's game runs (`nvv-cooker`'s LOAD_ORDER).
-pub const LOAD_ORDER: [&str; 10] = [
-    "FalloutNV.esm",
-    "DeadMoney.esm",
-    "HonestHearts.esm",
-    "OldWorldBlues.esm",
-    "LonesomeRoad.esm",
-    "GunRunnersArsenal.esm",
-    "ClassicPack.esm",
-    "MercenaryPack.esm",
-    "TribalPack.esm",
-    "CaravanPack.esm",
-];
 /// WastelandNV, the Mojave's worldspace.
 const WASTELAND_NV: u32 = 0x000D_A726;
 const CAPS: FormId = FormId(0x0000_000F);
@@ -73,6 +60,17 @@ pub struct Imported {
     pub lines: Vec<String>,
 }
 
+fn entries(names: &[String], size: &dyn Fn(&str) -> u64) -> Vec<PluginEntry> {
+    names.iter().map(|n| PluginEntry { name: n.clone(), size: size(n) }).collect()
+}
+
+/// Where the save's plugins are in the load order played (that of the game's data, whatever mods,
+/// add-ons and language it has), and those that are not in it.
+fn orders<'a>(saved: &'a [String], played: &[String]) -> (PluginRemap, Vec<&'a String>) {
+    let extra = saved.iter().filter(|p| !played.iter().any(|q| q.eq_ignore_ascii_case(p))).collect();
+    (PluginRemap::from_names(&entries(saved, &|_| 0), played), extra)
+}
+
 /// Converts the `.fos` in `bytes` (with its `.nvse` co-save's bytes, if any) into a manual
 /// save slot under `out` (`slot`, or the next free number). `cooked` is the cooked folder
 /// (the weapons' magazines); `plugin_size` gives a plugin's size for the report (0: unknown).
@@ -81,11 +79,14 @@ pub fn import(bytes: &[u8], cosave: Option<&[u8]>, state: &State, cooked: &Path,
     let fos = fnv_save::fos::Fos::parse(bytes).map_err(|e| format!("not a save New Vitas can read ({})", e.0))?;
     lines.push(format!("save: {} (level {}, {}, played {})", fos.header.player_name, fos.header.level, fos.header.location, fos.header.play_time));
 
-    // Only the base game and its add-ons: a save made with mods holds forms the Vita has not.
-    let known: Vec<String> = LOAD_ORDER.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let extra: Vec<&String> = fos.plugins.iter().filter(|p| !known.contains(&p.to_ascii_lowercase())).collect();
+    // A save made with other plugins holds forms the game played has not.
+    let played = &state.2.load_order;
+    if played.is_empty() {
+        return Err("the game's data names no plugins".into());
+    }
+    let (remap, extra) = orders(&fos.plugins, played);
     if !extra.is_empty() {
-        lines.push(format!("warning: the save was made with plugins New Vitas does not have; what they added is left out: {extra:?}"));
+        lines.push(format!("warning: the save was made with plugins that are not in the game played; what they added is left out: {extra:?}"));
     }
     let cosave = match cosave.map(fnv_save::nvse::NvseCosave::parse) {
         Some(Ok(c)) => Some(c),
@@ -96,7 +97,7 @@ pub fn import(bytes: &[u8], cosave: Option<&[u8]>, state: &State, cooked: &Path,
         None => None,
     };
 
-    let plugins: Vec<PluginEntry> = LOAD_ORDER.iter().map(|n| PluginEntry { name: n.to_string(), size: plugin_size(n) }).collect();
+    let plugins = entries(played, plugin_size);
     let opts = fnv_game::fos_convert::ConvertOptions { kind: SaveKind::Manual, plugins, include_thumbnail: false, cosave_present: cosave.is_some() };
     let converted = fnv_game::fos_convert::convert_fos_with_cosave(&fos, cosave.as_ref(), &state.2, &state.0, &state.1, &opts).map_err(|e| format!("conversion: {e}"))?;
     let r = &converted.report;
@@ -177,7 +178,6 @@ pub fn import(bytes: &[u8], cosave: Option<&[u8]>, state: &State, cooked: &Path,
     let loaded = mags.iter().filter(|m| m.1 > 0).count();
     lines.push(format!("ammunition: {loaded} of {} weapons loaded; in hand {held_mag} in the magazine, {} more", carried.len(), held_rounds - held_mag));
     // The map markers found, by their rounded place (`Pipboy::set_found`).
-    let remap = fnv_save::PluginRemap::new(&fos.plugins.iter().map(|n| PluginEntry { name: n.clone(), size: 0 }).collect::<Vec<_>>(), &LOAD_ORDER.iter().map(|n| PluginEntry { name: n.to_string(), size: 0 }).collect::<Vec<_>>());
     let mut found: Vec<(i32, i32)> = fos
         .map_markers()
         .into_iter()
@@ -233,6 +233,7 @@ pub fn import(bytes: &[u8], cosave: Option<&[u8]>, state: &State, cooked: &Path,
         hour,
         played: fos.header.play_seconds().unwrap_or(0.0) as f32,
         written: nvv_game::saves::now_secs(),
+        plugins: played.clone(),
     };
     let text = sv.to_text();
     let dir = nvv_game::saves::write(out, &meta, &[("save.txt", text.as_bytes()), ("nvf.json", &json)]).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -256,4 +257,24 @@ pub fn import(bytes: &[u8], cosave: Option<&[u8]>, state: &State, cooked: &Path,
         json.len() as f32 / 1024.0
     ));
     Ok(Imported { dir, lines })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_saves_plugins_are_found_in_the_order_played_not_a_fixed_one() {
+        let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // An add-on missing, a language's plugin and a mod with a space after the rest.
+        let played = names(&["FalloutNV.esm", "HonestHearts.esm", "Lang.esp", "My Mod.esp"]);
+        let saved = names(&["falloutnv.esm", "DeadMoney.esm", "honesthearts.esm", "my mod.esp"]);
+        let (r, extra) = orders(&saved, &played);
+        assert_eq!(extra, [&saved[1]]);
+        assert_eq!(r.map(0x000D_A726), Some(0x000D_A726));
+        assert_eq!(r.map(0x0100_0001), None, "Dead Money's is not another add-on's");
+        assert_eq!(r.map(0x0200_0001), Some(0x0100_0001));
+        assert_eq!(r.map(0x0300_0001), Some(0x0300_0001));
+        assert_eq!(entries(&played, &|n| n.len() as u64)[1], PluginEntry { name: "HonestHearts.esm".into(), size: 16 });
+    }
 }

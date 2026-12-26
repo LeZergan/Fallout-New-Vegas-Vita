@@ -19,14 +19,14 @@ pub struct Credits {
 impl Credits {
     pub fn load(renderer: &mut Renderer, ui: &Ui, cooked: &Path) -> Option<Self> {
         let dir = cooked.join("ui/credits");
-        let src = std::fs::read_to_string(dir.join("credits.txt")).ok()?;
+        let src = nvv_cooked::files::read_to_string(dir.join("credits.txt")).ok()?;
         let (rows, height) = parse(&src, |font| (ui.baseline(font, 1.0) / 0.8).max(20.0));
         if rows.is_empty() { return None; }
         let mut images = HashMap::new();
         for (_, row) in &rows {
             if let Row::Image { file, .. } = row {
                 images.entry(file.clone()).or_insert_with(|| {
-                    let bytes = std::fs::read(dir.join(file)).ok()?;
+                    let bytes = nvv_cooked::files::read(dir.join(file)).ok()?;
                     renderer.textures.load_dds_smooth(&renderer.gl, &format!("credits_{file}"), &bytes)
                 });
             }

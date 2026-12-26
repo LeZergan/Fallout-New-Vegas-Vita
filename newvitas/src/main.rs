@@ -207,9 +207,16 @@ fn small_files() -> std::path::PathBuf {
 /// by one (16-45 s on the Vita), and held frames for 100-340 ms where it asked for one meanwhile.
 /// What changed on the card without its list is still found by `small::keep`, the same start.
 fn small_stamp() -> String {
-    let list = std::fs::metadata(std::path::Path::new(config::cooked_dir()).join("weapon/list.txt")).ok();
+    let list = nvv_cooked::files::metadata(std::path::Path::new(config::cooked_dir()).join("weapon/list.txt")).ok();
     let when = list.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    format!("1 {} {} {when}", config::cooked_dir(), list.map_or(0, |m| m.len()))
+    let mut stamp = format!("1 {} {} {when}", config::cooked_dir(), list.map_or(0, |m| m.len()));
+    // Mods as a layer: which one, and when it was put on the card.
+    if nvv_cooked::files::stamp() != 0 {
+        let put = std::fs::metadata(std::path::Path::new(config::cooked_dir()).join(nvv_cooked::files::LAYER_FILE)).and_then(|m| m.modified()).ok();
+        let put = put.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        stamp += &format!(" {:016x} {put}", nvv_cooked::files::stamp());
+    }
+    stamp
 }
 
 fn main() {
@@ -301,9 +308,15 @@ fn main() {
         Some(p) => info!("Textures: the pack indexes {} textures in {} parts", p.len(), p.parts()),
         None => info!("Textures: no pack, textures.idx (loose files only)"),
     }
+    // What every start asks for, read in one go beside it.
+    nvv_cooked::datapack::read_ahead();
+    static SMALL_IN_PACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     jobs::spawn(|| {
         let t = now_us();
-        if let Some((files, bytes)) = nvv_cooked::small::recall(&small_files(), &small_stamp()) {
+        if let Some((files, bytes)) = nvv_cooked::small::from_pack(std::path::Path::new(config::cooked_dir())) {
+            SMALL_IN_PACK.store(true, std::sync::atomic::Ordering::Release);
+            info!("Small files from the pack: {files} ({} KiB) in {} ms on a worker", bytes / 1024, (now_us() - t) / 1000);
+        } else if let Some((files, bytes)) = nvv_cooked::small::recall(&small_files(), &small_stamp()) {
             info!("Small files of the last start: {files} ({} KiB) in {} ms on a worker", bytes / 1024, (now_us() - t) / 1000);
         }
     });
@@ -315,9 +328,16 @@ fn main() {
         unsafe { sys::sceKernelExitProcess(1) };
         return;
     }
+    let ahead = nvv_cooked::datapack::ahead_over();
+    if ahead > 0 {
+        info!("Read ahead for the start: {} KiB in one go", ahead / 1024);
+    }
     mem::report("boot", arena_size, gfx.ram_pool, gfx.vram_pool);
 
     jobs::spawn(|| {
+        if SMALL_IN_PACK.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let t = now_us();
         let (files, bytes, differed) = nvv_cooked::small::keep(std::path::Path::new(config::cooked_dir()), &small_files(), &small_stamp());
         info!("Small files kept in memory: {files} ({} KiB), read in {} ms on a worker{}", bytes / 1024, (now_us() - t) / 1000, if differed { ", written anew" } else { "" });

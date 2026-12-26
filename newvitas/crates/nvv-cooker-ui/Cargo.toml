@@ -1,0 +1,28 @@
+[package]
+name = "nvv-cooker-ui"
+description = "New Vitas's cooker in a window: what it will do, how fast it goes, how long it takes"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+# A workspace of its own: the game's Cargo.lock has nothing of a window's libraries.
+[workspace]
+
+[[bin]]
+name = "nvv-cooker-ui"
+path = "src/main.rs"
+
+[features]
+# The window takes its own picture, for checking its looks.
+shots = []
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
+rfd = { version = "0.15", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true

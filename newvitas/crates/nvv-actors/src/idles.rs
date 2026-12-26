@@ -34,6 +34,8 @@ fn folder_of(kf: &str) -> Option<&str> {
 pub fn cook(lo: &LoadOrder, schema: &Schema, out: &mut Out) -> String {
     let idles = Idles::build(lo, schema);
     let paths: BTreeSet<String> = idles.idles.values().filter(|i| i.model_kind() == ModelKind::Kf).filter_map(|i| i.model_path()).collect();
+    let ahead: Vec<_> = paths.iter().filter_map(|kf| Some((kf.clone(), out.skeleton(&format!("{}\\skeleton.nif", folder_of(kf)?))?.1))).collect();
+    out.clips_ahead(&ahead);
     let mut lines = Vec::new();
     let mut skels: BTreeMap<String, String> = BTreeMap::new();
     let (mut cooked, mut no_skeleton, mut no_clip) = (0usize, 0usize, 0usize);

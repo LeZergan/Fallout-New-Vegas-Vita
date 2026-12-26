@@ -201,6 +201,8 @@ pub struct World {
     renderer: Renderer,
     /// How much of the far world is drawn.
     pub quality: nvv_game::quality::Quality,
+    /// What the Quality setting asks for here.
+    detail: nvv_game::detail::Detail,
     scene: Loaded,
     eye: Vec3,
     yaw: f32,
@@ -1716,6 +1718,17 @@ fn load_live(r: &mut Renderer) -> Option<Scene> {
     Some(scene)
 }
 
+/// The Quality setting put to work on this system: the textures' share of the memory and how
+/// large they are read.
+fn apply_quality(r: &mut Renderer, choice: nvv_game::detail::Choice) -> nvv_game::detail::Detail {
+    let on = crate::gameos::on();
+    let d = nvv_game::detail::detail(choice, on);
+    r.textures.budget_bytes = d.textures;
+    nvv_cooked::fine::want(d.people, d.world);
+    crate::info!("Quality: {choice:?}{}: people's textures up to x{}, the world's x{}, {} MiB for textures", if on { " under GameOS" } else { "" }, 1 << d.people, 1 << d.world, d.textures >> 20);
+    d
+}
+
 /// Loads the block around Goodsprings; None (reason logged) when nothing can be drawn.
 pub fn load() -> Option<World> {
     crate::log::stage("world load");
@@ -1746,7 +1759,7 @@ pub fn load() -> Option<World> {
         Some(rx)
     };
     let talkers_ahead = ahead(|| nvv_game::dialogue::scan(Path::new(config::cooked_dir())));
-    let ambient_ahead = ahead(|| std::fs::read_to_string(Path::new(config::cooked_dir()).join("sound").join("ambient.txt")).map(|t| nvv_game::ambient::Ambient::read(&t)).unwrap_or_default());
+    let ambient_ahead = ahead(|| nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("sound").join("ambient.txt")).map(|t| nvv_game::ambient::Ambient::of(t.lines())).unwrap_or_default());
     let ragdolls_ahead = ahead(preload_ragdolls);
     let gore_ahead = ahead(|| nvv_game::gore::GoreData::load(Path::new(config::cooked_dir())));
     let objects_ahead = ahead(|| crate::gameobjects::ObjectDriver::load(Path::new(config::cooked_dir())));
@@ -1757,7 +1770,9 @@ pub fn load() -> Option<World> {
     crate::info!("Renderer: building the shaders");
     let mut r = renderer()?;
     crate::info!("Renderer: ready");
-    r.textures.budget_bytes = if crate::gameos::on() { config::GAMEOS_TEXTURE_BUDGET_BYTES } else { config::TEXTURE_BUDGET_BYTES };
+    let settings = nvv_game::settings::Settings::load(&Path::new(config::DATA_DIR).join("settings.txt"));
+    let detail = apply_quality(&mut r, settings.quality);
+    crate::info!("Quality: {} larger texture levels on the card", nvv_cooked::fine::len(Path::new(config::cooked_dir())).unwrap_or(0));
     // The cook's code page (a translation's: Russian 1251, Chinese 936), before any of its
     // text is read or drawn.
     let page = nvv_cooked::text::from_cooked(Path::new(config::cooked_dir()));
@@ -1788,7 +1803,7 @@ pub fn load() -> Option<World> {
         }
     };
     let mut ui = ui;
-    let pick_material = std::fs::read(Path::new(config::cooked_dir()).join("ui/lock_material.dds")).ok()
+    let pick_material = nvv_cooked::files::read(Path::new(config::cooked_dir()).join("ui/lock_material.dds")).ok()
         .and_then(|bytes| r.textures.load_dds(&r.gl, "lock_material", &bytes, 0));
     crate::info!("Lockpick: game material {}", if pick_material.is_some() { "loaded" } else { "unavailable, using solid colours" });
     let hud_art = nvv_game::hud::HudArt::load(&mut r, Path::new(config::cooked_dir()));
@@ -1817,7 +1832,7 @@ pub fn load() -> Option<World> {
     // (The plain game's only: a mod profile never had the single save of before.)
     let old_save = if config::active_profile().is_none() { nvv_game::save::SaveGame::read(&Path::new(config::DATA_DIR).join("save.txt")) } else { None };
     if let Some(old) = old_save {
-        let meta = nvv_game::saves::Meta { kind: nvv_game::saves::Kind::Auto, name: "Courier".into(), level: old.xp.map_or(1, |x| x.1), place: String::new(), hour: old.hour, played: 0.0, written: nvv_game::saves::now_secs() };
+        let meta = nvv_game::saves::Meta { kind: nvv_game::saves::Kind::Auto, name: "Courier".into(), level: old.xp.map_or(1, |x| x.1), place: String::new(), hour: old.hour, played: 0.0, written: nvv_game::saves::now_secs(), plugins: Vec::new() };
         if nvv_game::saves::migrate(&saves_dir, Path::new(config::DATA_DIR), meta) {
             crate::info!("Saves: the save of before is now the autosave");
         }
@@ -1899,7 +1914,7 @@ pub fn load() -> Option<World> {
             None
         }
     };
-    let interiors = match std::fs::read_to_string(Path::new(config::cooked_dir()).join("interiors").join("interiors.txt")) {
+    let interiors = match nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("interiors").join("interiors.txt")) {
         Ok(text) => match InteriorData::read(&text) {
             Ok(d) => {
                 crate::info!("Interiors: {} cooked, {} doors; CROSS opens a door within {DOOR_REACH:.0} units", d.interiors.len(), d.doors.len());
@@ -1932,7 +1947,6 @@ pub fn load() -> Option<World> {
     loading_screen(&mut r, ui.as_mut(), &menu_art, &mut loading_art, 0.6);
     let ground = scene.height_at(cx, cy).unwrap_or(8400.0);
     let light = Lighting { fog_near: config::FOG_NEAR, fog_far: config::FOG_FAR, ..Lighting::default() };
-    let settings = nvv_game::settings::Settings::load(&Path::new(config::DATA_DIR).join("settings.txt"));
     let mixer = nvv_audio::Mixer::shared();
     settings.apply_audio(&mut mixer.lock().unwrap_or_else(|p| p.into_inner()));
     crate::audio::start(mixer.clone());
@@ -2268,7 +2282,7 @@ pub fn load() -> Option<World> {
         look_ahead: Default::default(),
         look_raw: HashMap::new(),
         preview_turn: 0.0,
-        player_furniture: std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("player_furniture.txt"))
+        player_furniture: nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("actors").join("player_furniture.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {
@@ -2281,7 +2295,7 @@ pub fn load() -> Option<World> {
             .collect(),
         seat_view: None,
         seat_yaw: 0.0,
-        furniture_moves: std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("player_furniture.txt"))
+        furniture_moves: nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("actors").join("player_furniture.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(FurnitureMove::parse)
@@ -2324,21 +2338,21 @@ pub fn load() -> Option<World> {
         dev_combo_was: false,
         dev_god: false,
         dev_later: Vec::new(),
-        outdoor_lamps: nvv_render::lamps::read_outdoor(&std::fs::read_to_string(Path::new(config::cooked_dir()).join("world").join("lights.txt")).unwrap_or_default()),
+        outdoor_lamps: nvv_render::lamps::read_outdoor(nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("world").join("lights.txt")).unwrap_or_default().lines()),
         outdoor_lamps_in: 0.0,
-        switched_lamps: nvv_render::lamps::read_outdoor(&std::fs::read_to_string(Path::new(config::cooked_dir()).join("interiors").join("switched.txt")).unwrap_or_default()),
+        switched_lamps: nvv_render::lamps::read_outdoor(nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("interiors").join("switched.txt")).unwrap_or_default().lines()),
         fades_in: Vec::new(),
         fading: false,
         unseen_walls: {
-            let w = nvv_game::unseen::Walls::read(&std::fs::read_to_string(Path::new(config::cooked_dir()).join("world").join("walls.txt")).unwrap_or_default());
+            let w = nvv_game::unseen::Walls::of(nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("world").join("walls.txt")).unwrap_or_default().lines());
             crate::info!("Invisible walls: {}", w.len());
             w
         },
         lamps: {
             let mut m: HashMap<u32, Vec<(Vec3, f32, f32)>> = HashMap::new();
-            for l in std::fs::read_to_string(Path::new(config::cooked_dir()).join("interiors").join("lights.txt")).unwrap_or_default().lines() {
-                let f: Vec<f32> = l.split(' ').skip(1).filter_map(|v| v.parse().ok()).collect();
-                let Some(cell) = l.split(' ').next().and_then(|c| u32::from_str_radix(c, 16).ok()) else { continue };
+            for l in nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("interiors").join("lights.txt")).unwrap_or_default().lines() {
+                let f: Vec<f32> = (1..l.len()).filter_map(|k| l.f32(k)).collect();
+                let Some(cell) = l.hex(0) else { continue };
                 if f.len() >= 5 {
                     m.entry(cell).or_default().push((Vec3::new(f[0], f[1], f[2]), f[3], f[4]));
                 }
@@ -2398,13 +2412,10 @@ pub fn load() -> Option<World> {
         blocked_at: -100.0,
         wait: None,
         wait_asked: false,
-        seat_beds: std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("furniture.txt"))
+        seat_beds: nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("actors").join("furniture.txt"))
             .unwrap_or_default()
             .lines()
-            .filter_map(|l| {
-                let f: Vec<&str> = l.split_whitespace().collect();
-                (f.len() >= 9 && f[7] == "b").then(|| u32::from_str_radix(f[0], 16).ok()).flatten()
-            })
+            .filter_map(|l| (l.len() >= 9 && l.is(7, "b")).then(|| l.hex(0)).flatten())
             .collect(),
         sleep_fade: 0.0,
         // Read on a worker (1.1 s on the Vita, 2026-11-29): boot does not wait for it.
@@ -2532,6 +2543,7 @@ pub fn load() -> Option<World> {
         talk_fov: 65.0,
         talk_speed: [0.0; 3],
         quality: Default::default(),
+        detail,
         select_held: None,
         stick_move: (0.0, 0.0),
         ragdolls: std::sync::Arc::new(std::sync::Mutex::new(nvv_ragdoll::RagdollWorld::new())),
@@ -2560,7 +2572,7 @@ pub fn load() -> Option<World> {
         carried_ahead: None,
         mags: HashMap::new(),
         loot_taken_guns: Vec::new(),
-        vats: nvv_game::vats::Vats::new(5, nvv_game::vats::Settings::parse(&std::fs::read_to_string(Path::new(config::cooked_dir()).join("weapon").join("vats.txt")).unwrap_or_default())),
+        vats: nvv_game::vats::Vats::new(5, nvv_game::vats::Settings::parse(&nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("weapon").join("vats.txt")).unwrap_or_default())),
         vats_hits: Vec::new(),
         vats_search_dir: Vec3::X,
         vats_weapon: 0,
@@ -2641,7 +2653,7 @@ pub fn load() -> Option<World> {
                 .collect();
             p.add_markers(&more);
             // Each marker's type, its icon on the map (`nvv-cook --places --worlds-meta`).
-            if let Ok(t) = std::fs::read_to_string(Path::new(config::cooked_dir()).join("places_types.txt")) {
+            if let Ok(t) = nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("places_types.txt")) {
                 p.set_kinds(&t);
             }
             p
@@ -2656,24 +2668,7 @@ pub fn load() -> Option<World> {
         corpse: None,
         chest: None,
         terminals: {
-            let t: Vec<(u32, Place, Vec3, String)> = std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("terminals.txt"))
-                .unwrap_or_default()
-                .lines()
-                .filter_map(|l| {
-                    let f: Vec<&str> = l.split_whitespace().collect();
-                    if f.len() < 6 {
-                        return None;
-                    }
-                    let id = u32::from_str_radix(f[0], 16).ok()?;
-                    let place = match f[1].split_at(1) {
-                        ("W", h) => Place::Exterior(u32::from_str_radix(h, 16).ok()?),
-                        ("I", h) => Place::Interior(u32::from_str_radix(h, 16).ok()?),
-                        _ => return None,
-                    };
-                    let pos = Vec3::new(f[2].parse().ok()?, f[3].parse().ok()?, f[4].parse().ok()?);
-                    Some((id, place, pos, f[5..].join(" ").replace('_', " ")))
-                })
-                .collect();
+            let t = read_placed_list("terminals.txt");
             crate::info!("Terminals: {} cooked", t.len());
             t
         },
@@ -2687,22 +2682,14 @@ pub fn load() -> Option<World> {
         },
         activator: None,
         seats: {
-            let s: Vec<(u32, Place, Vec3, f32, u8, String)> = std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("furniture.txt"))
+            let s: Vec<(u32, Place, Vec3, f32, u8, String)> = nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("actors").join("furniture.txt"))
                 .unwrap_or_default()
                 .lines()
                 .filter_map(|l| {
-                    let f: Vec<&str> = l.split_whitespace().collect();
-                    if f.len() < 9 || (f[7] != "s" && f[7] != "b") {
+                    if l.len() < 9 || !(l.is(7, "s") || l.is(7, "b")) {
                         return None;
                     }
-                    let id = u32::from_str_radix(f[0], 16).ok()?;
-                    let place = match f[1].split_at(1) {
-                        ("W", h) => Place::Exterior(u32::from_str_radix(h, 16).ok()?),
-                        ("I", h) => Place::Interior(u32::from_str_radix(h, 16).ok()?),
-                        _ => return None,
-                    };
-                    let pos = Vec3::new(f[2].parse().ok()?, f[3].parse().ok()?, f[4].parse().ok()?);
-                    Some((id, place, pos, f[5].parse().ok()?, f[6].parse().ok()?, f[8..].join(" ").replace('_', " ")))
+                    Some((l.hex(0)?, l.place(1)?, Vec3::new(l.f32(2)?, l.f32(3)?, l.f32(4)?), l.f32(5)?, l.int(6)?, l.rest(8).replace('_', " ")))
                 })
                 .collect();
             crate::info!("Seats: {} entry points cooked", s.len());
@@ -2724,22 +2711,15 @@ pub fn load() -> Option<World> {
         door_ahead: Default::default(),
         triggers_here: None,
         triggers: {
-            let t: Vec<(u32, Place, Vec3, f32, Vec3)> = std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("triggers.txt"))
+            let t: Vec<(u32, Place, Vec3, f32, Vec3)> = nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("actors").join("triggers.txt"))
                 .unwrap_or_default()
                 .lines()
                 .filter_map(|l| {
-                    let f: Vec<&str> = l.split_whitespace().collect();
-                    if f.len() < 9 {
+                    if l.len() < 9 {
                         return None;
                     }
-                    let id = u32::from_str_radix(f[0], 16).ok()?;
-                    let place = match f[1].split_at(1) {
-                        ("W", h) => Place::Exterior(u32::from_str_radix(h, 16).ok()?),
-                        ("I", h) => Place::Interior(u32::from_str_radix(h, 16).ok()?),
-                        _ => return None,
-                    };
-                    let n = |k: usize| f[k].parse::<f32>().ok();
-                    Some((id, place, Vec3::new(n(2)?, n(3)?, n(4)?), n(5)?, Vec3::new(n(6)?, n(7)?, n(8)?)))
+                    let n = |k: usize| l.f32(k);
+                    Some((l.hex(0)?, l.place(1)?, Vec3::new(n(2)?, n(3)?, n(4)?), n(5)?, Vec3::new(n(6)?, n(7)?, n(8)?)))
                 })
                 .collect();
             crate::info!("Trigger volumes: {} cooked", t.len());
@@ -2747,7 +2727,7 @@ pub fn load() -> Option<World> {
         },
         inside_triggers: Default::default(),
         vendors: {
-            let v: std::collections::HashMap<u32, u32> = std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("vendors.txt"))
+            let v: std::collections::HashMap<u32, u32> = nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("actors").join("vendors.txt"))
                 .unwrap_or_default()
                 .lines()
                 .filter_map(|l| {
@@ -4754,7 +4734,7 @@ impl World {
                 let (light, clear) = nvv_render::sky::interior_light(i);
                 let light = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(light));
                 let t_room = crate::now_us();
-                w.draw(&mut self.renderer, &viewproj, cam, &light, clear, self.quality.reach().small);
+                w.draw(&mut self.renderer, &viewproj, cam, &light, clear, self.quality.reach().small * self.detail.extra(self.quality.at()).0);
                 let t_actors = crate::now_us();
                 if let Some(a) = &self.actors {
                     let planes = nvv_render::cooked::frustum_planes(&viewproj);
@@ -4836,7 +4816,7 @@ impl World {
         }
         let reach = self.quality.reach();
         self.renderer.people_pixels = reach.people;
-        self.scene_detail = approach_detail(self.scene_detail, [reach.small, reach.pixels], real_dt);
+        self.scene_detail = approach_detail(self.scene_detail, [reach.small * self.detail.extra(self.quality.at()).0, reach.pixels], real_dt);
         // Keep world geometry from jumping to scope-level detail in close-ups.
         self.renderer.lod_pixels = self.dev_lod_px.unwrap_or(self.scene_detail[1] * (1.0 + self.talk_cam * 0.45));
         self.pick_outdoor_lamps(dt);
@@ -5935,7 +5915,7 @@ impl World {
             None => {
                 let d = std::rc::Rc::new(match self.look_raw.remove(&format!("fgm:{fgm}")) {
                     Some(b) => b.unwrap_or_default(),
-                    None => std::fs::read(cooked.join("actors").join("creator_face").join(fgm)).unwrap_or_default(),
+                    None => nvv_cooked::files::read(cooked.join("actors").join("creator_face").join(fgm)).unwrap_or_default(),
                 });
                 self.fgm_cache.insert(fgm.to_string(), d.clone());
                 d
@@ -6028,12 +6008,12 @@ impl World {
         let egt = match self.fgm_cache.get(&egt_key) {
             Some(d) => d.clone(),
             None => {
-                let d = std::rc::Rc::new(std::fs::read(cooked.join("actors").join("creator_face").join(format!("{egt_key}.egt"))).ok()?);
+                let d = std::rc::Rc::new(nvv_cooked::files::read(cooked.join("actors").join("creator_face").join(format!("{egt_key}.egt"))).ok()?);
                 self.fgm_cache.insert(egt_key.clone(), d.clone());
                 d
             }
         };
-        let (w, h, mut rgba) = nvv_render::texture::decode_dds_rgba(&nvv_cooked::read_texture(cooked, &tex)?)?;
+        let (w, h, mut rgba) = nvv_render::texture::decode_dds_rgba(&nvv_cooked::read_plain_texture(cooked, &tex)?)?;
         if !nvv_game::creator::egt_face(&mut rgba, w as usize, h as usize, &egt, &fgts) {
             return None;
         }
@@ -6050,7 +6030,7 @@ impl World {
             m.map(|v| (v / n) as f32)
         };
         let now = mean(&rgba);
-        if let Some((_, _, was)) = nvv_cooked::read_texture(cooked, &cooked_face).and_then(|b| nvv_render::texture::decode_dds_rgba(&b)) {
+        if let Some((_, _, was)) = nvv_cooked::read_plain_texture(cooked, &cooked_face).and_then(|b| nvv_render::texture::decode_dds_rgba(&b)) {
             let was = mean(&was);
             self.skin_ratio = std::array::from_fn(|k| (now[k] / was[k].max(1.0)).clamp(0.4, 2.0));
         }
@@ -6101,7 +6081,7 @@ impl World {
         let dir = Path::new(config::cooked_dir()).join("actors");
         let deltas = match self.look_raw.remove(&format!("fgm:{npc:08X}.nvd")) {
             Some(b) => b,
-            None => std::fs::read(dir.join("creator_face").join(format!("{npc:08X}.nvd"))).ok(),
+            None => nvv_cooked::files::read(dir.join("creator_face").join(format!("{npc:08X}.nvd"))).ok(),
         }?;
         let bytes = match self.look_raw.remove(&format!("model:{face}")) {
             Some(b) => b,
@@ -7523,6 +7503,7 @@ impl World {
         if !paused && g.dialogue.is_none() && talking_to.is_none() {
             g.player.live_capsule = Some([nvv_phys::RADIUS, nvv_phys::HEIGHT]);
             gai.viewer = Some((here, self.eye.to_array()));
+            gai.ai.choices_a_step = 1;
             for l in ahead.unwrap_or_else(|| gai.step(g, dt)) {
                 crate::info!("{l}");
             }
@@ -9774,10 +9755,10 @@ impl World {
             const SWAPS: &str = "actors/swaps.txt";
             let path = Path::new(config::cooked_dir()).join("actors").join("swaps.txt");
             let bytes = if wait {
-                std::fs::read(&path).ok()
+                nvv_cooked::files::read(&path).ok()
             } else {
                 let p = path.clone();
-                match self.files_ahead.get(SWAPS, |job| crate::jobs::spawn(job), move || std::fs::read(p).ok()) {
+                match self.files_ahead.get(SWAPS, |job| crate::jobs::spawn(job), move || nvv_cooked::files::read(p).ok()) {
                     Some(b) => b,
                     None => return false,
                 }
@@ -11012,7 +10993,7 @@ impl World {
             }
         }
         let path = nvv_game::dialogue::file(Path::new(config::cooked_dir()), npc);
-        let Some(conv) = std::fs::read_to_string(&path).ok().and_then(|t| nvv_game::dialogue::Conversation::parse(&t)) else {
+        let Some(conv) = nvv_cooked::files::read_to_string(&path).ok().and_then(|t| nvv_game::dialogue::Conversation::parse(&t)) else {
             crate::warn!("Dialogue: could not read {}", path.display());
             return;
         };
@@ -11183,7 +11164,7 @@ impl World {
             .entry(skel.clone())
             .or_insert_with(|| {
                 let p = Path::new(config::cooked_dir()).join("actors").join("ragdolls").join(skel.replace(".nvb", ".txt"));
-                std::fs::read_to_string(p).ok().map(|t| std::sync::Arc::new(nvv_ragdoll::RagdollDef::parse(&t))).filter(|d| !d.bodies.is_empty())
+                nvv_cooked::files::read_to_string(p).ok().map(|t| std::sync::Arc::new(nvv_ragdoll::RagdollDef::parse(&t))).filter(|d| !d.bodies.is_empty())
             })
             .clone()?;
         Some((bones, def, at))
@@ -11423,7 +11404,7 @@ impl World {
             .entry(skel.clone())
             .or_insert_with(|| {
                 let p = Path::new(config::cooked_dir()).join("actors").join("ragdolls").join(skel.replace(".nvb", ".txt"));
-                std::fs::read_to_string(p).ok().map(|t| std::sync::Arc::new(nvv_ragdoll::RagdollDef::parse(&t))).filter(|d| !d.bodies.is_empty())
+                nvv_cooked::files::read_to_string(p).ok().map(|t| std::sync::Arc::new(nvv_ragdoll::RagdollDef::parse(&t))).filter(|d| !d.bodies.is_empty())
             })
             .clone();
         let def = def?;
@@ -13800,7 +13781,7 @@ impl World {
             Some(Choice::Profile(j)) => {
                 // Another mod profile: kept for the next start, and the app starts again on it
                 // (every cooked file and the game's data are its own).
-                let name = self.menu.as_ref().and_then(|m| m.profiles.get(j)).and_then(|p| p.name.clone());
+                let name = self.menu.as_ref().and_then(|m| m.profiles.get(j)).filter(|p| p.name.is_some()).map(|p| p.folder.clone());
                 match config::choose_profile(name.as_deref()) {
                     Ok(()) => {
                         crate::info!("Mods: playing {} from the next start", name.as_deref().unwrap_or("the plain game"));
@@ -13838,13 +13819,16 @@ impl World {
         let saves: Vec<nvv_game::mainmenu::SaveInfo> = self.slots.clone().iter().map(|s| self.save_info(s)).collect();
         let t = crate::now_us();
         let mut menu = nvv_game::mainmenu::MainMenu::new(saves);
-        menu.has_credits = dir.join("ui").join("credits").join("credits.txt").is_file();
+        menu.has_credits = nvv_cooked::files::exists(dir.join("ui").join("credits").join("credits.txt"));
         // The mod profiles on the card, after the plain game; the one played now.
-        for (name, mods) in config::list_profiles() {
-            if config::active_profile() == Some(name.as_str()) {
+        for p in config::list_profiles() {
+            if config::active_profile() == Some(p.folder.as_str()) {
                 menu.active_profile = menu.profiles.len();
             }
-            menu.profiles.push(nvv_game::mainmenu::ModProfile { name: Some(name), mods });
+            if self.menu_status.is_none() && config::refused_profile().is_some_and(|r| r.0 == p.folder) {
+                self.menu_status = Some(format!("{} did not start: see MODS", p.name));
+            }
+            menu.profiles.push(nvv_game::mainmenu::ModProfile { name: Some(p.name), folder: p.folder, mods: p.mods, why_not: p.why_not.map(str::to_string) });
         }
         // The original game's saves put on the card to import, newest first.
         let mut fos: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(config::IMPORT_DIR)
@@ -13998,7 +13982,7 @@ impl World {
             return;
         }
         let here = self.here();
-        let most = shadows::most(false).saturating_sub(self.quality.reach().fewer_shadows);
+        let most = (shadows::most(false) + self.detail.extra(self.quality.at()).1).saturating_sub(self.quality.reach().fewer_shadows);
         let mut want: Vec<Option<usize>> = Vec::with_capacity(most);
         if self.walking && ((self.third_person && self.vats.mode == nvv_game::vats::Mode::Off) || self.cine) && self.player_body.is_some() && (self.combat.dead_for.is_none() || self.player_rag) {
             want.push(None);
@@ -16716,7 +16700,7 @@ impl World {
             self.decal_read = Some(rx);
             spawn_job(Box::new(move || {
                 let dir = Path::new(config::cooked_dir());
-                let text = std::fs::read_to_string(dir.join("actors").join("decals.txt")).unwrap_or_default();
+                let text = nvv_cooked::files::read_to_string(dir.join("actors").join("decals.txt")).unwrap_or_default();
                 let name = text.lines().find_map(|l| l.strip_prefix("blood ")).map(|n| n.trim().to_string());
                 let _ = tx.send(name.and_then(|name| nvv_cooked::read_texture(dir, &name).map(|bytes| (name, bytes))));
             }));
@@ -16811,7 +16795,7 @@ impl World {
         step(&mut self.marks, dt);
         if self.mark_kinds.is_none() {
             let path = Path::new(config::cooked_dir()).join("actors").join("marks.txt");
-            let Some(bytes) = self.files_ahead.get("actors/marks.txt", |job| crate::jobs::spawn(job), move || std::fs::read(path).ok()) else { return };
+            let Some(bytes) = self.files_ahead.get("actors/marks.txt", |job| crate::jobs::spawn(job), move || nvv_cooked::files::read(path).ok()) else { return };
             self.mark_kinds = Some(Marks::parse(&bytes.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()));
         }
         for _ in 0..3 {
@@ -16929,7 +16913,7 @@ impl World {
         // A damaged object is drawn as its hulk once they are in (`sync_hulks` then).
         if !self.dest_models_read {
             let path = Path::new(config::cooked_dir()).join("actors").join("destroyed.txt");
-            if let Some(bytes) = self.files_ahead.get("actors/destroyed.txt", |job| crate::jobs::spawn(job), move || std::fs::read(path).ok()) {
+            if let Some(bytes) = self.files_ahead.get("actors/destroyed.txt", |job| crate::jobs::spawn(job), move || nvv_cooked::files::read(path).ok()) {
                 self.dest_models_read = true;
                 self.dest_models = crate::gamedestruct::parse_hulks(&bytes.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default());
                 crate::info!("Destructibles: {} hulk models", self.dest_models.len());
@@ -19688,7 +19672,7 @@ impl World {
             (Some(s), _) => s.read_world(),
             (None, _) => None,
         };
-        let Some((s, sv, game)) = slot.zip(sv).and_then(|(s, sv)| {
+        let Some((s, mut sv, game)) = slot.zip(sv).and_then(|(s, sv)| {
             s.checked_game_file().ok().map(|game| (s, sv, game))
         }) else {
             crate::error!("Load failed: save missing, changed or unreadable");
@@ -19696,6 +19680,13 @@ impl World {
             self.open_menu();
             return;
         };
+        // Made with other plugins, or the same in another order.
+        if let Err(e) = crate::gamelayer::fit_save(&s.meta.plugins, &mut sv) {
+            crate::error!("Load failed: {e}");
+            self.menu_status = Some(e);
+            self.open_menu();
+            return;
+        }
         self.menu = None;
         self.game_choice = Some(true);
         // A save gone into at boot (`resume.txt`, after a load from the pause menu) skips the
@@ -19746,6 +19737,7 @@ impl World {
             hour: self.hour,
             played: self.played,
             written: nvv_game::saves::now_secs(),
+            plugins: self.game.state().map(|s| s.2.load_order.clone()).unwrap_or_default(),
         };
         crate::info!("Save: on the frame {:.1} ms (world {:.1}, NVForever's game {:.1})", (crate::now_us() - t0) as f32 / 1000.0, (t1 - t0) as f32 / 1000.0, (t2 - t1) as f32 / 1000.0);
         let root = saves_root();
@@ -19959,6 +19951,8 @@ impl World {
             } else {
                 self.settings.step(selected, if left { -1 } else { 1 });
                 match selected {
+                    // What is loaded from now on; what is there stays as it is until it goes.
+                    Row::Quality => self.detail = apply_quality(&mut self.renderer, self.settings.quality),
                     Row::Volume(_) => self.settings.apply_audio(&mut self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner())),
                     Row::Difficulty if in_game => {
                         if let Some(l) = self.game.set_difficulty(self.settings.difficulty) {
@@ -20662,8 +20656,8 @@ impl World {
     /// The Pip-Boy's world map picture (`map/`).
     fn load_map(&mut self) {
         let dir = Path::new(config::cooked_dir()).join("map");
-        let corners = std::fs::read_to_string(dir.join("map.txt")).ok().and_then(|t| nvv_game::pipboy::WorldMap::corners(&t));
-        let bytes = std::fs::read(dir.join("worldmap.dds")).ok();
+        let corners = nvv_cooked::files::read_to_string(dir.join("map.txt")).ok().and_then(|t| nvv_game::pipboy::WorldMap::corners(&t));
+        let bytes = nvv_cooked::files::read(dir.join("worldmap.dds")).ok();
         let (Some((nw, se)), Some(b)) = (corners, bytes) else {
             crate::warn!("Map: no map/ (nvv-cook --map)");
             return;
@@ -20707,10 +20701,10 @@ impl World {
         let catalogue = &self.combat.creature_catalogue.rigs;
         crate::info!("Creature attacks: {} clips with contact timings on {} skeletons", catalogue.values().map(Vec::len).sum::<usize>(), catalogue.len());
         // The skeletons' body parts (shots by part, V.A.T.S.).
-        if let Ok(rd) = std::fs::read_dir(Path::new(config::cooked_dir()).join("actors").join("bodyparts")) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().replace(".txt", ".nvb");
-                if let Ok(t) = std::fs::read_to_string(e.path()) {
+        if let Ok(rd) = nvv_cooked::files::list(Path::new(config::cooked_dir()).join("actors").join("bodyparts")) {
+            for e in rd {
+                let name = nvv_cooked::files::name(&e).replace(".txt", ".nvb");
+                if let Ok(t) = nvv_cooked::files::read_to_string(&e) {
                     self.combat.parts.insert(name, nvv_game::vats::parse_parts(&t));
                 }
             }
@@ -22634,8 +22628,8 @@ impl World {
         }
         let dir = Path::new(config::cooked_dir()).join("map");
         let (txt, dds) = if root == WASTELAND_NV { ("map.txt".to_string(), "worldmap.dds".to_string()) } else { (format!("{root:08X}.txt"), format!("{root:08X}.dds")) };
-        let corners = std::fs::read_to_string(dir.join(&txt)).ok().and_then(|t| nvv_game::pipboy::WorldMap::corners(&t));
-        let bytes = std::fs::read(dir.join(&dds)).ok();
+        let corners = nvv_cooked::files::read_to_string(dir.join(&txt)).ok().and_then(|t| nvv_game::pipboy::WorldMap::corners(&t));
+        let bytes = nvv_cooked::files::read(dir.join(&dds)).ok();
         self.pipboy.map = None;
         let (Some((nw, se)), Some(b)) = (corners, bytes) else {
             crate::warn!("Map: no picture for {root:08X}");
@@ -22692,12 +22686,16 @@ impl World {
             let t_prune = crate::now_us();
             let budget = self.renderer.textures.budget_bytes;
             self.trim_pruned = self.renderer.textures.prune(&self.renderer.gl, budget);
+            // (0: not known yet.)
+            let spare = crate::mem::gl_ram_free_seen();
+            let room = self.renderer.textures.bytes < budget - budget / 8 && (spare == 0 || spare > 8 * MIB as usize);
+            nvv_cooked::fine::room(room);
             self.part("str.prune", t_prune);
         } else if self.trim_step == 3 {
             self.trim_step = 0;
             let t_vram = crate::now_us();
             let vram_free = crate::mem::vram_free_seen();
-            if crate::mem::vram_low(vram_free) {
+            if crate::mem::gpu_low(vram_free, crate::mem::gl_ram_free_seen(), crate::gameos::on()) {
                 let extra = self.renderer.textures.prune_unused(&self.renderer.gl);
                 if self.trim_pruned + extra > 0 {
                     crate::info!("VMEM relief ({:.1} MiB free): pruned {} + {} unused textures", vram_free as f32 / MIB as f32, self.trim_pruned, extra);
@@ -23027,7 +23025,7 @@ struct Chaser {
 
 /// Reads `actors/limb_sounds.txt` (`<EXPL id> <near> <far> <files>`).
 fn load_limb_sounds(dir: &Path) -> HashMap<u32, (f32, f32, Vec<String>)> {
-    std::fs::read_to_string(dir.join("actors").join("limb_sounds.txt"))
+    nvv_cooked::files::read_to_string(dir.join("actors").join("limb_sounds.txt"))
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
@@ -23041,7 +23039,7 @@ fn load_limb_sounds(dir: &Path) -> HashMap<u32, (f32, f32, Vec<String>)> {
 /// The cooked map markers (`places.txt`: `x y z name` lines), else the built-in PLACES.
 /// The worldspace's map markers with their height, for the Pip-Boy.
 fn load_markers() -> Vec<(String, Vec3)> {
-    std::fs::read_to_string(Path::new(config::cooked_dir()).join("places.txt"))
+    nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("places.txt"))
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
@@ -23055,7 +23053,7 @@ fn load_markers() -> Vec<(String, Vec3)> {
 }
 
 fn load_places() -> Vec<(String, f32, f32)> {
-    let mut v: Vec<(String, f32, f32)> = std::fs::read_to_string(Path::new(config::cooked_dir()).join("places.txt"))
+    let mut v: Vec<(String, f32, f32)> = nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("places.txt"))
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
@@ -23083,8 +23081,8 @@ impl World {
         let dir = Path::new(config::cooked_dir());
         let ms = |t: u64| (crate::now_us() - t) as f32 / 1000.0;
         // Music: one second of an MP3, decoded and mixed here.
-        let mp3 = std::fs::read_dir(dir.join("music")).ok().and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "mp3")));
-        match mp3.and_then(|p| std::fs::read(&p).ok()) {
+        let mp3 = nvv_cooked::files::list(dir.join("music")).ok().and_then(|rd| rd.into_iter().find(|p| p.extension().is_some_and(|e| e == "mp3")));
+        match mp3.and_then(|p| nvv_cooked::files::read(&p).ok()) {
             Some(bytes) => {
                 let mut m = nvv_audio::Mixer::new();
                 let ok = m.play_stream(bytes.into(), "mp3", 1.0, false).is_ok();
@@ -23098,18 +23096,17 @@ impl World {
             None => crate::warn!("Selftest music: no MP3 in cooked/music"),
         }
         // Radio: one second of a song joined two minutes in (as on tuning in), mixed here.
-        let song = std::fs::read_dir(dir.join("radio")).ok().and_then(|rd| {
+        let song = nvv_cooked::files::list(dir.join("radio")).ok().and_then(|rd| {
             // The smallest stereo MP3 longer than two minutes and a bit (reading the biggest,
             // 7 MiB, cost 8 s of boot, observed 2026-11-28).
-            rd.flatten()
-                .map(|e| e.path())
+            rd.into_iter()
                 .filter(|p| p.extension().is_some_and(|e| e == "mp3"))
-                .filter_map(|p| Some((std::fs::metadata(&p).ok()?.len(), p)))
+                .filter_map(|p| Some((nvv_cooked::files::metadata(&p).ok()?.len(), p)))
                 .filter(|(n, _)| *n > 4_000_000)
                 .min_by_key(|(n, _)| *n)
                 .map(|(_, p)| p)
         });
-        match song.and_then(|p| Some((std::fs::read(&p).ok()?, if p.extension().is_some_and(|e| e == "mp3") { "mp3" } else { "ogg" }))) {
+        match song.and_then(|p| Some((nvv_cooked::files::read(&p).ok()?, if p.extension().is_some_and(|e| e == "mp3") { "mp3" } else { "ogg" }))) {
             Some((bytes, ext)) => {
                 let mut m = nvv_audio::Mixer::new();
                 let t = crate::now_us();
@@ -23125,17 +23122,17 @@ impl World {
             None => crate::warn!("Selftest radio: no songs in cooked/radio (nvv-radio)"),
         }
         // Voice: one Ogg decoded whole (loose file, else the first entry in voices.idx).
-        let ogg_bytes = std::fs::read_dir(dir.join("voice"))
+        let ogg_bytes = nvv_cooked::files::list(dir.join("voice"))
             .ok()
             .and_then(|rd| {
-                rd.flatten()
-                    .filter(|e| e.path().is_dir())
-                    .find_map(|d| std::fs::read_dir(d.path()).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "ogg")))
+                rd.into_iter()
+                    .filter(|d| nvv_cooked::files::is_dir(d))
+                    .find_map(|d| nvv_cooked::files::list(d).ok()?.into_iter().find(|p| p.extension().is_some_and(|e| e == "ogg")))
             })
-            .and_then(|p| std::fs::read(&p).ok())
+            .and_then(|p| nvv_cooked::files::read(&p).ok())
             .or_else(|| {
                 use std::io::{Read, Seek, SeekFrom};
-                let idx = std::fs::read(dir.join("voice").join("voices.idx")).ok()?;
+                let idx = nvv_cooked::files::read(nvv_cooked::files::below(&dir.join("voice").join("voices.idx"))).ok()?;
                 let header = 12 + 257 * 4;
                 let entry = idx.get(header..header + 20)?;
                 if &idx[..4] != b"NVVP" || u32::from_le_bytes(idx[4..8].try_into().ok()?) != 2 {
@@ -23144,7 +23141,7 @@ impl World {
                 let part = u16::from_le_bytes(entry[8..10].try_into().ok()?);
                 let off = u32::from_le_bytes(entry[12..16].try_into().ok()?);
                 let len = u32::from_le_bytes(entry[16..20].try_into().ok()?) as usize;
-                let mut f = std::fs::File::open(dir.join("voice").join(format!("voices.{part:03}"))).ok()?;
+                let mut f = nvv_cooked::files::open(dir.join("voice").join(format!("voices.{part:03}"))).ok()?;
                 f.seek(SeekFrom::Start(off as u64)).ok()?;
                 let mut buf = vec![0u8; len];
                 f.read_exact(&mut buf).ok()?;
@@ -23232,7 +23229,7 @@ pub struct MenuArt {
 impl MenuArt {
     fn load(r: &mut Renderer) -> MenuArt {
         let mut load = |file: &str, name: &str| {
-            let bytes = std::fs::read(Path::new(config::cooked_dir()).join("ui").join(file)).ok()?;
+            let bytes = nvv_cooked::files::read(Path::new(config::cooked_dir()).join("ui").join(file)).ok()?;
             let gl = &r.gl;
             r.textures.load_dds(gl, name, &bytes, 0)
         };
@@ -23284,23 +23281,11 @@ fn loading_screen(r: &mut Renderer, ui: Option<&mut nvv_render::ui::Ui>, art: &M
 /// A cooked list of placed references (`actors/<file>`: `<REF> <W|I><space> <x> <y> <z>
 /// <name>` a line, as `nvv-actors --loot` writes the terminals and activators).
 fn read_placed_list(file: &str) -> Vec<(u32, Place, Vec3, String)> {
-    std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join(file))
+    nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("actors").join(file))
         .unwrap_or_default()
         .lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            if f.len() < 6 {
-                return None;
-            }
-            let id = u32::from_str_radix(f[0], 16).ok()?;
-            let place = match f[1].split_at(1) {
-                ("W", h) => Place::Exterior(u32::from_str_radix(h, 16).ok()?),
-                ("I", h) => Place::Interior(u32::from_str_radix(h, 16).ok()?),
-                _ => return None,
-            };
-            let pos = Vec3::new(f[2].parse().ok()?, f[3].parse().ok()?, f[4].parse().ok()?);
-            Some((id, place, pos, f[5..].join(" ").replace('_', " ")))
-        })
+        .filter(|l| l.len() >= 6)
+        .filter_map(|l| Some((l.hex(0)?, l.place(1)?, Vec3::new(l.f32(2)?, l.f32(3)?, l.f32(4)?), l.rest(5).replace('_', " "))))
         .collect()
 }
 
@@ -23342,10 +23327,10 @@ struct PlayerDown {
 fn preload_ragdolls() -> HashMap<String, Option<std::sync::Arc<nvv_ragdoll::RagdollDef>>> {
     let dir = Path::new(config::cooked_dir()).join("actors").join("ragdolls");
     let mut out = HashMap::new();
-    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
+    for e in nvv_cooked::files::list(&dir).into_iter().flatten() {
+        let name = nvv_cooked::files::name(&e);
         let Some(stem) = name.strip_suffix(".txt") else { continue };
-        let def = std::fs::read_to_string(e.path()).ok().map(|t| std::sync::Arc::new(nvv_ragdoll::RagdollDef::parse(&t))).filter(|d| !d.bodies.is_empty());
+        let def = nvv_cooked::files::read_to_string(&e).ok().map(|t| std::sync::Arc::new(nvv_ragdoll::RagdollDef::parse(&t))).filter(|d| !d.bodies.is_empty());
         out.insert(format!("{stem}.nvb"), def);
     }
     crate::info!("Ragdolls: {} skeletons' bodies read", out.len());
@@ -23377,14 +23362,14 @@ pub struct LoadingArt {
 impl LoadingArt {
     fn load(r: &mut Renderer) -> LoadingArt {
         let dir = Path::new(config::cooked_dir()).join("ui").join("loading");
-        let screens = (1..=30).take_while(|i| dir.join(format!("screen{i:02}.dds")).exists()).count();
-        let icon = std::fs::read(dir.join("icon.dds")).ok().and_then(|b| {
+        let screens = (1..=30).take_while(|i| nvv_cooked::files::exists(dir.join(format!("screen{i:02}.dds")))).count();
+        let icon = nvv_cooked::files::read(dir.join("icon.dds")).ok().and_then(|b| {
             let gl = &r.gl;
             r.textures.load_dds(gl, "loading_icon", &b, 0)
         });
-        let tips: Vec<String> = std::fs::read_to_string(dir.join("tips.txt")).unwrap_or_default().lines().map(str::to_string).filter(|t| !t.is_empty()).collect();
+        let tips: Vec<String> = nvv_cooked::files::read_to_string(dir.join("tips.txt")).unwrap_or_default().lines().map(str::to_string).filter(|t| !t.is_empty()).collect();
         let mut part = |name: &str| {
-            let b = std::fs::read(dir.join(format!("roulette_{name}.dds"))).ok()?;
+            let b = nvv_cooked::files::read(dir.join(format!("roulette_{name}.dds"))).ok()?;
             let gl = &r.gl;
             // Decoded and given a mip chain: the 256-texel wheel is drawn about 50 pixels
             // wide, and its one compressed level broke up there.
@@ -23406,7 +23391,7 @@ impl LoadingArt {
     fn read_ahead(&mut self, k: usize) {
         let (tx, rx) = std::sync::mpsc::channel();
         spawn_job(Box::new(move || {
-            if let Ok(b) = std::fs::read(LoadingArt::screen_file(k)) {
+            if let Ok(b) = nvv_cooked::files::read(LoadingArt::screen_file(k)) {
                 let _ = tx.send(b);
             }
         }));
@@ -23431,7 +23416,7 @@ impl LoadingArt {
             Some(kb) => Some(kb),
             None if self.screen_tex.is_none() => {
                 let k = seed % self.screens + 1;
-                std::fs::read(Self::screen_file(k)).ok().map(|b| (k, b))
+                nvv_cooked::files::read(Self::screen_file(k)).ok().map(|b| (k, b))
             }
             None => None,
         };
@@ -23809,7 +23794,7 @@ fn seat_frame(entry: Vec3, heading: f32, marker: u8) -> (Vec3, f32) {
 
 /// The opening's player camera clips (`actors/opening_camera.txt`).
 fn read_opening_clips() -> HashMap<String, (f32, Vec<(Vec3, Vec3)>)> {
-    let text = std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("opening_camera.txt")).unwrap_or_default();
+    let text = nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("actors").join("opening_camera.txt")).unwrap_or_default();
     let mut out: HashMap<String, (f32, Vec<(Vec3, Vec3)>)> = HashMap::new();
     let mut cur: Option<String> = None;
     for l in text.lines() {
@@ -23990,25 +23975,24 @@ type CorpsePose = (Vec3, [f32; 3], f32, Vec<([f32; 3], [f32; 3], String)>);
 /// Reads `actors/poses.txt` (`nvv-actors`): `pose <REF> x y z ax ay az scale`, then a
 /// `body x y z ax ay az <node name>` line a body.
 fn read_corpse_poses() -> HashMap<u32, CorpsePose> {
-    let text = std::fs::read_to_string(Path::new(config::cooked_dir()).join("actors").join("poses.txt")).unwrap_or_default();
+    let list = nvv_cooked::files::lines(Path::new(config::cooked_dir()).join("actors").join("poses.txt")).unwrap_or_default();
     let mut out: HashMap<u32, CorpsePose> = HashMap::new();
     let mut cur: Option<u32> = None;
-    for l in text.lines() {
-        let f: Vec<&str> = l.splitn(8, ' ').collect();
-        let n = |k: usize| f.get(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
-        match f.first().copied() {
-            Some("pose") if f.len() >= 8 => {
-                let Ok(r) = u32::from_str_radix(f[1], 16) else { continue };
-                let rest: Vec<f32> = l.split_whitespace().skip(2).filter_map(|v| v.parse().ok()).collect();
+    for l in list.lines() {
+        let n = |k: usize| l.f32(k).unwrap_or(0.0);
+        match &*l.str(0) {
+            "pose" if l.len() >= 8 => {
+                let Some(r) = l.hex(1) else { continue };
+                let rest: Vec<f32> = (2..l.len()).filter_map(|k| l.f32(k)).collect();
                 if rest.len() < 7 {
                     continue;
                 }
                 out.insert(r, (Vec3::new(rest[0], rest[1], rest[2]), [rest[3], rest[4], rest[5]], rest[6], Vec::new()));
                 cur = Some(r);
             }
-            Some("body") if f.len() >= 8 => {
+            "body" if l.len() >= 8 => {
                 if let Some(p) = cur.and_then(|r| out.get_mut(&r)) {
-                    p.3.push(([n(1), n(2), n(3)], [n(4), n(5), n(6)], f[7].to_string()));
+                    p.3.push(([n(1), n(2), n(3)], [n(4), n(5), n(6)], l.rest(7)));
                 }
             }
             _ => {}

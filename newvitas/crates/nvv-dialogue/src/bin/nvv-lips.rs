@@ -11,9 +11,8 @@ use fnv_esm::{LoadOrder, Plugin};
 use std::collections::HashMap;
 use std::time::Instant;
 
-fn hash(s: &str) -> u64 {
-    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
-}
+#[path = "../voicelist.rs"]
+mod voicelist;
 
 fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
@@ -32,38 +31,35 @@ fn main() {
     let data = std::path::PathBuf::from(&args[0]);
     let out_dir = std::path::PathBuf::from(&args[1]);
     let names: Vec<&str> = args[2..].iter().map(|s| s.as_str()).collect();
-    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
+    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(fnv_vfs::layers::file(&data, n)).expect("plugin")).collect();
     let lo = LoadOrder::new(&plugins).expect("load order");
-    let order = fnv_vfs::Vfs::archive_order(&data, &fnv_vfs::DEFAULT_ARCHIVE_LIST, &names);
-    let vfs = fnv_vfs::Vfs::open(&data, &order).expect("archives");
-    let index = fnv_voice::index::VoiceIndex::build(&lo);
-    let mut infos: Vec<u32> = index.lines.keys().copied().collect();
-    infos.sort_unstable();
-    let mut cooked: HashMap<u64, Vec<u8>> = HashMap::new();
-    let (mut voices, mut no_lip, mut bad, mut raw_bytes) = (0usize, 0usize, 0usize, 0u64);
-    for info in infos {
-        let Some(plugin) = index.plugin_of(info).map(str::to_ascii_lowercase) else { continue };
-        if only.as_ref().is_some_and(|o| !o.contains(&plugin)) {
-            continue;
+    let vfs = fnv_vfs::layers::open(&data, &names);
+    let mut list = voicelist::voices(&lo, &vfs, only.as_deref());
+    // Cooking mods: only what they bring or change.
+    if let Some(o) = nvv_cook::over::over() {
+        let had = nvv_cooked::lips::names(&o.base);
+        list.retain(|v| !had.contains(&v.key) || o.touches(&fnv_voice::lip::lip_path(&v.path)));
+        if list.is_empty() {
+            println!("no voice of the mods' own");
+            return;
         }
-        for r in 0..index.lines[&info].responses.len() {
-            for &vt in index.voice_types.keys() {
-                let Some(path) = index.paths(info, r, vt).into_iter().find(|p| vfs.exists(p)) else { continue };
-                voices += 1;
-                let key = hash(&path.to_lowercase());
-                if cooked.contains_key(&key) {
-                    continue;
-                }
-                let Some(Ok(bytes)) = vfs.read(&fnv_voice::lip::lip_path(&path)) else {
-                    no_lip += 1;
-                    continue;
-                };
-                raw_bytes += bytes.len() as u64;
-                match fnv_voice::lip::Lip::parse(&bytes) {
-                    Ok(lip) => {
-                        cooked.insert(key, nvv_cooked::lips::LipAnim::encode(lip.start_frame, &lip.frames));
-                    }
-                    Err(_) => bad += 1,
+    }
+    let voices = list.len();
+    let read = nvv_cook::shared::each(&list, |v| {
+        let bytes = vfs.read(&fnv_voice::lip::lip_path(&v.path))?.ok()?;
+        let lip = fnv_voice::lip::Lip::parse(&bytes).ok().map(|l| nvv_cooked::lips::LipAnim::encode(l.start_frame, &l.frames));
+        Some((bytes.len() as u64, lip))
+    });
+    let mut cooked: HashMap<u64, Vec<u8>> = HashMap::new();
+    let (mut no_lip, mut bad, mut raw_bytes) = (0usize, 0usize, 0u64);
+    for (v, got) in list.iter().zip(read) {
+        match got {
+            None => no_lip += 1,
+            Some((n, lip)) => {
+                raw_bytes += n;
+                match lip {
+                    Some(l) => drop(cooked.insert(v.key, l)),
+                    None => bad += 1,
                 }
             }
         }

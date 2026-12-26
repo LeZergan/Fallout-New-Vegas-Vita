@@ -174,7 +174,7 @@ fn floats(s: &str) -> Vec<f32> {
 
 impl Creator {
     pub fn load(cooked: &Path) -> Creator {
-        std::fs::read_to_string(cooked.join("actors").join("creator.txt")).map(|t| Creator::read(&t)).unwrap_or_default()
+        nvv_cooked::files::read_to_string(cooked.join("actors").join("creator.txt")).map(|t| Creator::read(&t)).unwrap_or_default()
     }
 
     pub fn read(text: &str) -> Creator {

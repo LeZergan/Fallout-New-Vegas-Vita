@@ -1599,6 +1599,7 @@ dependencies = [
  "fnv-nif",
  "fnv-script",
  "fnv-sim",
+ "fnv-vfs",
  "fnv-world",
  "glam 0.30.10",
  "nvv-cook",
@@ -1612,6 +1613,7 @@ name = "nvv-audio"
 version = "0.1.0"
 dependencies = [
  "glam 0.30.10",
+ "nvv-cooked",
  "symphonia",
 ]
 
@@ -1619,12 +1621,12 @@ dependencies = [
 name = "nvv-cook"
 version = "0.1.0"
 dependencies = [
- "fnv-bsa",
  "fnv-collide",
  "fnv-dds",
  "fnv-font",
  "fnv-nif",
  "fnv-spt",
+ "fnv-vfs",
  "meshopt",
  "nvv-cooked",
  "nvv-esm",
@@ -1648,7 +1650,9 @@ name = "nvv-cooker"
 version = "0.1.0"
 dependencies = [
  "fnv-esm",
+ "fnv-inflate",
  "fnv-util",
+ "fnv-vfs",
  "nvv-cooked",
 ]
 
@@ -1711,6 +1715,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "fnv-combat",
+ "fnv-save",
  "fnv-sim",
  "glam 0.30.10",
  "nvv-audio",
@@ -1736,6 +1741,7 @@ name = "nvv-music"
 version = "0.1.0"
 dependencies = [
  "fnv-esm",
+ "fnv-vfs",
  "fnv-world",
  "nvv-cook",
  "nvv-cooked",
@@ -1747,6 +1753,7 @@ version = "0.1.0"
 dependencies = [
  "fnv-esm",
  "fnv-nav",
+ "fnv-vfs",
  "fnv-world",
  "nvv-cooked",
 ]

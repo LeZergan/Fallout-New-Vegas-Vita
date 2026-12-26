@@ -74,13 +74,38 @@ fn bounded(path: &Path, max: usize) -> Option<Vec<u8>> {
 pub struct Prepared {
     index: Vec<u8>,
     times: Vec<u8>,
+    /// Added to the part numbers (`crate::files::LAYER_PARTS` for a layer's).
+    first: u16,
 }
 
 impl Prepared {
+    /// The plain game's, whatever the layer played has ([`Self::open_layer`]).
     pub fn open(dir: &Path) -> Option<Self> {
-        let times = bounded(&dir.join("voices.times"), 20 + 8 * MAX_ROWS)?;
-        let index = bounded(&dir.join("voices.idx"), HEAD + ROW * MAX_ROWS)?;
+        let times = bounded(&crate::files::below(&dir.join("voices.times")), 20 + 8 * MAX_ROWS)?;
+        let index = bounded(&crate::files::below(&dir.join("voices.idx")), HEAD + ROW * MAX_ROWS)?;
         Self::checked(index, times)
+    }
+
+    /// The voices of the layer played, None without any. Asked before the plain game's: one of
+    /// length 0 is gone. Without its times (or with another index's) each lasts as its file says.
+    pub fn open_layer(dir: &Path) -> Option<Self> {
+        let at = dir.join("voices.idx");
+        if !crate::files::layer_has(&at) {
+            return None;
+        }
+        let index = bounded(&crate::files::at(&at), HEAD + ROW * MAX_ROWS)?;
+        let times = dir.join("voices.times");
+        let times = if crate::files::layer_has(&times) { bounded(&crate::files::at(&times), 20 + 8 * MAX_ROWS) } else { None };
+        let timed = times.and_then(|t| Self::checked(index.clone(), t));
+        let mut p = match timed {
+            Some(p) => p,
+            None => {
+                let none = encode(&index, &vec![0; count(&index)?]).ok()?;
+                Self::checked(index, none)?
+            }
+        };
+        p.first = crate::files::LAYER_PARTS;
+        Some(p)
     }
 
     fn checked(index: Vec<u8>, times: Vec<u8>) -> Option<Self> {
@@ -109,7 +134,7 @@ impl Prepared {
             }
             start = z;
         }
-        (start == n).then_some(Self { index, times })
+        (start == n).then_some(Self { index, times, first: 0 })
     }
 
     pub fn find(&self, key: u64) -> Option<(u16, u32, u32, Option<f64>)> {
@@ -130,7 +155,7 @@ impl Prepared {
             }
             let t = f64::from_le_bytes(self.times[12 + mid * 8..20 + mid * 8].try_into().ok()?);
             return Some((
-                u16::from_le_bytes(row[8..10].try_into().ok()?),
+                u16::from_le_bytes(row[8..10].try_into().ok()?).saturating_add(self.first),
                 u32::from_le_bytes(row[12..16].try_into().ok()?),
                 u32::from_le_bytes(row[16..20].try_into().ok()?),
                 (t.is_finite() && t > 0.0).then_some(t),

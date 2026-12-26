@@ -30,17 +30,17 @@ pub struct BlastFx {
 impl BlastFx {
     /// The cooked effects; no GPU work, so any thread's.
     pub fn read(dir: &Path) -> FxFiles {
-        let blasts = match std::fs::File::open(dir.join(FILE)).map(Catalog::read) {
+        let blasts = match nvv_cooked::files::open(dir.join(FILE)).map(Catalog::read) {
             Ok(Ok(defs)) => defs,
             Ok(Err(e)) => { crate::warn!("Explosion particles data: {e}"); Catalog::default() }
             Err(_) => Catalog::default(),
         };
-        let impacts = match std::fs::File::open(dir.join(IMPACT_FILE)).map(ImpactCatalog::read) {
+        let impacts = match nvv_cooked::files::open(dir.join(IMPACT_FILE)).map(ImpactCatalog::read) {
             Ok(Ok(set)) => set,
             Ok(Err(e)) => { crate::warn!("Impact particles data: {e}"); ImpactCatalog::default() }
             Err(_) => ImpactCatalog::default(),
         };
-        let pack = if impacts.models.is_empty() { Vec::new() } else { std::fs::read(dir.join(IMPACT_PACK)).unwrap_or_default() };
+        let pack = if impacts.models.is_empty() { Vec::new() } else { nvv_cooked::files::read(dir.join(IMPACT_PACK)).unwrap_or_default() };
         (blasts, impacts, pack)
     }
 
@@ -52,7 +52,7 @@ impl BlastFx {
         for name in names {
             // The cooker writes only hashed DDS file names.
             if name.len() != 20 || !name.ends_with(".dds") || !name[..16].bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
-            let Ok(data) = std::fs::read(dir.join(TEXTURES).join(name)) else { continue };
+            let Ok(data) = nvv_cooked::files::read(dir.join(TEXTURES).join(name)) else { continue };
             if bytes_on_gpu + data.len() > TEXTURE_BUDGET { continue; }
             if let Some(id) = r.textures.load_dds(&r.gl, name, &data, 0) {
                 bytes_on_gpu += data.len();
@@ -196,7 +196,7 @@ impl PlacedFx {
 
     /// The cooked placed systems; no GPU work, so any thread's.
     pub fn read(dir: &Path) -> PlacedCatalog {
-        match std::fs::File::open(dir.join(PLACED_FILE)).map(PlacedCatalog::read) {
+        match nvv_cooked::files::open(dir.join(PLACED_FILE)).map(PlacedCatalog::read) {
             Ok(Ok(set)) => set,
             Ok(Err(e)) => { crate::warn!("Placed particles data: {e}"); PlacedCatalog::default() }
             Err(_) => PlacedCatalog::default(),
@@ -218,7 +218,7 @@ impl PlacedFx {
         let (mut bytes_on_gpu, mut textures) = (0usize, HashMap::new());
         for (name, _) in names {
             if name.len() != 20 || !name.ends_with(".dds") || !name[..16].bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
-            let Ok(data) = std::fs::read(dir.join(TEXTURES).join(name)) else { continue };
+            let Ok(data) = nvv_cooked::files::read(dir.join(TEXTURES).join(name)) else { continue };
             if bytes_on_gpu + data.len() > TEXTURE_BUDGET { continue; }
             if let Some(id) = r.textures.load_dds(&r.gl, name, &data, 0) {
                 bytes_on_gpu += data.len();

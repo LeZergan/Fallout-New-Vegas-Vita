@@ -234,11 +234,14 @@ impl<'a> Cooker<'a> {
         let origin = [grid.0 as f32 * 4096.0 + 2048.0, grid.1 as f32 * 4096.0 + 2048.0, 0.0];
         let mut placements = scene.placements.clone();
         placements.extend(self.persistent_at(world, grid)?);
-        let file = self.collision_of(&placements, origin);
-        if file.triangles.is_empty() {
-            return Ok(());
+        let to = nvv_cooked::collision::cell_path(&self.out, world, grid);
+        if let Some(c) = self.store.cell(scene.cell) {
+            if self.unchanged(&to, c, Some(grid), &placements) {
+                return Ok(());
+            }
         }
-        self.write_collision(&nvv_cooked::collision::cell_path(&self.out, world, grid), file)
+        let file = self.collision_of(&placements, origin);
+        self.write_collision(&to, file)
     }
 
     /// Writes an interior's collision file.
@@ -246,14 +249,19 @@ impl<'a> Cooker<'a> {
         let Some(c) = self.store.cell(cell) else { return Ok(()) };
         let scene = self.store.load_scene_cell(c)?;
         let origin = scene.placements.first().map_or([0.0; 3], |p| p.pos.map(|v| v.round()));
-        let file = self.collision_of(&scene.placements, origin);
-        if file.triangles.is_empty() {
+        let to = nvv_cooked::collision::interior_path(&self.out, cell);
+        if self.unchanged(&to, c, None, &scene.placements) {
             return Ok(());
         }
-        self.write_collision(&nvv_cooked::collision::interior_path(&self.out, cell), file)
+        let file = self.collision_of(&scene.placements, origin);
+        self.write_collision(&to, file)
     }
 
     fn write_collision(&mut self, path: &std::path::Path, file: CollisionFile) -> std::io::Result<()> {
+        // Nothing solid: no file; with mods an empty one, over the plain game's.
+        if file.triangles.is_empty() && !crate::over::over().is_some_and(|o| path.strip_prefix(&self.out).is_ok_and(|rel| nvv_cooked::worldpak::size(&o.base, &o.base.join(rel)).is_some())) {
+            return Ok(());
+        }
         let bytes = file.to_packed();
         self.collision_stats.files += 1;
         self.collision_stats.triangles += file.triangles.len();

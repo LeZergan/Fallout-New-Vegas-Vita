@@ -139,15 +139,15 @@ impl Sky {
     /// Loads `dir/sky/sky.txt` and `sky.nvc` and uploads the domes and textures; None when
     /// the folder has no sky.
     pub fn load(r: &mut Renderer, dir: &Path) -> Option<Result<Sky, String>> {
-        let text = std::fs::read_to_string(dir.join("sky").join("sky.txt")).ok()?;
+        let text = nvv_cooked::files::read_to_string(dir.join("sky").join("sky.txt")).ok()?;
         Some(Self::load_from(r, dir, &text))
     }
 
     fn load_from(r: &mut Renderer, dir: &Path, text: &str) -> Result<Sky, String> {
         let data = SkyData::read(text).map_err(|e| e.to_string())?;
-        let sources = std::fs::read_to_string(dir.join(nvv_cooked::emittance::FILE)).unwrap_or_default();
+        let sources = nvv_cooked::files::read_to_string(dir.join(nvv_cooked::emittance::FILE)).unwrap_or_default();
         r.emittance = nvv_cooked::emittance::Emittance::new(nvv_cooked::emittance::read(&sources));
-        let bytes = std::fs::read(dir.join("sky").join("sky.nvc")).map_err(|e| format!("sky.nvc: {e}"))?;
+        let bytes = nvv_cooked::files::read(dir.join("sky").join("sky.nvc")).map_err(|e| format!("sky.nvc: {e}"))?;
         let cooked = CookedCell::from_bytes(&bytes).map_err(|e| format!("sky.nvc: {e}"))?;
         let mut parts = Vec::new();
         let mut radius: f32 = 1.0;

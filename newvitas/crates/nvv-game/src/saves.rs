@@ -124,12 +124,18 @@ pub struct Meta {
     pub played: f32,
     /// When it was written (seconds since 1970).
     pub written: u64,
+    /// The plugins it was made with, in load order (empty in a save from before they were kept).
+    pub plugins: Vec<String>,
 }
 
 impl Meta {
     pub fn to_text(&self) -> String {
+        // Before `written`, which ends a whole file. 255 plugins of long names would pass what
+        // [`inspect`] reads, and the save with it: then without the list.
+        let plugins: String = self.plugins.iter().map(|p| format!("plugin {}\n", p.replace('\n', " "))).collect();
+        let plugins = if plugins.len() > 12 << 10 { "" } else { plugins.as_str() };
         format!(
-            "kind {}\nname {}\nlevel {}\nplace {}\nhour {:.3}\nplayed {:.1}\nwritten {}\n",
+            "kind {}\nname {}\nlevel {}\nplace {}\nhour {:.3}\nplayed {:.1}\n{plugins}written {}\n",
             self.kind.text(),
             self.name.replace('\n', " "),
             self.level,
@@ -141,7 +147,7 @@ impl Meta {
     }
 
     pub fn parse(text: &str) -> Option<Meta> {
-        let mut m = Meta { kind: Kind::Auto, name: String::new(), level: 1, place: String::new(), hour: 0.0, played: 0.0, written: 0 };
+        let mut m = Meta { kind: Kind::Auto, name: String::new(), level: 1, place: String::new(), hour: 0.0, played: 0.0, written: 0, plugins: Vec::new() };
         let mut kind = None;
         for l in text.lines() {
             let (k, v) = l.split_once(' ').unwrap_or((l, ""));
@@ -152,6 +158,7 @@ impl Meta {
                 "place" => m.place = v.to_string(),
                 "hour" => m.hour = v.parse().unwrap_or(0.0),
                 "played" => m.played = v.parse().unwrap_or(0.0),
+                "plugin" if !v.is_empty() => m.plugins.push(v.to_string()),
                 "written" => m.written = v.parse().unwrap_or(0),
                 _ => {}
             }
@@ -661,7 +668,7 @@ mod tests {
     }
 
     fn meta(kind: Kind, written: u64) -> Meta {
-        Meta { kind, name: "Courier".into(), level: 3, place: "Goodsprings".into(), hour: 10.25, played: 3725.0, written }
+        Meta { kind, name: "Courier".into(), level: 3, place: "Goodsprings".into(), hour: 10.25, played: 3725.0, written, plugins: vec!["FalloutNV.esm".into(), "Some Mod.esp".into()] }
     }
 
     #[test]
@@ -965,7 +972,7 @@ mod tests {
     fn the_save_page_lists_numbered_saves_and_deletes_one() {
         let root = std::env::temp_dir().join(format!("nvv_saves_page_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let meta = |kind, written| Meta { kind, name: "Courier".into(), level: 1, place: "Goodsprings".into(), hour: 12.0, played: 60.0, written };
+        let meta = |kind, written| Meta { kind, name: "Courier".into(), level: 1, place: "Goodsprings".into(), hour: 12.0, played: 60.0, written, plugins: Vec::new() };
         write(&root, &meta(Kind::Auto, 30), &[("save.txt", b"x")]).unwrap();
         write(&root, &meta(Kind::Manual(1), 10), &[("save.txt", b"x")]).unwrap();
         write(&root, &meta(Kind::Manual(2), 20), &[("save.txt", b"x")]).unwrap();

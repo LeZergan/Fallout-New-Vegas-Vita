@@ -241,7 +241,7 @@ impl Art {
     /// interface textures) into the renderer's texture cache; the missing ones stay None.
     pub fn load(r: &mut nvv_render::Renderer, dir: &std::path::Path) -> Art {
         let mut load = |name: &str| -> Option<usize> {
-            let b = std::fs::read(dir.join("ui").join(format!("{name}.dds"))).ok()?;
+            let b = nvv_cooked::files::read(dir.join("ui").join(format!("{name}.dds"))).ok()?;
             let gl = &r.gl;
             r.textures.load_dds(gl, name, &b, 0)
         };
@@ -251,7 +251,7 @@ impl Art {
         let bars = ["bar_head", "bar_left", "bar_right"].map(&mut load);
         let rad = ["rad_bracket", "rad_scale", "rad_arrow"].map(&mut load);
         let mut load_map = |name: String| -> Option<usize> {
-            let b = std::fs::read(dir.join("ui").join("map").join(format!("{name}.dds"))).ok()?;
+            let b = nvv_cooked::files::read(dir.join("ui").join("map").join(format!("{name}.dds"))).ok()?;
             let gl = &r.gl;
             r.textures.load_dds(gl, &format!("map_{name}"), &b, 0)
         };
@@ -260,7 +260,7 @@ impl Art {
         let (cursor, node) = (load_map("cursor".into()), load_map("node".into()));
         let door = load_map("door".into());
         let mut load_hud = |name: &str| -> Option<usize> {
-            let b = std::fs::read(dir.join("ui").join("hud").join(format!("{name}.dds"))).ok()?;
+            let b = nvv_cooked::files::read(dir.join("ui").join("hud").join(format!("{name}.dds"))).ok()?;
             let gl = &r.gl;
             r.textures.load_dds(gl, &format!("map_{name}"), &b, 0)
         };

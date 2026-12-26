@@ -60,7 +60,7 @@ fn relative(cooked: &Path, path: &Path) -> Option<String> {
 pub fn read(cooked: &Path, path: &Path) -> Option<Vec<u8>> {
     match (pack(cooked), relative(cooked, path)) {
         (Some(p), Some(rel)) => p.find(key(&rel)).and_then(|e| p.read_entry(e)),
-        _ => std::fs::read(path).ok(),
+        _ => crate::files::read(path).ok(),
     }
 }
 
@@ -68,7 +68,7 @@ pub fn read(cooked: &Path, path: &Path) -> Option<Vec<u8>> {
 pub fn shared(cooked: &Path, path: &Path) -> Option<Arc<Vec<u8>>> {
     match (pack(cooked), relative(cooked, path)) {
         (Some(p), Some(rel)) => p.find(key(&rel)).and_then(|e| p.shared(e)),
-        _ => std::fs::read(path).ok().map(Arc::new),
+        _ => crate::files::read(path).ok().map(Arc::new),
     }
 }
 
@@ -114,7 +114,7 @@ fn place_in(cooked: &Path, files: &[PathBuf; 3], loaded: &dyn Fn(&str) -> bool, 
 /// too: this is what a cook asks to know what is done.
 pub fn size(cooked: &Path, path: &Path) -> Option<u64> {
     let packed = pack(cooked).zip(relative(cooked, path)).and_then(|(p, rel)| p.find(key(&rel)));
-    packed.map(|e| e.len as u64).or_else(|| std::fs::metadata(path).ok().map(|m| m.len()))
+    packed.map(|e| e.len as u64).or_else(|| crate::files::metadata(path).ok().map(|m| m.len()))
 }
 
 /// Whether the world pack is there and lacks `path`: known from its index, without a read.
@@ -133,7 +133,7 @@ pub fn has(cooked: &Path, sub: &str) -> bool {
     // The folders' own order is the packing order, so each is there if the pack is: an empty
     // one left no folder to pack.
     // (The pack's index is in memory; the card was asked first, 143-263 ms of a frame.)
-    pack(cooked).is_some() || cooked.join(sub).is_dir()
+    pack(cooked).is_some() || crate::files::is_dir(cooked.join(sub))
 }
 
 /// Where a file goes: exterior places first (by worldspace, then along the Z-curve), then the
@@ -157,21 +157,23 @@ fn place(sub: &str, stem: &str) -> (u8, u32, u64, i32, i32, u8) {
     }
 }
 
-/// Every loose file that goes into the pack: its path and its place.
+/// Every loose file that goes into the pack: its place, path and length (from the folder's listing: asking for
+/// each of some 27000 files took longer than reading them).
 #[allow(clippy::type_complexity)]
-fn loose(cooked: &Path) -> Vec<((u8, u32, u64, i32, i32, u8), String, PathBuf)> {
+fn loose(cooked: &Path) -> Vec<((u8, u32, u64, i32, i32, u8), String, PathBuf, u64)> {
     let mut out = Vec::new();
     for (sub, ext) in CONTENTS {
         let mut dirs = vec![cooked.join(sub)];
         while let Some(d) = dirs.pop() {
             for f in std::fs::read_dir(d).into_iter().flatten().flatten() {
                 let p = f.path();
-                if p.is_dir() {
+                if f.file_type().is_ok_and(|t| t.is_dir()) {
                     dirs.push(p);
                 } else if p.extension().is_some_and(|e| e == ext) {
                     let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                     if let Some(rel) = relative(cooked, &p) {
-                        out.push((place(sub, &stem), rel, p));
+                        let len = f.metadata().map_or(0, |m| m.len());
+                        out.push((place(sub, &stem), rel, p, len));
                     }
                 }
             }
@@ -194,12 +196,11 @@ pub fn write(cooked: &Path, clean: bool) -> io::Result<Made> {
     let files = loose(cooked);
     let mut order: HashMap<u64, u32> = HashMap::new();
     let mut list = Vec::with_capacity(files.len());
-    for (i, (_, rel, path)) in files.into_iter().enumerate() {
+    for (i, (_, rel, path, len)) in files.into_iter().enumerate() {
         let k = key(&rel);
         if order.insert(k, i as u32).is_some() {
             return Err(io::Error::other(format!("two world files share a key: {rel}")));
         }
-        let len = std::fs::metadata(&path)?.len();
         list.push((k, path, len));
     }
     let out = cooked.join(WORLD_DIR);

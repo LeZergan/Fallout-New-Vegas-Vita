@@ -100,9 +100,11 @@ pub struct Voices {
     /// `voice/voices.idx` (`nvv-voicepak`): its 257 bucket starts, when it is there.
     pak: Option<Vec<u32>>,
     times: Option<&'static nvv_cooked::voice_times::Prepared>,
+    /// The voices of the mods played, asked before the pack above.
+    own: Option<&'static nvv_cooked::voice_times::Prepared>,
     /// The index kept open, and which parts are on the card: opening and looking for files
     /// on the card at each new line held the frame 34-53 ms (device log 2026-11-30).
-    idx: Mutex<Option<std::fs::File>>,
+    idx: Mutex<Option<nvv_cooked::files::Cooked>>,
     parts_here: Mutex<HashMap<u16, bool>>,
     /// The folders of loose voice files there are; None: ask the card for each file. A line
     /// without a voice asked the card for up to four files that no pack has, on the frame:
@@ -125,6 +127,12 @@ pub fn prepared_times() -> Option<&'static nvv_cooked::voice_times::Prepared> {
     }).as_ref()
 }
 
+/// The voices the mods played bring, change or take away ([`nvv_cooked::files`]); None without.
+pub fn own_times() -> Option<&'static nvv_cooked::voice_times::Prepared> {
+    static TIMES: std::sync::OnceLock<Option<nvv_cooked::voice_times::Prepared>> = std::sync::OnceLock::new();
+    TIMES.get_or_init(|| nvv_cooked::voice_times::Prepared::open_layer(&std::path::Path::new(crate::config::cooked_dir()).join("voice"))).as_ref()
+}
+
 /// The pack parts on the card. Listing the folder took 2.8 s of Continue on the main
 /// thread (device log 2026-12-22), so the menu's loader job asks first.
 pub fn parts_present() -> &'static [u16] {
@@ -136,8 +144,8 @@ pub fn parts_present() -> &'static [u16] {
 fn voice_folder() -> &'static (Vec<u16>, [bool; 256]) {
     static LISTED: std::sync::OnceLock<(Vec<u16>, [bool; 256])> = std::sync::OnceLock::new();
     LISTED.get_or_init(|| {
-        let names = std::fs::read_dir(std::path::Path::new(crate::config::cooked_dir()).join("voice"))
-            .map(|files| files.take(1024).flatten().filter_map(|e| e.file_name().into_string().ok()).collect::<Vec<_>>())
+        let names = nvv_cooked::files::list(std::path::Path::new(crate::config::cooked_dir()).join("voice"))
+            .map(|files| files.iter().take(1024).map(|p| nvv_cooked::files::name(p)).collect::<Vec<_>>())
             .unwrap_or_default();
         voice_names(&names)
     })
@@ -175,7 +183,7 @@ pub fn prepared_starts() -> &'static Option<Vec<u32>> {
 
 /// The voice pack index's bucket starts; None without a pack.
 fn pak_starts(cooked: &std::path::Path) -> Option<Vec<u32>> {
-    let mut f = std::fs::File::open(cooked.join("voice").join("voices.idx")).ok()?;
+    let mut f = nvv_cooked::files::open(nvv_cooked::files::below(&cooked.join("voice").join("voices.idx"))).ok()?;
     let mut head = vec![0u8; PAK_HEAD as usize];
     f.read_exact(&mut head).ok()?;
     if &head[0..4] != b"NVVP" || u32::from_le_bytes(head[4..8].try_into().unwrap()) != 2 {
@@ -193,6 +201,7 @@ impl Voices {
             None => "no voice pack, voices.idx (loose files only)".into(),
         });
         let times = pak.as_ref().and_then(|_| prepared_times());
+        let own = if ours { own_times() } else { None };
         let mut parts = HashMap::new();
         let loose = (ours && times.is_some()).then(|| voice_folder().1);
         if times.is_some() {
@@ -200,19 +209,21 @@ impl Voices {
             parts.extend(parts_present().iter().map(|&part| (part, true)));
             crate::info!("Voices: prepared timings, {} parts present", parts.len());
         }
-        Voices { data, times, dir: cooked.to_path_buf(), lengths: Mutex::new(HashMap::new()), found: Mutex::new(HashMap::new()), pak, idx: Mutex::new(None), parts_here: Mutex::new(parts), loose }
+        Voices { data, times, own, dir: cooked.to_path_buf(), lengths: Mutex::new(HashMap::new()), found: Mutex::new(HashMap::new()), pak, idx: Mutex::new(None), parts_here: Mutex::new(parts), loose }
     }
 
     /// Where a voice (by its name's hash) is in the pack: part, offset and length.
     fn in_pak(&self, h: u64) -> Option<(u16, u32, u32, Option<f64>)> {
-        let row = if let Some(times) = &self.times {
+        let row = if let Some(own) = self.own.and_then(|o| o.find(h)) {
+            own
+        } else if let Some(times) = &self.times {
             times.find(h)?
         } else {
             let (part, off, len) = self.disk_row(h)?;
             (part, off, len, None)
         };
         let mut here = self.parts_here.lock().ok()?;
-        let present = *here.entry(row.0).or_insert_with(|| self.dir.join("voice").join(format!("voices.{:03}", row.0)).exists());
+        let present = *here.entry(row.0).or_insert_with(|| nvv_cooked::files::exists(self.dir.join("voice").join(format!("voices.{:03}", row.0))));
         present.then_some(row)
     }
 
@@ -227,7 +238,7 @@ impl Voices {
         {
             let mut g = self.idx.lock().ok()?;
             if g.is_none() {
-                *g = std::fs::File::open(self.dir.join("voice").join("voices.idx")).ok();
+                *g = nvv_cooked::files::open(nvv_cooked::files::below(&self.dir.join("voice").join("voices.idx"))).ok();
             }
             let f = g.as_mut()?;
             if f.seek(SeekFrom::Start(PAK_HEAD + a * 20)).is_err() || f.read_exact(&mut buf).is_err() {
@@ -267,6 +278,9 @@ impl Voices {
         let voice = d.edid_of.get(&voice_type)?;
         for ext in ["ogg", "wav"] {
             let h = hash(&voice_path(plugin, voice, quest, topic, info.0, number, ext));
+            if self.own.and_then(|o| o.find(h)).is_some_and(|r| r.2 == 0) {
+                continue;
+            }
             if let Some((part, off, len, seconds)) = self.in_pak(h) {
                 let rel = format!("pak:{part}:{off}:{len}");
                 if let Some(seconds) = seconds {
@@ -275,7 +289,7 @@ impl Voices {
                 return Some(rel);
             }
             let rel = format!("voice/{:02x}/{h:016x}.ogg", h & 0xFF);
-            if self.loose.is_none_or(|l| l[(h & 0xFF) as usize]) && self.dir.join(&rel).exists() {
+            if self.loose.is_none_or(|l| l[(h & 0xFF) as usize]) && nvv_cooked::files::exists(self.dir.join(&rel)) {
                 return Some(rel);
             }
         }
@@ -314,7 +328,7 @@ impl Voices {
             Some((part, off, len)) => ogg_seconds(&self.dir.join("voice").join(format!("voices.{part:03}")), off, len),
             None => {
                 let p = self.dir.join(rel);
-                let len = std::fs::metadata(&p).map_or(0, |m| m.len());
+                let len = nvv_cooked::files::metadata(&p).map_or(0, |m| m.len());
                 ogg_seconds(&p, 0, len)
             }
         };
@@ -335,7 +349,7 @@ impl Voices {
 /// The length of an Ogg Vorbis file: the granule position of its last page over the
 /// sample rate of its identification header.
 fn ogg_seconds(path: &std::path::Path, start: u64, len: u64) -> Option<f64> {
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = nvv_cooked::files::open(path).ok()?;
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut first = [0u8; 64];
     f.read_exact(&mut first).ok()?;

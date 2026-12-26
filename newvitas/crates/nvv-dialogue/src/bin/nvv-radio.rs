@@ -81,7 +81,7 @@ fn main() {
     let schema_dir = std::path::PathBuf::from(&args[1]);
     let out_dir = std::path::PathBuf::from(&args[2]);
     let names: Vec<&str> = args[3..].iter().map(|s| s.as_str()).collect();
-    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
+    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(fnv_vfs::layers::file(&data, n)).expect("plugin")).collect();
     let lo = LoadOrder::new(&plugins).expect("load order");
     let schema = Schema::load_dir(&schema_dir).expect("schema");
     let tp = schema_dir.join("..").join("script").join("functions.json");
@@ -90,8 +90,7 @@ fn main() {
     let forms = fnv_sim::FormStore::build(&lo, &schema);
     let refs = fnv_sim::RefTable::build(&lo, &schema);
     let gd = fnv_game::GameData::build(&lo, &schema, table, &fjson, &refs);
-    let order = fnv_vfs::Vfs::archive_order(&data, &fnv_vfs::DEFAULT_ARCHIVE_LIST, &names);
-    let vfs = std::sync::Arc::new(fnv_vfs::Vfs::open(&data, &order).expect("archives"));
+    let vfs = std::sync::Arc::new(fnv_vfs::layers::open(&data, &names));
     let bank = fnv_voice::VoiceBank::build(&lo, vfs.clone());
     let world = fnv_sim::World::new(&forms, &refs, fnv_sim::SimConfig { seed: 7, player_level: 1, ..Default::default() });
     let mut g = fnv_game::Game::new(&gd, world, fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, ..Default::default() });

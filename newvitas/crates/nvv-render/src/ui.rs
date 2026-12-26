@@ -199,7 +199,7 @@ impl Ui {
     /// and rectangles, no text. The boot's loading picture comes with it: with the fonts first
     /// the screen stayed black for 22 s after a save was loaded in play (the Vita, 2026-12-25).
     pub fn bare(r: &mut Renderer, dir: &Path) -> Option<Result<Ui, String>> {
-        if !dir.join("ui").is_dir() {
+        if !nvv_cooked::files::is_dir(dir.join("ui")) {
             return None;
         }
         let built = unsafe {
@@ -231,9 +231,9 @@ impl Ui {
         let ui_dir = dir.join("ui");
         let mut pictures = HashMap::new();
         for n in [1u32, 2, 3, 6, 7] {
-            let Ok(fnt) = std::fs::read(ui_dir.join("fonts").join(format!("font{n}.fnt"))) else { continue };
+            let Ok(fnt) = nvv_cooked::files::read(ui_dir.join("fonts").join(format!("font{n}.fnt"))) else { continue };
             let Ok(font) = fnv_font::Font::parse(&fnt) else { continue };
-            let tex = std::fs::read(ui_dir.join("fonts").join(format!("font{n}.tex")))
+            let tex = nvv_cooked::files::read(ui_dir.join("fonts").join(format!("font{n}.tex")))
                 .ok()
                 .and_then(|b| fnv_font::Tex::parse(&b).ok())
                 .and_then(|t| {
@@ -246,13 +246,13 @@ impl Ui {
                 });
             self.fonts.insert(n, (font, tex));
         }
-        self.strings = std::fs::read_to_string(ui_dir.join("strings.txt"))
+        self.strings = nvv_cooked::files::read_to_string(ui_dir.join("strings.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
             .collect();
         (self.buttons, self.button_shape) = load_buttons(r, &pictures);
-        self.cjk = std::fs::File::open(dir.join(nvv_cooked::cjk::FILE)).ok().and_then(|f| nvv_cooked::cjk::Atlas::read(&mut std::io::BufReader::new(f)).ok()).map(|mut atlas| {
+        self.cjk = nvv_cooked::files::open(dir.join(nvv_cooked::cjk::FILE)).ok().and_then(|f| nvv_cooked::cjk::Atlas::read(&mut std::io::BufReader::new(f)).ok()).map(|mut atlas| {
             let alpha = std::mem::take(&mut atlas.alpha);
             let tex = r.textures.load_mask(&r.gl, "ui cjk glyphs", atlas.width, atlas.height, &alpha);
             Cjk { atlas, tex }

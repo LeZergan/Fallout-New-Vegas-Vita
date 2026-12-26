@@ -1270,7 +1270,7 @@ impl IconReader {
                     while let Ok(later) = asked.try_recv() {
                         n = later;
                     }
-                    if tx.send((n, std::fs::read(dir.join(format!("{n}.dds"))).ok())).is_err() {
+                    if tx.send((n, nvv_cooked::files::read(dir.join(format!("{n}.dds"))).ok())).is_err() {
                         break;
                     }
                 }
@@ -1285,7 +1285,7 @@ impl ItemIcons {
     /// pictures).
     pub fn load(cooked: &std::path::Path) -> ItemIcons {
         let dir = cooked.join("ui").join("icons");
-        let text = std::fs::read_to_string(dir.join("index.txt")).unwrap_or_default();
+        let text = nvv_cooked::files::read_to_string(dir.join("index.txt")).unwrap_or_default();
         let index = text
             .lines()
             .filter_map(|l| {
@@ -1293,7 +1293,7 @@ impl ItemIcons {
                 Some((u32::from_str_radix(f.next()?, 16).ok()?, f.next()?.parse().ok()?))
             })
             .collect();
-        let named = std::fs::read_to_string(dir.join("stats.txt"))
+        let named = nvv_cooked::files::read_to_string(dir.join("stats.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {
@@ -1344,7 +1344,7 @@ impl ItemIcons {
         }
         let Some(reader) = self.reader.as_mut() else {
             self.failed = Some(n);
-            return std::fs::read(self.dir.join(format!("{n}.dds"))).ok();
+            return nvv_cooked::files::read(self.dir.join(format!("{n}.dds"))).ok();
         };
         if reader.asked != Some(n) {
             reader.asked = Some(n);

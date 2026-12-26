@@ -261,7 +261,7 @@ pub fn setting(english: &str) -> Option<&'static str> {
 
 /// New Vitas's own words that no setting of the game holds (its extra options, hints and
 /// notices), in Russian: the copy's language is known from its settings (`Ui::own`).
-pub const RUSSIAN: [(&str, &str); 181] = [
+pub const RUSSIAN: [(&str, &str); 186] = [
     ("Inaccessible", "Недоступно"),
     ("You cannot wait here.", "Здесь нельзя ждать."),
     ("You cannot wait while swimming.", "Нельзя ждать в воде."),
@@ -273,6 +273,11 @@ pub const RUSSIAN: [(&str, &str); 181] = [
     ("MODS", "Моды"),
     ("IMPORT", "Импорт"),
     ("Pip-Boy List Text", "Текст списков Pip-Boy"),
+    ("Quality", "Качество"),
+    ("Smooth Edges (restart)", "Сглаживание (перезапуск)"),
+    ("Auto", "Авто"),
+    ("Standard", "Обычное"),
+    ("High", "Высокое"),
     ("Look Sensitivity", "Чувствит. обзора"),
     ("Invert Y Axis", "Инверсия оси Y"),
     ("Gyro Aiming", "Прицел гироскопом"),

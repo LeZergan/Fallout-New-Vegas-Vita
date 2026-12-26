@@ -21,6 +21,8 @@ const FLAT: f32 = 0.02;
 const REGION: usize = 24;
 /// No texel goes darker or brighter than this.
 const RANGE: (f32, f32) = (0.45, 1.6);
+/// Nor one of a face than this.
+const FACE: (f32, f32) = (0.74, 1.3);
 
 /// The normal map of a diffuse texture, by the game's naming (`x.dds`, `x_n.dds`).
 pub fn normal_path(path: &str) -> Option<String> {
@@ -148,6 +150,19 @@ fn blurred(v: &[f32], w: usize, h: usize, reach: usize) -> Vec<f32> {
     pass(&pass(v, w, 1, h, w), h, w, w, 1)
 }
 
+/// A decoded `w` x `h` picture with the relief of `normal` (a DDS file) in its colours: a face
+/// painted from its race's, before it is stored. False, and as it was, when that cannot be read.
+///
+/// Held to [`FACE`]: where a head's normal map folds over at its seams a texel could go nearly
+/// black, a spot under each ear.
+pub fn raise(rgba: &mut [u8], w: usize, h: usize, normal: &[u8], strength: f32) -> bool {
+    let Some(shade) = Dds::parse(normal).ok().filter(|n| strength > 0.0 && !n.header.is_cubemap()).and_then(|n| shade(&n, w, h, strength)) else { return false };
+    for (t, s) in rgba.chunks_exact_mut(4).zip(shade) {
+        t[..3].iter_mut().for_each(|c| *c = (*c as f32 * s.clamp(FACE.0, FACE.1)).round().min(255.0) as u8);
+    }
+    true
+}
+
 /// `diffuse` (a DDS file) with the relief of `normal` (another) in its colours; its size,
 /// format, levels and alpha as they were. None when one of them is of a kind not handled.
 pub fn with_relief(diffuse: &[u8], normal: &[u8], strength: f32) -> Option<Vec<u8>> {
@@ -273,6 +288,18 @@ mod tests {
         let px = top(&with_relief(&d, &n, 1.0).unwrap());
         let mean = |from: usize| (0..128 * 32).map(|i| px[(i / 32 * 128 + from + i % 32) * 4] as i32).sum::<i32>() / (128 * 32);
         assert!((mean(16) - mean(80)).abs() <= 6, "{} {}", mean(16), mean(80));
+    }
+
+    #[test]
+    fn a_face_gets_its_folds_and_no_black_spots() {
+        let flat: Vec<u8> = [120, 100, 80, 200].repeat(64 * 64);
+        let n = picture(64, 64, |_, y| if y % 8 < 4 { [128, 10, 140] } else { [128, 245, 140] });
+        let mut px = flat.clone();
+        assert!(raise(&mut px, 64, 64, &n, 0.7));
+        let (lo, hi) = px.chunks(4).fold((255, 0), |(l, h), p| (p[0].min(l), p[0].max(h)));
+        assert!(lo >= 88 && hi > 125 && px.chunks(4).all(|p| p[3] == 200), "{lo} {hi}");
+        let mut px = flat.clone();
+        assert!(!raise(&mut px, 64, 64, b"not a picture", 0.7) && px == flat);
     }
 
     #[test]

@@ -314,7 +314,7 @@ impl WeaponDef {
 
     /// Reads `weapon/weapon.txt` under the cooked folder; None without it.
     pub fn load(dir: &Path) -> Option<WeaponDef> {
-        std::fs::read_to_string(dir.join("weapon").join("weapon.txt")).ok().map(|t| WeaponDef::parse(&t))
+        nvv_cooked::files::read_to_string(dir.join("weapon").join("weapon.txt")).ok().map(|t| WeaponDef::parse(&t))
     }
 
     /// Reads weapon `id`'s `weapon/<id>.txt` (`nvv-actors --weapons`); falls back to `Fists` for [`FISTS_ID`],
@@ -348,7 +348,7 @@ impl WeaponDef {
 
     /// The weapons cooked for the player (`weapon/list.txt`: id and name).
     pub fn list(dir: &Path) -> Vec<(u32, String)> {
-        std::fs::read_to_string(dir.join("weapon").join("list.txt"))
+        nvv_cooked::files::read_to_string(dir.join("weapon").join("list.txt"))
             .unwrap_or_default()
             .lines()
             .filter_map(|l| {

@@ -35,7 +35,7 @@ fn main() {
     let schema = Schema::load_dir(std::path::Path::new(&args[1])).expect("schema");
     let out = std::path::PathBuf::from(&args[2]).join("nav");
     let names: Vec<&str> = args[3..].iter().map(|s| s.as_str()).collect();
-    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
+    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(fnv_vfs::layers::file(&data, n)).expect("plugin")).collect();
     let lo = LoadOrder::new(&plugins).expect("load order");
     let ix = fnv_world::WorldIndex::build(&lo, &schema);
     let recs = fnv_nav::NavRecords::read(&lo);

@@ -7,6 +7,8 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+# Where a sound lies when mods are a layer over the plain game (files.rs).
+nvv-cooked = { path = "../nvv-cooked" }
 glam = "0.30"
 # The decoder NVForever's player already uses through rodio (pure Rust, MPL-2.0).
 symphonia = { version = "0.5.5", default-features = false, features = ["ogg", "vorbis", "mp3", "wav", "pcm", "adpcm"] }

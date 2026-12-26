@@ -62,4 +62,5 @@ pub mod marks;
 pub mod mines;
 pub mod uisounds;
 pub mod scope;
+pub mod detail;
 pub mod quality;

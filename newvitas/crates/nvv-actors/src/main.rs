@@ -124,6 +124,17 @@ struct Model {
     looks: Vec<nvv_cooked::looks::Batch>,
 }
 
+/// Whether the model `j` asks for is in the plain game's cook as it would be made now: its key names all it is made
+/// from (parts, textures, colours, the face's shape), so it is, but for files a mod has.
+fn stands(o: &nvv_cook::over::Over, j: &Job) -> bool {
+    let folders: Vec<&str> = j.parts.iter().map(|p| p.model.rsplit_once('\\').map_or(p.model.as_str(), |(f, _)| f)).collect();
+    if o.touches_skeletons() || o.touches_in(&folders) {
+        return false;
+    }
+    let was = nvv_cooked::texpak::read_actor_file(&o.base, "models", &model_name(&j.key));
+    was.and_then(|b| ModelFile::from_bytes(&b).ok()).is_some()
+}
+
 /// The positions of a model's vertices, batch after batch.
 pub(crate) fn positions(m: &ModelFile) -> Vec<f32> {
     let vertices = m.batches.iter().flat_map(|b| b.vertices.chunks_exact(fmt::VERTEX_BYTES));
@@ -147,6 +158,14 @@ struct Out {
     models: HashMap<String, Option<String>>,
     anims: HashMap<String, Option<String>>,
     weapon_rigs: HashMap<String, weapon_motion::Rig>,
+    /// Clips sampled ahead ([`Out::clips_ahead`]), by path, until they are asked for.
+    sampled: HashMap<String, Option<Sampled>>,
+    /// Faces are painted later, all at once ([`Out::paint_faces`]).
+    faces_later: bool,
+    face_jobs: Vec<FaceJob>,
+    /// The face pictures and their tints read so far, by path, and how each shines.
+    face_bases: HashMap<String, Option<std::sync::Arc<FaceBase>>>,
+    egts: HashMap<String, Option<std::sync::Arc<fnv_actor::facegen::Egt>>>,
     /// Where a cooked clip came from, by cooked name (the weapon's own parts are baked from it).
     clip_paths: HashMap<String, String>,
     /// A cooked clip's length and text keys (seconds from its start), by cooked name.
@@ -194,45 +213,109 @@ struct Out {
     looks: nvv_cooked::looks::Looks,
 }
 
+/// An animation file sampled for a skeleton.
+struct Sampled {
+    name: String,
+    file: Vec<u8>,
+    len: f32,
+    keys: Vec<(f32, String)>,
+    speed: Option<f32>,
+}
+
+/// The clip `c` sampled for `sk`; none when it can not be read or moves none of its bones.
+fn sample_clip(vfs: &nvv_cook::Vfs, schema: &fnv_nif::schema::Schema, c: &str, sk: &Skeleton) -> Option<Sampled> {
+    let Some(bytes) = vfs.read(c) else { return None };
+    let Ok(file) = fnv_nif::file::NifFile::parse(&bytes, Some(schema)) else { return None };
+    let dec = fnv_nif::scene::Decoded::new(&file, &bytes, schema);
+    let Some(seq) = fnv_nif::anim::sequences(&file, &dec).into_iter().next() else { return None };
+    let mut bones = Vec::new();
+    let mut tracks = Vec::new();
+    for t in &seq.tracks {
+        let (Some(n), fnv_nif::anim::TrackData::Transform(tt)) = (&t.node_name, &t.data) else { continue };
+        if let Some(&b) = sk.by_name.get(n) {
+            if !bones.contains(&(b as u16)) {
+                bones.push(b as u16);
+                tracks.push(tt.clone());
+            }
+        }
+    }
+    if bones.is_empty() {
+        return None;
+    }
+    // The accumulation root (`Bip01`) carries the actor's own motion, which the actor's
+    // placement replaces: while a clip that keys its `NonAccum` child plays, the root
+    // stays at the actor's origin (identity). Its `NonAccum` track holds the height the
+    // bind pose gives the root, so keeping the root's bind put Easy Pete 66 units up.
+    let n_tracks = tracks.len();
+    if let Some(&r) = seq.accum_root_name.as_deref().and_then(|n| sk.by_name.get(n)) {
+        let nonaccum = format!("{} NonAccum", sk.bones[r].name);
+        if sk.by_name.get(&nonaccum).is_some_and(|&b| bones.contains(&(b as u16))) && !bones.contains(&(r as u16)) {
+            bones.push(r as u16);
+        }
+    }
+    let len = (seq.stop_time - seq.start_time).max(0.0);
+    // Preserve the actual reload duration and last key. 15 Hz
+    // rounding could cut the end off a 30 Hz insert or closing motion.
+    let low = c.to_ascii_lowercase();
+    // The player's own shots too: a kick is over in two or three frames of 30, which
+    // 15 a second blunted. Under a name of its own (`|30`): people's clips keep theirs.
+    let shot = low.contains(r"\_1stperson\") && low.contains("attack");
+    let reload = (low.contains("reload") || shot) && len.is_finite() && len > 0.001;
+    let rate = if reload { 30.0 } else { FPS };
+    if !len.is_finite() || len * rate > 65534.0 { return None; }
+    let n = ((len * rate).round() as usize).max(1) + 1;
+    let fps = if reload { (n - 1) as f32 / len } else { FPS };
+    let mut frames = Vec::with_capacity(n);
+    for f in 0..n {
+        let t = if reload && f + 1 == n { seq.stop_time } else { seq.start_time + (f as f32 / fps).min(len) };
+        frames.push(
+            bones
+                .iter()
+                .enumerate()
+                .map(|(k, &b)| {
+                    let bind = pose_of(&sk.bones[b as usize].local);
+                    match tracks.get(k).filter(|_| k < n_tracks) {
+                        Some(tt) => Pose { t: tt.translation.sample(t).unwrap_or(bind.t), q: tt.rotation_at(t).unwrap_or(bind.q), s: bind.s },
+                        None => Pose::IDENTITY,
+                    }
+                })
+                .collect(),
+        );
+    }
+    let name = format!("{}.nvk", if shot { short_hash(&format!("{c}|30")) } else { short_hash(c) });
+    let file = AnimFile { fps, bones, frames }.to_packed();
+    let root = seq.tracks.iter().find(|t| t.node_name.is_some() && t.node_name == seq.accum_root_name).and_then(|t| match &t.data {
+        fnv_nif::anim::TrackData::Transform(tt) => {
+            let (a, b) = (tt.translation.sample(seq.start_time)?, tt.translation.sample(seq.stop_time)?);
+            Some((b[0] - a[0]).hypot(b[1] - a[1]))
+        }
+        _ => None,
+    });
+    let speed = root.filter(|d| *d > 1.0 && len > 0.01).map(|d| d / len);
+    let keys = seq.text_keys.iter().map(|(t, k)| ((t - seq.start_time).clamp(0.0, len), k.clone())).collect();
+    Some(Sampled { name, file, len, keys, speed })
+}
+
 impl Drop for Out {
     fn drop(&mut self) {
         nvv_cooked::wanted::add(&self.dir, &self.wanted).expect("the textures' sizes");
-        // Only the clips that were cooked, now or before (a creature's folder has more).
-        let dir = &self.dir;
-        self.looks.clips.retain(|n, _| nvv_cooked::texpak::read_actor_file(dir, "anims", n).is_some());
-        if !self.looks.is_empty() {
-            use std::io::Write;
-            let path = self.dir.join(fmt::ACTOR_DIR).join(nvv_cooked::looks::FILE);
-            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(self.looks.write().as_bytes())).expect("actors/looks.txt");
-        }
-        if !self.speeds.is_empty() {
-            use std::io::Write;
-            let mut lines: Vec<String> = self.speeds.iter().map(|(n, v)| format!("{n} {v:.1}\n")).collect();
-            lines.sort();
-            // In one write: steps run beside each other.
-            let path = self.dir.join(fmt::ACTOR_DIR).join("clip_speeds.txt");
-            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.concat().as_bytes())).expect("actors/clip_speeds.txt");
-        }
-        if !self.forward.is_empty() {
-            use std::io::Write;
-            let mut lines: Vec<String> = self.forward.iter().map(|(n, v)| format!("{n} {v:.2}\n")).collect();
-            lines.sort();
-            let path = self.dir.join(fmt::ACTOR_DIR).join("forward.txt");
-            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.concat().as_bytes())).expect("actors/forward.txt");
-        }
-        if !self.bounds.is_empty() {
-            use std::io::Write;
-            let mut lines: Vec<String> = self.bounds.iter().map(|(n, [x, y, z])| format!("{n} {x:.2} {y:.2} {z:.2}\n")).collect();
-            lines.sort();
-            let path = self.dir.join(fmt::ACTOR_DIR).join("bounds.txt");
-            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.concat().as_bytes())).expect("actors/bounds.txt");
-        }
-        if !self.shine.is_empty() {
-            use std::io::Write;
-            let mut lines: Vec<String> = self.shine.iter().map(|(n, (s, e))| format!("{} {s:.3} {e:.3}\n", n.trim_end_matches(".dds"))).collect();
-            lines.sort();
-            let path = self.dir.join(fmt::ACTOR_DIR).join("shine.txt");
-            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.concat().as_bytes())).expect("actors/shine.txt");
+        // (Clips never cooked, of a creature's folder that has more, are left out as the parts are joined.)
+        use nvv_cooked::lists;
+        let lines = |mut l: Vec<String>| {
+            l.sort();
+            l.concat()
+        };
+        let looks = if self.looks.is_empty() { String::new() } else { self.looks.write() };
+        for (file, text) in [
+            (lists::LOOKS, looks),
+            ("actors/clip_speeds.txt", lines(self.speeds.iter().map(|(n, v)| format!("{n} {v:.1}\n")).collect())),
+            ("actors/forward.txt", lines(self.forward.iter().map(|(n, v)| format!("{n} {v:.2}\n")).collect())),
+            ("actors/bounds.txt", lines(self.bounds.iter().map(|(n, [x, y, z])| format!("{n} {x:.2} {y:.2} {z:.2}\n")).collect())),
+            (lists::SHINE, lines(self.shine.iter().map(|(n, (s, e))| format!("{} {s:.3} {e:.3}\n", n.trim_end_matches(".dds"))).collect())),
+        ] {
+            if !text.is_empty() {
+                lists::add(&self.dir, file, &text).expect("the cook's lists");
+            }
         }
     }
 }
@@ -247,6 +330,11 @@ impl Out {
             models: HashMap::new(),
             anims: HashMap::new(),
             weapon_rigs: HashMap::new(),
+            sampled: HashMap::new(),
+            faces_later: false,
+            face_jobs: Vec::new(),
+            face_bases: HashMap::new(),
+            egts: HashMap::new(),
             clip_paths: HashMap::new(),
             clip_keys: HashMap::new(),
             speeds: HashMap::new(),
@@ -282,6 +370,12 @@ impl Out {
         let b = self.vfs.read(path).map(std::sync::Arc::new);
         kept.insert(path.to_string(), b.clone());
         b
+    }
+
+    /// Samples and writes these clips (each that [`Out::clip`] is asked for next) on many threads.
+    fn clips_ahead(&mut self, clips: &[(String, Skeleton)]) {
+        let made = self.on_helpers(clips, |h, (c, sk)| sample_clip(&h.vfs, &h.schema, c, sk).inspect(|m| h.write("anims", &m.name, &m.file)));
+        self.sampled.extend(clips.iter().map(|(c, _)| c.clone()).zip(made));
     }
 
     /// Runs `job` on every item on many threads, each with an `Out` of its own; the results
@@ -341,7 +435,13 @@ impl Out {
         self.defer = None;
         let jobs = std::mem::take(&mut self.queue);
         let skeletons = std::mem::take(&mut self.skeletons);
+        // Cooking mods: the models the plain game's cook has already.
+        let before = nvv_cook::over::over().map(|o| (o, faces::listed(&o.base)));
         let baked = self.on_helpers(&jobs, |h, j| {
+            if let Some((o, faces)) = before.as_ref().filter(|(o, _)| stands(o, j)) {
+                let _ = o;
+                return Some(faces.get(&model_name(&j.key)).cloned().unwrap_or_default());
+            }
             let sk = skeletons.get(&j.skeleton).and_then(|s| s.as_ref())?;
             let name = match h.shapes(&sk.1, &j.parts, j.hat, j.skin.as_ref()) {
                 Some(shapes) => h.write_model(&j.key, &sk.1, &shapes),
@@ -437,7 +537,7 @@ impl Out {
     pub(crate) fn write(&self, sub: &str, name: &str, bytes: &[u8]) {
         let p = self.dir.join(fmt::ACTOR_DIR).join(sub);
         std::fs::create_dir_all(&p).expect("actor folder");
-        std::fs::write(p.join(name), bytes).expect("actor file");
+        nvv_cook::over::write_whole(&p.join(name), bytes).expect("actor file");
     }
 
     fn texture(&mut self, path: &str) -> Option<String> {
@@ -475,14 +575,10 @@ impl Out {
         } else {
             SKIP_MIPS
         };
-        let name = bytes.and_then(|b| nvv_cook::whole_texture(&mut self.vfs, path, b)).and_then(|(out, side)| {
-            let name = nvv_cook::hash_name(path);
+        let name = bytes.and_then(|b| nvv_cook::keep_texture(&mut self.vfs, &self.dir, path, b)).map(|(name, side)| {
             // 1024 px at most: the gun in hand (`1stperson*.dds`), as the PC game shows it.
             self.wanted.insert(name.clone(), (side >> skip).min(1024));
-            let p = nvv_cooked::texture_path(&self.dir, &name);
-            std::fs::create_dir_all(p.parent()?).ok()?;
-            std::fs::write(p, out).ok()?;
-            Some(name)
+            name
         });
         if name.is_none() {
             self.bump("textures missing");
@@ -552,6 +648,9 @@ impl Out {
     /// Running: the fast forward clip, else the forward one.
     fn run(&mut self, skeleton_path: &str, sk: &Skeleton) -> Option<String> {
         let folder = skeleton_path.rsplit_once('\\').map_or("", |(f, _)| f).to_string();
+        if let Some(known) = self.anims.get(&format!("{folder}|run")) {
+            return known.clone();
+        }
         let c = [
             "locomotion\\male\\mtfastforward.kf",
             "locomotion\\mtfastforward.kf",
@@ -569,6 +668,9 @@ impl Out {
     /// Walking: the forward clip (what an actor's AI package walks it with).
     fn walk(&mut self, skeleton_path: &str, sk: &Skeleton) -> Option<String> {
         let folder = skeleton_path.rsplit_once('\\').map_or("", |(f, _)| f).to_string();
+        if let Some(known) = self.anims.get(&format!("{folder}|walk")) {
+            return known.clone();
+        }
         let c = ["locomotion\\male\\mtforward.kf", "locomotion\\mtforward.kf", "mtforward.kf", "locomotion\\forward.kf", "forward.kf"].map(|f| format!("{folder}\\{f}"));
         let mut c = c.to_vec();
         c.extend(self.by_sequence(&folder, &["forward"]));
@@ -652,6 +754,9 @@ impl Out {
     /// Attacking: the first `attack*.kf` (or `h2hattack*.kf`) directly in the folder.
     fn attack(&mut self, skeleton_path: &str, sk: &Skeleton) -> Option<String> {
         let folder = skeleton_path.rsplit_once('\\').map_or("", |(f, _)| f).to_string();
+        if let Some(known) = self.anims.get(&format!("{folder}|attack")) {
+            return known.clone();
+        }
         let prefix = format!("{folder}\\");
         let found: Vec<String> = self
             .vfs
@@ -674,79 +779,17 @@ impl Out {
         }
         let mut result = None;
         for c in candidates {
-            let Some(bytes) = self.vfs.read(c) else { continue };
-            let Ok(file) = fnv_nif::file::NifFile::parse(&bytes, Some(&self.schema)) else { continue };
-            let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &self.schema);
-            let Some(seq) = fnv_nif::anim::sequences(&file, &dec).into_iter().next() else { continue };
-            let mut bones = Vec::new();
-            let mut tracks = Vec::new();
-            for t in &seq.tracks {
-                let (Some(n), fnv_nif::anim::TrackData::Transform(tt)) = (&t.node_name, &t.data) else { continue };
-                if let Some(&b) = sk.by_name.get(n) {
-                    if !bones.contains(&(b as u16)) {
-                        bones.push(b as u16);
-                        tracks.push(tt.clone());
-                    }
-                }
+            let made = match self.sampled.remove(c) {
+                Some(ahead) => ahead,
+                None => sample_clip(&self.vfs, &self.schema, c, sk).inspect(|m| self.write("anims", &m.name, &m.file)),
+            };
+            let Some(m) = made else { continue };
+            self.clip_paths.insert(m.name.clone(), c.clone());
+            if let Some(v) = m.speed {
+                self.speeds.insert(m.name.clone(), v);
             }
-            if bones.is_empty() {
-                continue;
-            }
-            // The accumulation root (`Bip01`) carries the actor's own motion, which the actor's
-            // placement replaces: while a clip that keys its `NonAccum` child plays, the root
-            // stays at the actor's origin (identity). Its `NonAccum` track holds the height the
-            // bind pose gives the root, so keeping the root's bind put Easy Pete 66 units up.
-            let n_tracks = tracks.len();
-            if let Some(&r) = seq.accum_root_name.as_deref().and_then(|n| sk.by_name.get(n)) {
-                let nonaccum = format!("{} NonAccum", sk.bones[r].name);
-                if sk.by_name.get(&nonaccum).is_some_and(|&b| bones.contains(&(b as u16))) && !bones.contains(&(r as u16)) {
-                    bones.push(r as u16);
-                }
-            }
-            let len = (seq.stop_time - seq.start_time).max(0.0);
-            // Preserve the actual reload duration and last key. 15 Hz
-            // rounding could cut the end off a 30 Hz insert or closing motion.
-            let low = c.to_ascii_lowercase();
-            // The player's own shots too: a kick is over in two or three frames of 30, which
-            // 15 a second blunted. Under a name of its own (`|30`): people's clips keep theirs.
-            let shot = low.contains(r"\_1stperson\") && low.contains("attack");
-            let reload = (low.contains("reload") || shot) && len.is_finite() && len > 0.001;
-            let rate = if reload { 30.0 } else { FPS };
-            if !len.is_finite() || len * rate > 65534.0 { continue; }
-            let n = ((len * rate).round() as usize).max(1) + 1;
-            let fps = if reload { (n - 1) as f32 / len } else { FPS };
-            let mut frames = Vec::with_capacity(n);
-            for f in 0..n {
-                let t = if reload && f + 1 == n { seq.stop_time } else { seq.start_time + (f as f32 / fps).min(len) };
-                frames.push(
-                    bones
-                        .iter()
-                        .enumerate()
-                        .map(|(k, &b)| {
-                            let bind = pose_of(&sk.bones[b as usize].local);
-                            match tracks.get(k).filter(|_| k < n_tracks) {
-                                Some(tt) => Pose { t: tt.translation.sample(t).unwrap_or(bind.t), q: tt.rotation_at(t).unwrap_or(bind.q), s: bind.s },
-                                None => Pose::IDENTITY,
-                            }
-                        })
-                        .collect(),
-                );
-            }
-            let name = format!("{}.nvk", if shot { short_hash(&format!("{c}|30")) } else { short_hash(c) });
-            self.write("anims", &name, &AnimFile { fps, bones, frames }.to_packed());
-            self.clip_paths.insert(name.clone(), c.clone());
-            let root = seq.tracks.iter().find(|t| t.node_name.is_some() && t.node_name == seq.accum_root_name).and_then(|t| match &t.data {
-                fnv_nif::anim::TrackData::Transform(tt) => {
-                    let (a, b) = (tt.translation.sample(seq.start_time)?, tt.translation.sample(seq.stop_time)?);
-                    Some((b[0] - a[0]).hypot(b[1] - a[1]))
-                }
-                _ => None,
-            });
-            if let Some(d) = root.filter(|d| *d > 1.0 && len > 0.01) {
-                self.speeds.insert(name.clone(), d / len);
-            }
-            self.clip_keys.insert(name.clone(), (len, seq.text_keys.iter().map(|(t, k)| ((t - seq.start_time).clamp(0.0, len), k.clone())).collect()));
-            result = Some(name);
+            self.clip_keys.insert(m.name.clone(), (m.len, m.keys));
+            result = Some(m.name);
             break;
         }
         if result.is_none() {
@@ -1192,37 +1235,23 @@ pub(crate) fn face_texture(out: &mut Out, head_model: &str, base: &str, fgts: &[
         return out.textures[&path].as_ref().map(|_| path.clone());
     }
     let made = (|| {
-        let egt = fnv_actor::facegen::Egt::parse(&out.vfs.read(&sibling(head_model, "egt"))?).ok()?;
-        let bytes = out.vfs.read(base)?;
-        let h = fnv_dds::DdsHeader::parse(&bytes).ok()?;
-        let f = h.format().ok()?;
-        // One level dropped (the 1024 px head at 512): faces are looked at from a step
-        // away in talks, and two dropped left them blurred (the player's report, 2026-12-15).
-        let levels = h.levels().max(1);
-        let mut offset = h.data_offset();
-        let mut pick = None;
-        for l in 0..levels {
-            let (w, hh) = h.level_dims(l);
-            let size = f.level_size(w, hh);
-            if l == FACE_SKIP_MIPS.min(levels - 1) || (l + 1 == levels) {
-                pick = Some((w, hh, bytes.get(offset..offset + size)?.to_vec()));
-                break;
-            }
-            offset += size;
-        }
-        let (w, hh, data) = pick?;
-        let mut rgba = match f.block_bytes() {
-            Some(_) => fnv_dds::decode_blocks(f, w, hh, &data)?,
-            None => fnv_dds::to_rgba8(f, &data)?,
-        };
-        let off = egt.offset(fgts, &[]);
-        fnv_actor::facegen::add_offset(&mut rgba, w as usize, hh as usize, &off, egt.rows, egt.columns);
-        let dds = nvv_cook::dxt::dds_dxt1(&rgba, w as usize, hh as usize);
+        let egt = out.egt(&sibling(head_model, "egt"))?;
+        let base_path = base;
+        let base = out.face_base(base_path)?;
         let name = nvv_cook::hash_name(&key);
-        let p = nvv_cooked::texture_path(&out.dir, &name);
-        std::fs::create_dir_all(p.parent()?).ok()?;
-        std::fs::write(p, dds).ok()?;
-        out.note_shine(&name, base);
+        if let Some(shine) = base.shine {
+            out.shine.insert(name.clone(), shine);
+        }
+        // (The key names the head, its picture and the person's tint.)
+        if nvv_cook::over::as_before(&[&sibling(head_model, "egt"), base_path]) && nvv_cook::over::has_picture(&name) {
+            return Some(name);
+        }
+        let job = FaceJob { to: nvv_cooked::texture_path(&out.dir, &name), egt, base, fgts: fgts.to_vec() };
+        if out.faces_later {
+            out.face_jobs.push(job);
+        } else {
+            job.paint()?;
+        }
         Some(name)
     })();
     if made.is_some() {
@@ -1232,6 +1261,84 @@ pub(crate) fn face_texture(out: &mut Out, head_model: &str, base: &str, fgts: &[
     }
     out.textures.insert(path.clone(), made.clone());
     made.map(|_| path)
+}
+
+/// A head's picture at the size it is cooked, and its shine.
+struct FaceBase {
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+    shine: Option<(f32, f32)>,
+}
+
+/// A person's face to paint: the head's picture with their own tint, written to `to`.
+struct FaceJob {
+    to: PathBuf,
+    egt: std::sync::Arc<fnv_actor::facegen::Egt>,
+    base: std::sync::Arc<FaceBase>,
+    fgts: Vec<f64>,
+}
+
+impl FaceJob {
+    fn paint(&self) -> Option<()> {
+        let (w, h) = (self.base.width, self.base.height);
+        let mut rgba = self.base.rgba.clone();
+        let off = self.egt.offset(&self.fgts, &[]);
+        fnv_actor::facegen::add_offset(&mut rgba, w, h, &off, self.egt.rows, self.egt.columns);
+        std::fs::create_dir_all(self.to.parent()?).ok()?;
+        std::fs::write(&self.to, nvv_cook::dxt::dds_dxt1(&rgba, w, h)).ok()
+    }
+}
+
+impl Out {
+    fn egt(&mut self, path: &str) -> Option<std::sync::Arc<fnv_actor::facegen::Egt>> {
+        if let Some(e) = self.egts.get(path) {
+            return e.clone();
+        }
+        let e = self.vfs.read(path).and_then(|b| fnv_actor::facegen::Egt::parse(&b).ok()).map(std::sync::Arc::new);
+        self.egts.insert(path.to_string(), e.clone());
+        e
+    }
+
+    fn face_base(&mut self, path: &str) -> Option<std::sync::Arc<FaceBase>> {
+        if let Some(b) = self.face_bases.get(path) {
+            return b.clone();
+        }
+        let made = (|| {
+            let bytes = self.vfs.read(path)?;
+            let h = fnv_dds::DdsHeader::parse(&bytes).ok()?;
+            let f = h.format().ok()?;
+            // One level dropped (the 1024 px head at 512): faces are looked at from a step
+            // away in talks, and two dropped left them blurred (the player's report, 2026-12-15).
+            let level = FACE_SKIP_MIPS.min(h.levels().max(1) - 1);
+            let offset = h.data_offset() + (0..level).map(|l| h.level_dims(l)).map(|(w, hh)| f.level_size(w, hh)).sum::<usize>();
+            let (w, hh) = h.level_dims(level);
+            let data = bytes.get(offset..offset + f.level_size(w, hh))?;
+            let mut rgba = match f.block_bytes() {
+                Some(_) => fnv_dds::decode_blocks(f, w, hh, data)?,
+                None => fnv_dds::to_rgba8(f, data)?,
+            };
+            let normal = nvv_cook::relief::normal_path(path).and_then(|p| self.vfs.read(&p));
+            // The skin's folds, as every other texture has them (`nvv_cook::whole_texture`).
+            if let Some(n) = &normal {
+                nvv_cook::relief::raise(&mut rgba, w as usize, hh as usize, n, nvv_cook::relief::strength(path));
+            }
+            let mask = nvv_cook::relief::mask_path(path).and_then(|p| self.vfs.read(&p));
+            let shine = nvv_cook::relief::shine(normal.as_deref(), mask.as_deref());
+            Some(std::sync::Arc::new(FaceBase { width: w as usize, height: hh as usize, rgba, shine }))
+        })();
+        self.face_bases.insert(path.to_string(), made.clone());
+        made
+    }
+
+    /// Paints the faces put off since `faces_later` was set, on many threads.
+    fn paint_faces(&mut self) {
+        self.faces_later = false;
+        let jobs = std::mem::take(&mut self.face_jobs);
+        for (j, ok) in jobs.iter().zip(self.on_helpers(&jobs, |_, j| j.paint().is_some())) {
+            assert!(ok, "the face picture {} could not be written", j.to.display());
+        }
+    }
 }
 
 /// One part of an appearance to cook.
@@ -1689,13 +1796,13 @@ fn main() {
         let mut out = Out::new(out_dir, nvv_cook::Vfs::open(&data, &names), nif_schema);
         let (rigs, clips) = creature_attacks::cook(&mut out).expect("creature attack clips");
         println!("creature attacks: {clips} clips with a Hit key on {rigs} skeletons");
-        let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
+        let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(fnv_vfs::layers::file(&data, n)).expect("plugin")).collect();
         let lo = LoadOrder::new(&plugins).expect("load order");
         println!("{}", stances::cook(&lo, &schema, &mut out).expect("creature weapon stances"));
         println!("{}", holsters::cook(&mut out).expect("holsters"));
         return;
     }
-    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(data.join(n)).expect("plugin")).collect();
+    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(fnv_vfs::layers::file(&data, n)).expect("plugin")).collect();
     let lo = LoadOrder::new(&plugins).expect("load order");
     if effects_only {
         let combat = fnv_combat::CombatForms::build(&lo, &schema);
@@ -2351,6 +2458,7 @@ fn main() {
             }
         }
     }
+    out.faces_later = true;
     for (r, sig, cell) in refs {
         // A spawn template (`spawns.rs`): an actor base scripts create (PlaceAtMe), cooked
         // as an actor of its own in a place nobody is in, keyed by its base; New Vitas draws
@@ -2580,6 +2688,7 @@ fn main() {
         }
     }
     println!("listed {} actors and {} models in {:.1} s", placed.len(), out.queue.len(), t1.elapsed().as_secs_f32());
+    out.paint_faces();
     let empty = out.bake_queue();
     if !empty.is_empty() {
         // Nothing to draw: those actors are left out, and those layers are none.

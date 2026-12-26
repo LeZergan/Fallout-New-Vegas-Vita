@@ -120,6 +120,7 @@ pub fn init() -> Option<Gfx> {
     let (samples, multisample) = match std::fs::read_to_string(config::ANTIALIAS_FILE).ok().and_then(|t| t.trim().parse().ok()) {
         Some(2) => (2, sys::SCE_GXM_MULTISAMPLE_2X),
         Some(4) => (4, sys::SCE_GXM_MULTISAMPLE_4X),
+        _ if nvv_game::settings::Settings::load(&std::path::Path::new(config::DATA_DIR).join("settings.txt")).smooth_edges => (2, sys::SCE_GXM_MULTISAMPLE_2X),
         _ => (0, sys::SCE_GXM_MULTISAMPLE_NONE),
     };
     // The sizes the Vita's display scales up itself (the user's port, nvv_render.c
