@@ -1536,7 +1536,20 @@ pub fn draw_world(
     };
     // The scan reads only the current actor state. GPU passes remain ordered
     // even on the serial path or when the actor list is empty.
-    let mut static_passes = |r: &mut Renderer| {
+    let mut static_passes = |r: &mut Renderer, half: crate::actors::Half| {
+        if half == crate::actors::Half::Rest {
+            mark(9, r.stats.draws);
+            submit(r, ends[5]..ends[6]);
+            mark(6, r.stats.draws);
+            if let Some((sky, frame)) = env.sky {
+                sky.draw(r, frame, camera, light.fog_far, env.seconds);
+            }
+            mark(7, r.stats.draws);
+            submit(r, ends[7]..ends[8]);
+            r.leave_packed();
+            mark(8, r.stats.draws);
+            return;
+        }
         submit(r, ends[2]..ends[3]);
         mark(3, r.stats.draws);
         if !squares.is_empty() {
@@ -1555,22 +1568,15 @@ pub fn draw_world(
         mark(4, r.stats.draws);
         // The horizon where no square is, nor any near cell while the squares are read.
         submit(r, ends[4]..ends[5]);
-        mark(5, r.stats.draws);
-        submit(r, ends[5]..ends[6]);
-        mark(6, r.stats.draws);
-        if let Some((sky, frame)) = env.sky {
-            sky.draw(r, frame, camera, light.fog_far, env.seconds);
-        }
-        mark(7, r.stats.draws);
-        submit(r, ends[7]..ends[8]);
         r.leave_packed();
-        mark(8, r.stats.draws);
+        mark(5, r.stats.draws);
     };
     if let Some((actors, place)) = env.actors {
         let inline = |job: Box<dyn FnOnce() + Send>| job();
         actors.borrow_mut().draw_after(r, place, viewproj, &planes, camera, light, env.seconds, env.spawn.unwrap_or(&inline), static_passes);
     } else {
-        static_passes(r);
+        static_passes(r, crate::actors::Half::Solid);
+        static_passes(r, crate::actors::Half::Rest);
     }
     mark(9, r.stats.draws);
     if let Some(water) = env.water {

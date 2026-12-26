@@ -2134,9 +2134,15 @@ impl ActorSet {
         seconds: f32,
         spawn: &dyn Fn(Box<dyn FnOnce() + Send>),
     ) {
-        self.draw_after(r, place, viewproj, planes, camera, light, seconds, spawn, |_| {});
+        self.draw_after(r, place, viewproj, planes, camera, light, seconds, spawn, |_, _| {});
     }
 
+    /// The world gives its static passes in two halves: the solid ones while helpers scan this
+    /// frame's actors, the cut-outs, sky and ground layers once the solid parts of whoever
+    /// stands right before the camera are drawn, so that what they cover is not painted (a
+    /// Securitron at arm's length on the Strip: 23 fps with the palms behind it painted first,
+    /// 30 without them; the Vita, 2026-12-26).
+    ///
     /// The world can submit its static passes while helpers scan this frame's
     /// actor positions. The prefix only accesses the renderer. Shadow drawing
     /// and collecting uploaded models leave all the scan inputs unchanged.
@@ -2151,14 +2157,14 @@ impl ActorSet {
         light: &Lighting,
         seconds: f32,
         spawn: &dyn Fn(Box<dyn FnOnce() + Send>),
-        before: impl FnOnce(&mut Renderer),
+        mut before: impl FnMut(&mut Renderer, Half),
     ) {
         let mut tail = Instant::now();
         let mut near = Vec::new();
         let opacity = &self.opacity;
         scan_near(&self.placed, &self.states, &self.hidden, place, camera, ACTOR_DISTANCE,
             &mut self.near_buf, &mut near, |i| opacity.get(&i).is_none_or(|&o| o > 0.0), || {
-                before(r);
+                before(r, Half::Solid);
                 tail = Instant::now();
             });
         let mut t = tail;
@@ -2179,12 +2185,21 @@ impl ActorSet {
         let (mut prep_us, mut pose_us) = (0u64, 0u64);
         // Count only the exposed end of the scan in the actor timings.
         mark(2, &mut t);
-        // The shadows on the world drawn so far, before the people.
-        if let Some(mut sh) = r.shadows.take() {
-            sh.draw(r, viewproj, camera, light);
-            r.shadows = Some(sh);
-        }
-        mark(0, &mut t);
+        // The rest of the world, then the shadows on all of it, before the people (but for the
+        // solid parts of the closest, which are in front of what is shaded).
+        let mut world_rest = |r: &mut Renderer| {
+            before(r, Half::Rest);
+            let t = Instant::now();
+            if let Some(mut sh) = r.shadows.take() {
+                sh.draw(r, viewproj, camera, light);
+                r.shadows = Some(sh);
+            }
+            if timed {
+                let us = t.elapsed().as_micros() as u64;
+                ACTOR_US[0].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+                FRAME_ACTOR_US[0].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
         self.collect(r, spawn);
         // The skeletons something asked for since the last draw.
         let mut wanted = std::mem::take(&mut self.rigs_wanted);
@@ -2200,6 +2215,7 @@ impl ActorSet {
         self.last_seconds = seconds;
         let objects: Vec<SwapObject> = self.objects.iter().filter(|o| o.shown && o.place == place && o.world.w_axis.truncate().distance(camera) < ACTOR_DISTANCE).cloned().collect();
         if near.is_empty() && objects.is_empty() && self.loose.is_empty() && self.animated.is_empty() {
+            world_rest(r);
             return;
         }
         let mut drew_any = false;
@@ -2360,6 +2376,7 @@ impl ActorSet {
                 drawn_clip,
                 keep: (ragdolled && st.dead) || (away > SKIN_EVERY_FRAME_WITHIN && seconds > 0.0),
                 drawn_models,
+                close: close(c.distance(camera), rad),
                 world: kept,
                 pals,
             });
@@ -2437,9 +2454,22 @@ impl ActorSet {
             a.pals = Some(pals);
         }
         pose_us += t_pose.elapsed().as_micros() as u64;
-        for Shown { i, st, sk, m, layered, clip_name, base_t, world_m, light, level, idle, world, pals, .. } in shown {
+        // The closest ones' solid parts, the rest of the world, then everyone (without those).
+        for (solid, a) in shown.iter().filter(|a| a.close).map(|a| (true, Some(a))).chain([(false, None)]).chain(shown.iter().map(|a| (false, Some(a)))) {
+            let Some(Shown { i, st, sk, m, layered, clip_name, base_t, world_m, light, level, idle, world, pals, close, .. }) = a else {
+                if drew_any {
+                    unsafe { finish(r) };
+                    drew_any = false;
+                }
+                mark(4, &mut t);
+                world_rest(r);
+                t = Instant::now();
+                continue;
+            };
             let (Some(world), Some(pals)) = (world, pals) else { continue };
-            let (p, light, clip_name) = (&placed[i], &light, clip_name.as_deref());
+            let (i, st, base_t, world_m, level) = (*i, *st, *base_t, *world_m, *level);
+            let (p, clip_name) = (&placed[i], clip_name.as_deref());
+            let half = if solid { Some(Half::Solid) } else { close.then_some(Half::Rest) };
             if !drew_any {
                 unsafe { begin(r) };
                 drew_any = true;
@@ -2454,11 +2484,11 @@ impl ActorSet {
                 let glow = highlight.map(|(_, part, strength, colour)| {
                     (pack_part_mask(&model.palette, &sk.parents, part), [colour[0], colour[1], colour[2], strength])
                 });
-                SkinLook { tint, glow, fade, foliage: false, screen, states: look_states(model, &playing) }
+                SkinLook { tint, glow, fade, foliage: false, screen, states: look_states(model, &playing), half }
             };
             let face = self.face.get(&i).map(Vec::as_slice);
             let cuts = self.cut.get(&i);
-            match &layered {
+            match layered {
                 Some((ms, skins, tints)) => {
                     let names = layers.get(&i).map(|l| l.models.as_slice()).unwrap_or_default();
                     for (k, lm) in ms.iter().enumerate() {
@@ -2471,11 +2501,14 @@ impl ActorSet {
                 }
                 None => {
                     let cut_m = cuts.and_then(|c| c.get(&p.model));
-                    self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &m, &pals[0], viewproj, &world_m, camera, light, over, &look(&m, None), face, [None; 2], cut_m, level) }
+                    self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, m, &pals[0], viewproj, &world_m, camera, light, over, &look(m, None), face, [None; 2], cut_m, level) }
                 }
             }
+            if solid {
+                continue;
+            }
             // A weapon in hand, at the skeleton's weapon node (not on the dead).
-            if let (Some(name), Some(bw), false) = (self.held.get(&i).cloned(), self.weapon_place(i, &sk, &world), st.dead) {
+            if let (Some(name), Some(bw), false) = (self.held.get(&i).cloned(), self.weapon_place(i, sk, world), st.dead) {
                 if let Some(hm) = self.model(r, &name, spawn) {
                     let hand = world_m * Mat4::from(bw);
                     if self.attached_on {
@@ -3027,6 +3060,8 @@ fn compose_into(world: &mut Vec<Affine3A>, sk: &SkelRt, local: &[Affine3A]) {
 
 /// An actor this frame draws, between the steps of [`ActorSet::draw_after`].
 struct Shown {
+    /// Right before the camera ([`close`]).
+    close: bool,
     i: usize,
     st: ActorState,
     sk: Rc<SkelRt>,
@@ -3353,8 +3388,25 @@ unsafe fn shadow_model(r: &mut Renderer, sh: &crate::shadows::Shadows, m: &Model
     }
 }
 
+/// The two halves the world and the closest people are drawn in ([`ActorSet::draw_after`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Half {
+    /// What hides all that is behind it.
+    Solid,
+    /// Cut-outs, the see-through, the sky.
+    Rest,
+}
+
+/// Whether a body of this radius at this distance covers so much of the picture that its solid
+/// parts are drawn before the world's cut-outs: a person within about 4 metres.
+fn close(distance: f32, radius: f32) -> bool {
+    distance < 4.0 * radius
+}
+
 #[derive(Default)]
 struct SkinLook<'a> {
+    /// Only this half of its batches; all of them without.
+    half: Option<Half>,
     foliage: bool,
     tint: Option<[f32; 3]>,
     glow: Option<([f32; 4], [f32; 4])>,
@@ -3417,6 +3469,10 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         if state.is_some_and(|s| s.alpha < 0.004) {
             continue;
         }
+        let solid = part.alpha == Alpha::Opaque && state.is_none() && look.fade <= 0.0;
+        if look.half.is_some_and(|h| (h == Half::Solid) != solid) {
+            continue;
+        }
         // A speaking face's own copy of this batch, when it has one.
         let shared = part;
         let part = face.and_then(|f| f.iter().find(|(fb, _)| Some(fb) == m.file_index.get(k))).map_or(part, |(_, p)| p);
@@ -3425,7 +3481,7 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         let span = if std::ptr::eq(part, shared) { m.levels[k][level] } else { (0, part.index_count) };
         items.push((part, m.unlit.get(k).copied().unwrap_or(false), m.skin.get(k).copied().unwrap_or(0), span, m.shine.get(k).copied().unwrap_or([0.0, 0.0, 18.0]), m.falloff.get(k).copied().unwrap_or(0), state));
     }
-    if let Some(c) = cut_set {
+    if let Some(c) = cut_set.filter(|_| look.half != Some(Half::Solid)) {
         for (fb, p) in &c.parts {
             if !m.file_index.contains(fb) {
                 items.push((p, false, 0, (0, p.index_count), [0.0, 0.0, 18.0], 0, None));
@@ -4619,3 +4675,13 @@ pub fn take_frame_actor_parts() -> [u64; 10] {
     std::array::from_fn(|k| FRAME_ACTOR_US[k].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 static ACTOR_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+mod close_tests {
+    #[test]
+    fn only_who_fills_the_picture_is_drawn_before_the_cut_outs() {
+        assert!(super::close(130.0, 100.0));
+        assert!(!super::close(700.0, 100.0));
+        assert!(!super::close(400.0, 70.0));
+    }
+}
