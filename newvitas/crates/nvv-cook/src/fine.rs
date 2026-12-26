@@ -46,8 +46,33 @@ struct Made {
     levels: Vec<(u64, Vec<u8>)>,
 }
 
+/// The texture `whole` made as the pack makes it, `n` levels larger, if the pack's own `t` is made
+/// from it. A cut-out's (`cut`) small levels are raised in the pack (`nvv_cooked::thin`) before it is made
+/// smaller, or after (an older pack made again), or not at all (an older pack).
+fn as_packed(whole: &[u8], t: &GpuTexture, n: u8, cut: bool) -> Option<Vec<u8>> {
+    let side = t.width.max(t.height);
+    let stored = |dds: &[u8]| Some(nvv_cooked::unpack(&gputex::prepare(dds)).ok()?.into_owned());
+    let larger = |whole: &[u8]| -> Option<(Vec<u8>, bool)> {
+        let large = nvv_cooked::wanted::shrink(whole, side << n);
+        let large = stored(large.as_deref().unwrap_or(whole))?;
+        let w = GpuTexture::parse(&large).filter(|w| (w.dxt, w.width, w.height) == (t.dxt, t.width << n, t.height << n))?;
+        let same = w.chain.ends_with(t.chain);
+        Some((large, same))
+    };
+    if let Some((large, true)) = cut.then(|| nvv_cooked::thin::keep(whole)).flatten().and_then(|w| larger(&w)) {
+        return Some(large);
+    }
+    let (large, same) = larger(whole)?;
+    let raised = || {
+        let small = nvv_cooked::wanted::shrink(whole, side)?;
+        let small = stored(&nvv_cooked::thin::keep(&small)?)?;
+        Some(GpuTexture::parse(&small)?.chain == t.chain)
+    };
+    (same || cut && raised().unwrap_or(false)).then_some(large)
+}
+
 /// The levels of the texture at `path`; None: it is no larger, or not what the pack has.
-fn levels(vfs: &mut Vfs, plain: &[u8], path: &str, key: u64, other: &AtomicUsize) -> Option<Made> {
+fn levels(vfs: &mut Vfs, plain: &[u8], path: &str, key: u64, cut: bool, other: &AtomicUsize) -> Option<Made> {
     let t = GpuTexture::parse(plain)?;
     let bytes = vfs.read(path)?;
     let (w, h) = fnv_dds::DdsHeader::parse(&bytes).ok()?.level_dims(0);
@@ -57,12 +82,8 @@ fn levels(vfs: &mut Vfs, plain: &[u8], path: &str, key: u64, other: &AtomicUsize
         return None;
     }
     let (whole, _) = whole_texture(vfs, path, bytes)?;
-    let side = t.width.max(t.height) << n;
-    let small = nvv_cooked::wanted::shrink(&whole, side);
-    let stored = gputex::prepare(small.as_deref().unwrap_or(&whole));
-    let stored = nvv_cooked::unpack(&stored).ok()?;
-    let same = GpuTexture::parse(&stored).filter(|w| (w.dxt, w.width, w.height) == (t.dxt, t.width << n, t.height << n)).filter(|w| w.chain.ends_with(t.chain));
-    let Some(whole) = same else {
+    let stored = as_packed(&whole, &t, n, cut);
+    let Some(whole) = stored.as_deref().and_then(GpuTexture::parse) else {
         other.fetch_add(1, Ordering::Relaxed);
         return None;
     };
@@ -88,6 +109,7 @@ pub fn cook(vfs: &Vfs, cooked: &Path) -> std::io::Result<Stats> {
         return Err(std::io::Error::other("the textures are not packed yet"));
     };
     let order = texpak::place_order(cooked);
+    let cutouts = nvv_cooked::texpak::cutouts(cooked);
     // In the order they are to lie: the world's as its cells need them, then people's by name,
     // an outfit's beside each other.
     let mut paths: Vec<(u32, u64, String)> = vfs
@@ -117,7 +139,7 @@ pub fn cook(vfs: &Vfs, cooked: &Path) -> std::io::Result<Stats> {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some((_, key, path)) = group.get(i) else { break };
                         let plain = pack.find(*key).and_then(|e| pack.read_once(&[e])?.pop()).and_then(nvv_cooked::unpack_shared);
-                        *made[i].lock().unwrap_or_else(|p| p.into_inner()) = plain.and_then(|p| levels(&mut vfs, &p, path, *key, &other));
+                        *made[i].lock().unwrap_or_else(|p| p.into_inner()) = plain.and_then(|p| levels(&mut vfs, &p, path, *key, cutouts.contains(key), &other));
                     }
                 });
             }
@@ -147,6 +169,33 @@ pub fn cook(vfs: &Vfs, cooked: &Path) -> std::io::Result<Stats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fence's small levels are raised in the pack; its larger ones were lost with that (2026-12-26).
+    #[test]
+    fn a_cut_out_keeps_its_larger_levels() {
+        // 128, 64, 32... of DXT3; a wire that is solid in the first level and fades after it.
+        let mut dds = vec![0u8; 128];
+        dds[..4].copy_from_slice(b"DDS ");
+        for (i, v) in [(4usize, 124u32), (8, 0xa1007), (12, 128), (16, 128), (20, 128 * 128), (28, 8), (76, 32), (80, 4), (108, 0x401008)] {
+            dds[i..i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        dds[84..88].copy_from_slice(b"DXT3");
+        for l in 0..8u32 {
+            let a = [15u8, 9, 5, 4, 3, 2, 2, 2][l as usize];
+            for k in 0..(128u32 >> l).div_ceil(4).pow(2) {
+                dds.extend([a, 0, a, 0, a, 0, a, 0]);
+                dds.extend([k as u8, 1, 2, 3, 4, 5, 6, 7]);
+            }
+        }
+        let small = nvv_cooked::wanted::shrink(&dds, 64).unwrap();
+        let packed = |from: &[u8]| nvv_cooked::unpack(&gputex::prepare(from)).unwrap().into_owned();
+        let first = nvv_cooked::wanted::shrink(&nvv_cooked::thin::keep(&dds).expect("it fades"), 64).unwrap();
+        let after = nvv_cooked::thin::keep(&small).expect("it fades here too");
+        let is = |pack: &[u8], cut| as_packed(&dds, &GpuTexture::parse(&packed(pack)).unwrap(), 1, cut).is_some();
+        assert!(is(&first, true) && is(&after, true) && is(&small, true));
+        assert_ne!(packed(&after), packed(&small));
+        assert!(!is(&after, false), "not what the pack has");
+    }
 
     #[test]
     fn what_is_worth_keeping() {
