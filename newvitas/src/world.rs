@@ -9564,6 +9564,16 @@ impl World {
                 Ok(l) => {
                     crate::info!("Barter: {}: {l}", s.name);
                     self.sound.player("menu_ok", 1, 0.7);
+                    // What lay on things bought from a shelf falls.
+                    let sold: Vec<usize> = self.loose_near.iter().copied().filter(|&k| s.also.lying.iter().any(|r| r.0 == self.loose.objs[k].form_id) && !self.game.ref_enabled(self.loose.objs[k].form_id)).collect();
+                    for &k in &sold {
+                        for j in self.loose.touching(&self.loose_near, k) {
+                            if !sold.contains(&j) {
+                                self.loose_wake(j);
+                            }
+                        }
+                    }
+                    self.loose_check = 0.0;
                     self.took_off(&s.offers.iter().filter(|o| o.from_player).map(|o| o.id).collect::<Vec<_>>());
                     s.offers.clear();
                     s.msg.clear();
@@ -9949,7 +9959,7 @@ impl World {
                         self.renderer.textures.load_dds(gl, &name, &bytes?, 0)
                     }
                 }?;
-                Some(self.renderer.textures.get(id))
+                Some(id)
             });
             let texture = if reading {
                 actors.borrow().objects.iter().find(|o| o.place == place && o.world == m && o.model == model).and_then(|o| o.texture)

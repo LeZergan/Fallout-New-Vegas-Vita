@@ -145,10 +145,14 @@ fn schedule(steps: &mut [Step], out: &Path, done_dir: &Path, only: Option<&str>,
     }
     // Packed actor files take precedence over loose files. Invalidate the
     // old pack before the weapons worker starts, even on an interrupted cook.
-    let repack = steps.iter().zip(&state).any(|(s, st)| *st == State::Waiting && full_weapons(s));
+    // (Of the other steps, what one leaves behind is packed and its lists are joined by the packing too.)
+    // Not after the weapons' small repair, which leaves one list.
+    let own = |s: &Step| ["texpak", "finer", "pictures", "weapons"].contains(&s.name.as_str());
+    let repack = steps.iter().zip(&state).any(|(s, st)| *st == State::Waiting && (full_weapons(s) || only.is_none() && !own(s)));
     let mut deferred_pack = false;
     for (k, s) in steps.iter().enumerate() {
-        let stale_pack = repack && s.name == "texpak";
+        // The larger textures go with the packed ones.
+        let stale_pack = repack && (s.name == "texpak" || s.name == "finer" && only.is_none());
         if stale_pack {
             if only.is_none() {
                 state[k] = State::Waiting;
@@ -376,6 +380,8 @@ fn main() {
             }
             if !mods_only {
                 k.choose(&out, &plugins).unwrap_or_else(|e| fail(&e));
+                // A cook of an older cooker, or one stopped while it was packed.
+                kitchen::together(&out).unwrap_or_else(|e| fail(&e));
             }
         }
         _ if mods_only => fail(&format!("--mods-only: the game is not cooked in {} yet. Cook it once without it.", out.display())),

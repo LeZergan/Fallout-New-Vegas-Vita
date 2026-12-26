@@ -421,7 +421,8 @@ pub struct SwapObject {
     pub world: Mat4,
     /// One-bone model in `actors/models`.
     pub model: String,
-    pub texture: Option<glow::Texture>,
+    /// Its number: what lies under it may change its size before it is drawn.
+    pub texture: Option<usize>,
     pub shown: bool,
 }
 
@@ -2519,7 +2520,7 @@ impl ActorSet {
                 drew_any = true;
             }
             let light = &crate::lamps::lit(room_light, &lamps, o.world.transform_point3(m.center));
-            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture, level_of(&m, &o.world)) };
+            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture.map(|t| r.textures.get(t)), level_of(&m, &o.world)) };
         }
         mark(5, &mut t);
         // The loose objects: within their distance (a small one nearer) and the view.
@@ -2558,7 +2559,7 @@ impl ActorSet {
             let light = &light;
             let look = SkinLook { foliage: self.loose_foliage.get(index).copied().unwrap_or(false), glow, ..Default::default() };
             self.stats.triangles += unsafe {
-                draw_model_skin(r, &self.programs, &m, &ONE_BONE, &loose_vp, &o.world, camera, light, o.texture, &look, None, [None; 2], None, level_of(&m, &o.world))
+                draw_model_skin(r, &self.programs, &m, &ONE_BONE, &loose_vp, &o.world, camera, light, o.texture.map(|t| r.textures.get(t)), &look, None, [None; 2], None, level_of(&m, &o.world))
             };
         }
         self.loose = loose;

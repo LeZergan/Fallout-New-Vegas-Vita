@@ -555,8 +555,12 @@ pub fn write_clean(cooked: &Path, clean_loose: bool) -> io::Result<Made> {
         }
     }
     let wanted = crate::wanted::read(cooked);
+    // The pictures with clear parts that shape what shows: their smaller levels keep them.
+    let cutouts = crate::files::read_to_string(cooked.join(crate::lists::CUTOUTS)).unwrap_or_default();
+    let cutouts: std::collections::HashSet<u64> = cutouts.lines().filter_map(|l| u64::from_str_radix(l.split(' ').next()?, 16).ok()).collect();
     let stored = |key: u64, b: &[u8]| {
-        let small = wanted.get(&key).and_then(|&side| crate::wanted::shrink(b, side));
+        let kept = cutouts.contains(&key).then(|| crate::thin::keep(b)).flatten();
+        let small = wanted.get(&key).and_then(|&side| crate::wanted::shrink(kept.as_deref().unwrap_or(b), side)).or(kept);
         let of = small.as_deref().unwrap_or(b);
         match crate::gputex::prepare(of) {
             std::borrow::Cow::Owned(s) => Some(s),

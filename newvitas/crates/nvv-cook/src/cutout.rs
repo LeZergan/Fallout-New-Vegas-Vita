@@ -19,7 +19,7 @@ pub enum Look {
 }
 
 /// The alpha of level `level` of a texture, row by row, and its width and height.
-fn alpha_of(dds: &Dds, level: usize) -> Option<(Vec<u8>, usize, usize)> {
+pub fn alpha_of(dds: &Dds, level: usize) -> Option<(Vec<u8>, usize, usize)> {
     let (w, h) = ((dds.header.width as usize >> level).max(1), (dds.header.height as usize >> level).max(1));
     let data = *dds.levels.first()?.get(level)?;
     let mut out = vec![255u8; w * h];

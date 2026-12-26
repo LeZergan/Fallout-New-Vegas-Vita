@@ -145,6 +145,7 @@ pub const MODS_DIR: &str = "ux0:data/newvitas/mods";
 /// The saves played with each: `mod-saves/<name>/saves`, apart from the mods so that taking one off the card or
 /// copying a new version of it leaves them.
 pub const MOD_SAVES_DIR: &str = "ux0:data/newvitas/mod-saves";
+const OLD_PROFILES_DIR: &str = "ux0:data/newvitas/profiles";
 /// The original game's saves (`.fos`, with their `.nvse` co-saves) put here from the PC are
 /// offered by the main menu's IMPORT; they are only read.
 pub const IMPORT_DIR: &str = "ux0:data/newvitas/import";
@@ -244,10 +245,19 @@ pub fn play_data_dir() -> &'static str {
         Some(p) => {
             let dir = format!("{MOD_SAVES_DIR}/{p}");
             let _ = std::fs::create_dir_all(&dir);
+            old_saves(std::path::Path::new(OLD_PROFILES_DIR), p, std::path::Path::new(&dir));
             dir
         }
         None => DATA_DIR.to_string(),
     })
+}
+
+/// Before 2026-12-26 a mod and its saves lay together in `profiles/<name>`: the saves come along, once.
+fn old_saves(old: &std::path::Path, name: &str, dir: &std::path::Path) {
+    let (from, to) = (old.join(name).join("saves"), dir.join("saves"));
+    if !to.exists() {
+        let _ = std::fs::rename(from, to);
+    }
 }
 
 /// A mod profile on the card.
@@ -331,6 +341,22 @@ pub const MEM_REPORT_EVERY_FRAMES: u32 = 300; // 10 s
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn saves_of_the_old_layout_come_along_once() {
+        let d = std::env::temp_dir().join(format!("nvv-old-saves-{}", std::process::id()));
+        let (old, new) = (d.join("profiles"), d.join("mod-saves/Guns"));
+        std::fs::create_dir_all(old.join("Guns/saves")).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("Guns/saves/1"), "a").unwrap();
+        old_saves(&old, "Guns", &new);
+        assert!(new.join("saves/1").is_file() && !old.join("Guns/saves").exists());
+        std::fs::create_dir_all(old.join("Guns/saves")).unwrap();
+        std::fs::write(old.join("Guns/saves/2"), "b").unwrap();
+        old_saves(&old, "Guns", &new);
+        assert!(!new.join("saves/2").exists() && old.join("Guns/saves/2").is_file(), "never over newer ones");
+        std::fs::remove_dir_all(d).unwrap();
+    }
 
     #[test]
     fn a_crowded_frame_uploads_less_and_a_light_one_more() {

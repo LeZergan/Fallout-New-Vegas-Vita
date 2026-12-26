@@ -109,10 +109,10 @@ impl Sharper {
         if let Some(rest) = self.failed.take() {
             (self.look, self.at) = (now.seconds + rest, self.near.len());
         }
-        if self.reading || now.seconds < self.look && self.at >= self.near.len() {
+        let wanted = nvv_cooked::fine::wanted();
+        if self.reading || now.seconds < self.look && self.at >= self.near.len() && wanted == self.asked {
             return;
         }
-        let wanted = nvv_cooked::fine::wanted();
         if wanted != self.asked {
             // Another quality: all of them are looked at anew, those with larger levels from the plain one on.
             (self.asked, self.look) = (wanted, now.seconds);
@@ -187,6 +187,9 @@ impl Sharper {
         let Some(bytes) = read.bytes.as_deref().filter(|_| r.textures.name(read.id) == Some(read.name.as_str())) else {
             // Gone meanwhile, or not to be read. (One that was to go back stays the large one it is.)
             self.failed = read.back.then_some(REST);
+            if read.back && r.textures.name(read.id) == Some(read.name.as_str()) {
+                self.old.push(read.id);
+            }
             if !read.back && r.textures.name(read.id) == Some(read.name.as_str()) {
                 r.textures.set_size(read.id, Size::Only);
             }
@@ -213,7 +216,10 @@ impl Sharper {
                 self.given_back += 1;
                 self.taken = self.taken.saturating_sub(had);
             }
-            (false, true) => self.failed = Some(REST),
+            (false, true) => {
+                self.failed = Some(REST);
+                self.old.push(read.id);
+            }
             // No room for it after all: it stays as it is, and is asked for again when memory may be free.
             (false, false) => self.failed = Some(LONG_REST),
         }

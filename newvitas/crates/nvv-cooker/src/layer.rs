@@ -194,10 +194,10 @@ pub fn write(work: &Path, to: &Path, keep: &[String], base_id: &str, texts: &[(&
     for f in keep {
         let (from, at) = (work.join(f), to.join(f));
         let len = std::fs::metadata(&from)?.len();
-        size += len;
         // (The larger textures come and go with the player's choice: the layer is the same one.)
         let named = !f.starts_with("textures/fine.");
         if named {
+            size += len;
             id = hash(&len.to_le_bytes(), hash(f.as_bytes(), id));
         }
         if named && (f.ends_with(".idx") || f.ends_with(".txt")) {

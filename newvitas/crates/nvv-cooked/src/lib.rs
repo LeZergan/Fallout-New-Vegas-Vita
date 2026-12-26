@@ -622,6 +622,7 @@ pub mod sky;
 pub mod emittance;
 pub mod table;
 pub mod texpak;
+pub mod thin;
 pub mod voice_times;
 pub mod lips;
 pub mod face;

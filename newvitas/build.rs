@@ -41,7 +41,7 @@ fn main() {
     let gameos = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("gameos-sdk").join("lib");
     println!("cargo:rerun-if-changed={}", gameos.display());
     println!("cargo:rustc-link-search=native={}", gameos.display());
-    // A page of room after the code segment for vita-elf-create (see vita-gap.ld).
+    // Room after the code segment for vita-elf-create (see vita-gap.ld).
     let gap = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("vita-gap.ld");
     println!("cargo:rerun-if-changed={}", gap.display());
     println!("cargo:rustc-link-arg=-Wl,-T,{}", gap.display());
