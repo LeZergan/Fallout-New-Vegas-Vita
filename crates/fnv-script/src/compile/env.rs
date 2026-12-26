@@ -114,7 +114,7 @@ impl<'a> LoadOrderIndex<'a> {
         }
         let mut scripts: HashMap<u32, Vec<(usize, Vec<VarDecl>)>> = HashMap::new();
         for u in units {
-            if let (UnitOwner::Script { form }, Some(pi)) = (&u.owner, lo.plugins.iter().position(|p| p.name == u.plugin)) {
+            if let (UnitOwner::Script { form }, Some(pi)) = (&u.owner, lo.plugins.iter().position(|p| *p.name == *u.plugin)) {
                 scripts.entry(*form).or_default().push((pi, u.variables.clone()));
             }
         }

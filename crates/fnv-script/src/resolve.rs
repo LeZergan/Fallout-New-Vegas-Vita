@@ -152,7 +152,7 @@ impl ScriptIndex {
 
     /// The viewer for a unit: the plugin it was read from.
     pub fn viewer_of(&self, unit: &ScriptUnit) -> Viewer {
-        self.plugin_names.iter().position(|n| *n == unit.plugin).map(Viewer::Plugin).unwrap_or(Viewer::LoadOrder)
+        self.plugin_names.iter().position(|n| **n == *unit.plugin).map(Viewer::Plugin).unwrap_or(Viewer::LoadOrder)
     }
 
     fn def(&self, form: u32, viewer: Viewer) -> Option<&Def> {

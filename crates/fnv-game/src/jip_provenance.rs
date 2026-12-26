@@ -87,7 +87,7 @@ pub(crate) struct Diagnostic {
 
 impl Registrar {
     pub fn capture(unit: &Compiled, ctx: RunCtx, plugin: Option<String>, compiled: Option<u32>, origin: Option<&CompiledOrigin>) -> Self {
-        let label = unit.unit.plugin.as_str();
+        let label = &*unit.unit.plugin;
         let (kind, source, source_status) = if compiled.is_some() {
             match origin {
                 Some(CompiledOrigin::File(file)) => ("compiled_file", Some(file.clone()), "file"),

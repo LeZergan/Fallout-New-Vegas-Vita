@@ -43,21 +43,64 @@ pub struct Reader<'a> {
     src: Option<Box<dyn std::io::Read + 'a>>,
     window: Vec<u8>,
     pub pos: usize,
-    /// Bytes read so far (a stream's position).
-    pub read: u64,
+    /// Bytes of a stream before the window.
+    before: u64,
+    /// The last few texts given out by [`Reader::shared`].
+    texts: Vec<Arc<str>>,
 }
+
+/// How many texts [`Reader::shared`] looks through.
+const TEXTS: usize = 8;
 
 /// How much a stream is read at a time.
 const CHUNK: usize = 64 * 1024;
 
 impl<'a> Reader<'a> {
     pub fn new(buf: &'a [u8]) -> Reader<'a> {
-        Reader { slice: buf, src: None, window: Vec::new(), pos: 0, read: 0 }
+        Reader { slice: buf, src: None, window: Vec::new(), pos: 0, before: 0, texts: Vec::new() }
     }
 
     /// A reader over a stream (wrap a file in nothing: it is read in pieces here).
     pub fn stream(src: impl std::io::Read + 'a) -> Reader<'a> {
-        Reader { slice: &[], src: Some(Box::new(src)), window: Vec::with_capacity(CHUNK), pos: 0, read: 0 }
+        Reader { slice: &[], src: Some(Box::new(src)), window: Vec::with_capacity(CHUNK), pos: 0, before: 0, texts: Vec::new() }
+    }
+
+    /// Bytes read so far (a stream's position).
+    pub fn read(&self) -> u64 {
+        self.before + self.pos as u64
+    }
+
+    /// What is at hand without asking the stream.
+    #[inline]
+    fn at_hand(&self) -> &[u8] {
+        let all = if self.src.is_some() { &self.window[..] } else { self.slice };
+        all.get(self.pos..).unwrap_or_default()
+    }
+
+    /// A text many values have (a file's name), kept once: one of the last few read is given
+    /// again without a block of its own.
+    pub fn shared(&mut self) -> Result<Arc<str>, Error> {
+        let n = get_len(self)?;
+        let mut texts = std::mem::take(&mut self.texts);
+        let text = self.take(n).and_then(|b| {
+            if let Some(k) = texts.iter().position(|t| t.as_bytes() == b) {
+                return Ok(texts[k].clone());
+            }
+            let t: Arc<str> = Arc::from(std::str::from_utf8(b).map_err(|_| Error::new("bad UTF-8"))?);
+            if texts.len() == TEXTS {
+                texts.remove(0);
+            }
+            texts.push(t.clone());
+            Ok(t)
+        });
+        self.texts = texts;
+        text
+    }
+
+    /// Passes over a text or bytes with their length.
+    pub fn skip(&mut self) -> Result<(), Error> {
+        let n = get_len(self)?;
+        self.take(n).map(|_| ())
     }
 
     pub fn take(&mut self, n: usize) -> Result<&[u8], Error> {
@@ -65,11 +108,11 @@ impl<'a> Reader<'a> {
             let end = self.pos.checked_add(n).filter(|&e| e <= self.slice.len()).ok_or_else(|| Error::new(format!("{n} bytes past the end at {}", self.pos)))?;
             let s = &self.slice[self.pos..end];
             self.pos = end;
-            self.read = end as u64;
             return Ok(s);
         };
         if self.window.len() - self.pos < n {
             self.window.drain(..self.pos);
+            self.before += self.pos as u64;
             self.pos = 0;
             while self.window.len() < n {
                 let have = self.window.len();
@@ -78,17 +121,21 @@ impl<'a> Reader<'a> {
                 let got = src.read(&mut self.window[have..]).map_err(|e| Error::new(e.to_string()))?;
                 self.window.truncate(have + got);
                 if got == 0 {
-                    return Err(Error::new(format!("{n} bytes past the end at {}", self.read)));
+                    return Err(Error::new(format!("{n} bytes past the end at {}", self.before)));
                 }
             }
         }
         let s = &self.window[self.pos..self.pos + n];
         self.pos += n;
-        self.read += n as u64;
         Ok(s)
     }
 
+    #[inline]
     fn byte(&mut self) -> Result<u8, Error> {
+        if let Some(&b) = self.at_hand().first() {
+            self.pos += 1;
+            return Ok(b);
+        }
         Ok(self.take(1)?[0])
     }
 
@@ -106,7 +153,7 @@ pub fn from_reader<T: Snap>(src: impl std::io::Read) -> Result<T, Error> {
     let mut r = Reader::stream(src);
     let v = T::get(&mut r)?;
     if !r.at_end() {
-        return Err(Error::new(format!("bytes left over after {}", r.read)));
+        return Err(Error::new(format!("bytes left over after {}", r.read())));
     }
     Ok(v)
 }
@@ -114,6 +161,15 @@ pub fn from_reader<T: Snap>(src: impl std::io::Read) -> Result<T, Error> {
 pub trait Snap: Sized {
     fn put(&self, w: &mut Vec<u8>);
     fn get(r: &mut Reader) -> Result<Self, Error>;
+
+    /// `n` of them one after another (bytes: in one copy).
+    fn get_many(r: &mut Reader, n: usize) -> Result<Vec<Self>, Error> {
+        let mut v = Vec::with_capacity(n.min(1 << 20));
+        for _ in 0..n {
+            v.push(Self::get(r)?);
+        }
+        Ok(v)
+    }
 }
 
 /// Writes `v` whole.
@@ -146,6 +202,25 @@ pub fn put_u64(w: &mut Vec<u8>, mut v: u64) {
 }
 
 pub fn get_u64(r: &mut Reader) -> Result<u64, Error> {
+    // Nearly every number is at hand whole: up to 28 bits of it are put together without
+    // 64-bit steps (the Vita's processor is a 32-bit one).
+    if let Some(&[a, b, c, d]) = r.at_hand().first_chunk::<4>() {
+        let mut v = (a & 0x7f) as u32;
+        let mut n = 1;
+        let mut last = a;
+        for (k, x) in [b, c, d].into_iter().enumerate() {
+            if last & 0x80 == 0 {
+                break;
+            }
+            v |= ((x & 0x7f) as u32) << (7 * (k + 1));
+            n += 1;
+            last = x;
+        }
+        if last & 0x80 == 0 {
+            r.pos += n;
+            return Ok(v as u64);
+        }
+    }
     let mut v = 0u64;
     let mut shift = 0;
     loop {
@@ -206,6 +281,9 @@ impl Snap for u8 {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         r.byte()
+    }
+    fn get_many(r: &mut Reader, n: usize) -> Result<Vec<u8>, Error> {
+        Ok(r.take(n)?.to_vec())
     }
 }
 
@@ -440,11 +518,7 @@ impl<T: Snap> Snap for Vec<T> {
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         let n = get_len(r)?;
-        let mut v = Vec::with_capacity(n.min(1 << 20));
-        for _ in 0..n {
-            v.push(T::get(r)?);
-        }
-        Ok(v)
+        T::get_many(r, n)
     }
 }
 
@@ -467,11 +541,13 @@ impl<T: Snap, const N: usize> Snap for [T; N] {
         }
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
-        let mut v = Vec::with_capacity(N);
-        for _ in 0..N {
-            v.push(T::get(r)?);
+        // Without a block on the way: a placed reference holds three such.
+        let mut failed = None;
+        let v: [Option<T>; N] = std::array::from_fn(|_| if failed.is_some() { None } else { T::get(r).map_err(|e| failed = Some(e)).ok() });
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(v.map(|x| x.expect("read above"))),
         }
-        v.try_into().map_err(|_| Error::new("array length"))
     }
 }
 
@@ -737,5 +813,41 @@ mod tests {
         assert_eq!(to_vec(&5u32).len(), 1);
         assert_eq!(to_vec(&-3i32).len(), 1);
         assert!(from_slice::<u8>(&[]).is_err());
+    }
+
+    /// Every length of number, at every distance from a piece's end, and cut short.
+    #[test]
+    fn numbers_read_the_same_however_the_stream_is_cut() {
+        struct Cut<'a>(&'a [u8], usize);
+        impl std::io::Read for Cut<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = out.len().min(self.1).min(self.0.len());
+                out[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let v: Vec<u64> = (0..64).flat_map(|k| [1u64 << k, (1u64 << k) - 1, !0 >> k, 0x5555_5555_5555_5555 >> k]).collect();
+        let b = to_vec(&v);
+        assert_eq!(from_slice::<Vec<u64>>(&b).unwrap(), v);
+        for cut in 1..24 {
+            assert_eq!(from_reader::<Vec<u64>>(Cut(&b, cut)).unwrap(), v);
+        }
+        for end in 0..b.len() {
+            assert!(from_slice::<Vec<u64>>(&b[..end]).is_err() && from_reader::<Vec<u64>>(Cut(&b[..end], 5)).is_err(), "{end}");
+        }
+        assert!(from_slice::<u64>(&[0x80; 12]).is_err());
+        assert!(from_slice::<u32>(&to_vec(&(1u64 << 32))).is_err());
+        assert!(from_slice::<[u16; 3]>(&to_vec(&vec![1u16; 2])[1..]).is_err());
+    }
+
+    #[test]
+    fn a_shared_text_is_kept_once() {
+        let names: Vec<String> = (0..40).map(|k| format!("plugin {}", k % 3)).collect();
+        let b: Vec<u8> = names.iter().flat_map(to_vec).collect();
+        let mut r = Reader::new(&b);
+        let read: Vec<Arc<str>> = names.iter().map(|_| r.shared().unwrap()).collect();
+        assert!(r.at_end() && read.iter().zip(&names).all(|(a, b)| **a == **b));
+        assert!(Arc::ptr_eq(&read[0], &read[39]));
     }
 }

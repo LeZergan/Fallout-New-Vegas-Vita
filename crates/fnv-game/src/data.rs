@@ -24,8 +24,22 @@ pub struct Compiled {
     pub program: Program,
     /// Undecodable pieces (none in the shipped masters).
     pub raw: usize,
-    /// [`ScriptUnit::key`], built once in [`Compiled::new`] (#1389).
-    key: Arc<str>,
+    /// [`ScriptUnit::key`], built once (#1389).
+    key: Key,
+}
+
+/// A unit's key. A snapshot holds it, but it is not read back: most units never run in a
+/// session, and one that does builds its key the first time it is asked for.
+#[derive(Debug, Clone, Default)]
+struct Key(OnceLock<Arc<str>>);
+
+impl fnv_snap::Snap for Key {
+    fn put(&self, w: &mut Vec<u8>) {
+        self.0.get().map_or("", |k| k).to_string().put(w)
+    }
+    fn get(r: &mut fnv_snap::Reader) -> Result<Self, fnv_snap::Error> {
+        r.skip().map(|()| Key::default())
+    }
 }
 
 impl Compiled {
@@ -39,18 +53,18 @@ impl Compiled {
     /// for #1389]. Such a change would have to build a new `Compiled`.
     pub fn new(unit: ScriptUnit, program: Program, raw: usize) -> Self {
         let key: Arc<str> = Arc::from(unit.key());
-        Compiled { unit, program, raw, key }
+        Compiled { unit, program, raw, key: Key(key.into()) }
     }
 
     /// `<plugin>|<owner label>` ([`ScriptUnit::key`]).
     pub fn key(&self) -> String {
-        self.key.to_string()
+        self.shared_key().to_string()
     }
 
     /// The same key, shared: a clone copies no text. Every function call the unit's
     /// script makes carries it in its `functions::Ctx` (#1389).
     pub fn shared_key(&self) -> &Arc<str> {
-        &self.key
+        self.key.0.get_or_init(|| Arc::from(self.unit.key()))
     }
 
     pub fn has_block(&self, event: u16) -> bool {

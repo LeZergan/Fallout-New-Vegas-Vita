@@ -6847,7 +6847,7 @@ impl<'a> Game<'a> {
             return None;
         }
         self.start_depth += 1;
-        let plugin = self.data.script(script).map(|c| c.unit.plugin.clone()).unwrap_or_default();
+        let plugin = self.data.script(script).map(|c| c.unit.plugin.to_string()).unwrap_or_default();
         let label: std::sync::Arc<str> = std::sync::Arc::from(format!("{} ({script}) in {}", self.data.name(script), if plugin.is_empty() { "no plugin" } else { &plugin }));
         let now = std::time::Instant::now();
         if let Some(p) = &self.start_progress {
@@ -10374,7 +10374,7 @@ impl Exec<'_, '_> {
     /// for the console and a query.
     fn unit_plugin(&self) -> Option<String> {
         let p = &self.unit.unit.plugin;
-        (!matches!(p.as_str(), "query" | "console")).then(|| p.to_ascii_lowercase())
+        (!matches!(&**p, "query" | "console")).then(|| p.to_ascii_lowercase())
     }
 }
 
@@ -10784,7 +10784,7 @@ impl Host for Exec<'_, '_> {
     fn debug_mode(&mut self, set: Option<bool>, plugin: Option<u32>) -> bool {
         let name = match plugin {
             Some(i) => self.game.data.load_order.get(i as usize).cloned().unwrap_or_default(),
-            None => self.unit.unit.plugin.clone(),
+            None => self.unit.unit.plugin.to_string(),
         }
         .to_ascii_lowercase();
         match set {
@@ -10901,7 +10901,7 @@ impl Host for Exec<'_, '_> {
     }
 
     fn event_call(&mut self, c: fnv_script::vm::EventCall) -> Result<fnv_script::vm::XVal, String> {
-        let sender = self.unit.unit.plugin.clone();
+        let sender = self.unit.unit.plugin.to_string();
         let registrar = if matches!(
             &c,
             fnv_script::vm::EventCall::JipSet { add: true, .. }

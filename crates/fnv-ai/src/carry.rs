@@ -814,6 +814,12 @@ pub struct Ai {
     queued: Vec<FormId>,
     /// [`Ai::take_costs`].
     costs: BTreeMap<FormId, StepCost>,
+    /// How many sandboxing actors may choose what to do next in one update of a running game;
+    /// one whose turn it is not does so in the next, standing meanwhile. No limit unless the
+    /// engine sets one (one on the Vita: a choice looks over the cell's objects and plans a
+    /// way, and several fell in one step).
+    pub choices_a_step: usize,
+    choices_left: usize,
     /// The world's epoch, presence serial, and the graph's obstacle stamp after the
     /// obstacles were last brought into the graph ([`Ai::obstacles_in_line`]).
     applied_obstacles: Option<(u64, u64, u64)>,
@@ -880,6 +886,13 @@ struct Stall {
 /// How many queued actors take their first step in one update ([`Ai::queue_first_steps`]).
 /// One on the Vita: two first ways planned in one step held a frame 50 to 80 ms.
 const QUEUE_TURNS: usize = 1;
+
+/// Takes one of the turns `left` in this update ([`Ai::choices_a_step`]); false when none is.
+fn take_turn(left: &mut usize) -> bool {
+    let some = *left > 0;
+    *left -= usize::from(some);
+    some
+}
 
 /// Reverse index of navmesh doors and obstacles (plus their enable-parent ancestor chains)
 /// keyed by the graph/world topology snapshot [design].
@@ -1027,7 +1040,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), queued: Vec::new(), costs: BTreeMap::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), queued: Vec::new(), costs: BTreeMap::new(), choices_a_step: usize::MAX, choices_left: usize::MAX, applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1924,6 +1937,12 @@ impl Ai {
             });
             actors.retain(|a| !self.queued.contains(a));
         }
+        self.choices_left = self.choices_a_step;
+        // Who took the longest, for the log when the whole step was slow (`probe::slow`:
+        // diagnostics only).
+        let searches = fnv_nav::path::probe::searches().0;
+        let (mut last, mut longest) = (0.0, (0.0, FormId(0)));
+        let n = actors.len();
         for actor in actors {
             if !fnv_nav::path::probe::is_on() {
                 self.step_actor(game, nav, actor, dt, open, quiet);
@@ -1938,6 +1957,17 @@ impl Ai {
             c.most_us = c.most_us.max(us);
             c.searches += (after.0 - before.0) as u32;
             c.failed += ((after.0 - before.0) - (after.1 - before.1)) as u32;
+            let ms = f64::from(us) / 1e3;
+            last += ms;
+            if ms > longest.0 {
+                longest = (ms, actor);
+            }
+        }
+        if !quiet {
+            fnv_nav::path::probe::slow(last, || {
+                let what = self.agents.get(&longest.1).map(|a| format!("{:?}, package {:?}, sandbox {:?}", a.activity, a.package, a.sandbox.as_ref().map(|s| s.phase()))).unwrap_or_default();
+                format!("the step of {n} people: {last:.1} ms, {} searches; the longest {} {:.1} ms ({what})", fnv_nav::path::probe::searches().0 - searches, longest.1, longest.0)
+            });
         }
     }
 
@@ -2183,7 +2213,10 @@ impl Ai {
                     self.agents.get_mut(&actor).expect("listed").wait_until = None;
                     self.patrol_on(game, nav, actor);
                 } else if self.agents[&actor].sandbox.is_some() && self.awake(game, actor) && !game.woken(actor) {
-                    self.sandbox_step(game, nav, actor);
+                    let due = self.agents[&actor].sandbox.as_ref().is_some_and(|s| s.pending.is_none() && s.due(game));
+                    if due && take_turn(&mut self.choices_left) {
+                        self.sandbox_step(game, nav, actor);
+                    }
                 }
             }
             _ => {}
@@ -4086,6 +4119,13 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn no_more_choose_in_one_update_than_its_turns() {
+        let mut left = 1;
+        assert_eq!([take_turn(&mut left), take_turn(&mut left), take_turn(&mut left)], [true, false, false]);
+        assert_eq!(left, 0);
+    }
 
     /// Of the doors that open in place, the open ones: what the walk over every changed
     /// reference gave a path, whichever of the two lists is the shorter.

@@ -42,11 +42,16 @@ pub mod probe {
 
     static SLOW: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-    /// Keeps what a search of some milliseconds was for, for a log without tracing.
-    pub(crate) fn slow(ms: f64, what: impl FnOnce() -> String) {
+    /// Keeps what a search (or an actor's whole step) of some milliseconds was for, for a log
+    /// without tracing.
+    pub fn slow(ms: f64, what: impl FnOnce() -> String) {
         if ON.load(Relaxed) && ms >= 6.0 {
             if let Ok(mut s) = SLOW.try_lock() {
-                *s = Some(what());
+                // A slow search and the slow step it was made in: both.
+                *s = Some(match s.take() {
+                    Some(was) if was.len() < 600 => format!("{was}; {}", what()),
+                    _ => what(),
+                });
             }
         }
     }

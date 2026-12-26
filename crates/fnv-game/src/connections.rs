@@ -130,7 +130,7 @@ pub fn check(data: &GameData, only: &BTreeSet<String>) -> Result<Vec<PluginUse>,
         if total_units > MAX_UNITS {
             return Err("connections unit limit exceeded; no partial report".into());
         }
-        let (p, sites) = per.entry(plugin.clone()).or_insert_with(|| (PluginUse { plugin: plugin.clone(), ..PluginUse::default() }, BTreeMap::new()));
+        let (p, sites) = per.entry(plugin.to_string()).or_insert_with(|| (PluginUse { plugin: plugin.to_string(), ..PluginUse::default() }, BTreeMap::new()));
         p.units += 1;
         if kept.contains(c.key().as_str()) {
             p.units_kept_bytes += 1;

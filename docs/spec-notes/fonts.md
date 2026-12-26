@@ -80,7 +80,9 @@ Russian install showed is in "Seen in a Russian install" below.
   letters there; 1251 is chosen when such plugins hold more of those bytes than the
   others [design; hypothesis: one Russian install looked at]. The simplified Chinese
   check below takes precedence when its plugins hold most of the sampled non-ASCII
-  text [design]. Windows-1250 is still set by hand. The start's log says when the
+  text [design]. Polish and Czech (Windows-1250) are told by letters that 1252 has signs
+  for (ą ł š ž ż after another letter) [design; tested on written samples, no Polish or
+  Czech install looked at]; Hungarian and Romanian are still set by hand. The start's log says when the
   plugins chose it. The game's language plugins (`<master>_lang.esp`) are turned on in
   NVForever's plugin list when it first lists them (`fnv_install::plugins`).
   NVForever's own words (`lang/`) follow: a run whose code page is Windows-1251 starts

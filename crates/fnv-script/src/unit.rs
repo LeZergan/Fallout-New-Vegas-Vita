@@ -142,11 +142,51 @@ pub struct Header {
     pub flags: u32,
 }
 
+/// The name of a plugin file, one text for all that were read from it: in a snapshot of the
+/// game some 65,000 units name two files.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PluginName(std::sync::Arc<str>);
+
+impl std::ops::Deref for PluginName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<T: Into<std::sync::Arc<str>>> From<T> for PluginName {
+    fn from(name: T) -> PluginName {
+        PluginName(name.into())
+    }
+}
+
+impl std::fmt::Display for PluginName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(&self.0)
+    }
+}
+
+impl Serialize for PluginName {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+/// Written as any text is.
+impl fnv_snap::Snap for PluginName {
+    fn put(&self, w: &mut Vec<u8>) {
+        self.0.put(w)
+    }
+    fn get(r: &mut fnv_snap::Reader) -> Result<Self, fnv_snap::Error> {
+        r.shared().map(PluginName)
+    }
+}
+
 /// One compiled script with everything it needs to be decoded and run.
 #[derive(fnv_snap::Snap, Debug, Clone, PartialEq, Serialize)]
 pub struct ScriptUnit {
     /// Plugin file the unit was read from.
-    pub plugin: String,
+    pub plugin: PluginName,
     pub owner: UnitOwner,
     pub kind: ScriptKind,
     pub header: Header,
@@ -301,7 +341,7 @@ pub fn read_record(
         };
         st.ordinal += 1;
         let mut u = ScriptUnit {
-            plugin: plugin.to_string(),
+            plugin: plugin.into(),
             owner,
             kind: ScriptKind::Object,
             header: Header::default(),
