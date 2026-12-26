@@ -175,7 +175,8 @@ impl Kitchen {
 
     /// Whether the cook in `out` says which steps it is made of (a copy without its work folder does not).
     pub fn marked(&self, out: &Path) -> bool {
-        std::fs::read_dir(out.join(layer::WORK).join("done")).is_ok_and(|mut d| d.next().is_some())
+        // (`finer` alone may have been made later, over a copy: [`Kitchen::choose`].)
+        out.join(layer::WORK).join("done").join("world").is_file()
     }
 
     /// Whether the larger textures in the finished cook `out` are as the player's choice wants them.

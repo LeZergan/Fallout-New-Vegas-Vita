@@ -144,6 +144,12 @@ impl<T: Copy> SlotTable<T> {
         far.or_else(|| near.iter().rev().copied().find(|&i| near_too && sharp(i)))
     }
 
+    /// See [`TextureCache::look_again`].
+    fn look_again(&mut self) -> Vec<usize> {
+        self.slots.iter_mut().filter(|s| s.size == Size::Only).for_each(|s| s.size = Size::Plain);
+        (0..self.slots.len()).filter(|&i| self.slots[i].tex.is_some() && matches!(self.slots[i].size, Size::Sharp(_))).collect()
+    }
+
     fn sharp(&self) -> (usize, usize) {
         self.slots.iter().filter(|s| s.tex.is_some()).fold((0, 0), |(n, b), s| match s.size {
             Size::Sharp(plain) => (n + 1, b + s.bytes.saturating_sub(plain)),
@@ -571,6 +577,16 @@ impl TextureCache {
         self.table.slots.get(id).map_or(0, |s| s.bytes)
     }
 
+    /// Whether texture `id` has larger levels now.
+    pub fn is_sharp(&self, id: usize) -> bool {
+        self.table.slots.get(id).is_some_and(|s| s.tex.is_some() && matches!(s.size, Size::Sharp(_)))
+    }
+
+    /// Other levels are wanted than before: those without larger ones are asked about again. The rest.
+    pub fn look_again(&mut self) -> Vec<usize> {
+        self.table.look_again()
+    }
+
     /// How many textures have larger levels now, and the bytes those take over the plain ones.
     pub fn sharp(&self) -> (usize, usize) {
         self.table.sharp()
@@ -826,6 +842,9 @@ mod tests {
         assert_eq!(t.sharp_far(&[ids[0], ids[3]], false), Some(ids[1]));
         assert_eq!(t.sharp_far(&ids, false), None);
         assert_eq!(t.sharp_far(&ids, true), Some(ids[2]));
+        // Another quality: those without larger levels are asked about again, the others named.
+        t.slots[ids[3]].size = Size::Only;
+        assert_eq!((t.look_again(), t.slots[ids[3]].size), (ids[..3].to_vec(), Size::Plain));
         // One that comes in anew under the number is a plain one.
         t.take(ids[1]);
         let again = t.insert("5.dds", 5, 100, false);

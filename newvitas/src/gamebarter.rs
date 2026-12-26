@@ -110,7 +110,8 @@ pub fn lot_of(e: &fnv_sim::inventory::Extra) -> Lot {
 fn lying_units(g: &fnv_game::Game<'static>, r: FormId) -> Option<(FormId, fnv_sim::inventory::Extra, i32)> {
     match g.world.peek(r) {
         Some(s) => (!s.deleted()).then(|| (s.base, s.extra, s.count.max(1))),
-        None => g.world.placed.get(r).map(|p| (p.base, Default::default(), p.count.unwrap_or(1).max(1))),
+        // As it will be once something changes it (World::get).
+        None => g.world.placed.get(r).map(|p| (p.base, fnv_sim::inventory::Extra { condition: p.health, owner: p.owner, ..Default::default() }, g.world.forms.placed_count(p.base, p.count).max(1))),
     }
 }
 
@@ -138,6 +139,18 @@ fn buy_lying(g: &mut fnv_game::Game<'static>, lying: &[FormId], o: &Offer, left:
         got += n;
     }
     got
+}
+
+/// How many of the units `o` names `from` can sell: what the merchant itself wears stays on it.
+fn spare(g: &mut fnv_game::Game<'static>, merchant: FormId, from: FormId, o: &Offer) -> i32 {
+    if from != merchant {
+        return o.count;
+    }
+    let forms = g.world.forms;
+    let Ok(inv) = g.world.inventory_mut(from) else { return 0 };
+    let on = inv.equipped();
+    let n = inv.groups().filter(|(id, e, _)| id.0 == o.id && lot_of(e) == o.lot && !is_worn(&on, forms, *id, e)).map(|(_, _, n)| n).sum();
+    n
 }
 
 /// Whether these units stay with their wearer: the piece worn or the weapon held, not
@@ -326,8 +339,9 @@ impl GameLayer {
             } else {
                 let mut k = 0;
                 for from in s.sources() {
-                    if k < o.count {
-                        k += crate::gamecrime::hand_over(g, from, me, FormId(o.id), o.count - k, pick(o.lot));
+                    let n = (o.count - k).min(spare(g, FormId(s.merchant), from, o));
+                    if n > 0 {
+                        k += crate::gamecrime::hand_over(g, from, me, FormId(o.id), n, pick(o.lot));
                     }
                 }
                 k + buy_lying(g, &s.also.lying, o, o.count - k)
@@ -357,6 +371,9 @@ impl GameLayer {
             if k > 0 {
                 let _ = g.world.add_item(me, CAPS, k);
             }
+            // The rest from the caps that lie about.
+            let caps = Offer { id: CAPS.0, lot: lot_of(&Default::default()), count: owed - k, from_player: false };
+            k += buy_lying(g, &s.also.lying, &caps, owed - k);
             k
         } else {
             0
@@ -413,10 +430,12 @@ fn a_merchant_sells_what_it_owns_around_it() {
         let Some(&r) = goods.lying.first().filter(|_| bought < 20) else { continue };
         let (id, extra, n) = lying_units(&g, r).unwrap();
         let had = g.world.inventory_mut(FormId::PLAYER_REF).unwrap().count(id);
+        let forms_say = g.world.get(r).map(|s| (s.count.max(1), s.extra.condition)).unwrap();
         let o = Offer { id: id.0, lot: lot_of(&extra), count: n, from_player: false };
         assert_eq!(buy_lying(&mut g, &[r], &o, n), n);
         assert_eq!(g.world.inventory_mut(FormId::PLAYER_REF).unwrap().count(id), had + n);
         assert_eq!(buy_lying(&mut g, &[r], &o, n), 0, "{r:?} is sold once");
+        assert_eq!((n, extra.condition), (forms_say.0, forms_say.1), "{r:?} is sold as it was placed");
         assert!(!goods_of(&g, m, c).lying.contains(&r));
         bought += 1;
     }

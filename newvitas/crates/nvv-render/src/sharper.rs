@@ -20,6 +20,8 @@ const ASKED: usize = 48;
 const LOOK: f32 = 1.0;
 /// Seconds before the next look when there was nothing to do.
 const REST: f32 = 3.0;
+/// And when one was read that there was no memory for after all.
+const LONG_REST: f32 = 15.0;
 /// What stays free of the GPU's memory.
 const MARGIN: usize = 12 << 20;
 
@@ -67,8 +69,11 @@ pub struct Sharper {
     /// The free memory last told, and what was taken of it since.
     told: usize,
     taken: usize,
-    /// One could not be given back just now: a rest before the next.
-    failed: bool,
+    /// One could not be put in place just now: so long a rest before the next.
+    failed: Option<f32>,
+    /// What was wanted when the textures here were looked at; those with other levels than wanted now.
+    asked: (u8, u8),
+    old: Vec<usize>,
     pub made: usize,
     pub given_back: usize,
 }
@@ -76,7 +81,7 @@ pub struct Sharper {
 impl Sharper {
     pub fn new(dir: &Path) -> Sharper {
         let (tx, rx) = std::sync::mpsc::channel();
-        Sharper { dir: dir.to_path_buf(), tx, rx, reading: false, read: None, pour: None, near: Vec::new(), at: 0, look: 0.0, told: 0, taken: 0, failed: false, made: 0, given_back: 0 }
+        Sharper { dir: dir.to_path_buf(), tx, rx, reading: false, read: None, pour: None, near: Vec::new(), at: 0, look: 0.0, told: 0, taken: 0, failed: None, asked: (0, 0), old: Vec::new(), made: 0, given_back: 0 }
     }
 
     /// Whether a texture is on its way.
@@ -101,13 +106,18 @@ impl Sharper {
             self.place(r);
             return;
         }
-        if std::mem::take(&mut self.failed) {
-            (self.look, self.at) = (now.seconds + REST, self.near.len());
+        if let Some(rest) = self.failed.take() {
+            (self.look, self.at) = (now.seconds + rest, self.near.len());
         }
         if self.reading || now.seconds < self.look && self.at >= self.near.len() {
             return;
         }
         let wanted = nvv_cooked::fine::wanted();
+        if wanted != self.asked {
+            // Another quality: all of them are looked at anew, those with larger levels from the plain one on.
+            (self.asked, self.look) = (wanted, now.seconds);
+            self.old = r.textures.look_again();
+        }
         if wanted == (0, 0) && r.textures.sharp().0 == 0 {
             return;
         }
@@ -141,6 +151,11 @@ impl Sharper {
                 return Some((id, true, 0));
             }
         }
+        while let Some(id) = self.old.pop() {
+            if t.is_sharp(id) {
+                return Some((id, true, 0));
+            }
+        }
         for _ in 0..ASKED {
             let id = *self.near.get(self.at)?;
             self.at += 1;
@@ -171,7 +186,7 @@ impl Sharper {
         let Some(read) = self.read.take() else { return };
         let Some(bytes) = read.bytes.as_deref().filter(|_| r.textures.name(read.id) == Some(read.name.as_str())) else {
             // Gone meanwhile, or not to be read. (One that was to go back stays the large one it is.)
-            self.failed = read.back;
+            self.failed = read.back.then_some(REST);
             if !read.back && r.textures.name(read.id) == Some(read.name.as_str()) {
                 r.textures.set_size(read.id, Size::Only);
             }
@@ -198,9 +213,9 @@ impl Sharper {
                 self.given_back += 1;
                 self.taken = self.taken.saturating_sub(had);
             }
-            (false, true) => self.failed = true,
-            // No room for it after all: not asked for again before it comes in anew.
-            (false, false) => r.textures.set_size(read.id, Size::Only),
+            (false, true) => self.failed = Some(REST),
+            // No room for it after all: it stays as it is, and is asked for again when memory may be free.
+            (false, false) => self.failed = Some(LONG_REST),
         }
     }
 }
