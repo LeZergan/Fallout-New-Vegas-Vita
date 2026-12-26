@@ -19,6 +19,38 @@ use std::hash::{BuildHasher, Hash};
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// Whether a `HashMap` or `HashSet` is written in the order of its keys' bytes: the same contents then give the
+/// same bytes in every run (what a cook makes; it costs a sort, which a machine writing for itself need not pay).
+static SORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn sorted(on: bool) {
+    SORTED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Writes `len` entries, each its key and what `value` adds, in [`SORTED`]'s order.
+fn put_unordered<'a, K: Snap + 'a, V: 'a>(w: &mut Vec<u8>, len: usize, entries: impl Iterator<Item = (&'a K, V)>, value: impl Fn(V, &mut Vec<u8>)) {
+    put_len(w, len);
+    if !SORTED.load(std::sync::atomic::Ordering::Relaxed) {
+        for (k, v) in entries {
+            k.put(w);
+            value(v, w);
+        }
+        return;
+    }
+    let mut all: Vec<(Vec<u8>, V)> = entries
+        .map(|(k, v)| {
+            let mut key = Vec::new();
+            k.put(&mut key);
+            (key, v)
+        })
+        .collect();
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    for (k, v) in all {
+        w.extend_from_slice(&k);
+        value(v, w);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Error(pub String);
 
@@ -553,11 +585,7 @@ impl<T: Snap, const N: usize> Snap for [T; N] {
 
 impl<K: Snap + Eq + Hash, V: Snap, S: BuildHasher + Default> Snap for HashMap<K, V, S> {
     fn put(&self, w: &mut Vec<u8>) {
-        put_len(w, self.len());
-        for (k, v) in self {
-            k.put(w);
-            v.put(w);
-        }
+        put_unordered(w, self.len(), self.iter(), |v, w| v.put(w));
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         let n = get_len(r)?;
@@ -572,10 +600,7 @@ impl<K: Snap + Eq + Hash, V: Snap, S: BuildHasher + Default> Snap for HashMap<K,
 
 impl<K: Snap + Eq + Hash, S: BuildHasher + Default> Snap for HashSet<K, S> {
     fn put(&self, w: &mut Vec<u8>) {
-        put_len(w, self.len());
-        for k in self {
-            k.put(w);
-        }
+        put_unordered(w, self.len(), self.iter().map(|k| (k, ())), |(), _| ());
     }
     fn get(r: &mut Reader) -> Result<Self, Error> {
         let n = get_len(r)?;
@@ -786,6 +811,18 @@ mod tests {
         let mut h: HashMap<String, Vec<u64>> = HashMap::new();
         h.insert("x".into(), vec![u64::MAX, 0]);
         assert_eq!(from_slice::<HashMap<String, Vec<u64>>>(&to_vec(&h)).unwrap(), h);
+    }
+
+    #[test]
+    fn a_map_in_order_gives_the_same_bytes_whatever_its_hashes() {
+        sorted(true);
+        let make = || (0..500u32).map(|k| (k * 7, vec![k])).collect::<HashMap<u32, Vec<u32>>>();
+        let set = || (0..500u32).map(|k| format!("{k}")).collect::<HashSet<String>>();
+        assert_eq!(to_vec(&make()), to_vec(&make()));
+        assert_eq!(to_vec(&set()), to_vec(&set()));
+        assert_eq!(from_slice::<HashMap<u32, Vec<u32>>>(&to_vec(&make())).unwrap(), make());
+        assert_eq!(from_slice::<HashSet<String>>(&to_vec(&set())).unwrap(), set());
+        sorted(false);
     }
 
     #[test]

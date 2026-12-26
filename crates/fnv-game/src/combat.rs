@@ -426,7 +426,7 @@ impl Game<'_> {
     /// count in GetDeadCount [hypothesis: nobody killed it]. Returns how many.
     pub fn lay_out_corpses(&mut self) -> usize {
         let placed = self.world.placed;
-        let dead: Vec<FormId> = placed.refs.keys().copied().filter(|&r| self.starts_dead(r)).collect();
+        let dead: Vec<FormId> = placed.actors().iter().copied().filter(|&r| self.starts_dead(r)).collect();
         for &r in &dead {
             self.extra.entry(r).or_default().dead = true;
             // Its death item, read when its inventory is first made (`crate::death_items`).

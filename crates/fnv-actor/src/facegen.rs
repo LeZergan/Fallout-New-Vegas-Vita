@@ -160,20 +160,22 @@ impl Egt {
     /// Σ coefficient × scale × image over the symmetric modes (`sym`, FGTS) and the
     /// asymmetric ones (`asym`).
     pub fn offset(&self, sym: &[f64], asym: &[f64]) -> Vec<[f32; 3]> {
-        let mut out = vec![[0.0f32; 3]; self.rows * self.columns];
+        // Each channel apart: the same sums, many texels at a time.
+        let mut sums = [(); 3].map(|_| vec![0.0f32; self.rows * self.columns]);
         for (m, (scale, img)) in self.modes.iter().enumerate() {
             let c = if m < self.symmetric { sym.get(m) } else { asym.get(m - self.symmetric) };
             let w = c.copied().unwrap_or(0.0) as f32 * scale;
             if w == 0.0 {
                 continue;
             }
-            for (k, channel) in img.iter().enumerate() {
-                for (o, &v) in out.iter_mut().zip(channel) {
-                    o[k] += w * f32::from(v);
+            for (sum, channel) in sums.iter_mut().zip(img) {
+                for (o, &v) in sum.iter_mut().zip(channel) {
+                    *o += w * f32::from(v);
                 }
             }
         }
-        out
+        let [r, g, b] = &sums;
+        r.iter().zip(g).zip(b).map(|((&r, &g), &b)| [r, g, b]).collect()
     }
 }
 

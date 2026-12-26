@@ -248,6 +248,19 @@ impl PlacedRef {
 
 pub const REF_SIGS: &[&[u8; 4]] = &[b"REFR", b"ACHR", b"ACRE", b"PGRE"];
 
+/// What [`RefTable::actors`] keeps, with the table's size. No part of a snapshot: those written before it are read
+/// as they were.
+#[derive(Default)]
+struct ActorList(std::sync::RwLock<Option<(usize, std::sync::Arc<Vec<FormId>>)>>);
+
+impl fnv_snap::Snap for ActorList {
+    fn put(&self, _: &mut Vec<u8>) {}
+
+    fn get(_: &mut fnv_snap::Reader) -> Result<Self, fnv_snap::Error> {
+        Ok(Self::default())
+    }
+}
+
 #[derive(fnv_snap::Snap, Default)]
 pub struct RefTable {
     pub refs: BTreeMap<FormId, PlacedRef>,
@@ -281,6 +294,9 @@ pub struct RefTable {
     /// [design] Each base form's first reference (lowest FormID), built on first use
     /// ([`RefTable::first_of_base`]) and again when the table's size changed.
     first_by_base: std::sync::RwLock<Option<(usize, HashMap<FormId, FormId>)>>,
+    /// [design] The placed actors in FormID order, listed on first use ([`RefTable::actors`])
+    /// and again when the table's size changed.
+    actors: ActorList,
 }
 
 /// What a load door joins [design, #5771].
@@ -336,6 +352,24 @@ impl RefTable {
             *m = Some((self.refs.len(), index));
         }
         hit
+    }
+
+    /// The placed people and creatures (ACHR and ACRE), in FormID order. A new game asks for
+    /// them among some 500,000 references, and the cook starts thousands of new games.
+    pub fn actors(&self) -> std::sync::Arc<Vec<FormId>> {
+        if let Ok(m) = self.actors.0.read() {
+            if let Some((n, list)) = m.as_ref() {
+                if *n == self.refs.len() {
+                    return list.clone();
+                }
+            }
+        }
+        let list: std::sync::Arc<Vec<FormId>> =
+            std::sync::Arc::new(self.refs.iter().filter(|(_, p)| matches!(&p.sig, b"ACHR" | b"ACRE")).map(|(&r, _)| r).collect());
+        if let Ok(mut m) = self.actors.0.write() {
+            *m = Some((self.refs.len(), list.clone()));
+        }
+        list
     }
 
     /// Build from scratch (indexes the load order's cells first).
