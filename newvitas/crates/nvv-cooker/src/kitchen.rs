@@ -182,7 +182,9 @@ impl Kitchen {
     /// Whether the larger textures in the finished cook `out` are as the player's choice wants them.
     fn as_chosen(&self, out: &Path) -> bool {
         let there = !layer::finer_files(out).is_empty();
-        if self.finer { there && out.join(layer::WORK).join("done").join("finer").is_file() } else { !there }
+        // (A copy of a cook says nothing of its steps: it has all of them when their index, written last, is there.)
+        let whole = || out.join(layer::WORK).join("done").join("finer").is_file() || !self.marked(out) && out.join("textures/fine.idx").is_file();
+        if self.finer { there && whole() } else { !there }
     }
 
     /// The player's choice, GameOS or clean, put to work on a finished cook: the larger textures alone are made or
