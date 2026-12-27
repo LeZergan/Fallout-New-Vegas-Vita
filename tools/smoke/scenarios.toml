@@ -24241,6 +24241,27 @@ expect = [
 manual = "on a failure, the chain's notes say what each step stands for; stand-ins and stalls are in the companions report (handoff doc section to be added by the coordinator)"
 
 [[scenario]]
+name = "mq-companion-change"
+kind = "tool"
+source = "Vita run r17q3 (2026-12-27): companion routes played one after another in one game; the headless walkthrough crates/fnv-game/walkthrough/companion-change.actions.json, Boone sent home by P04CompanionFireQuest, Veronica hired after him, the Brotherhood's reaction before and after"
+areas = ["quests", "scripts", "dialogue"]
+paths = ["crates/fnv-game/walkthrough/companion-change.actions.json", "crates/fnv-game/src/runner.rs", "crates/fnv-game/src/dialogue.rs", "crates/fnv-game/src/functions/actor.rs"]
+commands = [["script", "run", "{data}", "FalloutNV.esm", "--schema", "schemas/fnv", "--actions", "crates/fnv-game/walkthrough/companion-change.actions.json"]]
+expect = [
+  { json = "observations.?label=the Brotherhood towards a stranger (1 enemy).value", equals = 1.0, label = "companion-change, the Brotherhood towards a stranger (1 enemy): value = 1.0" },
+  { json = "observations.?label=milestone: Boone sent home.var.bBooneHired", equals = 0.0, label = "companion-change, milestone: Boone sent home: var.bBooneHired = 0.0" },
+  { json = "observations.?label=milestone: Boone sent home.var.bHumanoidInParty", equals = 0.0, label = "companion-change, milestone: Boone sent home: var.bHumanoidInParty = 0.0" },
+  { json = "observations.?label=milestone: Boone sent home.var.nCurrentFollowers", equals = 0.0, label = "companion-change, milestone: Boone sent home: var.nCurrentFollowers = 0.0" },
+  { json = "observations.?label=milestone: Boone sent home.var.bPlayerHasFollower", equals = 0.0, label = "companion-change, milestone: Boone sent home: var.bPlayerHasFollower = 0.0" },
+  { json = "observations.?label=the quest has stopped itself.running", equals = false, label = "companion-change, the quest has stopped itself: running = false" },
+  { json = "observations.?label=milestone: Veronica hired after him.var.bVeronicaHired", equals = 1.0, label = "companion-change, milestone: Veronica hired after him: var.bVeronicaHired = 1.0" },
+  { json = "observations.?label=milestone: Veronica hired after him.var.bHumanoidInParty", equals = 1.0, label = "companion-change, milestone: Veronica hired after him: var.bHumanoidInParty = 1.0" },
+  { json = "observations.?label=milestone: Veronica hired after him.var.nCurrentFollowers", equals = 1.0, label = "companion-change, milestone: Veronica hired after him: var.nCurrentFollowers = 1.0" },
+  { json = "observations.?label=final: the Brotherhood towards Veronica's companion (2 ally).value", equals = 2.0, label = "companion-change, final: the Brotherhood towards Veronica's companion (2 ally): value = 2.0" },
+]
+manual = "on a failure, the chain's notes say what each step stands for"
+
+[[scenario]]
 name = "mq-gun-runners-arsenal"
 kind = "tool"
 source = "addon-gra-report.md: the headless walkthrough crates/fnv-game/walkthrough/gun-runners-arsenal.actions.json, Gun Runners' Arsenal's set-up quest NVDLC05MQ00 (no stages: nDLCSetup 0 to 5, StopQuest after its load messages outside Doc Mitchell's house), the Vendortron's and Gloria Van Graff's shop lines (caps capped, EnterTrigger) and four challenges' reward scripts counting stars"

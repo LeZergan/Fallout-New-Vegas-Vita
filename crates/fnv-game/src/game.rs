@@ -3985,13 +3985,17 @@ impl<'a> Game<'a> {
     }
 
     /// The corner line for a note given to the player: its name (FULL; the editor ID
-    /// when it has none) after "Note: ".
-    /// No setting in the masters holds this line [observed: no string GMST of
-    /// FalloutNV.esm or the add-on masters names notes, 2026-10-31], so the words are
-    /// NVForever's, the owner's example in issue #1163 (LEGAL.md).
+    /// when it has none) in the setting `sComputersAddedNote` [observed: the decomp,
+    /// PlayerCharacter::AddNote @fnv 0x00966a70, src/fallout/ai/playercharacter.cpp,
+    /// prints the name with it]. The English masters leave it to the executable, whose
+    /// default is "Note Added: %s"; a translated copy's plugin has its own.
     pub fn note_notice_text(&self, note: FormId) -> String {
         let name = self.data.notes.get(&note).and_then(|n| n.name.clone()).filter(|n| !n.trim().is_empty());
-        format!("Note: {}", self.expand_codes(&name.unwrap_or_else(|| self.data.name(note))))
+        let line = match self.world.setting_value("sComputersAddedNote") {
+            Some(fnv_sim::settings::Setting::Str(s)) if s.contains("%s") => s.as_str(),
+            _ => "Note Added: %s",
+        };
+        line.replacen("%s", &self.expand_codes(&name.unwrap_or_else(|| self.data.name(note))), 1)
     }
 
     /// Re-read and apply Stewie Tweaks modular override folders
@@ -6293,12 +6297,13 @@ impl<'a> Game<'a> {
     fn watch_doors(&mut self, refs: &[FormId]) {
         let data = self.data;
         for &r in refs {
+            // Few of them are doors: asked before the script, which takes several look-ups.
+            if functions::base_of(self, r).and_then(|b| data.sig(b)).as_ref() != Some(b"DOOR") {
+                continue;
+            }
             let Some(script) = self.ref_script(r) else { continue };
             let Some(unit) = data.script(script) else { continue };
             if !unit.has_block(event::ON_OPEN) && !unit.has_block(event::ON_CLOSE) {
-                continue;
-            }
-            if functions::base_of(self, r).and_then(|b| data.sig(b)).as_ref() != Some(b"DOOR") {
                 continue;
             }
             let Some(open) = self.world.peek(r).map(|s| s.open).or_else(|| self.world.get(r).ok().map(|s| s.open)) else { continue };
@@ -8175,16 +8180,26 @@ impl<'a> Game<'a> {
     /// Scripted references now in `cells` and not deleted, disabled ones included, in
     /// FormID order: those placed there that stayed, and those moved or created there.
     fn scripted_refs_in(&self, cells: &BTreeSet<FormId>) -> Vec<FormId> {
-        let mut out: BTreeSet<FormId> = BTreeSet::new();
+        // Every frame, over every loaded cell: one list, sorted (FormID order, each once).
+        let mut out: Vec<FormId> = Vec::new();
         for c in cells {
             if let Some(v) = self.data.scripted_by_cell.get(c) {
-                out.extend(v.iter().copied());
+                out.extend_from_slice(v);
             }
         }
         out.extend(self.moved.iter().copied());
-        out.into_iter()
-            .filter(|&r| self.cell_of(r).is_some_and(|c| cells.contains(&c)) && self.world.peek(r).is_none_or(|s| !s.deleted()))
-            .collect()
+        out.sort_unstable();
+        out.dedup();
+        out.retain(|&r| {
+            // [`Game::cell_of`], and not deleted, from one look at its state.
+            let cell = match self.world.peek(r) {
+                Some(s) if s.deleted() => None,
+                Some(s) => s.cell,
+                None => self.world.placed.get(r).and_then(|p| p.cell),
+            };
+            cell.is_some_and(|c| cells.contains(&c))
+        });
+        out
     }
 
     /// Actors placed in `cell` that are scripted only through their template

@@ -55,7 +55,7 @@
   },
   {
    "op": "choose",
-   "prompt": "Okay, fix me",
+   "topic": "DoctorMedical66YES",
    "label": "ada fix me"
   },
   {

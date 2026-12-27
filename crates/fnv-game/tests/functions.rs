@@ -1912,7 +1912,7 @@ fn script_function_audit_fixes() {
     // Its corner notice (#1163), by its FULL name; AddNote of a note the player has
     // shows no second one.
     assert_eq!(g.take_note_notices(), vec![FormId(NOTE)]);
-    assert_eq!(g.note_notice_text(FormId(NOTE)), "Note: Test Holotape");
+    assert_eq!(g.note_notice_text(FormId(NOTE)), "Note Added: Test Holotape");
     call(&mut g, 0x117C, None, &[r(NOTE)]);
     assert!(g.take_note_notices().is_empty());
     call(&mut g, 0x117D, None, &[r(NOTE)]);

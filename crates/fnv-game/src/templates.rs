@@ -9,11 +9,11 @@
 //! Which entry is a choice of this engine, see [`Picks`].
 
 use crate::data::{ActorDef, GameData, LeveledActorDef};
+use fnv_sim::form::FormMap;
 use fnv_sim::zones::LevelAt;
 use fnv_sim::{leveled, FormId};
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
-use std::collections::HashMap;
 
 /// Template chains and nested lists longer than this are cut off (a cycle).
 const MAX_DEPTH: usize = 16;
@@ -350,7 +350,7 @@ impl MinorFlags {
 }
 
 /// [`GameData::base_template_source`] over the actor records alone.
-fn npc_template_end(actors: &HashMap<FormId, ActorDef>, base: FormId, from_template: fn(&ActorDef) -> bool) -> FormId {
+fn npc_template_end(actors: &FormMap<ActorDef>, base: FormId, from_template: fn(&ActorDef) -> bool) -> FormId {
     let mut id = base;
     for _ in 0..MAX_DEPTH {
         let Some(def) = actors.get(&id) else { return base };

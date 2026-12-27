@@ -178,7 +178,7 @@
   },
   {
    "op": "choose",
-   "prompt": "Yes. They're all alive.",
+   "topic": "vDialogueVegasEast21EFrankWeathersTopic004",
    "label": "frank all alive"
   },
   {

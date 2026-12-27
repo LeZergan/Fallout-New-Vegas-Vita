@@ -421,6 +421,27 @@ fn factions_kept_for_a_combat_ai_frame_follow_the_scripts_that_change_them() {
     assert_eq!(call(&mut g, GET_FACTION_RELATION, MEMBER_REF, &[form(PLAYER)]), 0.0);
 }
 
+/// The factions an actor is in, worked out with its template chain followed once, are those
+/// `faction_rank` gives a rank, each once: the records', a script's changes and the bases'.
+#[test]
+fn the_factions_of_an_actor_are_those_it_has_a_rank_in() {
+    use fnv_game::functions::{faction_rank, factions_of};
+    let f = fixture();
+    let mut g = game(&f);
+    let n = |x: f64| ArgValue::Value(Value::Num(x));
+    call(&mut g, ADD_TO_FACTION, OWN_REF, &[form(RAIDERS), n(0.0)]);
+    // A faction of its records again, and one it is out of.
+    call(&mut g, ADD_TO_FACTION, MEMBER_REF, &[form(RAIDERS), n(1.0)]);
+    g.extra.get_mut(&FormId(MEMBER_REF)).expect("changed").factions.insert(FormId(RATS), -1);
+    for r in [LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, SPAWN_REF, SPAWN_HIGH_REF, PLAYER].into_iter().chain(MIXED_REFS) {
+        let mut found = factions_of(&g, FormId(r));
+        found.sort_unstable();
+        let ranked: Vec<FormId> = [RAIDERS, PLAYER_FACTION, RATS, IDLERS, GANG_A, GANG_B, HOUNDS].map(FormId).into_iter().filter(|&x| faction_rank(&g, FormId(r), x) >= 0).collect();
+        assert_eq!(found, ranked, "{r:X}");
+    }
+    assert_eq!(factions_of(&g, FormId(MEMBER_REF)), [FormId(RAIDERS)]);
+}
+
 #[test]
 fn a_leveled_list_stands_for_the_entry_picked() {
     let f = fixture();

@@ -960,6 +960,59 @@ fn a_dead_end_is_remembered_until_the_graph_changes() {
     assert!(g.find_path(from(50.0, 50.0), to, &p).is_ok());
 }
 
+/// What one search in vain went through answers for every goal, as a search of its own would:
+/// two rooms of 400 triangles and a locked door between them that opens in place, every
+/// triangle asked for from three places, by a graph that remembers and one that does not.
+#[test]
+fn a_dead_end_answers_for_other_goals_as_a_search_does() {
+    let build = || {
+        let wall: Vec<(usize, usize)> = (0..20).filter(|&j| j != 10).map(|j| (10, j)).collect();
+        let mut g = graph(&[(grid(1, [0.0, 0.0], 21, 20, 100.0, &wall, flat), W)]);
+        g.set_in_place_doors(vec![hinged(0xD00, 1_050.0, 1_000.0)], |_| Some(crate::graph::DoorLock { level: 50, key: Some(0x4B) }));
+        g
+    };
+    let (g, mut fresh) = (build(), build());
+    // Ledges on: one search over everything, as the safe drops' second try is.
+    let p = PathParams { ledges: true, ..Default::default() };
+    let (mut found, mut closed) = (0, 0);
+    for from in [[50.0, 50.0, 0.0], [750.0, 1_050.0, 0.0], [950.0, 1_950.0, 0.0]] {
+        let from = Place { space: W, pos: from };
+        for t in 0..g.tris.len() as u32 {
+            let to = Place { space: W, pos: g.centre(t) };
+            fresh.dead_ends.forget();
+            let (kept, searched) = (g.find_path(from, to, &p), fresh.find_path(from, to, &p));
+            assert_eq!(kept.as_ref().ok(), searched.as_ref().ok(), "to {t} from {from:?}");
+            assert_eq!(matches!(kept, Err(PathError::Unreachable { .. })), matches!(searched, Err(PathError::Unreachable { .. })), "to {t} from {from:?}");
+            *if kept.is_ok() { &mut found } else { &mut closed } += 1;
+        }
+    }
+    assert!(found >= 1_200 && closed >= 1_100, "{found} found, {closed} closed");
+    assert_eq!(g.dead_ends.kept(), 1, "one search in vain for all of them");
+    // The key's holder is not held up by it.
+    let key = PathParams { keys: vec![0x4B], ..p };
+    assert!(g.find_path(Place { space: W, pos: [50.0, 50.0, 0.0] }, Place { space: W, pos: [2_050.0, 50.0, 0.0] }, &key).is_ok());
+}
+
+/// A goal one step outside what a search in vain went through, onto which that step may go
+/// because it is the goal (the drop lands beside a locked door), is still found.
+#[test]
+fn a_dead_end_does_not_hide_a_goal_one_step_outside_it() {
+    let mut upper = grid(1, [0.0, 0.0], 20, 20, 100.0, &[], |_, _| 1_000.0);
+    let near = grid(2, [0.0, 0.0], 1, 1, 100.0, &[], flat);
+    let far = grid(3, [5_000.0, 0.0], 20, 20, 100.0, &[], flat);
+    link(&mut upper, 0, 0, near.form_id, 0, link_kind::LEDGE_DOWN);
+    let mut g = graph(&[(upper, W), (near, W), (far, W)]);
+    g.set_in_place_doors(vec![hinged(0xD00, 20.0, 0.0)], |_| Some(crate::graph::DoorLock { level: 50, key: None }));
+    let from = Place { space: W, pos: [1_050.0, 1_050.0, 1_000.0] };
+    let to = |x: f32, y: f32| Place { space: W, pos: [x, y, 0.0] };
+    let p = PathParams { ledges: true, ..Default::default() };
+    assert_eq!(g.find_path(from, to(5_050.0, 50.0), &p), Err(PathError::Unreachable { expanded: 800 }));
+    assert_eq!(g.dead_ends.kept(), 1);
+    assert!(g.find_path(from, to(75.0, 25.0), &p).is_ok(), "down the drop");
+    assert_eq!(g.find_path(from, to(6_050.0, 1_050.0), &p), Err(PathError::Unreachable { expanded: 800 }));
+    assert_eq!(g.dead_ends.kept(), 1, "not searched again");
+}
+
 /// #2870: the backwards search walks one-way links too. A `LedgeDown` whose landing
 /// triangle does not point back at its takeoff is still a way in, so the search must not
 /// call that takeoff unreachable.

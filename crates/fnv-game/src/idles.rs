@@ -247,8 +247,10 @@ impl<'a> Game<'a> {
     /// getters [observed: `w4g_13_isidleplaying_and_idle_replace`].
     pub fn idle_animation_path(&self, idle: FormId) -> Option<&str> {
         let def = self.idle_def(idle)?;
-        if let Some(fnv_script::vm::XVal::Str(path)) = self.field_overrides.get(&(idle, "MODL/".into())) {
-            return Some(path.as_str());
+        if !self.field_overrides.is_empty() {
+            if let Some(fnv_script::vm::XVal::Str(path)) = self.field_overrides.get(&(idle, "MODL/".into())) {
+                return Some(path.as_str());
+            }
         }
         def.model.as_deref()
     }

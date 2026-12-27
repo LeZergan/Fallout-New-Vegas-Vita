@@ -32,13 +32,17 @@ impl Hasher for FastFormIdHasher {
 
     #[inline]
     fn write_u32(&mut self, i: u32) {
-        let x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        // What was written before counts too (a pair of ids); a single id hashes as it did.
+        let x = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         self.0 = x ^ (x >> 32);
     }
 }
 
 /// [`HashMap`] keyed by [`FormId`] with [`FastFormIdHasher`].
 pub type FormMap<V> = HashMap<FormId, V, BuildHasherDefault<FastFormIdHasher>>;
+
+/// [`HashMap`] keyed by two [`FormId`]s with [`FastFormIdHasher`].
+pub type FormPairMap<V> = HashMap<(FormId, FormId), V, BuildHasherDefault<FastFormIdHasher>>;
 
 #[derive(fnv_snap::Snap, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FormId(pub u32);
@@ -121,5 +125,25 @@ mod tests {
         assert_eq!(serde_json::from_str::<FormId>(&j).unwrap(), FormId(0xFF000001));
         assert!(FormId(0xFF000001).is_dynamic());
         assert!(!FormId(0xFE000001).is_dynamic());
+    }
+
+    #[test]
+    fn both_ids_of_a_pair_reach_the_hash() {
+        use std::hash::{BuildHasher, Hash};
+        let hash = |k: &dyn Fn(&mut FastFormIdHasher)| {
+            let mut h = BuildHasherDefault::<FastFormIdHasher>::default().build_hasher();
+            k(&mut h);
+            h.finish()
+        };
+        let pair = |a: u32, b: u32| hash(&|h| (FormId(a), FormId(b)).hash(h));
+        // Everyone against the player: no two the same, nor a pair and its reverse.
+        let all: std::collections::HashSet<u64> = (0x100..0x200).flat_map(|a| [pair(a, 0x14), pair(0x14, a)]).collect();
+        assert_eq!(all.len(), 512);
+        // One id hashes as the reference table's always did.
+        let x = 0x1F4A2u64.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        assert_eq!(hash(&|h| FormId(0x1F4A2).hash(h)), x ^ (x >> 32));
+        let mut m = FormPairMap::default();
+        m.insert((FormId(1), FormId(2)), 3);
+        assert_eq!((m.get(&(FormId(1), FormId(2))), m.get(&(FormId(2), FormId(1)))), (Some(&3), None));
     }
 }

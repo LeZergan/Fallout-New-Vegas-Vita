@@ -563,7 +563,7 @@ impl Game<'_> {
         // so the memo is emptied when one is. Asked again for every victim, it was 10 ms of
         // a 50-a-side battle's measurement: ~12,000 asks for ~2,500 pairs [observed
         // 2026-11-07, #1799].
-        let mut attacks: HashMap<(FormId, FormId), bool> = HashMap::new();
+        let mut attacks: fnv_sim::form::FormPairMap<bool> = Default::default();
         for (victim, mut foes) in fights {
             foes.retain(|&(foe, _)| !self.allies_stay_out(victim, foe));
             if foes.is_empty() {

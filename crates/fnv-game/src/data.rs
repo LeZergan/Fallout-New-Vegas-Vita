@@ -11,6 +11,7 @@ use fnv_esm::{LoadOrder, Record, Schema};
 use fnv_script::unit::{read_record, ReadIssues, ScriptUnit, UnitOwner, VarType};
 use fnv_script::{decode, FunctionTable, Program};
 use fnv_sim::extract::Issues;
+use fnv_sim::form::FormMap;
 use fnv_sim::{FormId, RefTable};
 use rayon::prelude::*;
 use serde_json::Value as Json;
@@ -987,6 +988,9 @@ impl DestructionStage {
 
 pub use crate::package::PackageDef;
 
+/// The tables the scripts, the effects and the fights look things up in for every reference and
+/// every person each frame are [`FormMap`]s (the standard hasher is slow on a 32-bit machine);
+/// a hash map's order was never one to rely on, and their snapshot reads the same.
 #[derive(fnv_snap::Snap)]
 pub struct GameData {
     pub table: FunctionTable,
@@ -1007,7 +1011,7 @@ pub struct GameData {
     /// lambda's unit on load.
     pub unit_by_key: HashMap<String, UnitId>,
     /// SCPT FormID → unit.
-    pub scripts: HashMap<FormId, UnitId>,
+    pub scripts: FormMap<UnitId>,
     pub quests: BTreeMap<FormId, QuestDef>,
     pub infos: HashMap<FormId, InfoDef>,
     /// The dialogue lines (INFO) of each topic (DIAL), in topic order: the order of the
@@ -1049,7 +1053,7 @@ pub struct GameData {
     /// arrives (docs/spec-notes/packages.md §7.4).
     pub patrol_scripts: HashMap<FormId, UnitId>,
     /// Every PACK as typed data ([`crate::package`]).
-    pub package_defs: HashMap<FormId, PackageDef>,
+    pub package_defs: FormMap<PackageDef>,
     pub messages: HashMap<FormId, MessageDef>,
     /// Terminals (TERM), with their menu items' result scripts.
     pub terminals: HashMap<FormId, TerminalDef>,
@@ -1063,14 +1067,14 @@ pub struct GameData {
     /// MICN (Menu Icon) ICON: the icon's texture file as the record names it, under
     /// the textures folder [documented: GECK wiki, MenuIcon; corner-messages.md §3].
     pub menu_icons: HashMap<FormId, String>,
-    pub actors: HashMap<FormId, ActorDef>,
+    pub actors: FormMap<ActorDef>,
     /// Combat styles (CSTY), the values the combat AI uses ([`CombatStyleDef`]).
     pub combat_styles: HashMap<FormId, CombatStyleDef>,
     /// Leveled actor lists (LVLN, LVLC): what a placed leveled actor or a `TPLT` naming a
     /// list stands for ([`GameData::template_source`]).
-    pub leveled_actors: HashMap<FormId, LeveledActorDef>,
+    pub leveled_actors: FormMap<LeveledActorDef>,
     /// SCRI of every winning record that has one (base forms, quests).
-    pub form_script: HashMap<FormId, FormId>,
+    pub form_script: FormMap<FormId>,
     /// Lower-case Editor ID → FormID (every winning record with an EDID).
     pub edids: HashMap<String, FormId>,
     pub edid_of: HashMap<FormId, String>,
@@ -1086,7 +1090,7 @@ pub struct GameData {
     pub object_bounds: HashMap<FormId, [i16; 6]>,
     /// The name the player sees (FULL) of every winning record that has one.
     pub full_names: HashMap<FormId, String>,
-    pub sigs: HashMap<FormId, [u8; 4]>,
+    pub sigs: FormMap<[u8; 4]>,
     /// Lazy cache for [`GameData::forms_of_type`], keyed by form type code, populated on
     /// first query so repeat `GetLoadedTypeArray` calls avoid scanning all `sigs` [design].
     forms_by_type_cache: std::sync::RwLock<HashMap<i32, Vec<FormId>>>,
@@ -1117,12 +1121,12 @@ pub struct GameData {
     pub regions: HashMap<FormId, RegionDef>,
     pub magic_effects: HashMap<FormId, MagicEffectDef>,
     /// The effects of every ALCH, SPEL, ENCH and INGR, in record order.
-    pub effect_items: HashMap<FormId, Vec<EffectItem>>,
+    pub effect_items: FormMap<Vec<EffectItem>>,
     /// ALCH: what using the item needs besides its effects ([`IngestibleDef`]).
     pub ingestibles: HashMap<FormId, IngestibleDef>,
     /// SPEL SPIT type (0 Actor Effect, 1 Disease, 2 Power, 3 Lesser Power, 4 Ability,
     /// 5 Poison, 10 Addiction) [documented: xEdit wbDefinitionsFNV.pas SPEL].
-    pub spell_types: HashMap<FormId, i64>,
+    pub spell_types: FormMap<i64>,
     /// SPEL SPIT flags (bit 4 "Area Effect Ignores LOS", `crate::area_effects`)
     /// [documented: xEdit wbDefinitionsFNV.pas SPEL].
     pub spell_flags: HashMap<FormId, u8>,
@@ -1133,9 +1137,9 @@ pub struct GameData {
     /// only lines conditioned on them (docs/spec-notes/actor-flags.md §9).
     pub voices_without_default: std::collections::HashSet<FormId>,
     /// ARMO EITM: the object effect (ENCH) an armour piece carries.
-    pub armor_enchantments: HashMap<FormId, FormId>,
+    pub armor_enchantments: FormMap<FormId>,
     /// ENCH ENIT type: 2 Weapon (applied by a hit), 3 Apparel (applied while worn).
-    pub enchantment_types: HashMap<FormId, u32>,
+    pub enchantment_types: FormMap<u32>,
     /// Races with the Child flag (RACE DATA).
     pub child_races: HashSet<FormId>,
     /// RACE ONAM and YNAM: the older and the younger race of a race (AgeRace)
@@ -1147,7 +1151,7 @@ pub struct GameData {
     pub race_hair_eye: fnv_sim::race_merge::RaceHairEyeData,
     /// FACT XNAM: (other faction, group combat reaction 0 neutral, 1 enemy, 2 ally,
     /// 3 friend).
-    pub faction_reactions: HashMap<FormId, Vec<(FormId, i64)>>,
+    pub faction_reactions: FormMap<Vec<(FormId, i64)>>,
     /// Directional decoded FACT XNAM disposition modifiers, separate from combat.
     pub faction_modifiers: HashMap<FormId, Vec<(FormId, i64)>>,
     /// FACT DATA flags as one number: the first byte's bits (1 Hidden from PC, 2 Evil,
@@ -2108,7 +2112,7 @@ impl GameData {
             plugin_texts: lo.plugins.iter().map(|p| (p.header.author.clone(), p.header.description.clone())).collect(),
             units: Vec::new(),
             unit_by_key: HashMap::new(),
-            scripts: HashMap::new(),
+            scripts: FormMap::default(),
             quests: BTreeMap::new(),
             infos: HashMap::new(),
             topics: HashMap::new(),
@@ -2123,17 +2127,17 @@ impl GameData {
             speech_challenge_failure: None,
             packages: HashMap::new(),
             patrol_scripts: HashMap::new(),
-            package_defs: HashMap::new(),
+            package_defs: FormMap::default(),
             messages: HashMap::new(),
             terminals: HashMap::new(),
             notes: HashMap::new(),
             form_lists: HashMap::new(),
             repair_lists: HashMap::new(),
             menu_icons: HashMap::new(),
-            actors: HashMap::new(),
+            actors: FormMap::default(),
             combat_styles: HashMap::new(),
-            leveled_actors: HashMap::new(),
-            form_script: HashMap::new(),
+            leveled_actors: FormMap::default(),
+            form_script: FormMap::default(),
             edids: HashMap::new(),
             edid_of: HashMap::new(),
             item_order,
@@ -2141,7 +2145,7 @@ impl GameData {
             object_bounds,
             form_flags,
             full_names: HashMap::new(),
-            sigs: HashMap::new(),
+            sigs: FormMap::default(),
             forms_by_type_cache: std::sync::RwLock::new(HashMap::new()),
             ini_texts: Vec::new(),
             record_fields,
@@ -2154,19 +2158,19 @@ impl GameData {
             challenge_defs: HashMap::new(),
             regions: HashMap::new(),
             magic_effects: HashMap::new(),
-            effect_items: HashMap::new(),
+            effect_items: FormMap::default(),
             ingestibles: HashMap::new(),
-            spell_types: HashMap::new(),
+            spell_types: FormMap::default(),
             spell_flags: HashMap::new(),
             race_spells: HashMap::new(),
             voices_without_default: Default::default(),
-            armor_enchantments: HashMap::new(),
-            enchantment_types: HashMap::new(),
+            armor_enchantments: FormMap::default(),
+            enchantment_types: FormMap::default(),
             child_races: HashSet::new(),
             race_older: HashMap::new(),
             race_younger: HashMap::new(),
             race_hair_eye,
-            faction_reactions: HashMap::new(),
+            faction_reactions: FormMap::default(),
             faction_modifiers: HashMap::new(),
             faction_flags: HashMap::new(),
             faction_reputations: HashMap::new(),

@@ -1859,6 +1859,12 @@ impl Game<'_> {
         self.begin_combat(actor, target, None);
     }
 
+    /// Whether `actor` has a sighting of `target` an ambush can spring on at all: the first
+    /// test of [`Game::spring_ambush`], and cheap beside [`Game::would_attack`].
+    pub fn ambush_sighted(&self, actor: FormId, target: FormId) -> bool {
+        self.detection.get(actor, target).is_some_and(|d| d.band == Band::Detected && d.ambush_sighting.is_some())
+    }
+
     /// Spring an ambush on a detected target whose measured location passes the
     /// package's trigger test. The AI also checks the target's current location.
     /// [design] If the trigger moved since the sighting, wait for a fresh measurement.

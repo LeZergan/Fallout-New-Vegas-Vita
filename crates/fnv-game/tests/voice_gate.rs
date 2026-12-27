@@ -175,3 +175,21 @@ fn a_talking_activator_has_its_base_s_voice_type() {
     // The robot shares the voice type: the gate passes for it too.
     assert_eq!(g.select_line(FormId(ROBOT_REF), Some(FormId::PLAYER_REF), FormId(T_VOICE)), Some(FormId(L_VOICE)));
 }
+
+/// A panel or an intercom cannot walk up to the player as somebody does whom a script's
+/// StartConversation sends from far off (`Game::walk_up_greet`): it speaks from where it is
+/// (Hoover Dam's control panel, its box answered from the middle of the room).
+#[test]
+fn a_talking_activator_far_off_starts_its_conversation_where_it_is() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.cfg.package_interval = Some(10.0);
+    let cell = g.world.get(FormId(INTERCOM_REF)).unwrap().cell;
+    let me = g.world.get(FormId::PLAYER_REF).unwrap();
+    (me.cell, me.pos) = (cell, [2000.0, 0.0, 0.0]);
+    let topic = Some(FormId(T_VOICE));
+    assert!(g.walk_up_far(FormId(INTERCOM_REF)) && g.walk_up_greet(FormId(ROBOT_REF), topic));
+    assert!(!g.walk_up_greet(FormId(INTERCOM_REF), topic));
+    assert_eq!(g.walk_up_pending(FormId(INTERCOM_REF)), None);
+    assert_eq!(g.force_greet(FormId(INTERCOM_REF), topic), Ok(FormId(L_VOICE)));
+}

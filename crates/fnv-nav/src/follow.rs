@@ -1042,19 +1042,24 @@ impl Walker {
     /// else a search of the space.
     fn tri_near(&self, nav: &NavGraph, p: [f32; 3]) -> Option<u32> {
         if self.tri != NONE {
-            let mut ring = vec![self.tri];
-            for _ in 0..2 {
-                if let Some(&t) = ring.iter().find(|&&t| nav.contains_xy(t, p[0], p[1])) {
+            // Asked at every step of every walker, so without the heap: three neighbours
+            // each, nine at the most in the second ring.
+            let (mut ring, mut n) = ([self.tri; 9], 1);
+            for round in 0..3 {
+                if let Some(&t) = ring[..n].iter().find(|&&t| nav.contains_xy(t, p[0], p[1])) {
                     return Some(t);
                 }
-                let mut next = Vec::new();
-                for &t in &ring {
-                    next.extend(nav.tris[t as usize].next.iter().copied().filter(|&n| n != NONE));
+                if round == 2 {
+                    break;
                 }
-                ring = next;
-            }
-            if let Some(&t) = ring.iter().find(|&&t| nav.contains_xy(t, p[0], p[1])) {
-                return Some(t);
+                let (mut next, mut m) = ([NONE; 9], 0);
+                for &t in &ring[..n] {
+                    for &k in nav.tris[t as usize].next.iter().filter(|&&k| k != NONE) {
+                        next[m] = k;
+                        m += 1;
+                    }
+                }
+                (ring, n) = (next, m);
             }
         }
         nav.locate(self.space, p, 128.0)

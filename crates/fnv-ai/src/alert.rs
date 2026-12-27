@@ -749,12 +749,18 @@ impl Ai {
     /// Without a way there the actor holds its ground.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn close_in(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, target: FormId, at: [f32; 3], away: f32, stop: f32) {
-        let mut params = self.path_params(game, nav, actor);
-        params.max_expanded = params.max_expanded.min(ALERT_MAX_EXPANDED);
+        let now = game.time;
+        // No way found to this target a moment ago: hold, without searching again (nor asking
+        // for the keys and doors of a search: it holds here at every update).
+        let retry_later = self.agents[&actor].no_way_to.is_some_and(|(t, until, _)| t == target && now < until);
+        let params = (!retry_later).then(|| {
+            let mut params = self.path_params(game, nav, actor);
+            params.max_expanded = params.max_expanded.min(ALERT_MAX_EXPANDED);
+            params
+        });
         let aiming = game.awareness.aiming.contains(&actor);
         let own = self.alert_speeds(actor);
         let speed = if aiming { own.walk } else { own.run * game.awareness.pace_of(actor) };
-        let now = game.time;
         let a = self.agents.get_mut(&actor).expect("listed");
         let space = a.walker.space;
         // A target on the move: where it will be shortly (`lead`).
@@ -768,11 +774,9 @@ impl Ai {
         let len = back[0].hypot(back[1]).max(1e-3);
         let short = (stop * STOP_SHORT).min(len);
         let goal = [ahead[0] + back[0] / len * short, ahead[1] + back[1] / len * short, at[2]];
-        // No way found to this target a moment ago: hold, without searching again.
-        let retry_later = a.no_way_to.is_some_and(|(t, until, _)| t == target && now < until);
         let point = if retry_later { None } else { nav.nearest(space, goal, 512.0).map(|(_, p)| p) };
         (a.walker.speed, a.walk_pace) = (speed, None);
-        let path = point.and_then(|p| a.walker.go_to(nav, Place { space, pos: p }, &params).ok()).map(|path| path.length);
+        let path = point.zip(params.as_ref()).and_then(|(p, params)| a.walker.go_to(nav, Place { space, pos: p }, params).ok()).map(|path| path.length);
         if !retry_later {
             let wait = match (path, a.no_way_to) {
                 (Some(_), _) => None,

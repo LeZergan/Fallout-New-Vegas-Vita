@@ -1310,7 +1310,10 @@ impl<'a> Game<'a> {
     /// whether the walk is recorded; otherwise the caller starts the conversation now
     /// (headless runs without the AI, a speaker already near).
     pub fn walk_up_greet(&mut self, speaker: FormId, topic: Option<FormId>) -> bool {
-        if self.cfg.package_interval.is_none() || self.dialogue.is_some() {
+        // A talking activator walks nowhere: the dam's control panel, its box answered from
+        // farther off, was waited for for good, and VHDHouseBattle stayed at stage 10 (Vita,
+        // 2026-12-27).
+        if self.cfg.package_interval.is_none() || self.dialogue.is_some() || self.is_talking_activator(speaker) {
             return false;
         }
         let far = self.walk_up_far(speaker);

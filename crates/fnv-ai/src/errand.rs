@@ -751,6 +751,11 @@ impl Ai {
             if at.space != feet.space || !a.trigger.holds_actor(game, feet, c, at) {
                 continue;
             }
+            // Not seen, nothing springs whoever it is: asked before the reactions of the two,
+            // which took a waiting soldier 3.7 ms of every frame at Hoover Dam (Vita, 2026-12-26).
+            if !game.ambush_sighted(actor, c) {
+                continue;
+            }
             let counts = match a.target {
                 Wanted::Reference(_) => true,
                 Wanted::Base(b) => base(game, c) == Some(b) || fnv_game::functions::faction_rank(game, c, b) >= 0,

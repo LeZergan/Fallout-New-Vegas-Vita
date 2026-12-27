@@ -71,6 +71,11 @@ pub mod probe {
 /// find the goal: whoever stands in what one searched gets the same answer without a search.
 /// An actor that cannot get where its package sends it asks again every few seconds, and each
 /// ask was 22 to 28 ms of a fight on the Vita (3,253 triangles of the Tops, 2026-12-25).
+/// What one searched answers for every other goal outside it too: three rangers cut off from
+/// the dam's battle look for its alarm at places drawn anew each time, 9 to 14 ms each
+/// (2026-12-27). The original's fighters do not ask again either: for 10 s they pass over a
+/// place no path was built to (CombatState::AddUnreachableLocation @fnv 0x009a0ec0,
+/// IsLocationUnreachable @fnv 0x009a0f40, fallout/ai/combat/combatstate.cpp).
 /// Forgotten whenever the graph changes.
 #[derive(Debug, Default)]
 pub struct DeadEnds(std::sync::Mutex<Vec<DeadEnd>>);
@@ -103,15 +108,20 @@ impl DeadEnds {
     }
 
     /// How many triangles were in vain for one who gets no further than this one:
-    /// `no_further` tells it of the parameters then.
-    fn known(&self, start: u32, goal: u32, goal_exempt: bool, doors: bool, no_further: impl Fn(&PathParams, usize) -> bool) -> Option<usize> {
+    /// `no_further` tells it of the parameters then, `entered` whether a step from one of the
+    /// triangles given leads onto this goal.
+    fn known(
+        &self, start: u32, goal: u32, goal_exempt: bool, doors: bool, no_further: impl Fn(&PathParams, usize) -> bool, entered: impl Fn(&[u32]) -> bool,
+    ) -> Option<usize> {
         let kept = self.0.try_lock().ok()?;
         kept.iter()
             .find(|d| {
-                d.goal == goal
-                    && (d.doors || !doors)
-                    && (d.goal_exempt || !goal_exempt)
+                (d.doors || !doors)
                     && d.reached.binary_search(&start).is_ok()
+                    && ((d.goal == goal && (d.goal_exempt || !goal_exempt))
+                        // Another goal: the last step onto it is the only one that asks
+                        // whether it is the goal ([`NavGraph::back_step`]).
+                        || (d.reached.binary_search(&goal).is_err() && !entered(&d.reached)))
                     && no_further(&d.params, d.reached.len())
             })
             .map(|d| d.reached.len())
@@ -353,7 +363,7 @@ struct Node {
 /// default hasher's guard against chosen keys only costs time (a search looks one up some ten
 /// times a triangle). Nothing walks these tables in their order, so no way changes.
 #[derive(Default, Clone, Copy)]
-struct TriHasher(u64);
+pub struct TriHasher(u64);
 impl std::hash::Hasher for TriHasher {
     fn finish(&self) -> u64 {
         self.0
@@ -367,7 +377,7 @@ impl std::hash::Hasher for TriHasher {
         self.0 = (self.0 ^ u64::from(v)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
     }
 }
-type TriHash = std::hash::BuildHasherDefault<TriHasher>;
+pub type TriHash = std::hash::BuildHasherDefault<TriHasher>;
 type Nodes = HashMap<u32, Node, TriHash>;
 
 /// A float with a total order (for heaps).
@@ -953,6 +963,18 @@ impl NavGraph {
                     && self.doors.values().flatten().all(|d| !self.door_open(d, p) || self.door_open(d, was))))
     }
 
+    /// Whether A* could step onto `goal` from one of the triangles `from` (in order): the ways
+    /// in [`Self::cannot_reach_from_behind`] walks, one step of them.
+    fn entered_from(&self, from: &[u32], goal: u32, p: &PathParams, doors: bool, door_endpoints: &[u32]) -> bool {
+        let within = |u: u32| from.binary_search(&u).is_ok();
+        self.tris[goal as usize]
+            .next
+            .iter()
+            .any(|&u| u != NONE && within(u) && (0..3).any(|k| self.tris[u as usize].next[k] == goal && self.back_step(u, k, goal, goal, p, door_endpoints)))
+            || self.links_into.get(&goal).is_some_and(|l| l.iter().any(|&(u, e)| within(u) && self.back_step(u, e as usize, goal, goal, p, door_endpoints)))
+            || (doors && self.doors_into.get(&goal).is_some_and(|l| l.iter().any(|&(u, i)| within(u) && self.door_open(&self.doors[&u][i], p))))
+    }
+
     /// Whether the forward step `u` along edge `ue` onto `v` is one A* may take: passable,
     /// and not an edge narrower than the actor between two outline vertices (A* exempts the
     /// goal, so this does too).
@@ -975,7 +997,9 @@ impl NavGraph {
         // search has of its own is the doors its two ends may stand in ([`Self::passable_for_path`]).
         if door_endpoints.iter().all(|&t| t == goal || self.door_tri_open(t, p)) {
             let goal_exempt = door_endpoints.contains(&goal);
-            if let Some(expanded) = self.dead_ends.known(start, goal, goal_exempt, doors, |was, searched| self.gets_no_further(p, was, searched)) {
+            let no_further = |was: &PathParams, searched: usize| self.gets_no_further(p, was, searched);
+            let entered = |reached: &[u32]| self.entered_from(reached, goal, p, doors, door_endpoints);
+            if let Some(expanded) = self.dead_ends.known(start, goal, goal_exempt, doors, no_further, entered) {
                 return Err(PathError::Unreachable { expanded });
             }
         }
@@ -1393,7 +1417,7 @@ impl NavGraph {
     /// `b` gives.
     pub(crate) fn trace_line(&self, space: Space, t: u32, a: [f32; 3], b: [f32; 3], clear: f32, p: &PathParams) -> Option<u32> {
         let (mut cur, mut prev) = (t, NONE);
-        let mut checked = std::collections::HashSet::new();
+        let mut checked: HashSet<u32, TriHash> = HashSet::default();
         for _ in 0..4096 {
             // Clearance from the outline near this triangle.
             let tri = self.tris[cur as usize];

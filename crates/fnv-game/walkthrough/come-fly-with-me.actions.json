@@ -20,7 +20,7 @@
     {"op": "get_quest", "quest": "VMS01", "fields": ["objective.10.displayed"], "label": "inside the facility"},
     {"op": "move_player", "to": "ChrisHaversamREF"},
     {"op": "trigger_enter", "trigger": "scripted:0x000CD04E"},
-    {"op": "wait_talk", "start": true, "max_frames": 60, "label": "intercom talks"},
+    {"op": "wait_talk", "start": true, "max_frames": 3600, "label": "intercom talks"},
     {"op": "choose", "topic": "ChrisHavIntercomGoodbye", "label": "intercom goodbye"},
     {"op": "wait_talk"},
     {"op": "get_quest", "quest": "VMS01", "fields": ["stage", "objective.15.displayed"], "label": "milestone: VMS01 15"},

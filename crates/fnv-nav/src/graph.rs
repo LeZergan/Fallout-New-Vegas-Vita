@@ -230,7 +230,7 @@ pub struct NavGraph {
     /// Doors that open in place (no XTEL), by reference ([`crate::doors`]).
     pub in_place: HashMap<u32, crate::doors::InPlaceDoor>,
     /// The doors that open in place standing on each triangle.
-    pub door_tris: HashMap<u32, Vec<u32>>,
+    pub door_tris: HashMap<u32, Vec<u32>, crate::path::TriHash>,
     /// Obstacles that can come and go, by reference ([`crate::obstacles`]).
     pub obstacles: HashMap<u32, crate::obstacles::ObstacleCut>,
     /// A number no other obstacle state of this process had, taken anew at every change
@@ -1051,7 +1051,7 @@ impl NavGraph {
         let r = (radius / BUCKET).ceil() as i32;
         let (bx, by) = (bucket(p[0]), bucket(p[1]));
         let b = self.buckets.get(&space)?;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: HashSet<u32, crate::path::TriHash> = HashSet::default();
         for y in by.saturating_sub(r)..=by.saturating_add(r) {
             for x in bx.saturating_sub(r)..=bx.saturating_add(r) {
                 for &t in b.get(&(x, y)).map_or(&[][..], |v| v.as_slice()) {

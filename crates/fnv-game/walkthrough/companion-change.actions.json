@@ -1,0 +1,36 @@
+{
+  "format": "fnv.script.actions/1",
+  "title": "Headless change of companions: Boone sent home by the game's own quest, Veronica hired in his place, the Brotherhood of Steel her companion's ally",
+  "given": [
+    {"kind": "quest", "quest": "VNPCFollowers", "vars": {"bBooneHired": 1, "bBooneAvailable": 1, "bHumanoidInParty": 1, "nCurrentFollowers": 1, "bPlayerHasFollower": 1}},
+    {"kind": "ref", "ref": "NellisMainGateREF", "locked": false},
+    {"kind": "quest", "quest": "VFreeformNellis", "vars": {"iNellisFrontGateStart": 2}},
+    {"kind": "actor_value", "of": "player", "av": "Speech", "value": 80}
+  ],
+  "actions": [
+    {"op": "note", "text": "Path: with Boone in the party the game's own quest that sends every companion home (P04CompanionFireQuest, SCPT 0x0017B777) runs, as the running game's route driver has it run between two routes; there is room for Veronica then (Topic031 asks for bHumanoidInParty 0), and her hire line makes the Brotherhood of Steel the player's ally (INFO 0x00147789, SetAlly while VMS55 is at 0), who is its enemy before (FACT 0x0001D3FE, XNAM): alone and not let in, the player is attacked in Hidden Valley, with her the player is not."},
+    {"op": "call", "line": "GetFactionCombatReaction BrotherhoodSteelFaction PlayerFaction", "label": "the Brotherhood towards a stranger (1 enemy)"},
+    {"op": "call", "line": "CraigBooneREF.SetPlayerTeammate 1"},
+    {"op": "call", "line": "StartQuest P04CompanionFireQuest"},
+    {"op": "advance_seconds", "seconds": 2},
+    {"op": "dismiss_message_boxes", "max": 2, "wait_frames": 60},
+    {"op": "get_quest", "quest": "VNPCFollowers", "fields": ["var.bBooneHired", "var.bHumanoidInParty", "var.nCurrentFollowers", "var.bPlayerHasFollower"], "label": "milestone: Boone sent home"},
+    {"op": "get_quest", "quest": "P04CompanionFireQuest", "fields": ["running"], "label": "the quest has stopped itself"},
+    {"op": "move_player", "to": "VeronicaREF"},
+    {"op": "talk", "actor": "VeronicaREF", "label": "veronica greeting"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic000", "label": "goodsprings"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic004"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic005"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic006"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic021"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic013"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic023"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic029"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic031", "label": "travel together"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic037", "label": "veronica joins"},
+    {"op": "wait_talk"},
+    {"op": "advance_seconds", "seconds": 1},
+    {"op": "get_quest", "quest": "VNPCFollowers", "fields": ["var.bVeronicaHired", "var.bHumanoidInParty", "var.nCurrentFollowers"], "label": "milestone: Veronica hired after him"},
+    {"op": "call", "line": "GetFactionCombatReaction BrotherhoodSteelFaction PlayerFaction", "label": "final: the Brotherhood towards Veronica's companion (2 ally)"}
+  ]
+}

@@ -815,11 +815,17 @@ pub fn faction_rank(g: &Game, r: FormId, f: FormId) -> i32 {
     if let Some(&rank) = g.extra.get(&r).and_then(|e| e.factions.get(&f)) {
         return rank as i32;
     }
+    rank_by_base(g, f, factions_source(g, r), || base_factions(g, r))
+}
+
+/// [`faction_rank`] by the actor's base alone: `source` its [`factions_source`], `base` its
+/// [`base_factions`].
+fn rank_by_base<'d>(g: &Game, f: FormId, source: Option<FormId>, base: impl FnOnce() -> &'d [(FormId, i8)]) -> i32 {
     // SetBaseFactionRank (session) / SetFactionRank (saved) base overrides.
-    if let Some(rank) = factions_source(g, r).and_then(|s| g.base_rank_override(s, f)) {
+    if let Some(rank) = source.and_then(|s| g.base_rank_override(s, f)) {
         return rank.max(-1) as i32;
     }
-    base_factions(g, r).iter().find(|(x, _)| *x == f).map(|(_, rank)| *rank as i32).unwrap_or(-1)
+    base().iter().find(|(x, _)| *x == f).map(|(_, rank)| *rank as i32).unwrap_or(-1)
 }
 
 pub fn get_in_faction(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
@@ -1237,8 +1243,8 @@ pub fn factions_of(g: &Game, r: FormId) -> Vec<FormId> {
 /// threads at once (`Game::round_hostility`, #1799), and almost every ask is a read.
 #[derive(Debug, Default)]
 pub struct FactionKeep {
-    factions: std::sync::RwLock<std::collections::HashMap<FormId, Vec<FormId>>>,
-    relations: std::sync::RwLock<std::collections::HashMap<(FormId, FormId), i64>>,
+    factions: std::sync::RwLock<fnv_sim::form::FormMap<Vec<FormId>>>,
+    relations: std::sync::RwLock<fnv_sim::form::FormPairMap<i64>>,
 }
 
 /// The keep in use: the detection round's while one runs, else the combat AI frame's.
@@ -1284,18 +1290,32 @@ pub(crate) fn forget_all_factions(g: &Game) {
 }
 
 fn factions_now(g: &Game, r: FormId) -> Vec<FormId> {
-    let mut out: Vec<FormId> = base_factions(g, r).iter().map(|f| f.0).collect();
-    if let Some(s) = factions_source(g, r) {
-        out.extend(g.base_rank_overrides(s).into_iter().map(|(f, _)| f));
+    // The template chain is followed once for all of its factions, not once for each.
+    let (base, source, own) = (base_factions(g, r), factions_source(g, r), g.extra.get(&r).map(|e| &e.factions));
+    let mut all: Vec<FormId> = base.iter().map(|f| f.0).collect();
+    if let Some(s) = source {
+        all.extend(g.base_rank_overrides(s).into_iter().map(|(f, _)| f));
     }
-    if let Some(e) = g.extra.get(&r) {
-        out.extend(e.factions.keys().copied());
+    if let Some(own) = own {
+        all.extend(own.keys().copied());
     }
     // In the records' order (the NPC_/CREA SNAM list), the run-time additions after: the
     // order decides a faction enemy flag against a friendly faction
     // ([`player_enemy_of_factions`]).
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|&f| seen.insert(f) && faction_rank(g, r, f) >= 0);
+    let mut out: Vec<FormId> = Vec::with_capacity(all.len());
+    for (i, &f) in all.iter().enumerate() {
+        if all[..i].contains(&f) {
+            continue;
+        }
+        // [`faction_rank`].
+        let rank = match own.and_then(|own| own.get(&f)) {
+            Some(&rank) => rank as i32,
+            None => rank_by_base(g, f, source, || base),
+        };
+        if rank >= 0 {
+            out.push(f);
+        }
+    }
     out
 }
 
@@ -1307,10 +1327,29 @@ pub fn reaction(g: &Game, a: FormId, b: FormId) -> i64 {
     if let Some(&v) = g.showoff.temp_reactions.get(&(a, b)) {
         return v;
     }
-    if let Some(&v) = g.forms.faction_reactions.get(&a).and_then(|m| m.get(&b)) {
-        return v;
+    Reactions::of(g, a).towards(b)
+}
+
+/// One faction's reactions, looked up once for all the factions they are asked about
+/// ([`reaction`] without the temporary ones).
+struct Reactions<'g> {
+    /// SetEnemy's and SetAlly's.
+    set: Option<&'g std::collections::BTreeMap<FormId, i64>>,
+    /// FACT XNAM.
+    authored: &'g [(FormId, i64)],
+}
+
+impl<'g> Reactions<'g> {
+    fn of(g: &'g Game, a: FormId) -> Self {
+        Reactions { set: g.forms.faction_reactions.get(&a), authored: g.data.faction_reactions.get(&a).map(Vec::as_slice).unwrap_or_default() }
     }
-    g.data.faction_reactions.get(&a).and_then(|l| l.iter().find(|x| x.0 == b)).map(|x| x.1).unwrap_or(0)
+
+    fn towards(&self, b: FormId) -> i64 {
+        if let Some(&v) = self.set.and_then(|m| m.get(&b)) {
+            return v;
+        }
+        self.authored.iter().find(|x| x.0 == b).map_or(0, |x| x.1)
+    }
 }
 
 pub fn get_faction_combat_reaction(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
@@ -1408,9 +1447,11 @@ pub fn factions_between(g: &Game, mine: &[FormId], o: FormId, theirs: &[FormId])
     // [observed: 2026-11-25, FNV 1.4.0.525, w6d8_26_multifaction_precedence_and_disguise_override
     // (alFr=2) and w6d8p2_26_multifaction_swap_order (frAl=2)].
     let mut best = 0;
+    let temporary = !g.showoff.temp_reactions.is_empty();
     for &x in mine {
+        let own = Reactions::of(g, x);
         for &y in theirs {
-            match reaction(g, x, y) {
+            match if temporary { reaction(g, x, y) } else { own.towards(y) } {
                 2 => return 2,
                 3 => best = 3,
                 1 if best == 0 => best = 1,

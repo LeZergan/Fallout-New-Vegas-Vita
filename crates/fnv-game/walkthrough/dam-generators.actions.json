@@ -158,9 +158,26 @@
       "text": "The control-room panel is a talking activator (VHDControlPanelTalkActivator) that stage 10 gave Yes Man's voice (SetTalkingActivatorActor VMQTopsYesManREF)."
     },
     {
-      "op": "talk",
-      "actor": "0x00153FCE",
-      "label": "panel greeting"
+      "op": "note",
+      "text": "The control-room panel (VHDMainControlPanel1REF, a talking activator with VHDControlOverrideBoxSCRIPT): the player uses it, its box asks about the override chip, and button 1 sets bOverrideChipInstalled and has the panel start the conversation (StartConversation player, GREETING). Talked to without it, the panel had no line once the story had put VMQTopsYesManREF, its talking actor, away for good."
+    },
+    {"op": "note", "text": "The player comes up to the panel: its trigger (the trigger's script) clears the panel's destroyed flag, which its OnLoad set until the ending quests run."},
+    {"op": "trigger_enter", "trigger": "scripted:VHDMainControlPanelSCRIPT"},
+    {
+      "op": "player_activate",
+      "target": "0x00153FCE"
+    },
+    {
+      "op": "advance_seconds",
+      "seconds": 1
+    },
+    {
+      "op": "press_button",
+      "button": 1
+    },
+    {
+      "op": "advance_seconds",
+      "seconds": 1
     },
     {
       "op": "wait_talk",
