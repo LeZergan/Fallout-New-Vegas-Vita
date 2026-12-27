@@ -1,12 +1,15 @@
 //! The pause menu's Settings page: the original's gameplay settings (Difficulty, Hardcore
 //! Mode, sights and autosaves), Display, Audio and Controls. Kept in
-//! `ux0:data/newvitas/settings.txt` (`key value` lines). Hardcore belongs to the saved game.
+//! `ux0:data/fnv/settings.txt` (`key value` lines). Hardcore belongs to the saved game.
 
 use crate::detail::{Choice, CHOICES};
 use nvv_audio::Volume;
 
-pub const ROWS: [Row; 39] = [
-    Row::Difficulty, Row::Hardcore, Row::TrueIronSights, Row::SaveOnTravel, Row::SaveOnWait, Row::SaveOnRest, Row::SaveEveryMinute, Row::TestMode,
+pub const ROWS: &[Row] = &[
+    Row::Difficulty, Row::Hardcore, Row::TrueIronSights, Row::SaveOnTravel, Row::SaveOnWait, Row::SaveOnRest, Row::SaveEveryMinute,
+    // Test travel: the test builds only.
+    #[cfg(feature = "devscript")]
+    Row::TestMode,
     Row::Quality, Row::SmoothEdges, Row::Objects, Row::Shadows, Row::Glow, Row::AutoDetail,
     Row::Brightness, Row::HudColor, Row::PipColor, Row::PipText, Row::HudOpacity, Row::Crosshair, Row::Subtitles, Row::DialogueSubtitles,
     Row::Volume(Volume::Master), Row::Volume(Volume::Effects), Row::Volume(Volume::Footsteps),
@@ -441,7 +444,7 @@ impl Settings {
                 ("save_on_wait", Some(n)) => s.save_on_wait = n != 0,
                 ("save_on_rest", Some(n)) => s.save_on_rest = n != 0,
                 ("save_every_minute", Some(n)) => s.save_every_minute = n != 0,
-                ("test_mode", Some(n)) => s.test_mode = n != 0,
+                ("test_mode", Some(n)) => s.test_mode = cfg!(feature = "devscript") && n != 0,
                 (key, Some(n)) => {
                     if let Some(index) = VOLUMES.iter().position(|(name, _)| *name == key) {
                         s.volumes[index] = n.min(100);

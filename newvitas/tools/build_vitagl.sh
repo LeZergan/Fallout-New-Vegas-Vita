@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Builds vitaGL with New Vitas's options: build_vitagl.sh <vitaGL source> <out folder> [vita3k]
+# Builds vitaGL with the port's options: build_vitagl.sh <vitaGL source> <out folder> [vita3k]
 # ($VITASDK must be set). The source is copied, never changed. build_vpk.py --vitagl <out folder>
 # links it instead of the SDK's.
 set -euo pipefail

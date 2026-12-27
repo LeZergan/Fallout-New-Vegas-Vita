@@ -1,4 +1,4 @@
-//! What NVForever's game tells the layer that draws it, and that New Vitas used to drop: cell
+//! What NVForever's game tells the layer that draws it, and that the port used to drop: cell
 //! resets (the dead that respawn), race and sex changes by scripts, the choices the player's
 //! perks add to activating something (Devour, Murder, Deactivate), the activation idle
 //! (drinking from water), notes given to the player, and the notices meant for the log.

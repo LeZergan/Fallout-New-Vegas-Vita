@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Fences, leaves and signs far off: a picture whose thin parts fade out of its smaller levels.
 //!
 //! What is drawn with the alpha test shows where the alpha passes it. A smaller level holds the

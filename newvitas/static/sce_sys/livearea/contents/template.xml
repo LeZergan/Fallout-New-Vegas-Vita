@@ -1,2 +1,2 @@
 <?xml version="1.0" encoding="utf-8"?>
-<livearea style="ad0" format-ver="01.00" content-rev="1"><livearea-background><image>bg0.png</image></livearea-background><frame id="frame1"><liveitem><image align="center" valign="center" width="448" height="184" x="-16" y="120" origin="frame">frame1.png</image><target>psla:eboot</target></liveitem></frame></livearea>
+<livearea style="ad0" format-ver="01.00" content-rev="1"><livearea-background><image>bg0.png</image></livearea-background><frame id="frame1"><liveitem><image align="center" valign="center" width="389" height="184" x="21" y="61" origin="frame">frame1.png</image><target>psla:eboot</target></liveitem></frame></livearea>

@@ -3,7 +3,7 @@
 //! loads (14 s on the Vita, observed 2026-11-28), then kept for the app's life (leaked: the
 //! game borrows it) and NVForever's game run one frame per frame (2.6 ms on the Vita).
 //!
-//! What the game layer decides is brought into New Vitas a system at a time; the quests
+//! What the game layer decides is brought into the port a system at a time; the quests
 //! (the Pip-Boy's Quests page) first.
 
 use nvv_game::hud::Face;
@@ -37,7 +37,7 @@ pub struct Lent(Sync, std::sync::Arc<crate::gametalk::Voices>);
 #[derive(Default)]
 pub struct Sync {
     cell: Option<u32>,
-    /// Where New Vitas last put the player in NVForever's world (feet, cell): a script that
+    /// Where the port last put the player in NVForever's world (feet, cell): a script that
     /// moves the player (MoveTo, the opening's start) shows as a change from it.
     written: Option<([f32; 3], Option<u32>)>,
     /// Follow NVForever's place for the player at the next sync (a new game: the opening
@@ -541,7 +541,7 @@ impl GameLayer {
     /// activator's Open and Close: NVForever `ObjectAnims::requests`): (reference, group
     /// code, sequence name, start flag), and the references a script reset
     /// (`Reset3DState`). From the first call on, the game counts a group as playing until
-    /// New Vitas says otherwise (`ObjectAnims::driven`).
+    /// The port says otherwise (`ObjectAnims::driven`).
     pub fn take_anim_requests(&mut self) -> (Vec<(u32, u16, Option<String>, i32)>, Vec<u32>) {
         let GameLayer::Running(g, ..) = self else { return (Vec::new(), Vec::new()) };
         g.anims.driven = true;
@@ -727,7 +727,7 @@ impl GameLayer {
         }
     }
 
-    /// New Vitas killed `r` (the player's shot): NVForever's death (its dead flag, OnDeath
+    /// The port killed `r` (the player's shot): NVForever's death (its dead flag, OnDeath
     /// blocks, quest stages that wait on it, the dead count).
     pub fn killed(&mut self, r: u32) -> bool {
         match self {
@@ -769,8 +769,8 @@ impl GameLayer {
     /// (its scripts, its actors' AI). Returns a line when the player changed cell.
     pub fn sync_player(&mut self, interior: Option<u32>, world: u32, feet: glam::Vec3, yaw: f32) -> (Option<String>, Option<Moved>) {
         let GameLayer::Running(g, sync, _) = self else { return (None, None) };
-        // A script moved the player since New Vitas last wrote the place (MoveTo, the
-        // opening's start): New Vitas follows it (to an interior, or in the Mojave).
+        // A script moved the player since the port last wrote the place (MoveTo, the
+        // opening's start): the port follows it (to an interior, or in the Mojave).
         if let Some(p) = g.world.peek(fnv_sim::FormId::PLAYER_REF) {
             let (now, cell) = (p.pos, p.cell.map(|c| c.0));
             let moved = match sync.written {
@@ -780,7 +780,7 @@ impl GameLayer {
             if moved && cell.is_some() {
                 sync.follow = false;
                 let world = cell.and_then(|c| g.world.placed.world_of(fnv_sim::FormId(c)));
-                // New Vitas goes there when it has the place cooked (`World::enter`).
+                // The port goes there when it has the place cooked (`World::enter`).
                 let to = match world {
                     None => Some(Moved { interior: cell, world: WASTELAND_NV, feet: glam::Vec3::from(now), rot_z: p.rot[2] }),
                     Some(w) => Some(Moved { interior: None, world: w.0, feet: glam::Vec3::from(now), rot_z: p.rot[2] }),
@@ -1220,7 +1220,7 @@ impl GameLayer {
     }
 }
 
-/// The game's `text` as New Vitas shows it: its control codes as the Vita's controls
+/// The game's `text` as the port shows it: its control codes as the Vita's controls
 /// (`nvv_game::control_text`), then the rest (`&PCName;`...) by the game. In this order: a
 /// translated copy has the controls' names as settings, which the game would write in
 /// their place ("Прыжок" for the key that jumps).

@@ -1,6 +1,6 @@
 [package]
 name = "nvv-cooked"
-description = "File format of New Vitas' cooked cells (geometry baked per cell, texture and alpha mode)"
+description = "File format of the PS Vita port's cooked cells (geometry baked per cell, texture and alpha mode)"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"

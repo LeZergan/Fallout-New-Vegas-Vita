@@ -1,7 +1,7 @@
 [package]
 name = "nvv-cooker"
-description = "New Vitas's data cooker: finds the player's own Fallout: New Vegas and runs every cook step for the Vita"
-version = "0.9.1"
+description = "the PS Vita port's data cooker: finds the player's own Fallout: New Vegas and runs every cook step for the Vita"
+version = "0.9.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false

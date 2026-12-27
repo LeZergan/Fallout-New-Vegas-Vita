@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Where the player's copy of the game is, and what Windows says of its drives.
 
 use std::path::{Path, PathBuf};

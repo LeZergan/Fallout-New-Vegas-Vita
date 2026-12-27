@@ -399,7 +399,7 @@ impl GameLayer {
         }
     }
 
-    /// The player's shot hit actor `target` for `damage` (New Vitas's weapon damage with the
+    /// The player's shot hit actor `target` for `damage` (the port's weapon damage with the
     /// body part's multiplier): NVForever takes it (its health, its death, the XP).
     pub fn player_hit(&mut self, target: u32, weapon: u32, damage: f32, head: bool, sneak: bool) -> Option<HitView> {
         let GameLayer::Running(g, ..) = self else { return None };
@@ -445,7 +445,7 @@ impl GameLayer {
     }
 }
 
-/// The menus New Vitas' container screen and Pip-Boy stand in for ([`GameLayer::page_menu`]).
+/// The menus the port's container screen and Pip-Boy stand in for ([`GameLayer::page_menu`]).
 const PAGES: [u16; 4] = {
     use fnv_game::game::menus::{CONTAINER, INVENTORY, MAP, STATS};
     [CONTAINER, INVENTORY, STATS, MAP]
@@ -479,20 +479,20 @@ impl GameLayer {
         }))
     }
 
-    /// The menu NVForever has open, if any (not its level-up menu: New Vitas draws that one).
+    /// The menu NVForever has open, if any (not its level-up menu: the port draws that one).
     /// While one is open NVForever holds its game, conversations included (2026-11-28: a
     /// conversation's greeting never ended on the Vita).
     pub fn open_menu(&self) -> Option<MenuView> {
         let GameLayer::Running(g, ..) = self else { return None };
         let code = g.menu?;
-        // Menus New Vitas draws itself: the level-up, barter, recipe, repair service and Caravan menus, the companion
+        // Menus the port draws itself: the level-up, barter, recipe, repair service and Caravan menus, the companion
         // wheel (`crate::gamewheel`) and the Sleep/Wait menu (`World::wait_frame`; opened in
         // the game only for its scripts' MenuMode 1012 blocks: shown as a box "(menu 1012)"
         // over the Vita's own Wait menu, device 2026-12-01).
         if code == fnv_game::game::menus::LEVEL_UP || code == fnv_game::game::menus::BARTER || code == fnv_game::crafting::RECIPE_MENU || code == fnv_game::companion_wheel::MENU_CODE || code == fnv_game::game::menus::SLEEP_WAIT || code == fnv_game::repair::REPAIR_SERVICES_MENU || code == fnv_game::caravan::MENU_CODE || PAGES.contains(&code) {
             return None;
         }
-        // The perks' choice list for an activation is drawn by New Vitas (`crate::gameact`).
+        // The perks' choice list for an activation is drawn by the port (`crate::gameact`).
         if code == fnv_game::game::menus::MESSAGE && g.activate_menu.is_some() && g.boxes.is_empty() {
             return None;
         }
@@ -534,7 +534,7 @@ impl GameLayer {
         Some(MenuView { code, of, title: String::new(), text: format!("(menu {code})"), buttons: vec![(0, "Close".to_string())], standing: None })
     }
 
-    /// The original's menu that one of New Vitas' own pages stands in for, open or none, told
+    /// The original's menu that one of the port's own pages stands in for, open or none, told
     /// to the game each frame: the scripts' `MenuMode` blocks run while it is open, and a
     /// message they show comes over the Pip-Boy or waits for the container to close, by
     /// NVForever's rules (`Game::open_menu`, `Game::show_message`).

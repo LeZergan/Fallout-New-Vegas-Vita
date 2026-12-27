@@ -334,7 +334,7 @@ pub fn live_fight(cooked: &Path, game: &mut fnv_game::Game<'static>, ai: &mut ga
             eprintln!("{t:.2}s {blow:?}");
             blows.push(blow);
         }
-        // Saved and loaded mid-fight: everything New Vitas keeps outside the save starts
+        // Saved and loaded mid-fight: everything the port keeps outside the save starts
         // again from the loaded game (World::load_slot rebuilds the fight, the AI area and
         // the drawn actors from it).
         if reload && !reloaded && blows.iter().any(|b| b.landed) {

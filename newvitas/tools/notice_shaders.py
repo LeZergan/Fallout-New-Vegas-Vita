@@ -8,25 +8,25 @@ import matplotlib
 from PIL import Image, ImageDraw, ImageFont
 
 SHADERS = [
-    (40, "New Vitas cannot start the shader compiler"),
+    (40, "The game cannot start the shader compiler"),
     (26, ""),
     (26, "The file ur0:data/libshacccg.suprx is missing or damaged."),
     (26, "Without it nothing can be drawn."),
     (26, ""),
     (26, "1. Install and run the homebrew ShaRKBR33D: it puts the file there."),
-    (26, "2. Start New Vitas again."),
+    (26, "2. Start the game again."),
     (26, ""),
     (26, "Press X to close."),
 ]
 DATA = [
-    (40, "New Vitas has no game data"),
+    (40, "Fallout: New Vegas has no game data"),
     (26, ""),
-    (26, "The folder ux0:data/newvitas/cooked is missing, damaged or not complete."),
+    (26, "The folder ux0:data/fnv/cooked is missing, damaged or not complete."),
     (26, "It is made on a PC from your own copy of Fallout: New Vegas."),
     (26, ""),
     (26, "1. Run nvv-cooker on the PC (README, Install)."),
-    (26, "2. Copy the folder it makes to ux0:data/newvitas/cooked."),
-    (26, "3. Start New Vitas again."),
+    (26, "2. Copy the folder it makes to ux0:data/fnv/cooked."),
+    (26, "3. Start the game again."),
     (26, ""),
     (26, "Press X to close."),
 ]

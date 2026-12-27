@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! body_diff <cooked dir> <other cooked dir> <list of models>: which models of one name differ, and in what:
 //! only their vertices' colours, or anything else (a re-cook that was to change skin tones alone).
 use nvv_cooked::{actors::*, texpak::read_actor_file};

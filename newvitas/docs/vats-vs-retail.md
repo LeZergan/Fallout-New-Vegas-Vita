@@ -1,4 +1,4 @@
-# V.A.T.S. de New Vitas frente a New Vegas retail (PC)
+# V.A.T.S. de the port frente a New Vegas retail (PC)
 
 Escrito el 2026-12-02. Fuentes:
 - nuestro código (`src/world.rs`, `crates/nvv-game/src/vats.rs`);
@@ -6,7 +6,7 @@ Escrito el 2026-12-02. Fuentes:
 - los ajustes del juego leídos de `FalloutNV.esm` (solo lectura);
 - fallout.wiki, la página de V.A.T.S. de New Vegas. Solo se pudo leer un resumen, así que lo que viene solo de ella dice "(wiki)" y hay que confirmarlo en el PC.
 
-La implementación usa esas fuentes. El índice público de fnv_decomp identifica la rutina de acierto y las de cámara del ejecutable de Steam 1.4.0.525. Para incorporar el comportamiento en New Vitas se usarán observaciones en el PC y los registros del juego, siguiendo la regla de clean-room de NVForever.
+La implementación usa esas fuentes. El índice público de fnv_decomp identifica la rutina de acierto y las de cámara del ejecutable de Steam 1.4.0.525. Para incorporar el comportamiento en the port se usarán observaciones en el PC y los registros del juego, siguiendo la regla de clean-room de NVForever.
 
 ## Lo que ya es como en retail
 
@@ -33,7 +33,7 @@ La implementación usa esas fuentes. El índice público de fnv_decomp identific
    - NVForever tenía planeado añadir minas como objetivo (§9b). Para New Vegas eso sería un error: no hay que hacerlo.
    - Las partes cubiertas pueden marcarse si alguna parte del actor queda visible. Cuando el centro de una parte está cubierto, el port prueba cuatro puntos cercanos y reduce el porcentaje según los puntos visibles. La cobertura total de una parte da 0 %. Un disparo hitscan fallido a esa parte deja un impacto en la cobertura. Falta contrastar estos porcentajes con retail.
 4. **Cámara.**
-   - New Vitas ya alterna entre hombro, objetivo y primera persona a 0,25 de velocidad. Falta reproducir la selección de tomas por ataque y la kill cam.
+   - the port ya alterna entre hombro, objetivo y primera persona a 0,25 de velocidad. Falta reproducir la selección de tomas por ataque y la kill cam.
    - En retail hay tomas cinemáticas en tercera persona. La wiki no da los detalles, así que hay que mirarlo en el PC.
    - Las tomas de cámara del juego (CAMS) están en el ESM; NVForever las describe en `vats-classic.md`.
 5. **Cuerpo a cuerpo y sin armas.**
@@ -55,5 +55,5 @@ Los dos ajustes de selección y cobertura entran en `newvitas.vpk` y usan las co
    - anotar el % de cada parte del cuerpo.
    - Unas 30-40 muestras, y además medir cuándo deja de entrar en V.A.T.S. (ángulo y distancia).
 2. **Ajustar la fórmula** con esas muestras, usando los ajustes del ESM, y añadir un test con todas ellas.
-3. **Implementarlo en New Vitas** o como commit local en NVForever (nunca push).
+3. **Implementarlo en the port** o como commit local en NVForever (nunca push).
 4. Verificar en Vita la entrada sin esqueleto y los disparos contra cobertura. Después quedan los límites medidos en PC, los ataques especiales y la selección de tomas con kill cam.

@@ -24,7 +24,7 @@ use crate::Out;
 use fnv_esm::LoadOrder;
 use glam::{Quat, Vec3};
 
-/// The player's opening clips, by the name New Vitas plays them under.
+/// The player's opening clips, by the name the port plays them under.
 const CAMERA_CLIPS: [(&str, &str); 4] = [
     ("wakeup", "meshes\\characters\\_male\\idleanims\\specialidle_nvcg01playerwakeup.kf"),
     ("situp", "meshes\\characters\\_male\\idleanims\\specialidle_nvcg01playersitup.kf"),

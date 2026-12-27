@@ -1,6 +1,6 @@
 //! Character creation on the Vita: the menus the opening's scripts open in NVForever's game
 //! (`fnv_game::chargen`, its rules): the name (menu 1051), the Vigor Tester's
-//! S.P.E.C.I.A.L. (1074), the tag skills (1048) and the traits (1084), drawn by New Vitas in
+//! S.P.E.C.I.A.L. (1074), the tag skills (1048) and the traits (1084), drawn by the port in
 //! the HUD's amber and answered with the pad or the front screen. The race and face menu
 //! (1036) closes at once: the player keeps the default look (no face editor on the Vita).
 //!
@@ -280,7 +280,7 @@ impl GameLayer {
         g.player.name.clone()
     }
 
-    /// Closes NVForever's open menu (the face menu, which New Vitas does not draw).
+    /// Closes NVForever's open menu (the face menu, which the port does not draw).
     pub fn close_menu_now(&mut self) {
         if let GameLayer::Running(g, ..) = self {
             g.close_menu();

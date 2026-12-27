@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Builds out/newvitas.vpk with cargo and the VitaSDK alone (no WSL, no cargo-vita); a build with
+"""Builds out/Fallout-New-Vegas.vpk with cargo and the VitaSDK alone (no WSL, no cargo-vita); a build with
 `--features` (test scripts) is out/newvitas-lab.vpk, never the release's name.
 
 Usage: python tools/build_vpk.py [--sdk <VitaSDK folder>] [--vitagl <folder of libvitaGL.a>]
@@ -20,7 +20,7 @@ import sys
 
 VERSION = "00.90"
 TARGET = "armv7-sony-vita-newlibeabihf"
-TITLE_ID, TITLE = "NVTS00001", "New Vitas"
+TITLE_ID, TITLE = "NVTS00001", "Fallout: New Vegas"
 
 
 def main() -> int:
@@ -53,7 +53,7 @@ def main() -> int:
     if not a.features:
         # A program to give away does not name the builder's folders (file names in its messages).
         # (Its own flags: such a build compiles everything anew beside the test builds.)
-        named = [(pathlib.Path.home(), "home"), (here.parent, "newvitas-src")]
+        named = [(pathlib.Path.home(), "home"), (here.parent, "fnv-src")]
         before = env.pop("CARGO_ENCODED_RUSTFLAGS", "").split("\x1f") if "CARGO_ENCODED_RUSTFLAGS" in env else env.pop("RUSTFLAGS", "").split()
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([*filter(None, before), *(f"--remap-path-prefix={p}={n}" for p, n in named)])
         for flags in ("TARGET_CFLAGS", "TARGET_CXXFLAGS"):
@@ -89,7 +89,7 @@ def main() -> int:
     built = next((p for p in (target / "newvitas.elf", target / "newvitas") if p.exists()), None)
     if built is None:
         sys.exit(f"no newvitas.elf in {target}")
-    whole, elf, velf, eboot, sfo, vpk = (out / n for n in ("newvitas.unstripped.elf", "newvitas.elf", "newvitas.velf", "eboot.bin", "param.sfo", "newvitas-lab.vpk" if a.features else "newvitas.vpk"))
+    whole, elf, velf, eboot, sfo, vpk = (out / n for n in ("fnv.unstripped.elf", "fnv.elf", "fnv.velf", "eboot.bin", "param.sfo", "newvitas-lab.vpk" if a.features else "Fallout-New-Vegas.vpk"))
     shutil.copy2(built, whole)
     run(tool("arm-vita-eabi-strip"), "-g", whole, "-o", elf)
     run(tool("vita-elf-create"), elf, velf)

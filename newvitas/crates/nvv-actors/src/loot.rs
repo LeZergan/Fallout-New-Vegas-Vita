@@ -1,7 +1,7 @@
 //! What the bodies hold (`--loot`): each placed actor's carried items (its base's CNTO, or a
 //! template's when its own list is empty), leveled item lists rolled at level 1 with a
 //! random seed fixed per reference (so every cook rolls the same) [hypothesis: the game
-//! rolls them as the cell loads, at the encounter zone's level], kept to what New Vitas can
+//! rolls them as the cell loads, at the encounter zone's level], kept to what the port can
 //! use so far: ammunition (by its short name), Stimpaks and caps. Written to
 //! `actors/loot.txt`:
 //!
@@ -109,7 +109,7 @@ fn stimpak_line(lo: &LoadOrder, forms: &FormStore, out: &mut Out, listing: &[Str
 }
 
 /// Cooks `actors/containers.txt`: the placed containers (REFR of a CONT) of the Mojave and
-/// the cooked interiors that hold something New Vitas uses (rolled as the bodies' are),
+/// the cooked interiors that hold something the port uses (rolled as the bodies' are),
 /// not disabled, not needing a key (`XLOC` level 255), its `lock <level>` (0-100, picked
 /// with the Lockpick skill) on the line after when it is locked:
 /// `<REF> <W|I><cell> <x> <y> <z> <name>` then, on the next line, `items <kind> <count>...`.
@@ -162,7 +162,7 @@ pub fn cook_containers(lo: &LoadOrder, schema: &fnv_esm::Schema, ix: &fnv_world:
             };
             line += &format!(" {kind} {n}");
         }
-        // Kept even when it holds nothing New Vitas counts: NVForever's inventory is what
+        // Kept even when it holds nothing the port counts: NVForever's inventory is what
         // a search takes now (phase 5).
         kept += 1;
         let name = b.name.clone().unwrap_or_else(|| "Container".into()).trim().replace(' ', "_");

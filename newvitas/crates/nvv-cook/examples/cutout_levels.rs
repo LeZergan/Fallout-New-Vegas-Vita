@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! What the smaller levels of the pictures with clear parts keep of them: `cutout_levels <Data> <cook> [alpha [after]]`.
 //! A line each: the format, the size, the share that passes the test at the whole one and at each smaller level.
 use fnv_dds::Dds;

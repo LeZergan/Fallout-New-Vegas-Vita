@@ -86,7 +86,7 @@ impl Profile {
 #[cfg(test)]
 #[test]
 fn awards_survive_reloading_older_characters_without_duplicates() {
-    let dir = std::env::temp_dir().join(format!("newvitas-awards-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("fnv-awards-test-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let path = dir.join("achievements.json");
     let mut profile = Profile::load(&path).unwrap();

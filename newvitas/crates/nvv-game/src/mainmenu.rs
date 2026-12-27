@@ -94,9 +94,9 @@ pub enum Entry {
     New,
     Load,
     Settings,
-    /// New Vitas's own: the mod profiles cooked on the PC (shown only when the card has one).
+    /// The port's own: the mod profiles cooked on the PC (shown only when the card has one).
     Mods,
-    /// New Vitas's own: the original game's saves (`.fos`) put on the card to import (shown
+    /// The port's own: the original game's saves (`.fos`) put on the card to import (shown
     /// only when there is one).
     Import,
     Credits,
@@ -104,7 +104,7 @@ pub enum Entry {
 }
 
 /// The original's entries, in its order (start_menu's code fills `main_container`) [observed:
-/// the original's main menu], and MODS, New Vitas's, only with a mod profile on the card.
+/// the original's main menu], and MODS, the port's, only with a mod profile on the card.
 pub const ENTRIES: [(Entry, &str); 8] = [
     (Entry::Continue, "CONTINUE"),
     (Entry::New, "NEW"),
@@ -116,7 +116,7 @@ pub const ENTRIES: [(Entry, &str); 8] = [
     (Entry::Quit, "QUIT"),
 ];
 
-/// A mod on the card, or all of them together (`ux0:data/newvitas/mods/<name>`, made by
+/// A mod on the card, or all of them together (`ux0:data/fnv/mods/<name>`, made by
 /// `nvv-cooker`), or the plain game (no name).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModProfile {
@@ -753,7 +753,7 @@ impl MainMenu {
                     _ if self.profiles.len() <= 1 => vec![
                         "No mods on the card yet.".to_string(),
                         "Cook them on the PC, then copy their folders".to_string(),
-                        "into ux0:data/newvitas/mods".to_string(),
+                        "into ux0:data/fnv/mods".to_string(),
                     ],
                     Some(p) => p.about((SAVES_WIDTH - 25.0) * k, |s| ui.measure(FONT, k, s)),
                     None => Vec::new(),

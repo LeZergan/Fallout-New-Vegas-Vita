@@ -1,6 +1,6 @@
 [package]
 name = "nvv-navcook"
-description = "PC cooker for New Vitas' navmeshes: NVForever's nav graph (fnv-nav) cut per exterior cell and cooked interior, neighbours resolved across cell seams"
+description = "PC cooker for the PS Vita port's navmeshes: NVForever's nav graph (fnv-nav) cut per exterior cell and cooked interior, neighbours resolved across cell seams"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"

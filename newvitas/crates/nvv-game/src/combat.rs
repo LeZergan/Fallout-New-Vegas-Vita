@@ -708,7 +708,7 @@ pub struct Combat {
     pub creature_catalogue: Catalogue,
     creature_swings: HashMap<u32, Swing>,
     /// Actors NVForever's rules say would not attack the player (factions, companions,
-    /// Sunny Smiles's dog): New Vitas's own rule (aggressive creatures attack) gives way.
+    /// Sunny Smiles's dog): the port's own rule (aggressive creatures attack) gives way.
     pub peaceful: std::collections::HashSet<u32>,
     /// Actors fleeing from the player (NVForever's rules: a cowardly one, a child; by
     /// reference), and whether each cowers now, far enough off.

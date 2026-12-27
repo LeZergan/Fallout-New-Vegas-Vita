@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Time passing in the game: the day running on, an hour of a wait or a sleep, the hours
 //! of a fast travel. NVForever's calendar (`World::advance_hours`) carries the day, the
 //! date and the merchants' restocking; `Game::pass_hours` passes the hours for the

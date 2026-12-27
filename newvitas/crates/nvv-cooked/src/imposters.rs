@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! What stands in for a place seen from far off (`imposters.txt`): flat copies of buildings, walls
 //! and overpasses, and the glows of the Strip. The original draws a reference with the "Imposter"
 //! flag while the player is in a region whose list names it, at any distance, and never with its

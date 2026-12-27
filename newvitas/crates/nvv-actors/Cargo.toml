@@ -1,6 +1,6 @@
 [package]
 name = "nvv-actors"
-description = "PC cooker for New Vitas' actors: appearance resolved with NVForever's fnv-actor, parts in the skeleton's bind pose, idle clips sampled, placed actors listed"
+description = "PC cooker for the PS Vita port's actors: appearance resolved with NVForever's fnv-actor, parts in the skeleton's bind pose, idle clips sampled, placed actors listed"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"

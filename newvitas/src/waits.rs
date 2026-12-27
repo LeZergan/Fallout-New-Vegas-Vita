@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Test builds on the Vita only: what the main thread stood waiting for in a late frame. The
 //! system's calls that can wait are wrapped by the linker (`build.rs`); each one's time on the
 //! main thread is summed for the frame, and the longest one's callers are kept as distances from

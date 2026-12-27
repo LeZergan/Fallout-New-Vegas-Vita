@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! How fast people and creatures go in their packages and their fights
 //! (`Actor::GetWalkSpeed` @fnv 0x00884dc0 and `GetRunSpeed` @fnv 0x00884eb0,
 //! fallout/ai/actor.cpp: each actor's own, not one speed for all). The numbers are

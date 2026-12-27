@@ -850,7 +850,7 @@ impl WindData {
         let Ok(file) = nvv_cooked::files::open(dir.join("actors/wind.txt")) else {
             // Private code-only updates for a pre-wind base cook. Never use
             // another profile's FormIDs. A current cook always takes priority.
-            if dir == Path::new("ux0:data/newvitas/cooked") {
+            if dir == Path::new("ux0:data/fnv/cooked") {
                 if let Some(raw) = option_env!("NVV_BASE_WIND").filter(|s| s.len() <= 65536) {
                     return Self::parse(raw);
                 }

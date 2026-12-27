@@ -3,7 +3,7 @@
 //! Usage: nvv-cook <Data dir> <nif schema dir> <out dir> [--world HEX] [--center X,Y] [--radius N]
 //!                 [--skip-mips N] [--lod] [--sky] [--water] [--interiors N] <plugin>...
 //! Defaults: WastelandNV (000DA726), Goodsprings (-18,0), radius 2, skip 2 mips.
-//! Output: <out>/cells/*.nvc and <out>/tex/*.dds; copy the folder to ux0:data/newvitas/cooked.
+//! Output: <out>/cells/*.nvc and <out>/tex/*.dds; copy the folder to ux0:data/fnv/cooked.
 
 use nvv_cook::{Cooker, Vfs};
 use std::time::Instant;

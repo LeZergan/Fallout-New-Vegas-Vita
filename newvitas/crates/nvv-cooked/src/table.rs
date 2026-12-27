@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! The cooked folder's big lists (`actors/loose.txt`, `sound/ambient.txt`...) with their words
 //! read already. As text they are lines of words with a space between; taking 5.5 MB of that
 //! apart and reading its numbers held a worker of the Vita for 5.5 s (2026-12-25). A table has

@@ -41,17 +41,13 @@ Measured on a real Vita at 960x544. The aim is 30 frames a second.
 
 Both files are on the [Releases](https://github.com/LeZergan/Fallout-New-Vegas-PS-Vita-edition/releases) page.
 
-1. **On the PC:** unpack the cooker zip into a folder of its own, outside the game's folder. Start `New Vitas Cooker.exe` and press **Cook**. It only reads your game, and makes the data the Vita needs.
-2. **Copy:** on the Vita open VitaShell, press SELECT and connect USB. In the cooker press **Copy to the Vita**.
+1. **On the PC:** unpack the cooker zip into a folder of its own, outside the game's folder. Start `Fallout New Vegas Cooker.exe` and press **Cook**. It only reads your game, and makes the data the Vita needs.
+2. **Copy:** on the Vita open VitaShell, press SELECT and connect USB. Drag the `fnv` folder the cooker made into `data` on the card (it becomes `ux0:data/fnv`), or press **Copy to the Vita** in the cooker.
 3. **On the Vita:** install the `.vpk` with VitaShell and start the game.
-
-By hand, copy the finished `cooked` folder (without `_work`) to `ux0:data/newvitas/cooked`.
 
 **Updating:** install the new `.vpk` over the old one; saves stay. Then press **Update the game's data** in the new cooker and copy again.
 
-Saves, settings and `log.txt` are in `ux0:data/newvitas/`. Never share the cooked folder: it is made from your game.
-
-> The program, the cooker and the data folder still carry the name of the project this is based on, New Vitas.
+Saves and settings are in `ux0:data/fnv/`. Never share the `fnv` folder: it is made from your game.
 
 ## Controls
 
@@ -66,7 +62,7 @@ Saves, settings and `log.txt` are in `ux0:data/newvitas/`. Never share the cooke
 ### Mods
 1. Put your mods in the `mods` folder next to `nvv-cooker.exe`, just as you downloaded them: `.zip`, `.7z`, `.rar`, folders, or single `.esp`, `.esm` and `.bsa` files.
 2. Double-click `nvv-cooker.exe`. It unpacks them, puts the plugins in load order, says what it leaves out and why, and cooks them over the game: only what they change is made, so it is far quicker and smaller than the game's own cook.
-3. Copy them over (the cooker offers to; by hand: `profiles/Mods/cooked` to `ux0:data/newvitas/profiles/Mods/cooked`) and pick them in the **MODS** entry of the Vita's main menu. The plain game stays as it is, and each set of mods keeps its own saves.
+3. Copy them over (the cooker offers to, or drag the `fnv` folder over again) and pick them in the **MODS** entry of the Vita's main menu. The plain game stays as it is, and each set of mods keeps its own saves.
 
 `mods/order.txt` lists the mods: a later one wins over an earlier one, and a `-` before a name leaves that mod out. Mods dropped onto the cooker's icon make a set of their own. Mods already installed into the game's `Data` folder are found too (`--installed`).
 
@@ -77,13 +73,13 @@ Saves, settings and `log.txt` are in `ux0:data/newvitas/`. Never share the cooke
 **Experimental:** mods have had little testing in play so far.
 
 ### Bringing over a PC save (`.fos`)
-Drop any vanilla/DLC PC `.fos` save (and its `.nvse` co-save, if it has one) into `ux0:data/newvitas/import/` on your Vita — an **IMPORT** option will show up on the main menu to convert and load it right on the console. You can also convert saves on PC ahead of time:
+Drop any vanilla/DLC PC `.fos` save (and its `.nvse` co-save, if it has one) into `ux0:data/fnv/import/` on your Vita — an **IMPORT** option will show up on the main menu to convert and load it right on the console. You can also convert saves on PC ahead of time:
 
 ```powershell
 nvv-fosimport.exe "C:\Users\<you>\Documents\My Games\FalloutNV\Saves\Save 12.fos" cooked
 ```
 
-Then copy the generated save slot folder into `ux0:data/newvitas/saves/`. Your original `.fos` file is only read.
+Then copy the generated save slot folder into `ux0:data/fnv/saves/`. Your original `.fos` file is only read.
 
 ## Known limits
 
@@ -129,7 +125,7 @@ A build with `--features devscript` is for tests only: do not share it.
 
 ## Credits and licence
 
-- **[New Vitas](https://github.com/elpepi21/NVForever)** by `elpepi21`: the Vita port this edition is forked from.
+- **[the port](https://github.com/elpepi21/NVForever)** by `elpepi21`: the Vita port this edition is forked from.
 - **[NVForever](https://github.com/LootJunkieAzza/NVForever)** by `LootJunkieAzza` and contributors: file formats, game rules and scripts.
 - **[vitaGL](https://github.com/Rinnegatamante/vitaGL)** by `Rinnegatamante` and **[VitaSDK](https://vitasdk.org/)**.
 - **[GameOS SDK](https://github.com/shoui520/PSP2-GameOS)** by `shoui520`.

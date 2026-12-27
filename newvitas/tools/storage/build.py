@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build a separate, New Vitas-only variant of the supplied Bloxicon read accelerator.
+"""Build a separate, the port-only variant of the supplied Bloxicon read accelerator.
 
 Usage: python build.py PATH_TO_BLOXICON_STORAGE EMPTY_BUILD_DIR
 Requires VitaSDK on PATH. The original source and MIT attribution remain intact.
@@ -19,7 +19,7 @@ spec = (src / "bloxicon_storage.yml").read_text(encoding="utf-8")
 guard = 'memcmp(title, "RBXV00001", 10) == 0'
 if code.count(guard) != 1 or spec.count("bloxicon_storage:") != 1:
     raise SystemExit("Unrecognized source or title guard")
-code = code.replace("RBXV00001", "NVTS00001").replace("Bloxicon", "NewVitas").replace("bloxicon_storage", "nvv_storage")
+code = code.replace("RBXV00001", "NVTS00001").replace("Bloxicon", "FalloutNV").replace("bloxicon_storage", "nvv_storage")
 if 'memcmp(title, "NVTS00001", 10) == 0' not in code or "RBXV" in code:
     raise SystemExit("Wrong title")
 (out / "main.c").write_text(code, encoding="utf-8")

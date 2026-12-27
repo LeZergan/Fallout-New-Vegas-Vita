@@ -1,4 +1,4 @@
-//! New Vitas sound: the game's sound files decoded (Ogg Vorbis voices, WAV effects, MP3
+//! The port sound: the game's sound files decoded (Ogg Vorbis voices, WAV effects, MP3
 //! music; symphonia) and mixed into one 48 kHz stereo stream. The Vita app feeds the mix to
 //! `sceAudioOut` from a thread of its own; the PC tools write it to a WAV file.
 //!

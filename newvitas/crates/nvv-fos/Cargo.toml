@@ -1,6 +1,6 @@
 [package]
 name = "nvv-fos"
-description = "An original game's save (.fos) as a New Vitas save slot, on the PC (nvv-fosimport) and on the Vita (the main menu's IMPORT)"
+description = "An original game's save (.fos) as a the PS Vita port save slot, on the PC (nvv-fosimport) and on the Vita (the main menu's IMPORT)"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"

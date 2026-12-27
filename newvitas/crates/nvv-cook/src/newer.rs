@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Remakes the packed textures an older cooker made otherwise than this one would: those with a relief found
 //! since (`relief::normal_paths`) and the cut-outs whose small levels fade (`nvv_cooked::thin`). Only where the
 //! pack holds just what the older way makes of the game's file, byte for byte. They are written singly beside the

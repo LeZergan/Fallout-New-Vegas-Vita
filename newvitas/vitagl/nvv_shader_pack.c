@@ -1,4 +1,4 @@
-/* New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+/* the port. SPDX-License-Identifier: GPL-3.0-or-later
  * The compiled shaders a start needs, in one file. vitaGL keeps each in a file of its own: some
  * hundred openings, 1.5 to 4.5 s of every start while the rest of the boot reads the card too
  * (real Vita, 2026-12-24). A shader the pack lacks is read from its own file as before; when the

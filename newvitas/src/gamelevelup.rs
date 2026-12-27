@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! The level-up menu's state over NVForever's rules (`fnv_game::levelup`, docs
 //! spec-notes/levelup.md): the skills page, then at every other level the perks page.
 //!

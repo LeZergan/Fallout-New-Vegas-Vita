@@ -2660,7 +2660,7 @@ fn main() {
     out.faces_later = true;
     for (r, sig, cell) in refs {
         // A spawn template (`spawns.rs`): an actor base scripts create (PlaceAtMe), cooked
-        // as an actor of its own in a place nobody is in, keyed by its base; New Vitas draws
+        // as an actor of its own in a place nobody is in, keyed by its base; the port draws
         // the references the game creates from it.
         let template = templates.contains_key(&r);
         let (place, p) = if template {

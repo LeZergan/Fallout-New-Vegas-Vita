@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Test travel: with Settings > Gameplay > Test Mode on, TRIANGLE in the pause menu lists the
 //! main places in the story's order, every place on the maps, and the active quest's target,
 //! and puts the player there at once, found or not. For going round the game quickly to look

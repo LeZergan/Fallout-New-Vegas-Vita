@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// What the game's effects are played at against the voices, New Vitas playing a voice as it
+/// What the game's effects are played at against the voices, the port playing a voice as it
 /// is: the original has its effects at 1 and its voices at 0.6 (`fDefaultEffectsVolume`,
 /// `fDefaultVoiceVolume`) [observed by NVForever audio_out.rs `DEFAULT_VOLUMES`].
 pub const EFFECTS: f32 = 1.0 / 0.6;

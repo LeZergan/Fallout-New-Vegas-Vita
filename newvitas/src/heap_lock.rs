@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! newlib's heap lock with a way out of priority inversion. The Vita's kernel shares no time
 //! between threads: a background thread stopped inside `malloc` by busier ones kept the lock,
 //! and with it every thread that wanted memory, for as long as they ran. Who waits longer than

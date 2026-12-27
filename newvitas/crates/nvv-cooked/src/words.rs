@@ -259,7 +259,7 @@ pub fn setting(english: &str) -> Option<&'static str> {
     WORDS.iter().find(|(w, _)| *w == english).map(|(_, k)| *k)
 }
 
-/// New Vitas's own words that no setting of the game holds (its extra options, hints and
+/// The port's own words that no setting of the game holds (its extra options, hints and
 /// notices), in Russian: the copy's language is known from its settings (`Ui::own`).
 pub const RUSSIAN: [(&str, &str); 197] = [
     ("Inaccessible", "Недоступно"),

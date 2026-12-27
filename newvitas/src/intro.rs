@@ -5,7 +5,7 @@
 //! `cooked/video/intro.ogg`, its sound.
 //!
 //! The system's AvPlayer never showed a picture on the Vita (2026-11-29), so the film is
-//! decoded by New Vitas itself (`nvv_game::jpeg`), by two threads that run ahead of the clock:
+//! decoded by the port itself (`nvv_game::jpeg`), by two threads that run ahead of the clock:
 //! each decodes the next picture that is due, the main thread shows the newest picture whose
 //! time has come, never early, so the pictures come at even intervals. A device that cannot
 //! decode 24 pictures a second is measured in the first moments and given an easier mode

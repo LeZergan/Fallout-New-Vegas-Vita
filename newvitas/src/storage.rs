@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Test builds only, and only where `ux0:data/newvitas/storage.on` exists: the kernel module that
+//! Test builds only, and only where `ux0:data/fnv/storage.on` exists: the kernel module that
 //! speeds the card's large reads up. It takes 256 to 512 KiB of the kernel's own partition
 //! (ScePhyMemPartKD) for as long as the console runs. With 432 KiB free there at the game's start
 //! (console output of 2026-12-24) it left 176, the rest of the start used those up, and at 0 the
@@ -19,8 +19,8 @@ extern "C" {
 
 pub fn start() {
     const MODULE: &str = "ux0:app/NVTS00001/module/nvv_storage.skprx";
-    const MARKER: &str = "ux0:data/newvitas/storage.boot";
-    if !std::path::Path::new("ux0:data/newvitas/storage.on").exists() || !std::path::Path::new("app0:module/nvv_storage.skprx").is_file() {
+    const MARKER: &str = "ux0:data/fnv/storage.boot";
+    if !std::path::Path::new("ux0:data/fnv/storage.on").exists() || !std::path::Path::new("app0:module/nvv_storage.skprx").is_file() {
         crate::info!("Storage: standard reads");
         return;
     }

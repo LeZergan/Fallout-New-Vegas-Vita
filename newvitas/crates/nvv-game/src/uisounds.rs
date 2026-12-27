@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! The interface's own sounds (SOUN records of FalloutNV.esm, cooked by
 //! `nvv-actors --soun`, its `OWN` list) and when the Pip-Boy plays them.
 

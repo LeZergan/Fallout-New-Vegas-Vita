@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Zip files, read here: Windows' `tar` refuses one whose name, or a name inside, has letters the PC's own code
 //! page lacks (a Russian readme on an English Windows), and with it a whole translation (2026-12-25).
 

@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! The larger levels of textures that the plain pack leaves out (`textures/fine.*`).
 //!
 //! The Vita's own system has no room for people's clothes at more than a quarter of the game's

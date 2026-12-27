@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Solid surfaces that lie on others: a rug on a floor, a road on the ground. The original's are
 //! a tenth of a unit off what they lie on; cooked places are whole halves of a unit, which leaves
 //! many in the very plane of it, and the two flashed through one another as the view moved (the

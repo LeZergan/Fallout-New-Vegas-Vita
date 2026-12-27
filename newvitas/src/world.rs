@@ -8,7 +8,7 @@
 //! screen grabs a loose object, the rear pad's tap is V.A.T.S., START pauses. Flying,
 //! TRIANGLE held runs the clock fast and CIRCLE jumps to the next map marker.
 //!
-//! Prefers cooked cells (`ux0:data/newvitas/cooked`, made on the PC by `nvv-cook`): no NIF
+//! Prefers cooked cells (`ux0:data/fnv/cooked`, made on the PC by `nvv-cook`): no NIF
 //! decoding and a few draws per cell. Falls back to decoding the game's files on the Vita.
 
 use nvv_game::hud::Face;
@@ -733,7 +733,7 @@ pub struct World {
     /// off (`shoot_explosives`, at the next `fly`).
     explosive_shots: Vec<(Vec3, Vec3)>,
     /// Explosions scripts set off, waiting for the next flights' step (explosion, where,
-    /// who set it off), and what scripts asked for that New Vitas does not show yet (by
+    /// who set it off), and what scripts asked for that the port does not show yet (by
     /// kind, logged as it grows).
     /// Explosion, where, who set it off, and with which weapon (0 none).
     script_blasts: Vec<(u32, Vec3, u32, u32)>,
@@ -3301,7 +3301,7 @@ impl World {
                 crate::info!("Settings: {l}");
             }
         }
-        // The player where New Vitas has them (its cell loads there: scripts, actors' AI).
+        // The player where the port has them (its cell loads there: scripts, actors' AI).
         let interior = self.inside.as_ref().map(|i| i.0);
         let t_p = crate::now_us();
         let (line, moved) = self.game.sync_player(interior, self.world, self.body.pos, self.yaw);
@@ -3450,7 +3450,7 @@ impl World {
             }
             crate::info!("DetonatePlacedExplosives by {who:08X}: {n} charge(s) go off");
         }
-        // What the game tells and New Vitas used to drop: cells reset (the dead that respawn),
+        // What the game tells and the port used to drop: cells reset (the dead that respawn),
         // races and sexes changed, notes given, the lines for the log, the player's idle.
         for c in self.game.take_cell_resets() {
             crate::info!("Cell reset: {:08X} after {:.0} h away: {} actors back alive, {} containers refilled", c.cell, c.hours, c.respawned.len(), c.containers);
@@ -3481,7 +3481,7 @@ impl World {
         let unseen: usize = self.unseen.values().sum();
         if unseen >= self.unseen_told + 20 || (unseen > 0 && self.unseen_told == 0) {
             self.unseen_told = unseen;
-            crate::info!("Scripts asked for, not shown by New Vitas yet: {:?}", self.unseen);
+            crate::info!("Scripts asked for, not shown by the port yet: {:?}", self.unseen);
         }
         // The radiation the player takes: the HUD's meter ("+n RAD/SEC", whole rads at least
         // 1) and the Geiger counter's bursts, one a second, A under 5 rads a second, B under
@@ -4574,15 +4574,15 @@ impl World {
         let rate = if !self.walking && pad.buttons & SCE_CTRL_TRIANGLE != 0 { config::FAST_HOURS_PER_SECOND } else { config::TIMESCALE / 3600.0 };
         self.discover(dt);
         probe("sky.discover", &mut pt_sky);
-        // The game's clock and New Vitas's are one: a script that set GameHour (the
+        // The game's clock and the port's are one: a script that set GameHour (the
         // opening's 23:00, VCG00 stage 0; 8:00 as Doc Mitchell says goodbye, VCG01 stage
         // 200) moves the sky's; the day passing here runs the game's calendar, so the
         // scripts and the people's schedules read the time of day, and midnight the date.
         if let Some(h) = self.game.game_hour() {
-            // The first time, the game's own (a new game's opening sets it before New Vitas
+            // The first time, the game's own (a new game's opening sets it before the port
             // writes; a save brings its own).
             if self.hour_written.is_none_or(|w| (h - w).abs() > 0.01) {
-                crate::info!("Clock: the game's hour is {h:.2} (New Vitas had {:.2})", self.hour);
+                crate::info!("Clock: the game's hour is {h:.2} (the port had {:.2})", self.hour);
                 self.hour = h.rem_euclid(24.0);
             }
         }
@@ -5198,7 +5198,7 @@ impl World {
 
     /// Phase 4: NVForever decides who is in the world (enabled by its scripts), who is dead,
     /// and where the peaceful actors of the loaded area walk (its AI over its navmeshes);
-    /// New Vitas draws them there. Fights stay New Vitas's (hostile actors, and any it is
+    /// The port draws them there. Fights stay the port's (hostile actors, and any it is
     /// fighting): those actors are handed back to the AI where the fight leaves them.
     /// The player's teammates are drawn where NVForever has them: through a load door they
     /// come along into the interior or the other worldspace (and stay where one was told to
@@ -6800,7 +6800,7 @@ impl World {
                 }
             }
             // The weapon in hand follows the game: one a script gave or equipped
-            // (EquipItem, a quest's new gun) shows when New Vitas cooked it.
+            // (EquipItem, a quest's new gun) shows when the port cooked it.
             for &(i, r) in &near {
                 if self.combat.arms.hostile.contains_key(&r) {
                     continue;
@@ -7231,7 +7231,7 @@ impl World {
                         self.combat.peaceful.insert(id.0);
                     }
                 }
-                // NVForever has it fighting the player: New Vitas's fight takes it (its AI
+                // NVForever has it fighting the player: the port's fight takes it (its AI
                 // walked such actors up to the player, who never attacked: 2026-11-28).
                 if present && !a.states[i].dead && !self.combat.arms.hostile.contains_key(&id.0)
                     && !g.ai_off(id) && !g.awareness.tactics.flights.contains_key(&id) && g.combat_target_of(id) == Some(fnv_sim::FormId::PLAYER_REF) {
@@ -7343,7 +7343,7 @@ impl World {
                 g.end_detection_round();
             }
             // Who fights whom among the actors near, as NVForever's combat AI has it (not the
-            // player: that fight is above): New Vitas's fight moves them and lands their
+            // player: that fight is above): the port's fight moves them and lands their
             // blows (`Combat::rivals`).
             probe("st.attack", &mut pt);
             {
@@ -7667,7 +7667,7 @@ impl World {
             }
         }
         ai_mark(2, &mut ai_t);
-        // Drawn where the AI has them; a fight (New Vitas's) takes an actor over.
+        // Drawn where the AI has them; a fight (the port's) takes an actor over.
         let mut a = actors.borrow_mut();
         let walkers: Vec<u32> = gai.ai.agents.keys().map(|k| k.0).collect();
         // The player stands in a walker's way as the walker in the player's
@@ -8084,7 +8084,7 @@ impl World {
     }
 
     /// What was taken from a body or a container (NVForever's inventory): logged, shown,
-    /// and a gun New Vitas has cooked joins the carried ones.
+    /// and a gun the port has cooked joins the carried ones.
     fn after_taking(&mut self, from: &str, got: Vec<(String, i32)>) {
         let msg = if got.is_empty() {
             "Empty".to_string()
@@ -8129,7 +8129,7 @@ impl World {
         }
     }
 
-    /// The weapons New Vitas can hold follow NVForever's inventory: each weapon there with
+    /// The weapons the port can hold follow NVForever's inventory: each weapon there with
     /// a cooked file joins the carried ones (those a script gives: the pre-order packs' at
     /// the opening were missing from the Pip-Boy until a container was searched,
     /// 2026-11-29); one no longer there leaves (not the one in hand).
@@ -8230,7 +8230,7 @@ impl World {
 
     /// The held gun's rounds follow NVForever's inventory when the player has that gun
     /// there: the shots fired since the last sync are taken from it, then the magazine and
-    /// the reserve are what it holds. A gun only New Vitas knows keeps its own count.
+    /// the reserve are what it holds. A gun only the port knows keeps its own count.
     /// One type feeds the gun at a time. Keep the last type for the HUD
     /// when completely empty. No inventory vector allocation per frame.
     fn ammo_type(&self) -> Option<u32> {
@@ -8364,7 +8364,7 @@ impl World {
     }
 
     /// The XP meter (`nvv_game::xpmeter`): reads the player's experience (NVForever's, else
-    /// New Vitas's own count), plays its sounds; its time runs while the HUD is up.
+    /// The port's own count), plays its sounds; its time runs while the HUD is up.
     fn step_xp_meter(&mut self, dt: f32) {
         use nvv_game::xpmeter::{Standing, GAIN_SOUND, LEVEL_UP_SOUND};
         let now = match self.game.level_view() {
@@ -9002,7 +9002,7 @@ impl World {
     }
 
     /// NVForever's game begun: a save that kept hotkeys in its game gives them; an older
-    /// one (only New Vitas's `save.txt` had them) gets New Vitas's.
+    /// one (only the port's `save.txt` had them) gets the port's.
     fn hotkeys_adopt(&mut self) {
         match self.game.hotkeys() {
             Some(keys) if keys.iter().any(Option::is_some) => self.hotkeys = keys,
@@ -10716,7 +10716,7 @@ impl World {
         };
         let b = |m: u32| pressed & m != 0;
         // The name: the Vita's own keyboard comes up first; the name it enters is taken (as
-        // Done). Closed without one, New Vitas's keys stay; R brings the Vita's back.
+        // Done). Closed without one, the port's keys stay; R brings the Vita's back.
         let mut typed = false;
         if let Sheet::Name { text, limit, .. } = &mut c.sheet {
             if let Some(ime) = self.ime.as_mut() {
@@ -10743,7 +10743,7 @@ impl World {
                     Some(None) => self.ime = None,
                 }
             } else if (!self.ime_offered && !cfg!(feature = "devscript")) || b(SCE_CTRL_RTRIGGER) {
-                // A scripted test types with New Vitas's keys: the Vita's would wait for a person.
+                // A scripted test types with the port's keys: the Vita's would wait for a person.
                 self.ime_offered = true;
                 // An empty box to type in while the name is still the game's default.
                 let title = self.phrase("What is your name?");
@@ -10811,7 +10811,7 @@ impl World {
         0
     }
 
-    /// The original's menu that a page of New Vitas stands in for: the container's, or the
+    /// The original's menu that a page of the port stands in for: the container's, or the
     /// Pip-Boy's of the tab shown.
     fn page_code(&self) -> Option<u16> {
         use fnv_game::game::menus;
@@ -11133,7 +11133,7 @@ impl World {
             .min_by(|x, y| x.1.total_cmp(&y.1))
     }
 
-    /// The name New Vitas shows for a reference (a placed NPC's), else empty.
+    /// The name the port shows for a reference (a placed NPC's), else empty.
     fn actor_name(&self, r: u32) -> String {
         self.actors.as_ref().and_then(|a| a.borrow().placed.iter().find(|p| p.form_id == r).map(|p| p.name.clone())).unwrap_or_default()
     }
@@ -13479,7 +13479,7 @@ impl World {
     }
 
     /// The test room's scene (devscript `cast`, and again on SELECT+R or whenever the file
-    /// changes): `ux0:data/newvitas/testroom.txt`, else [`DEFAULT_SCENE`]. Each `cast` is
+    /// changes): `ux0:data/fnv/testroom.txt`, else [`DEFAULT_SCENE`]. Each `cast` is
     /// brought in by the game's own script functions (so the game, its AI and the fight see
     /// it moved there), calmed, enabled, alive and healed; `hour` sets the time, `run` any
     /// line of game script on the player. Nothing is rebuilt to change a test: push the file.
@@ -15601,7 +15601,7 @@ impl World {
                             crate::info!("{}: hour {} of {} passed (GameHour {:.2}, GameDaysPassed {:.2})", if w.sleep { "sleep" } else { "wait" }, w.passed, w.hours, c[3], c[4]);
                         }
                         None => {
-                            // No game: New Vitas's own clock moves on.
+                            // No game: the port's own clock moves on.
                             self.hour = (self.hour + 1.0).rem_euclid(24.0);
                             w.passed += 1;
                         }
@@ -18531,7 +18531,7 @@ impl World {
         probe("fly.ends", &mut pt);
     }
 
-    /// A uniform roll in [0, 1) from New Vitas's own small generator.
+    /// A uniform roll in [0, 1) from the port's own small generator.
     fn roll(&mut self) -> f32 {
         self.vats_rng ^= self.vats_rng << 13;
         self.vats_rng ^= self.vats_rng >> 17;
@@ -19060,7 +19060,7 @@ impl World {
                 if h.died {
                     s.dead = true;
                 } else if h.health > 0.0 && s.dead {
-                    // New Vitas's own count would have killed it; NVForever's health has it
+                    // The port's own count would have killed it; NVForever's health has it
                     // standing. Its fall is undone too: the fight had begun tipping it over in
                     // this very frame, and an actor part-fallen and alive counts as out cold
                     // and is left alone for good (wounded raiders stood frozen, 2026-11-30).
@@ -19371,7 +19371,7 @@ impl World {
                 self.toast = Some((format!("{{Level}} {}", self.progress.level), 3.0));
             }
         }
-        // New Vitas's own count (no rules: the rules' lines are above).
+        // The port's own count (no rules: the rules' lines are above).
         if !self.game.running() {
             for (name, left, killed) in &ev.hits {
                 crate::info!("Hit {name}: {left:.0} health left{}", if *killed { ", killed" } else { "" });
@@ -19538,7 +19538,7 @@ impl World {
                         _ => nvv_game::hud::SneakWord::Danger,
                     }
                 };
-                // New Vitas's own fight counts as the game's.
+                // The port's own fight counts as the game's.
                 let w = if self.combat.engaged > 0 { nvv_game::hud::SneakWord::Danger } else { w };
                 if w != self.sneak_word {
                     crate::info!("HUD: sneak {}", w.text());
@@ -19720,7 +19720,7 @@ impl World {
             // STATS: the selected S.P.E.C.I.A.L., skill or perk's picture and description;
             // DATA: the date as its heading writes it, month first ("10.25.81, 9:29").
             // STATS' S.P.E.C.I.A.L. and Skills: the game's current values (the Vigor Tester's,
-            // the tags', the traits' and perks'); New Vitas's own start values without it.
+            // the tags', the traits' and perks'); the port's own start values without it.
             let nv_stats = self.game.player_stats();
             if self.pipboy.special_names.is_empty() {
                 self.pipboy.special_names = self.game.special_names();
@@ -20338,7 +20338,7 @@ impl World {
         self.restore(&sv);
     }
 
-    /// Writes the game into save slot `kind` (`nvv_game::saves`): New Vitas's save and
+    /// Writes the game into save slot `kind` (`nvv_game::saves`): the port's save and
     /// NVForever's game together, on a worker when `background`. Not while dead (the game
     /// would come back dead).
     fn write_slot(&mut self, kind: nvv_game::saves::Kind, background: bool, selected: Option<nvv_game::saves::Slot>) -> bool {
@@ -22528,7 +22528,7 @@ impl World {
                     self.pipboy.msg = l.clone();
                     self.item_said(l);
                 }
-                // A gun New Vitas has cooked, now held in NVForever's inventory: in hand; or unequipped -> Fists.
+                // A gun the port has cooked, now held in NVForever's inventory: in hand; or unequipped -> Fists.
                 if self.game.is_equipped(id) && cooked_weapon_names().contains_key(&id) {
                     self.equip(id);
                 } else if was_active && !self.game.is_equipped(id) && id != nvv_game::weapon::FISTS_ID {
@@ -22570,7 +22570,7 @@ impl World {
 
     /// NVForever's reaction to the player's hits (`GameLayer::react_to_hits`): the victim
     /// turns on the player and its allies and comrades near take it up, as in the
-    /// original; who fights the player now joins New Vitas's fight with the gun it holds,
+    /// original; who fights the player now joins the port's fight with the gun it holds,
     /// a cowardly one or a child flees instead, and `cower` (fleeing ones far enough off)
     /// get the idle tree's cower.
     fn hit_reactions(&mut self, cower: &[usize]) {
@@ -23142,7 +23142,7 @@ impl World {
                 self.hour_written = Some(self.hour);
                 hours
             }
-            // No game: New Vitas's own clock moves on.
+            // No game: the port's own clock moves on.
             None => {
                 let hours = crate::gamerest::travel_hours(way, nvv_phys::RUN_SPEED, f64::from(config::TIMESCALE));
                 self.hour = (self.hour + hours as f32).rem_euclid(24.0);
@@ -23598,7 +23598,7 @@ impl World {
             if self.game.running() {
                 // The game uses the door: its script runs (GSDocMitchellDoorScript notes the
                 // player left), a destroyed or locked one stays shut, and one that opens
-                // takes the player through in the game, which New Vitas follows
+                // takes the player through in the game, which the port follows
                 // (`GameLayer::sync_player`).
                 let before = self.game.player_place();
                 match self.game.activate_ref(d.form_id) {

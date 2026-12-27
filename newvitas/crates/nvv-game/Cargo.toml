@@ -1,10 +1,14 @@
 [package]
 name = "nvv-game"
-description = "New Vitas gameplay on top of the renderer and the physics: combat"
+description = "the PS Vita port gameplay on top of the renderer and the physics: combat"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
+
+[features]
+# The test builds' own settings (Test Mode).
+devscript = []
 
 [dependencies]
 crc32fast = "1"

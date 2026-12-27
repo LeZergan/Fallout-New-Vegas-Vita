@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! The cooked folder's single files in one pack: `data/data.idx` and `data/data.000`... Some 5,900
 //! files (lists, skeletons, sounds, music, pictures of the interface) cost the Vita's card some
 //! 57 ms each to open or even to ask for; the pack's index is read once at the start and says

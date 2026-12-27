@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! What a cook is made of: the cooker's steps that made it, and which making of each (`name:2` in
 //! the cooker's `steps.txt`). The game reads every cook, an older one too, and says in its log what
 //! that one lacks, so that a fault of old data is not looked for in the game. Nothing depends

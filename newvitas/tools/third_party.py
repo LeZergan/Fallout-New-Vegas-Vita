@@ -8,7 +8,7 @@ import pathlib
 import subprocess
 import sys
 
-NATIVE = """New Vitas is free software under the GNU General Public License, version 3 or later: see
+NATIVE = """This program is free software under the GNU General Public License, version 3 or later: see
 LICENSE.txt. Its source: https://github.com/elpepi21/NVForever (branch newvitas-source).
 
 It is made with these C libraries:

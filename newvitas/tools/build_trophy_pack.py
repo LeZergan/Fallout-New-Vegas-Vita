@@ -1,4 +1,4 @@
-"""Generate New Vitas' unsigned Vita trophy set from a local cooked catalog."""
+"""Generate Fallout: New Vegas' unsigned Vita trophy set from a local cooked catalog."""
 
 import argparse
 import hashlib
@@ -100,9 +100,9 @@ def describe(trophy, title, lang):
         ("Finish three two-star Arsenal challenges.", "Completa tres desafíos de dos estrellas del Arsenal."),
         ("Finish three three-star Arsenal challenges.", "Completa tres desafíos de tres estrellas del Arsenal."),
     )
-    notes = {"french": "Remplissez les conditions de ce défi dans New Vitas.",
-             "german": "Erfülle die Bedingungen dieser Herausforderung in New Vitas.",
-             "italian": "Soddisfa i requisiti di questa sfida in New Vitas."}
+    notes = {"french": "Remplissez les conditions de ce défi dans Fallout: New Vegas.",
+             "german": "Erfülle die Bedingungen dieser Herausforderung in Fallout: New Vegas.",
+             "italian": "Soddisfa i requisiti di questa sfida in Fallout: New Vegas."}
     if lang in notes:
         return notes[lang]
     objective = base[trophy - 1] if trophy <= 30 else dlc[trophy - 51]
@@ -115,8 +115,8 @@ def manifest(catalog, lang=None):
     xml.SubElement(root, "trophyset-version").text = "01.00"
     xml.SubElement(root, "parental-level", {"license-area": "default"}).text = "0"
     if lang:
-        xml.SubElement(root, "title-name").text = "New Vitas"
-        xml.SubElement(root, "title-detail").text = "New Vitas"
+        xml.SubElement(root, "title-name").text = "Fallout: New Vegas"
+        xml.SubElement(root, "title-detail").text = "Fallout: New Vegas"
     for index, name in enumerate(GROUPS, 1):
         entry = xml.SubElement(root, "group", id=f"{index:03}")
         if lang:

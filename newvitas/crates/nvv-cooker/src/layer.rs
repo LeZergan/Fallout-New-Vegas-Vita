@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! The mods' layer (nvv_cooked::files): of a cook made over the plain game's, only what differs.
 
 use nvv_cooked::datapack::{self, DataPack};

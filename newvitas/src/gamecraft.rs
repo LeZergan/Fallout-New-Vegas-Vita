@@ -1,6 +1,6 @@
 //! Crafting: the recipe menu a workbench, a campfire or a reloading bench opens
 //! (`ShowRecipeMenu`, MenuMode 1077: NVForever's `fnv_game::crafting` keeps the recipes,
-//! their categories and the request; New Vitas draws the menu and makes the recipe)
+//! their categories and the request; the port draws the menu and makes the recipe)
 //! [NVForever docs/spec-notes/crafting.md].
 //!
 //! The menu lists the recipes the station's category (or subcategory) holds whose

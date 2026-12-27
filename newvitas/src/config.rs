@@ -70,7 +70,7 @@ pub const PHYCONT_MARGIN: u32 = MIB;
 
 /// The intro film before a new game (`intro.rs`). The system's AvPlayer never decoded a picture on
 /// the device (every try, 2026-11-29: 10 s of black, and a hang on the restart), so the film is
-/// decoded by New Vitas itself from `video/intro.nvj` (pictures as JPEGs, `nvv_game::jpeg`), on a
+/// decoded by the port itself from `video/intro.nvj` (pictures as JPEGs, `nvv_game::jpeg`), on a
 /// thread of its own, the pictures a slow frame misses skipped. Off if it ever hangs the device.
 pub const INTRO_FILM: bool = true;
 
@@ -84,18 +84,18 @@ pub const EXPECTED_ARM_MHZ: i32 = 444;
 /// it sets the highest profile an app may set itself, ARM 444 / bus 222 / GPU 222 / xbar 166
 /// MHz (the user's port, vita/nvv-game/native/nvv_render.c `nvv_platform_profile`). The
 /// system puts its own clocks back when the game closes.
-pub const STOCK_CLOCKS_FILE: &str = "ux0:data/newvitas/stock-clocks.txt";
+pub const STOCK_CLOCKS_FILE: &str = "ux0:data/fnv/stock-clocks.txt";
 /// "timer" paces frames with the CPU timer and flips on the next vblank; anything else (the
 /// default) flips every second vblank (vitaGL swap interval 2, triple buffered).
-pub const PACING_FILE: &str = "ux0:data/newvitas/pacing.txt";
+pub const PACING_FILE: &str = "ux0:data/fnv/pacing.txt";
 pub const EXPECTED_GPU_MHZ: i32 = 222;
 
-pub const DATA_DIR: &str = "ux0:data/newvitas";
-pub const LOG_FILE: &str = "ux0:data/newvitas/log.txt";
+pub const DATA_DIR: &str = "ux0:data/fnv";
+pub const LOG_FILE: &str = "ux0:data/fnv/log.txt";
 /// Where the user's own game files go on the memory card.
-pub const GAME_DATA_DIR: &str = "ux0:data/newvitas/Data";
+pub const GAME_DATA_DIR: &str = "ux0:data/fnv/Data";
 /// The ESM store's saved index (rebuilt when a plugin's size or date changes).
-pub const ESM_INDEX_FILE: &str = "ux0:data/newvitas/cache/esm-index.bin";
+pub const ESM_INDEX_FILE: &str = "ux0:data/fnv/cache/esm-index.bin";
 /// Bytes of decompressed records the ESM store keeps between reads (LRU).
 pub const RECORD_CACHE: usize = 8 * MIB as usize;
 /// NVForever's NIF block layouts, shipped inside the VPK.
@@ -134,27 +134,27 @@ pub const DOOR_AHEAD: f32 = 1500.0;
 /// frame, none at 9 ms (19 -> 22 fps); that was before the parameter buffer grew to 24 MiB
 /// (2026-12-24), so to be measured again. 2x takes 2.6 MiB more for the picture's depth. The user's earlier port drew without it too (vita/nvv-game/native/
 /// nvv_render.c, `multisampleMode` SCE_GXM_MULTISAMPLE_NONE).
-pub const ANTIALIAS_FILE: &str = "ux0:data/newvitas/antialias.txt";
+pub const ANTIALIAS_FILE: &str = "ux0:data/fnv/antialias.txt";
 /// The size the world is drawn at, which the Vita's display scales to its 960x544 panel:
 /// 960 by default, 720 or 640 to reduce fill cost. Same modes as the user's
 /// vita/nvv-game/native/nvv_render.c nvv_render_set_resolution. On this renderer
 /// Goodsprings runs B/B2 held 30 fps at both 720 and 960 without MSAA.
-pub const RESOLUTION_FILE: &str = "ux0:data/newvitas/resolution.txt";
+pub const RESOLUTION_FILE: &str = "ux0:data/fnv/resolution.txt";
 /// Cooked cells and textures from `nvv-cook` (copy the PC's `cooked` folder here): the plain
 /// game's. A mod is a layer over it, or a whole cook of its own (see [`cooked_dir`]).
-pub const BASE_COOKED_DIR: &str = "ux0:data/newvitas/cooked";
+pub const BASE_COOKED_DIR: &str = "ux0:data/fnv/cooked";
 /// The mods, as `nvv-cooker` makes them: a folder each, `mods/<name>`, and `mods/All together`.
-pub const MODS_DIR: &str = "ux0:data/newvitas/mods";
+pub const MODS_DIR: &str = "ux0:data/fnv/mods";
 /// The saves played with each: `mod-saves/<name>/saves`, apart from the mods so that taking one off the card or
 /// copying a new version of it leaves them.
-pub const MOD_SAVES_DIR: &str = "ux0:data/newvitas/mod-saves";
-const OLD_PROFILES_DIR: &str = "ux0:data/newvitas/profiles";
+pub const MOD_SAVES_DIR: &str = "ux0:data/fnv/mod-saves";
+const OLD_PROFILES_DIR: &str = "ux0:data/fnv/profiles";
 /// The original game's saves (`.fos`, with their `.nvse` co-saves) put here from the PC are
 /// offered by the main menu's IMPORT; they are only read.
-pub const IMPORT_DIR: &str = "ux0:data/newvitas/import";
+pub const IMPORT_DIR: &str = "ux0:data/fnv/import";
 /// The mod played: its folder's name on the first line; none (or one no longer on the card)
 /// is the plain game.
-pub const PROFILE_FILE: &str = "ux0:data/newvitas/playing-mod.txt";
+pub const PROFILE_FILE: &str = "ux0:data/fnv/playing-mod.txt";
 
 /// The profile played, and the one chosen that cannot be, with why.
 #[derive(Default)]

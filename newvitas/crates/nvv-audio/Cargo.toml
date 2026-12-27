@@ -1,6 +1,6 @@
 [package]
 name = "nvv-audio"
-description = "New Vitas sound: decoding (Ogg Vorbis, WAV, MP3) and a stereo mixer, the same on the Vita and the PC"
+description = "the PS Vita port sound: decoding (Ogg Vorbis, WAV, MP3) and a stereo mixer, the same on the Vita and the PC"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"

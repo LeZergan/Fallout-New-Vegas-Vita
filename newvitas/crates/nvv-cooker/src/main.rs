@@ -1,4 +1,4 @@
-//! nvv-cooker: makes New Vitas's data from your own copy of Fallout: New Vegas (Steam, GOG or
+//! nvv-cooker: makes the PS Vita data from your own copy of Fallout: New Vegas (Steam, GOG or
 //! Epic), and from your mods.
 //!
 //! The simple way: double-click it. It finds the game, cooks it, cooks what lies in the `mods`
@@ -10,7 +10,7 @@
 //! `-` before a name leaves that mod out. Or drop mods onto the cooker's icon: those make a set of
 //! their own. A mod with an installer gets what it recommends, and its choices are written beside it
 //! (`<mod>.choices.txt`) to be changed. Mods already in the game's Data folder: `--installed`.
-//! Each mod is cooked by itself into a folder of its name in `cooked-mods` (on the Vita: `ux0:data/newvitas/mods`), and
+//! Each mod is cooked by itself into a folder of its name in `cooked-mods` (on the Vita: `ux0:data/fnv/mods`), and
 //! with several there is one more folder, `All together`. The Vita picks one in its MODS screen; the plain game stays as it is, and mods take only the room of what they change.
 //! Data, textures, models, sounds and quests work; script extenders (NVSE, JIP) and ENB cannot.
 //!
@@ -30,7 +30,7 @@
 //!                         game alone, no additions, and those of an earlier cook are taken away. Else gameos
 //!   --jobs <n>            steps side by side (else as many as the PC's memory allows)
 //!   --verbose             everything the tools say, on the screen too (it is in cook-log.txt)
-//!   --ui, --look          for the window over it (New Vitas Cooker.exe)
+//!   --ui, --look          for the window over it (Fallout New Vegas Cooker.exe)
 //!   --list, --only <step>, --from <step>, --steps <file>   for work on the cooker itself
 //!
 //! Which copy of the game: any for the PC, of any shop and language, with or without add-ons, wherever it lies; also
@@ -45,10 +45,11 @@
 //! the shop installed the game once a language, the English one is cooked unless `--game` names another. A Chinese text has its characters
 //! drawn from a font of this PC (`NVV_CJK_FONT` names another).
 //!
-//! Nothing of the game is in New Vitas or in this program: what it writes comes from the copy it is
+//! Nothing of the game is in the port or in this program: what it writes comes from the copy it is
 //! pointed at, for that player's own use. The game's folder is only read.
 
 mod achievements;
+mod card;
 mod check;
 mod find;
 mod fomod;
@@ -69,7 +70,7 @@ use std::time::Instant;
 /// The steps, built in (`--steps` reads another list).
 const STEPS: &str = include_str!("steps.txt");
 
-/// The plugins New Vitas plays, in their load order: the game, its add-ons, the packs. Only
+/// The plugins the port plays, in their load order: the game, its add-ons, the packs. Only
 /// `FalloutNV.esm` is required; the others are used when the copy has them.
 const LOAD_ORDER: [&str; 10] = [
     "FalloutNV.esm",
@@ -346,7 +347,7 @@ fn main() {
         report::turn_on();
     }
     speed::own();
-    println!("New Vitas cooker {}", env!("CARGO_PKG_VERSION"));
+    println!("Fallout: New Vegas Cooker {}", env!("CARGO_PKG_VERSION"));
     println!("It makes the Vita's data from your own copy of Fallout: New Vegas. The game's folder is only read.\n");
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
 
@@ -522,6 +523,15 @@ fn main() {
         }
     }
 
+    // The folder to drag onto the card: only what the Vita needs.
+    let mods_made: Vec<PathBuf> = std::fs::read_dir(&ours).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("layer.txt").is_file()).collect();
+    let ready = card::folder(&out);
+    let whole = if only.is_some() || from.is_some() && !k.marked(&out) { Err("the cook is not whole".to_string()) } else { card::make(&out, &mods_made, &ready) };
+    match &whole {
+        Ok(()) => println!("\nFor the Vita: {}\nDrag this folder onto the card, into ux0:data (it becomes ux0:data/fnv).", ready.display()),
+        Err(e) => println!("\nThe folder {} could not be made ({e}). \"Copy to the Vita\" works without it.", ready.display()),
+    }
+
     // Straight to the Vita when it is connected (VitaShell's USB), or the card named.
     let sent = card_to_copy(opt("--card"), has("--copy"), has("--no-copy")).and_then(|card| {
         let Some(card) = card else { return Ok(false) };
@@ -539,9 +549,13 @@ fn main() {
     }
     if !copied {
         println!("\nTo the Vita (VitaShell: SELECT for USB, then run the cooker again and say yes; or by FTP):");
-        println!("  {}  ->  ux0:data/newvitas/cooked   (without its _work folder)", out.display());
-        for l in &made {
-            println!("  {}  ->  ux0:data/newvitas/mods/{}", l.display(), l.file_name().unwrap_or_default().to_string_lossy());
+        if whole.is_ok() {
+            println!("  {}  ->  ux0:data", ready.display());
+        } else {
+            println!("  {}  ->  ux0:data/fnv/cooked   (without its _work folder)", out.display());
+            for l in &made {
+                println!("  {}  ->  ux0:data/fnv/mods/{}", l.display(), l.file_name().unwrap_or_default().to_string_lossy());
+            }
         }
     }
     if let Err(e) = sent {
@@ -549,7 +563,7 @@ fn main() {
         wait_if_own_window();
         std::process::exit(3);
     }
-    report::tell("ready", &[&out.to_string_lossy(), if copied { "copied" } else { "" }]);
+    report::tell("ready", &[&out.to_string_lossy(), if copied { "copied" } else { "" }, &if whole.is_ok() { ready.to_string_lossy().into_owned() } else { String::new() }]);
     if !made.is_empty() {
         println!("On the Vita, choose the mods in the main menu's MODS screen.");
     }
@@ -695,7 +709,7 @@ fn fail(msg: &str) -> ! {
 /// a terminal it ends at once (2026-12-03: on another PC it "did not open", its window gone
 /// with its error).
 /// The drives VitaShell shows over USB (SELECT in VitaShell, ux0: as a drive: `id.dat`,
-/// `app` and `data` at its root), those holding New Vitas's folder first.
+/// `app` and `data` at its root), those holding the port's folder first.
 fn vita_cards() -> Vec<String> {
     let mut found: Vec<(bool, String)> = (b'C'..=b'Z')
         .map(|l| format!("{}:", l as char))
@@ -703,7 +717,7 @@ fn vita_cards() -> Vec<String> {
             let r = PathBuf::from(format!("{d}\\"));
             r.join("id.dat").is_file() && r.join("app").is_dir() && r.join("data").is_dir()
         })
-        .map(|d| (!PathBuf::from(format!("{d}\\data\\newvitas")).is_dir(), d))
+        .map(|d| (!PathBuf::from(format!("{d}\\data\\fnv")).is_dir(), d))
         .collect();
     found.sort();
     found.into_iter().map(|(_, d)| d).collect()
@@ -756,7 +770,7 @@ fn card_to_copy(given: Option<String>, copy: bool, never: bool) -> Result<Option
 /// Whether the game's data on the card is the cook in `out`, so that mods made over it can go there alone.
 fn card_has(out: &Path, card: &str) -> Result<(), String> {
     let id = |f: &Path| std::fs::read_to_string(f.join("cook-id.txt")).ok().map(|t| t.trim().to_string());
-    let same = id(out).is_some() && id(out) == id(Path::new(&format!("{card}\\data\\newvitas\\cooked")));
+    let same = id(out).is_some() && id(out) == id(Path::new(&format!("{card}\\data\\fnv\\cooked")));
     if same { Ok(()) } else { Err("the game's data on the Vita is another cook than the one these mods are for. Copy the game too (without --mods-only).".to_string()) }
 }
 
@@ -775,8 +789,8 @@ fn to_write(from: &Path, to: &Path) -> (u64, u64) {
 /// played. Of mods, files the card has from before and the set has no longer go too.
 fn copy_to_card(out: &Path, card: &str, profile: Option<&str>) -> Result<(), String> {
     let dest = match profile {
-        Some(p) => format!("{card}\\data\\newvitas\\mods\\{p}"),
-        None => format!("{card}\\data\\newvitas\\cooked"),
+        Some(p) => format!("{card}\\data\\fnv\\mods\\{p}"),
+        None => format!("{card}\\data\\fnv\\cooked"),
     };
     println!("\nCopying {} to the Vita: {dest} (only what changed) ...", if profile.is_some() { "the mods" } else { "the game" });
     // Before anything there is touched.

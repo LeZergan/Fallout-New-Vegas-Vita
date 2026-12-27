@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! A copy of the game that was downloaded as several .zip files (Google Drive cuts a large folder into
 //! `<name>-<time>-001.zip` and on, each with other files of it), of which some are not unpacked yet: which files are
 //! still in them, and unpacking those. Nothing that is there is written over but an

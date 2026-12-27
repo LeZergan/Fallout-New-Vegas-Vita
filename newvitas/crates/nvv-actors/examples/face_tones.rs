@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! The colour each NPC's FaceGen values add to its face, by our rules and as the game's own baked
 //! pictures have it (`textures\characters\facemods\falloutnv.esm\<id>_0.dds`): with the race's values added and without.
 //! Usage: face_tones <Data dir> <NIF schema dir> <ESM schema dir>

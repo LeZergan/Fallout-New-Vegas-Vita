@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 /// The Geiger counter's bursts, weakest first [NVForever radiation.md §5].
 pub const GEIGER: [&str; 3] = ["UIPipBoyRadiationA", "UIPipBoyRadiationB", "UIPipBoyRadiationC"];
 
-/// Other sounds New Vitas plays itself: the Mysterious Stranger's theme as he comes in
+/// Other sounds the port plays itself: the Mysterious Stranger's theme as he comes in
 /// V.A.T.S. [NVForever vats-mode.md §18.2]; the player's getting on and off furniture
 /// (the sounds the clips' text keys name, `actors/player_furniture.txt`); the death's
 /// sting (MUSDeath, `fx\mus\mus_death.wav`, the SOUN the default objects' death music
@@ -155,7 +155,7 @@ pub fn cook(lo: &LoadOrder, out: &mut Out) -> String {
             }
         }
     }
-    // The Geiger counter's three bursts (NVForever radiation.md §5): played by New Vitas
+    // The Geiger counter's three bursts (NVForever radiation.md §5): played by the port
     // itself while the player takes radiation, not by a script.
     for (pi, recs) in lo.records.iter().enumerate() {
         for r in recs.iter().filter(|r| &r.header.sig == b"SOUN") {

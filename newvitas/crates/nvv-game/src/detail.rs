@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! What the Quality setting asks for, on the Vita's own system and under GameOS.
 //!
 //! GameOS gives the game some 100 MiB more memory and an eighth more of the processor; the GPU

@@ -1,9 +1,9 @@
-# Builds New Vitas's cooker and the tools it runs (Windows, release) and gathers them, with
-# NVForever's schemas, in dist\newvitas-cooker\: the folder a player unzips and runs
+# Builds the port's cooker and the tools it runs (Windows, release) and gathers them, with
+# NVForever's schemas, in dist\fallout-new-vegas-cooker\: the folder a player unzips and runs
 # nvv-cooker.exe from. Nothing of the game goes in it (the tools read the player's own copy).
-# Usage: powershell -File package-cooker.ps1 [-Out dist\newvitas-cooker] [-Zip]
+# Usage: powershell -File package-cooker.ps1 [-Out dist\fallout-new-vegas-cooker] [-Zip]
 #   -Zip: also <Out>-<version>.zip, for a release, and its SHA-256.
-param([string]$Out = "dist\newvitas-cooker", [switch]$Zip)
+param([string]$Out = "dist\fallout-new-vegas-cooker", [switch]$Zip)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -54,7 +54,7 @@ Remove-Item Env:\CFLAGS_x86_64_pc_windows_msvc, Env:\CXXFLAGS_x86_64_pc_windows_
 # Only a folder this script made before is replaced, and never one that holds a cook or mods.
 if (Test-Path $Out) {
     if (-not (Test-Path "$Out\nvv-cooker.exe")) { throw "$Out is there and is not an earlier cooker folder" }
-    foreach ($kept in "cooked", "cooked-mods", "mods", "profiles") { if (Test-Path "$Out\$kept") { throw "$Out holds '$kept': move it first" } }
+    foreach ($kept in "fnv", "cooked", "cooked-mods", "mods", "profiles") { if (Test-Path "$Out\$kept") { throw "$Out holds '$kept': move it first" } }
     Remove-Item $Out -Recurse -Force
 }
 New-Item -ItemType Directory -Force $Out | Out-Null
@@ -70,29 +70,30 @@ function Add-Program([string]$From, [string]$To) {
     Copy-Item $From $To
 }
 foreach ($b in $bins) { Add-Program "$target\$triple\release\$($b[1]).exe" "$Out\$($b[1]).exe" }
-Add-Program "$target\$triple\release\nvv-cooker-ui.exe" "$Out\New Vitas Cooker.exe"
+Add-Program "$target\$triple\release\nvv-cooker-ui.exe" "$Out\Fallout New Vegas Cooker.exe"
 # NVForever's schemas (GPL-3.0, its clean-room format descriptions), read by the tools.
 New-Item -ItemType Directory -Force "$Out\schemas" | Out-Null
 Copy-Item "..\nvforever\schemas\fnv" "$Out\schemas\fnv" -Recurse
 Copy-Item "..\nvforever\schemas\nif" "$Out\schemas\nif" -Recurse
 # The script functions' catalogue (schemas/script/functions.json), read next to schemas/fnv.
 Copy-Item "..\nvforever\schemas\script" "$Out\schemas\script" -Recurse
-# GPL-3.0 (New Vitas links NVForever, GPL-3.0): the licence's text goes with the tools.
+# GPL-3.0 (the port links NVForever, GPL-3.0): the licence's text goes with the tools.
 if (Test-Path "LICENSE") { Copy-Item "LICENSE" $Out } else { Copy-Item "..\nvforever\LICENSE" "$Out\LICENSE.txt" }
 @"
-New Vitas cooker $version
+Fallout: New Vegas Cooker $version (PS Vita)
 
-Makes the data New Vitas needs on the PS Vita from YOUR OWN copy of Fallout: New Vegas for the
+Makes the data Fallout: New Vegas needs on the PS Vita from YOUR OWN copy of Fallout: New Vegas for the
 PC, from any shop. Nothing of the game comes with it. What you make is for your own use: do not share it.
 Needs Windows 10 or later (64-bit) and nothing else installed.
 
 QUICK START
 1. Unpack the whole .zip into a folder of its own (not Program Files, not the game's folder).
-2. Double-click "New Vitas Cooker.exe" and press Cook. It finds the game by itself; if not, choose the
+2. Double-click "Fallout New Vegas Cooker.exe" and press Cook. It finds the game by itself; if not, choose the
    game's folder. Have about 14 GB free; about 6 GB stay (a little less for Clean).
    You can use the PC meanwhile. If it stops, run it again: it goes on from there.
-3. On the Vita open VitaShell, press SELECT and connect USB; then press "Copy to the Vita".
-4. Install newvitas.vpk with VitaShell and play.
+3. On the Vita open VitaShell, press SELECT and connect USB. Drag the folder "fnv" into "data" on the card,
+   or press "Copy to the Vita".
+4. Install Fallout-New-Vegas-0.9.vpk with VitaShell and play.
 Windows may warn of an unknown program, because it is not signed: "More info", then "Run anyway".
 
 YOUR COPY OF THE GAME
@@ -130,28 +131,24 @@ IF SOMETHING GOES WRONG
 - Something was left out because it did not cook: the game plays without it. Press "Update the game's
   data" to try again after what was missing is there.
 
-COPYING BY HAND (FTP)
-   cooked  (without its _work folder)              ->  ux0:data/newvitas/cooked
-   each folder in cooked-mods  (without _work)     ->  ux0:data/newvitas/mods/<its name>
-To take a mod off the Vita delete its folder there; its saves stay in ux0:data/newvitas/mod-saves.
+COPYING BY HAND (USB or FTP)
+   Drag the folder "fnv" (it is made beside "cooked") into ux0:data on the card. That is all: the game and the
+   mods are in it, in their places. It takes no room of its own on the PC.
+To take a mod off the Vita delete its folder in ux0:data/fnv/mods; its saves stay in ux0:data/fnv/mod-saves.
 
 MORE
 - nvv-cooker.exe is the same without the window; nvv-cooker.exe --help shows its options.
 - Languages: English, German, French, Italian and Spanish need nothing. Russian, Polish, Czech and simplified
   Chinese are found by themselves; if not, nvv-cooker.exe --code-page 1251, 1250 or 936. A translation made
   as an .esp is a mod. Where the shop installed one copy a language, English is cooked: choose the folder of
-  another for that one. New Vitas's own few words are in English or Russian.
+  another for that one. The port's own few words are in English or Russian.
 - A save of the PC game (made without mods):
      nvv-fosimport.exe "<Documents>\My Games\FalloutNV\Saves\<save>.fos" cooked
-  makes a new folder in "saves" next to "cooked": copy it to ux0:data/newvitas/saves/. The save is only read.
-- The pad's button pictures in the key hints: "PlayStation Prompts" (Nexus Mods, Fallout New Vegas, mod
-  86805). Before cooking put its interfaceshared0.dds here as
-     newvitas-mods\playstation-prompts\interfaceshared0.dds
-  Without it the hints are words.
+  puts it in "fnv\saves": drag "fnv" over again. The save is only read.
 
-New Vitas and these tools are free software under the GNU GPL version 3 (LICENSE.txt); they use NVForever
+This port and its tools are free software under the GNU GPL version 3 (LICENSE.txt); they use NVForever
 (GPL-3.0). The source code: https://github.com/elpepi21/NVForever/tree/newvitas-source
-New Vitas is not made by or affiliated with Bethesda Softworks or Microsoft.
+It is not made by or affiliated with Bethesda Softworks or Microsoft.
 "@ | Set-Content "$Out\README.txt" -Encoding UTF8
 $size = (Get-ChildItem $Out -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
 Write-Host ("Cooker in {0} ({1:N0} MiB)" -f (Resolve-Path $Out), $size)

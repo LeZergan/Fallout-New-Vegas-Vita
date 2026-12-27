@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! One NPC's face as our rules make it beside the same from the game's own baked picture (pictures as PPM files).
 //! Usage: face_picture <Data dir> <ESM schema dir> <NPC base id, hex> <out prefix>
 use fnv_actor::{facegen::{add_offset, Egt}, ActorForms, Resolver};

@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Runs the steps: the plain game's cook, and a set of mods' over it.
 
 use crate::mods::Set;
@@ -519,7 +519,7 @@ impl Cook<'_> {
     fn run(&self, steps: &[Step], mut state: Vec<State>, done_dir: Option<&Path>) -> Result<Vec<(String, u32)>, String> {
         let whole = state.iter().filter(|s| **s == State::Waiting).count();
         // The log is what a player sends when something went wrong.
-        self.note(&format!("== New Vitas cooker {}: {whole} steps, {} side by side, {} free; {}", env!("CARGO_PKG_VERSION"), self.k.jobs, free_bytes(self.out).map_or("?".to_string(), gib), self.plugins.join(" ")));
+        self.note(&format!("== Fallout: New Vegas Cooker {}: {whole} steps, {} side by side, {} free; {}", env!("CARGO_PKG_VERSION"), self.k.jobs, free_bytes(self.out).map_or("?".to_string(), gib), self.plugins.join(" ")));
         let logic_dir = self.out.join(layer::WORK).join("logic");
         let live = std::io::stdout().is_terminal();
         let mut times = report::Times::read(&self.k.here, if self.under.is_some() { "mods" } else { "game" });

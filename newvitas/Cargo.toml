@@ -1,14 +1,14 @@
 [package]
 name = "newvitas"
 description = "Fallout: New Vegas on PS Vita, built on NVForever's format crates"
-version = "0.9.1"
+version = "0.9.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
 
 [features]
 # The scripted test runs (src/devscript.rs): never in a build for players.
-devscript = ["nvv-render/plan-trace"]
+devscript = ["nvv-render/plan-trace", "nvv-game/devscript"]
 
 [dependencies]
 # NVForever's format crates (clean-room, GPL-3.0-or-later), from the local clone.
@@ -44,7 +44,7 @@ rand_chacha = "0.9"
 
 [package.metadata.vita]
 title_id = "NVTS00001"
-title_name = "New Vitas"
+title_name = "Fallout: New Vegas"
 assets = "static"
 build_std = "std,panic_unwind"
 # No "-s": built as unsafe homebrew (needs "Enable unsafe homebrew" in HENkaku settings).

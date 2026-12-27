@@ -2542,7 +2542,7 @@ pub const UI_STRINGS: [&str; 53] = [
     "sTargetTypeOpen",
     // The Sleep / Wait menu (NVForever wait-menu.md §3, §9): the two refusals have records
     // in FalloutNV.esm [observed there]; the others are in the executable, so their
-    // defaults below are New Vitas's own words.
+    // defaults below are the port's own words.
     "sNoWaitHostilActorsNear",
     "sNoSleepHostileActorsNear",
     "sNoSleepInOwnedBed",
@@ -2604,7 +2604,7 @@ pub const UI_STRINGS: [&str; 53] = [
 /// the master [observed: the English FalloutNV.esm has none of these six GMSTs, the Spanish
 /// one had all of them].
 /// The race menu's words, GMSTs and what stands for one that only the executable has (the
-/// English game's; New Vitas's own words) [the settings RaceSexMenu::_Create 0x007acb60 and
+/// English game's; the port's own words) [the settings RaceSexMenu::_Create 0x007acb60 and
 /// AddFaceSliders 0x007afaf0 read].
 pub const RACE_STRINGS: [(&str, &str); 76] = [
     // The wait menu, lock picking, the Pip-Boy and repairs.
@@ -2776,7 +2776,7 @@ impl<'a> Cooker<'a> {
         std::fs::create_dir_all(dir.join("fonts"))?;
         let mut fonts = 0;
         // The copy's own font, else the original game's: a menu whose font is missing shows
-        // no text at all (New Vitas issue 11, a Polish copy's empty Pip-Boy).
+        // no text at all (the port issue 11, a Polish copy's empty Pip-Boy).
         let numbers: std::collections::BTreeSet<u32> = font_files.iter().map(|(n, _)| *n).chain(ORIGINAL_FONTS.iter().map(|(n, _)| *n)).collect();
         for n in numbers {
             let own = font_files.iter().rev().find(|(k, _)| *k == n).map(|(_, f)| f.clone());

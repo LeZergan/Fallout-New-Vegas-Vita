@@ -2,9 +2,9 @@
 (NVForever's game layer), for a load order:
 
 - without the landscape (LAND, about two thirds of FalloutNV.esm) and the navmeshes (NAVM,
-  NAVI), which New Vitas cooks apart (`nvv-cook`, `nvv-navcook`);
+  NAVI), which the port cooks apart (`nvv-cook`, `nvv-navcook`);
 - without the placed references of set dressing (bases STAT, SCOL, TREE, GRAS, MSTT, LIGH,
-  ADDN, PWAT: drawn from New Vitas' cooked cells), except those the logic can name: with an
+  ADDN, PWAT: drawn from the port's cooked cells), except those the logic can name: with an
   Editor ID (scripts), persistent, an enable parent or a linked reference of another
   reference, a teleport's destination.
 

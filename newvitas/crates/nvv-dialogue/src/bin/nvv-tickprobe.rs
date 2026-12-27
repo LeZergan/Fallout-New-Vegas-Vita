@@ -1,4 +1,4 @@
-//! nvv-tickprobe: where NVForever's tick spends its time on a New Vitas save. Reads the cooked
+//! nvv-tickprobe: where NVForever's tick spends its time on a the port save. Reads the cooked
 //! `game.snap`, restores a save slot's `nvf.json` as the Vita does (`src/gamelayer.rs`), ticks
 //! it and prints each section's share (`fnv_game::game::TICK_US`): the mean over all ticks
 //! and the slow ticks one by one.

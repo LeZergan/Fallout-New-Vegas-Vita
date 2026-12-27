@@ -4,7 +4,7 @@
 //! The original writes the key bound to the control, a code without `-` after the word of
 //! `sPCControlsTextPrefix` ("push", in the Russian copy "нажмите") [observed: the setting in
 //! FalloutNV.esm and in the Russian plugin; the texts read "To jump, &sUActnJump;."]. Here
-//! the key is New Vitas's button hint (`X)`, drawn as the button:
+//! the key is the port's button hint (`X)`, drawn as the button:
 //! `nvv_render::ui::BUTTON_HINTS`), so a translated text keeps no English word: the few
 //! words needed come from the game's own settings, English only where they are missing.
 

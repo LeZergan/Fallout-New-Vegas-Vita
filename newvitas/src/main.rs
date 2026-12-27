@@ -1,4 +1,4 @@
-//! New Vitas: memory budget (DMR), cores (CapUnlocker), vitaGL at a locked
+//! The port: memory budget (DMR), cores (CapUnlocker), vitaGL at a locked
 //! 30 FPS, structured logs, and a first run of NVForever's BSA reader on the Vita.
 
 mod audio;
@@ -227,7 +227,7 @@ fn main() {
     // Before all else, so that it lies below what stays for good.
     spare::open();
     log::init(config::DATA_DIR, config::LOG_FILE);
-    info!("New Vitas {}, target {} FPS", env!("CARGO_PKG_VERSION"), config::TARGET_FPS);
+    info!("Fallout: New Vegas {}, target {} FPS", env!("CARGO_PKG_VERSION"), config::TARGET_FPS);
     #[cfg(for_emulator)]
     {
         nvv_cooked::texpak::ONE_AT_A_TIME.store(true, std::sync::atomic::Ordering::Relaxed);

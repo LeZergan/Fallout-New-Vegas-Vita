@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! The original program's own interface words, by the game setting that holds them. The
 //! masters leave most of them to the executable, so an untranslated copy has none (the
 //! English given here shows); a translated copy brings them as GMST records in its plugin

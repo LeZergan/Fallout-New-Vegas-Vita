@@ -1,4 +1,4 @@
-//! Optional bridge from local New Vitas achievements to the Vita Trophy app.
+//! Optional bridge from local the port achievements to the Vita Trophy app.
 
 #[cfg(target_os = "vita")]
 mod vita {

@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! `nvv-actors --more-sounds`: the sounds the game's records and clips name that no other step
 //! cooks (a creature's growl as it idles and as it notices someone, a container's lid, a door
 //! that closes, a shot from far off, a Securitron's wheel, what plays by itself in the

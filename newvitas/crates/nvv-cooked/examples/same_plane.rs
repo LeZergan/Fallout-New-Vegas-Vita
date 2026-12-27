@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! same_plane <cooked dir> [part of a cell file's name]: what shares a plane with what (`nvv_cooked::lying`), the most first.
 use nvv_cooked::{lying, worldpak, CookedCell};
 fn main() {

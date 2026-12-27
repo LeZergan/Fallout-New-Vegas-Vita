@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Coming upon a place of the map, by the original's rule [decomp:
 //! HUDMainMenu_UpdateCompass 0x00779070, src/fallout/interface/menus/hudmainmenu.cpp]: a
 //! map marker that is in the world is found within its own radius (`XRDS`), and finding it

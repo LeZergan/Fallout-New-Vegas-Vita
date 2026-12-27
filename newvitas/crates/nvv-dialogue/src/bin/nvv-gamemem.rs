@@ -150,7 +150,7 @@ fn main() {
     }).collect();
     println!("  {} quests running after the new game: {:?}", running.len(), running.iter().take(12).collect::<Vec<_>>());
     if std::env::var("NVV_SKIP_CHARGEN").is_ok() {
-        // Where New Vitas starts: VCG01's stage 200 (leaving Doc Mitchell's house).
+        // Where the port starts: VCG01's stage 200 (leaving Doc Mitchell's house).
         let vcg01 = gd.quests.iter().find(|(_, d)| d.edid.as_deref() == Some("VCG01")).map(|(id, _)| *id);
         if let Some(q) = vcg01 {
             let ok = g.set_stage(q, 200);

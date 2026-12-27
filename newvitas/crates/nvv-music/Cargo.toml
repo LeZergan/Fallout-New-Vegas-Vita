@@ -1,6 +1,6 @@
 [package]
 name = "nvv-music"
-description = "PC cooker for New Vitas' music: the audio markers, media location controllers and location sets of the Mojave and the cooked interiors (NVForever's fnv_world::audio), and their MP3 files"
+description = "PC cooker for the PS Vita port's music: the audio markers, media location controllers and location sets of the Mojave and the cooked interiors (NVForever's fnv_world::audio), and their MP3 files"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"

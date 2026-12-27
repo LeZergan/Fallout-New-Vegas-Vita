@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! What the cooker tells the window over it (nvv-cooker-ui, which starts it with `--ui`): lines beginning with `@`,
 //! a word, and its values between tabs, among the text it says to anyone. And how long the rest will take.
 

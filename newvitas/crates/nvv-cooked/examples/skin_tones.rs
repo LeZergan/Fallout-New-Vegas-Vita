@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! skin_tones <cooked dir> <model>...: each batch's mean texture colour times its vertex colour, at the
 //! places its vertices show, and how high it is: a head much darker than the neck under it is a fault.
 use nvv_cooked::{actors::*, gputex::GpuTexture};

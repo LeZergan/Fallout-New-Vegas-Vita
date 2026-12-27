@@ -545,7 +545,7 @@ impl Route {
                 w.dev_pipboy(true);
                 true
             }
-            // The container's window is New Vitas's own, over the game's menu (a suitcase left
+            // The container's window is the port's own, over the game's menu (a suitcase left
             // open held every talk after it; device run r26q7).
             Action::CloseMenus {} => {
                 w.dev_close_window();

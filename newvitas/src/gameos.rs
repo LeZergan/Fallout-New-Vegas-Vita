@@ -22,7 +22,7 @@ static ON: AtomicBool = AtomicBool::new(false);
 const MORE_THAN_STOCK: u64 = 400 << 20;
 
 /// Written before the app starts itself again: that start asks nothing.
-const AGAIN_FILE: &str = "ux0:data/newvitas/started-again.txt";
+const AGAIN_FILE: &str = "ux0:data/fnv/started-again.txt";
 
 #[cfg(target_os = "vita")]
 mod ffi {
@@ -55,7 +55,7 @@ fn sdk_says() -> bool {
 /// `gameos.on` takes the GameOS paths on another system (test builds only).
 pub fn look(free: u32) {
     let all = free as u64 + crate::config::NEWLIB_HEAP as u64;
-    let asked = cfg!(feature = "devscript") && std::path::Path::new("ux0:data/newvitas/gameos.on").exists();
+    let asked = cfg!(feature = "devscript") && std::path::Path::new("ux0:data/fnv/gameos.on").exists();
     if sdk_says() || all > MORE_THAN_STOCK || asked {
         ON.store(true, Ordering::Relaxed);
         #[cfg(target_os = "vita")]
@@ -73,7 +73,7 @@ pub fn on() -> bool {
 /// Whether a load or the way back to the main menu stays in this process. `in-place.on` tries
 /// it on the stock system (test builds only).
 pub fn in_place() -> bool {
-    on() || (cfg!(feature = "devscript") && std::path::Path::new("ux0:data/newvitas/in-place.on").exists())
+    on() || (cfg!(feature = "devscript") && std::path::Path::new("ux0:data/fnv/in-place.on").exists())
 }
 
 /// Before the app starts itself again on the stock system.

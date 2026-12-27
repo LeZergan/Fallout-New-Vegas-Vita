@@ -1,11 +1,11 @@
-//! An original game's save (`.fos`, the player's own, from the PC) as a New Vitas save slot:
+//! An original game's save (`.fos`, the player's own, from the PC) as a the port save slot:
 //! on the PC (`nvv-fosimport`) and on the Vita (the main menu's IMPORT, the `.fos` files put
-//! in `ux0:data/newvitas/import/`).
+//! in `ux0:data/fnv/import/`).
 //!
 //! NVForever's clean-room converter (`fnv_game::fos_convert`) turns the `.fos` (and its
 //! `.nvse` co-save beside it, when there is one) into its game (quests, globals, inventories,
 //! the world's references, the player's actor values, the NPCs' outfits) over the same data the
-//! Vita reads (`cooked/game.snap`); New Vitas's own part (`save.txt`: the place, the view, the
+//! Vita reads (`cooked/game.snap`); the port's own part (`save.txt`: the place, the view, the
 //! level, the skills, the weapons carried, the map markers found) is then read off that game.
 //! The `.fos` is only read.
 
@@ -23,7 +23,7 @@ const WASTELAND_NV: u32 = 0x000D_A726;
 const CAPS: FormId = FormId(0x0000_000F);
 const STIMPAK: FormId = FormId(0x0001_5169);
 const BOBBY_PINS: FormId = FormId(0x0000_000A);
-/// The skills in New Vitas's order (`actors/xp.txt`, nvv-hostility).
+/// The skills in the port's order (`actors/xp.txt`, nvv-hostility).
 const SKILLS: [u16; 13] = [
     av::BARTER,
     av::ENERGY_WEAPONS,
@@ -50,7 +50,7 @@ pub struct Header {
 
 /// Reads only what a list shows of a `.fos`.
 pub fn header(bytes: &[u8]) -> Result<Header, String> {
-    let fos = fnv_save::fos::Fos::parse(bytes).map_err(|e| format!("not a save New Vitas can read ({})", e.0))?;
+    let fos = fnv_save::fos::Fos::parse(bytes).map_err(|e| format!("not a save the game can read ({})", e.0))?;
     Ok(Header { name: fos.header.player_name.clone(), level: fos.header.level as u32, location: fos.header.location.clone(), play_time: fos.header.play_time.clone() })
 }
 
@@ -76,7 +76,7 @@ fn orders<'a>(saved: &'a [String], played: &[String]) -> (PluginRemap, Vec<&'a S
 /// (the weapons' magazines); `plugin_size` gives a plugin's size for the report (0: unknown).
 pub fn import(bytes: &[u8], cosave: Option<&[u8]>, state: &State, cooked: &Path, out: &Path, slot: Option<u32>, plugin_size: &dyn Fn(&str) -> u64) -> Result<Imported, String> {
     let mut lines = Vec::new();
-    let fos = fnv_save::fos::Fos::parse(bytes).map_err(|e| format!("not a save New Vitas can read ({})", e.0))?;
+    let fos = fnv_save::fos::Fos::parse(bytes).map_err(|e| format!("not a save the game can read ({})", e.0))?;
     lines.push(format!("save: {} (level {}, {}, played {})", fos.header.player_name, fos.header.level, fos.header.location, fos.header.play_time));
 
     // A save made with other plugins holds forms the game played has not.
@@ -115,7 +115,7 @@ pub fn import(bytes: &[u8], cosave: Option<&[u8]>, state: &State, cooked: &Path,
     let snapshot = converted.body.game;
     snapshot.check().map_err(|e| format!("the converted game does not hold together: {e}"))?;
 
-    // The game as the Vita will restore it, to read New Vitas's part off it.
+    // The game as the Vita will restore it, to read the port's part off it.
     let world = fnv_sim::World::restore(&state.0, &state.1, &snapshot.sim).map_err(|e| format!("world: {e:?}"))?;
     let cfg = fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, ..Default::default() };
     let mut g = fnv_game::Game::restore(&state.2, world, cfg, &snapshot).map_err(|e| format!("game: {e}"))?;

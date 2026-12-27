@@ -6,7 +6,7 @@
 int room_init(void) {
     int result = psvDebugScreenInit();
     if (result < 0) return result;
-    psvDebugScreenPrintf("\033[2;4HNEW VITAS    /    PHYSICS ROOM    /    6 SECOND AUTO TEST"
+    psvDebugScreenPrintf("\033[2;4HNEW VEGAS    /    PHYSICS ROOM    /    6 SECOND AUTO TEST"
                          "\033[5;4HCONTACT + MISSED UPDATES                                      FREE FALL");
     return 0;
 }

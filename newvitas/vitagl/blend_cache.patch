@@ -27,7 +27,7 @@
  } attrib_mode;
  #endif
  
-+// New Vitas: the fragment programs a program was given for each blend state, so that going
++// the port: the fragment programs a program was given for each blend state, so that going
 +// back to one asks nothing of the shader patcher (which counts one more use of it each time).
 +#define NVV_BLENDS 8
 +typedef struct {

@@ -1,5 +1,5 @@
-//! Thread-safe log: ux0:data/newvitas/log.txt, and the debug console (sceClibPrintf) when
-//! `ux0:data/newvitas/tty.on` is on the card.
+//! Thread-safe log: ux0:data/fnv/log.txt, and the debug console (sceClibPrintf) when
+//! `ux0:data/fnv/tty.on` is on the card.
 //! Performance and error lines carry a bottleneck tag.
 //!
 //! File writes go through a writer thread while the game runs: a memory-card write from the
@@ -43,6 +43,10 @@ impl Tag {
     }
 }
 
+/// Whether this build logs at all: the test builds and the PC's do. A player's package writes no log
+/// file, starts no log threads and holds none of the lines' texts (the user, 2026-12-28).
+pub const ON: bool = cfg!(any(feature = "devscript", not(target_os = "vita")));
+
 static TX: Mutex<Option<Sender<String>>> = Mutex::new(None);
 static WRITER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static FILE: Mutex<Option<File>> = Mutex::new(None);
@@ -56,6 +60,9 @@ static STAGE: Mutex<(&'static str, u64)> = Mutex::new(("start", 0));
 
 pub fn init(dir: &str, path: &str) {
     let _ = std::fs::create_dir_all(dir);
+    if !ON {
+        return;
+    }
     // The last run's log is kept beside (a quick second start replaced a whole session's
     // log, 2026-11-28).
     let prev = format!("{}_prev.txt", path.trim_end_matches(".txt"));
@@ -116,7 +123,14 @@ fn heap_mib() -> f32 {
     0.0
 }
 
+#[inline(always)]
 pub fn write(tag: Tag, msg: std::fmt::Arguments<'_>) {
+    if ON {
+        write_line(tag, msg);
+    }
+}
+
+fn write_line(tag: Tag, msg: std::fmt::Arguments<'_>) {
     if WRITTEN.load(Ordering::Relaxed) > MOST && !matches!(tag, Tag::Warn | Tag::Error) {
         return;
     }
@@ -160,6 +174,9 @@ fn last_words() -> Option<std::sync::MutexGuard<'static, Option<File>>> {
 /// written straight into the log file without allocating, the heap's use with it. Only the
 /// first few are written.
 pub fn out_of_memory(bytes: usize) {
+    if !ON {
+        return;
+    }
     static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if TOLD.fetch_add(1, Ordering::Relaxed) >= 4 {
         return;
@@ -234,6 +251,9 @@ pub fn last_part() -> &'static str {
 /// queued lines first, so the reason is kept (a worker's panic left nothing in the log,
 /// crash dump 2026-11-29 19:08).
 pub fn panicked(text: &str) {
+    if !ON {
+        return;
+    }
     let line = format!("{:9.3} [error] PANIC: {text}\n", crate::now_us() as f64 / 1e6);
     if let Some(mut g) = last_words() {
         if let Some(f) = g.as_mut() {
@@ -247,6 +267,9 @@ pub fn panicked(text: &str) {
 /// happened to a restart that came back.
 #[cfg_attr(not(target_os = "vita"), allow(dead_code))]
 pub fn after_shutdown(text: &str) {
+    if !ON {
+        return;
+    }
     let line = format!("{:9.3} [error] {text}
 ", crate::now_us() as f64 / 1e6);
     if let Some(mut g) = last_words() {
@@ -279,7 +302,7 @@ pub fn shutdown() {
 #[cfg(target_os = "vita")]
 fn platform_print(line: &str) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::path::Path::new("ux0:data/newvitas/tty.on").exists()) {
+    if !*ON.get_or_init(|| std::path::Path::new("ux0:data/fnv/tty.on").exists()) {
         return;
     }
     if let Ok(c) = CString::new(line) {

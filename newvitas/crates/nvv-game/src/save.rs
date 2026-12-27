@@ -1,10 +1,10 @@
-//! The saved game: a small text file (`ux0:data/newvitas/save.txt`) with where the player is,
+//! The saved game: a small text file (`ux0:data/fnv/save.txt`) with where the player is,
 //! the time of day, health, the weapon's rounds, and every placed actor whose state changed
 //! (moved, hurt or dead). Written to `save.tmp` and renamed over the old file, so a save cut
 //! short leaves the last good one.
 //!
 //! ```text
-//! newvitas save 1
+//! fnv save 1
 //! place I0001A2B3            (W<worldspace> or I<interior cell>)
 //! pos x y z
 //! look yaw pitch             (radians)
@@ -95,7 +95,7 @@ pub fn is_gone(id: u32) -> bool {
     fnv_save::is_gone(id)
 }
 
-const HEADER: &str = "newvitas save 1";
+const HEADER: &str = "fnv save 1";
 
 /// A mine or charge that lies, or a shot in the air (grenade, rocket).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -494,7 +494,7 @@ mod tests {
     #[test]
     fn other_text_is_not_a_save() {
         assert!(SaveGame::parse("hello\nplace W000DA726\n").is_none());
-        assert!(SaveGame::parse("newvitas save 1\nhour 3\n").is_none(), "no place or position");
+        assert!(SaveGame::parse("fnv save 1\nhour 3\n").is_none(), "no place or position");
     }
 
     #[test]
@@ -541,7 +541,7 @@ mod load_order_tests {
     #[test]
     fn every_form_of_the_world_half_moves() {
         let r = moved(&["Base.esm", "A.esp", "B.esp"], &["Base.esm", "B.esp", "A.esp"]);
-        let text = "newvitas save 1\nplace I01000010\npos 1 2 3\nlook 0 0\noutside 1 2 3\nhour 10\nhealth 50\ngun 1 2\nkills 0\nai {\"0x01000011\":{\"at\":\"0x00000012\"}}\nmarker 02000013 5 6\nshot laid 01000014 02000015 W01000016 1 2 3 0 0 1 0.5\nweapons 01000017 01000017:5 00000018:6\nammotype 01000019 0200001A\nhotkeys 0100001B 0 0 0 0 0 0 0\ntaken 0200001C FF000001\nactor 0100001D 1.0 2.0 3.0 0 10 0\n";
+        let text = "fnv save 1\nplace I01000010\npos 1 2 3\nlook 0 0\noutside 1 2 3\nhour 10\nhealth 50\ngun 1 2\nkills 0\nai {\"0x01000011\":{\"at\":\"0x00000012\"}}\nmarker 02000013 5 6\nshot laid 01000014 02000015 W01000016 1 2 3 0 0 1 0.5\nweapons 01000017 01000017:5 00000018:6\nammotype 01000019 0200001A\nhotkeys 0100001B 0 0 0 0 0 0 0\ntaken 0200001C FF000001\nactor 0100001D 1.0 2.0 3.0 0 10 0\n";
         let mut s = SaveGame::parse(text).unwrap();
         assert!(s.remap(&r));
         assert_eq!(s.place, Place::Interior(0x0200_0010));

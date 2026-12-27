@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Mods packed with an installer that asks what to install (`fomod/ModuleConfig.xml`, read by the PC's mod
 //! managers). Here nothing is asked: what the mod recommends is taken, and the choices stand in a text file
 //! beside the mod, where the player can change them and cook again.

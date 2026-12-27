@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! A cook of mods over the plain game's: what the mods leave as it was is not made again.
 //!
 //! `nvv-cooker` sets `NVV_COOK_BASE` (the plain game's cooked folder) and `NVV_MOD_PLUGINS`

@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Players cook once and keep it: whatever a release has written, every later version reads.
 //! `released/<n>/` holds one small sample (of nothing from the game) of every binary file as release `n`
 //! wrote it, and the test here reads each with the readers of now and wants what they read of a sample

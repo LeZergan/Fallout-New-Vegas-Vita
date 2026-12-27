@@ -1,6 +1,6 @@
 [package]
 name = "nvv-dialogue"
-description = "PC cooker for New Vitas' conversations: NVForever's headless dialogue run from the new-game state, the lines and choices of each NPC written for the Vita"
+description = "PC cooker for the PS Vita port's conversations: NVForever's headless dialogue run from the new-game state, the lines and choices of each NPC written for the Vita"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"

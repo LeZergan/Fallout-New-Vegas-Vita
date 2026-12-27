@@ -489,7 +489,7 @@ impl HotkeyWheel {
     }
 }
 
-/// Key 2 made Ammo Swap again: an item a save (or an older New Vitas) put there moves to
+/// Key 2 made Ammo Swap again: an item a save (or an older the port) put there moves to
 /// the first empty key, else out. Whether one moved.
 pub fn free_ammo_swap(keys: &mut [Option<u32>; SLOTS]) -> bool {
     let Some(id) = keys[AMMO_SWAP].take() else { return false };

@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! What is looked at before anything is cooked, so that it is said at once and not after ten minutes: whether the
 //! cooker is whole, the game is, and the data's folder can be written and is no one else's.
 

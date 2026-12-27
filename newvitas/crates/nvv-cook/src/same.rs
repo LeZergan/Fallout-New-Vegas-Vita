@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Which cells mods leave as the plain game has them ([`crate::over`]): a cell is made again
 //! when a mod's plugin writes into it, changes a form that stands in it, or brings a model or a
 //! picture it shows.

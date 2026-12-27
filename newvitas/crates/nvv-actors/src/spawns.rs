@@ -1,6 +1,6 @@
 //! `--spawns`: what scripts create while the game runs (`PlaceAtMe`, `PlaceAtReticle`,
 //! `MoveTo`-less clones): NVForever's world gets a reference made at run time
-//! (`fnv_sim::World::created`), which has no cooked placement, so New Vitas cannot draw it
+//! (`fnv_sim::World::created`), which has no cooked placement, so the port cannot draw it
 //! unless its base's model is cooked. This scans every script of the load order for the
 //! bases they name and reports them by record type (the first step: what is there to cook).
 

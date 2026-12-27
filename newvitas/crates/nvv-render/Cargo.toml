@@ -1,6 +1,6 @@
 [package]
 name = "nvv-render"
-description = "OpenGL (ES 2 style) renderer for New Vitas: vitaGL on the Vita, desktop GL for the PC preview"
+description = "OpenGL (ES 2 style) renderer for the PS Vita port: vitaGL on the Vita, desktop GL for the PC preview"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"

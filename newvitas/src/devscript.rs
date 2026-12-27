@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A scripted run for testing (feature `devscript`, not in a player's build): the lines of
-//! `ux0:data/newvitas/script.txt`, one after the other, work the controls, move the player
+//! `ux0:data/fnv/script.txt`, one after the other, work the controls, move the player
 //! and keep pictures of the game's own framebuffer.
 //!
 //! ```text
@@ -33,8 +33,8 @@
 //! route <name>            a quest route's actions, talk by talk (`crate::devroute`; route/<name>.json)
 //! until-menu <code|0> [secs]     until the game has that menu open (0: none)
 //! state                   the player's place and the quests' objectives in the log
-//! shot name               ux0:data/newvitas/shots/name.tga
-//! hear name [secs]        what is played, ux0:data/newvitas/shots/name.wav (one side, 48 kHz)
+//! shot name               ux0:data/fnv/shots/name.tga
+//! hear name [secs]        what is played, ux0:data/fnv/shots/name.wav (one side, 48 kHz)
 //! glow x | imod <IMAD>    the glow's strength; an image space modifier put on
 //! say words               a line in the log
 //! quit

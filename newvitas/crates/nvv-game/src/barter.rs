@@ -1,7 +1,7 @@
 //! The barter menu's trade, as the original's [NVForever barter-menu.md §3, §4, §9]:
 //! choosing a row offers it (it leaves its owner's list and stands first in the other's,
 //! with an open square), choosing an offered row takes it back, and the caps the trade
-//! moves are the sum of each line's price times its count. New Vitas's `gamebarter` fills
+//! moves are the sum of each line's price times its count. The port's `gamebarter` fills
 //! the wares from NVForever's inventories and makes the trade.
 
 /// Stacks larger than this ask how many [NVForever barter-menu.md §7].

@@ -1,7 +1,7 @@
 //! The achievements' catalogue (`tools/cook_achievements.py`, here so the cooker needs no
 //! Python): their names and descriptions in every language, from the schema Steam keeps for the
 //! game in its own folder (`appcache/stats/UserGameStatsSchema_22380.bin`, binary KeyValues),
-//! written as `achievements.json` for New Vitas's achievements (`nvv_game::achievements`).
+//! written as `achievements.json` for the port's achievements (`nvv_game::achievements`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

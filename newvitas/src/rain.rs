@@ -6,7 +6,7 @@
 //! - Rain falls outdoors while the weather is a Rainy one, from when its change has passed
 //!   its precipitation fade-in byte (of 255) and, changing away from it, until the change
 //!   passes its fade-out byte [NVForever: hypothesis from the field names]. The original
-//!   draws it with the rain model a script moves onto the player (particles New Vitas does
+//!   draws it with the rain model a script moves onto the player (particles the port does
 //!   not run); here streaks fall about the camera instead [design].
 //! - Lightning flashes in a weather with a lightning frequency that is Rainy or has a
 //!   thunder sound, over the lightning fade bytes; the next flash 0.5 to 1.5 times 4 +

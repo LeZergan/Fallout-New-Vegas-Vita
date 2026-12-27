@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! The last resort of the heap: one block taken before anything else, out of which come the
 //! blocks the heap has no whole piece for. After some hundred places the free memory lies in
 //! many small pieces: with 67 of 288 MiB free a room's 2.1 MB of vertices found none, and the

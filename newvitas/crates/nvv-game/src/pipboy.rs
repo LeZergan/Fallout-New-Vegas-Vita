@@ -580,7 +580,7 @@ pub struct PipBoy {
     /// each frame while open (NVForever's game layer).
     pub quests: Vec<(String, Vec<(String, bool)>, bool)>,
     /// NVForever's inventory, set by the caller each frame while open (empty without the
-    /// game layer: the pages then show New Vitas's own counts).
+    /// game layer: the pages then show the port's own counts).
     pub inv: Vec<InvRow>,
     /// The Keyring's row and the one that leaves it, and whether it is open
     /// (InventoryMenu::Select @fnv 0x00780140, its tiles 30 and 10; sKeyring).
@@ -2535,7 +2535,7 @@ impl LimbFlash {
 
 /// An item's name within `room`: smaller down to three fifths of the lists' full size, then
 /// cut, but with its count kept ("Sunset Sarsap... (12)"): how many there are was cut off
-/// with the long names (New Vitas issue 14).
+/// with the long names (the port issue 14).
 fn fitted_name(ui: &Ui, text: &str, room: f32, scale: f32) -> (String, f32) {
     let wide = ui.measure(3, scale, text);
     if wide <= room {

@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! The terminals' screens: the menu, a note and the hacking game, as the original's
 //! ComputersMenu and HackingMenu lay them out (`menus\computers_menu.xml`,
 //! `menus\hacking_menu.xml`; ComputersMenu::DisplayTerminal @fnv 0x007586e0 and

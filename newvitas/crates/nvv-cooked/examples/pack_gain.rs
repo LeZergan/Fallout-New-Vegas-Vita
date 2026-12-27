@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! What packing the single files of `<cooked>/data` would save, by kind of file, and what unpacking costs here.
 //! Usage: pack_gain <cooked folder>
 use nvv_cooked::{codec, datapack::DataPack};

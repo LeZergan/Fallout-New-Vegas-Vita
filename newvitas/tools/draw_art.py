@@ -108,7 +108,7 @@ def save(im, path):
 def main():
     out = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parent.parent / "art")
     save(words(scene(128, 128, 0.72, 0.5, road=False), "NV", 64, 60, 44), out / "icon0.png")
-    save(words(scene(960, 544), "NEW VITAS", 400, 140, 68), out / "pic0.png")
+    save(words(scene(960, 544), "NEW VEGAS", 400, 140, 68), out / "pic0.png")
     save(scene(840, 500), out / "livearea/contents/bg0.png")
     save(words(scene(448, 184, 0.8, 0.5, road=False, seed=3), "START", 224, 84, 52), out / "livearea/contents/frame1.png")
 

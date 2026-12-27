@@ -1,5 +1,5 @@
 //! Phase 9: trading. A merchant's dialogue calls ShowBarterMenu: NVForever records the
-//! request (`Game::barter_requests`) and opens its barter menu; New Vitas draws it. The
+//! request (`Game::barter_requests`) and opens its barter menu; the port draws it. The
 //! merchant's wares are its merchant container's (ACHR `XMRC`, cooked by `nvv-actors --loot`
 //! into `actors/vendors.txt`), its own and what it owns around it ([`goods_of`]), the prices NVForever's formula on the game's settings
 //! (`fBarterBuyBase` + Barter x `fBarterBuyMult` / 100, at least 1, to buy;

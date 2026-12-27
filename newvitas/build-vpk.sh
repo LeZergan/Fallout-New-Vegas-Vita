@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Builds out/newvitas.vpk on Linux or WSL: tools/build_vpk.py with the VitaSDK of
 # ../vita-env.sh (or $VITASDK). That script alone decides what goes into the package: only
-# New Vitas's own pictures, never what lies in static/sce_sys, unless --local-art is given.
+# The port's own pictures, never what lies in static/sce_sys, unless --local-art is given.
 #   bash ./newvitas/build-vpk.sh [options of build_vpk.py]
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"

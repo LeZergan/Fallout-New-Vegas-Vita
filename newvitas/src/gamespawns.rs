@@ -3,7 +3,7 @@
 //! them as references of their own (`fnv_sim::World::created`); they have no cooked
 //! placement, so `nvv-actors` cooks the actor bases scripts create as templates (`actors/
 //! actors.txt`, placed in `nvv_actors::spawns::TEMPLATE_CELL`, keyed by their base) and
-//! New Vitas draws each created reference as a copy of its base's template, where the game
+//! The port draws each created reference as a copy of its base's template, where the game
 //! put it.
 
 use crate::gamelayer::GameLayer;

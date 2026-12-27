@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! The cooked folder's small text files that play asks for one at a time (a weapon's, a
 //! worldspace's climate), read once by a worker and kept: some 230 files, 0.7 MiB. On the Vita
 //! asking the card whether one is there held the main thread for 77-240 ms, up to 0.8 s where

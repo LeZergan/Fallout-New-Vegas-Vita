@@ -46,7 +46,7 @@ def read_schema(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("schema", type=Path, help="Steam/appcache/stats/UserGameStatsSchema_22380.bin or UserGameStatsSchema_22490.bin")
-    parser.add_argument("cooked", type=Path, help="New Vitas cooked directory")
+    parser.add_argument("cooked", type=Path, help="cooked directory")
     args = parser.parse_args()
     achievements = {}
     schema = read_schema(args.schema.read_bytes())

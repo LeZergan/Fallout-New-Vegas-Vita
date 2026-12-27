@@ -10,7 +10,7 @@ Source can be the original FNVIntro.bik. The optional work directory argument re
 for older callers. Frames now come over a pipe so the work directory is never cleared.
 
 The system's AvPlayer never showed a picture on the device (2026-11-29), so the film is decoded by
-New Vitas itself, a picture at a time, on a thread of its own; the pictures a slow frame misses are
+The port itself, a picture at a time, on a thread of its own; the pictures a slow frame misses are
 skipped. A separate cooked/video/intro.ogg is kept when supplied. Otherwise the MP4's
 first audio track is converted to Ogg Vorbis for playback with the pictures.
 """

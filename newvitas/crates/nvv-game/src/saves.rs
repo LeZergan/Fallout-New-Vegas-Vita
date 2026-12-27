@@ -1,6 +1,6 @@
 //! Saved games in slots, as the original keeps them: an autosave (doors, travel, now and
 //! then), a quicksave, and numbered saves the player makes ("Save 12"), each a folder under
-//! `ux0:data/newvitas/saves/` holding New Vitas's own save (`save.txt`, [`crate::save`]),
+//! `ux0:data/fnv/saves/` holding the port's own save (`save.txt`, [`crate::save`]),
 //! NVForever's game (`nvf.json`) and what the load list shows (`info.txt`: who, which level,
 //! where, the game's hour, the time played, when it was written).
 //!
@@ -229,7 +229,7 @@ pub struct Slot {
 }
 
 impl Slot {
-    /// New Vitas's save in it.
+    /// The port's save in it.
     pub fn save_file(&self) -> PathBuf {
         self.dir.join("save.txt")
     }
@@ -852,7 +852,7 @@ mod tests {
     fn same_second_replacement_is_a_different_selection() {
         let root = tmp_root("same_second");
         let m = meta(Kind::Quick, 1);
-        let world = b"newvitas save 1\nplace W00000001\npos 1 2 3\n";
+        let world = b"fnv save 1\nplace W00000001\npos 1 2 3\n";
         write(&root, &m, &[("nvf.json", b"[1]"), ("save.txt", world)]).unwrap();
         let first = list(&root).pop().unwrap();
         assert!(first.read_world().is_some());
@@ -864,7 +864,7 @@ mod tests {
         assert_eq!(read_game_bytes(&next.game_file(), next.game_checksum()).unwrap(), b"[2]");
         std::fs::write(next.game_file(), b"[1]").unwrap();
         assert!(read_game_bytes(&next.game_file(), next.game_checksum()).is_err());
-        let changed = b"newvitas save 1\nplace W00000001\npos 9 2 3\n";
+        let changed = b"fnv save 1\nplace W00000001\npos 9 2 3\n";
         std::fs::write(next.save_file(), changed).unwrap();
         assert!(next.read_world().is_none());
         // A sizes-only save from the previous build still reads.

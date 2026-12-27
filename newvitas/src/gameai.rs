@@ -470,7 +470,7 @@ pub struct GameAi {
     /// The doors that open in place near the player, by reference: whether each stands
     /// fully open (`crate::gameobjects::ObjectDriver::leaves`).
     pub leaves: HashMap<u32, bool>,
-    /// Actors held where they are while New Vitas plays a clip that moves them (getting
+    /// Actors held where they are while the port plays a clip that moves them (getting
     /// off furniture): their feet and heading, put back after each AI step.
     pub held: std::collections::HashMap<u32, ([f32; 3], f32)>,
 }
@@ -1198,7 +1198,7 @@ impl GameAi {
         // the body (nvf_play::furniture::set_use) [design: seated at once, no clips].
         let seats: Vec<(FormId, Option<FormId>)> = self.ai.agents.iter().map(|(id, a)| (*id, a.using)).collect();
         for (id, using) in seats {
-            // New Vitas tells the game the getting on and off (GetSitting 2 and 4).
+            // The port tells the game the getting on and off (GetSitting 2 and 4).
             if self.held.contains_key(&id.0) || (using.is_some() && g.furniture_use(id).is_some_and(|u| Some(u.reference) == using)) {
                 continue;
             }
@@ -1242,7 +1242,7 @@ impl GameAi {
         }
     }
 
-    /// New Vitas took the actor over (a fight): it goes on from where New Vitas leaves it.
+    /// The port took the actor over (a fight): it goes on from where the port leaves it.
     pub fn hand_back(&mut self, g: &mut fnv_game::Game<'static>, r: u32, feet: [f32; 3], heading: f32) {
         let id = FormId(r);
         let cell = g.world.peek(id).and_then(|s| s.cell);
@@ -1321,7 +1321,7 @@ impl GameAi {
     /// each follower moved with its leader is set at its spot in the new space and then
     /// `Actor_ForceStopMoving`, `Actor_EndInterruptPackage` and its process's reset: it
     /// carries on with its package from there in the same frame, not once the next area
-    /// loads (New Vitas let it stand until the player's area changed again).
+    /// loads (the port let it stand until the player's area changed again).
     pub fn rejoin(&mut self, g: &mut fnv_game::Game<'static>, r: u32, place: nvv_cooked::interiors::Place, feet: [f32; 3]) -> bool {
         self.held.remove(&r);
         self.drop_actor(r);

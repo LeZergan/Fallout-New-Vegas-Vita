@@ -4,7 +4,7 @@
 //! picture itself what each thread does, whether the card answers and which cores give time to
 //! a thread behind all others: the video over the cable shows it even then.
 //!
-//! `ux0:data/newvitas/lab.txt` (words) switches what is suspected off for a run ([`lab`]).
+//! `ux0:data/fnv/lab.txt` (words) switches what is suspected off for a run ([`lab`]).
 
 #![cfg_attr(not(target_os = "vita"), allow(dead_code, unused_imports))]
 
@@ -24,7 +24,7 @@ static CORES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 /// Whether lab.txt names `word`.
 pub fn lab(word: &str) -> bool {
     static WORDS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    WORDS.get_or_init(|| std::fs::read_to_string("ux0:data/newvitas/lab.txt").unwrap_or_default()).split_whitespace().any(|w| w == word)
+    WORDS.get_or_init(|| std::fs::read_to_string("ux0:data/fnv/lab.txt").unwrap_or_default()).split_whitespace().any(|w| w == word)
 }
 
 pub fn beat() {
@@ -99,7 +99,7 @@ pub fn start(main: i32) {
         });
     }
     thread("nv_card", 100, all, || loop {
-        if std::fs::metadata("ux0:data/newvitas/settings.txt").is_ok() {
+        if std::fs::metadata("ux0:data/fnv/settings.txt").is_ok() {
             CARD.store(crate::now_us(), Relaxed);
         }
         unsafe { sys::sceKernelDelayThread(500_000) };

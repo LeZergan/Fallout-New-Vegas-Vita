@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! nvv-cooker.exe as the window runs it, and what it tells (nvv-cooker's report.rs).
 
 use std::io::{BufRead, BufReader};
@@ -313,11 +313,17 @@ impl Cooker {
         }
     }
 
+    /// The folder to drag onto the card, where the cooker made one (its `card.rs`), else the data's own.
+    pub fn for_card(&self) -> PathBuf {
+        let made = self.out.parent().unwrap_or(&self.out).join("fnv");
+        if made.join("cooked").is_dir() { made } else { self.out.clone() }
+    }
+
     /// The data's folder from now on: `dir`, or a "cooked" folder in it when it holds other things.
     pub fn save_to(&mut self, dir: &Path) {
         let ours = dir.join("cook-manifest.txt").is_file() || dir.join("cook-id.txt").is_file();
         let empty = std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
-        self.out = if ours || empty { dir.to_path_buf() } else { dir.join("cooked") };
+        self.out = if (ours || empty) && dir.file_name().is_none_or(|n| n != "fnv") { dir.to_path_buf() } else { dir.join("cooked") };
         if let Some(i) = self.given.iter().position(|a| a == "--out") {
             self.given.drain(i..(i + 2).min(self.given.len()));
         }

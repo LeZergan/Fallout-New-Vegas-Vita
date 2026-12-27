@@ -123,7 +123,7 @@ impl GameLayer {
             crate::info!("Disarm: {actor}'s {name} can't be dropped and stays in its hand");
             return None;
         }
-        // The weapon New Vitas drew in its hand; the inventory, rolled on its own, may lack it.
+        // The weapon the port drew in its hand; the inventory, rolled on its own, may lack it.
         if g.world.inventory_mut(actor).is_ok_and(|i| i.count(item) == 0) {
             let _ = g.world.add_item(actor, item, 1);
         }

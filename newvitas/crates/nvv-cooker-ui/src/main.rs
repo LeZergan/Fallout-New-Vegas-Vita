@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! The cooker in a window. It runs nvv-cooker.exe beside it with `--ui` and shows what that tells (report.rs there):
 //! the game found, the mods, and while it cooks how far it is, how fast it goes and how long it still takes.
 //! Options given to it go on to the cooker (`--out`, `--steps`, ...).
@@ -149,8 +149,8 @@ impl eframe::App for App {
         }
         self.was_busy = busy;
         let title = match (&self.cooker.stage, self.cooker.sample.as_ref()) {
-            (Stage::Cooking, Some(s)) => format!("{:.0}% - New Vitas cooker", s.part * 100.0),
-            _ => "New Vitas cooker".to_string(),
+            (Stage::Cooking, Some(s)) => format!("{:.0}% - Fallout: New Vegas Cooker", s.part * 100.0),
+            _ => "Fallout: New Vegas Cooker".to_string(),
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         // The cooker tells how it goes once a second.
@@ -228,8 +228,8 @@ impl App {
         let k = &self.cooker;
         let (head, color, under) = match k.shown() {
             _ if k.parts.is_some() && !k.more => ("The game is still packed".to_string(), l.text, "This copy, or a part of it, is still in the files it was downloaded in. The cooker can unpack it beside them.".to_string()),
-            Stage::Done { copied: true, secs } => ("Copied to the Vita".to_string(), l.good, format!("It took {}. Start New Vitas on the Vita.", exact(*secs))),
-            Stage::Done { secs, .. } => ("Done".to_string(), l.good, format!("It took {}. Next: copy it to the Vita.", exact(*secs))),
+            Stage::Done { copied: true, secs } => ("Copied to the Vita".to_string(), l.good, format!("It took {}. Start Fallout: New Vegas on the Vita.", exact(*secs))),
+            Stage::Done { secs, .. } => ("Done".to_string(), l.good, format!("It took {}. Next: press Copy to the Vita, or drag the folder \"fnv\" into ux0:data.", exact(*secs))),
             Stage::Stopped => ("Stopped".to_string(), l.text, "Finished steps are kept: Cook goes on from there.".to_string()),
             Stage::Failed(why) => ("It did not work".to_string(), l.bad, why.clone()),
             _ if k.game.is_empty() => ("Where is the game?".to_string(), l.text, "Fallout: New Vegas was not found. Choose its folder.".to_string()),
@@ -335,13 +335,13 @@ impl App {
                 only = ui.button("Copy only the mods").on_hover_text("When the game's data is on the Vita already").clicked();
             }
             if k.ready && k.card.is_none() {
-                ui.label(RichText::new("To copy: on the Vita open VitaShell, press SELECT, connect USB.").color(l.dim));
+                ui.label(RichText::new("To copy: on the Vita open VitaShell, press SELECT, connect USB. Then use the button, or drag the folder \"fnv\" into \"data\".").color(l.dim));
             }
         }
         if k.ready || matches!(k.shown(), Stage::Failed(_)) {
             ui.horizontal(|ui| {
                 if k.ready && ui.button("Show the files").clicked() {
-                    open = Some(k.out.clone());
+                    open = Some(k.for_card());
                 }
                 if k.ready && k.newer > 0 {
                     let time = about(k.newer_takes);
@@ -560,7 +560,7 @@ fn main() -> eframe::Result {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(new) = &mut options.wgpu_options.wgpu_setup {
         new.power_preference = wgpu::PowerPreference::LowPower;
     }
-    let shown = eframe::run_native("New Vitas cooker", options, Box::new(|cc| {
+    let shown = eframe::run_native("Fallout: New Vegas Cooker", options, Box::new(|cc| {
         dress(&cc.egui_ctx);
         let mut cooker = Cooker::new(here, given);
         cooker.look(None);
@@ -568,7 +568,7 @@ fn main() -> eframe::Result {
     }));
     if let Err(e) = &shown {
         let text = format!("This PC cannot draw the cooker's window ({e}).\n\nnvv-cooker.exe in the same folder does the same in plain text: double-click it.");
-        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("New Vitas cooker").set_description(text).show();
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("Fallout: New Vegas Cooker").set_description(text).show();
     }
     shown
 }

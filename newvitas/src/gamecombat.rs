@@ -591,7 +591,7 @@ impl GameLayer {
     /// the attacker stands), as NVForever's engine runs it in its detection round
     /// (nvforever detection.rs; `fnv_game::provocation`, `crate::crime`): the victim may
     /// turn on its attacker (a grudge; on the player: an assault, a crime), is alarmed,
-    /// and, as it now knows who hit it, fights them (New Vitas measures no sight, so the
+    /// and, as it now knows who hit it, fights them (the port measures no sight, so the
     /// round's own detection is stood in for by `start_combat`); its allies take up the
     /// fight (Assistance) and the comrades near (`near`) are alarmed. Back: who fights the
     /// player now among `near`, and whether each flees instead (a cowardly one, a child:
@@ -701,7 +701,7 @@ impl GameLayer {
     /// the player's chest as `people` give it, its field of view, the light at the player,
     /// the player's movement, sneak and shots: `Game::detect`) and keeps the threat it sees
     /// (`observe_threat`). Each actor's band of the player (0 hidden, 1 noticed, 2
-    /// detected) is added to `bands`, the changes to `log`. New Vitas measures a round's
+    /// detected) is added to `bands`, the changes to `log`. The port measures a round's
     /// actors a few a frame and then settles it ([`GameLayer::detection_settle`]): the whole
     /// round in one frame took 12-54 ms at 500 MHz (device log 2026-12-02). The measures
     /// are kept a second (`forget_older_than`), more than a round's frames.
@@ -740,7 +740,7 @@ impl GameLayer {
     }
 
     /// Whether actor `r` is out cold (knocked out, or SetUnconscious), and whether it is
-    /// getting up (its knockout's last stage, which New Vitas ends with
+    /// getting up (its knockout's last stage, which the port ends with
     /// [`GameLayer::finish_getting_up`]) [NVForever unconscious.md §2].
     pub fn out_cold(&self, r: u32) -> (bool, bool) {
         let GameLayer::Running(g, ..) = self else { return (false, false) };
@@ -789,7 +789,7 @@ impl GameLayer {
         g.world.peek(FormId(r)).and_then(|s| s.inventory.as_ref()).map(|inv| inv.equipped().into_iter().filter(|w| g.data.sig(*w).as_ref() == Some(b"ARMO")).map(|w| w.0).collect()).unwrap_or_default()
     }
 
-    /// The gun `r` holds, when New Vitas cooked it (`guns`: by weapon).
+    /// The gun `r` holds, when the port cooked it (`guns`: by weapon).
     pub fn equipped_gun<V>(&self, r: u32, guns: &std::collections::HashMap<u32, V>) -> Option<u32> {
         let GameLayer::Running(g, ..) = self else { return None };
         g.world.peek(FormId(r)).and_then(|s| s.inventory.as_ref()).and_then(|inv| inv.equipped().into_iter().find(|w| guns.contains_key(&w.0))).map(|w| w.0)

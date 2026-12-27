@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Where a file of the cooked folder lies on the card. Mods are a layer over the plain game's
 //! cooked folder: `mods/<name>` holds only what differs, under the same names. The
 //! game asks for every cooked file by its path in the folder it plays (the layer's), and the

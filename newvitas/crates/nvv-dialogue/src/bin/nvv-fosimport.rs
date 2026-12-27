@@ -1,5 +1,5 @@
 //! nvv-fosimport: an original game's save (`.fos`, from the player's own copy on the PC) as a
-//! New Vitas save slot, to copy to the Vita (`ux0:data/newvitas/saves/<slot>`). The conversion
+//! The port save slot, to copy to the Vita (`ux0:data/fnv/saves/<slot>`). The conversion
 //! is `nvv_fos::import`, the same the Vita's main menu runs (IMPORT). The `.fos` is only read.
 //!
 //! Usage: nvv-fosimport <save.fos> <cooked dir> [--out <saves dir>] [--slot <n>] [--game <Fallout New Vegas dir>]
@@ -32,7 +32,7 @@ fn main() {
         std::process::exit(2);
     }
     let (fos_path, cooked) = (PathBuf::from(&pos[0]), PathBuf::from(&pos[1]));
-    let out = out.unwrap_or_else(|| cooked.join("..").join("saves"));
+    let out = out.unwrap_or_else(|| cooked.join("../fnv/saves"));
     let bytes = std::fs::read(&fos_path).unwrap_or_else(|e| fail(format!("{}: {e}", fos_path.display())));
     let cosave = std::fs::read(fos_path.with_extension("nvse")).ok();
 
@@ -48,5 +48,5 @@ fn main() {
     for l in &done.lines {
         println!("{l}");
     }
-    println!("copy that folder to the Vita as ux0:data/newvitas/saves/{}", done.dir.file_name().and_then(|f| f.to_str()).unwrap_or("?"));
+    println!("copy that folder to the Vita as ux0:data/fnv/saves/{}", done.dir.file_name().and_then(|f| f.to_str()).unwrap_or("?"));
 }

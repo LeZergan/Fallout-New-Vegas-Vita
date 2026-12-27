@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Actors told to use a weapon: a Use Weapon package and the UseWeapon function
 //! (`fnv_game::use_weapon` keeps the use, `fnv_ai` walks the actor to its place and turns
 //! it to its target). This carries it out: the shots or blows, their volleys and pauses,

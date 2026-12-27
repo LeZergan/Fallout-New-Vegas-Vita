@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! NVForever's own data in the cooked folder: `game.snap` (forms, references, game data) and the navmeshes'
 //! pieces (`nav/nvf.idx`, `nav/nvf.bin`). Their types are the engine's and change with it, while a player's cook
 //! stays: so each file says what its types were when it was cooked, and is read by any later version of the game

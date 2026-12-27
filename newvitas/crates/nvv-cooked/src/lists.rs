@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Lists that many steps of a cook add to: the clips' speeds, what sequences change of a look, the size each
 //! texture is wanted at. Steps run beside each other, so each writes a part of its own
 //! (`_work/lists/<step>/<file>`, the step named by [`ENV`]) and `nvv-cooker` joins them in the order of its list

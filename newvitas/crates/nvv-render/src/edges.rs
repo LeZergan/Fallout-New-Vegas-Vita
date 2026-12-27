@@ -1,4 +1,4 @@
-// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+// Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Smooth edges without samples: the world is drawn into a picture of its own, and laid on the
 //! screen by one quad that softens what is jagged in it. Where a pixel and what is round it are
 //! alike (nearly everywhere) it is copied as it is; where they differ, the way the edge runs is

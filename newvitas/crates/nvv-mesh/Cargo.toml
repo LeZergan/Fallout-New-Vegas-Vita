@@ -1,6 +1,6 @@
 [package]
 name = "nvv-mesh"
-description = "NIF models and LAND terrain to flat, GPU-ready meshes for New Vitas"
+description = "NIF models and LAND terrain to flat, GPU-ready meshes for the PS Vita port"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"

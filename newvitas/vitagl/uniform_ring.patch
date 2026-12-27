@@ -4,7 +4,7 @@
  	}
  }
  
-+// New Vitas: the ring wrapped over the uniforms of frames the GPU was still drawing. A crowd
++// the port: the ring wrapped over the uniforms of frames the GPU was still drawing. A crowd
 +// fills its 2 MiB within the frames in flight (3.3 KiB a skinned part), and bone positions
 +// were then read as fog and grade colours ("acid trip" interiors). What the frames in flight
 +// hold is counted; past it the memory comes from the frame's own data pool, which grows.
