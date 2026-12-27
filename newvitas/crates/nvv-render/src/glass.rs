@@ -146,6 +146,14 @@ impl Covered {
         }
     }
 
+    /// Whether any of it lies between `x0`, `y0` and `x1`, `y1` (screen units).
+    pub fn any(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+        let cell = |v: f32, most: usize| ((v / Self::CELL).max(0.0) as usize).min(most - 1);
+        let (a, b) = (cell(x0, Self::ACROSS), cell(x1 - 0.01, Self::ACROSS));
+        let bits = (u64::MAX >> (63 - (b - a))) << a;
+        self.rows[cell(y0, Self::DOWN)..=cell(y1 - 0.01, Self::DOWN)].iter().any(|r| r & bits != 0)
+    }
+
     /// Its cells as few boxes: column and row of the first, and of the one past the last. Rows
     /// alike below one another are one.
     fn boxes(&self, mut each: impl FnMut([usize; 4])) {

@@ -6,14 +6,17 @@
 //!
 //! The Vita has no HDR picture to measure: the last frame's finished one is shrunk to 32 x 18
 //! texels every few frames, read a little later (nobody waits for the GPU), and its grade taken
-//! off again. The lift goes into the next frames' grade (`Eye::expose`), so it costs no pass.
+//! off again. What the interface covered of it is left out: the black behind a talk's choices made
+//! the world behind it brighter (the Vita, 2026-12-27). The lift goes into the next frames' grade (`Eye::expose`), so it costs no pass.
 
-use nvv_render::{RenderTarget, Renderer};
+use nvv_render::{glass::Covered, RenderTarget, Renderer};
 
 const ACROSS: usize = 32;
 const DOWN: usize = 18;
 /// Rows at the picture's foot that are not measured: the HUD's bars lie there.
 const FOOT: usize = 3;
+/// Fewer texels than these left beside the interface say nothing of the place.
+const LEAST: usize = ACROSS * DOWN / 8;
 /// A measurement begins this many frames after the last one, and is read this many after it began.
 const EVERY: u32 = 8;
 const LATER: u32 = 4;
@@ -36,8 +39,8 @@ fn lift(mean: f32, target_lum: f32) -> f32 {
 }
 
 /// The mean log2 luminance of a finished picture (RGBA rows from its foot up) before `grade`, which
-/// it was shown through; `weight` of each row. The darkest tenth is left out, as NVForever does.
-fn mean_ev(pixels: &[[u8; 4]], grade: &[f32; 12], weight: &[f32; DOWN]) -> Option<f32> {
+/// it was shown through; `weight` of each texel. `None` where too little of it counts. The darkest tenth is left out, as NVForever does.
+fn mean_ev(pixels: &[[u8; 4]], grade: &[f32; 12], weight: &[f32]) -> Option<f32> {
     const LUM: [f32; 3] = [0.299, 0.587, 0.114];
     // What the grade makes of a grey: its slope and its offset.
     let slope: f32 = (0..3).map(|r| LUM[r] * (grade[r * 3] + grade[r * 3 + 1] + grade[r * 3 + 2])).sum();
@@ -46,17 +49,18 @@ fn mean_ev(pixels: &[[u8; 4]], grade: &[f32; 12], weight: &[f32; DOWN]) -> Optio
         return None;
     }
     let mut of: Vec<(f32, f32)> = Vec::with_capacity(ACROSS * DOWN);
-    for (y, row) in pixels.chunks_exact(ACROSS).enumerate().take(DOWN) {
-        if weight[y] <= 0.0 {
+    for (p, &w) in pixels.iter().zip(weight) {
+        if w <= 0.0 {
             continue;
         }
-        for p in row {
-            let shown = (0..3).map(|k| LUM[k] * f32::from(p[k])).sum::<f32>() / 255.0;
-            // One the grade made black was no brighter than what it takes away: half of that.
-            let own = if shown < 0.002 { (0.001 - offset).max(0.001) / slope * 0.5 } else { (shown - offset) / slope };
-            // (The display's values are linear light to the power of 1 / 2.2.)
-            of.push((own.clamp(0.002, 1.0).log2() * 2.2, weight[y]));
-        }
+        let shown = (0..3).map(|k| LUM[k] * f32::from(p[k])).sum::<f32>() / 255.0;
+        // One the grade made black was no brighter than what it takes away: half of that.
+        let own = if shown < 0.002 { (0.001 - offset).max(0.001) / slope * 0.5 } else { (shown - offset) / slope };
+        // (The display's values are linear light to the power of 1 / 2.2.)
+        of.push((own.clamp(0.002, 1.0).log2() * 2.2, w));
+    }
+    if of.len() < LEAST {
+        return None;
     }
     of.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let all: f32 = of.iter().map(|p| p.1).sum();
@@ -70,25 +74,30 @@ fn mean_ev(pixels: &[[u8; 4]], grade: &[f32; 12], weight: &[f32; DOWN]) -> Optio
     (n > 0.0).then(|| sum / n)
 }
 
-/// How much each row counts: the sky a sixteenth of the world, the HUD's rows not at all. `pitch`
-/// of the view (up is more), `half` of its height as an angle.
-fn weights(outdoors: bool, pitch: f32, half: f32) -> [f32; DOWN] {
-    std::array::from_fn(|y| {
+/// How much each texel counts: the sky a sixteenth of the world, the HUD's rows and what else the
+/// interface lay `over` not at all. `pitch` of the view (up is more), `half` of its height as an
+/// angle.
+fn weights(outdoors: bool, pitch: f32, half: f32, over: &Covered) -> Vec<f32> {
+    let row = |y: usize| {
         let up = ((y as f32 + 0.5) / DOWN as f32 * 2.0 - 1.0) * half.tan();
         match y {
             _ if y < FOOT => 0.0,
             _ if outdoors && pitch + up.atan() > 0.05 => SKY_WEIGHT,
             _ => 1.0,
         }
-    })
+    };
+    let (w, h) = (960.0 / ACROSS as f32, 544.0 / DOWN as f32);
+    // (The picture's rows go from its foot up, the interface's from the top down.)
+    let hidden = |x: usize, y: usize| over.any(x as f32 * w, 544.0 - (y + 1) as f32 * h, (x + 1) as f32 * w, 544.0 - y as f32 * h);
+    (0..ACROSS * DOWN).map(|i| if hidden(i % ACROSS, i / ACROSS) { 0.0 } else { row(i / ACROSS) }).collect()
 }
 
 pub struct Eye {
     small: Option<RenderTarget>,
     /// Frames since the last measurement began.
     since: u32,
-    /// What the picture being measured was shown through, its rows' weights and its Target LUM.
-    under: Option<([f32; 12], [f32; DOWN], f32)>,
+    /// What the picture being measured was shown through, its texels' weights and its Target LUM.
+    under: Option<([f32; 12], Vec<f32>, f32)>,
     /// The lift aimed at and the one in use, EV.
     aim: f32,
     now: f32,
@@ -103,6 +112,8 @@ pub struct View {
     pub outdoors: bool,
     pub pitch: f32,
     pub half: f32,
+    /// Where the interface lay in the last frame.
+    pub over: Covered,
 }
 
 impl Eye {
@@ -131,7 +142,7 @@ impl Eye {
             if let Some(grade) = shown {
                 self.since = 0;
                 if self.copy(r) {
-                    self.under = Some((grade, weights(view.outdoors, view.pitch, view.half), if view.outdoors { OUTDOORS_LUM } else { ROOM_LUM }));
+                    self.under = Some((grade, weights(view.outdoors, view.pitch, view.half, &view.over), if view.outdoors { OUTDOORS_LUM } else { ROOM_LUM }));
                 }
             }
         }
@@ -202,7 +213,7 @@ mod tests {
 
     #[test]
     fn a_dark_picture_is_lifted_and_a_bright_one_is_not() {
-        let w = weights(false, 0.0, 0.5);
+        let w = weights(false, 0.0, 0.5, &Covered::default());
         let k = |v: u8, lum: f32| (lift(mean_ev(&grey(v), &PLAIN, &w).unwrap(), lum) / 2.2).exp2();
         assert_eq!(k(60, ROOM_LUM), 1.0);
         assert_eq!(k(31, OUTDOORS_LUM), 1.0);
@@ -227,7 +238,7 @@ mod tests {
     /// What it lifts it measures again: the lift found is the same with the lift in the picture.
     #[test]
     fn it_does_not_feed_itself() {
-        let w = weights(false, 0.0, 0.5);
+        let w = weights(false, 0.0, 0.5, &Covered::default());
         for (slope, off) in [(1.0, 0.0), (1.55, -0.06), (1.2, -0.03)] {
             for own in [0.01f32, 0.03, 0.06, 0.1, 0.3] {
                 let mut now = 0.0f32;
@@ -249,14 +260,37 @@ mod tests {
 
     #[test]
     fn the_sky_counts_little_and_the_hud_nothing() {
-        let w = weights(true, 0.0, 0.5);
-        assert_eq!((w[0], w[2], w[5], w[17]), (0.0, 0.0, 1.0, SKY_WEIGHT));
-        assert!(weights(false, 1.0, 0.5)[3..].iter().all(|w| *w == 1.0));
+        let w = weights(true, 0.0, 0.5, &Covered::default());
+        assert_eq!([0, 2, 5, 17].map(|y| w[y * ACROSS]), [0.0, 0.0, 1.0, SKY_WEIGHT]);
+        assert!(weights(false, 1.0, 0.5, &Covered::default())[3 * ACROSS..].iter().all(|w| *w == 1.0));
         // A black night sky over lit ground: not lifted.
         let mut p = grey(45);
         p[ACROSS * 10..].fill([3, 3, 5, 255]);
         assert_eq!(lift(mean_ev(&p, &PLAIN, &w).unwrap(), OUTDOORS_LUM), 0.0);
         p[..ACROSS * FOOT].fill([255; 4]);
         assert_eq!(lift(mean_ev(&p, &PLAIN, &w).unwrap(), OUTDOORS_LUM), 0.0);
+    }
+
+    /// The Securitron vault, 2026-12-27: a talk's choices, black behind them, over a bright wall.
+    #[test]
+    fn the_black_behind_a_talks_choices_brightens_nothing() {
+        let (x0, y0, x1, y1) = (170.0, 250.0, 790.0, 535.0);
+        let mut over = Covered::default();
+        over.add(x0, y0, x1, y1);
+        let mut p = grey(36);
+        for (i, t) in p.iter_mut().enumerate() {
+            let (x, y) = ((i % ACROSS) as f32 * 30.0, 544.0 - (i / ACROSS + 1) as f32 * 544.0 / 18.0);
+            if x + 30.0 > x0 && x < x1 && y + 544.0 / 18.0 > y0 && y < y1 {
+                *t = [0, 0, 0, 255];
+            }
+        }
+        let with = |o: &Covered| lift(mean_ev(&p, &PLAIN, &weights(false, 0.0, 0.5, o)).unwrap(), ROOM_LUM);
+        assert!(with(&Covered::default()) > 0.5, "{}", with(&Covered::default()));
+        assert_eq!(with(&over), 0.0);
+        // Under an interface nearly everywhere nothing is measured.
+        for y in 0..5 {
+            over.add(0.0, y as f32 * 100.0, 960.0, y as f32 * 100.0 + 100.0);
+        }
+        assert_eq!(mean_ev(&p, &PLAIN, &weights(false, 0.0, 0.5, &over)), None);
     }
 }

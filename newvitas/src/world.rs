@@ -4643,7 +4643,7 @@ impl World {
                     crate::warn!("Screen effects: {e}");
                 }
             }
-            let view = crate::eye::View { outdoors: !matches!(self.here(), Place::Interior(_)), pitch: self.pitch, half: self.view_fov.to_radians() * 0.5 };
+            let view = crate::eye::View { outdoors: !matches!(self.here(), Place::Interior(_)), pitch: self.pitch, half: self.view_fov.to_radians() * 0.5, over: self.ui.as_mut().map(|u| u.take_over()).unwrap_or_default() };
             self.eyes.before(&mut self.renderer, &view, real_dt);
             // (The copy just made is of the last frame, and went by that one's view.)
             self.renderer.seen_from = viewproj;
@@ -4745,6 +4745,7 @@ impl World {
         if self.inside.is_some() && step_ahead {
             self.rules_step_ahead(dt);
         }
+        let alone = self.world_alone();
         if let Some((cell, w, since, logged)) = &mut self.inside {
             // The room's parts, noted once the room's borrow ends.
             let t_update = crate::now_us();
@@ -4815,7 +4816,7 @@ impl World {
                     self.renderer.end();
                 }
                 let al = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i)));
-                if !self.in_menu && self.imod_fade[3] < 0.02 && !self.loading_was {
+                if alone {
                     self.eyes.plain(&light.grade);
                 }
                 // The player's hands and gun by the lamps where the player stands.
@@ -4887,7 +4888,7 @@ impl World {
             clear = light.fog_col.extend(1.0).to_array();
         }
         self.eyes.expose(&mut light.grade);
-        if !self.in_menu && self.imod_fade[3] < 0.02 && !self.loading_was {
+        if self.world_alone() {
             self.eyes.plain(&light.grade);
         }
         let light = self.weather_fx.lit(self.with_pipboy_light(light));
@@ -14954,6 +14955,11 @@ impl World {
     fn inventory_hides_weapon(&self) -> bool {
         nvv_game::pipboy::hides_weapon(self.pipboy.open, self.rig.as_ref().is_some_and(|r| r.visible()),
             self.looting.is_some() || self.barter.is_some() || self.craft.is_some() || self.repair_svc.is_some())
+    }
+
+    /// The frame shows the world as the eyes have it: no menu, no fade, no scope's black round it.
+    fn world_alone(&self) -> bool {
+        !self.in_menu && !self.loading_was && self.imod_fade[3] < 0.02 && self.sleep_fade < 0.02 && self.active_scope().is_none()
     }
 
     /// Active scope overlay when aiming down a scoped weapon in first-person (`Some(night_vision)`).

@@ -104,6 +104,8 @@ pub struct Ui {
     screen_fx: Option<ScreenFx>,
     /// Where the last frame's interface lay, while the world's picture is copied.
     covered: crate::glass::Covered,
+    /// The same whatever the screen effects are, for who measures the picture ([`Ui::take_over`]).
+    over: crate::glass::Covered,
     glass: Option<Result<crate::glass::Glass, String>>,
     /// The pad's buttons drawn for their hints in a line of text ([`BUTTON_HINTS`]): by the
     /// hint, its texture ([`crate::pad`]). Empty: the hints are words.
@@ -175,6 +177,11 @@ impl Ui {
         }
     }
 
+    /// Where the interface has lain over the picture since this was last asked.
+    pub fn take_over(&mut self) -> crate::glass::Covered {
+        std::mem::take(&mut self.over)
+    }
+
     fn glass(&mut self, r: &Renderer) -> Option<&mut crate::glass::Glass> {
         self.glass.get_or_insert_with(|| crate::glass::Glass::new(r)).as_mut().ok()
     }
@@ -223,7 +230,7 @@ impl Ui {
                 }
             }
         };
-        Some(Ok(Ui { fonts: HashMap::new(), strings: HashMap::new(), program: built.0, tex_loc: built.1, half_loc: built.3, vbo: built.2, batches: Vec::new(), spare: Vec::new(), all: Vec::new(), tint: None, opacity: 1.0, screen_fx: None, covered: Default::default(), glass: Some(crate::glass::Glass::new(r)), buttons: Default::default(), button_shape: Default::default(), button_size: 1.0, cjk: None }))
+        Some(Ok(Ui { fonts: HashMap::new(), strings: HashMap::new(), program: built.0, tex_loc: built.1, half_loc: built.3, vbo: built.2, batches: Vec::new(), spare: Vec::new(), all: Vec::new(), tint: None, opacity: 1.0, screen_fx: None, covered: Default::default(), over: Default::default(), glass: Some(crate::glass::Glass::new(r)), buttons: Default::default(), button_shape: Default::default(), button_size: 1.0, cjk: None }))
     }
 
     /// The fonts, strings, buttons' pictures and Chinese characters of `dir`.
@@ -673,12 +680,15 @@ impl Ui {
             }
             for b in &self.batches {
                 self.all.extend_from_slice(&b.verts);
-                if fx.is_some() {
+                if !flip {
                     // Two triangles a piece, their corners' least and most.
                     for v in b.verts.chunks_exact(36) {
                         let of = |k: usize| v.iter().skip(k).step_by(6).fold((f32::MAX, f32::MIN), |(a, b), &p| (a.min(p), b.max(p)));
                         let ((x0, x1), (y0, y1)) = (of(0), of(1));
-                        self.covered.add(x0, y0, x1, y1);
+                        self.over.add(x0, y0, x1, y1);
+                        if fx.is_some() {
+                            self.covered.add(x0, y0, x1, y1);
+                        }
                     }
                 }
             }
