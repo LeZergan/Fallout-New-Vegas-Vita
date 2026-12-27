@@ -68,6 +68,7 @@ mod gameplaces;
 mod gamerest;
 mod gamewords;
 mod imods;
+mod eye;
 mod input;
 mod intro;
 mod ime;

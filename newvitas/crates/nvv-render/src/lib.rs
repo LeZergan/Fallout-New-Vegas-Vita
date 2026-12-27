@@ -26,6 +26,7 @@ pub mod thirdperson;
 pub mod pad;
 pub mod ui;
 pub mod glass;
+mod edges;
 pub mod blastfx;
 pub mod marks;
 pub mod sharper;
@@ -109,6 +110,7 @@ void main() {
     mediump vec3 nrm = a_nrm;
 #endif
     mediump vec3 n = normalize((u_model * vec4(nrm, 0.0)).xyz);
+    highp vec4 wp = rp + vec4(u_origin, 0.0);
 #ifdef LIFT
     // What lies on a floor or a wall (stains, signs, cut-outs) is modelled 0.05 to 0.3 units
     // off it (NVForever nif.md, "Decal flags"), and a cooked place is a whole number of half
@@ -124,9 +126,18 @@ void main() {
     // (`cooked::LOD_PIXELS`), 2 units at 854: stains sank into the floor and came up as one
     // walked (user's playtest, 2026-12-26). As much more, never past the farthest level's.
     highp float far = min(length(rp.xyz) * 0.0025, 8.0);
+#ifdef LIES
+    // A solid or cut-out piece goes to that same height straight towards the eye, and stays where
+    // it is on the screen: moved along its normals, a wall that lies on another came off its own
+    // trims, and the room's background shone through the seams (the Ultra-Luxe; a tent's canvas,
+    // cooked as a solid and a cut-out half that share their edges, 2026-12-27). Not as far
+    // as it takes where it is seen edge on: a round thing's side has such normals as well.
+    highp float off = length(rp.xyz);
+    rp.xyz *= 1.0 - min(max(0.75, far) * lift / max(abs(dot(n, rp.xyz)), 0.03 * off), 0.5);
+#else
     rp.xyz -= n * (sign(dot(n, rp.xyz)) * max(0.75, far) * lift);
 #endif
-    highp vec4 wp = rp + vec4(u_origin, 0.0);
+#endif
     // Distant terrain under the loaded cells sinks out of sight (u_sink is 0 for the rest).
     highp float inside = step(u_sink_rect.x, wp.x) * step(wp.x, u_sink_rect.z) * step(u_sink_rect.y, wp.y) * step(wp.y, u_sink_rect.w);
     wp.z -= u_sink * inside;
@@ -437,6 +448,9 @@ pub struct FrameStats {
 
 pub struct Renderer {
     pub gl: glow::Context,
+    /// The world's edges are made smooth on its way to the screen ([`edges`]).
+    pub smooth: bool,
+    edges: Option<Result<edges::Edges, String>>,
     /// [plain, cutout]: without and with `discard`.
     programs: [(glow::Program, Uniforms); 2],
     /// The same two for cooked pages ([`packed`]), and one for what fades in or out.
@@ -514,7 +528,7 @@ impl Renderer {
                 textures.gxm_direct = true; // full DXT mip chains through gxm_tex
                 textures.budget_bytes = 38 * 1024 * 1024;
             }
-            Ok(Renderer { gl, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, people_pixels: actors::LOD_PIXELS, lamps: Vec::new(), split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, actor_given: None, shadows: None, vita, textures, stats: FrameStats::default(), origin: Vec3::ZERO, behind: None, seen_from: Mat4::IDENTITY, mirrors: Default::default() })
+            Ok(Renderer { gl, smooth: false, edges: None, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, people_pixels: actors::LOD_PIXELS, lamps: Vec::new(), split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, actor_given: None, shadows: None, vita, textures, stats: FrameStats::default(), origin: Vec3::ZERO, behind: None, seen_from: Mat4::IDENTITY, mirrors: Default::default() })
         }
     }
 
@@ -613,11 +627,16 @@ impl Renderer {
 
     pub fn begin(&mut self, viewproj: &Mat4, camera: Vec3, light: &Lighting, clear: [f32; 4]) {
         self.stats = FrameStats::default();
+        self.open_edges();
         self.origin = camera;
         self.begin_packed(viewproj, camera, light);
         let gl = &self.gl;
         unsafe {
-            gl.clear_color(clear[0], clear[1], clear[2], clear[3]);
+            // The colour behind everything is the fog's (Sky::Update, `sky.cpp`), and goes through
+            // the grade with the rest of the picture: it is seen in the seams of the game's own
+            // tents and trims, which shone out of a dark room without it.
+            let behind = graded(&light.grade, [clear[0], clear[1], clear[2]]);
+            gl.clear_color(behind[0], behind[1], behind[2], clear[3]);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
             if without::left_out(7) {
                 gl.enable(glow::SCISSOR_TEST);
@@ -891,6 +910,40 @@ impl RenderTarget {
         }
     }
 
+    /// The picture on the screen, the last frame's, made as small as this one: before anything of
+    /// a frame is drawn.
+    pub fn copy_shown(&self, gl: &glow::Context) {
+        unsafe {
+            let (screen, v) = Self::current(gl);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, screen);
+            if screen.is_none() {
+                gl.read_buffer(glow::FRONT);
+            }
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
+            gl.blit_framebuffer(v[0], v[1], v[0] + v[2], v[1] + v[3], 0, 0, self.width, self.height, glow::COLOR_BUFFER_BIT, glow::LINEAR);
+            if screen.is_none() {
+                gl.read_buffer(glow::BACK);
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
+            gl.viewport(v[0], v[1], v[2], v[3]);
+        }
+    }
+
+    /// Where vitaGL keeps the texture's texels: rows of `width` rounded up to 8, RGBA. Nothing is
+    /// waited for, what is there may still be a frame before what was drawn last.
+    #[cfg(target_os = "vita")]
+    pub fn data(&self, gl: &glow::Context) -> Option<*const u8> {
+        extern "C" {
+            fn vglGetTexDataPointer(target: u32) -> *mut core::ffi::c_void;
+        }
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            let at = vglGetTexDataPointer(glow::TEXTURE_2D) as *const u8;
+            (!at.is_null()).then_some(at)
+        }
+    }
+
     /// Back to the framebuffer and viewport drawn to before `begin`.
     pub fn end(&mut self, gl: &glow::Context) {
         unsafe {
@@ -997,6 +1050,11 @@ pub(crate) fn blended_look(alpha: Alpha, fog: Vec3, grade: &[f32; 12]) -> (Vec3,
 /// `grade` for what is added to a picture that has the grade's offset already.
 pub(crate) fn grade_of_added(grade: &[f32; 12]) -> [f32; 12] {
     std::array::from_fn(|i| if i < 9 { grade[i] } else { 0.0 })
+}
+
+/// `c` through `grade`, as the shaders do it.
+fn graded(grade: &[f32; 12], c: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|r| ((0..3).map(|k| grade[r * 3 + k] * c[k]).sum::<f32>() + grade[9 + r]).clamp(0.0, 1.0))
 }
 
 /// Sets the four grade uniforms (rows of the 3×3, then the offset).
@@ -1224,6 +1282,21 @@ mod depth_precision_tests {
                     (((c.z - (0.001 + 0.0000015 * c.w) * lift) / c.w * 0.5 + 0.5) as f64 * ((1u32 << 24) - 1) as f64).round() as u32
                 };
                 assert!(at(0.0, 0.5) < under && at(-0.25, 1.0) < at(0.0, 0.5) && at(-0.25, 2.0) < at(0.0, 1.0), "{away}, {across}");
+                // A solid piece goes towards the eye: over the floor as well, a step over what
+                // lies a step lower, and at the very place on the screen it had.
+                let solid = |gap: f32, lift: f32| {
+                    let p = floor + Vec3::Z * gap;
+                    let p = p * (1.0 - (up(p) * lift / Vec3::Z.dot(p).abs().max(0.03 * p.length())).min(0.5));
+                    vp * p.extend(1.0)
+                };
+                let deep = |c: glam::Vec4, lift: f32| (((c.z - (0.001 + 0.0000015 * c.w) * lift) / c.w * 0.5 + 0.5) as f64 * ((1u32 << 24) - 1) as f64).round() as u32;
+                for gap in [-0.5, 0.0, 0.05, 0.3] {
+                    let (one, two) = (solid(gap, 1.0), solid(gap, 2.0));
+                    assert!(deep(one, 1.0) < under && deep(two, 2.0) < deep(one, 1.0), "{gap} at {away}, {across}");
+                    let was = vp * (floor + Vec3::Z * gap).extend(1.0);
+                    let moved = |c: glam::Vec4| ((c.x / c.w - was.x / was.w) * 480.0).hypot((c.y / c.w - was.y / was.w) * 272.0);
+                    assert!(moved(one) < 0.05 && moved(two) < 0.05, "{gap} at {away}, {across}: {} pixels", moved(two));
+                }
             }
         }
     }
@@ -1293,5 +1366,21 @@ mod depth_precision_tests {
             let w = (rm * p.extend(1.0)).truncate() + cam;
             assert!(w.distance((model * p.extend(1.0)).truncate()) < 0.02);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The colour behind a room is as dark as the room's fog comes out of the shaders.
+    #[test]
+    fn what_is_behind_a_room_goes_through_its_grade() {
+        assert_eq!(graded(&NO_GRADE, [0.2, 0.4, 0.6]), [0.2, 0.4, 0.6]);
+        // A teal fog in the image space of the Ultra-Luxe's dining room.
+        let g = nvv_cooked::sky::Grade { saturation: 0.9, contrast_avg_lum: 0.11, contrast: 1.55, brightness: 1.0, tint: [0.643, 0.569, 0.451], tint_amount: 0.65, ..Default::default() }.affine();
+        let c = graded(&g, [69.0 / 255.0, 120.0 / 255.0, 128.0 / 255.0]);
+        assert!(c.iter().all(|v| (0.3..0.55).contains(v)), "{c:?}");
+        assert_eq!(graded(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, -0.5, -0.5, -0.5], [0.2, 0.4, 0.6]), [0.0, 0.0, 0.6 - 0.5]);
     }
 }

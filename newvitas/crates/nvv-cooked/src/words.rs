@@ -274,7 +274,7 @@ pub const RUSSIAN: [(&str, &str); 186] = [
     ("IMPORT", "Импорт"),
     ("Pip-Boy List Text", "Текст списков Pip-Boy"),
     ("Quality", "Качество"),
-    ("Smooth Edges (restart)", "Сглаживание (перезапуск)"),
+    ("Smooth Edges", "Сглаживание"),
     ("Auto", "Авто"),
     ("Standard", "Обычное"),
     ("High", "Высокое"),

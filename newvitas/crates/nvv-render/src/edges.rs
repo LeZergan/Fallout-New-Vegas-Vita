@@ -1,0 +1,240 @@
+// New Vitas. SPDX-License-Identifier: GPL-3.0-or-later
+//! Smooth edges without samples: the world is drawn into a picture of its own, and laid on the
+//! screen by one quad that softens what is jagged in it. Where a pixel and what is round it are
+//! alike (nearly everywhere) it is copied as it is; where they differ, the way the edge runs is
+//! found from the four corners' brightness, and the pixel is taken from along it (the idea of
+//! Lottes' FXAA, NVIDIA 2009, worked out for the Vita: every read but the edges' own at a place
+//! the vertices give, which its GPU fetches ahead). The interface is drawn after it and stays
+//! sharp. Twice the samples cost 8 ms a frame at Goodsprings (2026-12-16) and smooth only the
+//! outlines of models; this also takes the leaves, the wires and what is drawn by alpha.
+
+use crate::{RenderTarget, Renderer};
+use glow::HasContext;
+
+/// How much brighter one side must be, of the brightest there; and at least, of white.
+const SHARE: f32 = 0.125;
+const LEAST: f32 = 0.022;
+/// How far along the edge the pixel is taken from at the most, in pixels.
+const ALONG: f32 = 4.0;
+
+const VS: &str = r#"
+attribute highp vec3 a_pos;
+attribute mediump vec2 a_uv;
+uniform highp vec2 u_pixel;
+varying highp vec2 v_uv;
+varying highp vec2 v_a;
+varying highp vec2 v_b;
+varying highp vec2 v_c;
+varying highp vec2 v_d;
+void main() {
+    gl_Position = vec4(a_pos.xy, 0.0, 1.0);
+    v_uv = a_uv;
+    v_a = a_uv + u_pixel * vec2(-0.5, 0.5);
+    v_b = a_uv + u_pixel * vec2(0.5, 0.5);
+    v_c = a_uv + u_pixel * vec2(-0.5, -0.5);
+    v_d = a_uv + u_pixel * vec2(0.5, -0.5);
+}
+"#;
+
+const FS: &str = r#"
+uniform sampler2D u_tex;
+uniform highp vec2 u_pixel;
+uniform mediump vec3 u_edge;
+varying highp vec2 v_uv;
+varying highp vec2 v_a;
+varying highp vec2 v_b;
+varying highp vec2 v_c;
+varying highp vec2 v_d;
+void main() {
+    mediump vec3 light = vec3(0.299, 0.587, 0.114);
+    mediump vec3 c = texture2D(u_tex, v_uv).rgb;
+    mediump vec4 l = vec4(dot(texture2D(u_tex, v_a).rgb, light), dot(texture2D(u_tex, v_b).rgb, light), dot(texture2D(u_tex, v_c).rgb, light), dot(texture2D(u_tex, v_d).rgb, light));
+    mediump float m = dot(c, light);
+    mediump float low = min(m, min(min(l.x, l.y), min(l.z, l.w)));
+    mediump float high = max(m, max(max(l.x, l.y), max(l.z, l.w)));
+    if (high - low > max(u_edge.y, high * u_edge.x)) {
+        mediump vec2 way = vec2((l.z + l.w) - (l.x + l.y), (l.y + l.w) - (l.x + l.z));
+        way /= max(length(way), 0.0001);
+        highp vec2 near = way * u_pixel * 0.5;
+        highp vec2 far = clamp(way / (max(min(abs(way.x), abs(way.y)), 0.0001) * 2.0), -u_edge.z, u_edge.z) * u_pixel * 0.5;
+        mediump vec3 a = (texture2D(u_tex, v_uv + near).rgb + texture2D(u_tex, v_uv - near).rgb) * 0.5;
+        mediump vec3 b = a * 0.5 + (texture2D(u_tex, v_uv + far).rgb + texture2D(u_tex, v_uv - far).rgb) * 0.25;
+        mediump float lb = dot(b, light);
+        c = (lb < low || lb > high) ? a : b;
+    }
+    gl_FragColor = vec4(c, 1.0);
+}
+"#;
+
+pub(crate) struct Edges {
+    picture: RenderTarget,
+    program: glow::Program,
+    at: [Option<glow::UniformLocation>; 3],
+    quad: glow::Buffer,
+    /// The world is being drawn into the picture: the screen's framebuffer and viewport.
+    open: Option<(Option<glow::Framebuffer>, [i32; 4])>,
+}
+
+impl Edges {
+    fn new(r: &Renderer, width: i32, height: i32) -> Result<Edges, String> {
+        let gl = &r.gl;
+        let picture = RenderTarget::new(gl, width, height)?;
+        #[cfg(target_os = "vita")]
+        if picture.data(gl).is_none() {
+            return Err("no room on the GPU".into());
+        }
+        let prelude = if r.vita { crate::PRELUDE_VITA } else { crate::PRELUDE_DESKTOP };
+        unsafe {
+            // (vitaGL gives a framebuffer a depth of its own.)
+            if !r.vita {
+                let screen = RenderTarget::current(gl).0;
+                let depth = gl.create_renderbuffer()?;
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth));
+                gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, width, height);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(picture.fbo));
+                gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, Some(depth));
+                gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
+            }
+            let program = gl.create_program()?;
+            crate::compile(gl, program, prelude, r.vita, "", VS, FS).map_err(|e| format!("edges {e}"))?;
+            let quad = gl.create_buffer()?;
+            let mut v: Vec<f32> = Vec::new();
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                v.extend_from_slice(&[x, y, 0.0, x * 0.5 + 0.5, y * 0.5 + 0.5]);
+            }
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4), glow::STATIC_DRAW);
+            let at = ["u_tex", "u_pixel", "u_edge"].map(|n| gl.get_uniform_location(program, n));
+            Ok(Edges { picture, program, at, quad, open: None })
+        }
+    }
+}
+
+impl Renderer {
+    /// The world's draws go into its own picture from here, when edges are to be smooth and it is
+    /// the screen that is drawn to.
+    pub(crate) fn open_edges(&mut self) {
+        if !self.smooth || self.edges.as_ref().is_some_and(|e| e.as_ref().map_or(true, |e| e.open.is_some())) {
+            return;
+        }
+        let (screen, view) = unsafe { RenderTarget::current(&self.gl) };
+        if view[2] < 1 || view[3] < 1 || (self.vita && screen.is_some()) {
+            return;
+        }
+        if self.edges.is_none() {
+            self.edges = Some(Edges::new(self, view[2], view[3]));
+        }
+        if let Some(Ok(e)) = &mut self.edges {
+            if (e.picture.width, e.picture.height) != (view[2], view[3]) {
+                return;
+            }
+            e.open = Some((screen, view));
+            unsafe {
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(e.picture.fbo));
+                self.gl.viewport(0, 0, view[2], view[3]);
+            }
+        }
+    }
+
+    /// Lays the world's picture on the screen, its edges smooth: before the interface, after all
+    /// that is the world. Nothing where it was drawn on the screen itself, or is there already.
+    pub fn show_edges(&mut self) {
+        let Some(Ok(e)) = &mut self.edges else { return };
+        let Some((screen, view)) = e.open else { return };
+        let gl = &self.gl;
+        unsafe {
+            // (A menu's own screen is drawn into a texture before the world is laid.)
+            if RenderTarget::current(gl).0 != Some(e.picture.fbo) {
+                return;
+            }
+            e.open = None;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
+            gl.viewport(view[0], view[1], view[2], view[3]);
+            gl.disable(glow::DEPTH_TEST);
+            gl.depth_mask(false);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::BLEND);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(e.picture.texture));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(e.quad));
+            gl.enable_vertex_attrib_array(0);
+            gl.disable_vertex_attrib_array(1);
+            gl.enable_vertex_attrib_array(2);
+            gl.disable_vertex_attrib_array(3);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 20, 0);
+            gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 20, 12);
+            gl.use_program(Some(e.program));
+            gl.uniform_1_i32(e.at[0].as_ref(), 0);
+            gl.uniform_2_f32(e.at[1].as_ref(), 1.0 / view[2] as f32, 1.0 / view[3] as f32);
+            gl.uniform_3_f32(e.at[2].as_ref(), SHARE, LEAST, ALONG);
+            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_mask(true);
+        }
+        self.stats.draws += 1;
+        self.release_program();
+    }
+
+    /// Why edges cannot be made smooth, told once.
+    pub fn edges_trouble(&mut self) -> Option<String> {
+        self.edges.as_mut().and_then(|e| e.as_mut().err()).filter(|e| !e.is_empty()).map(std::mem::take)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`FS`] of a picture of brightnesses, at one pixel.
+    fn shown(at: &dyn Fn(i32, i32) -> f32, x: i32, y: i32) -> f32 {
+        // As the GPU reads between pixels; +y up, as the picture is stored.
+        let read = |u: f32, v: f32| {
+            let (fx, fy) = (u.floor(), v.floor());
+            let (kx, ky) = (u - fx, v - fy);
+            let p = |i: i32, j: i32| at(fx as i32 + i, fy as i32 + j);
+            (p(0, 0) * (1.0 - kx) + p(1, 0) * kx) * (1.0 - ky) + (p(0, 1) * (1.0 - kx) + p(1, 1) * kx) * ky
+        };
+        let (u, v) = (x as f32, y as f32);
+        let m = read(u, v);
+        let l = [read(u - 0.5, v + 0.5), read(u + 0.5, v + 0.5), read(u - 0.5, v - 0.5), read(u + 0.5, v - 0.5)];
+        let (low, high) = l.iter().fold((m, m), |(a, b), &k| (a.min(k), b.max(k)));
+        if high - low <= LEAST.max(high * SHARE) {
+            return m;
+        }
+        let way = [l[2] + l[3] - l[0] - l[1], l[1] + l[3] - l[0] - l[2]];
+        let n = way[0].hypot(way[1]).max(1e-4);
+        let way = way.map(|w| w / n);
+        let least = way[0].abs().min(way[1].abs()).max(1e-4) * 2.0;
+        let far = way.map(|w| (w / least).clamp(-ALONG, ALONG) * 0.5);
+        let near = way.map(|w| w * 0.5);
+        let a = (read(u + near[0], v + near[1]) + read(u - near[0], v - near[1])) * 0.5;
+        let b = a * 0.5 + (read(u + far[0], v + far[1]) + read(u - far[0], v - far[1])) * 0.25;
+        if b < low || b > high { a } else { b }
+    }
+
+    #[test]
+    fn steps_of_an_edge_are_softened_and_all_else_is_as_it_was() {
+        // A roof's edge that falls one pixel in six, light over dark.
+        let roof = |x: i32, y: i32| if y >= x.div_euclid(6) { 0.8 } else { 0.1 };
+        // The line through the middles of its steps, and how much of a pixel is over it.
+        let truth = |x: i32, y: i32| 0.1 + 0.7 * (y as f32 + 1.5 - (x as f32 + 0.5) / 6.0).clamp(0.0, 1.0);
+        let (mut was, mut is) = (0.0, 0.0);
+        for x in 0..60 {
+            for y in -2..13 {
+                let s = shown(&roof, x, y);
+                was += (roof(x, y) - truth(x, y)).powi(2);
+                is += (s - truth(x, y)).powi(2);
+                // Away from the edge nothing is touched.
+                if !(-2..=2).contains(&(y - x.div_euclid(6))) {
+                    assert_eq!(s, roof(x, y), "{x}, {y}");
+                }
+            }
+        }
+        assert!(is < was * 0.25, "{is} against {was}");
+        // A straight wall keeps its line, a faint pattern its grain.
+        let wall = |x: i32, _: i32| if x < 5 { 0.2 } else { 0.9 };
+        assert!((3..8).all(|x| (shown(&wall, x, 0) - wall(x, 0)).abs() < 0.02));
+        let grain = |x: i32, y: i32| 0.5 + 0.02 * ((x * 7 + y * 13) % 3) as f32;
+        assert!((0..9).all(|k| shown(&grain, k, k / 3) == grain(k, k / 3)));
+    }
+}

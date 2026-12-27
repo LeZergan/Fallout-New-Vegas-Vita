@@ -129,8 +129,8 @@ pub const LOADING_UPLOAD_BUDGET_MS: f32 = 22.0;
 /// Doors this near have the place behind them read ahead (units; a running player does 400 a
 /// second).
 pub const DOOR_AHEAD: f32 = 1500.0;
-/// How many samples a pixel's edges get, over the setting (Smooth Edges: 2, off by default): 2
-/// or 4. Measured on the real Vita at Goodsprings (2026-12-16): 2x held the GPU wait at 17 ms a
+/// How many samples a pixel's edges get, instead of the setting's pass (Smooth Edges): 2 or 4,
+/// none by default. Measured on the real Vita at Goodsprings (2026-12-16): 2x held the GPU wait at 17 ms a
 /// frame, none at 9 ms (19 -> 22 fps); that was before the parameter buffer grew to 24 MiB
 /// (2026-12-24), so to be measured again. 2x takes 2.6 MiB more for the picture's depth. The user's earlier port drew without it too (vita/nvv-game/native/
 /// nvv_render.c, `multisampleMode` SCE_GXM_MULTISAMPLE_NONE).

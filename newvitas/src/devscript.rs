@@ -520,6 +520,13 @@ impl Script {
                 crate::info!("Script: the picture without {names:?}");
                 true
             }
+            // `smooth 0|1`: the Smooth Edges setting, for this start alone.
+            "smooth" => {
+                if let Some(w) = world {
+                    w.dev_smooth(words.get(1).is_none_or(|q| q != "0"));
+                }
+                true
+            }
             // Pixels a level of detail may be off by (`Renderer::lod_pixels`), held: `lodpx`
             // alone gives it back to the quality.
             "lodpx" => {

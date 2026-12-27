@@ -63,6 +63,7 @@ fn cast_shadows(r: &mut nvv_render::Renderer, actors: (&std::cell::RefCell<nvv_r
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = std::path::PathBuf::from(&args[1]);
+    nvv_cooked::datapack::mount(&dir);
     nvv_cooked::text::from_cooked(&dir);
     let out = &args[2];
     let radius: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
@@ -110,6 +111,8 @@ fn main() {
         gl.viewport(0, 0, W, H);
     }
     let mut r = Renderer::new(gl, false).unwrap();
+    // NVV_SMOOTH=1: with smooth edges.
+    r.smooth = std::env::var("NVV_SMOOTH").is_ok();
     r.lod_pixels = detail("NVV_LOD_PX", nvv_render::cooked::LOD_PIXELS);
     r.split_alpha = std::env::var("NVV_SINGLE_SHADER").is_err();
     // NVV_CREATOR=1: the Reflectron's face (the game's preview view) for a few picks,
@@ -196,6 +199,7 @@ fn main() {
                 r.end();
                 let (wu, hu) = (W as usize, H as usize);
                 let mut px = vec![0u8; wu * hu * 4];
+                r.show_edges();
                 unsafe {
                     r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
                 }
@@ -249,7 +253,7 @@ fn main() {
             let m = RaceMenu { list: list % 99, row: row.parse().expect("a row"), confirm: list == 99, ..RaceMenu::new(pick.clone()) };
             body.update(Vec3::ZERO, std::f32::consts::FRAC_PI_2, Legs::Idle, Arms::None, 0.0);
             nvv_game::reflectron::draw(&mut r, u, machine.as_ref(), &creator, &m, Some(&mut body), 0.0, if list == 3 { 1.0 } else { 0.0 });
-            save_png(&r, &format!("{out}_race_{list}.png"));
+            save_png(&mut r, &format!("{out}_race_{list}.png"));
         }
         return;
     }
@@ -288,6 +292,7 @@ fn main() {
             u.draw(&mut r);
             let (wu, hu) = (W as usize, H as usize);
             let mut px = vec![0u8; wu * hu * 4];
+            r.show_edges();
             unsafe {
                 r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
             }
@@ -320,6 +325,7 @@ fn main() {
             u.draw(&mut r);
             let (wu, hu) = (W as usize, H as usize);
             let mut px = vec![0u8; wu * hu * 4];
+            r.show_edges();
             unsafe {
                 r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
             }
@@ -414,6 +420,7 @@ fn main() {
             }
             let (wu, hu) = (W as usize, H as usize);
             let mut px = vec![0u8; wu * hu * 4];
+            r.show_edges();
             unsafe {
                 r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
             }
@@ -532,6 +539,7 @@ fn main() {
         }
         let (wu, hu) = (W as usize, H as usize);
         let mut px = vec![0u8; wu * hu * 4];
+        r.show_edges();
         unsafe {
             r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
         }
@@ -634,6 +642,7 @@ fn main() {
             }
             let (wu, hu) = (W as usize, H as usize);
             let mut px = vec![0u8; wu * hu * 4];
+            r.show_edges();
             unsafe {
                 r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
             }
@@ -864,6 +873,7 @@ fn main() {
         println!("actors drawn {} tris {} models {}; bounds {:?}", a.borrow().stats.drawn, a.borrow().stats.triangles, a.borrow().stats.models_loaded, a.borrow().bounds(i));
         let (wu, hu) = (W as usize, H as usize);
         let mut px = vec![0u8; wu * hu * 4];
+        r.show_edges();
         unsafe {
             r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
         }
@@ -897,7 +907,7 @@ fn main() {
             r.emittance.update(&s.data, hour, None, None);
         }
         use nvv_cooked::interiors::{InteriorData, Place};
-        let text = std::fs::read_to_string(dir.join("interiors").join("interiors.txt")).expect("interiors.txt");
+        let text = nvv_cooked::files::read_to_string(dir.join("interiors").join("interiors.txt")).expect("interiors.txt");
         let data = InteriorData::read(&text).expect("interiors.txt");
         let (wu, hu) = (W as usize, H as usize);
         for i in data.interiors.iter().filter(|i| filter == "all" || i.name.to_lowercase().contains(&filter.to_lowercase())) {
@@ -960,6 +970,16 @@ fn main() {
                 cast_shadows(&mut r, (a, Place::Interior(i.cell)), &mut coll, None, eye, &al, &lamps);
             }
             scene.draw(&mut r, &vp, eye, &ilight, clear, 3500.0);
+            // NVV_AS_GAME=1: by the streamed room the game draws, not the scene.
+            if std::env::var("NVV_AS_GAME").is_ok() {
+                let mut w = CookedWorld::new_interior(&dir, i.cell, StreamConfig { radius: 0, unload_radius: 1000, upload_budget_ms: 8.0, max_in_flight: 1 });
+                let spawn = |job: Box<dyn FnOnce() + Send>| job();
+                while !w.settled(Vec3::ZERO) {
+                    w.update(&mut r, Vec3::ZERO, &spawn);
+                }
+                println!("  {} cells' lists of what lies on what", nvv_cooked::files::read_to_string(dir.join(nvv_cooked::lying::FILE)).map_or(0, |t| t.lines().count()));
+                w.draw(&mut r, &vp, eye, &ilight, clear, 3500.0);
+            }
             // NVV_LOOSE=1: the interior's loose objects too (`actors/loose.txt`), drawn on
             // their own as the game does (the cell cook leaves them out of its bake).
             if std::env::var("NVV_LOOSE").is_ok() {
@@ -1053,6 +1073,7 @@ fn main() {
                 }
             }
             let mut px = vec![0u8; wu * hu * 4];
+            r.show_edges();
             unsafe {
                 r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
             }
@@ -1423,6 +1444,7 @@ Stimpak 4")),
                 u.draw(&mut r);
             }
             let mut px = vec![0u8; wu * hu * 4];
+            r.show_edges();
             unsafe {
                 r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
             }
@@ -1517,6 +1539,7 @@ Stimpak 4")),
             }
             let (wu, hu) = (W as usize, H as usize);
             let mut px = vec![0u8; wu * hu * 4];
+            r.show_edges();
             unsafe {
                 r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
             }
@@ -1573,6 +1596,7 @@ Stimpak 4")),
             }
             let (wu, hu) = (W as usize, H as usize);
             let mut px = vec![0u8; wu * hu * 4];
+            r.show_edges();
             unsafe {
                 r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
             }
@@ -1699,6 +1723,7 @@ Stimpak 4")),
             if [0, frames / 3, 2 * frames / 3, frames - 1].contains(&f) || extra.contains(&f) || shot_frames.last() == Some(&f) && shot_frames.len() == 2 {
                 let (wu, hu) = (W as usize, H as usize);
                 let mut px = vec![0u8; wu * hu * 4];
+                r.show_edges();
                 unsafe {
                     r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
                 }
@@ -1810,9 +1835,10 @@ Stimpak 4")),
 }
 
 /// Reads the frame and writes it as a PNG (the rows turned over: GL's first row is the bottom).
-fn save_png(r: &Renderer, path: &str) {
+fn save_png(r: &mut Renderer, path: &str) {
     let (wu, hu) = (W as usize, H as usize);
     let mut px = vec![0u8; wu * hu * 4];
+    r.show_edges();
     unsafe {
         r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
     }

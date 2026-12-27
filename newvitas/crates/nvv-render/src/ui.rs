@@ -641,13 +641,15 @@ impl Ui {
     /// `flip`: top row first (a render target's texture read with top-down coordinates).
     pub fn draw_to(&mut self, r: &mut Renderer, width: f32, height: f32, flip: bool) {
         let fx = if flip { None } else { self.screen_fx.take() };
-        if self.batches.is_empty() && fx.is_none() {
-            return;
-        }
         if let Some(fx) = fx {
             if let Some(glass) = self.glass(r) {
                 glass.draw(r, fx);
             }
+        }
+        // The world is whole: on the screen with it, under the interface.
+        r.show_edges();
+        if self.batches.is_empty() && fx.is_none() {
+            return;
         }
         let gl = &r.gl;
         unsafe {

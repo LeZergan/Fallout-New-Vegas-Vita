@@ -58,7 +58,7 @@ pub enum Row {
     Bind(u8),
     /// `detail.rs`: what the system the game runs on has room for, or less, or more.
     Quality,
-    /// 2x antialiasing. The graphics take it at the start alone.
+    /// The jagged edges of the world's picture are made smooth (`nvv_render`'s `edges`).
     SmoothEdges,
     Brightness,
     HudColor,
@@ -100,7 +100,7 @@ impl Row {
             Row::Ds4 => "DualShock 4 Controller",
             Row::Bind(k) => ["CROSS Button", "CIRCLE Button", "SQUARE Button", "TRIANGLE Button", "L Button", "R Button"][k as usize % BINDABLE.len()],
             Row::Quality => "Quality",
-            Row::SmoothEdges => "Smooth Edges (restart)",
+            Row::SmoothEdges => "Smooth Edges",
             Row::Brightness => "Brightness",
             Row::HudColor => "HUD Color",
             Row::PipColor => "Pip-Boy Color",
@@ -155,7 +155,7 @@ pub struct Settings {
     /// A DualShock 4 through a Bluetooth plugin ([`Row::Ds4`]); off by default.
     pub ds4: bool,
     pub quality: Choice,
-    /// [`Row::SmoothEdges`]; off until its cost on the Vita is known.
+    /// [`Row::SmoothEdges`]; on by default.
     pub smooth_edges: bool,
     /// The picture's brightness, 1 … 10, 5 as cooked [the original's Display page has a
     /// Brightness slider; here one more colour grade after the world's].
@@ -183,7 +183,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, free_body: false, ds4: false, quality: Choice::Auto, smooth_edges: false, brightness: 5, hud_color: 0, pip_color: None, pip_text: 0,
+            difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, free_body: false, ds4: false, quality: Choice::Auto, smooth_edges: true, brightness: 5, hud_color: 0, pip_color: None, pip_text: 0,
             hud_opacity: 100, crosshair: true, subtitles: true, dialogue_subtitles: true,
             save_on_travel: true, save_on_wait: true, save_on_rest: true, save_every_minute: false, test_mode: false, volumes: [100; Volume::ALL.len()],
             binds: [0, 1, 2, 3, 4, 5],
@@ -311,7 +311,8 @@ impl Settings {
             ("pip_text", self.pip_text),
             ("ds4", self.ds4 as u8),
             ("quality", self.quality as u8),
-            ("smooth_edges", self.smooth_edges as u8),
+            // (`smooth_edges` was twice the samples, and is 0 in the files written then.)
+            ("soft_edges", self.smooth_edges as u8),
             ("brightness", self.brightness),
             ("hud_color", self.hud_color),
             ("pip_color", self.pip_color.unwrap_or(u8::MAX)),
@@ -350,7 +351,7 @@ impl Settings {
                 ("pip_text", Some(n)) => s.pip_text = n % PIP_TEXTS.len() as u8,
                 ("ds4", Some(n)) => s.ds4 = n != 0,
                 ("quality", Some(n)) => s.quality = CHOICES.get(usize::from(n)).map_or(Choice::Auto, |c| c.1),
-                ("smooth_edges", Some(n)) => s.smooth_edges = n != 0,
+                ("soft_edges", Some(n)) => s.smooth_edges = n != 0,
                 ("brightness", Some(n)) => s.brightness = n.clamp(1, 10),
                 ("hud_color", Some(n)) => s.hud_color = n % HUD_COLORS.len() as u8,
                 ("pip_color", Some(n)) => s.pip_color = (usize::from(n) < HUD_COLORS.len()).then_some(n),
@@ -455,9 +456,9 @@ mod tests {
         s.step(Row::Quality, -1);
         assert_eq!((s.quality, s.value(Row::Quality, false).as_str()), (Choice::High, "High"));
         assert_eq!(Settings::read(&s.write()), s);
-        assert!(!s.smooth_edges);
+        assert!(Settings::read("smooth_edges 0\n").smooth_edges);
         s.step(Row::SmoothEdges, 1);
-        assert!(s.smooth_edges && Settings::read(&s.write()) == s);
+        assert!(!s.smooth_edges && Settings::read(&s.write()) == s);
         s.step(Row::Quality, 1);
         assert_eq!((s.quality, Settings::read("quality 9\n").quality), (Choice::Auto, Choice::Auto));
     }

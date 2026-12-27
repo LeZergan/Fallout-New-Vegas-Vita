@@ -120,9 +120,9 @@ pub fn init() -> Option<Gfx> {
     let (samples, multisample) = match std::fs::read_to_string(config::ANTIALIAS_FILE).ok().and_then(|t| t.trim().parse().ok()) {
         Some(2) => (2, sys::SCE_GXM_MULTISAMPLE_2X),
         Some(4) => (4, sys::SCE_GXM_MULTISAMPLE_4X),
-        _ if nvv_game::settings::Settings::load(&std::path::Path::new(config::DATA_DIR).join("settings.txt")).smooth_edges => (2, sys::SCE_GXM_MULTISAMPLE_2X),
         _ => (0, sys::SCE_GXM_MULTISAMPLE_NONE),
     };
+    SAMPLES.store(samples, Ordering::Relaxed);
     // The sizes the Vita's display scales up itself (the user's port, nvv_render.c
     // `nvv_render_set_resolution`); vitaGL pads the rows to 64 pixels as that port did.
     let (width, height) = match std::fs::read_to_string(config::RESOLUTION_FILE).ok().and_then(|t| t.trim().parse().ok()) {
@@ -191,6 +191,14 @@ pub fn draw_placeholder(frame: u32) {
         sys::glClearColor(0.35 + 0.15 * t.sin(), 0.22 + 0.08 * t.sin(), 0.05, 1.0);
         sys::glClear(sys::GL_COLOR_BUFFER_BIT | sys::GL_DEPTH_BUFFER_BIT);
     }
+}
+
+/// The samples a pixel has ([`config::ANTIALIAS_FILE`]).
+static SAMPLES: AtomicU32 = AtomicU32::new(0);
+
+/// More than one sample a pixel: its edges are smooth without the pass of the setting.
+pub fn many_samples() -> bool {
+    SAMPLES.load(Ordering::Relaxed) > 1
 }
 
 /// True when the CPU timer paces frames ([`config::PACING_FILE`] says "timer").

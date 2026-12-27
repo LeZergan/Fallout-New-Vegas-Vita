@@ -404,6 +404,8 @@ pub struct World {
     blood_clears: u32,
     imod_grade: Option<[f32; 12]>,
     imod_fade: [f32; 4],
+    /// The lift of a dark view (`crate::eye`).
+    eyes: crate::eye::Eye,
     /// How strong what is bright glows ([`nvv_render::glass`]).
     glow: f32,
     imods_seen: Vec<u32>,
@@ -2171,6 +2173,7 @@ pub fn load() -> Option<World> {
         blood_clears: 0,
         imod_grade: None,
         imod_fade: [0.0; 4],
+        eyes: crate::eye::Eye::new(),
         glow: GLOW,
         imods_seen: Vec::new(),
         death_clock: None,
@@ -4640,8 +4643,15 @@ impl World {
                     crate::warn!("Screen effects: {e}");
                 }
             }
+            let view = crate::eye::View { outdoors: !matches!(self.here(), Place::Interior(_)), pitch: self.pitch, half: self.view_fov.to_radians() * 0.5 };
+            self.eyes.before(&mut self.renderer, &view, real_dt);
             // (The copy just made is of the last frame, and went by that one's view.)
             self.renderer.seen_from = viewproj;
+            self.quality.soften = self.settings.smooth_edges && !crate::gfx::many_samples();
+            self.renderer.smooth = self.quality.reach().soft;
+            if let Some(e) = self.renderer.edges_trouble() {
+                crate::warn!("Smooth edges: {e}");
+            }
             // The films the scripts ask for (PlayBink): of the masters' four only the intro
             // is shipped (NVForever bink-films.md); shown from New it is not shown twice.
             for f in self.game.take_films() {
@@ -4770,6 +4780,7 @@ impl World {
             if let Some(i) = self.interiors.as_ref().and_then(|d| d.interior(*cell)).or(Some(&dark)) {
                 let imod = self.imod_grade;
                 let deep = self.water.as_ref().and_then(|w| w.look_under(cam)).map(|look| look.deep);
+                let eyes = &self.eyes;
                 let graded = |mut l: nvv_render::Lighting| {
                     if let Some(g) = imod {
                         l.grade = crate::imods::compose(&g, &l.grade);
@@ -4780,6 +4791,7 @@ impl World {
                     if let Some(deep) = deep {
                         murky(&mut l, deep);
                     }
+                    eyes.expose(&mut l.grade);
                     l
                 };
                 // The light at the player for detection: the cell's ambient, its lamps
@@ -4803,6 +4815,9 @@ impl World {
                     self.renderer.end();
                 }
                 let al = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(nvv_render::sky::interior_actor_light(i)));
+                if !self.in_menu && self.imod_fade[3] < 0.02 && !self.loading_was {
+                    self.eyes.plain(&light.grade);
+                }
                 // The player's hands and gun by the lamps where the player stands.
                 let al = match self.actors.as_ref().map(|a| a.borrow()) {
                     Some(a) => nvv_render::lamps::lit(&al, a.lamps.get(cell).map_or(&[], Vec::as_slice), self.eye),
@@ -4841,6 +4856,8 @@ impl World {
                 self.record("in.body", t_end.saturating_sub(t_body) as f32 / 1000.0);
                 let t_hud = crate::now_us();
                 self.hud(dt);
+                // (With no interface to draw.)
+                self.renderer.show_edges();
                 self.draw_lockpick_now();
                 #[cfg(feature = "devscript")]
                 self.dev_panel_draw(dt);
@@ -4868,6 +4885,10 @@ impl World {
         if let Some(deep) = underwater {
             murky(&mut light, deep);
             clear = light.fog_col.extend(1.0).to_array();
+        }
+        self.eyes.expose(&mut light.grade);
+        if !self.in_menu && self.imod_fade[3] < 0.02 && !self.loading_was {
+            self.eyes.plain(&light.grade);
         }
         let light = self.weather_fx.lit(self.with_pipboy_light(light));
         self.note("sky", t_sky);
@@ -4969,6 +4990,7 @@ impl World {
         self.record("body", t_end.saturating_sub(t_body) as f32 / 1000.0);
         let t_hud = crate::now_us();
         self.hud(dt);
+        self.renderer.show_edges();
         self.draw_lockpick_now();
         #[cfg(feature = "devscript")]
         self.dev_panel_draw(dt);
@@ -8260,7 +8282,9 @@ impl World {
     /// for the rest of the frame.
     fn level_up_frame(&mut self, pressed: u32, held: u32, touch: Option<(f32, f32)>, dt: f32) -> u32 {
         let Some(mut lu) = self.level_up.take() else {
-            let free = self.walking && !self.pipboy.open && self.live.is_none() && self.picking.is_none() && self.chargen.is_none() && self.nv_menu.is_none() && self.combat.dead_for.is_none() && self.combat.engaged == 0;
+            // Not behind a loading picture: the original opens it in play alone
+            // (InterfaceManager's update, interfacemanager.cpp 2705-2721, mode 1).
+            let free = self.walking && !self.pipboy.open && self.live.is_none() && self.picking.is_none() && self.chargen.is_none() && self.nv_menu.is_none() && self.combat.dead_for.is_none() && self.combat.engaged == 0 && !self.loading_was;
             #[cfg(feature = "devscript")]
             let free = free && !crate::blackbox::lab("nolevel");
             if free {
@@ -12983,7 +13007,7 @@ impl World {
         if self.playing() && !self.in_menu && self.talk_cam == 0.0 && self.quality.frame(late) {
             let at = self.quality.reach();
 
-            crate::info!("Quality: {:.0}% (small objects to {:.0} units, {:.1} pixels of detail)", self.quality.at() * 100.0, at.small, at.pixels);
+            crate::info!("Quality: {:.0}% (small objects to {:.0} units, {:.1} pixels of detail, smooth edges {})", self.quality.at() * 100.0, at.small, at.pixels, if at.soft { "on" } else { "off" });
         }
     }
 
@@ -13870,6 +13894,13 @@ impl World {
     /// to take.
     pub fn cannot_begin(&self) -> bool {
         (self.menu.is_some() || self.opening_wait.is_some()) && self.game.off_why().is_some_and(|w| !w.is_empty())
+    }
+
+    /// For the test scripts: the setting, not written down.
+    #[cfg(feature = "devscript")]
+    pub fn dev_smooth(&mut self, on: bool) {
+        self.settings.smooth_edges = on;
+        crate::info!("Script: smooth edges {}", if on { "on" } else { "off" });
     }
 
     /// Settings > Controls > DualShock 4 Controller.
@@ -23394,6 +23425,11 @@ impl World {
         self.eye = pos + Vec3::new(0.0, 0.0, EYE_HEIGHT);
         self.body = nvv_phys::Character::new(pos + Vec3::new(0.0, 0.0, 4.0));
         self.entry_point = Some((to, pos));
+        // A new game's start asks for the land under it, and Doc Mitchell's house may be in
+        // before that land is: asked for still, it put the player on the land under the first
+        // place outside, through its floor (the pavement of the Lucky 38, 1,176 over a land of
+        // 1,000; every other start on the Vita, 2026-12-27).
+        self.land_on_ground = false;
         if let Some(actors) = &self.actors {
             let mut actors = actors.borrow_mut();
             actors.trim_away(&mut self.renderer, to, pos);
