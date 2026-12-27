@@ -2567,7 +2567,7 @@ mod attack_tests {
         let names: Vec<String> = ["Bip01", "Bip01 NonAccum", "Bip01 Pelvis", "Bip01 Spine", "Bip01 Neck", "Bip01 Head", "Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot"].iter().map(|s| s.to_string()).collect();
         let parents = vec![None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(2), Some(6), Some(7)];
         let at = [Vec3::ZERO, Vec3::ZERO, Vec3::new(0.0, 0.0, 70.0), Vec3::new(0.0, 0.0, 85.0), Vec3::new(0.0, 0.0, 110.0), Vec3::new(0.0, 0.0, 118.0), Vec3::new(8.0, 0.0, 68.0), Vec3::new(8.0, 0.0, 38.0), Vec3::new(8.0, 0.0, 6.0)];
-        let part = |bone: usize, head: bool, name: &str| crate::vats::Part { bone, mult: 1.0, head, name: name.into(), to_hit: 50.0, size: 1.0 };
+        let part = |bone: usize, head: bool, name: &str| crate::vats::Part { bone, mult: 1.0, head, name: name.into(), to_hit: 50.0, size: 1.0, aim: None };
         let parts = [part(5, true, "Head"), part(2, false, "Torso"), part(6, false, "Right Leg")];
         let from = |z: f32| part_struck(&parents, &names, &at, &parts, 128.0, Vec3::new(8.0, -300.0, z), Vec3::Y);
         assert_eq!(from(25.0), Some(2), "shin");

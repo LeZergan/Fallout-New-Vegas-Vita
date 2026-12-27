@@ -742,6 +742,13 @@ fn draw_marks(ui: &mut Ui, art: &HudArt, x: f32, y: f32, v: &HudView, under: boo
     }
 }
 
+/// Only the enemy's name and health of `v`.
+pub fn draw_enemy_only(ui: &mut Ui, art: &HudArt, v: &HudView) {
+    if let Some(e) = &v.enemy {
+        draw_enemy(ui, art, e, v.alpha.clamp(0.0, 1.0));
+    }
+}
+
 /// The enemy's health: the bracket (500 × 64 at (-7, 3) of a piece 350 × 52 centred across
 /// the view, 843 down), 31 ticks standing on its line between its corner marks, lit from
 /// the middle (`ceil(health × 31)`, an odd one gone from the right first), the name centred

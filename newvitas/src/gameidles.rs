@@ -190,6 +190,19 @@ impl IdleDriver {
         find(part.min(5)).or_else(|| find(0))
     }
 
+    /// The loop people play at furniture marker `marker` where the cooked seats name none: the
+    /// tied-up seat's (18) and the wall's (19) [the IDLE tree's `GetFurnitureMarkerID` groups,
+    /// NVForever furniture.md §2: 18 restrained sitting, 19 leaning on a wall]. Without it they
+    /// sat on a chair that was not there (221 leaned so in a day's logs, 2026-12-27).
+    pub fn seat_loop(&self, marker: u8) -> Option<String> {
+        let name = match marker {
+            18 => "dynamicidle_restrainedsit.kf",
+            19 => "dynamicidle_walllean.kf",
+            _ => return None,
+        };
+        self.clips.by_path.get(&format!("meshes\\characters\\_male\\idleanims\\{name}")).map(|c| c.clip.clone())
+    }
+
     /// The idle tree's folder of a cooked skeleton (`characters\\_male`).
     pub fn folder_of(&self, skeleton: &str) -> Option<&str> {
         self.clips.folder(skeleton)

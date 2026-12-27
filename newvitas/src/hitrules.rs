@@ -195,6 +195,14 @@ pub fn part_info(cd: &CombatData, g: &Game, target: FormId, part: &str) -> PartI
     part_info_in(data, part)
 }
 
+/// The bone V.A.T.S. aims at for part `part` of `target`'s body (BPTD `BPNT`), where the data
+/// names one.
+pub fn part_target(cd: &'static CombatData, g: &Game, target: FormId, part: &str) -> Option<&'static str> {
+    let data = g.world.peek(target).and_then(|s| cd.body_map.get(&s.base.0)).and_then(|d| cd.forms.body_parts.get(&FormId(*d)))?;
+    let p = &data.parts[nvv_game::gore::part_named(data, part)?];
+    p.vats_target.as_deref().filter(|t| !t.is_empty())
+}
+
 /// The name of the part of `target`'s body whose condition is `condition`, from its body
 /// part data.
 pub fn limb_name(g: &Game, target: FormId, condition: u16) -> Option<String> {

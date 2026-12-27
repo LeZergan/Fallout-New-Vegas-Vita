@@ -39,6 +39,17 @@ pub fn capsule(eye: Vec3, dir: Vec3, a: Vec3, b: Vec3, radius: f32, reach: f32) 
     (gap <= radius + PICK_RADIUS).then_some(s * reach)
 }
 
+/// How wide a body lies about each of its bones, for one whose standing ball is `ball` wide.
+pub fn body_radius(ball: f32) -> f32 {
+    (ball * 0.25).clamp(22.0, 45.0)
+}
+
+/// The pick on a body lying with its bones at `bones` (each `radius` wide): how far along the
+/// view it is touched first. The original's sphere sweeps against the ragdoll itself.
+pub fn body(eye: Vec3, dir: Vec3, bones: impl IntoIterator<Item = Vec3>, radius: f32) -> Option<f32> {
+    bones.into_iter().filter_map(|b| capsule(eye, dir, b, b, radius, PICK_REACH)).min_by(f32::total_cmp)
+}
+
 /// A thing the pick can touch: its box in the world, from its base's bounds (OBND) and where
 /// it is placed.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -241,5 +252,19 @@ mod tests {
         let p = Vec3::new(80.0, 0.0, 0.0);
         assert!(capsule(eye, to.normalize(), p, p, 30.0, PICK_REACH).is_some());
         assert!(capsule(eye, Vec3::X, p, p, 30.0, PICK_REACH).is_none(), "looking level over it");
+    }
+
+    #[test]
+    fn a_body_is_found_where_it_lies() {
+        // Dead on the floor two steps ahead, slid a little from where it stood.
+        let eye = Vec3::new(0.0, 0.0, 118.0);
+        let lying: Vec<Vec3> = (0..8).map(|k| Vec3::new(k as f32 * 18.0 - 63.0, 95.0, 8.0)).collect();
+        let r = body_radius(85.0);
+        for x in [-55.0f32, 0.0, 55.0] {
+            let at = (Vec3::new(x, 95.0, 8.0) - eye).normalize();
+            assert!(body(eye, at, lying.iter().copied(), r).is_some(), "{x}");
+        }
+        // Looking ahead over it finds nothing.
+        assert!(body(eye, Vec3::Y, lying.iter().copied(), r).is_none());
     }
 }

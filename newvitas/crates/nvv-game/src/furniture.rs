@@ -28,7 +28,7 @@ pub fn closest_free_entry(
     best
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatPhase {
     Approach,
     On,

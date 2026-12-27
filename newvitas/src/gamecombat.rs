@@ -918,6 +918,12 @@ impl GameLayer {
             .max(0.0)
     }
 
+    /// The bone V.A.T.S. aims at for `target`'s part `part` (its body part data's `BPNT`).
+    pub fn part_target(&self, target: u32, part: &str) -> Option<&'static str> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        crate::hitrules::part_target(data()?, g, FormId(target), part)
+    }
+
     /// The limb condition a hit on `target`'s part `part` lowers (`part_info`).
     pub fn part_condition(&self, target: u32, part: &str) -> Option<u16> {
         let GameLayer::Running(g, ..) = self else { return limb_condition(part) };

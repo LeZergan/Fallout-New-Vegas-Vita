@@ -718,7 +718,8 @@ impl Gun {
         self.reserve = total - self.mag;
     }
 
-    fn can_manual_reload(&self) -> bool {
+    /// Whether the magazine has room and there are rounds to put in it.
+    pub fn can_manual_reload(&self) -> bool {
         !self.broken
             && self.def.melee.is_none()
             && !self.def.thrown

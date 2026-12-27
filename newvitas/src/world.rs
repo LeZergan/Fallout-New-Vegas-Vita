@@ -3755,7 +3755,7 @@ impl World {
         self.aim += ((if want_aim { 1.0 } else { 0.0 }) - self.aim) * (real_dt * 12.0).min(1.0);
         self.block += ((if want_block { 1.0 } else { 0.0 }) - self.block) * (real_dt * 12.0).min(1.0);
         // V.A.T.S.: while targets are chosen the view narrows to frame the target whole at
-        // 0.6 of the view's height, easing in and out over half a second of real time
+        // three quarters of the view's height, easing in and out over half a second of real time
         // [NVForever docs/design/vats-classic.md §5].
         let zoom_before = self.vats_zoom;
         let choosing = self.vats.mode == nvv_game::vats::Mode::Aiming;
@@ -7738,7 +7738,7 @@ impl World {
                         };
                         crate::info!("Seats: {} takes {} ({fr:08X}) marker {marker}: entry ({:.0}, {:.0}), heading {:.0} deg, seated at ({:.0}, {:.0}), from ({:.0}, {:.0}){}", a.placed[i].name, self.seats[k].5, entry.x, entry.y, heading.to_degrees(), at.x, at.y, new.x, new.y, if on.is_some() { ", getting on" } else { "" });
                     }
-                    self.npc_seats.insert(i, NpcSeat { r: fr, k, phase, t: 0.0, female, human, sounds: 0, walk: new });
+                    self.npc_seats.insert(i, NpcSeat { r: fr, k, phase, t: 0.0, female, human, sounds: 0, walk: new, floor: None });
                     g.set_furniture_use(fnv_sim::FormId(r), phase.script_state().map(|state| fnv_game::game::FurnitureUse {
                         reference: fnv_sim::FormId(fr), marker_id: marker, state,
                     }));
@@ -7867,21 +7867,35 @@ impl World {
                     }
                     None => {}
                 }
+                let mut found_floor = None;
                 if let Some(n) = self.npc_seats.get(&i).filter(|n| n.phase == SeatPhase::Loop) {
                     // The loop: the marker's own (cooked for the human skeleton) where the
                     // getting-on clip leaves the body, else the skeleton's seated loop.
                     let own = n.human.then(|| self.player_furniture.get(&marker)).flatten();
-                    let (at, facing) = match own {
+                    let (mut at, facing) = match own {
                         Some((_, x, y, stop, looped)) => (entry + turn([*x, *y]), (seat_heading - (stop - looped)).rem_euclid(std::f32::consts::TAU)),
                         None => seat_frame(entry, seat_heading, marker),
                     };
+                    if on_the_floor(marker) {
+                        let floor = n.floor.or_else(|| floor_near(&mut self.collision, &self.scene, self.inside.is_none(), entry));
+                        at.z = floor.unwrap_or(at.z);
+                        found_floor = floor;
+                    }
                     // (A crucifix has no chair's loop: whoever is on it hangs.)
                     let hangs = || self.idles.hanging.clone().filter(|_| n.human && marker == fnv_ai::furniture::CRUCIFIX_MARKER);
-                    let clip = own.map(|o| o.0.clone()).or_else(hangs);
+                    let clip = own.map(|o| o.0.clone()).or_else(hangs).or_else(|| self.idles.seat_loop(marker).filter(|_| n.human));
                     a.set_seat_clip(i, clip.as_deref());
                     let s = &mut a.states[i];
                     s.pos = at;
                     s.rot_z = facing;
+                    // A work spot (a dealer's place, a grinding wheel) is stood at: no chair's
+                    // loop, their own idles play there.
+                    if n.human && marker == WORK_SPOT_MARKER {
+                        s.clip = nvv_render::actors::Clip::Idle;
+                    }
+                }
+                if let (Some(z), Some(n)) = (found_floor, self.npc_seats.get_mut(&i)) {
+                    n.floor = Some(z);
                 }
                 continue;
             }
@@ -11608,10 +11622,6 @@ impl World {
         let max_engage = rules.map_or(5000.0, |r| r.vats_classic.max_engage);
         let view_proj = self.proj * Mat4::look_at_rh(eye, eye + dir, Vec3::Z);
         let sneak_reach = self.game.detection_reach(self.inside.is_none());
-        let melee_reach = self.gun.def.melee.map(|reach| {
-            rules.map_or(reach * 214.0, |r| (reach * r.combat_distance * r.vats_melee_reach_mult).min(r.vats_melee_max_distance))
-                + MELEE_EYE_MARGIN
-        });
         self.sync_actors_here();
         let Some(a) = self.actors.as_ref() else { return Vec::new() };
         let here_list = self.actors_here.as_ref().map_or(&[][..], |h| h.2.as_slice());
@@ -11626,7 +11636,8 @@ impl World {
                 let (at, radius) = a.bounds(i).unwrap_or((s.pos + Vec3::Z * 60.0, 48.0));
                 let to = at - eye;
                 let d = to.length();
-                if d <= 1.0 || d > max_engage || melee_reach.is_some_and(|reach| d - radius > reach) {
+                // (Whatever the weapon: past a blade's reach the parts say 0 %, `vats_odds`.)
+                if d <= 1.0 || d > max_engage {
                     continue;
                 }
                 // VATSMenu::BuildTargetList (@fnv 0x007f52c0, decomp vatsmenu.cpp): a target
@@ -11661,6 +11672,15 @@ impl World {
             let to = at - self.eye;
             (i, to.x.atan2(to.y).to_degrees().rem_euclid(360.0))
         }).collect()
+    }
+
+    /// How far a blade or a fist carries in V.A.T.S. from the eye, the run up to the target in.
+    fn vats_melee_range(&self) -> Option<f32> {
+        let rules = crate::gamecombat::data().map(|d| &d.rules);
+        self.gun.def.melee.map(|reach| {
+            rules.map_or(reach * 214.0, |r| (reach * r.combat_distance * r.vats_melee_reach_mult).min(r.vats_melee_max_distance))
+                + MELEE_EYE_MARGIN
+        })
     }
 
     fn vats_visible(&mut self, point: Vec3) -> bool {
@@ -11709,6 +11729,7 @@ impl World {
             && self.craft.is_none() && self.barter.is_none() && self.picking.is_none()
             && self.wheel.is_none() && self.casino.is_none() && self.caravan.is_none()
             && self.chargen.is_none() && self.nv_menu.is_none() && self.opening_cam.is_none()
+            && self.hotkey_wheel.is_none()
             && self.combat.dead_for.is_none() && !self.controls_off[2] && !self.gun.changing()
             && !self.gun.reloading() && !self.body.swimming
             && (self.gun.def.melee.is_none() || crate::gamecombat::data().is_some());
@@ -11836,7 +11857,16 @@ impl World {
     }
 
     fn vats_attack_slots(&self) -> u32 {
-        nvv_game::vats::ammo_attacks(self.gun.mag, self.gun.ammo_use, self.vats_attack_style())
+        // The spare rounds count: V.A.T.S. reloads by itself when the magazine is out
+        // (VATSMenu::UpdateAmmo @fnv 0x007f28d0, decomp vatsmenu.cpp: a forced reload).
+        let spare = if self.gun.def.thrown { 0 } else { self.gun.reserve };
+        nvv_game::vats::ammo_attacks(self.gun.mag.saturating_add(spare), self.gun.ammo_use, self.vats_attack_style())
+    }
+
+    /// Whether V.A.T.S. waits for a reload before its next attack.
+    fn vats_reload_due(&self) -> bool {
+        self.vats.waiting() && self.gun.def.melee.is_none() && !self.gun.def.thrown
+            && !self.gun.reloading() && self.gun.mag < self.gun.ammo_use && self.gun.can_manual_reload()
     }
 
     /// Queues an attack on `part`, its hit rolled now from the chance on its label
@@ -11844,7 +11874,11 @@ impl World {
     /// queued; `bSuccess` is rolled as the command is queued, see `nvv_game::vats::Mark`).
     fn vats_mark(&mut self, part: usize) {
         let attacks = self.vats_attack_slots();
-        let Some(odds) = self.vats_aim.get(part).copied().flatten().filter(|o| o.for_mark(0) > 0.0) else { return };
+        let Some(odds) = self.vats_aim.get(part).copied().flatten().filter(|o| o.for_mark(0) > 0.0) else {
+            // (UIVATSEnterFail, as DoIdle.)
+            self.sound.player("menu_cancel", 1, 0.8);
+            return;
+        };
         let u = self.vats_u();
         match self.vats.mark_rolled(part, attacks, odds, u) {
             Ok(m) => {
@@ -12237,7 +12271,10 @@ impl World {
         let a = self.actors.as_ref()?.borrow();
         let (c, r) = a.bounds(i).unwrap_or((a.states[i].pos + Vec3::Z * 64.0, 64.0));
         let d = (c - self.eye).length().max(50.0);
-        let h = (2.0 * r).clamp(40.0, 400.0) / 0.6;
+        // Its own height, not its ball's: a person filled 0.4 of the view, their parts' boxes in
+        // a heap over them (the Vita, 2026-12-27).
+        let size = a.movement_bound(i).map_or(1.2 * r, |h| (2.0 * h[2]).max(1.4 * h[0].max(h[1])));
+        let h = size.clamp(30.0, 900.0) / 0.75;
         Some((2.0 * (h * 0.5 / d).atan()).to_degrees().clamp(8.0, 65.0))
     }
 
@@ -12293,7 +12330,7 @@ impl World {
         let point = |p: Option<&nvv_game::vats::Part>| p.and_then(|p| vats_part_point(p, bones));
         let points = [
             point(parts.iter().find(|p| p.head)).unwrap_or(feet + Vec3::Z * height * 0.75),
-            point(parts.iter().find(|p| p.name == "Torso")).unwrap_or(feet + Vec3::Z * height * 0.5),
+            point(parts.iter().find(|p| p.name == "Torso" || nvv_game::vats::is_torso(p))).unwrap_or(feet + Vec3::Z * height * 0.5),
             feet + Vec3::Z * height * 0.25,
         ];
         points.into_iter().any(|p| self.vats_visible(p))
@@ -12320,7 +12357,11 @@ impl World {
         let mut a = self.actors.as_ref()?.borrow_mut();
         let state = *a.states.get(i)?;
         if !self.vats_whole_targets.contains(&i) {
-            if let Some(parts) = target_parts(&self.combat, &mut a, i).filter(|p| !p.is_empty()) {
+            if let Some(mut parts) = target_parts(&self.combat, &mut a, i).filter(|p| !p.is_empty()) {
+                let who = a.placed[i].form_id;
+                for p in &mut parts {
+                    p.aim = self.game.part_target(who, &p.name).and_then(|bone| a.bone_index(i, bone));
+                }
                 if let Some((_, bones)) = a.bones_world(i) {
                     if parts.iter().any(|p| p.bone < bones.len()) {
                         return Some((parts, bones));
@@ -12343,8 +12384,17 @@ impl World {
             max_chance: fallback.max_chance, hit_chance_mult: fallback.hit_mult,
             spread_mult: fallback.spread_mult, ..HitTuning::default()
         });
-        let distance = point.distance(self.eye);
         let melee = self.gun.def.melee.is_some();
+        // A blade's or a fist's reach is asked from body to body, the same for every part
+        // (CombatUtilities_GetDistanceBetweenFacingActors and the path in CalculateVATSChance
+        // @fnv 0x007f1290): by the parts, a head could be had where the chest under it could not.
+        let distance = self.vats.target.filter(|_| melee).and_then(|i| self.vats_melee_centre(i))
+            .map_or(point.distance(self.eye), |centre| centre.distance(self.body.pos + Vec3::Z * 76.0));
+        // Out of a blade's reach: 0 %, the target still shown (VATSMenu::CalculateVATSChance
+        // @fnv 0x007f1290, decomp vatsmenu.cpp; its target list asks nothing of the weapon).
+        if self.vats_melee_range().is_some_and(|reach| distance - 48.0 > reach) {
+            return nvv_game::vats::Odds { chance: 0.0, repeat_bonus: 0.0, cap: 0.0, exposure };
+        }
         let part_condition = self.game.part_condition(target, &part.name);
         let skill = if melee {
             self.game.weapon_stats(weapon).and_then(|w| w.skill.as_deref())
@@ -12599,6 +12649,10 @@ impl World {
             }
             return;
         }
+        // An empty magazine: the reload first (`vats_reload_due`; started with the gun's step).
+        if self.vats.waiting() && self.gun.def.melee.is_none() && (self.gun.reloading() || self.vats_reload_due()) {
+            return;
+        }
         if let Some((index, round, mark)) = self.vats.update(dt, regen_mult) {
             if self.vats.style == fnv_combat::vats::AttackStyle::Thrown && self.gun.def.id == self.vats_weapon
                 && self.vats_melee_centre(mark.target).is_some()
@@ -12756,7 +12810,8 @@ impl World {
         use nvv_game::vats::Mode;
         use nvv_render::ui::{Align, AMBER};
         self.vats_hits.clear();
-        if self.vats.mode == Mode::Off {
+        // The menu closes when the attacks begin: no boxes nor queue over the shots.
+        if self.vats.mode != Mode::Aiming {
             return;
         }
         let Some(i) = self.vats.target else { return };
@@ -12770,20 +12825,15 @@ impl World {
         // Each part's condition (its limb's condition actor value, 0 to 100) for the bar
         // under its label.
         let target_ref = self.actors.as_ref().map_or(0, |a| a.borrow().placed[i].form_id);
-        let conditions: Vec<Option<f32>> = parts
-            .iter()
-            .map(|p| self.game.part_condition(target_ref, &p.name).and_then(|c| self.game.actor_value(target_ref, c)))
-            .collect();
-        let rounds_left = if aiming {
-            let reserved = nvv_game::vats::ammo_reserved(marks.len(), self.gun.ammo_use, self.vats_attack_style());
-            self.gun.mag.saturating_sub(reserved)
-        } else {
-            self.gun.mag
-        };
+        // (Which part it is, by that value: a name is the game's own language's.)
+        let codes: Vec<Option<u16>> = parts.iter().map(|p| self.game.part_condition(target_ref, &p.name)).collect();
+        let conditions: Vec<Option<f32>> = codes.iter().map(|c| c.and_then(|c| self.game.actor_value(target_ref, c))).collect();
+        let shots = self.gun.ammo_use.saturating_mul(self.vats_attack_style().shots_per_mark());
+        let reloads = if self.gun.def.melee.is_some() || self.gun.def.thrown { Vec::new() } else { nvv_game::vats::reloads_after(self.gun.mag, self.gun.reserve, self.gun.def.clip, marks.len(), shots) };
         // The queue's rows, "<target>: <part>" (vats-classic.md §13), the next to go first.
-        let queue: Vec<String> = self.actors.as_ref().map(|a| {
+        let mut queue: Vec<String> = self.actors.as_ref().map(|a| {
             let a = a.borrow();
-            marks.iter().skip(if aiming { 0 } else { self.vats.fired }).map(|m| {
+            marks.iter().map(|m| {
                 let who = a.placed.get(m.target).map_or(String::new(), |p| p.name.clone());
                 let part = a.placed.get(m.target).and_then(|p| self.combat.parts.get(&p.skeleton)).and_then(|ps| ps.get(m.part).map(|p| p.name.clone()).or_else(|| (m.part == ps.len()).then(|| WEAPON_PART.to_string())));
                 part.map_or(who.clone(), |part| format!("{who}: {part}"))
@@ -12793,6 +12843,11 @@ impl World {
         // spec-notes/vats-menu.md): in interface units (960 high) times `k`.
         let k = nvv_game::mainmenu::UNIT;
         let (Some(ui), art) = (self.ui.as_mut(), &self.hud_art) else { return };
+        // The reload the magazine forces has its own row after the attack that empties it
+        // (VATSMenu::UpdateQueuedActionList, `abForcedReload`).
+        for at in reloads.into_iter().rev() {
+            queue.insert(at.min(queue.len()), ui.own("Reload").to_string());
+        }
         let amber = AMBER;
         let faint = |a: f32| [AMBER[0], AMBER[1], AMBER[2], a];
         // Each part's point on the screen; the target's middle decides the sides' brackets.
@@ -12812,14 +12867,21 @@ impl World {
         let mut kinds = [0usize; LABELS];
         let mut columns = [u8::MAX; LABELS];
         let mut label_y = [0.0f32; LABELS];
+        let xs: Vec<Option<f32>> = points.iter().map(|p| p.map(|p| p.0)).collect();
+        // The limbs' boxes stand off to the sides of the body, not on it, each with a line to
+        // its limb [observed: the original's screenshots, NVForever vats-menu.md §5].
+        let lo = xs.iter().copied().flatten().reduce(f32::min).unwrap_or(480.0);
+        let hi = xs.iter().copied().flatten().reduce(f32::max).unwrap_or(480.0);
+        let right_x = (hi + 135.0 * k).min(960.0 - 330.0 * k);
+        let left_x = (lo - 125.0 * k).max(210.0 * k);
         for (n, p) in parts.iter().enumerate().take(LABELS) {
-            let Some((sx, sy)) = points[n] else { continue };
+            let Some((_, sy)) = points[n] else { continue };
             let lower = p.name.to_ascii_lowercase();
-            kinds[n] = if p.head || lower.contains("head") {
+            kinds[n] = if p.head || codes[n] == Some(25) || lower.contains("head") {
                 3
-            } else if lower.contains("torso") || lower.contains("body") || lower.contains("chest") {
+            } else if codes[n] == Some(26) || p.bone == nvv_game::vats::WHOLE_BODY || lower.contains("torso") || lower.contains("body") || lower.contains("chest") {
                 2
-            } else if sx >= mid {
+            } else if nvv_game::vats::on_the_right(n, &xs, &codes, mid) {
                 0
             } else {
                 1
@@ -12829,17 +12891,32 @@ impl World {
         }
         // Labels of one side never stack: pushed apart down the column, a leader line back
         // to the part when one had to move.
-        for (column, gap) in [(0u8, 50.0 * k), (1, 50.0 * k), (2, 60.0 * k)] {
+        // (The head's and the chest's also keep room for the chosen one's name over its box.)
+        for (column, gap) in [(0u8, 72.0 * k), (1, 72.0 * k), (2, 125.0 * k)] {
             nvv_game::vats::spread_labels(&mut label_y, &columns, column, gap, 60.0 * k, 544.0 - 60.0 * k);
         }
-        for (n, p) in parts.iter().enumerate() {
+        // Not before the view is most of the way to its target: on one still far off they lay in
+        // a heap for the first third of a second.
+        for (n, p) in parts.iter().enumerate().filter(|_| self.vats_zoom >= 0.6) {
             let Some((sx, sy)) = points[n] else { continue };
             let kind = if n < LABELS { kinds[n] } else { 2 };
             let ly = if n < LABELS { label_y[n] } else { sy };
             if (ly - sy).abs() > 2.0 {
                 let (top, len) = if ly > sy { (sy, ly - sy) } else { (ly, sy - ly) };
                 ui.rect(sx.round() - 1.0, top.round(), 2.0, len.round(), faint(0.6));
-                ui.rect(sx.round() - 2.0, sy.round() - 2.0, 4.0, 4.0, faint(0.9));
+            }
+            let (px, sx) = (sx, match kind {
+                0 => right_x,
+                1 => left_x,
+                _ => sx,
+            });
+            if kind < 2 {
+                let edge = if kind == 0 { sx - 55.0 * k } else { sx + 45.0 * k };
+                let (from, to) = (px.min(edge), px.max(edge));
+                ui.rect(from.round(), ly.round() - 1.0, (to - from).round(), 2.0, faint(0.6));
+            }
+            if kind < 2 || (ly - sy).abs() > 2.0 {
+                ui.rect(px.round() - 2.0, sy.round() - 2.0, 4.0, 4.0, faint(0.9));
             }
             let sy = ly;
             let marked = marks.iter().filter(|m| m.target == i && m.part == n).count();
@@ -12975,7 +13052,7 @@ impl World {
         // divider under them once there are two.
         if !queue.is_empty() {
             let row_h = 30.0 * k;
-            let bottom = 544.0 - (30.0 + 127.0 + 20.0) * k;
+            let bottom = 544.0 - (30.0 + 127.0 + 20.0 + 28.0) * k;
             let x = 960.0 - (30.0 + 65.0 - 15.0) * k;
             let rows: Vec<&String> = queue.iter().rev().take(6).collect();
             for (n, row) in rows.iter().enumerate() {
@@ -12990,7 +13067,7 @@ impl World {
                 }
             }
         }
-        let _ = (name, health, ap, ap_left, max_ap, rounds_left);
+        let _ = (name, health, ap, ap_left, max_ap);
     }
 
     #[cfg(feature = "devscript")]
@@ -13781,7 +13858,23 @@ impl World {
         }
         let inside = self.combat.overlaps();
         crate::info!("Script: state: {} fighters inside one another: {:?}", inside.len(), inside.iter().map(|(a, b, d)| format!("{a:08X} {b:08X} {d:.0}")).collect::<Vec<_>>());
+        if let Some(a) = self.actors.as_ref().map(|a| a.borrow()) {
+            let here = self.here();
+            for &i in &self.nearby.actors {
+                let (Some(p), Some(s)) = (a.placed.get(i), a.states.get(i)) else { continue };
+                if p.place != here || s.dead || a.hidden.contains(&i) || a.ragdoll.contains_key(&i) {
+                    continue;
+                }
+                let gap = floor_near(&mut self.collision, &self.scene, self.inside.is_none(), s.pos).map(|f| s.pos.z - f);
+                if gap.is_none_or(|g| g.abs() > 6.0) || self.npc_seats.get(&i).is_some_and(|n| on_the_floor(self.seats[n.k].4)) {
+                    let seat = self.npc_seats.get(&i).map(|n| (self.seats[n.k].4, n.phase));
+                    crate::info!("Script: state: {} {:08X} {gap:?} over the floor at {:.0} ({:.0} away), seat {seat:?}, {:?}", p.name, p.form_id, s.pos, s.pos.distance(self.eye), s.clip);
+                }
+            }
+        }
         let p = self.body.pos;
+        let body = self.corpse.and_then(|i| self.actors.as_ref().map(|a| a.borrow().placed[i].name.clone()));
+        crate::info!("Script: state: under the crosshair: body {body:?}; magazine {} + {}", self.gun.mag, self.gun.reserve);
         crate::info!("Script: state: {:?} at [{:.0}, {:.0}, {:.0}], hour {:.1}, menu {:?}, talking {}, controls off {:?}", self.here(), p.x, p.y, p.z, self.hour, self.game.menu_code(), self.live.is_some(), self.controls_off);
         for q in self.game.quests().into_iter().filter(|q| !q.completed) {
             crate::info!("Script: state: {}: {:?}", q.name, q.objectives);
@@ -13805,8 +13898,11 @@ impl World {
         let at = self.actors.as_ref().and_then(|a| {
             let mut a = a.borrow_mut();
             let i = a.placed.iter().position(|p| p.form_id == r)?;
-            // At one of its bones (`Bip01 L Calf`), else its middle.
-            let on_bone = bone.and_then(|b| a.bone_world(i, b)).map(|m| m.w_axis.truncate());
+            // At one of its bones (`Bip01 L Calf`), else its middle; of a body lying, a number:
+            // that one of the bones it lies by.
+            let lying = a.ragdoll.get(&i).filter(|l| !l.is_empty())
+                .map(|l| l[bone.and_then(|b| b.parse::<usize>().ok()).unwrap_or(0).min(l.len() - 1)].1.w_axis.truncate());
+            let on_bone = lying.or_else(|| bone.and_then(|b| a.bone_world(i, b)).map(|m| m.w_axis.truncate()));
             let mid = on_bone.unwrap_or_else(|| a.bounds(i).map_or(a.states[i].pos + Vec3::new(0.0, 0.0, 40.0), |(c, _)| c));
             Some((mid, a.states[i].dead))
         });
@@ -16184,6 +16280,9 @@ impl World {
         let third = self.third_person && !self.scripted_view() && self.vats.mode != nvv_game::vats::Mode::Firing;
         self.walking && self.combat.dead_for.is_none() && !self.inventory_hides_weapon()
             && !third && !self.cine && self.active_scope().is_none()
+            // While V.A.T.S. chooses, neither arms nor weapon are in the picture, as in the
+            // original [NVForever vats-menu.md §5, observed].
+            && self.vats.mode != nvv_game::vats::Mode::Aiming
     }
 
     /// Select the arms once for both the camera and the later weapon pass.
@@ -18389,7 +18488,10 @@ impl World {
         };
         // Keep the pre-shot ammo for casing, projectile and impact even if
         // sync_ammo consumes the last round and selects the next stack.
-        let gev = self.gun.update(pull, reload, armed && self.combat.dead_for.is_none(), self.speed, dt / self.turbo);
+        // (V.A.T.S.' own reload, at the full speed of time while the shots are in slow motion.)
+        let vats_reload = self.vats_reload_due();
+        let gun_dt = if self.vats.waiting() && (vats_reload || self.gun.reloading()) { dt / nvv_game::vats::SLOW } else { dt / self.turbo };
+        let gev = self.gun.update(pull, reload || vats_reload, armed && self.combat.dead_for.is_none(), self.speed, gun_dt);
         self.sync_ammo();
         // It sounds from the pull on: spinning up, then firing.
         if self.gun.firing() {
@@ -19794,11 +19896,11 @@ impl World {
             let melee = self.gun.def.melee.is_some();
             // In V.A.T.S. while marking: the AP and the rounds the marks leave.
             let aiming = self.vats.mode == nvv_game::vats::Mode::Aiming;
-            let mag = if aiming {
-                let reserved = nvv_game::vats::ammo_reserved(self.vats.marks.len(), self.gun.ammo_use, vats_style);
-                self.gun.mag.saturating_sub(reserved)
+            let (mag, spare) = if aiming {
+                let shots = self.gun.ammo_use.saturating_mul(vats_style.shots_per_mark());
+                nvv_game::vats::ammo_shown(self.gun.mag, self.gun.reserve, self.gun.def.clip, self.vats.marks.len(), shots)
             } else {
-                self.gun.mag
+                (self.gun.mag, self.gun.reserve)
             };
             let ap = if aiming { self.vats.ap_left().max(0.0) } else { self.vats.ap };
             let ammo = if melee || self.gun.def.id == nvv_game::weapon::FISTS_ID || self.gun.ammo_use == 0 {
@@ -19806,7 +19908,7 @@ impl World {
             } else if self.gun.regen_rate > 0.0 {
                 Some((mag, 0))
             } else {
-                Some((mag, self.gun.reserve))
+                Some((mag, spare))
             };
             let view = nvv_game::hud::HudView {
                 health: health.clamp(0.0, 1.0),
@@ -19825,7 +19927,11 @@ impl World {
                 shielded: self.player_shield > 0.0,
                 time: self.seconds,
             };
-            if crate::gamehud::corners_shown(hud_flags) {
+            // While V.A.T.S. plays its shots only the target's name and health stay up
+            // [NVForever vats-classic.md §8].
+            if self.vats.mode == nvv_game::vats::Mode::Firing {
+                nvv_game::hud::draw_enemy_only(ui, &self.hud_art, &view);
+            } else if crate::gamehud::corners_shown(hud_flags) {
                 nvv_game::hud::draw_hud(ui, &self.hud_art, &view);
             }
             if !picking {
@@ -21284,8 +21390,21 @@ impl World {
                     .filter(|&i| i < a.placed.len() && a.placed[i].place == here && a.states[i].dead)
                     .filter_map(|i| {
                         let (c, r) = a.bounds(i)?;
-                        let r = (r * 0.45).clamp(20.0, 70.0);
-                        pick_capsule(eye, view, c, c, r, PICK_REACH).filter(|t| wall.is_none_or(|w| *t <= w + r + nvv_game::pick::PICK_RADIUS)).map(|t| (i, t))
+                        // A body is where its bones lie, not where it stood: the bounds go with
+                        // the standing model, so one that fell or slid away was found only by
+                        // pointing at the air above the place it died at (the Vita, 2026-12-27).
+                        let lying = a.ragdoll.get(&i).filter(|b| !b.is_empty());
+                        let t = match lying {
+                            Some(bones) => {
+                                let r = nvv_game::pick::body_radius(r);
+                                nvv_game::pick::body(eye, view, bones.iter().map(|(_, m)| m.w_axis.truncate()), r).filter(|t| wall.is_none_or(|w| *t <= w + r + nvv_game::pick::PICK_RADIUS))
+                            }
+                            None => {
+                                let r = (r * 0.45).clamp(20.0, 70.0);
+                                pick_capsule(eye, view, c, c, r, PICK_REACH).filter(|t| wall.is_none_or(|w| *t <= w + r + nvv_game::pick::PICK_RADIUS))
+                            }
+                        };
+                        t.map(|t| (i, t))
                     })
                     .min_by(|x, y| x.1.total_cmp(&y.1))
                     .map(|(i, _)| i)
@@ -24239,7 +24358,10 @@ fn draw_barter(ui: &mut nvv_render::ui::Ui, art: &nvv_game::hud::HudArt, s: &cra
 /// travel and turn of the getting-on clips [observed: NVForever furniture.md §4: chairs 11
 /// and 12 (`chair_leftenter`, `chair_rightenter`) carry the root (0.1, 50.7) and end
 /// turned -3.13 and 0.02, 13 and 14 (`chair_backenter`, `chair_forwardenter`) (0, 55.4)
-/// and -1.55, the seated loop turned 1.59; stools (15) (-19.0, 47.2), no turn; the seat's
+/// and -1.55, the seated loop turned 1.59; stools (15) (-19.0, 47.2), no turn; the
+/// tied-up seat (18, `restrainedsitenter`) (-1.4, 35.5) and -1.64, its loop 1.50; the wall's
+/// marker (19) looks at its wall (204 of the 205 outdoors that have one within 90 units) and
+/// has no getting-on clip: whoever leans there turns round, their back to it; the seat's
 /// heading as `fnv_actor::furniture::UseFrames::new`]. Others: on the entry point.
 fn seat_frame(entry: Vec3, heading: f32, marker: u8) -> (Vec3, f32) {
     let ((x, y), stop, looped) = match marker {
@@ -24247,6 +24369,8 @@ fn seat_frame(entry: Vec3, heading: f32, marker: u8) -> (Vec3, f32) {
         12 => ((0.1, 50.7), 0.02, 1.59),
         13 | 14 => ((0.0, 55.4), -1.55, 1.59),
         15 => ((-19.0, 47.2), 1.58, 1.58),
+        18 => ((-1.4, 35.5), -1.64, 1.50),
+        19 => ((0.0, 0.0), std::f32::consts::PI, 0.0),
         _ => ((0.0, 0.0), 0.0, 0.0),
     };
     let (sn, cs) = heading.sin_cos();
@@ -25435,6 +25559,9 @@ fn pick_move(moves: &HashMap<(u8, bool, bool), FurnitureMove>, marker: u8, off: 
 
 use nvv_game::furniture::SeatPhase;
 
+/// The furniture marker of the standing work spots [NVForever furniture.md §2].
+const WORK_SPOT_MARKER: u8 = 22;
+
 /// Farther than this from its seat's entry point, an NPC walks there before it gets on.
 const SEAT_APPROACH_NEAR: f32 = 16.0;
 
@@ -25453,6 +25580,25 @@ struct NpcSeat {
     sounds: usize,
     /// Where it walks while it approaches the entry point.
     walk: Vec3,
+    /// The floor under the entry point, once the ground there is in: whoever stands, leans or
+    /// sits on the ground does so on it ([`on_the_floor`]).
+    floor: Option<f32>,
+}
+
+/// Whether furniture marker `marker` is used on the floor itself: the original's actors walk to
+/// it and stay on the ground they stand on, whatever the marker's own height (those at the fire
+/// by the Strip's gate in Freeside stood 17 units over the pavement; 2026-12-27).
+fn on_the_floor(marker: u8) -> bool {
+    matches!(marker, 17 | 18 | 19 | WORK_SPOT_MARKER)
+}
+
+/// The floor somebody at `p` stands on: the highest solid or land from 40 units over them down
+/// to 100 under.
+fn floor_near(collision: &mut nvv_phys::CollisionWorld, scene: &Loaded, outside: bool, p: Vec3) -> Option<f32> {
+    let from = p + Vec3::Z * 40.0;
+    let solid = collision.segment_first(from, p - Vec3::Z * 100.0).map(|(t, _)| from.z - 140.0 * t);
+    let land = outside.then(|| scene.height_at(p.x, p.y)).flatten().filter(|h| *h <= from.z && *h >= p.z - 100.0);
+    solid.into_iter().chain(land).reduce(f32::max)
 }
 
 /// A disarmed actor going for a weapon on the ground.
@@ -25480,15 +25626,14 @@ fn target_parts(combat: &nvv_game::combat::Combat, a: &mut nvv_render::actors::A
     let mut parts = combat.parts.get(&skeleton)?.clone();
     if a.held.contains_key(&i) && combat.arms.hostile.get(&form).is_some_and(|g| g.is_some()) && !parts.iter().any(|p| p.name == WEAPON_PART) {
         if let Some(bone) = a.bone_index(i, "Weapon") {
-            parts.push(nvv_game::vats::Part { bone, mult: 0.0, head: false, name: WEAPON_PART.to_string(), to_hit: 30.0, size: 0.6 });
+            parts.push(nvv_game::vats::Part { bone, mult: 0.0, head: false, name: WEAPON_PART.to_string(), to_hit: 30.0, size: 0.6, aim: None });
         }
     }
     Some(parts)
 }
 
 fn vats_part_point(part: &nvv_game::vats::Part, bones: &[Mat4]) -> Option<Vec3> {
-    let index = if part.bone == nvv_game::vats::WHOLE_BODY { 0 } else { part.bone };
-    bones.get(index).map(|m| m.w_axis.truncate())
+    bones.get(part.aim_bone()).or_else(|| bones.get(part.bone)).map(|m| m.w_axis.truncate())
 }
 
 /// Actor `i`'s hit reaction to a hit at `part` that did not kill it (`GameLayer::staggers`;
@@ -25680,5 +25825,22 @@ mod leg_turn_tests {
                 assert!((0..60).filter(|&k| leg_turn(k, start.wrapping_add(t))).count() <= 60usize.div_ceil(8));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::*;
+
+    #[test]
+    fn whoever_leans_has_their_back_to_the_wall_and_the_tied_up_sit_on_their_spot() {
+        // The wall north of the marker (heading 0): facing south, on the spot.
+        let (at, facing) = seat_frame(Vec3::new(45.0, -2748.0, 0.0), 0.0, 19);
+        assert_eq!(at, Vec3::new(45.0, -2748.0, 0.0));
+        assert!((facing - std::f32::consts::PI).abs() < 1e-4, "{facing}");
+        // Entered from the west (heading east), the seat 35.5 further on, facing back.
+        let (at, facing) = seat_frame(Vec3::ZERO, std::f32::consts::FRAC_PI_2, 18);
+        assert!((at.x - 35.5).abs() < 0.1 && at.y.abs() < 1.5, "{at}");
+        assert!((facing - 1.5 * std::f32::consts::PI).abs() < 0.05, "{facing}");
     }
 }

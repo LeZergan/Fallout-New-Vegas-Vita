@@ -23,14 +23,23 @@ pub struct Part {
     pub to_hit: f32,
     /// Its size against a torso's.
     pub size: f32,
+    /// The bone V.A.T.S. aims at and puts its box on, where it is another than the one the
+    /// part begins at (BPTD `BPNT` beside `BPNN`: a person's torso begins at `Bip01`, on the
+    /// ground between the feet, and is aimed at by `Bip01 Spine2`; an arm by its forearm).
+    pub aim: Option<usize>,
 }
 
 /// A single target for actors without usable bone positions or a body-part table.
 pub const WHOLE_BODY: usize = usize::MAX;
 
 impl Part {
+    /// Where V.A.T.S. aims at it, among its actor's bones.
+    pub fn aim_bone(&self) -> usize {
+        if self.bone == WHOLE_BODY { 0 } else { self.aim.unwrap_or(self.bone) }
+    }
+
     pub fn whole_body() -> Self {
-        Self { bone: WHOLE_BODY, mult: 1.0, head: false, name: "Torso".into(), to_hit: 75.0, size: 1.0 }
+        Self { bone: WHOLE_BODY, mult: 1.0, head: false, name: "Torso".into(), to_hit: 75.0, size: 1.0, aim: None }
     }
 }
 
@@ -49,6 +58,7 @@ pub fn parse_parts(text: &str) -> Vec<Part> {
                 name: f[4].replace('_', " "),
                 to_hit: f.get(5).and_then(|x| x.parse().ok()).unwrap_or(50.0),
                 size: f.get(6).and_then(|x| x.parse().ok()).unwrap_or(1.0),
+                aim: None,
             })
         })
         .collect()
@@ -205,6 +215,70 @@ pub fn ammo_reserved(marks: usize, ammo_use: u32, style: AttackStyle) -> u32 {
     if style == AttackStyle::Melee { 0 } else { (marks as u32).saturating_mul(ammo_use).saturating_mul(style.shots_per_mark()) }
 }
 
+/// The magazine and the spare rounds once `marks` attacks of `shots` rounds are queued, as
+/// VATSMenu::UpdateAmmo (@fnv 0x007f28d0, decomp vatsmenu.cpp) counts them: an emptied
+/// magazine is filled again from the spare ones at once.
+pub fn ammo_shown(mag: u32, spare: u32, clip: u32, marks: usize, shots: u32) -> (u32, u32) {
+    let (mut mag, mut spare) = (mag, spare);
+    for _ in 0..marks {
+        spend(&mut mag, &mut spare, clip, shots);
+    }
+    (mag, spare)
+}
+
+/// After which queued attacks (how many before it) a reload comes.
+pub fn reloads_after(mag: u32, spare: u32, clip: u32, marks: usize, shots: u32) -> Vec<usize> {
+    let (mut mag, mut spare) = (mag, spare);
+    let mut out = Vec::new();
+    if mag < shots.min(1) && spare > 0 && marks > 0 {
+        out.push(0);
+        let put = clip.min(spare);
+        (mag, spare) = (put, spare - put);
+    }
+    for k in 0..marks {
+        if spend(&mut mag, &mut spare, clip, shots) && k + 1 < marks {
+            out.push(k + 1);
+        }
+    }
+    out
+}
+
+fn spend(mag: &mut u32, spare: &mut u32, clip: u32, shots: u32) -> bool {
+    let short = shots.saturating_sub(*mag);
+    *mag = mag.saturating_sub(shots);
+    if *mag == 0 && *spare > 0 && shots > 0 {
+        let put = clip.max(1).min(*spare);
+        *spare -= put;
+        *mag = put.saturating_sub(short);
+        return true;
+    }
+    false
+}
+
+/// Whether part `n`'s box goes to the right of the body: of a pair of limbs (the condition
+/// values 27 and 28 the arms', 29 and 30 the legs') the one further right does, so that a
+/// target seen from the side has them on both sides; any other goes by the middle `mid`.
+pub fn on_the_right(n: usize, xs: &[Option<f32>], codes: &[Option<u16>], mid: f32) -> bool {
+    let Some(x) = xs.get(n).copied().flatten() else { return false };
+    let code = codes.get(n).copied().flatten();
+    let other = code.filter(|c| (27..=30).contains(c)).map(|c| if c % 2 == 1 { c + 1 } else { c - 1 });
+    let pair = other.and_then(|o| {
+        let same = codes.iter().filter(|c| **c == code).count();
+        let k = codes.iter().position(|c| *c == Some(o)).filter(|_| same == 1)?;
+        Some((k, xs.get(k).copied().flatten()?))
+    });
+    match pair {
+        Some((k, o)) => x > o || (x == o && n > k),
+        None => x >= mid,
+    }
+}
+
+/// The torso among a skeleton's parts, whatever the language of its name: whole damage and
+/// the biggest size, the root's own part.
+pub fn is_torso(p: &Part) -> bool {
+    !p.head && p.mult == 1.0 && p.size >= 0.999
+}
+
 pub struct Vats {
     pub mode: Mode,
     pub ap: f32,
@@ -226,12 +300,14 @@ pub struct Vats {
     /// Real seconds the attacks have played, and the end after a kill.
     firing_for: f32,
     end_in: Option<f32>,
+    /// The round of its attack that went off last.
+    round: u32,
 }
 
 impl Vats {
     pub fn new(agility: u32, settings: Settings) -> Vats {
         let max_ap = max_ap(agility);
-        Vats { mode: Mode::Off, ap: max_ap, max_ap, settings, target: None, marks: Vec::new(), sel: 0, cost: 20.0, style: AttackStyle::Single, windup: 0.0, volley: None, fired: 0, dead: Vec::new(), firing_for: 0.0, end_in: None }
+        Vats { mode: Mode::Off, ap: max_ap, max_ap, settings, target: None, marks: Vec::new(), sel: 0, cost: 20.0, style: AttackStyle::Single, windup: 0.0, volley: None, fired: 0, dead: Vec::new(), firing_for: 0.0, end_in: None, round: 0 }
     }
 
     /// AP left once the marks are paid for.
@@ -261,6 +337,11 @@ impl Vats {
         self.dead.clear();
         self.firing_for = 0.0;
         self.end_in = None;
+    }
+
+    /// Rounds of the queue are still to go off (at someone alive).
+    pub fn waiting(&self) -> bool {
+        self.mode == Mode::Firing && self.end_in.is_none() && (self.fired < self.marks.len() || self.round + 1 < self.style.shots_per_mark())
     }
 
     /// The targets of the marks still to play.
@@ -355,6 +436,7 @@ impl Vats {
         self.volley = Some(Volley::bursts(self.marks.len(), style.shots_per_mark(), SHOT_INTERVAL, interval, AFTER_LAST));
         self.windup = SHOT_INTERVAL * 0.5;
         self.fired = 0;
+        self.round = 0;
         true
     }
 
@@ -382,6 +464,7 @@ impl Vats {
                 match self.volley.as_mut()?.step(dt)? {
                     VolleyEvent::Shot { mark, round } => {
                         self.fired = mark + 1;
+                        self.round = round;
                         let p = self.marks[mark];
                         if self.dead.contains(&p.target) {
                             self.skip_attack(round);
@@ -473,6 +556,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_emptied_magazine_is_filled_from_the_spare_rounds() {
+        // UpdateAmmo (@fnv 0x007f28d0).
+        assert_eq!(ammo_shown(5, 95, 5, 2, 1), (3, 95));
+        assert_eq!(ammo_shown(2, 95, 5, 2, 1), (5, 90));
+        assert_eq!(ammo_shown(2, 95, 5, 3, 1), (4, 90));
+        assert_eq!(ammo_shown(2, 0, 5, 3, 1), (0, 0));
+        assert_eq!(reloads_after(2, 95, 5, 2, 1), Vec::<usize>::new());
+        assert_eq!(reloads_after(2, 95, 5, 8, 1), vec![2, 7]);
+        assert_eq!(reloads_after(0, 95, 5, 1, 1), vec![0]);
+        assert_eq!(reloads_after(5, 95, 5, 3, 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn limbs_seen_from_the_side_have_their_boxes_on_both_sides() {
+        // Head, torso, left arm, left leg, right leg, right arm, all but in one line.
+        let codes = [Some(25), Some(26), Some(27), Some(29), Some(30), Some(28)];
+        let xs = [Some(480.0), Some(481.0), Some(490.0), Some(492.0), Some(488.0), Some(486.0)];
+        let right: Vec<bool> = (2..6).map(|n| on_the_right(n, &xs, &codes, 480.0)).collect();
+        assert_eq!(right, [true, true, false, false]);
+        // One of a pair out of sight, or no pair: by the middle.
+        let xs = [Some(480.0), Some(481.0), Some(490.0), None, Some(470.0), None];
+        assert!(on_the_right(2, &xs, &codes, 480.0));
+        assert!(!on_the_right(4, &xs, &codes, 480.0));
+    }
+
+    #[test]
     fn shoulder_buttons_take_the_nearest_target_on_their_side_without_wrapping() {
         // SelectNearestTarget (@fnv 0x007f4c50).
         let list = [(1, 350.0), (2, 20.0), (3, 60.0), (4, 300.0)];
@@ -552,7 +661,16 @@ mod tests {
     }
 
     fn head() -> Part {
-        Part { bone: 16, mult: 2.0, head: true, name: "Head".into(), to_hit: 30.0, size: 0.89 }
+        Part { bone: 16, mult: 2.0, head: true, name: "Head".into(), to_hit: 30.0, size: 0.89, aim: None }
+    }
+
+    #[test]
+    fn a_part_is_aimed_at_by_its_target_bone() {
+        assert_eq!(head().aim_bone(), 16);
+        // A person's torso begins at the root between the feet and is aimed at by the chest.
+        let torso = Part { bone: 0, name: "Torso".into(), aim: Some(4), ..head() };
+        assert_eq!(torso.aim_bone(), 4);
+        assert_eq!(Part::whole_body().aim_bone(), 0);
     }
 
     #[test]
