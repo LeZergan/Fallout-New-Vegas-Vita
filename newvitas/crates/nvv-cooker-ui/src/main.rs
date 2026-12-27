@@ -555,13 +555,22 @@ fn main() -> eframe::Result {
     let given: Vec<String> = std::env::args().skip(1).collect();
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
     let view = egui::ViewportBuilder::default().with_inner_size([600.0, 560.0]).with_min_inner_size([480.0, 420.0]).with_icon(icon());
-    let options = eframe::NativeOptions { viewport: view, centered: true, ..Default::default() };
-    eframe::run_native("New Vitas cooker", options, Box::new(|cc| {
+    let mut options = eframe::NativeOptions { viewport: view, centered: true, ..Default::default() };
+    // (Not the strong graphics card of a laptop that has two.)
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(new) = &mut options.wgpu_options.wgpu_setup {
+        new.power_preference = wgpu::PowerPreference::LowPower;
+    }
+    let shown = eframe::run_native("New Vitas cooker", options, Box::new(|cc| {
         dress(&cc.egui_ctx);
         let mut cooker = Cooker::new(here, given);
         cooker.look(None);
         Ok(Box::new(App { cooker, asked: None, was_busy: false }))
-    }))
+    }));
+    if let Err(e) = &shown {
+        let text = format!("This PC cannot draw the cooker's window ({e}).\n\nnvv-cooker.exe in the same folder does the same in plain text: double-click it.");
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("New Vitas cooker").set_description(text).show();
+    }
+    shown
 }
 
 #[cfg(test)]
