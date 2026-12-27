@@ -259,6 +259,10 @@ impl fnv_snap::Snap for ActorList {
     fn get(_: &mut fnv_snap::Reader) -> Result<Self, fnv_snap::Error> {
         Ok(Self::default())
     }
+
+    fn shape(_: &mut fnv_snap::Shapes) -> fnv_snap::Shape {
+        fnv_snap::Shape::Unit
+    }
 }
 
 #[derive(fnv_snap::Snap, Default)]

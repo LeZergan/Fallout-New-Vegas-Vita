@@ -41,6 +41,9 @@ impl fnv_snap::Snap for Key {
     fn get(r: &mut fnv_snap::Reader) -> Result<Self, fnv_snap::Error> {
         r.skip().map(|()| Key::default())
     }
+    fn shape(_: &mut fnv_snap::Shapes) -> fnv_snap::Shape {
+        fnv_snap::Shape::Text
+    }
 }
 
 impl Compiled {
