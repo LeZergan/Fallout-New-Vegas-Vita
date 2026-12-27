@@ -180,6 +180,7 @@ pub(crate) mod acbs {
     pub const CANT_OPEN_DOORS: u32 = 22; // CREA only (bit 22 on NPC_ is Can be all races)
     pub const IMMOBILE: u32 = 23; // CREA only
     pub const AUTOCALC_SERVICE: u32 = 23; // NPC_ only
+    pub const TILT_FRONT_BACK: u32 = 24; // CREA only
     pub const NO_KNOCKDOWNS: u32 = 26;
     pub const NOT_PUSHABLE: u32 = 27;
     pub const ALLOW_PICKPOCKET: u32 = 28; // CREA only
@@ -359,6 +360,13 @@ impl<'a> Game<'a> {
     pub fn cant_open_doors(&self, r: FormId) -> bool {
         r != FormId::PLAYER_REF
             && self.base_data_source(r).is_some_and(|(id, d)| &d.sig == b"CREA" && self.acbs_flag(id, d, acbs::CANT_OPEN_DOORS, |d| d.cant_open_doors))
+    }
+
+    /// Whether creature `r` stands along the slope of the ground, nose to tail
+    /// (`TESCreature::GetTiltFrontBack` @fnv 0x005f90c0: ACBS 0x01000000), from the
+    /// definition supplying its model.
+    pub fn tilts_front_back(&self, r: FormId) -> bool {
+        self.source_following(r, |d| d.template_model).is_some_and(|(id, d)| &d.sig == b"CREA" && self.actor_base_flags_raw(id) & (1 << acbs::TILT_FRONT_BACK) != 0)
     }
 
     /// The resolved `(base_id, ActorDef)` giving `r` its movement flags (Swims, Walks,

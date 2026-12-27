@@ -162,7 +162,8 @@ pub fn hidden_for_pipboy(name: &str, wears_pipboy: bool) -> bool {
     is_light_effect_shape(name) || pipboy_sleeve(name).is_some_and(|on| on != wears_pipboy)
 }
 
-fn root_prn(dec: &Decoded) -> Option<String> {
+/// The bone a model's root names as the one it hangs from (`Prn`).
+pub fn root_prn(dec: &Decoded) -> Option<String> {
     let root = dec.blocks.get(ROOT)?.as_ref().ok()?;
     for &e in root.refs("extra_data").unwrap_or_default() {
         let Some(x) = dec.get(e) else { continue };
