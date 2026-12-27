@@ -464,13 +464,21 @@ impl GameLayer {
 
     /// The player starts talking to `actor`. Ok(true): a conversation opened; Ok(false): the
     /// actor just said its greeting (a Goodbye line, shown as a subtitle).
+    /// Whether [`Self::talk_start`] would refuse `actor` for the line it is saying.
+    #[cfg(feature = "devscript")]
+    pub fn busy_talker(&self, actor: u32) -> bool {
+        matches!(self, GameLayer::Running(g, ..) if busy_saying(g, FormId(actor)))
+    }
+
     pub fn talk_start(&mut self, actor: u32) -> Result<bool, String> {
         let GameLayer::Running(g, ..) = self else { return Err("the game layer is not running".into()) };
         // Not while the actor says a line: a conversation cuts it without its end script,
         // and the opening's lines carry the next step in theirs (Doc Mitchell's line after
         // the face menu gives the player VCG01PlayerSection2, standing up: cut by a talk
-        // the player started, the opening stood still, device 2026-11-29).
-        if g.is_talking(FormId(actor)) {
+        // the player started, the opening stood still, device 2026-11-29). A hello said in
+        // passing carries nothing: spoken to over it, the actor turns to talk, as in the
+        // original (Jeannie May would not be talked to while greeting, device 2026-12-26).
+        if busy_saying(g, FormId(actor)) {
             return Err(format!("{} is saying a line", g.data.name(FormId(actor))));
         }
         // Asleep in its bed: it wakes and gets up first; the talk starts once it is up
@@ -590,4 +598,13 @@ impl GameLayer {
         let voice = Self::voice_file(g, voices, s.speaker, s.info, r);
         Some(Subtitle { speaker: s.speaker, text, voice, key: ((s.speaker.0 as u64) << 32) ^ ((s.info.0 as u64) << 4) ^ s.response as u64 })
     }
+}
+
+/// Whether `actor` is saying a line a talk must not cut: any but a hello said in passing
+/// that has no end script.
+fn busy_saying(g: &fnv_game::Game, actor: FormId) -> bool {
+    let view = g.dialogue_view();
+    let passing = |s: &fnv_game::game::Speech| s.hello && view.info(&s.info).is_none_or(|d| d.end.is_none());
+    let mut lines = g.speech.iter().filter(|s| s.speaker == actor || s.through == Some(actor)).peekable();
+    if lines.peek().is_some() { !lines.all(passing) } else { g.is_talking(actor) }
 }

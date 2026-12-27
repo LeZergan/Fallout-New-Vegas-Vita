@@ -42,6 +42,9 @@ pub struct Reach {
     pub people: f32,
     /// Shadows of people at once: this many fewer.
     pub fewer_shadows: usize,
+    /// How much of the bright spots' glow is left, 1 all of it. It goes last, on the lowest
+    /// step: 1.6 frames a second in the Lucky 38's Securitron basement (the Vita, 2026-12-26).
+    pub glow: f32,
 }
 
 /// The most and the least that is drawn. The level of detail stays where it is at every
@@ -56,6 +59,9 @@ const LEAST: (f32, f32) = (2000.0, 1.0);
 /// People: a third of a fight's triangles. They change level one at a time, each at its own
 /// distance, and the way there is gone over a second as the small objects' is.
 const PEOPLE: (f32, f32) = (1.5, 3.0);
+/// So much more on the way from the last step but one to the last, where a room full of robots is
+/// still too much (the Lucky 38's Securitron basement).
+const PEOPLE_LAST: f32 = 1.0;
 /// How fast what is drawn follows a step, a share of the whole a frame: a step of [`DOWN`]
 /// over a second, so the edge of the small objects moves out or in by some 12 units a frame
 /// and they come or go one at a time, not hundreds in one frame.
@@ -149,7 +155,7 @@ impl Quality {
 
     pub fn reach(&self) -> Reach {
         let mix = |best: f32, least: f32, at: f32| least + (best - least) * at;
-        Reach { small: mix(BEST.0, LEAST.0, self.shown), pixels: mix(BEST.1, LEAST.1, self.at), people: mix(PEOPLE.0, PEOPLE.1, self.shown), fewer_shadows: if self.at < 0.5 { 1 } else { 0 } }
+        Reach { small: mix(BEST.0, LEAST.0, self.shown), pixels: mix(BEST.1, LEAST.1, self.at), people: mix(PEOPLE.0, PEOPLE.1, self.shown) + PEOPLE_LAST * (1.0 - self.shown / DOWN).max(0.0), fewer_shadows: if self.at < 0.5 { 1 } else { 0 }, glow: (self.shown / DOWN).clamp(0.0, 1.0) }
     }
 }
 
@@ -166,7 +172,7 @@ mod tests {
     fn a_light_place_is_drawn_whole() {
         let mut q = Quality::default();
         assert_eq!(play(&mut q, 600, 1.0), 0);
-        assert_eq!(q.reach(), Reach { small: 3500.0, pixels: 1.0, people: 1.5, fewer_shadows: 0 });
+        assert_eq!(q.reach(), Reach { small: 3500.0, pixels: 1.0, people: 1.5, fewer_shadows: 0, glow: 1.0 });
         // One late frame in a while, a read or a save, changes nothing.
         assert!(!(0..9000).any(|i| q.frame(i % 40 == 0)));
     }
@@ -186,7 +192,7 @@ mod tests {
     fn what_was_taken_comes_back_where_there_is_room() {
         let mut q = Quality::default();
         play(&mut q, 10, -1.0);
-        assert_eq!((q.at(), q.reach().small, q.reach().fewer_shadows), (0.0, 2000.0, 1));
+        assert_eq!((q.at(), q.reach().small, q.reach().fewer_shadows, q.reach().glow, q.reach().people), (0.0, 2000.0, 1, 0.0, 4.0));
         assert_eq!(q.reach().pixels, 1.0);
         q.moved();
         play(&mut q, 80, 1.0);

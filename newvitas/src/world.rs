@@ -77,6 +77,12 @@ const BIG_INTERIOR_BYTES: u64 = 10 * 1024 * 1024;
 /// weapon-scopes.md §4].
 const NIGHT_SCOPE_ISFX: u32 = 0x0008_CD8C;
 
+#[cfg(feature = "devscript")]
+thread_local! {
+    /// The triggers the player walked into since the test script last put them somewhere.
+    static DEV_WALKED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Night-vision scope colour grade, used only when the cooked modifiers lack NightScopeISFX.
 const NIGHT_VISION_GRADE: [f32; 12] = [
     0.06, 0.25, 0.04,
@@ -362,10 +368,9 @@ pub struct World {
     grenade_marks: usize,
     /// The footsteps' last material (logged when it changes).
     footstep_heard: &'static str,
-    /// The player's shots in flight and the explosions' fireballs (`nvv_game::projectiles`),
+    /// The player's shots in flight (`nvv_game::projectiles`),
     /// and the shove of a blast on those it kills (their ragdolls start moving with it).
     flights: Vec<nvv_game::projectiles::Flight>,
-    fireballs: Vec<nvv_game::projectiles::Fireball>,
     blast_fx: crate::blastfx::BlastFx,
     placed_fx: crate::blastfx::PlacedFx,
     rag_blast: HashMap<usize, Vec3>,
@@ -509,6 +514,8 @@ pub struct World {
     gore_kept: HashMap<usize, Option<crate::gamegore::CutFileSet>>,
     /// NPCs' weapon files read ahead on a worker (`crate::gamecombat::WeaponAhead`).
     weapon_ahead: crate::gamecombat::WeaponAhead,
+    /// Who is about to fight and waits for its weapon's files, since when ([`World::arms_at_hand`]).
+    arms_awaited: HashMap<u32, u64>,
     /// The clips of weapons' blows being read on a worker, by weapon ([`World::blow_clips_ahead`]).
     blow_clips: HashMap<u32, std::sync::mpsc::Receiver<Vec<(nvv_render::actors::FileJob, nvv_render::actors::FileRead)>>>,
     /// A vendor's repair service while the player is at it (`crate::gamerepair`).
@@ -768,8 +775,8 @@ pub struct World {
     /// A blast's shake of the view: its amplitude (radians), its time, and the pitch and yaw
     /// it has added.
     blast_shake: (f32, f32, f32, f32),
-    /// A blast's flash: where, its light's radius, its time left (seconds).
-    blast_light: Option<(Vec3, f32, f32)>,
+    /// A blast's flash: where, its light's radius, its time left (seconds), its colour.
+    blast_light: Option<(Vec3, f32, f32, Vec3)>,
     /// Who casts a shadow now.
     shadowed: Vec<Shadowed>,
     /// The player's spread (PSp) for the sway, read every half second while scoped.
@@ -1104,6 +1111,8 @@ pub struct World {
     pick_rear_armed: bool,
     /// Degrees the bobby pin moved since its last scrape sound.
     pick_moved: f32,
+    /// The pin is under strain: held against a lock that stopped short.
+    pick_strain: bool,
     /// The DualShock's own buttons pressed this frame (`input::DS4_*`; set by the main
     /// loop, none unless Settings > Controls > DualShock 4 Controller is on).
     pub ds4_pressed: u32,
@@ -2137,7 +2146,6 @@ pub fn load() -> Option<World> {
         grenade_marks: 0,
         footstep_heard: "",
         flights: Vec::new(),
-        fireballs: Vec::new(),
         blast_fx,
         placed_fx,
         rag_blast: HashMap::new(),
@@ -2231,6 +2239,7 @@ pub fn load() -> Option<World> {
         gore_kept: HashMap::new(),
         weapon_ahead: crate::gamecombat::WeaponAhead::default(),
         blow_clips: HashMap::new(),
+        arms_awaited: HashMap::new(),
         repair_svc: None,
         objects: {
             let o = objects_ahead.take();
@@ -2646,6 +2655,7 @@ pub fn load() -> Option<World> {
         pick_clock: 0.0,
         pick_rear_armed: false,
         pick_moved: 0.0,
+        pick_strain: false,
         ds4_pressed: 0,
         touch_held: None,
         touch_fingers: [None; 2],
@@ -2888,9 +2898,6 @@ struct VatsThrow {
     duration: f32,
 }
 
-/// How long an explosion is seen: its flash, its fireball and its smoke (seconds).
-const EXPLOSION_LIFE: f32 = 2.8;
-
 /// An actor's shot or throw to send off, at the player or at another actor (`on`, its slot).
 #[derive(Clone, Copy)]
 enum NpcShot {
@@ -2898,10 +2905,6 @@ enum NpcShot {
     Gun { hit: bool, roll: f32, on: Option<usize>, at: Option<Vec3> },
     Throw { on: Option<usize> },
 }
-
-/// The cooked fire texture of the dynamite's and frag grenade's explosions (`weapon/*.txt`
-/// `explosion` lines: 000E397F, 0007EA31), used for an explosion without one of its own.
-const FALLBACK_FIREBALL: &str = "0196413e3bf5f63d.dds";
 
 /// The direction to send a shot of `speed` (units/s) from `from` so that it falls on `to`
 /// under `gravity` (units/s², 0 for a straight one): the lower of the two arcs, or 45
@@ -4233,7 +4236,7 @@ impl World {
             let t_talk = crate::now_us();
             let r = self.actors.as_ref().map(|a| a.borrow().placed[i].form_id);
             if !r.is_some_and(|r| self.by_script(r)) {
-                self.start_talk(i);
+                let _ = self.start_talk(i);
             }
             self.note("talk.start", t_talk);
         }
@@ -4603,7 +4606,7 @@ impl World {
             let bright = if matches!(self.here(), Place::Interior(_)) { 0.4 } else { self.ambient_level as f32 / 100.0 };
             if let Some(ui) = self.ui.as_mut() {
                 let [strength, start, grows] = e.radial;
-                ui.screen_effect(nvv_render::ui::ScreenFx { blur: e.blur, double: e.double, time: self.played, radial: [strength, start, grows, 0.5, 0.5], glow: if self.in_menu { 0.0 } else { self.glow },
+                ui.screen_effect(nvv_render::ui::ScreenFx { blur: e.blur, double: e.double, time: self.played, radial: [strength, start, grows, 0.5, 0.5], glow: if self.in_menu { 0.0 } else { self.glow * self.quality.reach().glow },
                     over: nvv_render::ui::ScreenFx::over_under(bright) });
                 ui.screen_before(&mut self.renderer);
                 if let Some(e) = ui.screen_trouble() {
@@ -4789,7 +4792,6 @@ impl World {
                 self.note_span("in.room", t_room, t_actors);
                 self.note_span("in.actors", t_actors, t_drawn);
                 self.take_draw_parts();
-                self.rules_back();
                 let t_body = crate::now_us();
                 self.draw_marks(&viewproj, cam, &al);
                 self.draw_body(&viewproj, cam, &al, dt);
@@ -4803,6 +4805,9 @@ impl World {
                 self.draw_gun(dir, &al, hand_pose);
                 let t_vats = crate::now_us();
                 self.note_span("in.body.gun", t_gun, t_vats);
+                // As outdoors: nothing drawn before this asks the game, V.A.T.S. does.
+                self.rules_back();
+                let t_vats = crate::now_us();
                 self.draw_vats(&viewproj);
                 let t_end = crate::now_us();
                 self.note_span("in.body.vats", t_vats, t_end);
@@ -7580,7 +7585,7 @@ impl World {
             // Through a door (its walk, or its low process behind one): drawn in the place
             // it is now in.
             if let Some(p) = gai.place_of(r).filter(|p| *p != a.placed[i].place) {
-                crate::info!("{} goes through a door into {:?} at ({:.0}, {:.0}, {:.0})", a.placed[i].name, p, feet[0], feet[1], feet[2]);
+                crate::info!("{} ({r:08X}) goes through a door into {:?} at ({:.0}, {:.0}, {:.0})", a.placed[i].name, p, feet[0], feet[1], feet[2]);
                 passed_doors.push((a.placed[i].place, a.states[i].pos, p, Vec3::from(feet)));
                 a.placed[i].place = p;
                 a.states[i].pos = Vec3::from(feet);
@@ -8352,7 +8357,7 @@ impl World {
             crate::info!("Activation opens {o:08X?}");
             match o {
                 Open::Talk(r) => match self.ai_index.get(&r).copied() {
-                    Some(i) => self.start_talk(i),
+                    Some(i) => _ = self.start_talk(i),
                     // A talking activator: its box comes up by itself once it runs.
                     None => {
                         if let Err(e) = self.game.talk_start(r) {
@@ -8393,7 +8398,7 @@ impl World {
         let Some(r) = self.game.woke_to_talk() else { return };
         crate::info!("Dialogue: {r:08X} is up from its bed: the talk starts");
         if let Some(i) = self.ai_index.get(&r).copied() {
-            self.start_talk(i);
+            let _ = self.start_talk(i);
         }
     }
 
@@ -8703,7 +8708,8 @@ impl World {
                 }
             }
         }
-        self.free_wheel_art();
+        // Its pictures stay for as long as it is up: freed here they were read anew every frame,
+        // 97 ms of it (8.7 FPS with the wheel open, Vita 2026-12-26).
         self.wheel = Some(w);
         0
     }
@@ -9664,6 +9670,10 @@ impl World {
         for &(t, who) in now.difference(&self.inside_triggers) {
             let ok = self.game.trigger_event_by(t, 0, who, false);
             crate::info!("Trigger {t:08X}: {who:08X} walked in (answered: {ok})");
+            #[cfg(feature = "devscript")]
+            if who == player.0 {
+                DEV_WALKED.with_borrow_mut(|w| w.push(t));
+            }
         }
         // Like NVForever, dispatch Enter, then OnTrigger (including entering actors),
         // then Leave. Only the first OnTrigger for each volume advances its script clock.
@@ -10984,15 +10994,16 @@ impl World {
         }
     }
 
-    /// Opens the conversation of actor `i` and turns the NPC to the player.
-    fn start_talk(&mut self, i: usize) {
-        let Some(actors) = &self.actors else { return };
+    /// Opens the conversation of actor `i` and turns the NPC to the player. What came of it, or
+    /// why nothing did (logged here; the test routes ask).
+    fn start_talk(&mut self, i: usize) -> Result<&'static str, String> {
+        let Some(actors) = &self.actors else { return Err("no people here".into()) };
         let npc = actors.borrow().placed[i].form_id;
         if self.game.running() && self.sneaking {
             if let Some(line) = self.game.caught_before(npc) {
                 crate::info!("Pickpocket: {line}");
-                self.notices.push_back((line, NOTICE_TIME, 0, Face::Neutral));
-                return;
+                self.notices.push_back((line.clone(), NOTICE_TIME, 0, Face::Neutral));
+                return Err(line);
             }
         }
         if self.game.running() && self.sneaking && self.game.can_pickpocket(npc) {
@@ -11002,7 +11013,7 @@ impl World {
             let mut s = crate::gameloot::LootSession::new(npc, &name);
             s.steal = true;
             self.looting = Some(s);
-            return;
+            return Err("sneaking: the pockets opened instead".into());
         }
         if self.game.running() && self.game.has_wheel(npc) {
             // A teammate: its wheel opens instead [NVForever companion-wheel.md §3;
@@ -11018,8 +11029,9 @@ impl World {
                 crate::info!("Companion wheel: {name} ({})", buttons.iter().map(|b| format!("{}{}", b.label, if b.enabled { "" } else { " (off)" })).collect::<Vec<_>>().join(", "));
                 self.sound.player("menu_ok", 1, 0.6);
                 self.wheel = Some(WheelSession { buttons, sel: None, exit: false, refresh: 0.25, msg: String::new() });
+                return Ok("the companion wheel");
             }
-            return;
+            return Err("the companion wheel would not open".into());
         }
         if self.game.running() {
             let name = actors.borrow().placed[i].name.clone();
@@ -11037,20 +11049,20 @@ impl World {
                     } else {
                         crate::info!("{name} said a greeting (no conversation)");
                     }
-                    return;
+                    return Ok(if open { "talks" } else { "said a greeting" });
                 }
                 Err(e) => {
                     crate::info!("Dialogue: NVForever would not start one with {name} ({e})");
                     // NVForever's own conversation is what counts while it runs (its box
                     // comes up by itself when one is running).
-                    return;
+                    return Err(e);
                 }
             }
         }
         let path = nvv_game::dialogue::file(Path::new(config::cooked_dir()), npc);
         let Some(conv) = nvv_cooked::files::read_to_string(&path).ok().and_then(|t| nvv_game::dialogue::Conversation::parse(&t)) else {
             crate::warn!("Dialogue: could not read {}", path.display());
-            return;
+            return Err("no cooked dialogue".into());
         };
         let mut a = actors.borrow_mut();
         if !self.npc_seats.contains_key(&i) {
@@ -11059,6 +11071,7 @@ impl World {
         crate::info!("Talking to {} ({} topics cooked)", conv.name, conv.nodes.len());
         drop(a);
         self.talk = Some(nvv_game::dialogue::Talk::new(conv, i));
+        Ok("talks")
     }
 
     /// The ragdolls: those of the actors killed this frame start, pushed along the shot
@@ -11892,6 +11905,8 @@ impl World {
         use fnv_game::lockpick::{Event, Phase};
         let Some((k, mut lp)) = self.picking.take() else {
             self.last_touch = self.touch_held;
+            self.pick_strain = false;
+            self.sound.strain(false);
             return pressed;
         };
         self.pick_clock += dt;
@@ -11911,7 +11926,7 @@ impl World {
             self.pick_moved += (lp.pin - before).abs();
             if self.pick_moved > 8.0 {
                 self.pick_moved = 0.0;
-                self.sound.player("lockpick_move", 4, 0.5);
+                self.sound.player_as("lockpick_move", 4, 0x0004_5B3C, 0.5);
             }
         }
         let mut forced = false;
@@ -11924,7 +11939,7 @@ impl World {
                     if let Some(g) = self.game.game_mut() {
                         fnv_game::lockpick::broke(g, fnv_sim::FormId(id));
                     }
-                    self.sound.player("lockpick_break", 3, 0.8);
+                    self.sound.player_as("lockpick_break", 3, 0x0004_4393, 1.0);
                     self.toast = Some(("The lock is broken".into(), 2.0));
                     crate::info!("Lockpick: {:08X} broken by forcing it", id);
                     return 0;
@@ -11935,18 +11950,20 @@ impl World {
         for event in lp.step(dt, turning) {
             match event {
                 Event::PinBroke { left } => self.lock_pin_lost(left),
-                Event::Turning => self.sound.player("lockpick_turn", 4, 0.7),
+                Event::Turning => self.sound.player_as("lockpick_turn", 4, 0x0003_F5C6, 0.5),
                 Event::Stopped { .. } => {
-                    self.sound.player("lockpick_stop", 4, 0.7);
-                    self.sound.player("lockpick_tension", 1, 0.5);
+                    self.sound.player_as("lockpick_stop", 4, 0x0003_F5C7, 1.0);
+                    self.pick_strain = true;
                 }
-                Event::Opened => self.sound.player("lockpick_unlock", 1, 0.9),
+                Event::Opened => self.sound.player_as("lockpick_unlock", 1, 0x0004_589F, 1.0),
                 Event::NewPin => {
                     self.pick_anim.1 = nvv_game::lockview::PinClip::In;
                     self.pick_anim.2 = self.pick_clock;
                 }
             }
         }
+        self.pick_strain &= turning && lp.phase == Phase::Picking;
+        self.sound.strain(self.pick_strain);
         match lp.phase {
             Phase::Open => self.finish_lockpick(k, lp.level, !forced),
             Phase::OutOfPins => {
@@ -11967,7 +11984,8 @@ impl World {
         } else {
             self.items.pins = left.max(0) as u32;
         }
-        self.sound.player("lockpick_break", 3, 0.8);
+        self.pick_strain = false;
+        self.sound.player_as("lockpick_break", 3, 0x0004_4393, 1.0);
         crate::info!("Lockpick: a pin broke ({left} left)");
     }
 
@@ -12964,6 +12982,17 @@ impl World {
             && self.travel_loading.is_none() && !self.inside.as_ref().is_some_and(|i| !i.3)
     }
 
+    /// Whether something is on that is watched without a button: a talk, the credits, the ending's
+    /// slides, a load or the intro.
+    pub fn watched(&self) -> bool {
+        self.talk.is_some() || self.credits.is_some() || self.menu_credits.is_some() || self.in_slides() || (self.menu.is_none() && !self.playing())
+    }
+
+    /// The room is a slide show's.
+    fn in_slides(&self) -> bool {
+        self.inside.as_ref().is_some_and(|(cell, ..)| self.interiors.as_ref().and_then(|d| d.interior(*cell)).is_some_and(|i| slide_room(&i.name)))
+    }
+
     /// Off the opening's bed and camera, or any seat.
     #[cfg(feature = "devscript")]
     fn dev_stand(&mut self) {
@@ -12982,7 +13011,17 @@ impl World {
         };
         // South of it, facing north.
         self.dev_stand();
-        self.enter(place, at + Vec3::new(0.0, -far, 60.0), 0.0);
+        DEV_WALKED.with_borrow_mut(Vec::clear);
+        // In a room less high up: under a low ceiling they came to stand on top of it.
+        let up = if matches!(place, Place::Interior(_)) { 24.0 } else { 60.0 };
+        self.enter(place, at + Vec3::new(0.0, -far, up), 0.0);
+    }
+
+    /// Whether trigger `r` has had the player in it since the script's last way.
+    #[cfg(feature = "devscript")]
+    pub fn dev_inside(&self, r: u32) -> bool {
+        // Been in it since the script put them there: some triggers are gone once walked into.
+        DEV_WALKED.with_borrow(|w| w.contains(&r))
     }
 
     /// The test script's `radio off`: the Pip-Boy radio tuned to nothing, as the player's own
@@ -13369,9 +13408,11 @@ impl World {
         let drawn = drawn.or_else(|| self.activators.iter().find(|t| t.0 == r).map(|t| (t.1, Vec3::from(t.2))));
         drawn.or_else(|| {
             let g = self.game.game_mut()?;
-            let s = g.world.get(fnv_sim::FormId(r)).ok()?;
-            let room = s.cell.map(|c| c.0).filter(|&c| self.interiors.as_ref().is_some_and(|d| d.interior(c).is_some()));
-            Some((room.map_or(Place::Exterior(world), Place::Interior), Vec3::from(s.pos)))
+            let (cell, at) = g.world.get(fnv_sim::FormId(r)).map(|s| (s.cell, s.pos)).ok()?;
+            let room = cell.map(|c| c.0).filter(|&c| self.interiors.as_ref().is_some_and(|d| d.interior(c).is_some()));
+            // The open world its cell is of, not the one the player was last out in.
+            let world = cell.and_then(|c| g.world.placed.world_of(c)).map_or(world, |w| w.0);
+            Some((room.map_or(Place::Exterior(world), Place::Interior), Vec3::from(at)))
         })
     }
 
@@ -13516,9 +13557,104 @@ impl World {
         self.relaunch(slot.as_deref());
     }
 
+    /// The open box answered as the player's button does (its scripts see the answer first).
+    #[cfg(feature = "devscript")]
+    pub fn dev_answer(&mut self, button: usize) -> bool {
+        let Some((m, sel)) = self.nv_menu.as_mut() else { return false };
+        let Some(k) = m.buttons.iter().position(|b| b.0 == button) else { return false };
+        *sel = k;
+        true
+    }
+
+    /// A box of the game's stands on the screen.
+    #[cfg(feature = "devscript")]
+    pub fn dev_box(&self) -> bool {
+        self.nv_menu.is_some()
+    }
+
     #[cfg(feature = "devscript")]
     pub fn dev_menu(&self) -> Option<u16> {
         self.game.menu_code()
+    }
+
+    /// In a slide show's room (the endings', the add-ons' openings).
+    #[cfg(feature = "devscript")]
+    pub fn dev_slides(&self) -> bool {
+        self.in_slides()
+    }
+
+    /// For the quest routes (`crate::devroute`): the game itself.
+    #[cfg(feature = "devscript")]
+    pub fn dev_game<R>(&mut self, f: impl FnOnce(&mut fnv_game::Game<'static>) -> R) -> Option<R> {
+        self.game.game_mut().map(f)
+    }
+
+    /// How many answers the conversation offers now; Some(0) while a line is said, None outside one.
+    #[cfg(feature = "devscript")]
+    pub fn dev_list(&mut self) -> Option<usize> {
+        use crate::gametalk::TalkView;
+        Some(match self.game.talk_view()? {
+            TalkView::Choices(c) => c.len(),
+            _ => 0,
+        })
+    }
+
+    #[cfg(feature = "devscript")]
+    pub fn dev_pick(&mut self, k: usize) {
+        if let Some(l) = self.live.as_mut() {
+            l.sel = k;
+        }
+    }
+
+    /// The companion wheel up: Talk picked on it (left open it held the world, device run
+    /// r12q3), else closed. Whether it was up.
+    #[cfg(feature = "devscript")]
+    pub fn dev_wheel(&mut self) -> bool {
+        if self.wheel.is_none() {
+            return false;
+        }
+        match self.game.wheel_talk() {
+            crate::gamewheel::WheelResult::Closed(l) => crate::info!("Companion wheel: {l}"),
+            crate::gamewheel::WheelResult::Stays(l) | crate::gamewheel::WheelResult::Refused(l) => {
+                crate::info!("Companion wheel: closed, no talk ({l})");
+                self.game.close_wheel();
+            }
+        }
+        true
+    }
+
+    /// Whether `r` is saying a line that a talk would cut, or getting up from its bed to talk to
+    /// the player (`GameLayer::woke_to_talk` opens that one).
+    #[cfg(feature = "devscript")]
+    pub fn dev_busy(&mut self, r: u32) -> bool {
+        self.game.busy_talker(r) || self.game.game_mut().is_some_and(|g| g.wake_talk.is_some_and(|(who, _)| who.0 == r))
+    }
+
+    /// Whom the conversation running is with.
+    #[cfg(feature = "devscript")]
+    pub fn dev_talker(&self) -> Option<u32> {
+        self.game.talk_actor().map(|t| t.0)
+    }
+
+    /// The player speaks to `r` as CROSS on it does; one who is not about, by the game alone.
+    #[cfg(feature = "devscript")]
+    pub fn dev_route_talk(&mut self, r: u32) -> Result<&'static str, String> {
+        match self.ai_index.get(&r).copied() {
+            Some(i) => {
+                // Before it, on its own ground, however it has walked since `near`.
+                if let Some((place, at)) = self.dev_place_of(r) {
+                    if place == self.here() {
+                        self.body.pos = at + Vec3::new(0.0, -90.0, 4.0);
+                        self.dev_aim((at + Vec3::new(0.0, 0.0, 100.0)).into());
+                    }
+                }
+                self.start_talk(i)
+            }
+            None => match self.game.game_mut().map(|g| g.start_dialogue(fnv_sim::FormId(r), None)) {
+                Some(Ok(_)) => Ok("not about, by the game alone"),
+                e => Err(format!("{e:?}")),
+            },
+        }
     }
 
     /// The test script's `state`: where the player is, and what the quests ask for.
@@ -14556,7 +14692,7 @@ impl World {
             .flatten()
             .map(|o| (o.lamp.at.distance(eye) - o.lamp.radius, o))
             .filter(|(d, o)| *d < FAR && (if running { self.game.ref_shown(o.reference) } else { None }).unwrap_or(!o.disabled))
-            .map(|(d, o)| (d, o.lamp))
+            .filter_map(|(d, o)| Some((d, o.now(&self.renderer.emittance)?)))
             .collect();
         self.renderer.lamps = nvv_render::lamps::nearest(near, FAR);
     }
@@ -14611,7 +14747,7 @@ impl World {
         }
         for i in new {
             let name = self.radio.stations[i].name.clone();
-            let line = self.game.said("sRadioStationDiscovered", "%s radio signal found").replacen("%s", &name, 1);
+            let line = self.game.said("sRadioStationDiscovered", "%s signal found.").replacen("%s", &name, 1);
             crate::info!("Radio: {line}");
             self.ui_sound(nvv_game::uisounds::RADIO_FOUND);
             self.notices.push_back((line, NOTICE_TIME, 0, Face::Radio));
@@ -14957,23 +15093,23 @@ impl World {
     /// ban, swimming, a fall or jump, radiation, a cell marked Can't Wait, and trespassing
     /// [NVForever nvf-play wait.rs `refusal`, in its order; the original has a line for each,
     /// `sNoWaitInAir` to `sNoSleepTakingHealthDamage`, decomp generated/
-    /// global_object_initializers.cpp]. The lines are this port's own words where no plugin
-    /// sets the setting.
+    /// global_object_initializers.cpp]. The lines are the executable's defaults where no
+    /// plugin sets the setting.
     fn wait_banned(&mut self, sleep: bool) -> Option<String> {
         let (swimming, airborne) = (self.body.swimming, !self.body.on_ground);
         let g = self.game.game_mut()?;
         let (key, line) = if g.player.fast_travel.wait_disabled {
-            ("sNoWaitInCell", "You cannot wait here.")
+            ("sNoWaitInCell", "You cannot wait in this location.")
         } else if swimming {
-            ("sNoWaitUnderWater", "You cannot wait while swimming.")
+            ("sNoWaitUnderWater", "You cannot wait while under water.")
         } else if airborne {
-            ("sNoWaitInAir", "You cannot wait while falling.")
+            ("sNoWaitInAir", "You cannot wait in the air.")
         } else if g.radiation().rate > 0.0 {
-            (if sleep { "sNoSleepInRadiation" } else { "sNoWaitInRadiation" }, "You cannot wait while taking radiation damage.")
+            if sleep { ("sNoSleepInRadiation", "You cannot sleep while being irradiated.") } else { ("sNoWaitInRadiation", "You cannot wait while being irradiated.") }
         } else if g.cant_wait_here().is_some() {
-            ("sNoWaitInCell", "You cannot wait here.")
+            ("sNoWaitInCell", "You cannot wait in this location.")
         } else if g.trespass_cell().is_some() {
-            (if sleep { "sNoSleepTrespass" } else { "sNoWaitTrespass" }, "You cannot wait while trespassing.")
+            if sleep { ("sNoSleepTrespass", "You cannot sleep while trespassing.") } else { ("sNoWaitTrespass", "You cannot wait while trespassing.") }
         } else {
             return None;
         };
@@ -17539,7 +17675,7 @@ impl World {
     /// reaches who it catches (the game's blast damage through their DT and DR, the player
     /// too), with its fireball and its sound; those it kills are thrown by it.
     fn fly(&mut self, dir: Vec3, dt: f32) {
-        use nvv_game::projectiles::{actor_of, Fireball, View};
+        use nvv_game::projectiles::{actor_of, View};
         use fnv_combat::projectile::{Motion, ProjEvent};
         let mut pt = crate::now_us();
         self.decals_frame();
@@ -17561,14 +17697,10 @@ impl World {
                 }
             }
         }
-        for fb in self.fireballs.iter_mut() {
-            fb.age += dt;
-        }
         if let Some(l) = self.blast_light.as_mut() {
             l.2 -= dt;
         }
         self.blast_light = self.blast_light.filter(|l| l.2 > 0.0);
-        self.fireballs.retain(|fb| fb.age < fb.life);
         self.blast_fx.step(dt);
         let (here, game) = (self.here(), &self.game);
         self.placed_fx.step(dt, here, self.eye, |r| game.ref_state(r));
@@ -17903,8 +18035,8 @@ impl World {
             if self.noises.len() < MAX_NOISES {
                 self.noises.push(fnv_game::awareness::DetectionEvent { owner: fnv_sim::FormId(by), at: at.to_array(), level: loud, kind: fnv_game::awareness::EventType::Explosion });
             }
-            // Its flash (the scene's one point light, a moment, twice the blast's reach)
-            // and the view's shake by how near it went off [design].
+            // The light it sets (the scene's one point light, a moment) and the view's shake by how
+            // near it went off [design].
             // The radiation it leaves [NVForever nvf-play combat.rs; docs/spec-notes/radiation.md §2.1].
             if let Some(z) = self.game.game_mut().and_then(|g| g.add_explosion_radiation_zone(fnv_sim::FormId(explosion), at.to_array())) {
                 crate::info!("Explosion {explosion:08X} leaves radiation: {z:?}");
@@ -17914,28 +18046,19 @@ impl World {
                 self.mark_casts.push((nvv_game::marks::By::Explosion(explosion), at + Vec3::Z * 30.0, -Vec3::Z));
             }
             self.loose_blasts.push((at, reach, cd.forms.explosions.get(&fnv_sim::FormId(explosion)).map_or(0.0, |x| x.force)));
-            self.blast_light = Some((at + Vec3::Z * 40.0, (reach * 2.0).clamp(400.0, 3000.0), BLAST_FLASH));
+            if let Some([radius, r, g, b]) = self.blast_fx.light(explosion, reach) {
+                self.blast_light = Some((at + Vec3::Z * 40.0, radius, BLAST_FLASH, Vec3::new(r, g, b)));
+            }
             let near = (1.0 - self.eye.distance(at) / (reach * 4.0)).clamp(0.0, 1.0);
             self.blast_shake.0 = self.blast_shake.0.max(0.035 * near * (reach / 400.0).clamp(0.5, 2.0));
-            // Its fireball: the explosion's own, else (a placed charge, a script's, an
-            // explosion cooked without one) the dynamite's and frag grenade's fire, the most
-            // common one among the cooked weapons' explosions, at a middling size: before,
-            // these went off with no fire at all (2026-12-01).
-            let (tex_name, radius, grid) = match def.as_ref() {
-                Some(b) if b.texture.is_some() => (b.texture.clone(), b.radius, b.grid),
-                _ => (Some(FALLBACK_FIREBALL.to_string()), 400.0, (2, 2)),
-            };
             probe("ends.sound", &mut pt);
-            let particles = self.blast_fx.play(explosion, at);
-            fired |= particles;
-            if let Some(tex) = (!particles && self.fireballs.len() < 12).then(|| tex_name.as_ref()).flatten()
-                .and_then(|t| Self::effect_texture(&mut self.impact_tex, &mut self.renderer, t)) {
-                let size = (radius * 0.7).clamp(160.0, 900.0);
-                // 2.8 s in all: the flash, the fireball (its first second) and the smoke after.
-                self.fireballs.push(Fireball { at: at + Vec3::Z * size * 0.25, age: 0.0, life: EXPLOSION_LIFE, size, texture: tex, grid });
-            }
+            // Its fire. Without a cooked effect, or with one that shows nothing in the original (a
+            // shove, a pulse), a flat picture as large as a dynamite's was drawn over the view,
+            // cut off at its edges (the user, 2026-12-26).
+            let shown = self.blast_fx.play(explosion, at, reach);
+            fired |= shown.is_some();
             let (peak, dropped) = self.blast_fx.totals();
-            crate::info!("Explosion FX {explosion:08X}: {}; particle peak {peak}, budget drops {dropped}", if particles { "NIF" } else { "fallback" });
+            crate::info!("Explosion FX {explosion:08X}: {}; particle peak {peak}, budget drops {dropped}", shown.unwrap_or("none"));
             crate::info!("Explosion at ({:.0}, {:.0}, {:.0}): {} caught", at.x, at.y, at.z, hits.len());
             if explosion != 0 {
                 if let Some(l) = self.game.explosion_radiation(explosion, at.to_array()) {
@@ -18002,20 +18125,6 @@ impl World {
             self.mark(nvv_game::marks::By::Weapon(weapon), at, -normal);
         }
         probe("fly.ends", &mut pt);
-    }
-
-    /// An effect's texture (an explosion's fireball), read on first use.
-    fn effect_texture(cache: &mut HashMap<String, Option<usize>>, renderer: &mut nvv_render::Renderer, tex: &str) -> Option<usize> {
-        if let Some(t) = cache.get(tex) {
-            return *t;
-        }
-        let bytes = nvv_cooked::read_texture(Path::new(config::cooked_dir()), tex);
-        let t = bytes.and_then(|b| {
-            let gl = &renderer.gl;
-            renderer.textures.load_dds(gl, tex, &b, 0)
-        });
-        cache.insert(tex.to_string(), t);
-        t
     }
 
     /// A uniform roll in [0, 1) from New Vitas's own small generator.
@@ -18472,7 +18581,7 @@ impl World {
                         // sSneakAttackCriticalStrike, and the name, the glad Vault Boy).
                         if h.critical && pellet == 0 {
                             let name = &a.placed[ph.actor].name;
-                            let words = if h.sneak { self.game.said("sSneakAttackCriticalStrike", "Sneak attack critical on") } else { self.game.said("sCriticalStrike", "Critical hit on") };
+                            let words = if h.sneak { self.game.said("sSneakAttackCriticalStrike", "Sneak Attack Critical on") } else { self.game.said("sCriticalStrike", "Critical Strike on") };
                             let line = format!("{words} {name}");
                             if !self.notices.iter().any(|n| n.0 == line) && self.notices.len() < 4 {
                                 self.notices.push_back((line, NOTICE_TIME, 0, Face::Glad));
@@ -19151,42 +19260,6 @@ impl World {
         }
         // Rain (outdoors, in a Rainy weather of the game's).
         self.weather_fx.draw(ui, &self.last_viewproj, self.eye, dt);
-        // The explosions, in three layers from the fireball's flipbook, facing the view: a
-        // white-hot flash (0.45 s), the fireball swelling (its first second, adding its
-        // light), then dark smoke rising and spreading as it thins (to 2.8 s). One sprite
-        // alone looked thin beside the original's (2026-12-01).
-        for fb in &self.fireballs {
-            let t = fb.age;
-            let scale = self.proj.y_axis.y * 272.0;
-            let place = |at: Vec3| {
-                let c = self.last_viewproj * at.extend(1.0);
-                (c.w > 1.0).then(|| ((c.x / c.w * 0.5 + 0.5) * 960.0, (1.0 - (c.y / c.w * 0.5 + 0.5)) * 544.0, c.w))
-            };
-            // Smoke first (under the fire): from 0.25 s, rising 140 units a second.
-            if t > 0.25 {
-                let k = ((t - 0.25) / (EXPLOSION_LIFE - 0.25)).clamp(0.0, 1.0);
-                if let Some((sx, sy, w)) = place(fb.at + Vec3::Z * (140.0 * (t - 0.25))) {
-                    let px = (fb.size * (0.9 + 0.9 * k) * scale / w).clamp(40.0, 1300.0);
-                    let a = (0.55 * (1.0 - k) * (k * 6.0).min(1.0)).clamp(0.0, 0.55);
-                    ui.image(fb.texture, sx - px * 0.5, sy - px * 0.5, px, px, fb.frame(0.99), [0.16, 0.15, 0.14, a]);
-                }
-            }
-            if let Some((sx, sy, w)) = place(fb.at) {
-                // The fireball: its flipbook over its first second.
-                if t < 1.0 {
-                    let k = t;
-                    let px = (fb.size * (0.55 + 0.75 * k) * scale / w).clamp(36.0, 1100.0);
-                    let a = ((1.0 - k) * 1.6).clamp(0.0, 1.0);
-                    ui.glow(fb.texture, sx - px * 0.5, sy - px * 0.5, px, px, fb.frame(k), [1.0, 0.78, 0.5, a]);
-                }
-                // The flash at its heart.
-                if t < 0.45 {
-                    let k = t / 0.45;
-                    let px = (fb.size * (0.35 + 0.35 * k) * scale / w).clamp(30.0, 700.0);
-                    ui.glow(fb.texture, sx - px * 0.5, sy - px * 0.5, px, px, fb.frame(0.0), [1.0, 0.97, 0.85, (1.0 - k).clamp(0.0, 1.0)]);
-                }
-            }
-        }
         if let Some(b) = &self.blood {
             b.draw(ui);
         }
@@ -22226,6 +22299,9 @@ impl World {
                 }
                 continue;
             }
+            if !self.arms_at_hand(r, distance) {
+                continue;
+            }
             self.combat.track_player_fight(r);
             self.npc_takes_up_fight(r, i, &name, distance);
         }
@@ -22422,6 +22498,30 @@ impl World {
         }
     }
 
+    /// Whether what `r` would fight with is in memory: else a worker reads it, and `r` takes the
+    /// fight up at a later detection round (they come every quarter of a second), at most
+    /// `LONGEST` after the first. Caesar's tent, all of it an enemy half a second after the door,
+    /// held a frame for 573 ms over two clips (the Vita, 2026-12-26).
+    fn arms_at_hand(&mut self, r: u32, distance: f32) -> bool {
+        const LONGEST: u64 = 1_500_000;
+        if self.combat.arms.hostile.contains_key(&r) || self.combat.committed_weapon(r).is_some() {
+            return true;
+        }
+        let (held, explosive) = self.game.npc_gear(r, (550.0..=1500.0).contains(&distance));
+        let mut there = true;
+        for w in [held, explosive].into_iter().flatten() {
+            if !self.combat.arms.guns.contains_key(&w) && !self.weapon_file_ahead(w) {
+                there = false;
+            }
+        }
+        let now = crate::now_us();
+        if there || now.saturating_sub(*self.arms_awaited.entry(r).or_insert(now)) > LONGEST {
+            self.arms_awaited.remove(&r);
+            return true;
+        }
+        false
+    }
+
     /// NPC `r` (actor `i`, `distance` from the player) fights the player: the weapon it
     /// takes up (a throw within its range, else the one it holds), or its natural attack.
     fn npc_takes_up_fight(&mut self, r: u32, i: usize, name: &str, distance: f32) {
@@ -22578,12 +22678,12 @@ impl World {
     fn fast_travel(&mut self, i: usize) {
         self.trip = true;
         if self.pipboy.shown_as(i) != nvv_game::pipboy::Shown::Travel {
-            self.toast = Some((self.game.said("sNoFastTravelUndiscovered", "You haven't discovered this location."), 3.0));
+            self.toast = Some((self.game.said("sNoFastTravelUndiscovered", "You have not discovered this location yet."), 3.0));
             crate::info!("Fast travel refused: not found yet");
             return;
         }
         if !self.body.on_ground && !self.body.swimming {
-            self.toast = Some((self.game.said("sNoFastTravelInAir", "You cannot fast travel while jumping or falling."), 3.0));
+            self.toast = Some((self.game.said("sNoFastTravelInAir", "You can't fast travel while jumping or falling."), 3.0));
             crate::info!("Fast travel refused: in air");
             return;
         }
@@ -23136,7 +23236,6 @@ impl World {
         self.body_legs = nvv_render::thirdperson::Legs::Idle;
         self.blast_fx.clear();
         self.placed_fx.clear();
-        self.fireballs.clear();
         self.still_room = false;
         let t = std::time::Instant::now();
         if let Some((_, mut w, ..)) = self.inside.take() {
@@ -23150,9 +23249,12 @@ impl World {
                 self.shown_after = None;
                 let dir = Path::new(config::cooked_dir());
                 let size = nvv_cooked::worldpak::size(dir, &dir.join("interiors").join(nvv_cooked::interiors::file_name(cell))).unwrap_or(0);
-                if size > BIG_INTERIOR_BYTES {
+                let free = crate::mem::vram_free_now();
+                if size > BIG_INTERIOR_BYTES || crate::mem::room_wants_land(size as usize, free) {
                     // Room on the GPU for a big interior: the exterior streams back on the way out.
+                    crate::info!("Room: the land outside off the GPU ({:.1} MiB of video memory free)", free as f32 / MIB as f32);
                     self.clear_outside();
+                    self.renderer.textures.prune_all_unused(&self.renderer.gl);
                 }
                 if size == 0 {
                     // A room only scripts reach (the endings' and the add-ons' slide rooms,
@@ -24112,11 +24214,11 @@ const PAUSE_ENTRIES: [&str; 5] = ["CONTINUE", "SAVE", "LOAD", "SETTINGS", "QUIT"
 
 /// `l` with the Pip-Boy's light at `eye` when `on`; a blast's flash (`blast`: where, radius,
 /// time left) takes the one point light while it lasts.
-fn pipboy_lit(on: bool, eye: Vec3, blast: Option<(Vec3, f32, f32)>, mut l: nvv_render::Lighting) -> nvv_render::Lighting {
-    if let Some((at, radius, left)) = blast {
+fn pipboy_lit(on: bool, eye: Vec3, blast: Option<(Vec3, f32, f32, Vec3)>, mut l: nvv_render::Lighting) -> nvv_render::Lighting {
+    if let Some((at, radius, left, colour)) = blast {
         let k = (left / BLAST_FLASH).clamp(0.0, 1.0);
         l.point = [at.x, at.y, at.z, radius];
-        l.point_col = Vec3::new(2.4, 1.6, 0.7) * k;
+        l.point_col = colour * k;
         return l;
     }
     if on {

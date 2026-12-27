@@ -177,7 +177,7 @@ impl GameLayer {
     }
 
     /// The line under the name of the locked `r`: its lock's level, or that the player has
-    /// its key ("[Lock Level - Easy]", "[Needs Key]"); of an unlocked container or a body
+    /// its key ("[Lock Level - Easy]", "[Requires Key]"); of an unlocked container or a body
     /// (`holds`) with nothing in it: "[EMPTY]"; of a terminal not hacked yet, how hard it is (HUDMainMenu::SetInfoForRef @fnv 0x00775a00,
     /// fallout/interface/menus/hudmainmenu.cpp).
     pub fn prompt_note(&mut self, r: u32, holds: bool) -> Option<String> {
@@ -227,7 +227,7 @@ impl GameLayer {
 fn lock_level_word(level: u8) -> (&'static str, &'static str) {
     use fnv_game::lockpick::Level;
     if level >= 255 {
-        return ("sLockLevelNameImpossible", "Needs Key");
+        return ("sLockLevelNameImpossible", "Requires Key");
     }
     match Level::of(level) {
         Level::VeryEasy => ("sLockLevelNameVeryEasy", "Very Easy"),
@@ -235,7 +235,7 @@ fn lock_level_word(level: u8) -> (&'static str, &'static str) {
         Level::Average => ("sLockLevelNameAverage", "Average"),
         Level::Hard => ("sLockLevelNameHard", "Hard"),
         Level::VeryHard => ("sLockLevelNameVeryHard", "Very Hard"),
-        Level::RequiresKey => ("sLockLevelNameImpossible", "Needs Key"),
+        Level::RequiresKey => ("sLockLevelNameImpossible", "Requires Key"),
     }
 }
 

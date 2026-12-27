@@ -115,9 +115,12 @@ pub const LOD_RADIUS: i32 = 2;
 pub const LOD_UPLOAD_BUDGET_MS: f32 = 2.0;
 /// The most of the heap that keeps what was read from the card (`nvv_cooked::keep`), and what of
 /// it stays free for the game whatever is kept: a loading place takes up to 25 MiB, a busy one
-/// grows by as much again.
+/// grows by as much again. (The heap's last resort, `crate::spare`, is beside it.)
 pub const KEEP_MOST: usize = 32 * MIB as usize;
-pub const HEAP_RESERVE: usize = 56 * MIB as usize;
+pub const HEAP_RESERVE: usize = 46 * MIB as usize;
+/// The largest piece one read may need, a full page of a room's vertices (2.4 MiB). With none so
+/// large left in the heap, what may go goes (`crate::mem::balance`).
+pub const HEAP_PIECE: usize = 3 * MIB as usize;
 /// The decoded sound effects held even where the heap is short.
 pub const SOUNDS_LEAST: usize = 4 * MIB as usize;
 /// Main-thread time per frame for uploads while a loading screen is up: the rest of the frame
@@ -421,6 +424,7 @@ mod reader_tests {
         ("src/blackbox.rs", 2),
         ("src/config.rs", 7),
         ("src/cpu.rs", 1),
+        ("src/devroute.rs", 1), // A test's route, beside the save.
         ("src/devscript.rs", 2),
         ("src/formats.rs", 2),
         ("src/gameos.rs", 3),

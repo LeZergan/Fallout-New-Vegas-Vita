@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import sys
 
-VERSION = "01.00"
+VERSION = "00.90"
 TARGET = "armv7-sony-vita-newlibeabihf"
 TITLE_ID, TITLE = "NVTS00001", "New Vitas"
 

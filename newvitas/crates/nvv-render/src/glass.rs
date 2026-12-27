@@ -27,9 +27,14 @@ void main() {
 }
 "#;
 
-/// Five reads about each spot; the alpha is how far it is over the threshold.
+/// Five reads about each spot; the alpha is how far it is over the threshold. The picture read
+/// has the last frame's own glow in it, which is taken off first ([`own`], `u_own`): glowing for
+/// its own glow, a bright sky went on to plain white (the user, 2026-12-26). It is worked out
+/// from what is seen alone: with the last glow itself taken off, its errors grew from frame to
+/// frame into stripes all over the dam's sky (device run r6d1).
 const SOFT: &str = r#"
 uniform sampler2D u_tex;
+uniform highp vec4 u_own;
 uniform highp vec2 u_reach;
 uniform mediump float u_over;
 varying highp vec2 v_uv;
@@ -40,15 +45,62 @@ void main() {
     lowp vec3 d = texture2D(u_tex, v_uv + vec2(-u_reach.x, u_reach.y)).rgb;
     lowp vec3 m = texture2D(u_tex, v_uv).rgb;
     mediump vec3 s = (a + b + c + d + m) * 0.2;
-    gl_FragColor = vec4(s, clamp((max(s.r, max(s.g, s.b)) - u_over) * 2.5, 0.0, 1.0));
+    highp float y = max(s.r, max(s.g, s.b));
+    highp float own = min(y, max((sqrt(u_own.x * u_own.x + u_own.y * y) - u_own.x) * u_own.z, y * u_own.w));
+    gl_FragColor = vec4(s * (own / max(y, 0.004)), clamp((own - u_over) * 2.5, 0.0, 1.0));
 }
 "#;
 
-/// Only an alpha, the corner's own.
-const MASK: &str = r#"
+/// What the soft copy holds where the interface lay: what is round that box, drawn in from its
+/// four sides, the nearer the more. Left without its glow there, the box was seen as a duller
+/// one round the health and the crosshair over anything bright (the user, 2026-12-26).
+/// The sides at the screen's own edge have nothing beyond them (`u_sides` 0). Never brighter than
+/// what is seen in the box itself: a dark tower behind a message has no sky's glow over it.
+const FILL: &str = r#"
+uniform sampler2D u_tex;
+uniform highp vec4 u_own;
+uniform highp vec4 u_box;
+uniform mediump vec4 u_sides;
+uniform highp vec2 u_reach;
+uniform mediump float u_over;
 varying highp vec2 v_uv;
+mediump vec4 soft(highp vec2 p) {
+    mediump vec3 s = texture2D(u_tex, p).rgb + texture2D(u_tex, p + u_reach).rgb + texture2D(u_tex, p - u_reach).rgb;
+    s = (s + texture2D(u_tex, p + vec2(u_reach.x, -u_reach.y)).rgb + texture2D(u_tex, p + vec2(-u_reach.x, u_reach.y)).rgb) * 0.2;
+    highp float y = max(s.r, max(s.g, s.b));
+    highp float own = min(y, max((sqrt(u_own.x * u_own.x + u_own.y * y) - u_own.x) * u_own.z, y * u_own.w));
+    return vec4(s * (own / max(y, 0.004)), clamp((own - u_over) * 2.5, 0.0, 1.0));
+}
 void main() {
-    gl_FragColor = vec4(0.0, 0.0, 0.0, v_uv.x);
+    highp vec2 low = (v_uv - u_box.xy) * vec2(1.76, 1.0);
+    highp vec2 high = (u_box.zw - v_uv) * vec2(1.76, 1.0);
+    mediump vec4 w = u_sides / (vec4(low.x, low.y, high.x, high.y) + 0.004);
+    mediump vec4 all = soft(vec2(u_box.x, v_uv.y)) * w.x + soft(vec2(v_uv.x, u_box.y)) * w.y;
+    all += soft(vec2(u_box.z, v_uv.y)) * w.z + soft(vec2(v_uv.x, u_box.w)) * w.w;
+    gl_FragColor = min(all / max(w.x + w.y + w.z + w.w, 0.001), soft(v_uv));
+}
+"#;
+
+/// What the lakes mirror where the interface lay: the same, of the soft copy with its glow laid on
+/// it again. Mirroring nothing there, the water had hard-edged boxes of its plain colour as wide
+/// as the lines of a quest's text (device run r12m6, 2026-12-26).
+const MEND: &str = r#"
+uniform sampler2D u_tex;
+uniform highp vec4 u_box;
+uniform mediump vec4 u_sides;
+uniform mediump float u_laid;
+varying highp vec2 v_uv;
+mediump vec3 seen(highp vec2 p) {
+    mediump vec4 s = texture2D(u_tex, p);
+    return s.rgb * (1.0 + s.a * u_laid);
+}
+void main() {
+    highp vec2 low = (v_uv - u_box.xy) * vec2(1.76, 1.0);
+    highp vec2 high = (u_box.zw - v_uv) * vec2(1.76, 1.0);
+    mediump vec4 w = u_sides / (vec4(low.x, low.y, high.x, high.y) + 0.004);
+    mediump vec3 all = seen(vec2(u_box.x, v_uv.y)) * w.x + seen(vec2(v_uv.x, u_box.y)) * w.y;
+    all += seen(vec2(u_box.z, v_uv.y)) * w.z + seen(vec2(v_uv.x, u_box.w)) * w.w;
+    gl_FragColor = vec4(all / max(w.x + w.y + w.z + w.w, 0.001), 1.0);
 }
 "#;
 
@@ -110,6 +162,19 @@ impl Covered {
             }
             y = end;
         }
+    }
+
+    /// Its boxes, those that touch taken as the one round them, so that beyond each side of each
+    /// lies the picture alone.
+    fn apart(&self, out: &mut Vec<[usize; 4]>) {
+        out.clear();
+        self.boxes(|mut b| {
+            while let Some(k) = out.iter().position(|o| o[0] <= b[2] && b[0] <= o[2] && o[1] <= b[3] && b[1] <= o[3]) {
+                let o = out.swap_remove(k);
+                b = [b[0].min(o[0]), b[1].min(o[1]), b[2].max(o[2]), b[3].max(o[3])];
+            }
+            out.push(b);
+        });
     }
 }
 
@@ -190,15 +255,32 @@ impl ScreenFx {
     }
 }
 
+/// How bright a spot was before the glow was laid `laid` strong over it, for the shaders'
+/// `u_own`: a brightness `s` was seen as `y = s + laid * s * clamp((s - over) * 2.5, 0, 1)`.
+/// The lesser of `y` and the greater of that curve's middle part turned about
+/// (`(sqrt(x*x + y*seen) - x) * z`) and its upper part (`w * seen`).
+fn own(laid: f32, over: f32) -> [f32; 4] {
+    if laid < 0.01 {
+        return [-1.0, 0.0, 1.0, 1.0];
+    }
+    [1.0 - 2.5 * laid * over, 10.0 * laid, 0.2 / laid, 1.0 / (1.0 + laid)]
+}
+
 pub struct Glass {
     small: RenderTarget,
     soft: RenderTarget,
-    soften: (glow::Program, [Option<glow::UniformLocation>; 3]),
+    /// How strong the glow was laid over the last frame.
+    laid: f32,
+    soften: (glow::Program, [Option<glow::UniformLocation>; 4]),
     lay: (glow::Program, [Option<glow::UniformLocation>; 2]),
     lay_all: (glow::Program, [Option<glow::UniformLocation>; 5]),
     quad: glow::Buffer,
-    /// The alpha alone, its corners' buffer and their list: the whole copy's, then what the interface covers.
-    mask: (glow::Program, glow::Buffer, Vec<f32>),
+    /// The corners of what the interface covers.
+    corners: glow::Buffer,
+    /// The small copy under it ([`MEND`]), for the water.
+    mend: (glow::Program, [Option<glow::UniformLocation>; 4]),
+    /// The soft copy under the interface ([`FILL`]) and its boxes ([`Covered::apart`]).
+    fill: (glow::Program, [Option<glow::UniformLocation>; 6], Vec<[usize; 4]>),
     /// The last frame showed the world as it is played, so its picture can be copied.
     played: bool,
     /// The soft copy is of the frame before this one.
@@ -221,7 +303,7 @@ impl Glass {
                 }
             }
         };
-        let (soften, lay, lay_all, mask) = (program(SOFT)?, program(LAY)?, program(LAY_ALL)?, program(MASK)?);
+        let (soften, lay, lay_all, mend, fill) = (program(SOFT)?, program(LAY)?, program(LAY_ALL)?, program(MEND)?, program(FILL)?);
         let quad = unsafe {
             let quad = gl.create_buffer()?;
             let mut v: Vec<f32> = Vec::new();
@@ -236,11 +318,14 @@ impl Glass {
         Ok(Glass {
             small: RenderTarget::new(gl, WIDTH, HEIGHT)?,
             soft: RenderTarget::new(gl, WIDTH, HEIGHT)?,
-            soften: (soften, ["u_tex", "u_reach", "u_over"].map(|n| at(soften, n))),
+            laid: 0.0,
+            soften: (soften, ["u_tex", "u_reach", "u_over", "u_own"].map(|n| at(soften, n))),
             lay: (lay, ["u_tex", "u_share"].map(|n| at(lay, n))),
             lay_all: (lay_all, ["u_share", "u_centre", "u_radial", "u_double", "u_tex"].map(|n| at(lay_all, n))),
             quad,
-            mask: (mask, unsafe { gl.create_buffer()? }, Vec::new()),
+            corners: unsafe { gl.create_buffer()? },
+            mend: (mend, ["u_tex", "u_box", "u_sides", "u_laid"].map(|n| at(mend, n))),
+            fill: (fill, ["u_tex", "u_box", "u_sides", "u_reach", "u_over", "u_own"].map(|n| at(fill, n)), Vec::new()),
             played: false,
             ready: false,
             up: 0.0,
@@ -254,37 +339,25 @@ impl Glass {
         self.ready = false;
         r.behind = None;
         let played = std::mem::replace(&mut self.played, false);
+        // What this frame's copy is cleared of.
+        let laid = std::mem::replace(&mut self.laid, 0.0);
         if fx.is_none() || fx.heavy() || !played || crate::without::left_out(8) {
             self.up = if fx.is_none() || !played { 0.0 } else { self.up };
             return;
         }
         self.up = (self.up + 0.1).min(1.0);
         let mirrors = r.mirrors.take();
-        self.mask_corners(covered);
+        covered.apart(&mut self.fill.2);
         let gl = &r.gl;
         unsafe {
             let (screen, view) = RenderTarget::current(gl);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, screen);
             gl.read_buffer(glow::FRONT);
-            self.soften(gl, screen, view, fx);
+            self.soften(gl, screen, view, fx, laid);
             gl.read_buffer(glow::BACK);
-            let corners = (self.mask.2.len() / 5) as i32;
             // No glow of the interface, and no mirror of it.
-            if corners > 6 || mirrors {
-                gl.use_program(Some(self.mask.0));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.mask.1));
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, std::slice::from_raw_parts(self.mask.2.as_ptr() as *const u8, self.mask.2.len() * 4), glow::STREAM_DRAW);
-                gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 20, 0);
-                gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 20, 12);
-                gl.color_mask(false, false, false, true);
-                if corners > 6 {
-                    gl.draw_arrays(glow::TRIANGLES, 6, corners - 6);
-                }
-                if mirrors {
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.small.fbo));
-                    gl.draw_arrays(glow::TRIANGLES, 0, corners);
-                }
-                gl.color_mask(true, true, true, true);
+            if !self.fill.2.is_empty() {
+                self.filled(gl, fx, laid, mirrors);
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
             gl.viewport(view[0], view[1], view[2], view[3]);
@@ -297,22 +370,59 @@ impl Glass {
         r.release_program();
     }
 
-    fn mask_corners(&mut self, covered: &Covered) {
-        let list = &mut self.mask.2;
-        list.clear();
-        let mut quad = |[x0, y0, x1, y1]: [f32; 4], alpha: f32| {
+    /// Draws over the soft copy, left bound by [`Self::soften`], where the interface lay, and with
+    /// `mirrors` over the small one, left bound then.
+    unsafe fn filled(&self, gl: &glow::Context, fx: &ScreenFx, laid: f32, mirrors: bool) {
+        let (program, at, boxes) = &self.fill;
+        let reach = fx.blur_of().1 * 0.7;
+        let mut v: Vec<f32> = Vec::with_capacity(boxes.len() * 30);
+        let place = |b: &[usize; 4]| {
+            let (w, h) = (1.0 / Covered::ACROSS as f32, 1.0 / Covered::DOWN as f32);
+            [b[0] as f32 * w, 1.0 - b[3] as f32 * h, b[2] as f32 * w, 1.0 - b[1] as f32 * h]
+        };
+        for b in boxes {
+            let [x0, y0, x1, y1] = place(b);
             for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)] {
-                list.extend_from_slice(&[x, y, 0.0, alpha, 0.0]);
+                v.extend_from_slice(&[x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, x, y]);
+            }
+        }
+        gl.use_program(Some(*program));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.corners));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4), glow::STREAM_DRAW);
+        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 20, 0);
+        gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 20, 12);
+        gl.uniform_1_i32(at[0].as_ref(), 0);
+        gl.uniform_2_f32(at[3].as_ref(), reach / WIDTH as f32, reach / HEIGHT as f32);
+        gl.uniform_1_f32(at[4].as_ref(), fx.over);
+        let [x, y, z, w] = own(laid, fx.over);
+        gl.uniform_4_f32(at[5].as_ref(), x, y, z, w);
+        let each = |of: &Option<glow::UniformLocation>, beside: &Option<glow::UniformLocation>| {
+            for (k, b) in boxes.iter().enumerate() {
+                let [x0, y0, x1, y1] = place(b);
+                let sides = [b[0] > 0, b[3] < Covered::DOWN, b[2] < Covered::ACROSS, b[1] > 0].map(|s| if s { 1.0 } else { 0.0 });
+                if sides == [0.0; 4] {
+                    continue;
+                }
+                gl.uniform_4_f32(of.as_ref(), x0, y0, x1, y1);
+                gl.uniform_4_f32(beside.as_ref(), sides[0], sides[1], sides[2], sides[3]);
+                gl.draw_arrays(glow::TRIANGLES, k as i32 * 6, 6);
             }
         };
-        quad([-1.0, -1.0, 1.0, 1.0], 1.0);
-        let (w, h) = (2.0 / Covered::ACROSS as f32, 2.0 / Covered::DOWN as f32);
-        covered.boxes(|[x0, y0, x1, y1]| quad([x0 as f32 * w - 1.0, 1.0 - y1 as f32 * h, x1 as f32 * w - 1.0, 1.0 - y0 as f32 * h], 0.0));
+        each(&at[1], &at[2]);
+        if mirrors {
+            let (program, at) = &self.mend;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.small.fbo));
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.soft.texture));
+            gl.use_program(Some(*program));
+            gl.uniform_1_i32(at[0].as_ref(), 0);
+            gl.uniform_1_f32(at[3].as_ref(), laid);
+            each(&at[1], &at[2]);
+        }
     }
 
     /// The small copy of `screen`'s picture and the soft one of that; the soft one's
     /// framebuffer, without depth or blending, is left bound.
-    unsafe fn soften(&self, gl: &glow::Context, screen: Option<glow::Framebuffer>, view: [i32; 4], fx: &ScreenFx) {
+    unsafe fn soften(&self, gl: &glow::Context, screen: Option<glow::Framebuffer>, view: [i32; 4], fx: &ScreenFx, laid: f32) {
         let reach = fx.blur_of().1;
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, screen);
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.small.fbo));
@@ -324,6 +434,9 @@ impl Glass {
         gl.uniform_1_i32(self.soften.1[0].as_ref(), 0);
         gl.uniform_2_f32(self.soften.1[1].as_ref(), reach * 0.7 / WIDTH as f32, reach * 0.7 / HEIGHT as f32);
         gl.uniform_1_f32(self.soften.1[2].as_ref(), fx.over);
+        let [x, y, z, w] = own(laid, fx.over);
+        gl.uniform_4_f32(self.soften.1[3].as_ref(), x, y, z, w);
+        gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(self.small.texture));
         gl.draw_arrays(glow::TRIANGLES, 0, 6);
     }
@@ -354,12 +467,13 @@ impl Glass {
         let gl = &r.gl;
         let share = fx.blur_of().0;
         let glow = if ready { fx.glow * self.up } else { fx.glow };
+        self.laid = if ready { glow } else { 0.0 };
         unsafe {
             if ready {
                 self.flat(gl);
             } else {
                 let (screen, view) = RenderTarget::current(gl);
-                self.soften(gl, screen, view, &fx);
+                self.soften(gl, screen, view, &fx, 0.0);
                 gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
                 gl.viewport(view[0], view[1], view[2], view[3]);
             }
@@ -415,6 +529,54 @@ mod tests {
         assert_eq!(boxes(&row), [[0, 11, 60, 14]]);
         row.clear();
         assert_eq!(row, Covered::default());
+    }
+
+    #[test]
+    fn boxes_that_touch_are_one_and_the_picture_lies_beyond_every_side() {
+        let mut c = Covered::default();
+        // A meter in the corner with its label over its left end, and a crosshair.
+        c.add(30.0, 470.0, 250.0, 490.0);
+        c.add(30.0, 440.0, 60.0, 460.0);
+        c.add(470.0, 262.0, 490.0, 282.0);
+        let mut v = Vec::new();
+        c.apart(&mut v);
+        assert_eq!(v.len(), 2);
+        let on = |x: usize, y: usize| c.rows[y] >> x & 1 == 1;
+        for b in &v {
+            for y in b[1]..b[3] {
+                assert!((b[0] == 0 || !on(b[0] - 1, y)) && (b[2] == Covered::ACROSS || !on(b[2], y)));
+            }
+            for x in b[0]..b[2] {
+                assert!((b[1] == 0 || !on(x, b[1] - 1)) && (b[3] == Covered::DOWN || !on(x, b[3])));
+            }
+        }
+        // Every covered cell is in one of them.
+        assert!((0..Covered::DOWN).all(|y| (0..Covered::ACROSS).all(|x| !on(x, y) || v.iter().any(|b| (b[0]..b[2]).contains(&x) && (b[1]..b[3]).contains(&y)))));
+    }
+
+    #[test]
+    fn a_glow_laid_is_taken_off_again_and_never_feeds_itself() {
+        let off = |o: [f32; 4], y: f32| y.min((((o[0] * o[0] + o[1] * y).sqrt() - o[0]) * o[2]).max(y * o[3]));
+        for laid in [0.0, 0.05, 0.3, 0.6, 1.0] {
+            for over in [0.34, 0.5, 0.76] {
+                let o = own(laid, over);
+                let glow = |s: f32| laid * s * ((s - over) * 2.5).clamp(0.0, 1.0);
+                for k in 0..=100 {
+                    let s = k as f32 / 100.0;
+                    assert!((off(o, s + glow(s)) - s).abs() < 2e-3 || laid < 0.01, "{laid} {over} {s}");
+                }
+                // Frame after frame over the last one's: it settles, whatever sign an error comes with.
+                for sign in [1.0f32, -0.6] {
+                    let (mut g, mut last) = (0.0f32, 1.0f32);
+                    for _ in 0..200 {
+                        let seen = (0.8 + sign * g).clamp(0.0, 1.0);
+                        let now = glow(off(o, seen));
+                        (last, g) = ((now - g).abs(), now);
+                    }
+                    assert!(last < 1e-3, "{laid} {over} {sign}: {last}");
+                }
+            }
+        }
     }
 
     #[test]

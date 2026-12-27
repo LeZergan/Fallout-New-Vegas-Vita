@@ -104,13 +104,33 @@ impl Player {
     }
 
     pub fn play(&mut self, effect: u32, origin: Vec3) -> bool {
+        self.play_as(effect, origin, 1.0)
+    }
+
+    /// [`Self::play`] at `scale` times its size.
+    pub fn play_as(&mut self, effect: u32, origin: Vec3, scale: f32) -> bool {
         let Some(model) = self.defs.explosions.get(&effect) else { return false };
         let Some(model) = *model else { return true };
         let Some(systems) = self.defs.models.get(model).filter(|s| !s.is_empty()) else { return false };
         // Budget pressure drops new emitters and births rather than drawing an unbounded fallback.
         let count = systems.len();
-        self.emit(model, count, origin, Mat3::IDENTITY, 1.0, None, false);
+        self.emit(model, count, origin, Mat3::from_diagonal(Vec3::splat(scale)), scale, None, false);
         true
+    }
+
+    /// Whether explosion `effect` shows nothing in the original.
+    pub fn invisible(&self, effect: u32) -> bool {
+        self.defs.explosions.get(&effect) == Some(&None)
+    }
+
+    /// The light explosion `effect` sets, `reach` its blast's: radius and colour. A cook without
+    /// the lights: the one nearly all have (LIGH Explosion768: 243, 226, 156 at a fade of 2),
+    /// none for one that shows nothing.
+    pub fn light(&self, effect: u32, reach: f32) -> Option<[f32; 4]> {
+        if self.defs.lights.is_empty() {
+            return (!self.invisible(effect)).then(|| [(reach * 2.0).clamp(200.0, 768.0), 1.906, 1.773, 1.224]);
+        }
+        self.defs.lights.get(&effect).copied()
     }
 
     /// Plays `model` once at `origin`, its Z axis along `axis` and turned about it at random
@@ -352,6 +372,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_blast_lights_as_its_record_says_and_one_that_shows_nothing_not_at_all() {
+        let old = Player::new(Catalog { explosions: [(1, Some(0)), (2, None)].into(), ..Default::default() });
+        assert!(old.light(2, 500.0).is_none() && old.invisible(2) && !old.invisible(1));
+        assert_eq!(old.light(1, 212.0).unwrap()[0], 424.0);
+        assert_eq!(old.light(3, 1000.0).unwrap()[0], 768.0);
+        let new = Player::new(Catalog { lights: [(1, [420.0, 0.7, 0.4, 0.0])].into(), ..Default::default() });
+        assert_eq!(new.light(1, 9.0), Some([420.0, 0.7, 0.4, 0.0]));
+        assert!(new.light(3, 1000.0).is_none());
+    }
+
+    #[test]
     fn burst_waits_for_the_authored_frame_and_keeps_a_fixed_budget() {
         let frames = vec![
             Frame { rate: 0.0, offset: [1.0, 0.0, 0.0], axis: [Vec3::X.to_array(), Vec3::Y.to_array(), Vec3::Z.to_array()], speed: 5.0, radius: 8.0, life: 0.3, declination: 0.0, planar_angle: 0.0 },
@@ -360,7 +391,7 @@ mod tests {
         let d = Emitter { texture: "smoke.dds".into(), blend: [6,7], max: 96, shape: 0, volume: [0.0; 3], points: Vec::new(),
             variation: [0.0;5], spin: [0.0;4], spin_random_sign: false, gravity: [0.0;3], drag: 0.0, grow_fade: [0.0,0.0,1.0],
             color: vec![[1.0;4], [1.0,1.0,1.0,0.0]], uv: vec![[0.0,0.0,0.5,1.0],[0.5,0.0,1.0,1.0]], frames, lit: false, upright: false, mesh: None };
-        let mut fx = Player::new(Catalog { explosions: [(1, Some(0)), (2, None)].into(), models: vec![vec![d; 20]] });
+        let mut fx = Player::new(Catalog { explosions: [(1, Some(0)), (2, None)].into(), models: vec![vec![d; 20]], ..Default::default() });
         assert!(fx.play(2, Vec3::ZERO));
         assert!(!fx.play(3, Vec3::ZERO));
         assert!(fx.play(1, Vec3::ZERO));
@@ -382,7 +413,7 @@ mod tests {
         let d = Emitter { texture: "dust.dds".into(), blend: [6,7], max: 8, shape: 0, volume: [0.0; 3], points: Vec::new(),
             variation: [0.0;5], spin: [0.0;4], spin_random_sign: false, gravity: [0.0;3], drag: 0.0, grow_fade: [0.0,0.0,1.0],
             color: vec![[1.0;4]], uv: Vec::new(), frames, lit: true, upright: false, mesh: None };
-        let mut fx = Player::new(Catalog { explosions: Default::default(), models: vec![vec![d; 4], Vec::new()] });
+        let mut fx = Player::new(Catalog { explosions: Default::default(), models: vec![vec![d; 4], Vec::new()], ..Default::default() });
         assert!(!fx.strike(1, Vec3::ZERO, Vec3::X) && !fx.strike(9, Vec3::ZERO, Vec3::X));
         assert!(fx.strike(0, Vec3::ZERO, Vec3::NEG_X));
         for _ in 0..10 { fx.step(STEP); }
@@ -397,7 +428,7 @@ mod tests {
         let d = Emitter { texture: "dust.dds".into(), blend: [6,7], max: 96, shape: 0, volume: [0.0; 3], points: Vec::new(),
             variation: [0.0;5], spin: [0.0;4], spin_random_sign: false, gravity: [0.0;3], drag: 0.0, grow_fade: [0.0,0.0,1.0],
             color: vec![[1.0;4]], uv: Vec::new(), frames: vec![frame; 6], lit: true, upright: false, mesh: None };
-        let mut fx = Player::new(Catalog { explosions: [(1, Some(0))].into(), models: vec![vec![d]] });
+        let mut fx = Player::new(Catalog { explosions: [(1, Some(0))].into(), models: vec![vec![d]], ..Default::default() });
         let whole = (300.0 * STEP * 6.0).round() as usize;
         assert!(fx.strike(0, Vec3::ZERO, Vec3::Z) && fx.only_hits());
         for _ in 0..8 { fx.step(STEP); }
@@ -422,7 +453,7 @@ mod tests {
         let d = Emitter { texture: "fire.dds".into(), blend: [6,0], max: 96, shape: 0, volume: [0.0; 3], points: Vec::new(),
             variation: [0.0;5], spin: [0.0;4], spin_random_sign: false, gravity: [0.0;3], drag: 0.0, grow_fade: [0.0,0.0,1.0],
             color: vec![[1.0;4]], uv: Vec::new(), frames, lit: false, upright: false, mesh: None };
-        let mut fx = Player::new(Catalog { explosions: Default::default(), models: vec![vec![d]] });
+        let mut fx = Player::new(Catalog { explosions: Default::default(), models: vec![vec![d]], ..Default::default() });
         let turn = Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2);
         for _ in 0..2 { fx.start(7, 0, Vec3::new(100.0, 0.0, 0.0), turn, 2.0); }
         for _ in 0..300 { fx.step(STEP); }
@@ -479,11 +510,11 @@ mod tests {
         // A jet that turns about its own axis stands off a wall, its face to the eye.
         let mut jet = d.clone();
         jet.mesh = Some(Shape { corners: Vec::new(), poses: vec![pose(0.0)], faces: Some([0.0; 3]), up: Some([0.0, 0.0, 1.0]) });
-        let mut p = Player::new(Catalog { explosions: Default::default(), models: vec![vec![jet]] });
+        let mut p = Player::new(Catalog { explosions: Default::default(), models: vec![vec![jet]], ..Default::default() });
         p.strike(0, Vec3::ZERO, Vec3::X);
         let place = p.shown(Vec3::new(40.0, -100.0, 0.0)).next().unwrap().place;
         assert!((place.transform_vector3(Vec3::Y) - Vec3::X).length() < 1e-4 && (place.transform_vector3(Vec3::Z) + Vec3::Y).length() < 1e-4, "{place:?}");
-        let mut p = Player::new(Catalog { explosions: Default::default(), models: vec![vec![d]] });
+        let mut p = Player::new(Catalog { explosions: Default::default(), models: vec![vec![d]], ..Default::default() });
         assert!(p.strike(0, Vec3::new(5.0, 0.0, 0.0), Vec3::X));
         for _ in 0..15 { p.step(STEP); }
         let s: Vec<_> = p.shown(Vec3::Y * 100.0).collect();

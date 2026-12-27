@@ -594,7 +594,7 @@ fn main() {
                 let gl = &r.gl;
                 let id = r.textures.load_dds(gl, &tex, &bytes, 0).expect("card dds");
                 let world = Mat4::from_translation(Vec3::new(-45.0, 30.0, 105.0)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
-                a.borrow_mut().objects.push(nvv_render::actors::SwapObject { place, world, model, texture: Some(r.textures.get(id)), shown: true });
+                a.borrow_mut().objects.push(nvv_render::actors::SwapObject { place, world, model, texture: Some(id), shown: true });
             }
         }
         for (name, clip, look, secs) in shots {

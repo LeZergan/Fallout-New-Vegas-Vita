@@ -926,7 +926,7 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
             E::QuestCompleted { quest } | E::QuestFailed { quest } => {
                 if let Some(name) = quest_name(g, *quest) {
                     let done = matches!(&e.kind, E::QuestCompleted { .. });
-                    let label = if done { said(g, "sQuestCompletedText", "Quest completed") } else { said(g, "sQuestFailed", "Quest failed") };
+                    let label = if done { said(g, "sQuestCompletedText", "Quest completed") } else { said(g, "sQuestFailed", "Quest FAILED") };
                     sync.quest_lines.push(Said::Banner { label, name, sound: uisounds::QUEST_COMPLETE });
                 }
                 None
@@ -1016,7 +1016,7 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
         let title = |c: FormId| g.data.challenge_defs.get(&c).map_or_else(|| g.data.name(c), |d| d.title(g));
         let text = match n {
             Notice::Progress { challenge, progress, threshold } => format!("{} {progress}/{threshold}", title(challenge)),
-            Notice::Completed { challenge } => format!("{}: {}", said(g, "sChallengeComplete", "Challenge completed"), title(challenge)),
+            Notice::Completed { challenge } => format!("{}: {}", said(g, "sChallengeComplete", "Challenge Completed"), title(challenge)),
         };
         crate::info!("Challenge: {text}");
         sync.notices.push((text, 0, Face::Neutral, 0.0));

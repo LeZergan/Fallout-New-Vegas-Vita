@@ -218,7 +218,7 @@ pub fn gear_note(g: &mut fnv_game::Game, wear: &fnv_combat::condition::Wear, wea
     use crate::gamewords::word;
     let mut lines = Vec::new();
     if wear.before >= 0.25 && wear.after < 0.25 {
-        lines.push(if weapon { word(g, "sWeaponLowCond", "Your weapon is in very poor condition.") } else { word(g, "sArmorLowCond", "Your armor is in very poor condition.") });
+        lines.push(if weapon { word(g, "sWeaponLowCond", "Your weapon condition is dangerously low.") } else { word(g, "sArmorLowCond", "Your armor condition is dangerously low.") });
     }
     if weapon && wear.broke {
         lines.push(word(g, "sWeaponBreak", "Your weapon has broken."));
@@ -1255,7 +1255,7 @@ impl GameLayer {
             e.target == p && !e.inactive && e.change.is_some_and(|c| c.code == fnv_game::combat::HEALTH && c.kind == fnv_game::aid::ChangeKind::PerSecond && c.amount < 0.0 && !c.suspended)
         });
         if hurting {
-            return Some(said(g, "sFastTravelNoTravelHealthDamage", "You cannot fast travel while taking health damage."));
+            return Some(said(g, "sFastTravelNoTravelHealthDamage", "You can't fast travel while taking health damage"));
         }
         let cell = g.world.peek(p).and_then(|s| s.cell);
         if !g.tweaks.unsafe_fast_travel {
@@ -1270,7 +1270,7 @@ impl GameLayer {
         }
         let over = g.world.encumbrance(p).is_ok_and(|e| e.over);
         if over && !g.player_has_entry(fnv_game::perks::HAS_FAST_TRAVEL_ALWAYS) {
-            return Some(said(g, "sNoFastTravelOverencumbered", "You are over-encumbered and cannot fast travel."));
+            return Some(said(g, "sNoFastTravelOverencumbered", "You cannot fast travel while overencumbered."));
         }
         None
     }

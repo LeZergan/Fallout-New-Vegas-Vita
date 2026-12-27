@@ -1958,7 +1958,8 @@ fn main() {
     if explosion_fx {
         let forms = fnv_combat::CombatForms::build(&lo, &schema);
         let mut vfs = nvv_cook::Vfs::open(&data, &names);
-        blastfx::cook(&forms, &blastfx::addons(&lo), &nif_schema, &mut vfs, &out_dir).expect("cook explosion particles");
+        let fx = fnv_combat::fx::FxForms::build(&lo, &schema);
+        blastfx::cook(&forms, blastfx::lights(&lo, &fx), &blastfx::addons(&lo), &nif_schema, &mut vfs, &out_dir).expect("cook explosion particles");
         return;
     }
     if impact_fx {

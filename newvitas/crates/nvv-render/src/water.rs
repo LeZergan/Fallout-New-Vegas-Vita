@@ -91,10 +91,8 @@ void main() {
     highp vec2 at = there.xy / max(there.w, 1.0) * 0.5 + 0.5;
     // Past the picture's sides its last column stands in: a fade there showed as bright sky.
     mediump vec2 edge = clamp(vec2(0.62 - abs(at.x - 0.5), min(at.y, 1.0 - at.y)) * 8.0, 0.0, 1.0);
-    // Its alpha: none where the interface lay over the picture.
-    mediump vec4 seen = texture2D(u_behind, at);
-    mediump float held = u_mirror * edge.x * edge.y * step(1.0, there.w) * seen.a;
-    mediump vec3 mirrored = seen.rgb;
+    mediump vec3 mirrored = texture2D(u_behind, at).rgb;
+    mediump float held = u_mirror * edge.x * edge.y * step(1.0, there.w);
     mediump vec3 col = mix(body, u_reflect, r * (1.0 - held));
     mediump float s = max(dot(reflect(-u_sun_dir, n), v), 0.0);
     col += u_sun_col * pow(s, u_params.w) * 0.8;

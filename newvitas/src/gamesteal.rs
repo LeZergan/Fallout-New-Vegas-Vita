@@ -48,7 +48,7 @@ impl GameLayer {
         if (roll * 100.0) as i32 >= chance {
             let turned = g.pickpocket_caught(v);
             crate::info!("Pickpocket: {} caught the player{}", g.data.name(v), if turned { "" } else { " (no crime)" });
-            return Steal::Caught(crate::gamewords::said(g, "sPickpocketFail", "You have been caught pickpocketing."));
+            return Steal::Caught(crate::gamewords::said(g, "sPickpocketFail", "You've been caught pickpocketing."));
         }
         let (from, to) = if take { (v, FormId::PLAYER_REF) } else { (FormId::PLAYER_REF, v) };
         let moved = crate::gamecrime::hand_over(g, from, to, i, count, crate::gamebarter::pick(lot));

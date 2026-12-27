@@ -5,6 +5,8 @@
 
 use crate::{GpuPart, Lighting, Renderer, ATTR_BONES, ATTR_WEIGHTS};
 use glam::{Affine3A, Mat4, Quat, Vec3, Vec4};
+#[path = "darkglow.rs"]
+mod darkglow;
 #[path = "sockets.rs"]
 mod sockets;
 use nvv_cooked::actors::{self as fmt, AnimFile, ModelFile, Placed, Pose, SkeletonFile};
@@ -2011,6 +2013,13 @@ impl ActorSet {
         };
         let mut read: HashMap<String, Option<Vec<u8>>> = wanted.iter().cloned().zip(nvv_cooked::read_textures(dir, &wanted)).collect();
         let tex: Vec<(String, Option<Vec<u8>>)> = f.textures.iter().map(|n| (n.clone(), read.remove(n).flatten())).collect();
+        let driven = looks(dir).models.get(name);
+        darkglow::share_levels(&mut f);
+        darkglow::leave_out(
+            &mut f,
+            |k| driven.is_some_and(|d| d.iter().any(|b| b.0 as usize == k)),
+            |n| tex.iter().find(|(t, _)| t == n).and_then(|(_, b)| b.clone()).or_else(|| nvv_cooked::read_texture(dir, n)),
+        );
         let t3 = t.elapsed().as_micros() as u64;
         MODEL_READ_US[0].fetch_add(t1, Relaxed);
         MODEL_READ_US[1].fetch_add(t2 - t1, Relaxed);

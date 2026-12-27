@@ -78,6 +78,12 @@ impl GameLayer {
             .collect()
     }
 
+    /// The player picks Talk, whatever its number.
+    #[cfg(feature = "devscript")]
+    pub fn wheel_talk(&mut self) -> WheelResult {
+        (0..16).find(|&k| Command::from_id(k) == Some(Command::Talk)).map_or_else(|| WheelResult::Refused("no Talk".into()), |k| self.wheel_pick(k))
+    }
+
     /// The player picks button `k` (the file's id).
     pub fn wheel_pick(&mut self, k: usize) -> WheelResult {
         let GameLayer::Running(g, ..) = self else { return WheelResult::Refused("no game".into()) };

@@ -61,6 +61,15 @@ pub const LANDED_SPEED: f32 = 40.0;
 pub const LANDED_TIME: f32 = 1.0;
 /// The damping added by then, per second [design].
 const LANDED_DAMPING: f32 = 10.0;
+/// Down is low as well as slow: its weight at no more than this share of the height over its
+/// lowest part it died at, or [`LOW`] game units. A body going over from standing starts as slow
+/// as one that lies, and was damped as one: it fell in slow motion (the user, 2026-12-26).
+const LOW_SHARE: f32 = 0.6;
+const LOW: f32 = 25.0;
+/// Down whatever its height after this long (leaning on a wall, sitting on a rail), seconds.
+const LEANING: f32 = 2.5;
+/// What still drops faster than this, metres a second, is not damped: it falls at its own speed.
+const DROPPING: f32 = 0.5;
 /// The fastest a body goes and turns, units and radians a second [NVForever's ragdoll.rs
 /// `LIFTED_SPEED` and `LIFTED_SPIN`, design there].
 pub const FASTEST: f32 = 1200.0;
@@ -68,19 +77,17 @@ pub const FASTEST_SPIN: f32 = 20.0;
 /// The share of the shot's shove the bodies it did not strike get [design].
 pub const SHOVE_REST: f32 = 0.25;
 const STEP: f32 = 1.0 / 60.0;
-/// Limit after a long stall.
-const MAX_STEPS: usize = 3;
 
 // havok/physics/dynamics/world/hkpworld.cpp @fnv 0x00c6ae70 steps by
 // physics delta. Vita scheduling: recover up to three 30 Hz frames per worker
 // dispatch, with one tick of scheduling jitter. Bound long hitches.
-fn step_limit(dt: f32) -> usize {
-    if dt <= STEP * 7.0 { 6 } else { MAX_STEPS }
-}
+
+/// A dispatch's time over this is no lag but a stall of the whole game (a place being loaded):
+/// [`MAX_STEPS`] ticks of it, no more, so that nothing falls while nobody could see it [design].
+const HITCH: f32 = 0.5;
+const MAX_STEPS: usize = 3;
 /// The longest substep a lagging worker takes (two 60 Hz ticks) [design].
 const MAX_H: f32 = 2.0 * STEP;
-/// A dispatch's time up to this is a worker lagging behind the frames, not a hitch [design].
-const LAG_MAX: f32 = 0.25;
 
 /// The steps a dispatch takes for `acc` seconds owed, `dt` of them new: how many and how
 /// long each. bhkWorld::StepSimulation (@fnv 0x00c6ae70, decomp
@@ -89,12 +96,17 @@ const LAG_MAX: f32 = 0.25;
 /// gecko's 25 bodies cost 5 to 15 ms a step on the device) got dispatches of 0.12 to 0.15 s
 /// and stepped 3 ticks of them: the falls ran at a third of their speed and settled late
 /// (reports/local/cx-room-1221/room-end.log). Up to 6 ticks are taken as before; a lag
-/// beyond them is caught up in 6 longer substeps (at most [`MAX_H`]), the same cost; only
-/// a long hitch (over [`LAG_MAX`]) is still cut to [`MAX_STEPS`] ticks.
-fn plan_steps(acc: f32, dt: f32) -> (usize, f32) {
+/// beyond them is caught up in 6 longer substeps (at most [`MAX_H`]), the same cost. Up
+/// to [`HITCH`] only what is beyond those is lost. (It was cut to 3 ticks: in a big fight, with the
+/// worker over 0.25 s behind, bodies fell at a fifth of their speed.)
+///
+/// `cost`: what a step took of late, ms. One that takes over half a tick could not keep up in
+/// ticks: it fell behind until six were owed, and the body moved seven times a second. Steps of
+/// two ticks keep it with the frames.
+fn plan_steps(acc: f32, cost: f32) -> (usize, f32) {
     let owed = ((acc + 1e-7) / STEP).floor() as usize;
-    if dt > LAG_MAX {
-        return (owed.min(MAX_STEPS), STEP);
+    if cost > STEP * 500.0 && owed <= 12 {
+        return (owed / 2, MAX_H);
     }
     if owed <= 6 {
         (owed, STEP)
@@ -483,6 +495,8 @@ struct Active {
     settling: Option<f32>,
     /// Its age when it was down ([`LANDED_SPEED`]).
     landed: Option<f32>,
+    /// How high its weight was over its lowest part when it began to fall, game units.
+    stood: f32,
     /// The bodies' own damping, to settle from.
     damping: Vec<(f32, f32)>,
 }
@@ -652,6 +666,8 @@ pub struct RagdollWorld {
     frozen: HashMap<u32, BonePoses>,
     ground: HashMap<u32, ColliderHandle>,
     acc: f32,
+    /// What a step took of late, ms ([`plan_steps`]).
+    cost: f32,
     /// The longest step of the last [`RagdollWorld::update`], ms (for the log).
     pub step_ms: f32,
 }
@@ -679,6 +695,7 @@ impl RagdollWorld {
             frozen: HashMap::new(),
             ground: HashMap::new(),
             acc: 0.0,
+            cost: 0.0,
             step_ms: 0.0,
         }
     }
@@ -799,7 +816,11 @@ impl RagdollWorld {
         let may = def.meets.get().map_or(&[][..], |m| m);
         let waits = (0..may.len()).flat_map(|i| (i + 1..may.len()).filter(move |&j| may[i] & 1 << j != 0).map(move |j| (i, j))).filter(|&(i, j)| order[i].is_some() && order[j].is_some()).collect();
         let meets = vec![0; may.len()];
-        self.active.insert(id, Active { slot, meets, waits, order, bodies: handles, age: 0.0, marks, window: 0.0, calm: 0.0, settling: None, landed: None, damping });
+        self.active.insert(id, Active { slot, meets, waits, order, bodies: handles, age: 0.0, marks, window: 0.0, calm: 0.0, settling: None, landed: None, stood: 0.0, damping });
+        let stood = self.height_of(id);
+        if let Some(a) = self.active.get_mut(&id) {
+            a.stood = stood;
+        }
         self.part_ways(id);
         n
     }
@@ -837,6 +858,19 @@ impl RagdollWorld {
         }
     }
 
+    /// How high ragdoll `id`'s weight is over its lowest body, game units.
+    fn height_of(&self, id: u32) -> f32 {
+        let Some(a) = self.active.get(&id) else { return 0.0 };
+        let (mut sum, mut mass, mut low) = (0.0, 0.0, f32::MAX);
+        for b in a.bodies.iter().filter_map(|(_, h, _)| self.w.bodies.get(*h)) {
+            let z = b.center_of_mass().z / K;
+            sum += z * b.mass();
+            mass += b.mass();
+            low = low.min(z);
+        }
+        if mass > 0.0 { sum / mass - low } else { 0.0 }
+    }
+
     /// Moves the moving ragdolls on by `dt` seconds (fixed steps) and freezes those at rest.
     pub fn update(&mut self, dt: f32) {
         self.step_ms = 0.0;
@@ -848,9 +882,9 @@ impl RagdollWorld {
         // settling, otherwise a backlog can freeze a body in mid-air.
         // Keep one fractional tick of backlog across dispatches.
         let dt = dt.max(0.0);
-        let cap = if dt > LAG_MAX { STEP * (step_limit(dt) + 1) as f32 } else { 6.0 * MAX_H + STEP };
+        let cap = if dt > HITCH { STEP * MAX_STEPS as f32 } else { 6.0 * MAX_H + STEP };
         self.acc = (self.acc + dt).min(cap);
-        let (steps, h) = plan_steps(self.acc, dt);
+        let (steps, h) = plan_steps(self.acc, self.cost);
         let mut simulated = 0.0;
         for _ in 0..steps {
             self.acc = (self.acc - h).max(0.0);
@@ -872,11 +906,13 @@ impl RagdollWorld {
                     hold_back(&mut self.w, &own, || std::iter::once(g));
                 }
             }
-            self.step_ms = self.step_ms.max(t.elapsed().as_secs_f32() * 1000.0);
+            let took = t.elapsed().as_secs_f32() * 1000.0;
+            self.cost += (took - self.cost) * 0.3;
+            self.step_ms = self.step_ms.max(took);
         }
         self.w.integration_parameters.dt = STEP;
-        // One fractional tick of backlog is kept across dispatches.
-        self.acc = self.acc.min(STEP);
+        // What was too little for a step is kept across dispatches.
+        self.acc = self.acc.min(MAX_H);
         if simulated == 0.0 { return; }
         let mut done = Vec::new();
         let ids: Vec<u32> = self.active.keys().copied().collect();
@@ -907,6 +943,7 @@ impl RagdollWorld {
                 quiet = fast < CALM_SPEED * 0.25 && spin < CALM_SPIN * 0.25;
             }
             let held = self.grip.as_ref().is_some_and(|g| g.id == id);
+            let height = if whole.is_some() { self.height_of(id) } else { 0.0 };
             let a = self.active.get_mut(&id).unwrap();
             a.age = if held { age.min(1.0) } else { age };
             a.window = window;
@@ -918,7 +955,7 @@ impl RagdollWorld {
             if let Some(speed) = whole {
                 if held || speed > 2.0 * LANDED_SPEED {
                     a.landed = None;
-                } else if a.landed.is_none() && speed < LANDED_SPEED && a.age > 2.0 * CALM_WINDOW {
+                } else if a.landed.is_none() && speed < LANDED_SPEED && a.age > 2.0 * CALM_WINDOW && (height < LOW.max(a.stood * LOW_SHARE) || a.age > LEANING) {
                     a.landed = Some(a.age);
                 }
             }
@@ -940,6 +977,7 @@ impl RagdollWorld {
             let more = (12.0 * k).max(LANDED_DAMPING * down);
             for (&(_, h, _), &(lin, ang)) in a.bodies.iter().zip(&a.damping) {
                 if let Some(b) = self.w.bodies.get_mut(h) {
+                    let more = if b.linvel().z < -DROPPING { 0.0 } else { more };
                     b.set_linear_damping(lin + more);
                     b.set_angular_damping(ang + more);
                 }
@@ -1484,6 +1522,42 @@ joint 1 0 0 0 0 30 0 0 ball\n";
         assert!(drop_ref > 200.0, "fell {drop_ref}");
         // Was: 3 ticks a job, a third of the time.
         assert!(age > 0.9);
+    }
+
+    #[test]
+    fn a_step_too_dear_for_the_ticks_is_twice_as_long() {
+        // Cheap: ticks. Dear (22 ms a step on the Vita): the same time in half the steps.
+        assert_eq!(plan_steps(2.0 * STEP, 3.0), (2, STEP));
+        assert_eq!(plan_steps(2.0 * STEP, 22.0), (1, MAX_H));
+        assert_eq!(plan_steps(5.0 * STEP, 22.0), (2, MAX_H));
+        assert_eq!(plan_steps(STEP, 22.0).0, 0, "kept for the next frame");
+        // A quarter of a second behind loses only what is over 0.2 s, and not all but 3 ticks.
+        let (n, h) = plan_steps(6.0 * MAX_H + STEP, 3.0);
+        assert!((n as f32 * h - 0.2).abs() < 1e-4, "{n} of {h}");
+    }
+
+    #[test]
+    fn a_body_going_over_slowly_is_not_damped_as_if_it_lay() {
+        // A post on its end, a hair off balance: slower than LANDED_SPEED for its first second.
+        let d = RagdollDef::parse(TWO);
+        let g = 500.0;
+        let ground = [[Vec3::new(-g, -g, 0.0), Vec3::new(g, -g, 0.0), Vec3::new(g, g, 0.0)], [Vec3::new(-g, -g, 0.0), Vec3::new(g, g, 0.0), Vec3::new(-g, g, 0.0)]];
+        let up = Mat4::from_rotation_y(-1.5);
+        let first = Mat4::from_translation(Vec3::Z * 12.0) * up;
+        let bones = [first, first * Mat4::from_translation(Vec3::new(30.0, 0.0, 0.0))];
+        let mut w = RagdollWorld::new();
+        w.spawn(7, &d, &bones, Vec3::ZERO, &ground);
+        while w.is_active(7) && w.active[&7].age < LEANING - 0.3 {
+            w.update(1.0 / 30.0);
+            let Some(a) = w.active.get(&7) else { break };
+            if a.landed.is_some() {
+                assert!(w.height_of(7) < LOW.max(w.active[&7].stood * LOW_SHARE) + 1.0, "down at {}", w.height_of(7));
+            }
+            for (_, h, _) in &w.active[&7].bodies {
+                let b = &w.w.bodies[*h];
+                assert!(b.linvel().z >= -DROPPING * 2.0 || b.linear_damping() < 1.0, "damped at {} m/s", b.linvel().z);
+            }
+        }
     }
 
     #[test]

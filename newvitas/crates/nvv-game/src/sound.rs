@@ -182,6 +182,8 @@ pub struct GameSound {
     pub levels: Arc<Levels>,
     /// The weapons being fired that sound on ([`Self::hold_loop`]), by who holds them.
     held: HashMap<u64, HeldLoop>,
+    /// The bobby pin's strain, sounding now ([`Self::strain`]).
+    strain: Option<u32>,
 }
 
 /// A weapon's looping sound while it is fired.
@@ -280,7 +282,7 @@ impl GameSound {
                 scripted.insert(id, Kind { min, max, files: l.str(3).split(',').map(|s| format!("sound/{s}")).collect() });
             }
         }
-        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, quiet: None, note: None, creatures, footsteps, feet, creature_feet, scripted, items, item_generic, doors, blasts, voice: Mutex::new(VoiceState::None), done: { let (tx, rx) = channel(); (tx, Mutex::new(rx)) }, generation: 0, rng: 0x1234_5678, levels: Levels::of(dir), held: HashMap::new() }
+        GameSound { mixer, dir: dir.to_path_buf(), cache: Default::default(), spawn: None, quiet: None, note: None, creatures, footsteps, feet, creature_feet, scripted, items, item_generic, doors, blasts, voice: Mutex::new(VoiceState::None), done: { let (tx, rx) = channel(); (tx, Mutex::new(rx)) }, generation: 0, rng: 0x1234_5678, levels: Levels::of(dir), held: HashMap::new(), strain: None }
     }
 
     /// Gives reference `new` the creature sounds cooked for `like` (a spawn template: the
@@ -749,6 +751,32 @@ impl GameSound {
     pub fn player(&mut self, base: &str, n: usize, gain: f32) {
         let k = self.random(n) + 1;
         self.play(&format!("sound/{base}_{k}.wav"), gain, 0.0, Volume::Effects);
+    }
+
+    /// [`Self::player`] as loud as its record, SOUN `id`, says (`old` without the levels).
+    pub fn player_as(&mut self, base: &str, n: usize, id: u32, old: f32) {
+        let gain = self.loudness(id, old);
+        self.player(base, n, gain);
+    }
+
+    /// The bobby pin under strain sounds on (UILockpickingPickTensionLPM, a loop) while `on`,
+    /// and ends with it: when the pin breaks the original lets it go in 0.1 s and plays the
+    /// break (LockPickMenu::DoIdle @fnv 0x0078eb50, states 3 and 4, lockpickmenu.cpp). Played
+    /// once through instead, and three times as loud as its record, it covered the break
+    /// (the user, 2026-12-26).
+    pub fn strain(&mut self, on: bool) {
+        const TENSION: u32 = 0x0003_84AC;
+        if !on {
+            if let Some(id) = self.strain.take() {
+                self.mixer().finish(id);
+            }
+        } else if self.strain.is_none() {
+            let gain = self.loudness(TENSION, 0.17);
+            if let Some(snd) = self.decoded("sound/lockpick_tension_1.wav") {
+                let id = self.mixer().play_on(snd, gain, 0.0, true, Volume::Effects);
+                self.strain = Some(id);
+            }
+        }
     }
 
     /// One of `files` (relative to the cooked folder) at random, not placed (the player's

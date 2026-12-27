@@ -759,7 +759,7 @@ impl GameAi {
             } else if self.ai.add(g, id).is_ok() {
                 added += 1;
                 if self.cannot_walk.contains(&r) {
-                    self.ai.root(g, id);
+                    self.root(g, id);
                 } else {
                     new_ones.push(id);
                 }
@@ -1185,9 +1185,22 @@ impl GameAi {
             return false;
         }
         if self.cannot_walk.contains(&r) {
-            self.ai.root(g, id);
+            self.root(g, id);
         }
         true
+    }
+
+    /// One that cannot walk stays where it is. A screen never turns either: one flagged
+    /// Immobile whose Turning Speed is 0 (Mr. House's and Yes Man's), or a fixture that never
+    /// fights (Mr. House's chamber, 30): as NVForever's own game has it (`residents.rs`
+    /// `Residents::join`). Without it Mr. House went round after the player (2026-12-26).
+    fn root(&mut self, g: &fnv_game::Game<'static>, id: FormId) {
+        self.ai.root(g, id);
+        let still = g.is_fixture(id)
+            || g.world.peek(id).map(|s| s.base).is_some_and(|base| g.creature_turning_speed(base, id) == Some(0.0));
+        if still {
+            self.ai.fix_heading(id);
+        }
     }
 
     /// Whether a place lies in the area the AI walks now.

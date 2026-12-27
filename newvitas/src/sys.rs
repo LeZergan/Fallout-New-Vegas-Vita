@@ -301,6 +301,7 @@ extern "C" {
     pub fn sceDisplaySetFrameBuf(buf: *const SceDisplayFrameBuf, sync: c_int) -> c_int;
     pub fn glClearColor(r: f32, g: f32, b: f32, a: f32);
     pub fn glClear(mask: c_uint);
+    pub fn glFinish();
 }
 
 #[cfg(not(target_os = "vita"))]

@@ -11,7 +11,7 @@
 use crate::packed::{Look, Page};
 use crate::{Lighting, Renderer};
 use glam::{Mat4, Vec3, Vec4};
-use nvv_cooked::{AlphaKind, CookedCell, Span, Tier};
+use nvv_cooked::{dark, AlphaKind, CookedCell, Span, Tier};
 use nvv_mesh::Alpha;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -422,6 +422,7 @@ struct Pieces {
     read: usize,
     /// Textures still to be read, as they lie in the pack.
     names: Vec<String>,
+    glow: Glow,
 }
 
 /// A room whose pages are larger than this gets the GPU without the land outside.
@@ -435,7 +436,67 @@ fn pages_bytes(counts: &[(usize, usize)]) -> usize {
 enum Piece {
     Textures(Vec<(String, TextureFile)>),
     Vertices(Vec<u8>),
-    Indices(Vec<u16>),
+    /// With the spans of its glows that are shorter now, by the old ones ([`Glow`]).
+    Indices(Vec<u16>, Vec<([Span; 4], [Span; 4])>),
+}
+
+/// The glows of a room worth looking through for what adds nothing (`nvv_cooked::dark`).
+#[derive(Default)]
+struct Glow {
+    batches: Vec<nvv_cooked::Batch>,
+    /// All the room's textures, for the batches' numbers.
+    textures: Vec<String>,
+    /// The texture places of the pages that have such glows, until their indices are there.
+    places: HashMap<usize, Vec<[i16; 2]>>,
+}
+
+impl Glow {
+    fn of(cell: &CookedCell) -> Glow {
+        let batches: Vec<_> = cell.batches.iter().filter(|b| dark::worth(b)).cloned().collect();
+        let textures = if batches.is_empty() { Vec::new() } else { cell.textures.clone() };
+        Glow { batches, textures, places: HashMap::new() }
+    }
+
+    fn vertices(&mut self, page: usize, data: &[u8]) {
+        if self.batches.iter().any(|b| b.page as usize == page) {
+            self.places.insert(page, dark::places(data));
+        }
+    }
+
+    fn indices(&mut self, dir: &Path, page: usize, data: &mut [u16]) -> Vec<([Span; 4], [Span; 4])> {
+        let Some(places) = self.places.remove(&page) else { return Vec::new() };
+        let mut shorter = Vec::new();
+        for b in self.batches.iter().filter(|b| b.page as usize == page) {
+            if let Some(lit) = self.textures.get(b.texture as usize).and_then(|n| lit_of(dir, n, None)) {
+                shorter.push((b.lods, dark::leave_out(b, &lit, &places, data)));
+            }
+        }
+        shorter
+    }
+}
+
+/// Where the glow texture `name` is lit, kept for the next place that has it. `file`: its bytes
+/// when they are at hand.
+fn lit_of(dir: &Path, name: &str, file: Option<&[u8]>) -> Option<Arc<dark::Lit>> {
+    /// Half a KiB each for the common 256 by 256 texels.
+    const KEPT: usize = 256;
+    static LIT: Mutex<Option<HashMap<String, Option<Arc<dark::Lit>>>>> = Mutex::new(None);
+    let kept = || LIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(l) = kept().get_or_insert_default().get(name) {
+        return l.clone();
+    }
+    let lit = match file {
+        Some(b) => dark::Lit::of_stored(b),
+        None => nvv_cooked::read_texture(dir, name).and_then(|b| dark::Lit::of_stored(&b)),
+    }
+    .map(Arc::new);
+    let mut kept = kept();
+    let all = kept.get_or_insert_default();
+    if all.len() >= KEPT {
+        all.clear();
+    }
+    all.insert(name.to_string(), lit.clone());
+    lit
 }
 
 /// Textures read at once for a room that comes in pieces.
@@ -459,12 +520,27 @@ impl Pieces {
     fn next(&mut self, dir: &Path) -> Option<Piece> {
         if !self.names.is_empty() {
             let from = self.names.len().saturating_sub(PIECE_TEXTURES);
-            return Some(Piece::Textures(read_textures(dir, self.names.split_off(from))));
+            let files = read_textures(dir, self.names.split_off(from));
+            for b in &self.glow.batches {
+                let name = self.glow.textures.get(b.texture as usize);
+                if let Some((n, bytes)) = files.iter().find(|f| Some(&f.0) == name).and_then(|(n, f)| Some((n, f.get()?.as_deref()?))) {
+                    lit_of(dir, n, Some(bytes));
+                }
+            }
+            return Some(Piece::Textures(files));
         }
         let pages = self.counts.len();
         let count = *self.counts.get(self.read % pages.max(1)).filter(|_| self.read < pages * 2)?;
         let mut runs = self.file.take()?.resume(&self.bytes).ok()?;
-        let piece = if self.read < pages { Piece::Vertices(CookedCell::vertices_of(&mut runs, count).ok()?) } else { Piece::Indices(CookedCell::indices_of(&mut runs, count).ok()?) };
+        let piece = if self.read < pages {
+            let data = CookedCell::vertices_of(&mut runs, count).ok()?;
+            self.glow.vertices(self.read, &data);
+            Piece::Vertices(data)
+        } else {
+            let mut data = CookedCell::indices_of(&mut runs, count).ok()?;
+            let shorter = self.glow.indices(dir, self.read - pages, &mut data);
+            Piece::Indices(data, shorter)
+        };
         self.file = Some(nvv_cooked::codec::Paused::new(runs));
         self.read += 1;
         Some(piece)
@@ -483,7 +559,8 @@ fn read_room(dir: &Path, path: &Path, grid: (i32, i32), known: Option<&Mutex<Has
         cooked.textures.iter().filter(|n| !known.as_ref().is_some_and(|k| k.contains(*n))).cloned().collect()
     };
     let file_bytes = bytes.len();
-    let mut pieces = Box::new(Pieces { bytes, file: Some(file), counts: counts.into(), read: 0, names });
+    let glow = Glow::of(&cooked);
+    let mut pieces = Box::new(Pieces { bytes, file: Some(file), counts: counts.into(), read: 0, names, glow });
     pieces.order(dir);
     Some(CellLoad { grid, cooked, textures: Vec::new(), file_bytes, read_ms: t.elapsed().as_secs_f32() * 1000.0, pieces: Some(pieces) })
 }
@@ -572,6 +649,8 @@ fn read_path(dir: &Path, path: &Path, grid: (i32, i32), known: Option<&Mutex<Has
         cooked.textures.iter().filter(|n| !known.as_ref().is_some_and(|k| k.contains(*n))).cloned().collect()
     };
     let textures = read_textures(dir, names);
+    let CookedCell { batches, textures: all, pages, .. } = &mut cooked;
+    dark::leave_out_all(batches, all, pages, |n| lit_of(dir, n, textures.iter().find(|t| t.0 == n).and_then(|t| t.1.get()?.as_deref())));
     Some(CellLoad { grid, cooked, textures, file_bytes: bytes.len(), read_ms: t.elapsed().as_secs_f32() * 1000.0, pieces: None })
 }
 
@@ -661,7 +740,13 @@ fn upload_piece(r: &mut Renderer, dir: &Path, u: &mut Uploading, st: &mut Cooked
             u.at += slice.len();
             u.at >= data.len()
         }
-        Some(Piece::Indices(data)) => {
+        Some(Piece::Indices(data, shorter)) => {
+            let page = u.indexed as u16;
+            for (was, now) in shorter.drain(..) {
+                for b in u.load.cooked.batches.iter_mut().filter(|b| b.page == page && b.lods == was) {
+                    b.lods = now;
+                }
+            }
             let bytes = crate::index_bytes(data);
             let slice = &bytes[u.at..(u.at + SLICE).min(bytes.len())];
             if let Some(page) = u.cell.pages.get(u.indexed) {

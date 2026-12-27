@@ -432,6 +432,16 @@ impl<'a> Cooker<'a> {
         })
     }
 
+    /// The number of the region a lamp shines like, 0 for none: its colour goes with the
+    /// region's weather, black by day in the InvertedDaylight ones that the street and porch
+    /// lamps name [NVForever world.md section 8 "External emittance"]. A lamp that names
+    /// another light keeps its own colour: which rule the game has for those is not known.
+    fn lamp_region(&self, emittance: u32) -> u16 {
+        let i = self.emit_source(emittance);
+        let region = i > 0 && matches!(self.emittance_sources().0.get(i as usize - 1), Some(Source::Region(_)));
+        if region { i } else { 0 }
+    }
+
     /// The number of the source a reference names, 0 for none.
     fn emit_source(&self, emittance: u32) -> u16 {
         if emittance == 0 { 0 } else { self.emittance_sources().1.get(&emittance).copied().unwrap_or(0) }
@@ -2009,7 +2019,7 @@ impl<'a> Cooker<'a> {
                 let (by_script, off) = self.lamp_switch(p, &scene.placements);
                 if by_script {
                     let [r, g, b] = [0, 1, 2].map(|i| li.color[i] as f32 * k);
-                    switched += &format!("{id:08X} {:.0} {:.0} {:.0} {radius:.0} {r:.3} {g:.3} {b:.3} {:08X} {}\n", p.pos[0], p.pos[1], p.pos[2], p.form_id, u8::from(off));
+                    switched += &format!("{id:08X} {:.0} {:.0} {:.0} {radius:.0} {r:.3} {g:.3} {b:.3} {:08X} {} {}\n", p.pos[0], p.pos[1], p.pos[2], p.form_id, u8::from(off), self.lamp_region(p.emittance));
                     continue;
                 }
                 if off {
@@ -2027,7 +2037,8 @@ impl<'a> Cooker<'a> {
     }
 
     /// The lamps outdoors, not baked into the ground they light (`world/lights.txt`:
-    /// `<world> <x> <y> <z> <radius> <r> <g> <b> <reference> <1 when it starts disabled>`):
+    /// `<world> <x> <y> <z> <radius> <r> <g> <b> <reference> <1 when it starts disabled>
+    /// <the region it shines like, a line of `sky/emittance.txt`, 0: none>`):
     /// `nvv_render::lamps` lights the nearest at run time. Returns how many.
     pub fn cook_outdoor_lamps(&mut self) -> std::io::Result<usize> {
         let mut text = String::new();
@@ -2041,7 +2052,7 @@ impl<'a> Cooker<'a> {
                     continue;
                 }
                 let [r, g, b] = [0, 1, 2].map(|i| li.color[i] as f32 * li.fade / 255.0);
-                text += &format!("{:08X} {:.0} {:.0} {:.0} {radius:.0} {r:.3} {g:.3} {b:.3} {:08X} {}\n", cell.world, p.pos[0], p.pos[1], p.pos[2], p.form_id, u8::from(p.initially_disabled()));
+                text += &format!("{:08X} {:.0} {:.0} {:.0} {radius:.0} {r:.3} {g:.3} {b:.3} {:08X} {} {}\n", cell.world, p.pos[0], p.pos[1], p.pos[2], p.form_id, u8::from(p.initially_disabled()), self.lamp_region(p.emittance));
                 n += 1;
             }
         }

@@ -160,6 +160,16 @@ pub fn keep_awake() {
     unsafe { sys::sceKernelPowerTick(1) };
 }
 
+/// Something is watched and no button pressed (a talk, the ending's slides, the credits, a
+/// load): the screen stays lit too. [`keep_awake`] alone let it go dark in them.
+pub fn keep_lit() {
+    // SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF, _DISABLE_OLED_DIMMING (psp2common/kernel/processmgr.h)
+    unsafe {
+        sys::sceKernelPowerTick(4);
+        sys::sceKernelPowerTick(6);
+    }
+}
+
 /// The CPU's, the bus's, the graphics chip's and its crossbar's clocks now, MHz.
 pub fn clocks() -> [i32; 4] {
     unsafe {

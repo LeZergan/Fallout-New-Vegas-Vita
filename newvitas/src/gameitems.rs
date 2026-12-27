@@ -176,7 +176,7 @@ impl GameLayer {
                 }
                 Some(match used {
                     PoisonUse::Applied { weapon } => format!("{{%s: poisoned with %s|{}|{name}}}", crate::gamewords::shown_name(g, weapon).unwrap_or_default()),
-                    PoisonUse::Asks { weapon } => format!("{} {}? ({name})", crate::gamewords::word(g, "sPoisonConfirmMessage", "Do you want to poison your").trim().trim_end_matches(':'), crate::gamewords::shown_name(g, weapon).unwrap_or_default()),
+                    PoisonUse::Asks { weapon } => format!("{} {}? ({name})", crate::gamewords::word(g, "sPoisonConfirmMessage", "Do you want to poison the").trim().trim_end_matches(':'), crate::gamewords::shown_name(g, weapon).unwrap_or_default()),
                     PoisonUse::NoWeapon => match g.world.setting_value("sPoisonNoWeaponMessage") {
                         Some(fnv_sim::settings::Setting::Str(s)) if !s.trim().is_empty() => s.trim().to_string(),
                         _ => "Equip a weapon that can be poisoned first.".to_string(),
@@ -236,7 +236,7 @@ impl GameLayer {
                 let edid = forms.get(item).and_then(|f| f.edid.clone())?;
                 // Every one carried broken (`World::equip_at`'s own refusal, in the game's words).
                 if !on && kind == Weapon && g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).is_some_and(|i| !i.has_sound_at(item, fnv_sim::inventory::Pick::ANY)) {
-                    return Some(crate::gamewords::said(g, "sCantEquipBrokenItem", "Broken equipment cannot be used."));
+                    return Some(crate::gamewords::said(g, "sCantEquipBrokenItem", "Broken items cannot be equipped until they have been repaired."));
                 }
                 let verb = if on { "UnequipItem" } else { "EquipItem" };
                 // The script functions, with their events (OnEquip, the slots, worn enchantments).
@@ -245,7 +245,7 @@ impl GameLayer {
                     Ok(_) => Some(format!("{{{}|{name}}}", if on { "Took off %s" } else { "Equipped %s" })),
                     Err(e) => {
                         crate::info!("Pip-Boy: {name}: {verb} refused ({e})");
-                        Some(if on { crate::gamewords::said(g, "sCantUnequipGeneric", "You cannot remove this item.") } else { crate::gamewords::said(g, "sCantEquipGeneric", "You cannot use this item.") })
+                        Some(if on { crate::gamewords::said(g, "sCantUnequipGeneric", "You cannot unequip this item.") } else { crate::gamewords::said(g, "sCantEquipGeneric", "You cannot use this item.") })
                     }
                 }
             }
@@ -265,9 +265,9 @@ impl GameLayer {
             Ok(e) => e,
             Err(fnv_sim::world::SimError::NoPowerArmorTraining(_)) => {
                 fnv_game::functions::refuse_power_armor(g);
-                return Some(crate::gamewords::said(g, "sCantEquipPowerArmor", "You need Power Armor Training to use this item."));
+                return Some(crate::gamewords::said(g, "sCantEquipPowerArmor", "Power armor training is required to equip this item."));
             }
-            Err(fnv_sim::world::SimError::Broken(_)) => return Some(crate::gamewords::said(g, "sCantEquipBrokenItem", "Broken equipment cannot be used.")),
+            Err(fnv_sim::world::SimError::Broken(_)) => return Some(crate::gamewords::said(g, "sCantEquipBrokenItem", "Broken items cannot be equipped until they have been repaired.")),
             Err(e) => {
                 crate::info!("Pip-Boy: {name}: {e}");
                 return Some(crate::gamewords::said(g, "sCantEquipGeneric", "You cannot use this item."));

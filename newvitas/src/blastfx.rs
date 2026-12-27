@@ -88,9 +88,20 @@ impl BlastFx {
         Self { pictures: pictures(&defs, &textures), sim: Player::new(defs), draw, textures, impacts, first_impact }
     }
 
-    pub fn play(&mut self, effect: u32, at: Vec3) -> bool {
-        if self.sim.defs.explosions.get(&effect) == Some(&None) { return false; }
-        self.draw.is_some() && self.sim.play(effect, at)
+    /// Shows explosion `effect` at `at`; `radius` its blast's. One whose effect was not cooked is
+    /// the dynamite's (NVDynamiteExplosion, radius 750), as large as its own blast. How it is
+    /// shown, for the log; None when it cannot be.
+    pub fn play(&mut self, effect: u32, at: Vec3, radius: f32) -> Option<&'static str> {
+        const DYNAMITE: (u32, f32) = (0x0007_EA31, 750.0);
+        if self.sim.invisible(effect) { return Some("shows nothing"); }
+        self.draw.as_ref()?;
+        if self.sim.play(effect, at) { return Some("NIF"); }
+        self.sim.play_as(DYNAMITE.0, at, (radius / DYNAMITE.1).clamp(0.1, 1.5)).then_some("not cooked, the dynamite's")
+    }
+
+    /// The light it sets: radius and colour.
+    pub fn light(&self, effect: u32, reach: f32) -> Option<[f32; 4]> {
+        self.sim.light(effect, reach)
     }
 
     /// What `weapon` does on `material`, if its effect was cooked.
@@ -237,7 +248,7 @@ impl PlacedFx {
             Billboards::new(r).map_err(|e| crate::warn!("Placed particles: {e}")).ok()
         };
         crate::info!("Placed particles: {} objects, {} models, {} textures ({} KiB)", set.places.len(), set.models.len(), textures.len(), bytes_on_gpu / 1024);
-        let defs = Catalog { explosions: Default::default(), models: set.models };
+        let defs = Catalog { models: set.models, ..Default::default() };
         Self { pictures: pictures(&defs, &textures), sim: Player::new(defs), places: set.places, by_place, cards: set.cards, card_places: set.card_places, cards_in, near_cards: Vec::new(), draw, textures, next: 0.0, near: 0, drawn: 0 }
     }
 
@@ -319,9 +330,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn emitterless_explosion_falls_back_to_billboard() {
-        let defs = Catalog { explosions: [(0x0010_9A0F, None)].into(), models: Vec::new() };
+    fn an_explosion_that_shows_nothing_shows_nothing_and_one_not_cooked_is_the_callers_to_show() {
+        let defs = Catalog { explosions: [(0x0010_9A0F, None)].into(), models: Vec::new(), lights: Default::default() };
         let mut fx = BlastFx { sim: Player::new(defs), draw: None, textures: HashMap::new(), pictures: Vec::new(), impacts: ImpactCatalog::default(), first_impact: 0 };
-        assert!(!fx.play(0x0010_9A0F, Vec3::ZERO));
+        assert_eq!(fx.play(0x0010_9A0F, Vec3::ZERO, 750.0), Some("shows nothing"));
+        assert_eq!(fx.sim.particle_count(), 0);
+        // Nothing to draw it with: the billboard is the caller's.
+        assert_eq!(fx.play(0x0007_EA31, Vec3::ZERO, 750.0), None);
     }
 }

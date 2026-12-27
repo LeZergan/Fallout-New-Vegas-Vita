@@ -8,8 +8,8 @@ use nvv_cooked::blastfx::{Catalog, Emitter, Frame, Shape, FILE, MAX_EMISSION_SEC
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-pub fn cook(forms: &fnv_combat::CombatForms, addons: &Addons, schema: &fnv_nif::schema::Schema, vfs: &mut nvv_cook::Vfs, out: &Path) -> Result<(), String> {
-    let mut effects = Catalog::default();
+pub fn cook(forms: &fnv_combat::CombatForms, lights: std::collections::BTreeMap<u32, [f32; 4]>, addons: &Addons, schema: &fnv_nif::schema::Schema, vfs: &mut nvv_cook::Vfs, out: &Path) -> Result<(), String> {
+    let mut effects = Catalog { lights, ..Default::default() };
     let mut models = HashMap::<String, Option<usize>>::new();
     let mut saved = HashMap::<String, Option<String>>::new();
     let mut missing = Vec::new();
@@ -199,6 +199,30 @@ fn float(s: &Struct, name: &str, fallback: f32) -> f32 {
 
 fn affine(t: &Transform) -> Affine3A {
     Affine3A::from_mat3_translation(Mat3::from_cols_array(&t.rotation).transpose() * t.scale, t.translation.into())
+}
+
+/// The light each explosion sets where it goes off (EXPL DATA's LIGH, placed by
+/// Explosion::Initialize @fnv 0x009acd60, explosion.cpp): its radius, its colour by its fade.
+pub fn lights(lo: &fnv_esm::LoadOrder, fx: &fnv_combat::fx::FxForms) -> BTreeMap<u32, [f32; 4]> {
+    let mut of = HashMap::new();
+    for (id, d) in lo.index.iter().filter_map(|(id, v)| Some((id, v.last()?))) {
+        let r = lo.records[d.plugin as usize][d.ordinal as usize];
+        if &r.header.sig != b"LIGH" { continue; }
+        let Ok(subs) = r.subrecords() else { continue };
+        let sub = |sig: &[u8; 4]| subs.iter().find(|s| &s.sig == sig).map(|s| s.data.to_vec());
+        let fade = sub(b"FNAM").and_then(|f| f.get(..4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))).unwrap_or(1.0);
+        if let Some(l) = sub(b"DATA").and_then(|d| light(&d, fade)) {
+            of.insert(*id, l);
+        }
+    }
+    fx.explosions.iter().filter_map(|(id, e)| Some((id.0, *of.get(&e.light?.0)?))).collect()
+}
+
+/// LIGH DATA: the radius at 4, the colour at 8 (bytes); FNAM the fade.
+fn light(data: &[u8], fade: f32) -> Option<[f32; 4]> {
+    let radius = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as f32;
+    let c = data.get(8..11)?;
+    (radius > 0.0 && fade.is_finite() && fade > 0.0).then(|| [radius, c[0] as f32 / 255.0 * fade, c[1] as f32 / 255.0 * fade, c[2] as f32 / 255.0 * fade])
 }
 
 /// The models of the add-on nodes (ADDN) by their number.

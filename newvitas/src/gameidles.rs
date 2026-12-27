@@ -456,7 +456,7 @@ impl IdleDriver {
             let hang = *hang_idle;
             let on_furniture_cross = g.furniture_use(id).and_then(|u| g.world.placed.get(u.reference)).is_some_and(|r| cross_bases.contains(&r.base));
             // (Or its package's idles are the crucified's own.)
-            let cross_idles = || g.package_idles(id).is_some_and(|(_, c)| c.idles.iter().any(|&x| g.idle_animation_path(x).is_some_and(|p| p.to_ascii_lowercase().contains("nvcrucif"))));
+            let cross_idles = || g.package_idles(id).is_some_and(|(_, c)| c.idles.iter().any(|&x| g.idle_animation_path(x).is_some_and(|p| p.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"nvcrucif")))));
             let on_cross = hang.is_some() && (on_furniture_cross || cross_idles());
             // (Seated on it, the loop is its seat's own pose: `hanging`.)
             if on_cross && !busy && !(seated && self.hanging.is_some()) {
@@ -471,7 +471,6 @@ impl IdleDriver {
             let busy = busy && !on_cross;
             // Its package's collection first.
             if let Some((pkg, coll)) = g.package_idles(id) {
-                let coll = coll.clone();
                 let c = self.collections.entry(id).or_insert_with(|| (pkg, IdlePicker::default(), None, 0.0));
                 if c.0 != pkg {
                     *c = (pkg, IdlePicker::default(), None, 0.0);
@@ -489,7 +488,7 @@ impl IdleDriver {
                             seed ^= seed << 5;
                             seed as usize % n.max(1)
                         };
-                        let next = c.1.next(&coll, roll);
+                        let next = c.1.next(coll, roll);
                         c.2 = next.filter(|(idle, _)| g.idle_allowed(id, *idle));
                         if c.2.is_some() {
                             break;

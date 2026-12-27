@@ -38,6 +38,11 @@ const DEAR_MS: f32 = 3.0;
 const LIGHT_MS: f32 = 1.5;
 /// Normal step budget. One extra tick is allowed for a missed 30 Hz frame.
 pub const MAX_STEPS: usize = 3;
+
+/// So many after `dt` seconds: up to three 30 Hz frames are caught up, a longer hitch is cut.
+fn step_limit(dt: f32) -> usize {
+    if dt <= STEP * 7.0 { 6 } else { MAX_STEPS }
+}
 /// Objects moving at once; the slowest one not held comes to rest where it is to make room.
 pub const MAX_MOVING: usize = 10;
 /// Models whose collision is kept built.
@@ -678,7 +683,7 @@ impl LooseWorld {
         }
         self.seat();
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
-        let limit = super::step_limit(dt);
+        let limit = step_limit(dt);
         self.acc = (self.acc + dt).min(STEP * limit as f32);
         // The time simulated (a long frame counts as its steps only).
         let mut stepped = 0.0;

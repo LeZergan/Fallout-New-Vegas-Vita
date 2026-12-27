@@ -86,6 +86,10 @@ pub struct Catalog {
     /// A present entry with no model is an authored invisible effect.
     pub explosions: BTreeMap<u32, Option<usize>>,
     pub models: Vec<Vec<Emitter>>,
+    /// The light an explosion sets (EXPL DATA's LIGH): its radius, its colour by its fade; one
+    /// without a light is left out. Empty in older cooks.
+    #[serde(default)]
+    pub lights: BTreeMap<u32, [f32; 4]>,
 }
 
 impl Catalog {

@@ -48,6 +48,42 @@ fn fort_consoles_read_the_button_while_the_vita_menu_is_open() {
     }
 }
 
+/// A console whose script reads the box's button in GameMode, after the box is gone (the
+/// El Dorado substation, the Hoover Dam panel): the button is kept for it. The steps are the
+/// Vita's: the answer queued, one frame of the rules with the box up, then the rules' own.
+#[test]
+#[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
+fn the_substation_reads_its_button_after_the_box_is_closed() {
+    use fnv_game::game::ActMode;
+    use fnv_sim::FormId;
+
+    let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
+    let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
+        fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let world = fnv_sim::World::new(&forms, &refs, Default::default());
+    let cfg = GameConfig { frame_seconds: 1.0 / 30.0, package_interval: Some(10.0), quest_scripts_per_frame: Some(16), ..Default::default() };
+    let mut game = fnv_game::Game::new(&data, world, cfg);
+    let quest = data.by_edid("VMQYesMan03").unwrap();
+    game.start_quest(quest);
+    game.set_objective(quest, 80, Some(true), None);
+    for console in refs.refs.values().filter(|p| game.ref_script(p.id) == Some(FormId(0x0012_9109)) || p.base == FormId(0x0012_9109)) {
+        println!("{:?} in {:?} at {:?}", console.id, console.cell, console.pos);
+    }
+    let console = refs.refs.values().find(|p| game.ref_script(p.id) == Some(FormId(0x0012_9109)) || p.base == FormId(0x0012_9109)).expect("placed console");
+    // The box offers it to who has the override chip.
+    game.world.add_item(FormId::PLAYER_REF, data.by_edid("VHDoverridechip").unwrap(), 1).unwrap();
+    gamequestevents::player_pose(&mut game, console.pos, 0.0, console.cell, true);
+    let mut none = None;
+    (0..30).for_each(|_| gamequestevents::frame(&mut game, true, false, 1.0 / 30.0, &mut none));
+    game.activate(FormId::PLAYER_REF, console.id, ActMode::Hand).unwrap();
+    assert_eq!(game.menu, Some(menus::MESSAGE));
+    let mut pending = Some(gamequestevents::MenuAnswer::queue(&mut game, menus::MESSAGE, 1).unwrap());
+    gamequestevents::frame(&mut game, false, false, 0.0, &mut pending);
+    (0..30).for_each(|_| gamequestevents::frame(&mut game, true, false, 1.0 / 30.0, &mut none));
+    println!("menu {:?} boxes {:?} waiting {:?}", game.menu, game.boxes, game.message_box);
+    assert!(game.quest(quest).objectives[&80].completed);
+}
+
 #[test]
 #[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
 fn cell_arrival_and_credits_follow_the_original_script_events() {
@@ -144,7 +180,10 @@ fn quest_scripts_survive_cooking_and_advance_the_opening() {
 /// would (OK), which a chain for the shorter load order never does.
 /// Its FormIDs (`0xMMxxxxxx`, MM the plugin's index in the chain's own `plugins`) are moved to
 /// the Vita's load order, as NVForever's `batch.py` does for another load order.
-fn longer_load_order(mut input: serde_json::Value) -> serde_json::Value {
+/// `add_ons`: the data has them; with the base game alone no such box comes, and one the chain
+/// itself closes must stay its own (Caesar's chains: a box holds the quests' time, and with it
+/// which of two reports to him is offered).
+fn longer_load_order(mut input: serde_json::Value, add_ons: bool) -> serde_json::Value {
     const VITA: [&str; 10] = ["FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm",
         "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm"];
     let own: Vec<String> = input["plugins"].as_array().map(|p| p.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
@@ -181,8 +220,26 @@ fn longer_load_order(mut input: serde_json::Value) -> serde_json::Value {
         }
     }
     walk(&mut input, &map);
-    input["answer_ok_boxes"] = serde_json::Value::Bool(true);
+    if add_ons {
+        input["answer_ok_boxes"] = serde_json::Value::Bool(true);
+    }
     input
+}
+
+/// Whether the snapshot was cooked with the add-ons (the user's order: the master, five add-ons,
+/// four packs; the base game alone has its text plugin beside it at most).
+fn has_add_ons(data: &fnv_game::GameData) -> bool {
+    data.plugin_versions.len() >= 10
+}
+
+/// Whether the chain plays an add-on's own quests or forms: not the opening's, which only waits
+/// the add-ons' start-up out and runs over the base game alone as well.
+fn needs_add_ons(input: &serde_json::Value) -> bool {
+    let beyond = input["plugins"].as_array().is_some_and(|p| p.iter().any(|x| x.as_str().is_some_and(|x| !x.eq_ignore_ascii_case("FalloutNV.esm"))));
+    let steps = input["actions"].as_array().into_iter().flatten().filter(|a| a["op"] != "note");
+    let words: String = steps.chain(input["given"].as_array().into_iter().flatten()).map(|x| x.to_string()).collect();
+    let own = |w: &str| w.as_bytes().first().is_some_and(|c| (b'1'..=b'9').contains(c)) && w.bytes().take(7).filter(u8::is_ascii_hexdigit).count() == 7;
+    beyond && (words.contains("NVDLC") || words.split("0x0").skip(1).any(own))
 }
 
 /// One walkthrough (`NVV_WALK`, its file name without `.actions.json`): the messages and menus
@@ -196,7 +253,7 @@ fn walkthrough_detail() {
         fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../nvforever/crates/fnv-game/walkthrough").join(format!("{walk}.actions.json"));
-    let input = serde_json::from_value(longer_load_order(serde_json::from_reader(std::fs::File::open(file).unwrap()).unwrap())).unwrap();
+    let input = serde_json::from_value(longer_load_order(serde_json::from_reader(std::fs::File::open(file).unwrap()).unwrap(), has_add_ons(&data))).unwrap();
     let trace = fnv_game::runner::run(&data, &forms, &refs, &input).unwrap();
     for event in trace["events"].as_array().unwrap() {
         if matches!(event["kind"].as_str(), Some("message_shown" | "menu_opened" | "menu_closed")) {
@@ -241,8 +298,13 @@ fn mission_walkthrough_coverage() {
                 let mut stages = std::collections::BTreeSet::new();
                 let mut issues = std::collections::BTreeSet::new();
                 for path in cases.iter().skip(worker).step_by(workers) {
-                    let input = serde_json::from_value(longer_load_order(serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap())).unwrap();
+                    let input: serde_json::Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
                     let name = path.file_name().unwrap().to_string_lossy();
+                    if !has_add_ons(data) && needs_add_ons(&input) {
+                        issues.insert(format!("{name}: not run, its add-ons are not in this data"));
+                        continue;
+                    }
+                    let input = serde_json::from_value(longer_load_order(input, has_add_ons(data))).unwrap();
                     match fnv_game::runner::run(data, forms, refs, &input) {
                         Ok(trace) => {
                             for step in trace["steps"].as_array().unwrap() {
@@ -280,7 +342,7 @@ fn mission_walkthrough_coverage() {
         (results, stages, issues)
     });
     eprintln!("{} walkthroughs, {} distinct stage transitions, {} script issues", cases.len(), stages.len(), issues.len());
-    for issue in issues.iter().take(25) {
+    for issue in &issues {
         eprintln!("{issue}");
     }
     assert!(results.is_empty(), "{} failing actions:\n{}", results.len(), results.join("\n"));

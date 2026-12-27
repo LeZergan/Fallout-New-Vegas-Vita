@@ -31,6 +31,27 @@ pub fn vram_free_seen() -> usize {
     VRAM_FREE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// What is free of the video memory at this moment, for one question at a loading (it walks
+/// the pool). 0: not known (the PC).
+pub fn vram_free_now() -> usize {
+    #[cfg(target_os = "vita")]
+    // Safety: it only adds up the pool's free blocks.
+    unsafe {
+        sys::vglMemFree(sys::VGL_MEM_VRAM) as usize
+    }
+    #[cfg(not(target_os = "vita"))]
+    0
+}
+
+/// Whether a room of `file` bytes and its people fit in `free` bytes of video memory only
+/// without the land outside. What does not fit goes into main memory, where the GPU reads it a
+/// third slower: the Lucky 38's Securitron basement (1 MiB in its file, 27 on the GPU with its
+/// people) ran at 18 FPS or at 26 by what the start menu had shown (Vita, 2026-12-26; 28 now,
+/// with the glow gone too).
+pub fn room_wants_land(file: usize, free: usize) -> bool {
+    free > 0 && free < 10 * MIB as usize + 16 * file
+}
+
 static GL_RAM_FREE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// What vitaGL's share of main memory had free at the last [`report`].
@@ -183,6 +204,10 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
         if waits > 0 {
             crate::info!("Heap lock: {waits} waits of over 1 ms since the last report, the holder lifted {lifts} times, {worst:.1} ms the longest");
         }
+        #[cfg(feature = "devscript")]
+        if let Some(who) = crate::heap_lock::take_who() {
+            crate::info!("Heap lock: {who}");
+        }
     }
     if ram_peak > config::RAM_CEILING as u64 {
         crate::perf!(RamBound, "RAM peak {:.1} MiB is over the {:.0} MiB ceiling", mib(ram_peak), mib(config::RAM_CEILING as u64));
@@ -201,7 +226,9 @@ fn largest() -> usize {
         let n = (yes + no) / 2;
         let l = std::alloc::Layout::from_size_align(n << 18, 8).unwrap();
         // SAFETY: a plain block, freed at once.
-        let p = unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, l) };
+        // (Unless something is done with it the compiler leaves both calls out: the reports said
+        // 127.8 MiB whatever there was.)
+        let p = std::hint::black_box(unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, l) });
         if p.is_null() {
             no = n;
         } else {
@@ -210,6 +237,17 @@ fn largest() -> usize {
         }
     }
     yes << 18
+}
+
+/// Whether the heap still has a whole piece of [`config::HEAP_PIECE`].
+fn whole() -> bool {
+    let l = std::alloc::Layout::from_size_align(config::HEAP_PIECE, 8).unwrap();
+    // SAFETY: a plain block, freed at once.
+    let p = std::hint::black_box(unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, l) });
+    if !p.is_null() {
+        unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, p, l) };
+    }
+    !p.is_null()
 }
 
 /// Nothing is kept (a test's comparison).
@@ -223,8 +261,28 @@ pub static KEEP_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// and at every door: the count walks the free chunks.
 /// `loading`: behind a loading picture. What is kept goes when the room for it shrinks, so it
 /// does not shrink there while the heap has some left (`keep::release` still frees it in need).
+/// A heap whose free memory lies in small pieces only gives up all of both, however much it is:
+/// the pieces beside them grow together again.
 pub fn balance(sounds: usize, loading: bool) {
     use nvv_cooked::keep;
+    let (asked, last, out) = crate::spare::needed();
+    if asked > 0 {
+        crate::info!("Memory: the heap had no piece {asked} times, the last of {last} bytes; {:.1} MiB of the spare block in use", mib(out as u64));
+    }
+    // For half a minute (this is asked every three seconds): given back at once the sounds would
+    // be read and dropped by turns.
+    static BROKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let was = BROKEN.load(std::sync::atomic::Ordering::Relaxed);
+    let now = if asked > 0 || out > 0 || !whole() { 10 } else { was.saturating_sub(1) };
+    BROKEN.store(now, std::sync::atomic::Ordering::Relaxed);
+    if (was > 0) != (now > 0) {
+        crate::info!("Memory: {}", if now > 0 { "in small pieces only: the files kept and the sounds go" } else { "whole pieces for a while now" });
+    }
+    if now > 0 {
+        nvv_game::sound::set_room(config::SOUNDS_LEAST);
+        keep::set_budget(0);
+        return;
+    }
     let used = unsafe { sys::mallinfo() }.uordblks;
     let free = (config::NEWLIB_HEAP as usize).saturating_sub(used);
     nvv_game::sound::set_room((free + keep::held() + sounds).saturating_sub(config::HEAP_RESERVE).max(config::SOUNDS_LEAST));
@@ -278,6 +336,9 @@ impl Guarded {
             p = unsafe { std::alloc::System.alloc(l) };
         }
         if p.is_null() {
+            p = crate::spare::take(l);
+        }
+        if p.is_null() {
             crate::log::out_of_memory(l.size());
         }
         p
@@ -314,6 +375,12 @@ impl Guarded {
             p = unsafe { std::alloc::System.alloc_zeroed(l) };
         }
         if p.is_null() {
+            p = crate::spare::take(l);
+            if !p.is_null() {
+                unsafe { p.write_bytes(0, l.size()) };
+            }
+        }
+        if p.is_null() {
             crate::log::out_of_memory(l.size());
         }
         p
@@ -321,6 +388,9 @@ impl Guarded {
     unsafe fn dealloc_(&self, p: *mut u8, l: std::alloc::Layout) {
         if crate::snap_pool::holds(p) {
             return crate::snap_pool::give(p, l);
+        }
+        if crate::spare::holds(p) {
+            return crate::spare::give(p);
         }
         if let Some((class, size)) = crate::small_cache::class_of(l) {
             if !crate::small_cache::keep(p, class) {
@@ -344,11 +414,15 @@ impl Guarded {
             }
             return q;
         }
+        let spare = crate::spare::holds(p);
+        if spare && crate::spare::fits(p, n) {
+            return p;
+        }
         let (old_class, new_class) = (crate::small_cache::class_of(l), crate::small_cache::class_of(new_l));
         if old_class.is_some() && old_class == new_class {
             return p;
         }
-        if old_class.is_some() || new_class.is_some() {
+        if spare || old_class.is_some() || new_class.is_some() {
             // Into, out of, or between classes: a fresh block and a copy.
             let q = unsafe { self.alloc_(new_l) };
             if !q.is_null() {
@@ -360,6 +434,14 @@ impl Guarded {
         let mut q = unsafe { std::alloc::System.realloc(p, l, n) };
         if q.is_null() && nvv_cooked::keep::release() > 0 {
             q = unsafe { std::alloc::System.realloc(p, l, n) };
+        }
+        if q.is_null() {
+            // A refused block is still where it was.
+            q = crate::spare::take(new_l);
+            if !q.is_null() {
+                unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(n)) };
+                unsafe { std::alloc::System.dealloc(p, l) };
+            }
         }
         if q.is_null() {
             crate::log::out_of_memory(n);

@@ -46,23 +46,35 @@ fn parse(lines: nvv_cooked::table::Lines) -> HashMap<u32, Vec<Lamp>> {
     out
 }
 
-/// A lamp outdoors: whose reference it is and whether that starts disabled.
+/// A lamp outdoors: whose reference it is, whether that starts disabled, and the region it
+/// shines like ([`nvv_cooked::emittance`], 0: none, always the same).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Outdoor {
     pub lamp: Lamp,
     pub reference: u32,
     pub disabled: bool,
+    pub like: u16,
+}
+
+impl Outdoor {
+    /// It as it shines now: a lamp that names a region has the colour of that region's
+    /// weather on it, so the street and porch lamps are out by day. None for one that is out.
+    pub fn now(&self, emittance: &nvv_cooked::emittance::Emittance) -> Option<Lamp> {
+        let colour = emittance.color(self.like).map_or(self.lamp.colour, |c| self.lamp.colour * Vec3::from(c));
+        (colour.max_element() > 0.01).then_some(Lamp { colour, ..self.lamp })
+    }
 }
 
 /// The worldspaces' lamps, from the cook's `world/lights.txt`
-/// (`<world> <x> <y> <z> <radius> <r> <g> <b> <reference> <starts disabled>`).
+/// (`<world> <x> <y> <z> <radius> <r> <g> <b> <reference> <starts disabled> <region>`); a
+/// cook from before the regions gives lamps that always shine.
 pub fn read_outdoor(lines: nvv_cooked::table::Lines) -> HashMap<u32, Vec<Outdoor>> {
     let mut out: HashMap<u32, Vec<Outdoor>> = HashMap::new();
     for l in lines {
         let (id, num) = (|i: usize| l.hex(i), |i: usize| l.f32(i));
         let at = |i: usize| Some(Vec3::new(num(i)?, num(i + 1)?, num(i + 2)?));
         if let (Some(world), Some(place), Some(radius), Some(colour), Some(reference)) = (id(0), at(1), num(4).filter(|r| *r > 0.0), at(5), id(8)) {
-            out.entry(world).or_default().push(Outdoor { lamp: Lamp { at: place, radius, colour }, reference, disabled: l.is(9, "1") });
+            out.entry(world).or_default().push(Outdoor { lamp: Lamp { at: place, radius, colour }, reference, disabled: l.is(9, "1"), like: num(10).map_or(0, |v| v as u16) });
         }
     }
     out
@@ -168,12 +180,32 @@ mod tests {
     #[test]
     fn the_outdoor_lamps_read_and_the_nearest_lights_a_piece() {
         let m = read_outdoor(nvv_cooked::table::lines("000DA726 100 200 300 512 0.9 0.8 0.7 0010ABCD 1\n000DA726 1 2 3 0 1 1 1 00000001 0\nnonsense\n"));
-        assert_eq!(m[&0xDA726], [Outdoor { lamp: Lamp { at: Vec3::new(100.0, 200.0, 300.0), radius: 512.0, colour: Vec3::new(0.9, 0.8, 0.7) }, reference: 0x10ABCD, disabled: true }]);
+        assert_eq!(m[&0xDA726], [Outdoor { lamp: Lamp { at: Vec3::new(100.0, 200.0, 300.0), radius: 512.0, colour: Vec3::new(0.9, 0.8, 0.7) }, reference: 0x10ABCD, disabled: true, like: 0 }]);
         let two = [lamp(0.0, 1.0), lamp(300.0, 1.0)];
         assert_eq!(reaching(&two, Vec3::new(120.0, 0.0, 0.0), 30.0), 1);
         let of = |x: f32, size: f32| strongest(&two, 3, Vec3::new(x, 0.0, 0.0), size);
         assert_eq!((of(40.0, 10.0), of(280.0, 10.0), of(150.0, 10.0)), (0, 1, NONE));
         assert_eq!((of(140.0, 100.0), of(160.0, 100.0)), (0, 1), "between them: the nearer one");
+    }
+
+    #[test]
+    fn a_lamp_that_names_a_region_is_out_while_that_is_dark() {
+        use nvv_cooked::emittance::{Emittance, Source};
+        use nvv_cooked::sky::{SkyData, SkyWeather, COLOR_TYPES, DAY, SUNLIGHT, TIMES};
+        // Like InvertedDaylightWeather: black sunlight by day, white at night.
+        let mut colors = [[[0u8; 3]; TIMES]; COLOR_TYPES];
+        colors[SUNLIGHT] = [[255; 3]; TIMES];
+        colors[SUNLIGHT][DAY] = [0; 3];
+        let dark = SkyWeather { name: String::new(), id: 7, transition: 0.0, night_only: false, colors, six_times: false, cloud_textures: Default::default(), cloud_colors: Default::default(), grades: Default::default(), fog: [0.0; 4], fog_power: [0.0; 2], cloud_speeds: [0; 4], glare: 0 };
+        let sky = SkyData { sunrise: (6.0, 7.0), sunset: (18.0, 19.0), weathers: vec![dark], ..Default::default() };
+        let mut e = Emittance::new(vec![Source::Region(vec![7])]);
+        let m = read_outdoor(nvv_cooked::table::lines("000DA726 1 2 3 512 1.5 0.5 0.25 00000001 0 1\n000DA726 1 2 3 512 1.5 0.5 0.25 00000002 0 0\n000DA726 1 2 3 512 1.5 0.5 0.25 00000003 0\n"));
+        let now = |e: &Emittance| -> Vec<Option<Vec3>> { m[&0xDA726].iter().map(|o| o.now(e).map(|l| l.colour)).collect() };
+        let own = Some(Vec3::new(1.5, 0.5, 0.25));
+        e.update(&sky, 12.0, None, None);
+        assert_eq!(now(&e), [None, own, own], "by day");
+        e.update(&sky, 1.0, None, None);
+        assert_eq!(now(&e), [own; 3], "at night");
     }
 
     #[test]

@@ -30,6 +30,7 @@
 //! talk-through [secs] [n]  the conversation gone through: every line, the first new choice
 //! fight [secs] [far]      aims and fires at what fights the player until none is left
 //! until-stage <QUEST> n [secs]   until the quest has reached stage n
+//! route <name>            a quest route's actions, talk by talk (`crate::devroute`; route/<name>.json)
 //! until-menu <code|0> [secs]     until the game has that menu open (0: none)
 //! state                   the player's place and the quests' objectives in the log
 //! shot name               ux0:data/newvitas/shots/name.tga
@@ -70,6 +71,8 @@ pub struct Script {
     /// was last on.
     beat: f32,
     quiet: f32,
+    /// The quest route under way (`route <name>`).
+    route: Option<crate::devroute::Route>,
 }
 
 /// A form by its ID in hex or its Editor ID.
@@ -126,7 +129,7 @@ impl Script {
             info!("Script: writes isolated in bench-saves");
         }
         info!("Script: {} lines", lines.len());
-        Some(Self { lines, t: 0.0, shot: None, black: 0, pace: 1.0, hold: None, hold_buttons: 0, beat: 0.0, quiet: 0.0 })
+        Some(Self { lines, t: 0.0, shot: None, black: 0, pace: 1.0, hold: None, hold_buttons: 0, beat: 0.0, quiet: 0.0, route: None })
     }
 
     /// One frame: what the pad holds now. False: the script ends the run.
@@ -351,6 +354,26 @@ impl Script {
             "until-stage" => {
                 let at = world.and_then(|w| form(w, words.get(1)).and_then(|q| w.dev_stage(q)));
                 at.is_some_and(|s| s as f32 >= num(2, 0.0)) || late(t, num(3, 60.0), &words)
+            }
+            "route" => {
+                if self.route.is_none() {
+                    self.route = crate::devroute::Route::read(words.get(1).map_or("", String::as_str));
+                    if self.route.is_none() {
+                        warn!("Script: no route {words:?}");
+                    }
+                }
+                match (self.route.as_mut(), world) {
+                    (Some(r), Some(w)) => {
+                        let held = r.step(w, dt);
+                        self.pace = r.pace;
+                        pad.buttons |= held.unwrap_or(0);
+                        if held.is_none() {
+                            (self.route, self.pace) = (None, 1.0);
+                        }
+                        held.is_none()
+                    }
+                    (r, _) => r.is_none(),
+                }
             }
             "until-menu" => {
                 let at = world.and_then(|w| w.dev_menu()).unwrap_or(0);

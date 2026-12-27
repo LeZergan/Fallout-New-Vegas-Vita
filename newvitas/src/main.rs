@@ -5,6 +5,8 @@ mod audio;
 mod config;
 mod cpu;
 #[cfg(feature = "devscript")]
+mod devroute;
+#[cfg(feature = "devscript")]
 mod devscript;
 #[cfg(feature = "devscript")]
 mod display_trace;
@@ -17,6 +19,7 @@ mod heap_lock;
 #[cfg(all(feature = "devscript", target_os = "vita"))]
 mod waits;
 mod snap_pool;
+mod spare;
 mod formats;
 mod gameachievements;
 mod gamequestevents;
@@ -220,6 +223,8 @@ fn small_stamp() -> String {
 }
 
 fn main() {
+    // Before all else, so that it lies below what stays for good.
+    spare::open();
     log::init(config::DATA_DIR, config::LOG_FILE);
     info!("New Vitas {}, target {} FPS", env!("CARGO_PKG_VERSION"), config::TARGET_FPS);
     #[cfg(for_emulator)]
@@ -593,6 +598,9 @@ fn main() {
         }
         if frame % 32 == 0 {
             cpu::keep_awake();
+            if world.as_ref().is_some_and(|w| w.watched()) {
+                cpu::keep_lit();
+            }
         }
         frame = frame.wrapping_add(1);
     }
@@ -600,6 +608,11 @@ fn main() {
     info!("Shutting down");
     drop(motion);
     mem::report("exit", arena_size, gfx.ram_pool, gfx.vram_pool);
+    // Nothing of the game still plays, draws or reads as the process ends: the console stood
+    // still once after an exit with all of it running (2026-12-26).
+    audio::stop();
+    rayon::broadcast(|_| ());
+    unsafe { sys::glFinish() };
     drop(arena);
     log::shutdown();
     unsafe { sys::sceKernelExitProcess(0) };

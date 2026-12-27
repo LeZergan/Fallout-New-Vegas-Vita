@@ -104,7 +104,7 @@ pub fn init() -> Option<Gfx> {
         sys::vglSetParamBufferSize(config::GXM_PARAMETER_BUFFER);
         // Other sizes, to compare.
         #[cfg(feature = "devscript")]
-        for mib in [8, 16, 32] {
+        for mib in [8, 16, 32, 40, 48] {
             if crate::blackbox::lab(&format!("pb{mib}")) {
                 sys::vglSetParamBufferSize(mib << 20);
                 crate::info!("Lab: a parameter buffer of {mib} MiB");

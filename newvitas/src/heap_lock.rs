@@ -58,6 +58,30 @@ unsafe extern "C" fn __wrap___malloc_unlock(_: *mut c_void) {
     unsafe { sceKernelUnlockLwMutex(WORK.0.get().cast(), 1) };
 }
 
+/// Who held the lock in the longest wait of 8 ms or more: the wait (µs), how long that thread ran
+/// of it (µs), its own priority, its core, what it waited for itself and its name.
+#[cfg(feature = "devscript")]
+static WHO: [AtomicU32; 13] = [const { AtomicU32::new(0) }; 13];
+
+/// A thread as the kernel tells of it (SceKernelThreadInfo, 0x7C bytes).
+#[cfg(feature = "devscript")]
+fn told(id: c_int) -> [u32; 0x7C / 4] {
+    let mut t = [0u32; 0x7C / 4];
+    t[0] = 0x7C;
+    unsafe { crate::sys::sceKernelGetThreadInfo(id, t.as_mut_ptr().cast()) };
+    t
+}
+
+/// What [`WHO`] has, for the log; it starts at nothing again.
+#[cfg(feature = "devscript")]
+pub fn take_who() -> Option<String> {
+    let w = WHO.each_ref().map(|a| a.swap(0, Relaxed));
+    let name: Vec<u8> = w[5..].iter().flat_map(|x| x.to_le_bytes()).take_while(|b| *b != 0).collect();
+    (w[0] > 0).then(|| {
+        format!("{:.1} ms for {} (priority {}, core {}), which ran {:.1} ms of it and waited for {:x}", w[0] as f32 / 1000.0, String::from_utf8_lossy(&name), w[2], w[3], w[1] as f32 / 1000.0, w[4])
+    })
+}
+
 /// The thread that holds the lock, and its priority.
 fn holder() -> Option<(c_int, c_int)> {
     // SceKernelLwMutexInfo: `currentOwnerId` at 0x38 of 0x40 bytes.
@@ -88,6 +112,8 @@ fn wait_and_lift() {
             unsafe { crate::sys::sceKernelChangeThreadPriority(id, own) };
         }
     };
+    #[cfg(feature = "devscript")]
+    let first = holder().map(|h| (h, told(h.0)));
     loop {
         if lift {
             if let Some((id, priority)) = holder().filter(|h| lifted.is_none_or(|l| l.0 != h.0)) {
@@ -104,6 +130,17 @@ fn wait_and_lift() {
         }
     }
     settle(&mut lifted);
+    #[cfg(feature = "devscript")]
+    if let Some(((id, own), was)) = first {
+        let us = (crate::now_us() - began) as u32;
+        if us > 8000 && us > WHO[0].load(Relaxed) {
+            let now = told(id);
+            let ran = now[0x60 / 4].wrapping_sub(was[0x60 / 4]);
+            for (to, v) in WHO.iter().zip([us, ran, own as u32, was[0x50 / 4], was[0x54 / 4]].into_iter().chain(was[2..10].iter().copied())) {
+                to.store(v, Relaxed);
+            }
+        }
+    }
     WAITS.fetch_add(1, Relaxed);
     #[cfg(feature = "devscript")]
     crate::waits::heap((crate::now_us() - began) as u32 + PATIENCE_US);
