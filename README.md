@@ -1,62 +1,65 @@
-# New Vitas
+# Fallout New Vegas PS Vita edition
 
-An open-source, clean-room port of **Fallout: New Vegas** for the **PlayStation Vita**, built on top of [NVForever](https://github.com/LootJunkieAzza/NVForever)'s format and game-simulation crates with a custom Vita engine and renderer written from scratch in Rust (`vitaGL` / GXM).
+An unofficial, open-source engine that plays **Fallout: New Vegas** on a real **PlayStation Vita**, from *your own copy* of the PC game. Written in Rust, with its own renderer for the Vita.
 
-Like NVForever, it runs on the data files from *your own copy* of the game (Steam, GOG, or Epic Games; base game plus optional DLCs). It ships no Bethesda content and contains no Bethesda or Gamebryo code.
+**Version 0.9.0**, an early release. No game files are included, and none may be shared here.
 
-New Vitas is not affiliated with or endorsed by Bethesda Softworks, ZeniMax Media, Microsoft, Obsidian Entertainment, or Sony Interactive Entertainment. See [LICENSE](LICENSE) and [nvforever/LEGAL.md](nvforever/LEGAL.md).
+**Contents:** [What works](#what-works) · [Speed](#speed) · [What you need](#what-you-need) · [Install](#install) · [Controls](#controls) · [Mods and PC saves](#mods--importing-pc-saves) · [Known limits](#known-limits) · [Build it yourself](#build-it-yourself) · [Where things are](#where-things-are) · [Credits](#credits-and-licence)
 
-## What's in the Vita port
+## What works
 
-The goal is to get as close to 1:1 *New Vegas* as the handheld allows, while feeling native on the Vita instead of like a cramped PC port:
+- **Story:** all four endings (NCR, Legion, Mr. House, Yes Man) run from the start of their story to the credits.
+- **Quests and companions:** about forty side quests, and Boone, Cass, Veronica, Raul, Arcade and ED-E.
+- **Fighting:** V.A.T.S., guns, melee, explosives, limb damage, ragdolls and looting.
+- **The rest of the game:** voices with lip movement, perks and levels, crafting, trading, lockpicking, hacking, casino games, Caravan, radio, weather and hardcore mode.
+- **Made for the Vita:** touch works in the menus, the rear pad opens V.A.T.S., and the gyro can help with aiming.
+- **Any PC copy:** the cooker takes any shop's version in any language, with or without add-ons.
 
-- **Full game simulation:** quests, scripts, dialogue with voices and lip-sync, S.P.E.C.I.A.L., skills, perks, traits, FaceGen character creation (using the Vita's native on-screen keyboard to type your name), V.A.T.S., ranged and melee combat (iron sights, ammo swapping, weapon mods, condition/repair, DT/DR, frontal melee blocking, crippled limbs, dismemberment and ragdolls), stealth and crime, lockpicking, terminal hacking, crafting, barter, Caravan, casino tables, companions, radio stations, weather and hardcore mode.
-- **Front touchscreen everywhere:** you can play menus almost entirely by touch — Pip-Boy tabs, sub-pages, items, dropping/hotkeying gear, fast travel on the map, radio stations, dialogue choices, loot and barter lists, category headers, crafting recipes, repair services, level-up points, the sleep/wait slider, pause/settings/saves, terminal entries, hacking dump words, lockpicking, Caravan cards, and radial wheels. Out in the world, holding your finger on loose objects or ragdoll bodies lets you grab, carry, and throw them.
-- **Rear touchpad & gyro aiming:** a quick single-finger tap on the back touchpad opens **V.A.T.S.** (filtered so just resting your fingers on the back of the Vita won't trigger it by accident), and you can use the motion sensor / gyroscope for fine aiming while looking down sights (`L`), adjustable in Settings.
-- **Vita button layout:**
-  - Short press **Circle** opens the Pip-Boy; holding **Circle** toggles the Pip-Boy light.
-  - **D-Pad Up** opens an 8-slot quick-select wheel (bind weapons or aid with **START** in the Pip-Boy, then pick with the stick, D-pad, or touch).
-  - **D-Pad Left** swaps ammo types; **D-Pad Down** toggles sneak.
-  - **L** aims down sights with guns, or raises your guard to block frontal hits with melee weapons and fists.
-  - **Triangle** jumps in the world, or drops the selected item in the Pip-Boy.
+The endings, quests and companions were checked on a real Vita by test scripts. Nobody has played it by hand from the first minute to the last yet.
 
-## Performance & Vita setup
+## Speed
 
-Fitting *New Vegas* onto a 2011 handheld takes some heavy lifting. On PC, a tool pre-cooks your game's meshes, textures, navmeshes, sounds, and quest state into formats the Vita can stream fast across all 4 CPU cores without blowing through RAM.
+Measured on a real Vita at 960x544. The aim is 30 frames a second.
 
-- **Target:** **30 FPS** at native `960×544`, streaming a `3×3` grid of exterior cells around the player plus `20×20` cells of distant LOD.
-- **Memory:** uses Vita extra-RAM mode (`DMR.skprx`, up to ~`381 MiB` main RAM) alongside a strict `38 MiB` LRU VRAM texture cache so the Mojave, NPCs, audio, and `game.snap` quest state all fit together without crashing on cell transitions.
-- **Clocks:** the game sets the highest clocks an app may set itself (CPU `444`, bus `222`, GPU `222`, crossbar `166 MHz`); the system puts its own back when the game closes. No overclocking plugin is needed. An empty file `ux0:data/newvitas/stock-clocks.txt` keeps the system's clocks. `CapUnlocker.skprx`, which opens the 4th core for background streaming and audio, is strongly recommended.
+| Where | Average | Lowest second |
+|---|---|---|
+| Endings, whole route | about 29 | 21 to 28 |
+| 83 rooms, average of each | 28 or more | not listed |
+| Hoover Dam battle | 29 | 24 |
+| Biggest test fights | 26 to 27 | about 21 |
+| Jacobstown forest | 22 to 29 | lower at night |
+
+## What you need
+
+- A PS Vita or PlayStation TV with HENkaku or Enso, and **Enable Unsafe Homebrew** on in HENkaku Settings.
+- `ur0:data/libshacccg.suprx` (made by ShaRKBR33D, for one).
+- Recommended, under `*KERNEL` in `ur0:tai/config.txt`: `DMR.skprx` (more memory) and `CapUnlocker.skprx` (the fourth processor core).
+- About 6 GB free on the memory card, and about 14 GB on the PC while cooking.
+- Your own copy of Fallout: New Vegas for the PC.
 
 ## Install
 
-### 1. Prepare your PS Vita
-- HENkaku / Enso with **Enable Unsafe Homebrew** turned on in HENkaku Settings.
-- `ur0:data/libshacccg.suprx` installed (required by `vitaGL` for shader compilation, e.g. via ShaRKBR33D or PIB Configuration).
-- Recommended kernel plugins under `*KERNEL` in `ur0:tai/config.txt`:
-  - `DMR.skprx` (unlocks extra main RAM needed for full world + quest state)
-  - `CapUnlocker.skprx` (lets worker and audio threads use the 4th CPU core)
-- Optional: [GameOS](https://github.com/shoui520/PSP2-GameOS), which restarts the console for one app alone, with more memory and locked top clocks. When it is installed and active, the game asks at each start whether to restart into it; *No* plays on the normal system. Inside it, quitting the game brings the console back to the normal system, and names are typed on the game's own keyboard. The two plugins above are not needed there. Same `.vpk`, same saves. (Not tried on a console yet.)
+Both files are on the [Releases](https://github.com/LeZergan/Fallout-New-Vegas-PS-Vita-edition/releases) page.
 
-### 2. Cook your game files on PC
-1. Install your own copy of *Fallout: New Vegas* on Windows (Steam, GOG, or Epic Games; DLCs are detected and included automatically if you have them).
-2. Unpack `newvitas-cooker` **outside** the game folder and double-click `nvv-cooker.exe`. If it doesn't find your install, drop the game's folder onto its icon (it remembers it).
-3. Want mods? Put them, just as downloaded, in the `mods` folder next to it, and run it again (see [Mods](#mods)).
+1. **On the PC:** unpack the cooker zip into a folder of its own, outside the game's folder. Start `New Vitas Cooker.exe` and press **Cook**. It only reads your game, and makes the data the Vita needs.
+2. **Copy:** on the Vita open VitaShell, press SELECT and connect USB. In the cooker press **Copy to the Vita**.
+3. **On the Vita:** install the `.vpk` with VitaShell and start the game.
 
-Cooking needs around **14 GB** of free space while working (the finished folder is about **5 GB** for the base game). If you close it partway through, run it again: it goes on from where it stopped, and later runs only do what changed. Your PC game folder is only read, never modified. `nvv-cooker.exe --help` lists the options.
+By hand, copy the finished `cooked` folder (without `_work`) to `ux0:data/newvitas/cooked`.
 
-### 3. Copy to the Vita & play
-1. With the Vita connected through VitaShell's USB (SELECT), the cooker offers to copy everything itself, and only what changed. By hand (FTP), copy the generated `cooked` folder (without `_work`) to:
-   ```text
-   ux0:data/newvitas/cooked
-   ```
-2. Install `newvitas.vpk` through VitaShell and launch **New Vitas**.
+**Updating:** install the new `.vpk` over the old one; saves stay. Then press **Update the game's data** in the new cooker and copy again.
 
-The memory card has to be the one the Vita sees as `ux0:` (an SD2Vita card mounted as `ux0:` works). If the game finds no cooked data it says so and closes.
+Saves, settings and `log.txt` are in `ux0:data/newvitas/`. Never share the cooked folder: it is made from your game.
 
-The base game is what is tested today; the story DLCs are cooked when you have them but have not been played through yet.
+> The program, the cooker and the data folder still carry the name of the project this is based on, New Vitas.
 
-Settings, saves, and `log.txt` all live under `ux0:data/newvitas/`. Never share cooked folders — they are built from your own copy of the game for personal use.
+## Controls
+
+- **Circle:** Pip-Boy. Hold it for the light.
+- **D-pad:** up opens the quick-select wheel, left changes ammo, down sneaks.
+- **L:** aim, or block with melee weapons. **R:** attack.
+- **Square:** reload. **Triangle:** jump. **Cross:** use, talk, search.
+- **Rear pad:** a quick tap opens V.A.T.S.
 
 ## Mods & importing PC saves
 
@@ -82,39 +85,56 @@ nvv-fosimport.exe "C:\Users\<you>\Documents\My Games\FalloutNV\Saves\Save 12.fos
 
 Then copy the generated save slot folder into `ux0:data/newvitas/saves/`. Your original `.fos` file is only read.
 
-## Building from source
+## Known limits
+
+- The add-ons are cooked when your copy has them, but their stories have not been played through on the Vita.
+- Short stutters while a new place loads. Forests and the largest fights can fall below 30.
+- After many starts in one day it can run a few frames slower. Restarting the Vita brings the speed back.
+- Lamps in rooms that should go out by day stay lit, and a few quiet sounds are missing.
+- Mods that need a script extender (xNVSE) or graphics injectors (ENB) do not work.
+
+**Reporting a fault:** say where you were and what you did, and add `log.txt`. Never add game files, cooked data or saves from others.
+
+## Build it yourself
+
+Needs [Rust](https://rustup.rs) nightly with `rust-src`, Python 3.11 or later, and a hard-float [VitaSDK](https://vitasdk.org/).
 
 ```powershell
-git clone --recurse-submodules --branch newvitas-source https://github.com/elpepi21/NVForever.git NewVitas
+git clone --recurse-submodules https://github.com/LeZergan/Fallout-New-Vegas-PS-Vita-edition.git
 ```
 
-Needs [Rust](https://rustup.rs) and Python 3.11+.
-
-### PC cooker & tools (Windows)
-```powershell
-cd newvitas
-powershell -File package-cooker.ps1
-```
-Builds all host cooking binaries in release mode and bundles them with NVForever's format schemas into `newvitas/dist/newvitas-cooker/`.
-
-### PS Vita `.vpk` (Windows)
-With a hard-float [VitaSDK](https://vitasdk.org/) and nightly Rust (`rust-src`), no WSL needed:
+The `.vpk`, from the repository's folder (Windows; on Linux use `newvitas/build-vpk.sh`):
 
 ```powershell
 python newvitas/tools/build_vpk.py --sdk C:\path\to\vitasdk
 ```
-The package holds only New Vitas's own pictures (`newvitas/art`), the GPL and the licences of the libraries used. `--local-art` packs pictures of your own from `newvitas/static/sce_sys` instead; do not share a package with art you do not own.
 
-### PS Vita `.vpk` (Linux, WSL)
-The same script, through `newvitas/build-vpk.sh` (it takes the VitaSDK from `vita-env.sh` or `$VITASDK`). Both write `newvitas/out/newvitas.vpk`, plus `newvitas/out/newvitas.unstripped.elf` with debug line tables for `arm-vita-eabi-addr2line` on crash dumps. A build with test features (`--features devscript`) is `newvitas-lab.vpk`: never share that one.
+The cooker, from the `newvitas` folder:
 
-## Bugs & logs
+```powershell
+powershell -File package-cooker.ps1
+```
 
-Crash dumps and runtime logs on the Vita are written to `ux0:data/newvitas/log.txt` (and `ux0:data/` `.psp2dmp` dumps). Never attach copyrighted game files or cooked assets when reporting issues.
+A build with `--features devscript` is for tests only: do not share it.
 
-## Credits & Licence
+## Where things are
 
-- **[NVForever](https://github.com/LootJunkieAzza/NVForever)** (`LootJunkieAzza` and contributors) — clean-room *Fallout: New Vegas* format parsers, world/combat rules, AI, and script/quest simulation crates that power the game layer.
-- **[VitaSDK](https://vitasdk.org/)** and **[vitaGL](https://github.com/Rinnegatamante/vitaGL)** (`Rinnegatamante`) — PS Vita toolchain and OpenGL/GXM driver.
+| Place | What it is |
+|---|---|
+| `newvitas/src` | The game on the Vita |
+| `newvitas/crates` | Renderer, game rules, physics and the cooker's tools |
+| `newvitas/tools` | Build scripts |
+| `newvitas/vitagl` | Changes to vitaGL |
+| `nvforever` | The engine it builds on, kept on this repository's `engine` branch |
 
-Licensed under **GPL-3.0-or-later**; see [LICENSE](LICENSE) and [nvforever/LEGAL.md](nvforever/LEGAL.md).
+## Credits and licence
+
+- **[New Vitas](https://github.com/elpepi21/NVForever)** by `elpepi21`: the Vita port this edition is forked from.
+- **[NVForever](https://github.com/LootJunkieAzza/NVForever)** by `LootJunkieAzza` and contributors: file formats, game rules and scripts.
+- **[vitaGL](https://github.com/Rinnegatamante/vitaGL)** by `Rinnegatamante` and **[VitaSDK](https://vitasdk.org/)**.
+- **[GameOS SDK](https://github.com/shoui520/PSP2-GameOS)** by `shoui520`.
+- A public decompilation project of the game served as reference for how it behaves; comments in the code name the places.
+
+Free software under **GPL-3.0-or-later**, see [LICENSE](LICENSE) and [nvforever/LEGAL.md](https://github.com/LeZergan/Fallout-New-Vegas-PS-Vita-edition/blob/engine/LEGAL.md).
+
+Not made by, endorsed by or affiliated with Bethesda Softworks, ZeniMax Media, Microsoft, Obsidian Entertainment or Sony Interactive Entertainment. *Fallout* and *Fallout: New Vegas* are trademarks of their owners.
