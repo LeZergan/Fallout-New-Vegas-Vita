@@ -23,6 +23,8 @@ use std::time::Instant;
 const MAX_MODEL_READS: usize = 2;
 /// Times a worker asks again for textures of a model that came back empty.
 const READS_AGAIN: u8 = 3;
+/// How often a model, clip or skeleton the card refused is asked for again.
+const READS_REFUSED: u8 = 20;
 /// As many at once, and that long on uploads a frame, behind a loading picture.
 const LOADING_MODEL_READS: usize = 6;
 const LOADING_UPLOAD_MS: f32 = 16.0;
@@ -265,13 +267,25 @@ impl RigReads {
         }));
     }
 
-    fn collect(&mut self, cache: &mut HashMap<String, Option<Rc<SkelRt>>>) {
+    fn collect(&mut self, cache: &mut HashMap<String, Option<Rc<SkelRt>>>, mut refused: impl FnMut(&str) -> bool) {
         while let Ok((name, rig)) = self.rx.try_recv() {
             self.pending.remove(&name);
+            if rig.is_none() && refused(&name) {
+                continue;
+            }
             // Gameplay may already have loaded and adjusted the bind pose.
             cache.entry(name).or_insert_with(|| rig.map(Rc::new));
         }
     }
+}
+
+/// Whether a file that was not read is to be asked for again: the cook has it, and the card
+/// refused it now (it does now and then on the Vita). Kept as missing after one refusal, whoever
+/// needed it was invisible until the game was started again.
+fn refused(dir: &Path, counts: &mut HashMap<(&'static str, String), u8>, sub: &'static str, name: &str) -> bool {
+    let n = counts.entry((sub, name.to_string())).or_default();
+    *n = n.saturating_add(1);
+    *n <= READS_REFUSED && nvv_cooked::texpak::has_actor_file(dir, sub, name)
 }
 
 fn read_rig(dir: &Path, name: &str) -> Option<SkelRt> {
@@ -515,6 +529,15 @@ pub struct Pace {
     pub creature: bool,
 }
 
+/// A thing an actor holds while an idle plays: its model, the clip of its parts (by palette
+/// slot; None: they rest) and the bone it hangs from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prop {
+    pub model: String,
+    pub parts: Option<String>,
+    pub bone: String,
+}
+
 pub struct ActorSet {
     /// The world's set (`load`), whose draw is timed by part; the player's rigs (`empty`) are not.
     timed: bool,
@@ -529,6 +552,8 @@ pub struct ActorSet {
     pal_kept: HashMap<usize, (Vec<usize>, Rc<Vec<Vec<f32>>>)>,
     /// Frames drawn (the LOD's stagger).
     lod_frame: u32,
+    /// The level each was last drawn at (`cooked::steady`): people, loose things, moving ones.
+    levels: [HashMap<usize, u8>; 3],
     dir: PathBuf,
     /// The interiors' lamps by cell: what moves in a room is lit by them ([`crate::lamps`]).
     pub lamps: HashMap<u32, Vec<crate::lamps::Lamp>>,
@@ -592,7 +617,8 @@ pub struct ActorSet {
     // Player rigs only, keyed by their selected arm clip.
     weapon_motion: HashMap<String, (Rc<ModelRt>, Rc<AnimRt>)>,
     /// A change laid over an actor's whole pose (model space), its weapon included: the
-    /// first-person arms brought up onto the eye down the sights (true iron sights).
+    /// first-person arms brought up onto the eye down the sights (true iron sights), and
+    /// people and creatures brought onto the ground under their feet.
     pub adjust: HashMap<usize, Mat4>,
     /// Models drawn at an actor's weapon node, each with its place under the node (the
     /// muzzle flash), while `attached_on`.
@@ -612,6 +638,8 @@ pub struct ActorSet {
     /// talking gesture): its clip, its time and its weight (0 to 1, its fades), laid over
     /// the bones the clip moves (the game's `crate::gameidles` drives it).
     pub idle_layer: HashMap<usize, (String, f32, f32)>,
+    /// What an actor holds while its idle plays (ANIO), with the idle clip's time.
+    pub props: HashMap<usize, (Vec<Prop>, f32)>,
     /// An actor standing (`Clip::Idle`) that turns on the spot: the turn clip played as its
     /// base clip instead of its idle, and how far in.
     pub turning: HashMap<usize, (String, f32)>,
@@ -685,6 +713,8 @@ pub struct ActorSet {
     clips_pending: std::collections::HashSet<String>,
     /// How often a model's empty textures were asked for again ([`READS_AGAIN`] at most).
     read_again: HashMap<String, u8>,
+    /// How often a file the cook has was not read ([`refused`]).
+    reads_refused: HashMap<(&'static str, String), u8>,
     /// Longest main-thread upload in one frame since the last `take_upload_ms`.
     upload_ms_max: f32,
 }
@@ -878,6 +908,7 @@ impl ActorSet {
             pose_kept: HashMap::new(),
             pal_kept: HashMap::new(),
             lod_frame: 0,
+            levels: Default::default(),
             dir: dir.to_path_buf(),
             lamps: crate::lamps::read(dir),
             placed,
@@ -913,6 +944,7 @@ impl ActorSet {
             overlay: HashMap::new(),
             overlay_whole: HashSet::new(),
             idle_layer: HashMap::new(),
+            props: HashMap::new(),
             turning: HashMap::new(),
             face: HashMap::new(),
             ragdoll: HashMap::new(),
@@ -946,6 +978,7 @@ impl ActorSet {
             clip_rx,
             clips_pending: Default::default(),
             read_again: Default::default(),
+            reads_refused: Default::default(),
             rigs: RigReads::new(), rigs_wanted: Vec::new(),
             upload_ms_max: 0.0,
         }))
@@ -962,6 +995,7 @@ impl ActorSet {
             pose_kept: HashMap::new(),
             pal_kept: HashMap::new(),
             lod_frame: 0,
+            levels: Default::default(),
             dir: dir.to_path_buf(),
             lamps: HashMap::new(),
             placed: Vec::new(),
@@ -999,6 +1033,7 @@ impl ActorSet {
             overlay: HashMap::new(),
             overlay_whole: HashSet::new(),
             idle_layer: HashMap::new(),
+            props: HashMap::new(),
             turning: HashMap::new(),
             face: HashMap::new(),
             ragdoll: HashMap::new(),
@@ -1032,6 +1067,7 @@ impl ActorSet {
             clip_rx,
             clips_pending: Default::default(),
             read_again: Default::default(),
+            reads_refused: Default::default(),
             rigs: RigReads::new(), rigs_wanted: Vec::new(),
             upload_ms_max: 0.0,
         })
@@ -1073,7 +1109,7 @@ impl ActorSet {
         if self.sync || self.skeletons.contains_key(&name) {
             return true;
         }
-        self.rigs.collect(&mut self.skeletons);
+        self.rigs.collect(&mut self.skeletons, |name| refused(&self.dir, &mut self.reads_refused, "skeletons", name));
         if self.skeletons.contains_key(&name) {
             return true;
         }
@@ -1578,6 +1614,10 @@ impl ActorSet {
             if let Some((c, _, _)) = self.idle_layer.get(&i) {
                 keep_anims.insert(c.as_str());
             }
+            if let Some((props, _)) = self.props.get(&i) {
+                keep_models.extend(props.iter().map(|p| p.model.as_str()));
+                keep_anims.extend(props.iter().filter_map(|p| p.parts.as_deref()));
+            }
         }
         for o in self.objects.iter().chain(&self.loose) {
             if o.shown && o.place == here {
@@ -2010,7 +2050,15 @@ impl ActorSet {
         let t = std::time::Instant::now();
         let bytes = nvv_cooked::texpak::read_actor_file(dir, "models", name)?;
         let t1 = t.elapsed().as_micros() as u64;
-        let mut f = ModelFile::from_bytes(&bytes).ok()?;
+        let mut f = match ModelFile::from_bytes(&bytes) {
+            Ok(f) => f,
+            Err(e) => {
+                MODELS_BROKEN.fetch_add(1, Relaxed);
+                let mut said = BROKEN_MODEL.lock().unwrap_or_else(|p| p.into_inner());
+                said.get_or_insert_with(|| format!("{name}: {e}"));
+                return None;
+            }
+        };
         sockets::fit(&mut f);
         let t2 = t.elapsed().as_micros() as u64;
         let wanted: Vec<String> = {
@@ -2097,11 +2145,19 @@ impl ActorSet {
         None
     }
 
+    /// See [`refused`].
+    fn refused(&mut self, sub: &'static str, name: &str) -> bool {
+        refused(&self.dir, &mut self.reads_refused, sub, name)
+    }
+
     /// Uploads models the workers read, within the frame budget.
     fn collect(&mut self, r: &mut Renderer, spawn: &dyn Fn(Box<dyn FnOnce() + Send>)) {
-        self.rigs.collect(&mut self.skeletons);
+        self.rigs.collect(&mut self.skeletons, |name| refused(&self.dir, &mut self.reads_refused, "skeletons", name));
         while let Ok((name, a)) = self.clip_rx.try_recv() {
             self.clips_pending.remove(&name);
+            if a.is_none() && self.refused("anims", &name) {
+                continue; // asked for again by the next draw
+            }
             let a = a.map(|a| Rc::new(AnimRt { fps: a.fps.max(1.0), bones: a.bones.iter().map(|&b| b as usize).collect(), frames: a.frames }));
             self.anims.insert(name, a);
         }
@@ -2131,6 +2187,9 @@ impl ActorSet {
             }
             self.read_again.remove(&name);
             self.pending.remove(&name);
+            if load.is_none() && self.refused("models", &name) {
+                continue;
+            }
             self.upload(r, &name, load);
         }
         self.upload_ms_max = self.upload_ms_max.max(t.elapsed().as_secs_f32() * 1000.0);
@@ -2276,6 +2335,7 @@ impl ActorSet {
         // Poses kept only for those still near (in order: `near` rises).
         self.pose_kept.retain(|k, _| near.binary_search(k).is_ok());
         self.pal_kept.retain(|k, _| near.binary_search(k).is_ok());
+        self.levels[0].retain(|k, _| near.binary_search(k).is_ok());
         // Behind a loading picture the nearest are asked for first.
         if self.loading {
             near.sort_by(|a, b| self.states[*a].pos.distance_squared(camera).total_cmp(&self.states[*b].pos.distance_squared(camera)));
@@ -2342,7 +2402,7 @@ impl ActorSet {
             }
             // Lit at the chest.
             let light = crate::lamps::lit(room_light, &lamps, st.pos + Vec3::Z * 80.0 * p.scale);
-            let level = level(r.people_pixels, viewproj, camera, c, rad, p.scale.abs());
+            let level = level(&mut self.levels[0], i, r.people_pixels, viewproj, camera, c, rad, p.scale.abs());
             let over = self.overlay.get(&i).cloned().and_then(|(c, t)| Some((self.anim_async(&c, spawn)?, c, t)));
             let whole = self.overlay_whole.contains(&i);
             let whole_clip = drawn_clip;
@@ -2523,7 +2583,8 @@ impl ActorSet {
             }
             let over = self.texture_override.get(&i).copied();
             let highlight = self.highlight.filter(|h| h.0 == i).or_else(|| self.spotted.contains(&i).then_some((i, Some(0), self.spot_glow.0, self.spot_glow.1)));
-            let fade = 1.0 - self.opacity.get(&i).copied().unwrap_or(1.0);
+            // Gone by the end of the reach bit by bit, not at one step.
+            let fade = 1.0 - self.opacity.get(&i).copied().unwrap_or(1.0) * nearness(st.pos.distance(camera), ACTOR_DISTANCE);
             let screen = self.screen_face.get(&i).map(|&to| (self.screen_faces.as_slice(), to));
             // The clips that show, the one on top first.
             // The dead: only what their skeleton's death clip leaves (the original plays its
@@ -2586,6 +2647,36 @@ impl ActorSet {
                     }
                 }
             }
+            // What it holds while its idle plays, on the bone the model names; one hung from
+            // the root was made against where that rests, which clips hold at the actor's
+            // place [NVForever anim_objects.rs, held_root_bind].
+            if let Some((props, t)) = self.props.get(&i).filter(|_| !st.dead).cloned() {
+                for prop in &props {
+                    let Some(b) = sk.names.iter().position(|n| n.eq_ignore_ascii_case(&prop.bone)) else { continue };
+                    let Some(pm) = self.model(r, &prop.model, spawn) else { continue };
+                    let on = if prop.bone.eq_ignore_ascii_case("Bip01") { sk.inv_bind_world.get(b).map(|m| m.inverse()) } else { world.get(b).copied() };
+                    let Some(on) = on else { continue };
+                    let at = world_m * Mat4::from(on);
+                    let motion = match prop.parts.as_deref() {
+                        // Not shown before its clip is in: its parts rest elsewhere.
+                        Some(c) => match self.anim_async(c, spawn).filter(|a| a.frames.len() >= 2 && pm.palette.len() <= 32 && a.bones.iter().all(|&b| b < pm.palette.len())) {
+                            Some(a) => Some(a),
+                            None => continue,
+                        },
+                        None => None,
+                    };
+                    let mut palette = [0.0; 32 * 12];
+                    let palette = match &motion {
+                        Some(a) => {
+                            let palette = &mut palette[..pm.palette.len() * 12];
+                            weapon_palette(palette, a, t);
+                            &*palette
+                        }
+                        None => &ONE_BONE[..],
+                    };
+                    self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &pm, palette, viewproj, &at, camera, light, None, &SkinLook { fade, ..Default::default() }, None, [None; 2], None, level) };
+                }
+            }
             self.stats.drawn += 1;
         }
         self.placed = placed;
@@ -2598,9 +2689,9 @@ impl ActorSet {
         }
         mark(4, &mut t);
         let off = r.people_pixels;
-        let level_of = |m: &ModelRt, at: &Mat4| {
+        let level_of = |kept: &mut HashMap<usize, u8>, i: usize, m: &ModelRt, at: &Mat4| {
             let scale = at.x_axis.truncate().length();
-            level(off, viewproj, camera, at.transform_point3(m.center), m.radius * scale, scale)
+            level(kept, i, off, viewproj, camera, at.transform_point3(m.center), m.radius * scale, scale)
         };
         for o in objects {
             let Some(m) = self.model(r, &o.model, spawn) else { continue };
@@ -2609,7 +2700,7 @@ impl ActorSet {
                 drew_any = true;
             }
             let light = &crate::lamps::lit(room_light, &lamps, o.world.transform_point3(m.center));
-            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture.map(|t| r.textures.get(t)), level_of(&m, &o.world)) };
+            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture.map(|t| r.textures.get(t)), level_of(&mut HashMap::new(), 0, &m, &o.world)) };
         }
         mark(5, &mut t);
         // The loose objects: within their distance (a small one nearer) and the view.
@@ -2646,9 +2737,11 @@ impl ActorSet {
                 ([65535.0; 4], [c[0], c[1], c[2], k])
             });
             let light = &light;
-            let look = SkinLook { foliage: self.loose_foliage.get(index).copied().unwrap_or(false), glow, ..Default::default() };
+            let fade = 1.0 - nearness(d, if rad < SMALL_RADIUS { SMALL_DISTANCE } else { LOOSE_DISTANCE });
+            let look = SkinLook { foliage: self.loose_foliage.get(index).copied().unwrap_or(false), glow, fade, ..Default::default() };
+            let level = level_of(&mut self.levels[1], index, &m, &o.world);
             self.stats.triangles += unsafe {
-                draw_model_skin(r, &self.programs, &m, &ONE_BONE, &loose_vp, &o.world, camera, light, o.texture.map(|t| r.textures.get(t)), &look, None, [None; 2], None, level_of(&m, &o.world))
+                draw_model_skin(r, &self.programs, &m, &ONE_BONE, &loose_vp, &o.world, camera, light, o.texture.map(|t| r.textures.get(t)), &look, None, [None; 2], None, level)
             };
         }
         self.loose = loose;
@@ -2704,8 +2797,11 @@ impl ActorSet {
             }
             let light = &crate::lamps::lit(room_light, &lamps, c);
             let playing: Vec<(&str, f32, bool)> = o.clip.iter().map(|(c, t, hold)| (c.as_str(), *t, *hold)).collect();
-            let look = SkinLook { states: look_states(&m, &playing), ..Default::default() };
-            self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &m, pal, viewproj, &o.world, camera, light, None, &look, None, [None; 2], None, level_of(&m, &o.world)) };
+            let reach = if o.afar || rad >= SCENE_RADIUS || (rad >= BIG_RADIUS && !m.looks.is_empty()) { SCENE_DISTANCE } else if rad >= BIG_RADIUS { ACTOR_DISTANCE } else if rad >= SMALL_RADIUS { LOOSE_DISTANCE } else { SMALL_DISTANCE };
+            let fade = if o.afar { 0.0 } else { 1.0 - nearness(d, reach) };
+            let look = SkinLook { states: look_states(&m, &playing), fade, ..Default::default() };
+            let level = level_of(&mut self.levels[2], k, &m, &o.world);
+            self.stats.triangles += unsafe { draw_model_skin(r, &self.programs, &m, pal, viewproj, &o.world, camera, light, None, &look, None, [None; 2], None, level) };
         }
         if let (Place::Interior(cell), false) = (place, lamps.is_empty()) {
             self.lamps.insert(cell, lamps);
@@ -3221,6 +3317,12 @@ impl PoseJob<'_> {
 }
 
 /// Uploads a cooked model and the textures it names that are not up yet.
+/// Models whose bytes were read and are no model, since the start, and the first of them not
+/// told yet: a pack older than its index gives such, and nothing but a person not drawn, or
+/// the player's stand-in, told of it (the Vita, 2026-12-27).
+pub static MODELS_BROKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BROKEN_MODEL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// Models read since the last stats line.
 pub static MODELS_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Where reading models went since the start, microseconds: the file read, its unpacking and
@@ -3380,6 +3482,13 @@ fn upload_model(r: &mut Renderer, dir: Option<&Path>, f: &ModelFile, tex: &[(Str
     ModelRt { palette: f.palette.iter().map(|&p| p as usize).collect(), batches, tex_ids: retained_tex, custom, file_index, levels, unlit, skin, shine, falloff, looks: Vec::new(), center: (lo + hi) * 0.5, radius: size.length() * 0.5, body_size, half: size * 0.5, additive: f.batches.iter().any(|b| b.alpha & 0x0F == 3), file_batches }
 }
 
+/// How solid what is drawn within `reach` is at distance `d`: whole, then see-through over the
+/// last tenth of the way [the original's BSFadeNode fades objects by their distance; the
+/// tenth is design].
+fn nearness(d: f32, reach: f32) -> f32 {
+    ((reach - d) / (reach * 0.1)).clamp(0.0, 1.0)
+}
+
 /// How far off a person or a thing may look for its distance, in pixels.
 pub const LOD_PIXELS: f32 = 1.5;
 /// Half the Vita's screen height, pixels.
@@ -3388,11 +3497,15 @@ const SCREEN_HALF: f32 = 272.0;
 const STILL_FACE: usize = 2;
 
 /// The level of detail of a model around `center`, `radius` large and drawn `scale` times its
-/// size.
-fn level(off: f32, viewproj: &Mat4, camera: Vec3, center: Vec3, radius: f32, scale: f32) -> usize {
+/// size; `kept`: what number `i` was last drawn at (`cooked::steady`).
+#[allow(clippy::too_many_arguments)]
+fn level(kept: &mut HashMap<usize, u8>, i: usize, off: f32, viewproj: &Mat4, camera: Vec3, center: Vec3, radius: f32, scale: f32) -> usize {
     // Pixels a unit takes up at distance 1: the projection's vertical scale (a scope's is larger).
     let up = Vec3::new(viewproj.x_axis.y, viewproj.y_axis.y, viewproj.z_axis.y).length() * SCREEN_HALF;
-    level_at(off, center.distance(camera) - radius, up * scale)
+    let was = kept.entry(i).or_insert(crate::cooked::NO_LEVEL);
+    let l = crate::cooked::steady(*was, center.distance(camera) - radius, |away| level_at(off, away, up * scale));
+    *was = l as u8;
+    l
 }
 
 fn level_at(off: f32, away: f32, up: f32) -> usize {
@@ -4054,7 +4167,7 @@ mod tests {
         let mut cache = HashMap::from([("a".to_owned(), Some(live.clone()))]);
         reads.tx.send(("b".to_owned(), None)).unwrap();
         reads.tx.send(("a".to_owned(), Some(skel_rt(&SkeletonFile::default())))).unwrap();
-        reads.collect(&mut cache);
+        reads.collect(&mut cache, |_| false);
         assert!(reads.pending.is_empty());
         assert!(cache["b"].is_none());
         assert!(Rc::ptr_eq(cache["a"].as_ref().unwrap(), &live));
@@ -4205,6 +4318,13 @@ mod tests {
         let at = |d: f32, zoom: f32| level_at(LOD_PIXELS, d, up * zoom);
         assert_eq!([at(-20.0, 1.0), at(90.0, 1.0), at(200.0, 1.0), at(600.0, 1.0), at(2000.0, 1.0)], [0, 0, 1, 2, 3]);
         assert_eq!(at(600.0, 8.0), 0);
+        // About where a level begins it does not come and go with every step.
+        let begins = (0..4000).map(|d| d as f32).find(|&d| at(d, 1.0) == 2).unwrap();
+        let mut kept = crate::cooked::NO_LEVEL;
+        let seen: Vec<usize> = [-3.0, 3.0, -3.0, 3.0, 40.0, -3.0].iter().map(|o| { kept = crate::cooked::steady(kept, begins + o, |d| at(d, 1.0)) as u8; kept as usize }).collect();
+        assert_eq!(seen, [1, 1, 1, 1, 1, 1]);
+        assert_eq!(crate::cooked::steady(1, begins * 1.2, |d| at(d, 1.0)), 2);
+        assert_eq!(crate::cooked::steady(2, begins - 3.0, |d| at(d, 1.0)), 1);
         // In step: a nearer one never has less.
         assert!((0..3000).map(|d| at(d as f32, 1.0)).is_sorted());
     }

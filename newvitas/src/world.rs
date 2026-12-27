@@ -624,6 +624,8 @@ pub struct World {
     /// The layers the player's body was last given (set again only when they change).
     player_layers: Option<nvv_render::actors::Layers>,
     layer_inputs: Option<(nvv_game::creator::Pick, Vec<u32>, [f32; 3])>,
+    /// Models that could not be read, once it has been told ([`nvv_render::actors::MODELS_BROKEN`]).
+    models_broken: u64,
     /// The player's look's files read ahead on a worker (`crate::gameact::LookAhead`), and the
     /// raw files it read, used by the look being made now.
     look_ahead: crate::gameact::LookAhead<(Option<nvv_game::creator::Pick>, Vec<u32>, [f32; 3])>,
@@ -648,6 +650,8 @@ pub struct World {
     /// NPCs the AI has drawn before (one already on furniture when first drawn is put
     /// straight on it).
     npc_seen: HashMap<usize, u32>,
+    /// How those near the player stand on the ground (`World::stand_people`).
+    stances: HashMap<usize, Stance>,
     /// Counts the AI's drawing rounds (for `npc_seen`).
     npc_tick: u32,
     /// The actor turning to the player who spoke to it ([`World::turn_to_me`]).
@@ -956,6 +960,8 @@ pub struct World {
     weather_fx: crate::rain::WeatherFx,
     /// The conversation line whose voice was started, and seconds since its voice ended.
     voice_line: Option<u64>,
+    /// The item whose pick-up sound played last, and when ([`Self::seconds`]).
+    item_heard: (u32, f32),
     voice_wait: f32,
     /// The player's weapon, its model in hand and the projection it is drawn with.
     gun: nvv_game::weapon::Gun,
@@ -2320,6 +2326,7 @@ pub fn load() -> Option<World> {
         player_pick: None,
         player_layers: None,
         layer_inputs: None,
+        models_broken: 0,
         look_ahead: Default::default(),
         look_raw: HashMap::new(),
         preview_turn: 0.0,
@@ -2344,6 +2351,7 @@ pub fn load() -> Option<World> {
         seat_move: None,
         npc_seats: HashMap::new(),
         npc_seen: HashMap::new(),
+        stances: HashMap::new(),
         npc_tick: 0,
         turning_to_me: None,
         seat_feet: Vec3::ZERO,
@@ -2540,6 +2548,7 @@ pub fn load() -> Option<World> {
         },
         ambient_logged: None,
         voice_line: None,
+        item_heard: (0, f32::MIN),
         voice_wait: 0.0,
         gun,
         in_hand: held,
@@ -2957,6 +2966,13 @@ const NPC_LOOP_HOLD: f32 = 0.3;
 impl World {
     pub fn frame(&mut self, pad: &sys::SceCtrlData, touch: Option<(f32, f32)>, back_tap: bool, dt: f32) -> FrameInfo {
         self.frame_from_us = crate::now_us();
+        // The first model that can't be read is told, once.
+        let broken = nvv_render::actors::MODELS_BROKEN.load(std::sync::atomic::Ordering::Relaxed);
+        if broken > 0 && self.models_broken == 0 {
+            self.models_broken = broken;
+            let first = nvv_render::actors::BROKEN_MODEL.lock().unwrap_or_else(|p| p.into_inner()).take().unwrap_or_default();
+            crate::info!("Models: one can't be read ({first}): the game data on the card is broken or mixed, copy it again");
+        }
         self.sound.frame();
         self.sound.loops_frame(dt);
         let buttons = pad.buttons;
@@ -3539,6 +3555,15 @@ impl World {
             }
             self.notices.push_back((n, if seconds > 0.0 { seconds + 2.0 * NOTICE_FADE } else { NOTICE_TIME }, sound, face));
         }
+        // An item a script gives (a plant's fruit) is heard as one picked up is
+        // (TESObjectREFR's AddItem, Actor::PlayPickUpSound @fnv 0x008aded0); not twice when it
+        // was the player's own hand that took it.
+        // One of what comes at once.
+        let given = self.game.take_item_sounds().into_iter().find(|&id| self.item_heard.0 != id || self.seconds - self.item_heard.1 > 0.5);
+        if let Some(id) = given {
+            self.item_heard = (id, self.seconds);
+            self.sound.item(id, true, None, self.eye, Vec3::X);
+        }
         for notice in self.game.take_achievement_notices() {
             self.achievement_notices.push_back(AchievementToast {
                 notice, left: NOTICE_TIME, drawn: false, logged: false,
@@ -3603,6 +3628,7 @@ impl World {
         let t = crate::now_us();
         self.turn_to_me(dt);
         self.npc_ai(dt, paused);
+        self.stand_people(dt);
         let t = self.ai_part("ai.npcs", "npc AI", t);
         for (k, name) in AI_NPC_PARTS.iter().enumerate() {
             self.record(name, AI_NPC_US[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0);
@@ -4233,16 +4259,16 @@ impl World {
                 Ok(None) => self.open_loot(c.id, &c.name),
                 Err(why) => {
                     crate::info!("Lockpick: {}: {why}", c.name);
-                    self.toast = Some((why, 2.5));
+                    self.refused(why);
                 }
             }
         } else if let (None, None, Some(k), true, Some(level)) = (self.npc, self.corpse, self.chest, cross, self.chest.and_then(|k| self.loot.containers[k].lock)) {
             // Locked: picked with the Lockpick skill at the lock's level or more.
             let skill = self.xp_rules.skills.iter().find(|s| s.0 == "Lockpick").map_or(0, |s| s.1);
             if (skill as u8) < level {
-                self.toast = Some((format!("{{This lock requires a Lockpick skill of %d to pick.|{level}}}"), 2.5));
+                self.refused(format!("{{This lock requires a Lockpick skill of %d to pick.|{level}}}"));
             } else if self.items.pins == 0 {
-                self.toast = Some(("No bobby pins".to_string(), 2.0));
+                self.refused("No bobby pins".to_string());
             } else {
                 self.start_lockpick(Pick::Container(k), level, self.items.pins as i32);
             }
@@ -4640,7 +4666,7 @@ impl World {
             let bright = if matches!(self.here(), Place::Interior(_)) { 0.4 } else { self.ambient_level as f32 / 100.0 };
             if let Some(ui) = self.ui.as_mut() {
                 let [strength, start, grows] = e.radial;
-                ui.screen_effect(nvv_render::ui::ScreenFx { blur: e.blur, double: e.double, time: self.played, radial: [strength, start, grows, 0.5, 0.5], glow: if self.in_menu { 0.0 } else { self.glow * self.quality.reach().glow },
+                ui.screen_effect(nvv_render::ui::ScreenFx { blur: e.blur, double: e.double, time: self.played, radial: [strength, start, grows, 0.5, 0.5], glow: if self.in_menu { 0.0 } else if !self.settings.glow { 0.0 } else { self.glow * self.quality.reach().glow },
                     over: nvv_render::ui::ScreenFx::over_under(bright) });
                 ui.screen_before(&mut self.renderer);
                 if let Some(e) = ui.screen_trouble() {
@@ -4651,8 +4677,14 @@ impl World {
             self.eyes.before(&mut self.renderer, &view, real_dt);
             // (The copy just made is of the last frame, and went by that one's view.)
             self.renderer.seen_from = viewproj;
-            self.quality.soften = self.settings.smooth_edges && !crate::gfx::many_samples();
-            self.renderer.smooth = self.quality.reach().soft;
+            // As chosen, all the time: taken away and given back where frames came late, it made the
+            // picture and its speed jump by itself (16 times in 40 minutes of the user's, 2026-12-27).
+            self.renderer.smooth = match self.settings.edges {
+                _ if crate::gfx::many_samples() => nvv_render::edges::Smooth::Off,
+                1 => nvv_render::edges::Smooth::Distance,
+                2 => nvv_render::edges::Smooth::Full,
+                _ => nvv_render::edges::Smooth::Off,
+            };
             if let Some(e) = self.renderer.edges_trouble() {
                 crate::warn!("Smooth edges: {e}");
             }
@@ -4811,7 +4843,7 @@ impl World {
                 let (light, clear) = nvv_render::sky::interior_light(i);
                 let light = pipboy_lit(self.pipboy_light, self.eye, self.blast_light, graded(light));
                 let t_room = crate::now_us();
-                w.draw(&mut self.renderer, &viewproj, cam, &light, clear, self.quality.reach().small * self.detail.extra(self.quality.at()).0);
+                w.draw(&mut self.renderer, &viewproj, cam, &light, clear, self.quality.reach().small * self.detail.extra(self.quality.at()).0 * self.settings.object_scale());
                 let t_actors = crate::now_us();
                 if let Some(a) = &self.actors {
                     let planes = nvv_render::cooked::frustum_planes(&viewproj);
@@ -4904,7 +4936,7 @@ impl World {
         }
         let reach = self.quality.reach();
         self.renderer.people_pixels = reach.people;
-        self.scene_detail = approach_detail(self.scene_detail, [reach.small * self.detail.extra(self.quality.at()).0, reach.pixels], real_dt);
+        self.scene_detail = approach_detail(self.scene_detail, [reach.small * self.detail.extra(self.quality.at()).0 * self.settings.object_scale(), reach.pixels], real_dt);
         // Keep world geometry from jumping to scope-level detail in close-ups.
         self.renderer.lod_pixels = self.dev_lod_px.unwrap_or(self.scene_detail[1] * (1.0 + self.talk_cam * 0.45));
         self.pick_outdoor_lamps(dt);
@@ -5141,8 +5173,10 @@ impl World {
                 }
             }
             Some(TalkView::Line { .. }) => {
-                if pressed & SCE_CTRL_CROSS != 0 {
-                    self.game.talk_skip();
+                // A line passed over is silent at once, one still being read in too
+                // (DialogMenu::DoIdle @fnv 0x00762950: MobileObject_StopCurrentDialogue).
+                if pressed & SCE_CTRL_CROSS != 0 && self.game.talk_skip() {
+                    self.sound.stop_voice();
                 }
             }
             _ => {}
@@ -5150,6 +5184,8 @@ impl World {
         if pressed & SCE_CTRL_CIRCLE != 0 {
             crate::info!("Dialogue: O, the player leaves");
             self.game.talk_end();
+            // (DialogMenu::Close @fnv 0x00762160.)
+            self.sound.stop_voice();
         }
         if !self.game.talking() {
             if let Some(lt) = self.live.take() {
@@ -5471,15 +5507,7 @@ impl World {
         use nvv_game::reflectron::{self as menu, Item, Touch};
         let b = |m: u32| pressed & m != 0;
         if self.race_menu.is_none() {
-            // From the player's look, else the first starting face (the player's record
-            // matches CGPresetCaucasianM01, character-creator.md §2.3).
-            let pick = self.current_pick().or_else(|| {
-                let female = self.game.player_is_female();
-                let races = self.creator.races_of(female);
-                let ri = races.iter().position(|r| r.0 == 0x19).unwrap_or(0);
-                self.creator.pick_of(female, ri, 0)
-            });
-            let Some(pick) = pick else {
+            let Some(pick) = self.current_pick() else {
                 self.game.close_menu_now();
                 return pressed;
             };
@@ -5755,7 +5783,10 @@ impl World {
     }
 
     /// The player's look as a Reflectron pick: the one made, else the game's look (its
-    /// FaceGen values whole).
+    /// FaceGen values whole), else, before the Reflectron, the first starting face: the player's
+    /// record matches CGPresetCaucasianM01 [NVForever character-creator.md §2.3]. (Without one
+    /// the body of `player.txt` was drawn through the whole opening: its head in the body's
+    /// skin, in the vault suit whatever was worn; the Vita, 2026-12-27.)
     fn current_pick(&self) -> Option<nvv_game::creator::Pick> {
         if let Some(m) = &self.race_menu {
             return Some(m.pick.clone());
@@ -5763,7 +5794,9 @@ impl World {
         if let Some(p) = &self.player_pick {
             return Some(p.clone());
         }
-        let (race, female, hair, colour, eyes, parts, fggs) = self.game.player_look()?;
+        let Some((race, female, hair, colour, eyes, parts, fggs)) = self.game.player_look() else {
+            return self.creator.first_pick(self.game.player_is_female());
+        };
         let mut p = self.creator.pick_for(race, female, hair, colour, eyes, &parts, &fggs)?;
         if self.creator.full_menu() {
             if let Some([s, a, t]) = self.game.player_look_fg() {
@@ -6046,6 +6079,24 @@ impl World {
         Some(name)
     }
 
+    /// The picture the starting face `pre` is cooked with, `named` in `creator.txt`. Cooks up to
+    /// 2026-12-27 named one that is not there: then it is what the face's own model has on its
+    /// largest part.
+    fn cooked_face(&mut self, pre: &nvv_game::creator::Preset, named: String) -> String {
+        let cooked = Path::new(config::cooked_dir());
+        if nvv_cooked::read_plain_texture(cooked, &named).is_some() {
+            return named;
+        }
+        let found = nvv_cooked::texpak::read_actor_file(cooked, "models", &pre.face)
+            .and_then(|b| nvv_cooked::actors::ModelFile::from_bytes(&b).ok())
+            .and_then(|f| nvv_game::creator::face_picture(&f));
+        let Some(found) = found else { return named };
+        if let Some(t) = self.creator.facetex.get_mut(&pre.npc) {
+            t.2 = found.clone();
+        }
+        found
+    }
+
     /// The face's skin for the pick: the race's head texture before FaceGen with FaceGen's
     /// texture modes at the face's values (own and race), as one texture kept and remade in
     /// place (`player_face_skin`): (the cooked face texture it replaces, its name). None
@@ -6059,6 +6110,7 @@ impl World {
             return None;
         }
         let (tex, egt_key, cooked_face) = self.creator.facetex.get(&pre.npc)?.clone();
+        let cooked_face = self.cooked_face(pre, cooked_face);
         let fgts = self.creator.skin_fgts(p);
         let key: Vec<i32> = fgts.iter().map(|x| (x * 200.0).round() as i32).collect();
         const NAME: &str = "player_face_skin";
@@ -6403,6 +6455,7 @@ impl World {
                 a.turning.remove(&i);
                 a.overlay.remove(&i);
                 a.idle_layer.remove(&i);
+                a.props.remove(&i);
                 a.seat_clip.remove(&i);
                 a.held.remove(&i);
                 a.layers.remove(&i);
@@ -7976,6 +8029,60 @@ impl World {
         }
     }
 
+    /// Everyone near by stands on the ground that is drawn and walked on, not on the navmesh
+    /// their ways run over: that cuts through a slope's rises, and Cheyenne stood in the hill
+    /// to her knees. The original moves them as bodies over the collision. Creatures marked for
+    /// it (ACBS, `TESCreature::GetTiltFrontBack` @fnv 0x005f90c0) also lie along the slope; how
+    /// steeply at most is [design]. Only the picture changes: rules and ways keep their places.
+    fn stand_people(&mut self, dt: f32) {
+        let (here, eye) = (self.here(), self.eye);
+        let Some(actors) = self.actors.as_ref() else { return };
+        let mut a = actors.borrow_mut();
+        let near = |a: &nvv_render::actors::ActorSet, i: usize| {
+            let (p, s) = (&a.placed[i], &a.states[i]);
+            p.place == here && !s.dead && s.pos.distance_squared(eye) < STAND_WITHIN * STAND_WITHIN
+        };
+        let gone: Vec<usize> = self.stances.keys().copied().filter(|&i| i >= a.placed.len() || !near(&a, i) || self.npc_seats.contains_key(&i) || a.ragdoll.contains_key(&i)).collect();
+        for i in gone {
+            self.stances.remove(&i);
+            a.adjust.remove(&i);
+        }
+        let mut left = STAND_LOOKS;
+        for i in 0..a.placed.len() {
+            if !near(&a, i) || a.hidden.contains(&i) || self.npc_seats.contains_key(&i) || a.ragdoll.contains_key(&i) {
+                continue;
+            }
+            let (pos, turn, scale) = (a.states[i].pos, a.states[i].rot_z, a.placed[i].scale.abs().max(0.1));
+            let known = self.stances.get(&i).copied();
+            let old = known.is_none_or(|s| s.at.distance_squared(pos) > 12.0 * 12.0 || (s.turn - turn).abs() > 0.3 || s.age > 1.0);
+            let mut s = known.unwrap_or(Stance { at: pos, turn, age: 0.0, tilts: None, to: (0.0, 0.0), now: (0.0, 0.0) });
+            s.age += dt;
+            if old && left > 0 {
+                left -= 1;
+                let form = fnv_sim::FormId(a.placed[i].form_id);
+                if s.tilts.is_none() {
+                    s.tilts = match &self.game {
+                        crate::gamelayer::GameLayer::Running(g, ..) => Some(g.tilts_front_back(form)),
+                        _ => None,
+                    };
+                }
+                let tilts = s.tilts == Some(true);
+                let mut ground = |at: Vec3| floor_near(&mut self.collision, &self.scene, self.inside.is_none(), at);
+                let to = if tilts {
+                    let ahead = Vec3::new(turn.sin(), turn.cos(), 0.0) * STAND_HALF * scale;
+                    stance_along(ground(pos + ahead).map(|z| z - pos.z), ground(pos - ahead).map(|z| z - pos.z), STAND_HALF * scale)
+                } else {
+                    (ground(pos).map_or(0.0, |z| z - pos.z), 0.0)
+                };
+                s = Stance { at: pos, turn, age: 0.0, to, now: if known.is_none() { to } else { s.now }, ..s };
+            }
+            let k = (dt * 10.0).min(1.0);
+            s.now = (s.now.0 + (s.to.0 - s.now.0) * k, s.now.1 + (s.to.1 - s.now.1) * k);
+            a.adjust.insert(i, Mat4::from_translation(Vec3::Z * (s.now.0 / scale)) * Mat4::from_rotation_x(s.now.1));
+            self.stances.insert(i, s);
+        }
+    }
+
     /// What was taken from a body or a container (NVForever's inventory): logged, shown,
     /// and a gun New Vitas has cooked joins the carried ones.
     fn after_taking(&mut self, from: &str, got: Vec<(String, i32)>) {
@@ -8411,7 +8518,7 @@ impl World {
             }
             Err(e) => {
                 crate::info!("Terminal: {name}: {e}");
-                self.toast = Some((e, 3.0));
+                self.refused(e);
             }
         }
     }
@@ -8454,7 +8561,7 @@ impl World {
                         self.start_lockpick(what, level, pins);
                     }
                     Ok(None) => {}
-                    Err(why) => self.toast = Some((why, 2.5)),
+                    Err(why) => self.refused(why),
                 },
             }
         }
@@ -8653,6 +8760,7 @@ impl World {
             s.moved.push((r.name.trim_end_matches('+').to_string(), if s.side == 0 { moved } else { -moved }));
             self.mobility_in = 0.0;
             // Taken: its pick-up sound; put in: its drop sound [NVForever world_sounds.rs].
+            self.item_heard = (r.id, self.seconds);
             if !self.sound.item(r.id, s.side == 0, None, self.eye, Vec3::X) {
                 self.sound.player("menu_ok", 1, 0.5);
             }
@@ -10380,8 +10488,8 @@ impl World {
                     Ok(Some((level, pins))) => {
                         self.start_lockpick(Pick::Ref(id, name), level, pins);
                     }
-                    Ok(None) => self.toast = Some(("Locked".to_string(), 2.0)),
-                    Err(why) => self.toast = Some((why, 2.5)),
+                    Ok(None) => self.refused("Locked".to_string()),
+                    Err(why) => self.refused(why),
                 }
             }
             Ok(r) => {
@@ -10997,7 +11105,7 @@ impl World {
     /// touches first: its body a standing capsule from its feet to its height (its model's
     /// bounds), as wide as a quarter of them [design: the original picks the actor's
     /// collision; NVForever physics.md].
-    fn picked_npc(&self, a: &nvv_render::actors::ActorSet, talkers: &std::collections::HashSet<u32>) -> Option<usize> {
+    fn picked_npc(&self, a: &nvv_render::actors::ActorSet, talkers: &std::collections::HashSet<u32>) -> Option<(usize, f32)> {
         let (eye, dir) = self.view_ray();
         let here = self.here();
         self.nearby
@@ -11010,6 +11118,9 @@ impl World {
                 (s.pos - eye).length() < PICK_REACH + 300.0 && p.place == here && !s.dead && talkers.contains(&p.form_id)
                     && self.combat.may_greet(p.form_id, s.pos.z - self.body.pos.z, self.inside.is_some()) && !a.hidden.contains(&i)
             })
+            // Nor one whose model is not in yet: the original picks a loaded body's collision, and
+            // one nobody saw at a table kept what lay on it out of reach.
+            .filter(|&i| a.model_of(i).is_none_or(|(_, there)| there))
             .filter_map(|i| {
                 let feet = a.states[i].pos;
                 let (c, r) = a.bounds(i).unwrap_or((feet + Vec3::Z * 64.0, 80.0));
@@ -11020,7 +11131,6 @@ impl World {
                     .map(|t| (i, t))
             })
             .min_by(|x, y| x.1.total_cmp(&y.1))
-            .map(|(i, _)| i)
     }
 
     /// The name New Vitas shows for a reference (a placed NPC's), else empty.
@@ -11047,17 +11157,26 @@ impl World {
                     if self.everyone.is_empty() {
                         self.everyone = a.placed.iter().map(|p| p.form_id).collect();
                     }
-                    self.picked_npc(&a, &self.everyone).map(|i| (i, a.placed[i].form_id))
+                    self.picked_npc(&a, &self.everyone).map(|(i, t)| (i, a.placed[i].form_id, t))
                 } else {
-                    self.picked_npc(&a, &self.talkers).map(|i| (i, a.placed[i].form_id))
+                    self.picked_npc(&a, &self.talkers).map(|(i, t)| (i, a.placed[i].form_id, t))
                 }
             }
             _ => None,
         };
         // With NVForever: only an NPC with a greeting now (asked again after 4 s), or one with
         // a cooked conversation.
-        let near = near.filter(|&(_, r)| !self.game.running() || self.talkers.contains(&r) || self.talk_ok_now(r));
-        let near = near.map(|(i, _)| i);
+        let near = near.filter(|&(_, r, _)| !self.game.running() || self.talkers.contains(&r) || self.talk_ok_now(r));
+        // The nearest along the view is what is used (ViewCaster::FindActivateREFR @fnv
+        // 0x00631d60): a bottle looked at before one who sits at the table, whose post is up to
+        // 71 wide.
+        let (eye, dir) = self.view_ray();
+        let near = near.filter(|&(.., t)| {
+            let item = self.loose.pick(&self.loose_near, eye, dir, nvv_game::loose::REACH, |o| o.item).map(|h| h.1).filter(|&at| at < t + 55.0);
+            // (`t` is where the view passes closest to the person's middle, less than its width before it.)
+            item.is_none_or(|at| at >= 3.0 && !self.collision.segment_clear(eye, eye + dir * (at - 2.0)))
+        });
+        let near = near.map(|(i, ..)| i);
         if near != self.npc {
             if let (Some(i), Some(a)) = (near, &self.actors) {
                 crate::info!("In reach to talk: {} (CROSS)", a.borrow().placed[i].name);
@@ -13086,10 +13205,10 @@ impl World {
     pub fn pace_quality(&mut self, late: bool) {
         // Close-ups change focal length, not the outdoor visibility budget.
         // Avoid degrading the entire landscape for the next minute of play.
-        if self.playing() && !self.in_menu && self.talk_cam == 0.0 && self.quality.frame(late) {
+        if self.playing() && !self.in_menu && self.talk_cam == 0.0 && self.settings.auto_detail && self.quality.frame(late) {
             let at = self.quality.reach();
 
-            crate::info!("Quality: {:.0}% (small objects to {:.0} units, {:.1} pixels of detail, smooth edges {})", self.quality.at() * 100.0, at.small, at.pixels, if at.soft { "on" } else { "off" });
+            crate::info!("Quality: {:.0}% (small objects to {:.0} units, {:.1} pixels of detail)", self.quality.at() * 100.0, at.small, at.pixels);
         }
     }
 
@@ -13999,9 +14118,9 @@ impl World {
 
     /// For the test scripts: the setting, not written down.
     #[cfg(feature = "devscript")]
-    pub fn dev_smooth(&mut self, on: bool) {
-        self.settings.smooth_edges = on;
-        crate::info!("Script: smooth edges {}", if on { "on" } else { "off" });
+    pub fn dev_smooth(&mut self, how: u8) {
+        self.settings.edges = how.min(2);
+        crate::info!("Script: smooth edges {}", nvv_game::settings::EDGES[self.settings.edges as usize]);
     }
 
     /// Settings > Controls > DualShock 4 Controller.
@@ -14466,7 +14585,7 @@ impl World {
             return;
         }
         let here = self.here();
-        let most = (shadows::most(false) + self.detail.extra(self.quality.at()).1).saturating_sub(self.quality.reach().fewer_shadows);
+        let most = (shadows::most(false) + self.detail.extra(self.quality.at()).1).saturating_sub(self.quality.reach().fewer_shadows).min(self.settings.most_shadows());
         let mut want: Vec<Option<usize>> = Vec::with_capacity(most);
         if self.walking && ((self.third_person && self.vats.mode == nvv_game::vats::Mode::Off) || self.cine) && self.player_body.is_some() && (self.combat.dead_for.is_none() || self.player_rag) {
             want.push(None);
@@ -14491,14 +14610,13 @@ impl World {
         });
         for who in want {
             if self.shadowed.len() < most && self.shadowed.iter().all(|s| s.who != who) {
-                self.shadowed.push(Shadowed { who, place: here, age: dt.max(0.001), from: Vec3::INFINITY, dir: Vec3::ZERO, ground: Default::default() });
+                self.shadowed.push(Shadowed { who, place: here, age: dt.max(0.001), from: Vec3::INFINITY, dir: Vec3::ZERO, ground: Default::default(), asked: None });
             }
         }
         let planes = nvv_render::cooked::frustum_planes(viewproj);
         let lamps: Vec<nvv_render::lamps::Lamp> = cell.and_then(|c| actors.borrow().lamps.get(&c).cloned()).unwrap_or_default();
         let sun_power = light.sun_col.element_sum() / 3.0;
         let mut shadowed = std::mem::take(&mut self.shadowed);
-        let mut looked = false;
         for s in &mut shadowed {
             let light_at = |centre: Vec3| shadows::light_at(centre, light.sun_dir, sun_power, &lamps);
             let seen = |c: Vec3, r: f32| planes.iter().all(|pl| pl.truncate().dot(c) + pl.w >= -r * pl.truncate().length());
@@ -14515,28 +14633,44 @@ impl World {
                 Some(i) => actors.borrow_mut().cast_shadow(&mut self.renderer, i, &light_at),
             };
             let Some(view) = view else { continue };
-            // What it falls on, looked for again when it has moved.
+            // What it falls on, looked for again when it has moved, on a worker: among a town's
+            // houses it was 12 to 15 ms of every frame here with a few people walking about, and
+            // the picture came late (the user's log, 2026-12-27). What was found last has room
+            // for the way gone meanwhile.
             // (A light turned by as much as is let by, 3.6 degrees, moves its far end by a quarter
             // of the body's radius.)
-            const SLACK: f32 = 24.0;
-            let slack = SLACK + 0.26 * view.radius;
-            let moved = s.from.distance(view.centre);
-            // One a frame, when the others' still holds all they fall on.
-            if (moved > SLACK * 0.5 || s.dir.dot(view.dir) < 0.998) && !(looked && moved < SLACK && s.dir.dot(view.dir) > 0.998) {
-                looked = true;
-                let (lo, hi) = view.reach();
-                let (lo, hi) = (lo - SLACK, hi + SLACK);
-                // Along its slanted way alone: a low sun's box took in most of a town (17 to 37 ms
-                // on the Vita in the user's fights, 2026-12-26).
-                let mut ground = self.collision.triangles_along(&view.reaches(slack), |t| view.takes(t, slack));
-                if cell.is_none() {
-                    let scene = &self.scene;
-                    let built = ground.len();
-                    shadows::land(&|x, y| scene.height_at(x, y), lo, hi, &mut ground);
-                    let land = ground.split_off(built);
-                    ground.extend(land.into_iter().filter(|t| view.takes(t, slack)));
+            if let Some(rx) = &s.asked {
+                match rx.try_recv() {
+                    Ok((from, dir, ground)) => {
+                        (s.from, s.dir, s.ground) = (from, dir, std::rc::Rc::new(ground));
+                        s.asked = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => s.asked = None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
-                (s.from, s.dir, s.ground) = (view.centre, view.dir, std::rc::Rc::new(ground));
+            }
+            if s.asked.is_none() && (s.from.distance(view.centre) > SHADOW_SLACK * 0.4 || s.dir.dot(view.dir) < 0.998) {
+                let slack = SHADOW_SLACK + 0.26 * view.radius;
+                let meshes = self.collision.meshes();
+                match &self.scene {
+                    Loaded::Streamed(w, _) => {
+                        let room = Vec3::splat(256.0);
+                        let (lo, hi) = view.reaches(slack).into_iter().fold((Vec3::MAX, Vec3::MIN), |(l, h), (a, b)| (l.min(a), h.max(b)));
+                        let heights = cell.is_none().then(|| w.heights_about(lo - room, hi + room));
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        s.asked = Some(rx);
+                        crate::jobs::spawn_first(Box::new(move || {
+                            let at = |x: f32, y: f32| heights.as_ref().and_then(|h| h.at(x, y));
+                            let ground = shadow_ground(&meshes, &view, slack, heights.is_some().then_some(&at as &dyn Fn(f32, f32) -> Option<f32>));
+                            let _ = tx.send((view.centre, view.dir, ground));
+                        }));
+                    }
+                    Loaded::Live(scene) => {
+                        let at = |x: f32, y: f32| scene.height_at(x, y);
+                        let ground = shadow_ground(&meshes, &view, slack, cell.is_none().then_some(&at as &dyn Fn(f32, f32) -> Option<f32>));
+                        (s.from, s.dir, s.ground) = (view.centre, view.dir, std::rc::Rc::new(ground));
+                    }
+                }
             }
             // What of the floor's light it takes away.
             let sun = sun_power > 0.4 || cell.is_none();
@@ -14936,6 +15070,18 @@ impl World {
     }
 
     /// One of the interface's sounds (`nvv_game::uisounds`), not placed; 0 is none.
+    /// Why what the player just tried to use cannot be: heard each time, and said at once, before
+    /// the messages that wait [HUDMainMenu::ShowMessage @fnv 0x00775380, abMoveToHead; its sound
+    /// is `UIPopUpMessageGeneral`, LockPickMenu::Create @fnv 0x0078db00]. In the queue it came
+    /// after the lessons' ten seconds each, and tried again it was left out as the same line.
+    fn refused(&mut self, why: String) {
+        crate::info!("Message: {why}");
+        self.ui_sound(nvv_game::uisounds::MESSAGE_GENERAL);
+        self.notices.retain(|n| n.0 != why);
+        self.notices.push_front((why, NOTICE_TIME, 0, Face::Neutral));
+        self.notice_age = 0.0;
+    }
+
     fn ui_sound(&mut self, soun: u32) {
         if soun != 0 && !self.sound.scripted(soun, None, self.eye, Vec3::X) {
             crate::warn!("Interface sound {soun:08X} is not cooked (nvv-actors --soun)");
@@ -15507,7 +15653,18 @@ impl World {
     fn find_loose(&mut self) {
         let dir = Vec3::new(self.yaw.cos() * self.pitch.cos(), self.yaw.sin() * self.pitch.cos(), self.pitch.sin());
         let eye = self.eye;
-        let hit = if self.walking && self.holding.is_none() { self.loose.pick_wide(&self.loose_near, eye, dir, nvv_game::loose::REACH, nvv_game::loose::ACTIVATE_PICK_RADIUS, |o| o.item || o.holdable) } else { None };
+        // What the view ray itself meets first, then what the sphere swept along it touches
+        // (ViewCaster::FindActivateREFR @fnv 0x00631d60): of two things side by side the one
+        // looked at, not the one whose grown box begins sooner.
+        let hit = if self.walking && self.holding.is_none() {
+            use nvv_game::loose::{ACTIVATE_PICK_RADIUS as WIDE, REACH};
+            self.loose
+                .pick(&self.loose_near, eye, dir, REACH, |o| o.item || o.holdable)
+                .or_else(|| self.loose.pick_wide(&self.loose_near, eye, dir, REACH, WIDE, |o| o.item))
+                .or_else(|| self.loose.pick_wide(&self.loose_near, eye, dir, REACH, WIDE, |o| o.holdable))
+        } else {
+            None
+        };
         let item = hit.filter(|h| h.1 < 3.0 || self.collision.segment_clear(eye, eye + dir * (h.1 - 2.0))).map(|h| h.0);
         if item != self.item {
             if let (Some(k), None) = (self.item, item) {
@@ -15542,6 +15699,7 @@ impl World {
                     let (base, at) = (self.loose.objs[k].base, self.loose.objs[k].pos);
                     let forward = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
                     let heard = self.sound.item(base, true, Some(at), self.eye, forward);
+                    self.item_heard = (base, self.seconds);
                     crate::info!("Take {name}: its pick-up sound {:08X} {}", self.sound.item_sound_of(base, true).unwrap_or(0), if heard { "played" } else { "not cooked" });
                     // What lay on it falls.
                     for j in self.loose.touching(&self.loose_near, k) {
@@ -20367,8 +20525,9 @@ impl World {
             if ty >= 496.0 && tx >= right - 140.0 * K {
                 touch_back = true;
             } else if (left_edge..=right).contains(&tx) && (60.0..=100.0).contains(&ty) {
-                let sec_w = width / Group::LABELS.len() as f32;
-                let g_idx = (((tx - left_edge) / sec_w) as usize).min(Group::LABELS.len() - 1);
+                let words = Group::LABELS.map(|l| self.ui.as_ref().map_or(1.0, |ui| ui.measure(3, 1.0, &ui.own(l))));
+                let (_, parts) = nvv_game::settings::tab_row(words, width);
+                let g_idx = parts.iter().position(|p| tx - left_edge < p.1).unwrap_or(Group::LABELS.len() - 1);
                 let cur = ROWS[row].group();
                 let next = cur.step(g_idx as i32 - cur as i32).first();
                 if next != row {
@@ -20427,6 +20586,8 @@ impl World {
                 match selected {
                     // What is loaded from now on; what is there stays as it is until it goes.
                     Row::Quality => self.detail = apply_quality(&mut self.renderer, self.settings.quality),
+                    // Off: all of it again, whatever was taken away.
+                    Row::AutoDetail if !self.settings.auto_detail && !self.quality.held => self.quality = Default::default(),
                     Row::Volume(_) => self.settings.apply_audio(&mut self.sound.mixer.lock().unwrap_or_else(|p| p.into_inner())),
                     Row::Difficulty if in_game => {
                         if let Some(l) = self.game.set_difficulty(self.settings.difficulty) {
@@ -20856,10 +21017,10 @@ impl World {
         ui.text(7, left + 10.0 * K, 40.0, K, AMBER, Align::Left, &ui.own("SETTINGS").to_uppercase());
         let group = ROWS[row].group();
         let first = group.first();
-        let section_width = width / Group::LABELS.len() as f32;
-        for (j, label) in Group::LABELS.into_iter().enumerate() {
+        let (size, parts) = nvv_game::settings::tab_row(Group::LABELS.map(|l| ui.measure(3, 1.0, &ui.own(l))), width);
+        for (j, (label, part)) in Group::LABELS.into_iter().zip(parts).enumerate() {
             let col = if j == group as usize { AMBER } else { dim };
-            ui.text(3, left + (j as f32 + 0.5) * section_width, 70.0, 0.84, col, Align::Center, &ui.own(label));
+            ui.text(3, left + part.0, 70.0, size, col, Align::Center, &ui.own(label));
         }
         for (j, r) in ROWS.iter().enumerate().skip(first).take_while(|(_, r)| r.group() == group) {
             let y = 106.0 + (j - first) as f32 * item;
@@ -21483,7 +21644,8 @@ impl World {
                 }
                 for &k in activators {
                     let t = &self.activators[k];
-                    if t.1 == here && close(t.2) && self.game.ref_enabled(t.0) {
+                    // (A plant already picked is `SetDestroyed` by its script: nothing to use.)
+                    if t.1 == here && close(t.2) && self.game.ref_enabled(t.0) && !self.game.ref_destroyed(t.0) {
                         if self.objects.has(t.0) {
                             if let Some(leaves) = self.actors.as_ref().and_then(|a| self.objects.leaf_shapes(&mut a.borrow_mut(), t.0)) {
                                 things.extend(leaves.into_iter().map(|s| (Thing::Activator(k), s)));
@@ -23457,7 +23619,7 @@ impl World {
                                         self.start_lockpick(Pick::Door(d.clone()), level, pins);
                                     }
                                     Ok(None) => {}
-                                    Err(why) => self.toast = Some((why, 2.5)),
+                                    Err(why) => self.refused(why),
                                 }
                             }
                         }
@@ -24654,7 +24816,31 @@ struct Shadowed {
     from: Vec3,
     dir: Vec3,
     ground: std::rc::Rc<Vec<[Vec3; 3]>>,
+    /// The same looked for on a worker: the body and its light as they were then, and the ground.
+    asked: Option<std::sync::mpsc::Receiver<(Vec3, Vec3, Vec<[Vec3; 3]>)>>,
 }
+
+/// What a shadow seen as `view` falls on, moved by `slack` at most: `meshes`' faces along its way
+/// and outdoors the land's (`height`).
+fn shadow_ground(meshes: &[std::sync::Arc<nvv_phys::Mesh>], view: &nvv_render::shadows::View, slack: f32, height: Option<&dyn Fn(f32, f32) -> Option<f32>>) -> Vec<[Vec3; 3]> {
+    // Along its slanted way alone: a low sun's box took in most of a town (17 to 37 ms on the
+    // Vita in the user's fights, 2026-12-26).
+    let mut ground = nvv_phys::triangles_along(meshes, &view.reaches(slack), |t| view.takes(t, slack));
+    if let Some(height) = height {
+        // What is built into the ground is shaded with the land: darkened with both, a boulder's
+        // foot stood in the shadow as a darker blocky shape.
+        ground.retain(|t| t.iter().any(|p| height(p.x, p.y).is_none_or(|h| p.z > h + 6.0)));
+        let built = ground.len();
+        let (lo, hi) = view.reach();
+        nvv_render::shadows::land(height, lo - SHADOW_SLACK, hi + SHADOW_SLACK, &mut ground);
+        let land = ground.split_off(built);
+        ground.extend(land.into_iter().filter(|t| view.takes(t, slack)));
+    }
+    ground
+}
+
+/// A shadow's ground is looked for with room for this much of a way.
+const SHADOW_SLACK: f32 = 40.0;
 
 /// How often (frames) the things about in reach are chosen anew, how far the eye may go
 /// before they are at once, and how near a shape is to be one: the pick's 166 units
@@ -25595,6 +25781,47 @@ fn on_the_floor(marker: u8) -> bool {
 
 /// The floor somebody at `p` stands on: the highest solid or land from 40 units over them down
 /// to 100 under.
+/// How one near the player stands on the ground: where that was looked at last and how long
+/// ago, whether it lies along slopes, and its lift and tilt, wanted and drawn.
+#[derive(Clone, Copy)]
+struct Stance {
+    at: Vec3,
+    turn: f32,
+    age: f32,
+    tilts: Option<bool>,
+    to: (f32, f32),
+    now: (f32, f32),
+}
+
+/// How near people are stood on the ground, and how many are looked after a frame [design].
+const STAND_WITHIN: f32 = 2500.0;
+const STAND_LOOKS: usize = 4;
+/// From a creature's middle to its feet, front and back [design].
+const STAND_HALF: f32 = 24.0;
+
+/// The lift and tilt of one standing with its front and back feet, `half` from its middle, on
+/// ground this much above or below it: up is positive, for both. Without ground at one end it
+/// stands level on the other.
+fn stance_along(front: Option<f32>, back: Option<f32>, half: f32) -> (f32, f32) {
+    match (front, back) {
+        (Some(f), Some(b)) => ((f + b) * 0.5, ((f - b) / (2.0 * half)).atan().clamp(-0.5, 0.5)),
+        (Some(z), None) | (None, Some(z)) => (z, 0.0),
+        _ => (0.0, 0.0),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_dog_lies_along_the_slope() {
+    let (lift, tilt) = stance_along(Some(12.0), Some(-12.0), 24.0);
+    assert!(lift.abs() < 1e-3 && (tilt - 0.5f32.atan()).abs() < 1e-3);
+    // Drawn so, its nose is up (it faces +Y) by as much as the ground is.
+    let nose = Mat4::from_rotation_x(tilt).transform_point3(Vec3::Y * 24.0);
+    assert!(nose.z > 10.0);
+    assert_eq!(stance_along(Some(5.0), None, 24.0), (5.0, 0.0));
+    assert_eq!(stance_along(None, None, 24.0), (0.0, 0.0));
+}
+
 fn floor_near(collision: &mut nvv_phys::CollisionWorld, scene: &Loaded, outside: bool, p: Vec3) -> Option<f32> {
     let from = p + Vec3::Z * 40.0;
     let solid = collision.segment_first(from, p - Vec3::Z * 100.0).map(|(t, _)| from.z - 140.0 * t);

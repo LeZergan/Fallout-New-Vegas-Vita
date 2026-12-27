@@ -263,7 +263,21 @@ impl ObjectDriver {
         let k = self.here.iter().position(|&i| self.objs.objs[i].form_id == r)?;
         let m = &self.objs.models[self.objs.objs[self.here[k]].model];
         if m.colls.is_empty() {
-            return None;
+            // No collision (the plants to harvest): the original's pick tests what is drawn of
+            // it (ViewCaster::FindActivateREFR, as above: PickDistance on its nodes). Its base's
+            // bounds are no measure: the broc flower stands 130 high and has none.
+            let w = self.worlds[self.here[k]];
+            let (lo, hi) = (Vec3::from(m.min), Vec3::from(m.max));
+            if (hi - lo).max_element() < 1.0 {
+                return None;
+            }
+            let axes = [w.x_axis.truncate(), w.y_axis.truncate(), w.z_axis.truncate()];
+            let long = Vec3::new(axes[0].length(), axes[1].length(), axes[2].length());
+            return Some(vec![nvv_game::pick::Shape {
+                centre: w.transform_point3((lo + hi) * 0.5),
+                axes: axes.map(|a| a.normalize_or_zero()),
+                half: ((hi - lo) * 0.5 * long).max(Vec3::splat(1.0)),
+            }]);
         }
         let bones = actors.object_bones(k)?;
         let boxes: Vec<_> = m

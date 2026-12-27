@@ -280,10 +280,17 @@ pub fn mark(cooked: &Path, path: &Path, batches: &mut [Batch]) {
     static LISTS: OnceLock<Lists> = OnceLock::new();
     let lists = LISTS.get_or_init(|| read(&crate::files::read_to_string(cooked.join(FILE)).unwrap_or_default()));
     if let Some((_, list)) = path.file_name().and_then(|n| n.to_str()).and_then(|n| lists.get(n)).filter(|l| l.0 == batches.len()) {
-        for &(i, steps) in list {
-            if let Some(b) = batches.get_mut(i as usize) {
-                b.lies = steps;
-            }
+        lift(list, batches);
+    }
+}
+
+fn lift(list: &[(u16, u8)], batches: &mut [Batch]) {
+    for &(i, steps) in list {
+        // The ground lies on nothing. Lists made before 2026-12-26 have it where its pieces only
+        // meet: lifted over its own layers it showed bare, in squares with straight, hard edges
+        // (the user's play, 2026-12-27).
+        if let Some(b) = batches.get_mut(i as usize).filter(|b| !matches!(b.tier, Tier::TerrainBase | Tier::TerrainLayer)) {
+            b.lies = steps;
         }
     }
 }
@@ -321,6 +328,14 @@ mod tests {
             });
         }
         c
+    }
+
+    #[test]
+    fn an_old_list_does_not_lift_the_ground_over_its_own_layers() {
+        use Tier::*;
+        let mut c = cell(&[(0, 512.0, 10.0, TerrainBase), (1, 512.0, 10.0, TerrainLayer), (2, 100.0, 10.0, Large)]);
+        lift(&read("a.nvc 3 0:1 1:2 2:1\n")["a.nvc"].1, &mut c.batches);
+        assert_eq!(c.batches.iter().map(|b| b.lies).collect::<Vec<_>>(), [0, 0, 1]);
     }
 
     #[test]

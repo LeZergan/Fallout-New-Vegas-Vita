@@ -54,6 +54,7 @@ mod opening;
 mod imads;
 mod weapon;
 mod weapon_motion;
+mod props;
 mod weatherfx;
 
 const WORLD: u32 = 0x000D_A726;
@@ -979,7 +980,7 @@ impl Out {
                         // `worn_skin`), and the actor's skin tone with them.
                         let mut mul = if sh.skin_shader || !any_skin { *skin_mul } else { None };
                         if let (Some(sk_info), Some(t)) = (skin, sh.texture.clone()) {
-                            match fnv_actor::resolve::worn_skin(Some(&t)) {
+                            match skin_on(texture.as_deref(), &t) {
                                 Some(fnv_actor::resolve::WornSkin::Body) if sk_info.body_texture.is_some() => {
                                     sh.skin = 1;
                                     sh.texture = sk_info.body_texture.clone();
@@ -1426,6 +1427,18 @@ impl Out {
     }
 }
 
+/// Which of the wearer's skins a skin shape drawn with `t` takes. The head itself is no worn
+/// model: given its race's picture (`own`: `head…`, where no FaceGen picture was made for it),
+/// it keeps that. (The player's stand-in had the body's skin on its face; the Vita, 2026-12-27.)
+fn skin_on(own: Option<&str>, t: &str) -> Option<fnv_actor::resolve::WornSkin> {
+    let head = own.is_some_and(|o| o.to_ascii_lowercase().rsplit(['/', '\\']).next().is_some_and(|f| f.starts_with("head")));
+    if head {
+        None
+    } else {
+        fnv_actor::resolve::worn_skin(Some(t))
+    }
+}
+
 /// One part of an appearance to cook.
 #[derive(Clone)]
 pub(crate) struct PartSpec {
@@ -1859,6 +1872,7 @@ fn main() {
     let creature_attacks_only = args.iter().position(|a| a == "--creature-attacks").map(|i| args.remove(i)).is_some();
     let levels_only = args.iter().position(|a| a == "--levels").map(|i| args.remove(i)).is_some();
     let imads_only = args.iter().position(|a| a == "--imads").map(|i| args.remove(i)).is_some();
+    let props_only = args.iter().position(|a| a == "--props").map(|i| args.remove(i)).is_some();
     let idles_only = args.iter().position(|a| a == "--idles").map(|i| args.remove(i)).is_some();
     let more_sounds_only = args.iter().position(|a| a == "--more-sounds").map(|i| args.remove(i)).is_some();
     let soun_only = args.iter().position(|a| a == "--soun").map(|i| args.remove(i)).is_some();
@@ -2040,6 +2054,12 @@ fn main() {
         let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
         let t = Instant::now();
         println!("{} in {:.1} s; {:?}", idles::cook(&lo, &schema, &mut out), t.elapsed().as_secs_f32(), out.stats);
+        return;
+    }
+    if props_only {
+        // What people hold while an idle plays: `actors/held.txt`, its models and their clips.
+        let mut out = Out::new(out_dir.clone(), nvv_cook::Vfs::open(&data, &names), nif_schema);
+        println!("{}; {:?}", props::cook(&lo, &schema, &mut out), out.stats);
         return;
     }
     if pipboy_only {
@@ -2903,6 +2923,18 @@ fn main() {
 #[cfg(test)]
 mod queue_tests {
     use super::without_models;
+
+    #[test]
+    fn a_head_keeps_its_own_skin() {
+        use fnv_actor::resolve::WornSkin;
+        let (head, body, hand) = (r"textures\characters\male\headhuman.dds", r"textures\characters\male\upperbodymale.dds", r"textures\characters\male\handmale.dds");
+        assert!(super::skin_on(Some(head), head).is_none());
+        assert!(super::skin_on(Some("Textures/Characters/Male/HeadHuman.dds"), head).is_none());
+        // What is worn, and the race's own body and hands, as before.
+        assert!(matches!(super::skin_on(None, head), Some(WornSkin::Body)));
+        assert!(matches!(super::skin_on(Some(body), body), Some(WornSkin::Body)));
+        assert!(matches!(super::skin_on(Some(hand), hand), Some(WornSkin::Hand)));
+    }
 
     #[test]
     fn empty_models_leave_the_outfits() {

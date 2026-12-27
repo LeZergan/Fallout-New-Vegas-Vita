@@ -33,6 +33,22 @@ pub struct Batch {
     pub cell: u8,
     pub center: Vec3,
     pub radius: f32,
+    /// The level it was last drawn at ([`steady`]).
+    level: std::sync::atomic::AtomicU8,
+}
+
+/// No level yet: not drawn before.
+pub(crate) const NO_LEVEL: u8 = 0xFF;
+/// So much farther off than where a level begins it is taken by what was finer until then.
+const LEVEL_MARGIN: f32 = 1.15;
+
+/// The level of detail for the distance `away`, by `level_at`, of what was last drawn at `was`:
+/// a finer one at once, a coarser one only past a margin [design]. By the distance alone, what
+/// stood about where a level begins changed its shape back and forth with every step the player
+/// took or breathed: clothes, plants and flat pieces flashed (the user's Vita, 2026-12-27).
+pub(crate) fn steady(was: u8, away: f32, level_at: impl Fn(f32) -> usize) -> usize {
+    let now = level_at(away);
+    if was == NO_LEVEL || now <= was as usize { now } else { level_at(away / LEVEL_MARGIN).max(was as usize) }
 }
 
 /// When a batch is drawn, in this order.
@@ -75,7 +91,7 @@ pub struct Cell {
     tex_ids: Vec<usize>,
     /// Vertex + index bytes uploaded for this cell.
     pub gpu_bytes: usize,
-    heights: Option<Vec<f32>>,
+    heights: Option<std::sync::Arc<Vec<f32>>>,
     /// Since when it is in, while it still fades in over its distant look; the share shown.
     born: Option<Instant>,
     share: f32,
@@ -181,7 +197,7 @@ fn new_cell(cooked: &CookedCell) -> Cell {
         bounds: [(Vec3::ZERO, -1.0); 5],
         tex_ids: Vec::new(),
         gpu_bytes: 0,
-        heights: cooked.heights.clone(),
+        heights: cooked.heights.clone().map(std::sync::Arc::new),
         born: None,
         share: 1.0,
     }
@@ -251,7 +267,7 @@ fn place_batches(cell: &mut Cell, cooked: &CookedCell, tex_ids: &[Option<usize>]
             falloff: if matches!(b.alpha, AlphaKind::Blend | AlphaKind::Add | AlphaKind::Multiply) { b.alpha_ref } else { 0 },
             uv_scale: b.uv_scale(),
         };
-        cell.batches.push(Batch { look, page: b.page, lods: b.lods, tier: b.tier, cell: b.cell, center: origin + Vec3::from(b.center) * unit, radius: b.radius * unit });
+        cell.batches.push(Batch { look, page: b.page, lods: b.lods, tier: b.tier, cell: b.cell, center: origin + Vec3::from(b.center) * unit, radius: b.radius * unit, level: NO_LEVEL.into() });
     }
     cell.bounds = std::array::from_fn(|p| enclosing(&cell.batches[cell.passes[p].clone()]));
 }
@@ -644,6 +660,9 @@ fn read_path(dir: &Path, path: &Path, grid: (i32, i32), known: Option<&Mutex<Has
     let bytes = nvv_cooked::worldpak::shared(dir, path)?;
     let mut cooked = CookedCell::from_bytes(&bytes).ok()?;
     nvv_cooked::lying::mark(dir, path, &mut cooked.batches);
+    if path.starts_with(dir.join(nvv_cooked::EXTERIOR_DIR)) {
+        nvv_cooked::seams::add(dir, &mut cooked);
+    }
     let names: Vec<String> = {
         let known = known.map(|k| k.lock().unwrap_or_else(|e| e.into_inner()));
         cooked.textures.iter().filter(|n| !known.as_ref().is_some_and(|k| k.contains(*n))).cloned().collect()
@@ -1450,6 +1469,11 @@ impl CookedWorld {
         height_in(self.cells.values(), x, y)
     }
 
+    /// The land's heights in the squares of the box `lo`..`hi`.
+    pub fn heights_about(&self, lo: Vec3, hi: Vec3) -> Heights {
+        Heights::about(self.cells.values(), lo, hi)
+    }
+
     pub fn draw(&self, r: &mut Renderer, viewproj: &Mat4, camera: Vec3, light: &Lighting, clear: [f32; 4], small_distance: f32) {
         draw_cells(self.cells.values(), r, viewproj, camera, light, clear, small_distance);
     }
@@ -1766,7 +1790,28 @@ fn height_in<'a>(cells: impl Iterator<Item = &'a Cell>, x: f32, y: f32) -> Optio
     let grid = ((x / 4096.0).floor() as i32, (y / 4096.0).floor() as i32);
     let mut cells = cells;
     let cell = cells.find(|c| c.grid == grid)?;
-    let h = cell.heights.as_ref()?;
+    height_of(grid, cell.heights.as_ref()?, x, y)
+}
+
+/// The land's heights about a place, to be asked on another thread.
+#[derive(Clone, Default)]
+pub struct Heights(Vec<((i32, i32), std::sync::Arc<Vec<f32>>)>);
+
+impl Heights {
+    fn about<'a>(cells: impl Iterator<Item = &'a Cell>, lo: Vec3, hi: Vec3) -> Heights {
+        let of = |v: f32| (v / 4096.0).floor() as i32;
+        let near = |g: (i32, i32)| (of(lo.x)..=of(hi.x)).contains(&g.0) && (of(lo.y)..=of(hi.y)).contains(&g.1);
+        Heights(cells.filter(|c| near(c.grid)).filter_map(|c| Some((c.grid, c.heights.clone()?))).collect())
+    }
+
+    /// As [`StreamedWorld::height_at`], of what lies about that place.
+    pub fn at(&self, x: f32, y: f32) -> Option<f32> {
+        let grid = ((x / 4096.0).floor() as i32, (y / 4096.0).floor() as i32);
+        height_of(grid, &self.0.iter().find(|c| c.0 == grid)?.1, x, y)
+    }
+}
+
+fn height_of(grid: (i32, i32), h: &[f32], x: f32, y: f32) -> Option<f32> {
     // Bilinear between the four LAND vertices around the point (128 units apart).
     let fx = ((x - grid.0 as f32 * 4096.0) / 128.0).clamp(0.0, 32.0);
     let fy = ((y - grid.1 as f32 * 4096.0) / 128.0).clamp(0.0, 32.0);
@@ -1929,7 +1974,10 @@ impl<'a> View<'a> {
         } else if !self.visible(b.center, b.radius) || self.tiny(b.center, b.radius) {
             Seen::Beside
         } else {
-            Seen::At((1..4).rev().find(|&l| away >= self.levels[l]).unwrap_or(0))
+            use std::sync::atomic::Ordering::Relaxed;
+            let l = steady(b.level.load(Relaxed), away, |away| (1..4).rev().find(|&l| away >= self.levels[l]).unwrap_or(0));
+            b.level.store(l as u8, Relaxed);
+            Seen::At(l)
         }
     }
 
@@ -2069,7 +2117,7 @@ mod streaming_tests {
         let look = |t: usize| Look { texture: Some(t), alpha: Alpha::Opaque, two_sided: false, layer: false, unlit: false, emit: 0, lies: 0, falloff: 0, uv_scale: 1.0 };
         let span = |i: u32, l: u32| Span { first: (l * n + i) * 30, count: 30 };
         (0..n)
-            .map(|i| Batch { look: look(textures[i as usize]), page: 0, lods: [span(i, 0), span(i, 1), span(i, 1), span(i, 1)], tier: Tier::Large, cell: i as u8, center: Vec3::ZERO, radius: 1.0 })
+            .map(|i| Batch { look: look(textures[i as usize]), page: 0, lods: [span(i, 0), span(i, 1), span(i, 1), span(i, 1)], tier: Tier::Large, cell: i as u8, center: Vec3::ZERO, radius: 1.0, level: NO_LEVEL.into() })
             .collect()
     }
 
@@ -2092,7 +2140,7 @@ mod streaming_tests {
                 .map(|k| {
                     let tier = [Tier::Large, Tier::Medium, Tier::Small][(k % 3) as usize];
                     let off = Vec3::new(((k * 37 + g) % 29) as f32 * 160.0 - 2300.0, ((k * 53 + g) % 31) as f32 * 150.0 - 2300.0, ((k * 11) % 7) as f32 * 120.0);
-                    Batch { look: look_of, page: 0, lods: [span; 4], tier, cell: 0, center: base + off, radius: 20.0 + (k % 5) as f32 * 300.0 }
+                    Batch { look: look_of, page: 0, lods: [span; 4], tier, cell: 0, center: base + off, radius: 20.0 + (k % 5) as f32 * 300.0, level: NO_LEVEL.into() }
                 })
                 .collect();
             if view.may_see_round(enclosing(&batches)) {
@@ -2231,7 +2279,13 @@ mod streaming_tests {
         let up = SCREEN_HALF / 30f32.to_radians().tan();
         for (z, level) in [(500.0, 0), (2.0 * up - 10.0, 0), (2.0 * up + 10.0, 1), (4.0 * up + 10.0, 2), (8.0 * up + 10.0, 3)] {
             b.center = Vec3::new(0.0, 0.0, -z - 99.0);
+            // (Not drawn before: a level drawn is left for a coarser one past a margin alone.)
+            b.level = NO_LEVEL.into();
             assert_eq!(view.sees(&b), Seen::At(level), "{z}");
+        }
+        for (z, level) in [(2.0 * up - 10.0, 0), (2.0 * up + 10.0, 0), (2.4 * up, 1), (2.0 * up + 10.0, 1), (2.0 * up - 10.0, 0)] {
+            b.center = Vec3::new(0.0, 0.0, -z - 99.0);
+            assert_eq!(view.sees(&b), Seen::At(level), "{z}, one after the other");
         }
         b.center.z = -15000.0;
         assert_eq!(view.sees(&b), Seen::Never);
@@ -2244,6 +2298,7 @@ mod streaming_tests {
         let view = View::new(&vp, &planes, Vec3::ZERO, [14000.0, 6000.0, 3500.0], nvv_cooked::LOD_ERRORS, 3.0);
         for (z, level) in [(2.0 * up / 3.0 - 10.0, 0), (2.0 * up / 3.0 + 10.0, 1), (8.0 * up / 3.0 + 10.0, 3)] {
             b.center = Vec3::new(0.0, 0.0, -z - 99.0);
+            b.level = NO_LEVEL.into();
             assert_eq!(view.sees(&b), Seen::At(level), "{z}");
         }
     }

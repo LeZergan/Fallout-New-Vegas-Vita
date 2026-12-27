@@ -561,11 +561,9 @@ impl GameLayer {
         Some(TalkView::Choices(choices))
     }
 
-    /// CROSS on a line: the rest of the response is skipped.
-    pub fn talk_skip(&mut self) {
-        if let GameLayer::Running(g, ..) = self {
-            g.skip_response();
-        }
+    /// CROSS on a line: the rest of the response is skipped. True when there was one.
+    pub fn talk_skip(&mut self) -> bool {
+        if let GameLayer::Running(g, ..) = self { g.skip_response() } else { false }
     }
 
     /// CROSS on the choices: choice `i`. A line for the log.

@@ -9,7 +9,47 @@
 //! outlines of models; this also takes the leaves, the wires and what is drawn by alpha.
 
 use crate::{RenderTarget, Renderer};
+use glam::{Mat4, Vec2, Vec3};
 use glow::HasContext;
+
+/// What of the picture is softened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Smooth {
+    /// Nothing: the world is drawn on the screen itself.
+    #[default]
+    Off,
+    /// What lies about the horizon ([`band`]): far edges are the smallest and the most, and the
+    /// rest of the picture, copied as it is, costs a fifth of the reads.
+    Distance,
+    Full,
+}
+
+/// How far under the horizon and over it is softened with [`Smooth::Distance`], as slopes: land
+/// from some 1,500 units off, and what stands on it.
+const UNDER: f32 = -0.09;
+const OVER: f32 = 0.26;
+
+/// The part of the picture about the horizon, from its bottom (0) to its top (1): all heights
+/// that the slopes [`UNDER`] to [`OVER`] reach anywhere across it, `viewproj` being the eye's.
+fn band(viewproj: &Mat4) -> (f32, f32) {
+    // (Directions alone: where the eye stands does not matter to them.)
+    let back = viewproj.inverse();
+    let at = |x: f32, y: f32| {
+        let (a, b) = (back.project_point3(Vec3::new(x, y, -0.9)), back.project_point3(Vec3::new(x, y, 0.9)));
+        let d = b - a;
+        d.z / Vec2::new(d.x, d.y).length().max(1e-6)
+    };
+    const ROWS: usize = 34;
+    let (mut low, mut high) = (1.0f32, 0.0f32);
+    for k in 0..=ROWS {
+        let y = k as f32 / ROWS as f32;
+        if [-1.0, 0.0, 1.0].iter().any(|&x| (UNDER..=OVER).contains(&at(x, y * 2.0 - 1.0))) {
+            (low, high) = (low.min(y), high.max(y));
+        }
+    }
+    // Half a row more, down and up: between the rows looked at.
+    if low > high { (0.0, 0.0) } else { ((low - 0.5 / ROWS as f32).max(0.0), (high + 0.5 / ROWS as f32).min(1.0)) }
+}
 
 /// How much brighter one side must be, of the brightest there; and at least, of white.
 const SHARE: f32 = 0.125;
@@ -66,10 +106,33 @@ void main() {
 }
 "#;
 
+/// The picture as it is.
+const COPY_VS: &str = r#"
+attribute highp vec3 a_pos;
+attribute mediump vec2 a_uv;
+varying highp vec2 v_uv;
+void main() {
+    gl_Position = vec4(a_pos.xy, 0.0, 1.0);
+    v_uv = a_uv;
+}
+"#;
+
+const COPY_FS: &str = r#"
+uniform sampler2D u_tex;
+varying highp vec2 v_uv;
+void main() {
+    gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0);
+}
+"#;
+
 pub(crate) struct Edges {
     picture: RenderTarget,
     program: glow::Program,
     at: [Option<glow::UniformLocation>; 3],
+    copy: glow::Program,
+    copy_at: Option<glow::UniformLocation>,
+    /// What the quads were last cut to.
+    cut: (f32, f32),
     quad: glow::Buffer,
     /// The world is being drawn into the picture: the screen's framebuffer and viewport.
     open: Option<(Option<glow::Framebuffer>, [i32; 4])>,
@@ -97,24 +160,32 @@ impl Edges {
             }
             let program = gl.create_program()?;
             crate::compile(gl, program, prelude, r.vita, "", VS, FS).map_err(|e| format!("edges {e}"))?;
+            let copy = gl.create_program()?;
+            crate::compile(gl, copy, prelude, r.vita, "", COPY_VS, COPY_FS).map_err(|e| format!("edges {e}"))?;
+            let copy_at = gl.get_uniform_location(copy, "u_tex");
             let quad = gl.create_buffer()?;
-            let mut v: Vec<f32> = Vec::new();
-            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                v.extend_from_slice(&[x, y, 0.0, x * 0.5 + 0.5, y * 0.5 + 0.5]);
-            }
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4), glow::STATIC_DRAW);
             let at = ["u_tex", "u_pixel", "u_edge"].map(|n| gl.get_uniform_location(program, n));
-            Ok(Edges { picture, program, at, quad, open: None })
+            Ok(Edges { picture, program, at, copy, copy_at, cut: (f32::NAN, f32::NAN), quad, open: None })
         }
     }
+}
+
+/// The screen's rows in three: softened from `cut.0` to `cut.1`, and what is under and over it.
+fn rows(cut: (f32, f32)) -> Vec<f32> {
+    let mut v = Vec::with_capacity(3 * 30);
+    for (a, b) in [cut, (0.0, cut.0), (cut.1, 1.0)] {
+        for (x, y) in [(0.0, a), (1.0, a), (1.0, b), (0.0, a), (1.0, b), (0.0, b)] {
+            v.extend_from_slice(&[x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, x, y]);
+        }
+    }
+    v
 }
 
 impl Renderer {
     /// The world's draws go into its own picture from here, when edges are to be smooth and it is
     /// the screen that is drawn to.
     pub(crate) fn open_edges(&mut self) {
-        if !self.smooth || self.edges.as_ref().is_some_and(|e| e.as_ref().map_or(true, |e| e.open.is_some())) {
+        if self.smooth == Smooth::Off || self.edges.as_ref().is_some_and(|e| e.as_ref().map_or(true, |e| e.open.is_some())) {
             return;
         }
         let (screen, view) = unsafe { RenderTarget::current(&self.gl) };
@@ -139,6 +210,7 @@ impl Renderer {
     /// Lays the world's picture on the screen, its edges smooth: before the interface, after all
     /// that is the world. Nothing where it was drawn on the screen itself, or is there already.
     pub fn show_edges(&mut self) {
+        let cut = if self.smooth == Smooth::Distance { band(&self.seen_from) } else { (0.0, 1.0) };
         let Some(Ok(e)) = &mut self.edges else { return };
         let Some((screen, view)) = e.open else { return };
         let gl = &self.gl;
@@ -157,6 +229,11 @@ impl Renderer {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(e.picture.texture));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(e.quad));
+            if e.cut != cut {
+                e.cut = cut;
+                let v = rows(cut);
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4), glow::STREAM_DRAW);
+            }
             gl.enable_vertex_attrib_array(0);
             gl.disable_vertex_attrib_array(1);
             gl.enable_vertex_attrib_array(2);
@@ -167,7 +244,14 @@ impl Renderer {
             gl.uniform_1_i32(e.at[0].as_ref(), 0);
             gl.uniform_2_f32(e.at[1].as_ref(), 1.0 / view[2] as f32, 1.0 / view[3] as f32);
             gl.uniform_3_f32(e.at[2].as_ref(), SHARE, LEAST, ALONG);
-            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            if cut.1 > cut.0 {
+                gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            }
+            if cut != (0.0, 1.0) {
+                gl.use_program(Some(e.copy));
+                gl.uniform_1_i32(e.copy_at.as_ref(), 0);
+                gl.draw_arrays(glow::TRIANGLES, 6, 12);
+            }
             gl.enable(glow::DEPTH_TEST);
             gl.depth_mask(true);
         }
@@ -210,6 +294,28 @@ mod tests {
         let a = (read(u + near[0], v + near[1]) + read(u - near[0], v - near[1])) * 0.5;
         let b = a * 0.5 + (read(u + far[0], v + far[1]) + read(u - far[0], v - far[1])) * 0.25;
         if b < low || b > high { a } else { b }
+    }
+
+    #[test]
+    fn what_is_softened_for_the_distance_lies_about_the_horizon() {
+        let fov = 47.0f32.to_radians();
+        let seen = |pitch: f32, at: Vec3| Mat4::perspective_rh_gl(fov, 960.0 / 544.0, 5.0, 100_000.0) * Mat4::look_to_rh(at, Vec3::new(0.0, pitch.cos(), pitch.sin()), Vec3::Z);
+        // Level: from 1,500 units off on flat land (the eye 130 up) to a hill's top, about half the picture.
+        let (low, high) = band(&seen(0.0, Vec3::new(-68_000.0, 4_000.0, 8_400.0)));
+        let row = |slope: f32| 0.5 + 0.5 * slope / (fov * 0.5).tan();
+        assert!((0.0..0.06).contains(&(row(-130.0 / 1500.0) - low)), "{low} {high}");
+        // (In the picture's corners the same slope stands higher: they look further aside.)
+        let corner = (1.0 + ((fov * 0.5).tan() * 960.0 / 544.0).powi(2)).sqrt();
+        assert!(high > row(0.25) && high < row(OVER * corner) + 0.03, "{low} {high}");
+        assert!(high - low < 0.52, "{}", high - low);
+        // Looked down at the feet or up at the sky: nothing of it is there.
+        assert_eq!(band(&seen(-1.2, Vec3::ZERO)), (0.0, 0.0));
+        // It moves with the view, and all three parts are the whole picture, once.
+        let up = band(&seen(0.2, Vec3::ZERO));
+        assert!(up.0 < low && up.1 < high);
+        let v = rows(up);
+        let area: f32 = v.chunks(30).map(|q| (q[11] - q[1]) * (q[5] - q[0])).sum();
+        assert!((area - 4.0).abs() < 1e-5, "{area}");
     }
 
     #[test]

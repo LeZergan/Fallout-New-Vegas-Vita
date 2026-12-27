@@ -26,7 +26,7 @@ pub mod thirdperson;
 pub mod pad;
 pub mod ui;
 pub mod glass;
-mod edges;
+pub mod edges;
 pub mod blastfx;
 pub mod marks;
 pub mod sharper;
@@ -214,16 +214,27 @@ void main() {
     // Dissolved over the screen's pixels, as no order of drawing is needed so (the
     // original's BSFadeNode fades objects in and out by their distance).
     highp float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    if (a < u_alpha_ref || v_keep <= grain) discard;
+    // A cut-out (grass, twigs) shrinks away by its picture's own alpha instead: the grain left
+    // single dots standing over the tops of the grass.
+    if (u_alpha_ref > 0.0 ? a < mix(1.01, u_alpha_ref, min(v_keep * 1.5, 1.0)) : v_keep <= grain) discard;
 #endif
     // The point light is added after the vertex colour (baked interiors keep their light
     // there, dark where the Pip-Boy's is wanted).
+#ifdef SHINE
+    // People and what they carry have no light baked in: their vertex colour is their own, the
+    // tone of the skin on bodies and hands. Lit by a lamp without it, hands and necks went pale
+    // beside the face, whose tone is in its picture.
+    mediump vec3 c = t.rgb * v_col.rgb * (u_ambient + u_sun_col * v_light + u_point_col * v_point);
+#else
     mediump vec3 c = t.rgb * (v_col.rgb * (u_ambient + u_sun_col * v_light) + u_point_col * v_point);
+#endif
 #ifdef SHINE
     // Blinn's highlight from the sun on the lit side, and the sky and ground the metal
     // mirrors, stronger at grazing angles.
     mediump float nh = max(dot(normalize(v_nrm), normalize(v_half)), 0.0);
-    c += u_sun_col * (u_shine.x * pow(nh, u_shine.z) * step(0.001, v_light));
+    // It comes in with the light: cut off at the shadow's edge, it went on and off all over a
+    // shirt the sun only grazed.
+    c += u_sun_col * (u_shine.x * pow(nh, u_shine.z) * clamp(v_light * 5.0, 0.0, 1.0));
     c += (u_ambient + u_sun_col * 0.35) * (u_shine.y * (0.25 + 0.75 * v_rim));
 #endif
     mediump vec3 f = mix(c, u_fog_col, v_fog);
@@ -449,7 +460,7 @@ pub struct FrameStats {
 pub struct Renderer {
     pub gl: glow::Context,
     /// The world's edges are made smooth on its way to the screen ([`edges`]).
-    pub smooth: bool,
+    pub smooth: edges::Smooth,
     edges: Option<Result<edges::Edges, String>>,
     /// [plain, cutout]: without and with `discard`.
     programs: [(glow::Program, Uniforms); 2],
@@ -528,7 +539,7 @@ impl Renderer {
                 textures.gxm_direct = true; // full DXT mip chains through gxm_tex
                 textures.budget_bytes = 38 * 1024 * 1024;
             }
-            Ok(Renderer { gl, smooth: false, edges: None, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, people_pixels: actors::LOD_PIXELS, lamps: Vec::new(), split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, actor_given: None, shadows: None, vita, textures, stats: FrameStats::default(), origin: Vec3::ZERO, behind: None, seen_from: Mat4::IDENTITY, mirrors: Default::default() })
+            Ok(Renderer { gl, smooth: Default::default(), edges: None, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, people_pixels: actors::LOD_PIXELS, lamps: Vec::new(), split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, actor_given: None, shadows: None, vita, textures, stats: FrameStats::default(), origin: Vec3::ZERO, behind: None, seen_from: Mat4::IDENTITY, mirrors: Default::default() })
         }
     }
 

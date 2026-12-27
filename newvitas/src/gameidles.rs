@@ -318,12 +318,23 @@ impl IdleDriver {
         for i in finished {
             self.runs.remove(&i);
             actors.idle_layer.remove(&i);
+            actors.props.remove(&i);
             if let Some(p) = actors.placed.get(i) {
                 g.set_idle_playing(FormId(p.form_id), None);
             }
         }
         for (&i, (r, _)) in &self.runs {
             actors.idle_layer.insert(i, (r.clip.clip.clone(), r.t, r.weight()));
+            // What it holds meanwhile, until the hand is half back from it.
+            let held = self.clips.props(r.idle);
+            if held.is_empty() || (r.ended() && r.weight() < 0.5) {
+                actors.props.remove(&i);
+            } else {
+                match actors.props.get_mut(&i).filter(|(p, _)| p.as_slice() == held) {
+                    Some((_, t)) => *t = r.t,
+                    None => _ = actors.props.insert(i, (held.to_vec(), r.t)),
+                }
+            }
         }
         log
     }

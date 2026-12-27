@@ -30,7 +30,7 @@ pub fn tell(word: &str, values: &[&str]) {
 
 /// Each step's seconds in a full cook (Ryzen, 16 threads, 5 side by side, 2026-12-25): the first guess on a PC that
 /// has not cooked yet.
-const USUAL: [(&str, f32); 55] = [
+const USUAL: [(&str, f32); 57] = [
     ("logic", 1.0), ("survey", 3.0), ("navpieces", 5.0), ("lips", 7.0), ("gamesnap", 8.0), ("voices", 10.0),
     ("scopes", 1.0), ("pools", 2.0), ("footsteps", 1.0), ("marks", 1.0), ("opening", 4.0), ("spawns", 2.0),
     ("placedfx", 16.0), ("impactfx", 3.0), ("idles", 10.0), ("soun", 4.0), ("levels", 3.0), ("ambient", 12.0), ("objects", 38.0), ("destruct", 7.0),
@@ -40,10 +40,11 @@ const USUAL: [(&str, f32); 55] = [
     ("places", 1.0), ("air", 1.0), ("imads", 1.0), ("cjkfont", 1.0), ("pipboy", 1.0), ("lockmat", 1.0),
     ("weatherfx", 1.0), ("loading", 1.0), ("lamps", 2.0), ("texpak", 151.0), ("pictures", 2.0), ("finer", 38.0), ("newer", 1.0),
     ("bodies", 3.0), ("imposters", 3.0), ("moreweapons", 15.0), ("moresounds", 15.0),
+    ("props", 12.0), ("seams", 40.0),
 ];
 
 /// The same for mods with a plugin, over the game's finished cook (2026-12-26, Weapon Mods Expanded; the others as [`USUAL`]).
-const USUAL_MODS: [(&str, f32); 49] = [
+const USUAL_MODS: [(&str, f32); 51] = [
     ("logic", 1.0), ("pictures", 1.0), ("navpieces", 2.0), ("survey", 3.0), ("gamesnap", 6.0), ("pools", 3.0),
     ("scopes", 2.0), ("impactfx", 1.0), ("marks", 1.0), ("radio", 10.0), ("opening", 2.0), ("spawns", 2.0),
     ("idles", 4.0), ("footsteps", 8.0), ("objects", 13.0), ("destruct", 2.0), ("soun", 16.0), ("levels", 4.0), ("blastfx", 2.0),
@@ -52,7 +53,7 @@ const USUAL_MODS: [(&str, f32); 49] = [
     ("world", 32.0), ("places", 2.0), ("lamps", 4.0), ("music", 7.0), ("creatureattacks", 13.0), ("placedfx", 30.0),
     ("imads", 1.0), ("air", 5.0), ("navcook", 14.0), ("pipboy", 5.0), ("cjkfont", 1.0), ("weatherfx", 1.0),
     ("lockmat", 1.0), ("dialogue", 34.0), ("loading", 7.0), ("texpak", 6.0), ("finer", 1.0),
-    ("bodies", 3.0), ("imposters", 3.0),
+    ("bodies", 3.0), ("imposters", 3.0), ("props", 4.0), ("seams", 10.0),
 ];
 
 /// How long the steps take here: as the last cook on this PC had them, else [`USUAL`].

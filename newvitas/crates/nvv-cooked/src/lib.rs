@@ -621,6 +621,7 @@ pub mod looks;
 pub mod objects;
 pub mod parts;
 pub mod nav;
+pub mod seams;
 pub mod sky;
 pub mod emittance;
 pub mod table;

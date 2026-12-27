@@ -21,7 +21,9 @@ const ROOM_LEAST: u64 = 2 << 30;
 
 /// For mods without a plugin: what in the game's files each step reads. A step that is not here reads records
 /// alone, which such mods leave as they are.
-pub const READS: [(&str, &[&str]); 37] = [
+pub const READS: [(&str, &[&str]); 39] = [
+    ("seams", &["textures\\"]),
+    ("props", &["meshes\\", "textures\\"]),
     ("pictures", &["textures\\"]),
     ("world", &["meshes\\", "textures\\", "trees\\", "lodsettings\\", "sound\\fx\\"]),
     ("objects", &["meshes\\", "sound\\"]),
@@ -475,6 +477,8 @@ fn can_lack(name: &str) -> Option<&'static str> {
         "marks" => "marks of shots",
         "gore" | "bodies" => "torn limbs and how the dead fall",
         "idles" => "people's idle gestures",
+        "props" => "what people hold in their gestures",
+        "seams" => "the ground's smooth edges",
         "creatureattacks" => "some creatures' attacks",
         "moreweapons" => "the companions' own weapons",
         "spawns" => "some people the game brings in later",

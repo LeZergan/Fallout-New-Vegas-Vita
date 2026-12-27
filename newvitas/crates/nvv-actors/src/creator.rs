@@ -268,7 +268,7 @@ pub fn cook(actors: &ActorForms, forms: &FormStore, resolver: &Resolver, out: &m
                     }
                     let base = h.texture.as_deref().and_then(|t| out.texture(t));
                     if let Some(base) = base {
-                        text += &format!("facetex {:08X} {base} {egt_key} {}\n", p.npc.0, face.as_deref().map_or("-".to_string(), nvv_cook::hash_name));
+                        text += &format!("facetex {:08X} {base} {egt_key} {}\n", p.npc.0, face.as_deref().and_then(|t| out.texture(t)).unwrap_or_else(|| "-".to_string()));
                     }
                 }
                 // Its race's eyes, each fitted to this face.

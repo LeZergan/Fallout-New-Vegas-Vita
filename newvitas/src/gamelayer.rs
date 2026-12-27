@@ -55,6 +55,8 @@ pub struct Sync {
     /// The Meltdown perk's blasts to set off (explosion, where, killer, weapon), and the
     /// bodies that gave one off.
     pub meltdowns: Vec<(u32, [f32; 3], u32, u32)>,
+    /// What a script gave the player, for its pick-up sound (a plant harvested).
+    pub item_sounds: Vec<u32>,
     melted: std::collections::HashSet<u32>,
     achievements: crate::gameachievements::Achievements,
     menu_answer: Option<crate::gamequestevents::MenuAnswer>,
@@ -896,6 +898,9 @@ fn notices_from_events(g: &mut fnv_game::Game<'static>, sync: &mut Sync) {
         }
         // One script line that adds a leveled list N times (Doc Mitchell's `player.additem
         // Ammo9mm75 24`) gives N events of one each: one line with the sum, not N lines.
+        if let E::ItemAdded { to: FormId::PLAYER_REF, item, silent: false, .. } = &e.kind {
+            sync.item_sounds.push(item.0);
+        }
         let item_event = match &e.kind {
             E::ItemAdded { to, item, count, silent: false } if *to == FormId::PLAYER_REF => Some((true, *item, *count)),
             E::ItemRemoved { from, item, count, silent: false } if *from == FormId::PLAYER_REF => Some((false, *item, *count)),
@@ -1131,6 +1136,13 @@ impl GameLayer {
         if sync.melted.insert(victim) {
             crate::info!("Meltdown: {} gives off {}", g.data.name(FormId(victim)), g.data.name(explosion));
             sync.meltdowns.push((explosion.0, at, by, weapon));
+        }
+    }
+
+    pub fn take_item_sounds(&mut self) -> Vec<u32> {
+        match self {
+            GameLayer::Running(_, sync, _) => std::mem::take(&mut sync.item_sounds),
+            _ => Vec::new(),
         }
     }
 

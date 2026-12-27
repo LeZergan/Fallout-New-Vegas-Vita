@@ -1147,8 +1147,9 @@ mod step_tests {
     fn the_built_in_list_is_sound() {
         let steps = parse_steps(STEPS).unwrap();
         // 48, `pictures`, `newer` and `finer`; without `furniture`, which `loot` writes too, and `voicepak`, which `voices` does;
-        // and `impactfx` (what shots strike), `imposters`, `moreweapons` and `moresounds` (for older cooks).
-        assert_eq!(steps.len(), 55);
+        // and `impactfx` (what shots strike), `imposters`, `moreweapons` and `moresounds` (for older cooks);
+        // `props` (what people hold in their idles) and `seams` (the land over its squares' edges).
+        assert_eq!(steps.len(), 57);
         let k = |n: &str| steps.iter().position(|s| s.name == n).unwrap();
         for n in ["placedfx", "air", "ambient", "pools", "marks", "pictures", "impactfx"] {
             k(n);

@@ -43,6 +43,8 @@ destruct[objects]      nvv-actors    {data} {esm} {nif} {out} --destruct {plugin
 # Pip-Boy's map, the player's sounds; the worldspaces the doors lead to (Freeside, The
 # Strip...) and the add-ons' own; the interiors the doors of all of those reach.
 world[destruct]        nvv-cook      {data} {nif} {out} --all --collision --lod --sky --water --places --ui --map --sounds --worlds --dlc --interiors 5000 {plugins}
+# The other ground carried over the landscape's hard edges; older cooks show them as a line.
+seams[world]           nvv-cook      {data} {nif} {out} --seams {plugins}
 # What stands in for places seen from far off is made with the worlds; older cooks had it in the cells.
 imposters[world]       nvv-cook      {data} {nif} {out} --radius -1 --imposters --dlc {plugins}
 places[world]          nvv-cook      {data} {nif} {out} --radius -1 --places --worlds-meta --dlc {plugins}
@@ -64,7 +66,8 @@ blastfx:2[objects]     nvv-actors    {data} {esm} {nif} {out} --explosion-fx {pl
 impactfx[survey]       nvv-actors    {data} {esm} {nif} {out} --impact-fx {plugins}
 # The particles of placed objects: fires, smoke, steam, dust.
 placedfx[objects]      nvv-actors    {data} {esm} {nif} {out} --placed-fx {plugins}
-firstperson[weapons]   nvv-actors    {data} {esm} {nif} {out} --firstperson WeapNV9mmPistol {plugins}
+# 2: the head of the body drawn before a face is picked (it had the body's skin).
+firstperson:2[weapons] nvv-actors    {data} {esm} {nif} {out} --firstperson WeapNV9mmPistol {plugins}
 arms[hostility+weapons] nvv-actors    {data} {esm} {nif} {out} --arms {plugins}
 pipboy[world]          nvv-actors    {data} {esm} {nif} {out} --pipboy {plugins}
 # 2: snow, and those who sneak.
@@ -80,6 +83,8 @@ gore[actors]           nvv-actors    {data} {esm} {nif} {out} --gore {plugins}
 # How the dead fall and look (older cooks have neither their limbs' weight nor their screens).
 bodies[gore+arms]      nvv-actors    {data} {esm} {nif} {out} --bodies {plugins}
 idles[survey]          nvv-actors    {data} {esm} {nif} {out} --idles {plugins}
+# What people hold meanwhile (Doc Mitchell's mirror, brooms, cigarettes); older cooks have none of it.
+props[idles]           nvv-actors    {data} {esm} {nif} {out} --props {plugins}
 creatureattacks[actors+weapons] nvv-actors    {data} {esm} {nif} {out} --creature-attacks {plugins}
 # How loud each sound is, and what a weapon sounds like while it is fired (older cooks: all alike).
 levels[weapons]        nvv-actors    {data} {esm} {nif} {out} --levels {plugins}
@@ -92,6 +97,7 @@ ambient[survey]        nvv-actors    {data} {esm} {nif} {out} --ambient {plugins
 air[world]             nvv-actors    {data} {esm} {nif} {out} --air {plugins}
 imads[world]           nvv-actors    {data} {esm} {nif} {out} --imads {plugins}
 weatherfx[world]       nvv-actors    {data} {esm} {nif} {out} --weatherfx {plugins}
+# (Not raised for `facetex`, whose last name was wrong until 2026-12-27: nine minutes, and the game finds it.)
 creator[survey]        nvv-actors    {data} {esm} {nif} {out} --creator {plugins}
 
 # The NPCs' paths, who is hostile at the start, their conversations.

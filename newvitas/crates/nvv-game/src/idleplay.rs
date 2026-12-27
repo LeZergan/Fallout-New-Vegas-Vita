@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use nvv_render::actors::Prop as IdleProp;
 
 /// One cooked idle clip (`actors/idles.txt`).
 #[derive(Clone, Debug)]
@@ -23,6 +24,8 @@ pub struct IdleClip {
 pub struct IdleClips {
     pub by_path: HashMap<String, IdleClip>,
     folder_by_skeleton: HashMap<String, String>,
+    /// What is held while an IDLE plays, by its FormID (`actors/held.txt`).
+    props: HashMap<u32, Vec<IdleProp>>,
 }
 
 impl IdleClips {
@@ -49,7 +52,22 @@ impl IdleClips {
                 _ => {}
             }
         }
+        // What is held while an idle plays (`nvv-actors --props`; a cook without it shows none).
+        if let Ok(text) = nvv_cooked::files::read_to_string(cooked.join(nvv_cooked::actors::ACTOR_DIR).join(nvv_cooked::actors::HELD_FILE)) {
+            for line in text.lines() {
+                let mut f = line.splitn(4, ' ');
+                if let (Some(Ok(idle)), Some(model), Some(parts), Some(bone)) = (f.next().map(|s| u32::from_str_radix(s, 16)), f.next(), f.next(), f.next()) {
+                    let prop = IdleProp { model: model.to_string(), parts: Some(parts).filter(|p| *p != "-").map(str::to_string), bone: bone.to_string() };
+                    c.props.entry(idle).or_default().push(prop);
+                }
+            }
+        }
         c
+    }
+
+    /// What the actor holds while the IDLE `idle` plays.
+    pub fn props(&self, idle: u32) -> &[IdleProp] {
+        self.props.get(&idle).map_or(&[], Vec::as_slice)
     }
 
     pub fn len(&self) -> usize {
@@ -166,6 +184,26 @@ mod tests {
 
     fn run(len: f32, loop_range: Option<(f32, f32)>, passes: Option<u32>) -> Run {
         Run::new(1, clip(len, loop_range), passes)
+    }
+
+    /// The list of what is held lies beside the game's list of ash piles and mines
+    /// (`props.txt`), and neither is read for the other.
+    #[test]
+    fn what_is_held_has_a_list_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("nvv-held-{}", std::process::id()));
+        let actors = dir.join(nvv_cooked::actors::ACTOR_DIR);
+        std::fs::create_dir_all(&actors).unwrap();
+        std::fs::write(actors.join("idles.txt"), "").unwrap();
+        std::fs::write(actors.join("props.txt"), "00000010 ash.nvm 1.0 x\n").unwrap();
+        std::fs::write(actors.join(nvv_cooked::actors::HELD_FILE), "00104C1A mirror.nvm - Bip01 R Hand\n00104C1A pen.nvm moves.nva Weapon\n").unwrap();
+        let c = IdleClips::load(&dir);
+        for f in ["idles.txt", "props.txt", nvv_cooked::actors::HELD_FILE] {
+            std::fs::remove_file(actors.join(f)).unwrap();
+        }
+        std::fs::remove_dir(&actors).and_then(|()| std::fs::remove_dir(&dir)).unwrap();
+        assert!(c.props(0x10).is_empty());
+        let held = c.props(0x104C1A);
+        assert_eq!(held.iter().map(|p| (p.model.as_str(), p.parts.as_deref(), p.bone.as_str())).collect::<Vec<_>>(), [("mirror.nvm", None, "Bip01 R Hand"), ("pen.nvm", Some("moves.nva"), "Weapon")]);
     }
 
     #[test]

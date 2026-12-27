@@ -11,6 +11,8 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub struct Rig {
     pub chains: Vec<Vec<(usize, String, Pose)>>,
+    /// Every node counts, not only a weapon's moving parts (named `##...`): a held object.
+    pub every: bool,
 }
 
 impl Rig {
@@ -23,7 +25,7 @@ impl Rig {
             chain.push((node.block, node.name.as_deref().unwrap_or("").to_ascii_lowercase(), pose_of(&node.transform)));
             next = node.parent;
         }
-        if !chain.iter().any(|(_, name, _)| name.starts_with("##")) { return 0; }
+        if chain.is_empty() || !self.every && !chain.iter().any(|(_, name, _)| name.starts_with("##")) { return 0; }
         if let Some(i) = self.chains.iter().position(|c| c[0].0 == chain[0].0) { return i as u8 + 1; }
         if self.chains.len() >= 31 { return 0; }
         self.chains.push(chain);
@@ -94,6 +96,18 @@ fn still(a: &AnimFile) -> bool {
 // model distinct even after loose files are packed.
 pub fn model_file(model: &str) -> String {
     format!("{}.nvm", short_hash(&format!("joint-{model}")))
+}
+
+/// The clip `path` gives the moving parts of the cooked `model`; None when they rest in it.
+pub fn parts_clip(out: &mut Out, model: &str, path: &str) -> Option<String> {
+    let rig = out.weapon_rigs.get(model)?.clone();
+    let anim = bake(&rig, &out.vfs.read(path)?, &out.schema)?;
+    if still(&anim) {
+        return None;
+    }
+    let name = format!("{}.nvk", short_hash(&format!("joint|{model}|{path}")));
+    out.write_packed("anims", &name, anim);
+    Some(name)
 }
 
 pub fn cook(out: &mut Out, models: &str, clips: &str) -> String {

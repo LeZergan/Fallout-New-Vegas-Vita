@@ -19,6 +19,9 @@ use std::io;
 pub const WEAPON_MOTIONS: [&str; 8] = ["aim", "aimis", "attack", "attackis", "reload", "reloadstart", "equip", "unequip"];
 
 pub const ACTOR_DIR: &str = "actors";
+/// What people hold while an idle plays, in [`ACTOR_DIR`] (`nvv-actors --props`). Not
+/// `props.txt`: that is the list of what the game creates (ash piles, mines; `--spawns`).
+pub const HELD_FILE: &str = "held.txt";
 pub const VERTEX_BYTES: usize = 36;
 /// How far a batch's shorter index lists may lie off it, in units ([`ModelFile::levels`]).
 pub const ACTOR_LOD_ERRORS: [f32; 4] = [0.0, 0.3, 0.9, 2.5];

@@ -75,9 +75,11 @@ fn make_model(out: &mut Out, modl: &str, glow: Glow, swaps: &[nvv_mesh::swaps::S
     let additive = glow == Glow::All;
     let path = format!("meshes\\{}", modl.to_ascii_lowercase().replace('/', "\\"));
     let bytes = out.vfs.read(&path).ok_or_else(|| format!("missing {path}"))?;
-    let mut rig = crate::weapon_motion::Rig::default();
+    // What people hold while an idle plays is moved by that idle's clip.
+    let held = path.starts_with("meshes\\animobjects\\");
+    let mut rig = crate::weapon_motion::Rig { every: held, ..Default::default() };
     let mut slots = Vec::new();
-    let weapon = path.starts_with("meshes\\weapons\\") && glow == Glow::None;
+    let weapon = (held || path.starts_with("meshes\\weapons\\")) && glow == Glow::None;
     let model = if additive {
         nvv_mesh::extract_flash(&bytes, &out.schema)
     } else {

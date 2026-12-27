@@ -658,6 +658,53 @@ impl<'a> Cooker<'a> {
         write_file(&to, &bytes)
     }
 
+    /// The strips over the hard edges between grounds in every worldspace of the cook
+    /// (`nvv_cooked::seams`): how many cells have some, and the file's length.
+    pub fn cook_seams(&mut self, world: u32) -> std::io::Result<(usize, usize)> {
+        let mut worlds: Vec<u32> = nvv_cooked::worlds::load(&self.out).iter().map(|w| w.id).collect();
+        if !worlds.contains(&world) {
+            worlds.insert(0, world);
+        }
+        let mut cells = Vec::new();
+        for w in worlds {
+            cells.extend(self.world_cells(w)?.into_iter().map(|g| (w, g)));
+        }
+        let made = self.fan_out(&cells, |c, &(w, g)| c.seam_cell(w, g))?;
+        let made: Vec<_> = cells.iter().zip(made).filter_map(|(&(w, g), b)| Some(((w, g.0, g.1), b?))).collect();
+        let n = made.len();
+        let b = nvv_cooked::seams::pack(made);
+        write_file(&self.out.join(nvv_cooked::seams::FILE), &b)?;
+        Ok((n, b.len()))
+    }
+
+    fn seam_cell(&mut self, world: u32, grid: (i32, i32)) -> std::io::Result<Option<Vec<u8>>> {
+        let store = self.store;
+        let land_of = |x: i32, y: i32| store.exterior_cell(world, x, y).and_then(|c| store.load_scene_cell(c).ok()).and_then(|s| s.land);
+        let Some(land) = land_of(grid.0, grid.1) else { return Ok(None) };
+        let Some(heights) = land.heights.as_ref() else { return Ok(None) };
+        // About the cell's own origin (`cook_cell`).
+        let origin = [grid.0 as f32 * 4096.0 + 2048.0, grid.1 as f32 * 4096.0 + 2048.0, heights.iter().copied().fold(f32::MAX, f32::min)];
+        let parts = nvv_mesh::terrain::seam_parts(&land, grid, &|dx, dy| land_of(grid.0 + dx, grid.1 + dy).map(std::rc::Rc::new), &|l| ltex_diffuse(store, l));
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let mut cell = CookedCell { world, grid, origin, ..Default::default() };
+        let mut batches = Batches::default();
+        for (layer, part) in parts {
+            let Some(name) = part.texture.as_ref().and_then(|t| self.texture(t, LAND_REPEAT)) else { continue };
+            let tex = cell.textures.iter().position(|t| *t == name).unwrap_or_else(|| {
+                cell.textures.push(name);
+                cell.textures.len() - 1
+            }) as u16;
+            let (alpha, aref) = alpha_key(part.alpha);
+            let c = part.positions[part.positions.len() / 2];
+            let key = Key::new(chunk_of([c[0] - origin[0], c[1] - origin[1]]), tex, alpha, aref, Tier::TerrainLayer).layer(layer);
+            batches.add(key, part.positions.len(), |i| (std::array::from_fn(|k| part.positions[i][k] - origin[k]), part.normals[i], part.uvs[i], part.colors[i]), &part.indices, None);
+        }
+        self.finish_batches(batches, &mut cell);
+        cell.to_packed().map(Some)
+    }
+
     /// The persistent references of `world` standing in grid cell `grid`.
     pub fn persistent_at(&mut self, world: u32, grid: (i32, i32)) -> std::io::Result<Vec<Placement>> {
         let store = self.store;

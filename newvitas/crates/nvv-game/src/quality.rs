@@ -45,12 +45,6 @@ pub struct Reach {
     /// How much of the bright spots' glow is left, 1 all of it. It goes last, on the lowest
     /// step: 1.6 frames a second in the Lucky 38's Securitron basement (the Vita, 2026-12-26).
     pub glow: f32,
-    /// Whether edges are made smooth (`nvv_render`'s softener), where that is wished for
-    /// ([`Quality::soften`]). It goes first of all and comes back last: nothing is lost by
-    /// it where the GPU has time left (Hidden Valley's bunker: 30 frames a second with and without),
-    /// and 4 to 5 frames a second where it has none (Jacobstown's forest, the wide view from a
-    /// hill; the Vita, 2026-12-27).
-    pub soft: bool,
 }
 
 /// The most and the least that is drawn. The level of detail stays where it is at every
@@ -89,17 +83,13 @@ pub struct Quality {
     since_up: u32,
     /// Frames left of a new place's first ([`FRESH`]).
     fresh: u32,
-    /// Smooth edges are wished for (the player's setting): the first step down is then theirs.
-    pub soften: bool,
-    /// They have been taken.
-    rough: bool,
     /// Held where it is (tests).
     pub held: bool,
 }
 
 impl Default for Quality {
     fn default() -> Self {
-        Quality { at: 1.0, shown: 1.0, frames: 0, late: 0, good: 0, steady: 0, patience: PATIENCE, since_up: u32::MAX, fresh: 0, soften: false, rough: false, held: false }
+        Quality { at: 1.0, shown: 1.0, frames: 0, late: 0, good: 0, steady: 0, patience: PATIENCE, since_up: u32::MAX, fresh: 0, held: false }
     }
 }
 
@@ -136,10 +126,6 @@ impl Quality {
                 self.patience = (self.patience * 2).min(MOST_PATIENCE);
             }
             self.since_up = u32::MAX;
-            if self.soften && !self.rough {
-                self.rough = true;
-                return true;
-            }
             return self.step(-DOWN);
         }
         if !full {
@@ -148,23 +134,17 @@ impl Quality {
         self.good = if self.late <= FEW { self.good + 1 } else { 0 };
         (self.frames, self.late) = (0, 0);
         self.since_up = self.since_up.saturating_add(1);
-        let rough = self.soften && self.rough;
-        if (self.at < 1.0 || rough) && self.good >= self.patience {
+        if self.at < 1.0 && self.good >= self.patience {
             (self.good, self.since_up) = (0, 0);
-            if self.at < 1.0 {
-                return self.step(UP);
-            }
-            self.rough = false;
-            return true;
+            return self.step(UP);
         }
         false
     }
 
-    /// Another place: what was learned of the last one is forgotten, what is drawn stays; only
-    /// smooth edges are tried anew (the change is behind the loading picture).
+    /// Another place: what was learned of the last one is forgotten, what is drawn stays.
     pub fn moved(&mut self) {
         (self.frames, self.late, self.good, self.steady, self.patience, self.since_up) = (0, 0, 0, 0, PATIENCE, u32::MAX);
-        (self.fresh, self.rough) = (FRESH, false);
+        self.fresh = FRESH;
     }
 
     fn step(&mut self, by: f32) -> bool {
@@ -175,7 +155,7 @@ impl Quality {
 
     pub fn reach(&self) -> Reach {
         let mix = |best: f32, least: f32, at: f32| least + (best - least) * at;
-        Reach { small: mix(BEST.0, LEAST.0, self.shown), pixels: mix(BEST.1, LEAST.1, self.at), people: mix(PEOPLE.0, PEOPLE.1, self.shown) + PEOPLE_LAST * (1.0 - self.shown / DOWN).max(0.0), fewer_shadows: if self.at < 0.5 { 1 } else { 0 }, glow: (self.shown / DOWN).clamp(0.0, 1.0), soft: self.soften && !self.rough }
+        Reach { small: mix(BEST.0, LEAST.0, self.shown), pixels: mix(BEST.1, LEAST.1, self.at), people: mix(PEOPLE.0, PEOPLE.1, self.shown) + PEOPLE_LAST * (1.0 - self.shown / DOWN).max(0.0), fewer_shadows: if self.at < 0.5 { 1 } else { 0 }, glow: (self.shown / DOWN).clamp(0.0, 1.0) }
     }
 }
 
@@ -192,7 +172,7 @@ mod tests {
     fn a_light_place_is_drawn_whole() {
         let mut q = Quality::default();
         assert_eq!(play(&mut q, 600, 1.0), 0);
-        assert_eq!(q.reach(), Reach { small: 3500.0, pixels: 1.0, people: 1.5, fewer_shadows: 0, glow: 1.0, soft: false });
+        assert_eq!(q.reach(), Reach { small: 3500.0, pixels: 1.0, people: 1.5, fewer_shadows: 0, glow: 1.0 });
         // One late frame in a while, a read or a save, changes nothing.
         assert!(!(0..9000).any(|i| q.frame(i % 40 == 0)));
     }
@@ -246,37 +226,6 @@ mod tests {
         // A burst in one window alone, a load say, is not.
         let mut q = Quality::default();
         assert!(!(0..600).any(|i| q.frame(i < 5)));
-    }
-
-    #[test]
-    fn smooth_edges_go_first_and_come_back_last() {
-        // Too heavy with them alone: gone within ten late frames, nothing else for them, and not
-        // on and off all the time.
-        let mut q = Quality { soften: true, ..Quality::default() };
-        assert!(q.reach().soft);
-        let (mut changes, mut was) = (0, true);
-        for i in 0..10 * 60 * 30 {
-            q.frame(q.reach().soft);
-            changes += u32::from(q.reach().soft != was);
-            was = q.reach().soft;
-            assert!(q.at() == 1.0 && (i != 9 || !was));
-        }
-        assert!((1..=20).contains(&changes), "{changes}");
-        // Too heavy without them as well: the rest goes as ever, and is back before them.
-        let mut q = Quality { soften: true, ..Quality::default() };
-        play(&mut q, 3, 0.5);
-        assert_eq!((q.at(), q.reach().soft), (0.5, false));
-        for _ in 0..80 * 30 {
-            q.frame(false);
-            assert!(!q.reach().soft || q.at() == 1.0);
-        }
-        assert!(q.reach().soft);
-        // Tried anew in the next place; and never there unasked.
-        play(&mut q, 1, 0.75);
-        q.moved();
-        assert!(q.reach().soft);
-        q.soften = false;
-        assert!(!q.reach().soft);
     }
 
     #[test]

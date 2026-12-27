@@ -511,6 +511,12 @@ impl Creator {
         v
     }
 
+    /// The first starting face, before one is picked: the Caucasian race's (0x19) where it is there.
+    pub fn first_pick(&self, female: bool) -> Option<Pick> {
+        let race = self.races_of(female).iter().position(|r| r.0 == 0x19).unwrap_or(0);
+        self.pick_of(female, race, 0)
+    }
+
     /// The notches of a look's face on top of the starting face it is nearest to.
     fn notches_of(&self, female: bool, pre: &Preset, fggs: &[f32]) -> Vec<i8> {
         let mut out: Vec<i8> = self
@@ -1129,6 +1135,12 @@ pub fn egt_face(rgba: &mut [u8], w: usize, h: usize, egt: &[u8], fgts: &[f32]) -
     true
 }
 
+/// The picture on a face model's largest part: the face's skin.
+pub fn face_picture(f: &nvv_cooked::actors::ModelFile) -> Option<String> {
+    let b = f.batches.iter().max_by_key(|b| b.vertices.len())?;
+    f.textures.get(b.texture as usize).cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1149,6 +1161,25 @@ armour 0000AA02 0 helmet.nvm xn
 slider 0 0 -6.000 6.000 1,0,0 Face_-_thin_/_wide
 slider 0 1 0.000 12.000 0,2 Nose_-_short_/_long
 ";
+
+    #[test]
+    fn the_first_face_is_there_before_one_is_picked() {
+        // Whatever race comes first in the file, the player's record is the Caucasian's.
+        let c = Creator::read(&format!("race 000038E6 0 - Asian\npreset 000038E6 0 0 0000C009 face9.nvm - - - - - - - - - Other\n{TEXT}"));
+        let p = c.first_pick(false).unwrap();
+        assert_eq!(c.layers(&p, &[]).unwrap().models[0], "face1.nvm");
+        assert_eq!(c.layers(&c.first_pick(true).unwrap(), &[]).unwrap().models[0], "face3.nvm");
+        assert!(Creator::default().first_pick(false).is_none());
+    }
+
+    #[test]
+    fn the_face_is_the_largest_part_of_its_model() {
+        use nvv_cooked::actors::{ActorBatch, ModelFile, VERTEX_BYTES};
+        let part = |texture: u16, n: usize| ActorBatch { texture, alpha: 0, alpha_ref: 0, vertices: vec![0; n * VERTEX_BYTES], indices: Vec::new() };
+        let f = ModelFile { textures: vec!["teeth.dds".into(), "face.dds".into()], batches: vec![part(0, 14), part(1, 1211), part(0, 27)], ..Default::default() };
+        assert_eq!(face_picture(&f).as_deref(), Some("face.dds"));
+        assert!(face_picture(&ModelFile::default()).is_none());
+    }
 
     #[test]
     fn reads_steps_and_layers() {

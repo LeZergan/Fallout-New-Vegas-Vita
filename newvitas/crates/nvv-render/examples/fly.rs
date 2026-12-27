@@ -112,7 +112,11 @@ fn main() {
     }
     let mut r = Renderer::new(gl, false).unwrap();
     // NVV_SMOOTH=1: with smooth edges.
-    r.smooth = std::env::var("NVV_SMOOTH").is_ok();
+    r.smooth = match std::env::var("NVV_SMOOTH").as_deref() {
+        Ok("1") => nvv_render::edges::Smooth::Distance,
+        Ok(_) => nvv_render::edges::Smooth::Full,
+        Err(_) => nvv_render::edges::Smooth::Off,
+    };
     r.lod_pixels = detail("NVV_LOD_PX", nvv_render::cooked::LOD_PIXELS);
     r.split_alpha = std::env::var("NVV_SINGLE_SHADER").is_err();
     // NVV_CREATOR=1: the Reflectron's face (the game's preview view) for a few picks,
@@ -1124,6 +1128,12 @@ fn main() {
         if let Some(l) = lod.as_mut() {
             l.update(&mut r, eye, &spawn);
         }
+    }
+    // The cells that came last fade in first: a picture shows them whole.
+    let whole = std::time::Instant::now();
+    while whole.elapsed().as_secs_f32() < 2.0 {
+        world.update(&mut r, eye, &spawn);
+        std::thread::sleep(std::time::Duration::from_millis(16));
     }
     println!("initial {}x{} load: {:.0} ms, {} cells", 2 * radius + 1, 2 * radius + 1, t0.elapsed().as_secs_f32() * 1000.0, world.stats.resident);
 

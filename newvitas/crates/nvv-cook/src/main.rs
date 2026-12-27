@@ -95,6 +95,8 @@ fn main() {
     let fine = args.iter().position(|a| a == "--fine").map(|i| args.remove(i)).is_some();
     // --newer-textures: those of an older cooker's pack this one makes otherwise (`nvv_cook::newer`), before `nvv-texpak`.
     let newer = args.iter().position(|a| a == "--newer-textures").map(|i| args.remove(i)).is_some();
+    // --seams: the strips over the landscape's hard edges (`world/seams.bin`) alone.
+    let seams = args.iter().position(|a| a == "--seams").map(|i| args.remove(i)).is_some();
     let survey = args.iter().position(|a| a == "--survey").map(|i| args.remove(i)).is_some();
     let interiors: Option<usize> = opt_interiors(&mut args);
     if args.len() < 4 {
@@ -136,6 +138,13 @@ fn main() {
     if survey {
         let (worlds, rooms) = cooker.survey(world, dlc, interiors.unwrap_or(usize::MAX)).expect("survey");
         println!("survey: {worlds} worldspaces besides the Mojave and {rooms} interiors to cook, in {:.1} s", t.elapsed().as_secs_f32());
+        return;
+    }
+
+    if seams {
+        let (n, bytes) = cooker.cook_seams(world).expect("cook the ground's edges");
+        println!("ground edges: strips in {n} cells, {:.1} MiB, in {:.1} s", bytes as f32 / 1048576.0, t.elapsed().as_secs_f32());
+        cooker.write_wanted().expect("wanted.txt");
         return;
     }
 

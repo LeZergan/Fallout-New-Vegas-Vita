@@ -178,7 +178,8 @@ const GRID_REACH: i32 = 2;
 /// How long a frame puts people at their package's place, microseconds [design].
 const ARRIVE_US: u64 = 8_000;
 /// Extra pieces for short Travel packages that leave the loaded area.
-const ROUTE_PIECES: usize = 16;
+/// Sunny Smiles's way home from the last well takes 17.
+const ROUTE_PIECES: usize = 24;
 const ROUTE_REACH: i32 = 6;
 
 /// The cooked pieces and door facts, shared with the thread that assembles an area.
@@ -225,6 +226,12 @@ fn cell_of(p: [f32; 3]) -> (i32, i32) {
 }
 
 impl Pieces {
+    /// Where one coming from worldspace `world` stands before a door into interior `c`.
+    fn door_into(&self, world: u32, c: u32) -> Option<[f32; 3]> {
+        // (A door's partner says where the door itself stands: the one inside leads out here.)
+        self.teleports.values().find(|(to, _, _, space)| *space == Space::World(world) && self.teleports.get(to).is_some_and(|t| t.3 == Space::Interior(c))).map(|t| t.1)
+    }
+
     /// The places behind an area's doors, as piece keys: for the 5 x 5 cells, the
     /// interiors whose doors open into them; for an interior, the cells (3 x 3) around
     /// where its doors lead outside and the interiors they lead into. A door's partner
@@ -399,6 +406,11 @@ fn travels_to(g: &fnv_game::Game<'static>, actor: FormId, package: &FormId) -> O
 /// beside somebody.
 fn leads_to(g: &fnv_game::Game<'static>, actor: FormId, package: &FormId) -> Option<fnv_nav::Place> {
     let def = g.package_def(package)?;
+    // Home, where the editor put him: most fall back to such a package when a quest is done
+    // with them (`DefaultStayAtEditorLocation`), and nobody went.
+    if matches!(def.location.map(|l| l.kind), Some(LocationKind::NearEditor)) {
+        return fnv_ai::goal::editor_place_of(g, actor);
+    }
     let dest = match def.location.map(|l| l.kind) {
         Some(LocationKind::NearReference(r)) => r,
         Some(LocationKind::NearLinked) => g.world.placed.get(actor).and_then(|r| r.linked),
@@ -966,8 +978,27 @@ impl GameAi {
             // Include packages left blocked by an older save with the smaller graph.
             let current = extra.current_package.filter(|_| !extra.package_goal_met);
             for package in current.iter().chain(extra.package_blocked.keys()) {
-                let Some(to) = travels_to(g, id, package).filter(|p| p.space == space) else { continue };
-                let (tx, ty) = cell_of(to.pos);
+                // Anywhere in a cell, or a fixed place; one indoors is walked to through its door.
+                let (to, pos) = match g.package_def(package).and_then(|d| d.location).map(|l| l.kind) {
+                    Some(LocationKind::InCell(Some(c))) => (fnv_ai::goal::space_of_cell(g.world.placed, c), None),
+                    _ => {
+                        let Some(p) = leads_to(g, id, package) else { continue };
+                        // About his place already, no traveller: nothing to walk to.
+                        if p.space == space && fnv_ai::goal::dist(p.pos, actor.walker.feet) < ABOUT && travels_to(g, id, package).is_none() {
+                            continue;
+                        }
+                        (p.space, Some(p.pos))
+                    }
+                };
+                let (at, room) = match (to, pos) {
+                    (Space::Interior(c), _) => match self.pieces.door_into(world, c) {
+                        Some(p) => (p, Some((0, 0, 0, c)).filter(|k| !self.linked.contains(k) && self.pieces.index.contains_key(k))),
+                        None => continue,
+                    },
+                    (Space::World(w), Some(p)) if w == world => (p, None),
+                    _ => continue,
+                };
+                let (tx, ty) = cell_of(at);
                 let goal = (world, tx, ty, 0);
                 if self.wanted_route.contains(&goal) && !self.route.contains(&goal) {
                     self.waiting.insert(id);
@@ -978,7 +1009,7 @@ impl GameAi {
                 if (tx - cx).abs().max((ty - cy).abs()) > ROUTE_REACH || (tx - fx).abs().max((ty - fy).abs()) > ROUTE_REACH {
                     continue;
                 }
-                let mut added = Vec::new();
+                let mut added: Vec<Key> = room.into_iter().filter(|k| !self.wanted_route.contains(k)).collect();
                 for x in (fx.min(tx) - 1)..=(fx.max(tx) + 1) {
                     for y in (fy.min(ty) - 1)..=(fy.max(ty) + 1) {
                         let k = (world, x, y, 0);
@@ -1173,6 +1204,14 @@ impl GameAi {
             }
             if g.furniture_use(id).map(|u| u.reference) != using {
                 g.set_furniture_use(id, using.map(|f| fnv_game::game::FurnitureUse { reference: f, marker_id: 0, state: 3 }));
+            }
+        }
+        // Why somebody stays where he is instead of going where his package says.
+        for e in self.ai.events.iter() {
+            if let fnv_ai::AiEvent::Unreachable { package, why } = &e.event {
+                if lines.len() < 6 {
+                    lines.push(format!("NPC AI: {} cannot get to the place of {package:?}: {why}", g.data.name(e.actor)));
+                }
             }
         }
         self.ai.events.clear();

@@ -313,7 +313,7 @@ impl CollisionWorld {
         }
     }
 
-    /// The meshes loaded (the local map's).
+    /// The meshes loaded (the local map's; to be asked on another thread: [`triangles_along`]).
     pub fn meshes(&self) -> Vec<Arc<Mesh>> {
         self.cells.values().flatten().cloned().collect()
     }
@@ -439,19 +439,7 @@ impl CollisionWorld {
     /// The triangles `keep` takes of those whose boxes meet any of `boxes`, each once: what lies
     /// along a slanted line, where one box round it all takes in most of a town.
     pub fn triangles_along(&self, boxes: &[(Vec3, Vec3)], keep: impl Fn(&[Vec3; 3]) -> bool) -> Vec<[Vec3; 3]> {
-        let mut out = Vec::new();
-        for m in self.cells.values().flatten() {
-            for (k, &(lo, hi)) in boxes.iter().enumerate() {
-                m.any_near(lo, hi, false, &mut |t| {
-                    let (a, b) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
-                    if !boxes[..k].iter().any(|&(l, h)| a.cmple(h).all() && b.cmpge(l).all()) && keep(t) {
-                        out.push(*t);
-                    }
-                    false
-                });
-            }
-        }
-        out
+        triangles_along(&self.meshes(), boxes, keep)
     }
 
     /// The Havok material code of the loaded solid surface nearest `p` within `reach` (what
@@ -476,6 +464,23 @@ impl CollisionWorld {
         }
         out
     }
+}
+
+/// [`CollisionWorld::triangles_along`] of these meshes.
+pub fn triangles_along(meshes: &[Arc<Mesh>], boxes: &[(Vec3, Vec3)], keep: impl Fn(&[Vec3; 3]) -> bool) -> Vec<[Vec3; 3]> {
+    let mut out = Vec::new();
+    for m in meshes {
+        for (k, &(lo, hi)) in boxes.iter().enumerate() {
+            m.any_near(lo, hi, false, &mut |t| {
+                let (a, b) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
+                if !boxes[..k].iter().any(|&(l, h)| a.cmple(h).all() && b.cmpge(l).all()) && keep(t) {
+                    out.push(*t);
+                }
+                false
+            });
+        }
+    }
+    out
 }
 
 /// Where along the segment `a`..`a + d` (0 to 1) it crosses triangle `t`, if it does
@@ -721,10 +726,21 @@ pub fn box_closest(p: Vec3, centre: Vec3, axes: [Vec3; 3]) -> Vec3 {
 fn resolve(pos: &mut Vec3, tris: &[[Vec3; 3]], vel: &mut Vec3, on_ground: &mut bool, landing: Option<&mut Vec2>) -> u32 {
     let mut contacts = 0;
     let mut perch = Vec2::ZERO;
+    let mut edges: Vec<usize> = Vec::new();
     for _ in 0..3 {
         let mut pushed = false;
         for z in SPHERES {
-            for t in tris {
+            // An edge that would stop it is asked again after all the faces: one between two
+            // faces of the same slope is out of reach once the face is stood on. Asked in the
+            // list's order, it was a wall in the middle of a boulder: it pushed aside, and was
+            // stepped onto like a kerb.
+            edges.clear();
+            let mut k = 0;
+            while k < tris.len() + edges.len() {
+                let first = k < tris.len();
+                let i = if first { k } else { edges[k - tris.len()] };
+                let t = &tris[i];
+                k += 1;
                 let c = *pos + Vec3::new(0.0, 0.0, z);
                 let q = closest_on_triangle(c, t[0], t[1], t[2]);
                 let d = c - q;
@@ -733,6 +749,13 @@ fn resolve(pos: &mut Vec3, tris: &[[Vec3; 3]], vel: &mut Vec3, on_ground: &mut b
                     continue;
                 }
                 let n = d / dist;
+                if first && n.z > 0.0 && n.z <= GROUND_NZ {
+                    let face = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+                    if n.dot(face).abs() <= 0.98 || face.z.abs() >= FACE_NZ {
+                        edges.push(i);
+                        continue;
+                    }
+                }
                 contacts += 1;
                 pushed = true;
                 let steep = || {
@@ -754,7 +777,12 @@ fn resolve(pos: &mut Vec3, tris: &[[Vec3; 3]], vel: &mut Vec3, on_ground: &mut b
                     }
                 }
                 if ground {
-                    *pos += n * (RADIUS - dist);
+                    // Ground lifts, and pushes nowhere [NVForever fnv-phys character.rs, physics.md
+                    // §6: the support is straight down]. Pushed out along the touch, what gravity
+                    // pressed in each frame came out a step downhill (10 to 17 units a second on a
+                    // boulder at 30 and 20 frames a second), and a slope that can be walked
+                    // stopped the walk like a kerb, which then was stepped onto, nine units on.
+                    pos.z += (RADIUS - dist) / n.z;
                     *on_ground = true;
                     vel.z = vel.z.max(0.0);
                 } else {
@@ -763,12 +791,13 @@ fn resolve(pos: &mut Vec3, tris: &[[Vec3; 3]], vel: &mut Vec3, on_ground: &mut b
                     *pos += corr;
                     let into = vel.dot(n);
                     if into < 0.0 {
-                        // A steep face slows a fall along it, but in the air running at one is
-                        // no lift: the push forward turned upwards carried the player up walls.
+                        // A steep face slows a fall along it, but running at one is no lift: the
+                        // push forward turned upwards carried the player up walls, and from the
+                        // ground flung them off a boulder's edge.
                         let falling = (vel.z * n.z).min(0.0);
                         vel.x -= n.x * into;
                         vel.y -= n.y * into;
-                        vel.z -= n.z * if n.z > 0.0 && landing.is_some() { falling } else { into };
+                        vel.z -= n.z * if n.z > 0.0 { falling } else { into };
                     }
                 }
             }
@@ -1618,5 +1647,94 @@ mod tests {
             c.step(&mut w, &none, Vec2::ZERO, false, 1.0 / 30.0);
         }
         assert!(c.on_ground && c.pos.z.abs() < 1.0);
+    }
+
+    /// A ramp of `deg` degrees rising along +x from x = 0.
+    fn ramp(deg: f32) -> CollisionWorld {
+        let rise = 600.0 * deg.to_radians().tan();
+        space_of(quad([0.0, -300.0, 0.0], [600.0, -300.0, rise], [600.0, 300.0, rise], [0.0, 300.0, 0.0]).to_vec())
+    }
+
+    #[test]
+    fn standing_on_a_slope_that_can_be_walked_moves_nowhere() {
+        for deg in [30.0f32, 40.0, 45.0] {
+            for fps in [20.0f32, 30.0, 60.0] {
+                let mut w = ramp(deg);
+                let mut c = Character::new(Vec3::new(300.0, 0.0, 300.0 * deg.to_radians().tan() + 12.0));
+                for _ in 0..fps as usize {
+                    c.step(&mut w, &|_, _| None, Vec2::ZERO, false, 1.0 / fps);
+                }
+                let rest = c.pos;
+                for _ in 0..(10.0 * fps) as usize {
+                    c.step(&mut w, &|_, _| None, Vec2::ZERO, false, 1.0 / fps);
+                    assert!(c.on_ground, "{deg} deg at {fps} fps: lost the ground at {:?}", c.pos);
+                }
+                assert!((c.pos - rest).length() < 0.05, "{deg} deg at {fps} fps: crept {rest:?} to {:?}", c.pos);
+            }
+        }
+    }
+
+    /// A boulder as a ridge of faces: up 45 and 30 degrees, flat, down 30 and 45.
+    fn boulder() -> CollisionWorld {
+        let mut t = quad([-300.0, -300.0, 0.0], [700.0, -300.0, 0.0], [700.0, 300.0, 0.0], [-300.0, 300.0, 0.0]).to_vec();
+        let p = [[100.0f32, 0.0], [140.0, 40.0], [192.0, 70.0], [252.0, 70.0], [304.0, 40.0], [344.0, 0.0]];
+        for s in p.windows(2) {
+            t.extend(quad([s[0][0], -300.0, s[0][1]], [s[1][0], -300.0, s[1][1]], [s[1][0], 300.0, s[1][1]], [s[0][0], 300.0, s[0][1]]));
+        }
+        space_of(t)
+    }
+
+    #[test]
+    fn walking_over_a_boulder_follows_it() {
+        let steepest = 47.0f32.to_radians().tan();
+        for pace in [60.0f32, 150.0, RUN_SPEED] {
+            for fps in [20.0f32, 30.0, 60.0] {
+                let mut w = boulder();
+                let mut c = Character::new(Vec3::new(0.0, 0.0, 0.5));
+                for _ in 0..10 {
+                    c.step(&mut w, &|_, _| None, Vec2::ZERO, false, 1.0 / fps);
+                }
+                let way = pace / fps;
+                let mut last = c.pos;
+                for _ in 0..(450.0 / way) as usize {
+                    c.step(&mut w, &|_, _| None, Vec2::new(pace, 0.0), false, 1.0 / fps);
+                    let d = c.pos - last;
+                    let what = format!("{pace} at {fps} fps, {last:?} to {:?}", c.pos);
+                    assert!(c.on_ground, "left the ground: {what}");
+                    assert!(c.vel.z < 0.5, "thrown up at {}: {what}", c.vel.z);
+                    assert!(d.truncate().length() < way + 0.5, "faster than asked: {what}");
+                    assert!(d.z.abs() < way * steepest + 1.0, "more than the slope asks: {what}");
+                    last = c.pos;
+                }
+                assert!(c.pos.x > 380.0 && c.pos.z < 1.0, "{pace} at {fps} fps: {:?}", c.pos);
+            }
+        }
+    }
+
+    /// A face of 55 degrees from the floor at x = 100: too steep, and no ramp into the air.
+    fn cliff() -> CollisionWorld {
+        let mut t = quad([-300.0, -300.0, 0.0], [300.0, -300.0, 0.0], [300.0, 300.0, 0.0], [-300.0, 300.0, 0.0]).to_vec();
+        t.extend(quad([100.0, -300.0, 0.0], [240.0, -300.0, 200.0], [240.0, 300.0, 200.0], [100.0, 300.0, 0.0]));
+        space_of(t)
+    }
+
+    #[test]
+    fn running_at_a_too_steep_face_gives_no_lift() {
+        let mut w = cliff();
+        let mut c = Character::new(Vec3::new(0.0, 0.0, 0.5));
+        for k in 0..70 {
+            c.step(&mut w, &|_, _| None, if k < 10 { Vec2::ZERO } else { Vec2::new(RUN_SPEED, 0.0) }, false, 1.0 / 30.0);
+            assert!(c.vel.z < 1.0 && c.pos.z < 2.0, "{k}: lifted, {:?} at {:?}", c.vel, c.pos);
+        }
+    }
+
+    #[test]
+    fn a_too_steep_face_is_still_slid_off() {
+        let mut w = cliff();
+        let mut c = Character::new(Vec3::new(170.0, 0.0, 130.0));
+        for _ in 0..120 {
+            c.step(&mut w, &|_, _| None, Vec2::ZERO, false, 1.0 / 30.0);
+        }
+        assert!(c.on_ground && c.pos.z < 1.0 && c.pos.x < 95.0, "{:?}", c.pos);
     }
 }

@@ -520,10 +520,10 @@ impl Script {
                 crate::info!("Script: the picture without {names:?}");
                 true
             }
-            // `smooth 0|1`: the Smooth Edges setting, for this start alone.
+            // `smooth 0|1|2`: the Smooth Edges setting, for this start alone.
             "smooth" => {
                 if let Some(w) = world {
-                    w.dev_smooth(words.get(1).is_none_or(|q| q != "0"));
+                    w.dev_smooth(words.get(1).and_then(|q| q.parse().ok()).unwrap_or(2));
                 }
                 true
             }
