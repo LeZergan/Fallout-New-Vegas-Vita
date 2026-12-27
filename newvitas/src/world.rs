@@ -20014,6 +20014,7 @@ impl World {
             None
         };
         if let Some(p) = prompt.filter(|_| self.opening_cam.is_none() && self.opening_wait.is_none()
+            && self.vats.mode == nvv_game::vats::Mode::Off
             && !self.controls_off[5] && !(self.controls_off[0] && self.controls_off[4])) {
             nvv_game::hud::draw_prompt(ui, &self.hud_art, &p);
         }
