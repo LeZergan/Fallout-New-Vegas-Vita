@@ -330,7 +330,7 @@ fn cook_model_with(out: &mut Out, path: &str, swaps: &[nvv_mesh::swaps::Swap], e
         }
         let moved: Vec<u16> = bones.iter().zip(&moves).filter(|(_, m)| **m).map(|(b, _)| *b).collect();
         let clip = None;
-        posed.push((!bones.is_empty() || looked.contains(&clip_name(&name))).then_some(AnimFile { fps: FPS, bones, frames }));
+        posed.push((!bones.is_empty() || looked.contains(&clip_name(&name))).then_some(AnimFile { fps: FPS, bones, frames: frames.into() }));
         let keyed: Vec<(f32, u32)> = s
             .text_keys
             .iter()

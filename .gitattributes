@@ -2,3 +2,7 @@
 *.sh text eol=lf
 *.jpg binary
 *.rgb binary
+
+# Samples of what releases wrote, compared byte for byte.
+newvitas/crates/nvv-cooked/released/** -text
+newvitas/crates/nvv-gamedata/released/** -text

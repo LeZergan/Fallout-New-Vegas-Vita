@@ -9,7 +9,7 @@ use fnv_game::game::TICK_US;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
+use nvv_gamedata::State;
 
 const NAMES: [(usize, &str); 10] = [
     (0, "before the quest scripts"),
@@ -33,7 +33,7 @@ fn main() {
     let ticks: usize = args.get(2).and_then(|t| t.parse().ok()).unwrap_or(900);
     let t = Instant::now();
     let file = std::fs::File::open(std::path::Path::new(cooked).join("game.snap")).expect("game.snap");
-    let state: &'static State = Box::leak(Box::new(fnv_snap::from_reader::<State>(file).expect("game.snap reads")));
+    let state: &'static State = Box::leak(Box::new(nvv_gamedata::open_game(file).and_then(|v| v.read::<State>()).expect("game.snap reads")));
     println!("game.snap read in {:.1} s", t.elapsed().as_secs_f32());
     let bytes = std::fs::read(std::path::Path::new(slot).join("nvf.json")).expect("nvf.json");
     let snap: fnv_game::game::GameSnapshot = serde_json::from_slice(&bytes).expect("nvf.json parses");

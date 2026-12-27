@@ -7,7 +7,7 @@ use fnv_sim::FormId;
 fn lists(names: &[&str]) -> Vec<(String, String)> {
     let cooked = std::path::PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked data"));
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(cooked.join("game.snap")).unwrap()).unwrap();
+        nvv_gamedata::read_game(cooked.join("game.snap").as_ref()).unwrap();
     let (forms, refs, data) = (Box::leak(Box::new(forms)), Box::leak(Box::new(refs)), Box::leak(Box::new(data)));
     names.iter().map(|name| {
         let cfg = fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, package_interval: Some(10.0), quest_scripts_per_frame: Some(16), ..Default::default() };
@@ -51,7 +51,7 @@ fn topic_lists_of_goodsprings() {
 fn greeting_steps() {
     let cooked = std::path::PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked data"));
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(cooked.join("game.snap")).unwrap()).unwrap();
+        nvv_gamedata::read_game(cooked.join("game.snap").as_ref()).unwrap();
     let mut game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
     game.new_game();
     let pete = refs.by_edid("EasyPeteRef").unwrap();

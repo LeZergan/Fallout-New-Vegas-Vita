@@ -80,7 +80,62 @@ pub struct AnimFile {
     /// Skeleton bones the clip moves.
     pub bones: Vec<u16>,
     /// `frames[f][k]`: the pose of `bones[k]` at frame `f`.
-    pub frames: Vec<Vec<Pose>>,
+    pub frames: Frames,
+}
+
+/// A clip's poses, frame after frame in one block. A block for each frame was hundreds of
+/// requests to the heap for one clip, of some 2 KB each: on the Vita the thread that reads clips
+/// kept the heap's lock from the others with them, and gave them back in as many small pieces.
+#[derive(Clone, Default, PartialEq)]
+pub struct Frames {
+    bones: usize,
+    len: usize,
+    poses: Vec<Pose>,
+}
+
+impl Frames {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn get(&self, f: usize) -> Option<&[Pose]> {
+        (f < self.len).then(|| &self.poses[f * self.bones..(f + 1) * self.bones])
+    }
+    pub fn first(&self) -> Option<&[Pose]> {
+        self.get(0)
+    }
+    pub fn last(&self) -> Option<&[Pose]> {
+        self.get(self.len.checked_sub(1)?)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &[Pose]> {
+        (0..self.len).map(|f| &self[f])
+    }
+}
+
+impl std::ops::Index<usize> for Frames {
+    type Output = [Pose];
+    fn index(&self, f: usize) -> &[Pose] {
+        assert!(f < self.len, "frame {f} of {}", self.len);
+        &self.poses[f * self.bones..(f + 1) * self.bones]
+    }
+}
+
+/// Every frame poses the same bones.
+impl From<Vec<Vec<Pose>>> for Frames {
+    fn from(v: Vec<Vec<Pose>>) -> Frames {
+        let bones = v.first().map_or(0, Vec::len);
+        assert!(v.iter().all(|f| f.len() == bones), "a clip's frames pose the same bones");
+        Frames { bones, len: v.len(), poses: v.concat() }
+    }
+}
+
+/// As the list of lists it stands for.
+impl std::fmt::Debug for Frames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
 }
 
 /// A placed actor.
@@ -346,7 +401,7 @@ impl AnimFile {
         }
         // A bone's pose beside the same bone's a frame before.
         let head = w.len();
-        for f in &self.frames {
+        for f in self.frames.iter() {
             for p in f {
                 w_pose(&mut w, p);
             }
@@ -366,15 +421,12 @@ impl AnimFile {
         for _ in 0..nb {
             bones.push(r.u16()?);
         }
-        let mut frames = Vec::with_capacity(nf);
-        for _ in 0..nf {
-            let mut f = Vec::with_capacity(nb);
-            for _ in 0..nb {
-                f.push(r.pose()?);
-            }
-            frames.push(f);
+        let n = nf.saturating_mul(nb);
+        let mut poses = Vec::with_capacity(n.min(raw.len() / POSE_BYTES));
+        for _ in 0..n {
+            poses.push(r.pose()?);
         }
-        Ok(AnimFile { fps, bones, frames })
+        Ok(AnimFile { fps, bones, frames: Frames { bones: nb, len: nf, poses } })
     }
 }
 
@@ -557,7 +609,7 @@ mod tests {
         assert_eq!(ModelFile::from_bytes(&m.to_packed()).unwrap(), m);
         let with = ModelFile { levels: vec![[vec![0, 0, 0], Vec::new(), vec![0, 0, 0]]], ..m.clone() };
         assert_eq!(ModelFile::from_bytes(&with.to_packed()).unwrap(), with);
-        let a = AnimFile { fps: 15.0, bones: vec![1], frames: vec![vec![Pose::IDENTITY], vec![Pose::IDENTITY]] };
+        let a = AnimFile { fps: 15.0, bones: vec![1], frames: vec![vec![Pose::IDENTITY], vec![Pose::IDENTITY]].into() };
         assert_eq!(AnimFile::from_bytes(&a.to_packed()).unwrap(), a);
         let p = Placed {
             form_id: 0x104C0D,

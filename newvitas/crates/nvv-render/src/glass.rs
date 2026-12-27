@@ -351,10 +351,7 @@ impl Glass {
         let gl = &r.gl;
         unsafe {
             let (screen, view) = RenderTarget::current(gl);
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, screen);
-            gl.read_buffer(glow::FRONT);
-            self.soften(gl, screen, view, fx, laid);
-            gl.read_buffer(glow::BACK);
+            self.soften(gl, screen, view, fx, laid, true);
             // No glow of the interface, and no mirror of it.
             if !self.fill.2.is_empty() {
                 self.filled(gl, fx, laid, mirrors);
@@ -421,12 +418,22 @@ impl Glass {
     }
 
     /// The small copy of `screen`'s picture and the soft one of that; the soft one's
-    /// framebuffer, without depth or blending, is left bound.
-    unsafe fn soften(&self, gl: &glow::Context, screen: Option<glow::Framebuffer>, view: [i32; 4], fx: &ScreenFx, laid: f32) {
+    /// framebuffer, without depth or blending, is left bound. `last`: the picture shown now, and
+    /// not the one being drawn. Said each time, with the screen bound: said after the copy, with
+    /// the small one bound, "the one being drawn" never took, and every blur was made of the frame
+    /// before, its own blur and the interface in it, smearing on and on (a scorpion's sting,
+    /// device run r26t2).
+    unsafe fn soften(&self, gl: &glow::Context, screen: Option<glow::Framebuffer>, view: [i32; 4], fx: &ScreenFx, laid: f32, last: bool) {
         let reach = fx.blur_of().1;
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, screen);
+        if screen.is_none() {
+            gl.read_buffer(if last { glow::FRONT } else { glow::BACK });
+        }
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.small.fbo));
         gl.blit_framebuffer(view[0], view[1], view[0] + view[2], view[1] + view[3], 0, 0, WIDTH, HEIGHT, glow::COLOR_BUFFER_BIT, glow::LINEAR);
+        if screen.is_none() {
+            gl.read_buffer(glow::BACK);
+        }
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.soft.fbo));
         gl.viewport(0, 0, WIDTH, HEIGHT);
         self.flat(gl);
@@ -467,13 +474,13 @@ impl Glass {
         let gl = &r.gl;
         let share = fx.blur_of().0;
         let glow = if ready { fx.glow * self.up } else { fx.glow };
-        self.laid = if ready { glow } else { 0.0 };
+        self.laid = glow;
         unsafe {
             if ready {
                 self.flat(gl);
             } else {
                 let (screen, view) = RenderTarget::current(gl);
-                self.soften(gl, screen, view, &fx, 0.0);
+                self.soften(gl, screen, view, &fx, 0.0, false);
                 gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
                 gl.viewport(view[0], view[1], view[2], view[3]);
             }

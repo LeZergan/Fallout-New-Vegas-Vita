@@ -55,7 +55,7 @@ pub fn take_exit_game(game: &mut Game) -> bool {
 }
 
 /// The longest frame counted, seconds: a load or a hitch does not run a timer out.
-const MAX_FRAME: f32 = 0.1;
+pub const MAX_FRAME: f32 = 0.1;
 
 /// OnLoad runs synchronously. A script must see the new player pose and its own
 /// changes to it must survive the return to the engine.

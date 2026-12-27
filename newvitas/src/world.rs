@@ -940,6 +940,9 @@ pub struct World {
     /// A menu NVForever has open (a script's message box, a tutorial), with the button
     /// picked.
     nv_menu: Option<(crate::gameitems::MenuView, usize)>,
+    /// How many of them were answered (the test routes tell a box from the next one by it).
+    #[cfg_attr(not(feature = "devscript"), allow(dead_code))]
+    boxes_answered: u32,
     health_seen: f32,
     ammo_seen: (u32, u32),
     sound: nvv_game::sound::GameSound,
@@ -2516,6 +2519,7 @@ pub fn load() -> Option<World> {
         plan_texture: None,
         achievement_notices: Default::default(),
         nv_menu: None,
+        boxes_answered: 0,
         health_seen: -1.0,
         ammo_seen: (u32::MAX, 0),
         music,
@@ -3003,9 +3007,25 @@ impl World {
         let pressed = self.vats_input(pressed, touch, back_tap);
         let pressed = self.pause_frame(pressed, touch);
         let touch = if self.vats.mode == nvv_game::vats::Mode::Off && self.pause.is_none() { touch } else { None };
+        // A box over the Pip-Boy (the emergency radio's, used from its list) takes the buttons
+        // and the finger before the page under it (`Game::show_message` keeps the page as
+        // `menu_under`).
+        let fresh = self.nv_menu.is_none() && self.page_code().is_some();
+        if fresh {
+            // One the last step brought up: from its first frame on.
+            self.nv_menu_frame(0, None);
+        }
+        let boxed = self.nv_menu.is_some() && self.page_code().is_some();
+        // (Nobody has seen that one yet: what is pressed now is no answer to it.)
+        let pressed = if boxed && fresh { 0 } else if boxed { self.nv_menu_frame(pressed, touch) } else { pressed };
+        let touch = if boxed { None } else { touch };
+        if boxed {
+            // The finger that answers it is no tap on the map under it as it lifts.
+            self.map_touch = self.touch_fingers[0].map(|_| MapTouch { since: 0, start: (0.0, 0.0), last: [None; 2], moved: f32::MAX });
+        }
         // The map pages take drags and pinches (a phone's map); their taps count as the
         // finger lifts, so a drag picks nothing.
-        let on_map = self.map_gesture();
+        let on_map = !boxed && self.map_gesture();
         if let (Some((x, y)), false) = (touch, on_map) {
             self.pipboy_touch(x, y);
         }
@@ -3293,7 +3313,14 @@ impl World {
         // The Sleep / Wait menu holds the world, but the game's scripts run their MenuMode
         // blocks under it (a bed's script needs IsPCSleeping there); so do they under the
         // Reflectron (the opening's MenuMode 1036 block moves VCG01 on from stage 36).
-        let tick = hold || !paused || self.wait.is_some() || self.race_menu.is_some();
+        // And so they do under a container and the Pip-Boy, whose menus the scripts are told
+        // of: a Mojave Express box ships what was put in it by its MenuMode 1008 block, Boone's
+        // and Veronica's scripts count their clothes in theirs, the emergency radio used in the
+        // Pip-Boy asks what is wanted in a block for any menu, and ED-E comes back upgraded by
+        // one (the Vita, 2026-12-27: none of them ever ran).
+        let page = self.page_code();
+        self.game.page_menu(page);
+        let tick = hold || !paused || self.wait.is_some() || self.race_menu.is_some() || page.is_some();
         // The world's own time (V.A.T.S., Turbo, the death's shot slow it); a menu's scripts
         // go by the clock on the wall.
         // This frame's step may have run beside the last one's drawing already.
@@ -10633,11 +10660,37 @@ impl World {
         0
     }
 
+    /// The original's menu that a page of New Vitas stands in for: the container's, or the
+    /// Pip-Boy's of the tab shown.
+    fn page_code(&self) -> Option<u16> {
+        use fnv_game::game::menus;
+        if self.looting.is_some() {
+            return Some(menus::CONTAINER);
+        }
+        self.pipboy.open.then(|| match self.pipboy.page().0 {
+            nvv_game::pipboy::Tab::Stats => menus::STATS,
+            nvv_game::pipboy::Tab::Items => menus::INVENTORY,
+            nvv_game::pipboy::Tab::Data => menus::MAP,
+        })
+    }
+
     fn nv_menu_frame(&mut self, pressed: u32, touch: Option<(f32, f32)>) -> u32 {
         if self.chargen.is_some() {
             return pressed;
         }
+        // A menu the game closed by itself, or opened another over, has no box left here: the
+        // box held the whole world until its button was pressed, which the game then refused.
+        // Nor has a box another took the place of: the second question would show the first's
+        // words, and take its button.
+        if self.nv_menu.as_ref().is_some_and(|(m, _)| self.game.menu_shown() != Some(m.of)) {
+            crate::info!("Game layer: the menu under the box is gone; the box with it");
+            self.nv_menu = None;
+        }
         if self.nv_menu.is_none() {
+            // The one just answered stands until the game has read the answer.
+            if self.game.script_answer_pending() {
+                return pressed;
+            }
             if self.game.menu_code().is_some_and(|c| matches!(c, fnv_game::game::menus::NAME | fnv_game::game::menus::LOVE_TESTER | fnv_game::game::menus::TAG_SKILLS | fnv_game::game::menus::TRAITS | fnv_game::game::menus::RACE)) {
                 return pressed;
             }
@@ -10645,6 +10698,9 @@ impl World {
                 crate::info!("Game layer: menu {} open: {} {:?} buttons {:?}", m.code, m.title, m.text.chars().take(120).collect::<String>(), m.buttons.iter().map(|b| b.1.as_str()).collect::<Vec<_>>());
                 self.ui_sound(nvv_game::uisounds::MESSAGE_WINDOW);
                 self.nv_menu = Some((m, 0));
+                // The button pressed as it comes up is not the world's either: a CROSS meant for
+                // it began a talk under the box (device run r26q4).
+                return 0;
             }
             return pressed;
         }
@@ -10676,6 +10732,7 @@ impl World {
                 let index = m.buttons.get(sel).map_or(0, |b| b.0);
                 let l = self.game.menu_button(&m, index);
                 crate::info!("{l}");
+                self.boxes_answered = self.boxes_answered.wrapping_add(1);
             }
         }
         0
@@ -13566,10 +13623,37 @@ impl World {
         true
     }
 
-    /// A box of the game's stands on the screen.
+    /// How many of the game's boxes were answered so far.
     #[cfg(feature = "devscript")]
-    pub fn dev_box(&self) -> bool {
-        self.nv_menu.is_some()
+    pub fn dev_boxes_answered(&self) -> u32 {
+        self.boxes_answered
+    }
+
+    /// The container's window and the Pip-Boy put away, as CIRCLE does.
+    #[cfg(feature = "devscript")]
+    pub fn dev_close_window(&mut self) {
+        if self.looting.is_some() {
+            if let Some(s) = self.looting.as_mut() {
+                s.quantity = None;
+            }
+            self.loot_frame(SCE_CTRL_CIRCLE, None);
+        }
+        self.dev_pipboy(false);
+    }
+
+    /// The Pip-Boy raised or put away, as its button does.
+    #[cfg(feature = "devscript")]
+    pub fn dev_pipboy(&mut self, open: bool) {
+        if self.pipboy.open != open {
+            self.pipboy.toggle();
+            if let Some(r) = self.rig.as_mut() {
+                if open {
+                    r.open();
+                } else {
+                    r.close();
+                }
+            }
+        }
     }
 
     #[cfg(feature = "devscript")]
@@ -13724,7 +13808,11 @@ impl World {
     pub fn dev_travel(&mut self, name: &str) {
         let name = name.to_lowercase();
         match self.pipboy.markers.iter().position(|m| m.name.to_lowercase().starts_with(&name)) {
-            Some(i) => self.fast_travel(i),
+            Some(i) => {
+                // Known, as if the player had been there: a test starts from a new game.
+                self.pipboy.found[i] = true;
+                self.fast_travel(i);
+            }
             None => crate::warn!("Script: no marker {name}; {:?}", self.pipboy.markers.iter().map(|m| m.name.as_str()).take(30).collect::<Vec<_>>()),
         }
     }
@@ -13760,6 +13848,11 @@ impl World {
     #[cfg(feature = "devscript")]
     pub fn dev_go(&mut self, inside: bool, id: u32, at: [f32; 3], degrees: f32) {
         self.dev_stand();
+        // Whoever spoke to the player on their own there (a tour of the rooms went on with that
+        // talk over the next fifty, its camera on their walls).
+        if self.live.is_some() {
+            self.game.talk_end();
+        }
         self.enter(if inside { Place::Interior(id) } else { Place::Exterior(id) }, Vec3::from(at), degrees.to_radians());
     }
 
@@ -18047,7 +18140,7 @@ impl World {
             }
             self.loose_blasts.push((at, reach, cd.forms.explosions.get(&fnv_sim::FormId(explosion)).map_or(0.0, |x| x.force)));
             if let Some([radius, r, g, b]) = self.blast_fx.light(explosion, reach) {
-                self.blast_light = Some((at + Vec3::Z * 40.0, radius, BLAST_FLASH, Vec3::new(r, g, b)));
+                self.blast_light = Some((at + Vec3::Z * 40.0, radius, BLAST_FLASH, nvv_game::blastfx::Player::shown_light(Vec3::new(r, g, b))));
             }
             let near = (1.0 - self.eye.distance(at) / (reach * 4.0)).clamp(0.0, 1.0);
             self.blast_shake.0 = self.blast_shake.0.max(0.035 * near * (reach / 400.0).clamp(0.5, 2.0));
@@ -19391,6 +19484,10 @@ impl World {
                 crate::gameloot::draw_how_many(ui, &self.hud_art, amount, most);
                 ui.draw(&mut self.renderer);
             }
+            if let Some((m, sel)) = &self.nv_menu {
+                draw_box(ui, &self.hud_art, m, *sel);
+                ui.draw(&mut self.renderer);
+            }
             return;
         }
         if let Some(lu) = &self.level_up {
@@ -19411,12 +19508,7 @@ impl World {
             return;
         }
         if let Some((m, sel)) = &self.nv_menu {
-            let ok = match ui.string("sOk").trim() {
-                "sOk" | "" => "OK".to_string(),
-                w => w.to_string(),
-            };
-            let labels: Vec<&str> = if m.buttons.is_empty() { vec![ok.as_str()] } else { m.buttons.iter().map(|b| b.1.as_str()).collect() };
-            nvv_game::menus::draw_message(ui, &m.title, &m.text, &labels, Some(*sel), m.standing.and_then(|s| self.hud_art.reputation_face(s)));
+            draw_box(ui, &self.hud_art, m, *sel);
             ui.draw(&mut self.renderer);
             return;
         }
@@ -20228,6 +20320,7 @@ impl World {
                 let arrival = self.game.travel_arrival(m.world, m.pos.to_array());
                 let (at, turn) = arrival.map_or((m.pos, 0.0), |(p, r)| (Vec3::from(p), r));
                 self.test_go(Place::Exterior(m.world), at, turn);
+                self.land_on_ground = arrival.is_none();
             }
             Does::Door(k) => self.test_door(k),
             Does::Quest => {
@@ -20258,7 +20351,7 @@ impl World {
 
     fn test_go(&mut self, to: Place, at: Vec3, turn: f32) {
         self.enter(to, at + Vec3::Z * if matches!(to, Place::Exterior(_)) { 40.0 } else { 4.0 }, turn);
-        self.land_on_ground = matches!(to, Place::Exterior(_));
+        self.land_on_ground = false;
         self.door = None;
     }
 
@@ -22727,7 +22820,11 @@ impl World {
         }
         self.body = nvv_phys::Character::new(at + Vec3::new(0.0, 0.0, 40.0));
         self.eye = self.body.eye();
-        self.land_on_ground = true;
+        // An arrival marker stands on the floor there, and that is often no land: the 188's road
+        // lies 293 units above it, the rock of Guardian Peak 1,374 (16 of the 182 stand more than
+        // 60 above it; put on the land, one came out under them). They come down on what is there
+        // (`CollisionWorld::ready`). A map marker alone may hang in the air.
+        self.land_on_ground = arrival.is_none();
         let along = self.game.travelled(to_world, at, self.yaw);
         crate::info!("Fast travel: {along} companion(s) or follower(s) come along");
         self.door = None;
@@ -24212,6 +24309,16 @@ enum Ask {
 /// Quit; observed on the original's screenshots]. Settings is not built (greyed).
 const PAUSE_ENTRIES: [&str; 5] = ["CONTINUE", "SAVE", "LOAD", "SETTINGS", "QUIT"];
 
+/// The game's message box, its choice `sel` marked.
+fn draw_box(ui: &mut nvv_render::ui::Ui, art: &nvv_game::hud::HudArt, m: &crate::gameitems::MenuView, sel: usize) {
+    let ok = match ui.string("sOk").trim() {
+        "sOk" | "" => "OK".to_string(),
+        w => w.to_string(),
+    };
+    let labels: Vec<&str> = if m.buttons.is_empty() { vec![ok.as_str()] } else { m.buttons.iter().map(|b| b.1.as_str()).collect() };
+    nvv_game::menus::draw_message(ui, &m.title, &m.text, &labels, Some(sel), m.standing.and_then(|s| art.reputation_face(s)));
+}
+
 /// `l` with the Pip-Boy's light at `eye` when `on`; a blast's flash (`blast`: where, radius,
 /// time left) takes the one point light while it lasts.
 fn pipboy_lit(on: bool, eye: Vec3, blast: Option<(Vec3, f32, f32, Vec3)>, mut l: nvv_render::Lighting) -> nvv_render::Lighting {
@@ -24716,6 +24823,12 @@ impl World {
                 k += 1;
                 continue;
             }
+            // Still on its worker: posed and listed again every frame, a body took 5 to 23 ms of them.
+            if self.gore_plans.busy(i, crate::now_us()) {
+                blocked.insert(i);
+                k += 1;
+                continue;
+            }
             // Its files: kept from its earlier cut, or read (a cut being made needs none).
             if !self.gore_kept.contains_key(&i) && !self.gore_plans.making(i) {
                 match self.gore_files(i) {
@@ -24753,6 +24866,16 @@ impl World {
         let Some(pose) = actors.borrow_mut().skin_pose(i) else { return Some(false) };
         let group = nvv_game::gore::group_of(data, new, &pose.names, &pose.parents);
         let mut groups = self.gore_groups.get(&i).cloned().unwrap_or_default();
+        if spawn && groups.is_empty() {
+            // What it had lost before, its cut not made yet (`gore_restore`, a save loaded): with
+            // this one's alone the body had that arm again, and is not looked at any more.
+            let rf = actors.borrow().placed[i].form_id;
+            let mut lost = self.game.limbs_gone(rf);
+            lost.retain(|g| !new.iter().chain(self.gore_waiting.iter().filter(|w| w.actor == i).flat_map(|w| &w.new)).any(|n| n.0 == g.0));
+            if !lost.is_empty() {
+                groups.push(nvv_game::gore::group_of(data, &lost, &pose.names, &pose.parents));
+            }
+        }
         groups.push(group);
         let gi = groups.len() - 1;
         let cooked = Path::new(config::cooked_dir());
@@ -24935,6 +25058,10 @@ impl World {
         for (i, rf) in list {
             let gone = self.game.limbs_gone(rf);
             if gone.is_empty() {
+                continue;
+            }
+            if self.gore_plans.busy(i, crate::now_us()) {
+                self.gore_waits = true;
                 continue;
             }
             let Some(base) = self.game.ref_base(rf) else { continue };

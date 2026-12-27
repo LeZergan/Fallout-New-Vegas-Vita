@@ -206,6 +206,11 @@ pub enum Space {
 
 type Load = ((i32, i32), Option<Mesh>);
 
+/// A way of this many units in one frame is no walk: somebody came here.
+const CAME: f32 = 1000.0;
+/// Not for ever: after as many seconds the player walks whatever came in.
+const CAME_WAITS: u64 = 8;
+
 /// Collision meshes around the player.
 pub struct CollisionWorld {
     dir: PathBuf,
@@ -217,13 +222,16 @@ pub struct CollisionWorld {
     rx: Receiver<(u64, Load)>,
     /// Bumped on every space change: loads for an old space are dropped.
     epoch: u64,
+    /// Where the player was last, and since when all around them is waited for.
+    last: Option<Vec3>,
+    came: Option<std::time::Instant>,
     scratch: Vec<[Vec3; 3]>,
 }
 
 impl CollisionWorld {
     pub fn new(dir: &Path, space: Space) -> CollisionWorld {
         let (tx, rx) = channel();
-        CollisionWorld { dir: dir.to_path_buf(), space, cells: HashMap::new(), pending: HashSet::new(), again: Default::default(), tx, rx, epoch: 0, scratch: Vec::new() }
+        CollisionWorld { dir: dir.to_path_buf(), space, cells: HashMap::new(), pending: HashSet::new(), again: Default::default(), tx, rx, epoch: 0, last: None, came: None, scratch: Vec::new() }
     }
 
     pub fn space(&self) -> Space {
@@ -238,6 +246,7 @@ impl CollisionWorld {
             self.pending.clear();
             self.again.clear();
             self.epoch += 1;
+            self.last = None;
         }
     }
 
@@ -255,9 +264,12 @@ impl CollisionWorld {
         }
     }
 
-    /// Whether the collision where `p` stands is in (or known to be empty).
+    /// Whether the collision where `p` stands is in (or known to be empty); of somebody who
+    /// has just come here, that of the squares around it as well: a street or a floor belongs to
+    /// the square its middle is on, and the one next to it had the player fall through it onto
+    /// the land below (the Strip, device run r18m4). On foot these are in long before.
     pub fn ready(&self, p: Vec3) -> bool {
-        self.cells.contains_key(&self.key(p))
+        self.came.is_none() && self.cells.contains_key(&self.key(p))
     }
 
     /// Asks for the cells around `p` (3 × 3 outside, the interior inside) and takes in the
@@ -276,6 +288,13 @@ impl CollisionWorld {
         }
         let c = self.key(p);
         let reach = if matches!(self.space, Space::Exterior(_)) { 1 } else { 0 };
+        if self.last.replace(p).is_none_or(|l| (l - p).truncate().length() > CAME) {
+            self.came = Some(now);
+        }
+        let around = |cells: &HashMap<_, _>| (-reach..=reach).all(|y| (-reach..=reach).all(|x| cells.contains_key(&(c.0 + x, c.1 + y))));
+        if self.came.is_some_and(|t| around(&self.cells) || now.duration_since(t).as_secs() >= CAME_WAITS) {
+            self.came = None;
+        }
         self.cells.retain(|g, _| (g.0 - c.0).abs() <= reach + 1 && (g.1 - c.1).abs() <= reach + 1);
         for dy in -reach..=reach {
             for dx in -reach..=reach {
@@ -1038,6 +1057,49 @@ impl Character {
 
 #[cfg(test)]
 mod tests {
+    /// Come to a place, the player waits for all the squares around it; on foot for the one
+    /// they are on.
+    #[test]
+    fn who_came_here_stands_when_all_around_is_in() {
+        use std::cell::RefCell;
+        let jobs: RefCell<Vec<Box<dyn FnOnce() + Send>>> = RefCell::default();
+        let mut w = CollisionWorld::new(Path::new("no such folder"), Space::Exterior(1));
+        let ask = |w: &mut CollisionWorld, p: Vec3| w.update(p, &|j| jobs.borrow_mut().push(j));
+        let at = Vec3::new(100.0, 100.0, 0.0);
+        ask(&mut w, at);
+        assert_eq!(jobs.borrow().len(), 9);
+        // (The first asked for is the south-west one; the player's own comes fifth.)
+        let read = |n: usize| jobs.borrow_mut().drain(..n).for_each(|j| j());
+        read(8);
+        ask(&mut w, at);
+        assert!(w.cells.contains_key(&(0, 0)) && !w.ready(at), "the last one is still to come");
+        read(1);
+        ask(&mut w, at);
+        assert!(w.ready(at));
+        // Walked east over the edge: the three squares farther on are asked for, none is waited for.
+        let mut p = at;
+        while p.x < 4200.0 {
+            p.x += 300.0;
+            ask(&mut w, p);
+            assert!(w.ready(p));
+        }
+        assert_eq!(jobs.borrow().len(), 3);
+        // Put elsewhere at once, some of it here already.
+        let there = p + Vec3::new(4096.0, 0.0, 0.0);
+        ask(&mut w, there);
+        assert!(!w.ready(there));
+        read(6);
+        ask(&mut w, there);
+        assert!(w.ready(there));
+        // A room is one square.
+        w.set_space(Space::Interior(5));
+        ask(&mut w, there);
+        assert!(!w.ready(there));
+        read(1);
+        ask(&mut w, there);
+        assert!(w.ready(there));
+    }
+
     use super::*;
 
     #[test]

@@ -1,7 +1,7 @@
 [package]
 name = "nvv-cooker-ui"
 description = "New Vitas's cooker in a window: what it will do, how fast it goes, how long it takes"
-version = "1.0.0"
+version = "0.9.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
@@ -18,7 +18,10 @@ path = "src/main.rs"
 shots = []
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
+# Drawn by Direct3D 12, which every Windows 10 has, without a graphics card too. (OpenGL: Intel's driver showed an empty
+# window on 2026-12-27, one core busy.)
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu_no_default_features", "default_fonts"] }
+wgpu = { version = "30.0", default-features = false, features = ["std", "dx12", "wgsl"] }
 rfd = { version = "0.15", default-features = false }
 
 [profile.release]

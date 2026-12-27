@@ -1,0 +1,17 @@
+root 15
+tuple uint int int uint
+tuple 0 uint uint
+many 1
+array 3 f32
+enum fnv_nav::graph::Space |World 0:uint |Interior 0:uint
+tuple uint uint 3 f32 4
+many 5
+tuple uint 3
+many 7
+struct fnv_nav::graph::DoorLock level:u8 key:10
+maybe uint
+tuple uint 9
+many 11
+many uint
+tuple 6 8 12 13
+tuple 2 14

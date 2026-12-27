@@ -208,6 +208,14 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
         if let Some(who) = crate::heap_lock::take_who() {
             crate::info!("Heap lock: {who}");
         }
+        #[cfg(feature = "devscript")]
+        if let Some(slow) = crate::heap_lock::take_slow() {
+            crate::info!("Heap lock: slowest requests: {slow}");
+        }
+        #[cfg(feature = "devscript")]
+        if let Some(held) = crate::heap_lock::take_held() {
+            crate::info!("Heap lock: held {held}");
+        }
     }
     if ram_peak > config::RAM_CEILING as u64 {
         crate::perf!(RamBound, "RAM peak {:.1} MiB is over the {:.0} MiB ceiling", mib(ram_peak), mib(config::RAM_CEILING as u64));
@@ -239,8 +247,13 @@ fn largest() -> usize {
     yes << 18
 }
 
-/// Whether the heap still has a whole piece of [`config::HEAP_PIECE`].
+/// Whether the heap still has a whole piece of [`config::HEAP_PIECE`]. The block the kept files
+/// lie in is one: the heap gets it back when it has no other (`keep::release`). Not counted, it
+/// was the very piece missed: given up, taken again half a minute later, and given up again.
 fn whole() -> bool {
+    if nvv_cooked::keep::budget() >= config::HEAP_PIECE {
+        return true;
+    }
     let l = std::alloc::Layout::from_size_align(config::HEAP_PIECE, 8).unwrap();
     // SAFETY: a plain block, freed at once.
     let p = std::hint::black_box(unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, l) });
@@ -273,7 +286,9 @@ pub fn balance(sounds: usize, loading: bool) {
     // be read and dropped by turns.
     static BROKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let was = BROKEN.load(std::sync::atomic::Ordering::Relaxed);
-    let now = if asked > 0 || out > 0 || !whole() { 10 } else { was.saturating_sub(1) };
+    // Not for what still lies in the spare block: a block that stays there for good would hold
+    // the files and the sounds off for good, and letting them go does not move it.
+    let now = if asked > 0 || !whole() { 10 } else { was.saturating_sub(1) };
     BROKEN.store(now, std::sync::atomic::Ordering::Relaxed);
     if (was > 0) != (now > 0) {
         crate::info!("Memory: {}", if now > 0 { "in small pieces only: the files kept and the sounds go" } else { "whole pieces for a while now" });
@@ -329,9 +344,21 @@ pub fn report_kept() {
 /// `DecodeArena` does (`vita/nvv-game/src/decode_arena.rs`, `impl GlobalAlloc`).
 pub struct Guarded;
 
+/// As `f`: a request to the heap, timed in a lab build.
+#[inline(always)]
+fn timed<R>(kind: usize, was: usize, size: usize, f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "vita")]
+    return crate::heap_lock::timed(kind, was, size, f);
+    #[cfg(not(target_os = "vita"))]
+    {
+        let _ = (kind, was, size);
+        f()
+    }
+}
+
 impl Guarded {
     unsafe fn system(&self, l: std::alloc::Layout) -> *mut u8 {
-        let mut p = unsafe { std::alloc::System.alloc(l) };
+        let mut p = timed(0, 0, l.size(), || unsafe { std::alloc::System.alloc(l) });
         if p.is_null() && nvv_cooked::keep::release() > 0 {
             p = unsafe { std::alloc::System.alloc(l) };
         }
@@ -370,7 +397,7 @@ impl Guarded {
             }
             return q;
         }
-        let mut p = unsafe { std::alloc::System.alloc_zeroed(l) };
+        let mut p = timed(1, 0, l.size(), || unsafe { std::alloc::System.alloc_zeroed(l) });
         if p.is_null() && nvv_cooked::keep::release() > 0 {
             p = unsafe { std::alloc::System.alloc_zeroed(l) };
         }
@@ -398,7 +425,7 @@ impl Guarded {
             }
             return;
         }
-        unsafe { std::alloc::System.dealloc(p, l) }
+        timed(2, l.size(), 0, || unsafe { std::alloc::System.dealloc(p, l) })
     }
     unsafe fn realloc_(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
         // SAFETY: the caller guarantees n and the old alignment form a valid layout.
@@ -431,7 +458,7 @@ impl Guarded {
             }
             return q;
         }
-        let mut q = unsafe { std::alloc::System.realloc(p, l, n) };
+        let mut q = timed(3, l.size(), n, || unsafe { std::alloc::System.realloc(p, l, n) });
         if q.is_null() && nvv_cooked::keep::release() > 0 {
             q = unsafe { std::alloc::System.realloc(p, l, n) };
         }

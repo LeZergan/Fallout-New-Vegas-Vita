@@ -9,6 +9,10 @@
 macro_rules! info {
     ($($t:tt)*) => { eprintln!($($t)*) };
 }
+#[macro_export]
+macro_rules! warn {
+    ($($t:tt)*) => { eprintln!($($t)*) };
+}
 
 #[path = "../../../../src/gameai.rs"]
 mod gameai;

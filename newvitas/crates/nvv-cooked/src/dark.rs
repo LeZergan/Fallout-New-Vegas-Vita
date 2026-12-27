@@ -13,11 +13,27 @@ pub const WORTH: usize = 100;
 /// third level of the mip chain.
 const REACH: f32 = 4.0;
 
-/// Which 4×4 blocks of a texture are anything but black.
+/// Which 4×4 blocks of a texture are anything but black, or lie beside one that is ([`REACH`]).
 pub struct Lit {
     wide: usize,
     high: usize,
     blocks: Vec<u32>,
+}
+
+/// The whole number at or below `x`, which lies within a million of nothing. (`floor`, `min` and
+/// `max` of a float and a 64-bit remainder are calls into a library on the Vita's processor.)
+#[inline(always)]
+fn floor(x: f32) -> i32 {
+    // SAFETY: the callers let no other number in, nor one that is not a number.
+    let i = unsafe { x.to_int_unchecked::<i32>() };
+    i - i32::from(i as f32 > x)
+}
+
+/// Where in a round of `n` blocks the one at `lo` lies, and how many there are up to `hi`.
+#[inline(always)]
+fn round(lo: i32, hi: i32, n: usize) -> (usize, usize) {
+    let first = if n.is_power_of_two() { lo as usize & (n - 1) } else { lo.rem_euclid(n as i32) as usize };
+    (first, ((hi - lo) as usize + 1).min(n))
 }
 
 impl Lit {
@@ -26,12 +42,22 @@ impl Lit {
         let size = t.block_bytes();
         let mut rows = vec![0; wide * high * size];
         unswizzle_blocks(&mut rows, t.chain.get(..wide * high * size)?, wide as u32, high as u32, size);
+        Some(Lit::of_rows(&rows, wide, high, size))
+    }
+
+    /// Of `wide` by `high` blocks of `size` bytes, row by row.
+    fn of_rows(rows: &[u8], wide: usize, high: usize, size: usize) -> Lit {
         // Both of a block's colours black: all between them are as well.
         let mut blocks = vec![0; (wide * high).div_ceil(32)];
-        for (i, b) in rows.chunks_exact(size).enumerate() {
-            blocks[i / 32] |= u32::from(b[size - 8..size - 4] != [0; 4]) << (i % 32);
+        for (i, _) in rows.chunks_exact(size).enumerate().filter(|(_, b)| b[size - 8..size - 4] != [0; 4]) {
+            for y in [high - 1, 0, 1] {
+                for x in [wide - 1, 0, 1] {
+                    let at = (i / wide + y) % high * wide + (i % wide + x) % wide;
+                    blocks[at / 32] |= 1 << (at % 32);
+                }
+            }
         }
-        Some(Lit { wide, high, blocks })
+        Lit { wide, high, blocks }
     }
 
     /// Of a stored texture (`gputex`).
@@ -40,20 +66,50 @@ impl Lit {
     }
 
     pub fn touches(&self, uv: [[f32; 2]; 3]) -> bool {
+        let [a, b, c] = uv;
         let span = |k: usize, blocks: usize| {
-            let lo = uv.iter().map(|p| p[k]).fold(f32::MAX, f32::min) * blocks as f32 - REACH / 4.0;
-            let hi = uv.iter().map(|p| p[k]).fold(f32::MIN, f32::max) * blocks as f32 + REACH / 4.0;
-            // Not a number, or laid farther than whole numbers of a float go: taken as lit.
-            (lo.abs() < 1e6 && hi.abs() < 1e6).then(|| (lo.floor() as i64, (hi.floor() as i64).min(lo.floor() as i64 + blocks as i64 - 1)))
+            let (mut lo, mut hi) = (a[k], a[k]);
+            for v in [b[k], c[k]] {
+                lo = if v < lo { v } else { lo };
+                hi = if v > hi { v } else { hi };
+            }
+            // (One that is not a number is none of these.)
+            ([a[k], b[k], c[k]].iter().all(|v| v.abs() < f32::MAX)).then_some([lo * blocks as f32, hi * blocks as f32])
         };
         let (Some(x), Some(y)) = (span(0, self.wide), span(1, self.high)) else { return true };
-        (y.0..=y.1).any(|y| {
-            let row = y.rem_euclid(self.high as i64) as usize * self.wide;
-            (x.0..=x.1).any(|x| {
-                let at = row + x.rem_euclid(self.wide as i64) as usize;
-                self.blocks[at / 32] >> (at % 32) & 1 != 0
-            })
-        })
+        self.within(x, y)
+    }
+
+    /// Whether a block from `x[0]` to `x[1]` across and `y[0]` to `y[1]` down, both in blocks and
+    /// beyond the texture's edges as it repeats, is lit or beside a lit one.
+    #[inline(always)]
+    fn within(&self, x: [f32; 2], y: [f32; 2]) -> bool {
+        // Laid farther than whole numbers of a float go: taken as lit.
+        if !(x[0] > -1e6 && x[1] < 1e6 && y[0] > -1e6 && y[1] < 1e6) {
+            return true;
+        }
+        let (first, wide) = round(floor(x[0]), floor(x[1]), self.wide);
+        let (mut row, high) = round(floor(y[0]), floor(y[1]), self.high);
+        for _ in 0..high {
+            let mut at = first;
+            for _ in 0..wide {
+                let i = row * self.wide + at;
+                if self.blocks[i / 32] >> (i % 32) & 1 != 0 {
+                    return true;
+                }
+                at = if at + 1 == self.wide { 0 } else { at + 1 };
+            }
+            row = if row + 1 == self.high { 0 } else { row + 1 };
+        }
+        false
+    }
+
+    /// As [`Lit::touches`] of a triangle's texture places as they are stored; `scale`: the
+    /// texture's blocks to one step of theirs.
+    #[inline(always)]
+    fn touches_stored(&self, [a, b, c]: [[i16; 2]; 3], scale: [f32; 2]) -> bool {
+        let span = |k: usize| [a[k].min(b[k]).min(c[k]) as f32 * scale[k], a[k].max(b[k]).max(c[k]) as f32 * scale[k]];
+        self.within(span(0), span(1))
     }
 }
 
@@ -70,8 +126,8 @@ pub fn places(vertices: &[u8]) -> Vec<[i16; 2]> {
 /// Moves the triangles of `b` that add black out of its spans of `indices`, its page's: the new
 /// spans, in place of the old ones. The rest of the page stays where it is.
 pub fn leave_out(b: &Batch, lit: &Lit, places: &[[i16; 2]], indices: &mut [u16]) -> [Span; 4] {
-    let scale = b.uv_scale();
-    let uv = |i: u16| places.get(i as usize).map(|p| p.map(|v| v as f32 * scale));
+    let scale = [lit.wide, lit.high].map(|n| b.uv_scale() * n as f32);
+    let uv = |i: u16| places.get(i as usize).copied();
     let mut spans = b.lods;
     for l in 0..4 {
         // A level that repeats another one was looked through with it.
@@ -84,7 +140,7 @@ pub fn leave_out(b: &Batch, lit: &Lit, places: &[[i16; 2]], indices: &mut [u16])
         for t in 0..list.len() / 3 {
             let t = [list[t * 3], list[t * 3 + 1], list[t * 3 + 2]];
             let seen = match t.map(uv) {
-                [Some(p), Some(q), Some(r)] => lit.touches([p, q, r]),
+                [Some(p), Some(q), Some(r)] => lit.touches_stored([p, q, r], scale),
                 _ => true,
             };
             if seen {
@@ -137,6 +193,47 @@ mod tests {
             t.extend(vec![0; n * n * 8]);
         }
         t
+    }
+
+    /// What a triangle touches, block by block as the shader reads them.
+    fn plainly(lit: &[(i64, i64)], wide: i64, high: i64, uv: [[f32; 2]; 3]) -> bool {
+        let span = |k: usize, blocks: i64| {
+            let lo = uv.iter().map(|p| p[k]).fold(f32::MAX, f32::min) * blocks as f32 - REACH / 4.0;
+            let hi = uv.iter().map(|p| p[k]).fold(f32::MIN, f32::max) * blocks as f32 + REACH / 4.0;
+            (lo.floor() as i64, hi.floor() as i64)
+        };
+        let (x, y) = (span(0, wide), span(1, high));
+        (y.0..=y.1).any(|y| (x.0..=x.1).any(|x| lit.contains(&(x.rem_euclid(wide), y.rem_euclid(high)))))
+    }
+
+    #[test]
+    fn the_quick_look_says_what_the_plain_one_does() {
+        // As the sizes come, and one that is no power of two.
+        for (wide, high) in [(8usize, 8usize), (16, 4), (5, 3), (1, 1), (2, 1)] {
+            let (mut seed, mut both) = (7u32, [0; 2]);
+            let mut next = |n: u32| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) % n
+            };
+            let bright: Vec<(i64, i64)> = (0..next(3) + 1).map(|_| (next(wide as u32) as i64, next(high as u32) as i64)).collect();
+            let mut rows = vec![0u8; wide * high * 8];
+            for &(x, y) in &bright {
+                rows[(y as usize * wide + x as usize) * 8] = 1;
+            }
+            let lit = Lit::of_rows(&rows, wide, high, 8);
+            for i in 0..20_000 {
+                let (at, size) = ([next(60_000) as i32 - 30_000, next(60_000) as i32 - 30_000], [300, 3000, 30_000][i % 3]);
+                let t = [(); 3].map(|_| at.map(|v| (v + next(size) as i32 - size as i32 / 2).clamp(-32768, 32767) as i16));
+                let step = crate::UV_STEP * (1 << (i % 4)) as f32;
+                let uv = t.map(|p| p.map(|v| v as f32 * step));
+                let is = plainly(&bright, wide as i64, high as i64, uv);
+                assert_eq!(lit.touches(uv), is, "{uv:?} of {wide} by {high}, lit {bright:?}");
+                assert_eq!(lit.touches_stored(t, [wide, high].map(|n| step * n as f32)), is, "{t:?} of {wide} by {high}, lit {bright:?}");
+                both[is as usize] += 1;
+            }
+            assert!(both[1] > 0 && (wide < 8 || both[0] > 1000), "{both:?} of {wide} by {high}");
+            assert!(lit.touches([[f32::NAN, 0.0]; 3]) && lit.touches([[0.0, 1e30]; 3]));
+        }
     }
 
     #[test]

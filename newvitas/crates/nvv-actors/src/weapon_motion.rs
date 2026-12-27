@@ -81,7 +81,7 @@ fn bake(rig: &Rig, bytes: &[u8], schema: &fnv_nif::schema::Schema) -> Option<Ani
         }
         frames.push(frame);
     }
-    Some(AnimFile { bones: bindings.iter().map(|b| b.0).collect(), frames, fps })
+    Some(AnimFile { bones: bindings.iter().map(|b| b.0).collect(), frames: frames.into(), fps })
 }
 
 /// Whether every part stays at its place in the model for the whole clip: the rigid model

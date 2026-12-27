@@ -75,7 +75,7 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static A: Counting = Counting;
 
-type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
+use nvv_gamedata::State;
 
 fn mib(b: usize) -> f64 {
     b as f64 / 1048576.0
@@ -89,7 +89,7 @@ fn main() {
     let file = std::fs::File::open(std::path::Path::new(&cooked).join("game.snap")).expect("game.snap");
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
-    let mut s: State = fnv_snap::from_reader(std::io::BufReader::new(file)).expect("game.snap reads");
+    let mut s: State = nvv_gamedata::open_game(file).and_then(|v| v.read()).expect("game.snap reads");
     let whole = LIVE.load(Ordering::Relaxed) - before;
     let peak = PEAK.load(Ordering::Relaxed) - before;
     println!("game.snap held: {:.1} MiB in {} blocks (peak while reading {:.1} MiB)", mib(whole), COUNT.load(Ordering::Relaxed), mib(peak));

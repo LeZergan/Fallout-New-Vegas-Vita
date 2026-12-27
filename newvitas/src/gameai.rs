@@ -20,10 +20,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-type Key = (u32, i32, i32, u32);
-type Piece = Vec<(NavMeshRecord, Option<u32>, Option<Space>)>;
-type Doors = (Vec<(u32, u32, [f32; 3], f32, Space)>, Vec<(u32, [f32; 3])>, Vec<(u32, fnv_nav::graph::DoorLock)>, Vec<u32>);
-type Index = (Vec<(Key, u64, u32)>, Doors);
+use nvv_gamedata::{Index, Key, Piece};
 
 /// The loaded area: the 5 x 5 exterior cells around a cell of a world, or an interior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +43,7 @@ mod streaming_tests {
         GameAi {
             pieces: std::sync::Arc::new(Pieces {
                 bin: PathBuf::new(), index: HashMap::new(), teleports: HashMap::new(),
-                positions: HashMap::new(), locks: Vec::new(), disabled: Vec::new(),
+                positions: HashMap::new(), locks: Vec::new(), disabled: Vec::new(), how: Default::default(),
             }),
             area: None, pending: None, ready: None, nav: NavGraph::default(), away: None,
             route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(),
@@ -55,14 +52,42 @@ mod streaming_tests {
         }
     }
 
+    /// Whom a script moves as they walk is where it put them after the people's next step, and
+    /// the engine still hears of the move.
+    #[test]
+    #[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
+    fn one_a_script_moves_does_not_walk_back() {
+        let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
+        use nvv_gamedata::State;
+        let s: State = nvv_gamedata::read_game(path.as_ref()).unwrap();
+        let s: &'static State = Box::leak(Box::new(s));
+        let mut g = fnv_game::Game::new(&s.2, fnv_sim::World::new(&s.0, &s.1, Default::default()), Default::default());
+        g.new_game();
+        let (r, other) = (s.1.by_edid("RexREF").unwrap(), s.1.by_edid("LilyREF").unwrap());
+        let mut ai = idle();
+        for who in [r, other] {
+            g.world.set_enabled(who, true).unwrap();
+            ai.ai.add(&g, who).unwrap();
+        }
+        ai.held.insert(r.0, ([0.0; 3], 0.0));
+        let to = g.world.placed.world_cell_at(FormId(0x000D_A726), [-68000.0, 3000.0, 8400.0]);
+        g.set_actor_place(r, to, [-68000.0, 3000.0, 8400.0], 0.0).unwrap();
+        g.teleported.insert(r);
+        ai.step(&mut g, 0.1);
+        assert!(!ai.ai.agents.contains_key(&r) && !ai.held.contains_key(&r.0), "its old walk goes on");
+        assert!(ai.ai.agents.contains_key(&other), "nobody else is let go");
+        assert_eq!(fnv_ai::goal::place_of_ref(&g, r).unwrap().pos, [-68000.0, 3000.0, 8400.0]);
+        assert!(g.teleported.contains(&r));
+    }
+
     /// Every actor with a way home (Rex's and Lily's "GoingHome" packages) is there once the
     /// walk's time is over, not before it, and not in front of the player.
     #[test]
     #[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
     fn one_sent_home_gets_there_out_of_sight() {
         let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
-        type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
-        let s: State = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        use nvv_gamedata::State;
+        let s: State = nvv_gamedata::read_game(path.as_ref()).unwrap();
         let s: &'static State = Box::leak(Box::new(s));
         let mut g = fnv_game::Game::new(&s.2, fnv_sim::World::new(&s.0, &s.1, Default::default()), Default::default());
         g.new_game();
@@ -164,6 +189,7 @@ struct Pieces {
     positions: HashMap<u32, [f32; 3]>,
     locks: Vec<(u32, fnv_nav::graph::DoorLock)>,
     disabled: Vec<u32>,
+    how: nvv_gamedata::Pieces,
 }
 
 /// What is read with its neighbours though nobody asked for it, at most, and one read at most.
@@ -282,7 +308,7 @@ impl Pieces {
             }
             for i in run {
                 let at = (wanted[i].0 - from) as usize;
-                out[i] = fnv_snap::from_slice::<Piece>(&buf[at..at + wanted[i].1 as usize]).ok();
+                out[i] = self.how.read(&buf[at..at + wanted[i].1 as usize]).ok();
             }
         }
         crate::info!("NPC AI: {reads} reads, {:.0} ms of the card", card as f32 / 1000.0);
@@ -494,7 +520,8 @@ impl GameAi {
         fnv_nav::path::probe::enable();
         let dir = cooked.join("nav");
         let bytes = nvv_cooked::files::read(dir.join("nvf.idx")).ok()?;
-        let (entries, (tele, pos, locks, disabled)): Index = fnv_snap::from_slice(&bytes).ok()?;
+        let (index, how) = nvv_gamedata::read_nav(&bytes).inspect_err(|e| crate::warn!("NPC AI: nav/nvf.idx: {e}")).ok()?;
+        let (entries, (tele, pos, locks, disabled)): Index = index;
         let pieces = Pieces {
             bin: dir.join("nvf.bin"),
             index: entries.into_iter().map(|(k, o, n)| (k, (o, n))).collect(),
@@ -502,6 +529,7 @@ impl GameAi {
             positions: pos.into_iter().collect(),
             locks,
             disabled,
+            how,
         };
         Some(GameAi { pieces: std::sync::Arc::new(pieces), area: None, pending: None, ready: None, nav: NavGraph::default(), arrivals: Default::default(), entered: false, turns: Default::default(), away: None, route: BTreeSet::new(), wanted_route: BTreeSet::new(), waiting: BTreeSet::new(), linked: BTreeSet::new(), owed: 0.0, notes: Vec::new(), markers: read_markers(cooked), viewer: None, level_check: 0.0, #[cfg(feature = "devscript")] costs_in: 2.0, ai: fnv_ai::Ai::new(fnv_ai::AiConfig::default()), cannot_walk: Default::default(), leaves: Default::default(), held: Default::default() })
     }
@@ -1020,8 +1048,27 @@ impl GameAi {
         self.notes.push(format!("NPC AI: a script set the clock from {:.1} to {:.1}: {} of {} actors put at their package's place", j.from, j.to, put.len(), self.ai.agents.len()));
     }
 
+    /// Whom a script put somewhere else this frame (MoveTo) has no walk to go on with: one step
+    /// more of the old one wrote its place back over the new, before `World::follow_script_moves`
+    /// read it. Gloria, sent on foot as birds-of-a-feather moves her to the warehouse, stayed in
+    /// the Silver Rush for good (device run r26q6). They are taken up again there, so the game's
+    /// list of them is left as it is. What else hung on the old place goes by `Ai::relocate`: the
+    /// seat, the packages out of reach from there, and for ten seconds nobody puts them at their
+    /// package's place.
+    fn let_go_of_moved(&mut self, g: &mut fnv_game::Game<'static>) {
+        let moved: Vec<FormId> = g.teleported.iter().copied().collect();
+        for r in moved {
+            self.held.remove(&r.0);
+            if self.ai.agents.contains_key(&r) {
+                self.ai.relocate(g, r);
+                self.ai.agents.remove(&r);
+            }
+        }
+    }
+
     /// One update of the AI (its packages carried out, the walks taken a step).
     pub fn step(&mut self, g: &mut fnv_game::Game<'static>, dt: f32) -> Vec<String> {
+        self.let_go_of_moved(g);
         // The frame before the first area is in has time for this.
         self.furniture_facts(g);
         let Some(area) = self.area else { return Vec::new() };

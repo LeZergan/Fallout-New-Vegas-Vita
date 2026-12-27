@@ -409,8 +409,8 @@ fn a_merchant_deals_in_its_services() {
 #[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
 fn a_merchant_sells_what_it_owns_around_it() {
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
-    type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
-    let s: State = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    use nvv_gamedata::State;
+    let s: State = nvv_gamedata::read_game(path.as_ref()).unwrap();
     let s: &'static State = Box::leak(Box::new(s));
     let mut g = fnv_game::Game::new(&s.2, fnv_sim::World::new(&s.0, &s.1, Default::default()), Default::default());
     g.new_game();

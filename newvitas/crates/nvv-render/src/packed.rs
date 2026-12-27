@@ -149,6 +149,10 @@ impl Renderer {
 
     /// Draws `count` indices of a page from `first` on.
     pub fn draw_packed(&mut self, page: &Page, look: &Look, model: &Mat4, first: u32, count: u32) {
+        // A glow that is black everywhere is cooked without its triangles.
+        if count == 0 {
+            return;
+        }
         // A light that is out at this hour adds nothing: a porch lamp's beam by day.
         let shines = self.emittance.color(look.emit).map(glam::Vec3::from);
         if look.alpha == Alpha::Add && shines.is_some_and(|c| c.max_element() < 1.0 / 255.0) {

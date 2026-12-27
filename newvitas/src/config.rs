@@ -434,13 +434,14 @@ mod reader_tests {
         ("src/storage.rs", 3),
         ("src/trophies.rs", 1),
         ("src/world.rs", 10),
-        ("crates/nvv-cooked/src/datapack.rs", 20), // The pack behind the resolver: its index, its parts and what lies beside it; the rest writes it (the cooker alone).
+        ("crates/nvv-cooked/src/datapack.rs", 27), // The pack behind the resolver: its index, its parts and what lies beside it; the rest writes it (the cooker alone).
         ("crates/nvv-cooked/src/files.rs", 15), // With `open_beside`, for the parts of the other packs.
         ("crates/nvv-cooked/src/lips.rs", 3), // `names`: nvv-lips alone.
         ("crates/nvv-cooked/src/lists.rs", 4), // The cook tools alone.
-        ("crates/nvv-cooked/src/lying.rs", 2), // `cells`, `write`: nvv-texpak alone.
+        ("crates/nvv-cooked/src/lying.rs", 6), // `cells`, `made_of`, `write`: nvv-texpak alone.
+        ("crates/nvv-cooked/src/released.rs", 4), // Tests alone (lib.rs says so): the samples of released formats.
         ("crates/nvv-cooked/src/small.rs", 2),
-        ("crates/nvv-cooked/src/texpak.rs", 13),
+        ("crates/nvv-cooked/src/texpak.rs", 14), // With `Writer::finish`: nvv-texpak alone.
         ("crates/nvv-cooked/src/voice_times.rs", 1),
         ("crates/nvv-cooked/src/wanted.rs", 1),
         ("crates/nvv-cooked/src/worldpak.rs", 6),

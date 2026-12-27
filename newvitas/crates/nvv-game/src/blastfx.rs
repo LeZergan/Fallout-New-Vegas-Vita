@@ -133,6 +133,15 @@ impl Player {
         self.defs.lights.get(&effect).copied()
     }
 
+    /// The colour the picture can show of an explosion's light. The original adds up its lights
+    /// beyond white and only then fits the picture to the screen; here each surface ends at white:
+    /// the blast's own 1.9 left hard white blots on every light patch of a wall (the Vita, shots
+    /// b21 and b41, 2026-12-27). Its hue is kept, its strongest part at most this [design].
+    pub fn shown_light(colour: Vec3) -> Vec3 {
+        const MOST: f32 = 1.2;
+        colour * (MOST / colour.max_element().max(MOST))
+    }
+
     /// Plays `model` once at `origin`, its Z axis along `axis` and turned about it at random
     /// (BSTempEffectParticle::Spawn @fnv 0x006890b0, bstempeffectparticle.cpp): what a shot
     /// struck. False when nothing plays: no such model, or as many impacts as may be.
@@ -380,6 +389,11 @@ mod tests {
         let new = Player::new(Catalog { lights: [(1, [420.0, 0.7, 0.4, 0.0])].into(), ..Default::default() });
         assert_eq!(new.light(1, 9.0), Some([420.0, 0.7, 0.4, 0.0]));
         assert!(new.light(3, 1000.0).is_none());
+        // What is shown of a strong one keeps its hue; a weak one is as it is.
+        let strong = Vec3::new(1.906, 1.773, 1.224);
+        let shown = Player::shown_light(strong);
+        assert!((shown.max_element() - 1.2).abs() < 1e-5 && (shown / shown.x - strong / strong.x).length() < 1e-5);
+        assert_eq!(Player::shown_light(Vec3::new(0.7, 0.4, 0.0)), Vec3::new(0.7, 0.4, 0.0));
     }
 
     #[test]

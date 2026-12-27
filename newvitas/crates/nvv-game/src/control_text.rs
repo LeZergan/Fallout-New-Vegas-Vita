@@ -127,9 +127,43 @@ fn code(s: &str) -> Option<(bool, Key, usize)> {
     Some((bare.len() != name.len(), key, end + 2))
 }
 
+/// A help page that names the mouse in words and has a twin for a pad: the page, the twin and
+/// the twin's codes that are another button on the Pip-Boy here. The limb is changed with SELECT
+/// (`crate::pipboy`), an item's slot is asked for with START.
+const PAD_PAGES: [(u32, u32, &[(&str, &str)]); 2] = [
+    // HelpHealingLimbs, HelpHealingLimbsXBox
+    (0x0007_2358, 0x0007_2359, &[("&sXBXBtn;", "SELECT)"), ("&sXBLStick;", "SELECT)")]),
+    // HelpHotkeys, HelpHotkeysXBox
+    (0x0007_234C, 0x0007_34EE, &[("&sXBRBumper;", "START)")]),
+];
+
+/// The message whose words are shown for `message`.
+pub fn pad_page(message: u32) -> u32 {
+    PAD_PAGES.iter().find(|p| p.0 == message).map_or(message, |p| p.1)
+}
+
+/// The words of `message` with this Pip-Boy's buttons for its pad's.
+pub fn pad_words(message: u32, text: &str) -> String {
+    let mut out = text.to_string();
+    for (from, to) in PAD_PAGES.iter().filter(|p| p.1 == message).flat_map(|p| p.2) {
+        out = out.replace(from, to);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A help page that names the mouse is shown as its pad's twin, with this Pip-Boy's buttons.
+    #[test]
+    fn help_of_the_mouse_is_the_pads() {
+        assert_eq!(pad_page(0x0007_2358), 0x0007_2359);
+        assert_eq!(pad_page(0x0007_2350), 0x0007_2350);
+        let t = "then press &sXBXBtn; to switch to Limb mode. Now you can use &sXBLStick; to select a limb, and &sXBABtn; to use a Stimpak";
+        assert_eq!(pad_words(0x0007_2359, t), "then press SELECT) to switch to Limb mode. Now you can use SELECT) to select a limb, and &sXBABtn; to use a Stimpak");
+        assert_eq!(pad_words(0x0007_2350, t), t);
+    }
 
     fn english(t: &str) -> String {
         vita_controls(t, &|k| (k == "sPCControlsTextPrefix").then(|| "push".to_string()))

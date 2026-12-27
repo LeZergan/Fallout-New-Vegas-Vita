@@ -1071,6 +1071,18 @@ fn safe_x() -> f32 {
     15.0 * 1280.0 / VIEW_W
 }
 
+/// A message's words without the marks two of the game's own carry (`HelpHealingLimbs` and its
+/// twin for the console's pad: a `<div>` before them all, a `<p>` between their parts): a part
+/// begins after an empty line. Read as letters, they stood in the box (device run r26p3).
+pub fn without_marks(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('<') {
+        return s.into();
+    }
+    let is = |line: &str, marks: &[&str]| marks.iter().any(|m| line.trim().eq_ignore_ascii_case(m));
+    let lines: Vec<&str> = s.lines().filter(|l| !is(l, &["<div>", "</div>"])).map(|l| if is(l, &["<p>", "</p>"]) { "" } else { l }).collect();
+    lines.join("\n").trim_start_matches('\n').to_string().into()
+}
+
 /// A line as the original shows it: without the acting notes in braces ("{Sadly}Okay."
 /// reads "Okay."; a note closed by ")" ends there) [NVForever dialogue-menu.md §4].
 pub fn shown_text(s: &str) -> String {
@@ -1456,6 +1468,9 @@ mod tests {
     fn acting_notes_are_left_out() {
         assert_eq!(shown_text("{questioning}You know how to play Caravan?"), "You know how to play Caravan?");
         assert_eq!(shown_text("{Sadly)Okay."), "Okay.");
+        assert_eq!(without_marks("<div>\r\nHeal a limb.\r\n<p>\r\nBy a Stimpak.\r\n</div>"), "Heal a limb.\n\nBy a Stimpak.");
+        assert_eq!(without_marks("Less < more,\r\nas it is."), "Less < more,\nas it is.");
+        assert_eq!(without_marks("As\r\nit is."), "As\r\nit is.");
         assert_eq!(shown_text("[SUCCEEDED] {pleased} Fine."), "[SUCCEEDED] Fine.");
     }
 

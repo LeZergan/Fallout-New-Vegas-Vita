@@ -11,10 +11,10 @@ use crate::{sound_files, Out};
 use fnv_esm::LoadOrder;
 use std::collections::HashMap;
 
-pub const MATERIALS: [&str; 10] = ["Dirt", "Sand", "Grass", "ConcSolid", "ConcBroken", "Wood", "MetalSolid", "MetalSheet", "MetalHollow", "Water"];
+pub const MATERIALS: [&str; 11] = ["Snow", "Dirt", "Sand", "Grass", "ConcSolid", "ConcBroken", "Wood", "MetalSolid", "MetalSheet", "MetalHollow", "Water"];
 /// The kinds; `StairsL`/`StairsR` for stair surfaces (NVForever anim_sounds.rs
-/// `footstep_candidates`).
-pub const KINDS: [&str; 8] = ["WalkL", "WalkR", "RunL", "RunR", "Land", "Jump", "StairsL", "StairsR"];
+/// `footstep_candidates`), a sneaking step's, and those without a side (snow has no others).
+pub const KINDS: [&str; 12] = ["SneakL", "SneakR", "Sneak", "Walk", "WalkL", "WalkR", "RunL", "RunR", "Land", "Jump", "StairsL", "StairsR"];
 
 /// Heavy armour's step and power armour's.
 const ARMOR: [&str; 2] = ["Armor", "ArmorPower"];

@@ -21,7 +21,7 @@ fn hurt(g: &mut Game) -> f64 {
 #[ignore = "requires NVV_GAME_SNAPSHOT pointing to a cooked game.snap"]
 fn hours_pass_for_the_calendar_and_the_body() {
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
-    let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) = nvv_gamedata::read_game(path.as_ref()).unwrap();
     let world = fnv_sim::World::new(&forms, &refs, Default::default());
     let mut game = Game::new(&data, world, Default::default());
     game.new_game();
@@ -75,7 +75,7 @@ fn a_night_in_a_hotel_bed_leaves_the_player_well_rested() {
     use fnv_game::game::{menus, ActMode};
     const BED: FormId = FormId(0x146CB3);
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
-    let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) = fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) = nvv_gamedata::read_game(path.as_ref()).unwrap();
     let perk = data.by_edid("WellRestedPerk").expect("the perk");
     let night = |told: bool| {
         let world = fnv_sim::World::new(&forms, &refs, Default::default());

@@ -619,6 +619,7 @@ pub mod interiors;
 pub mod loose;
 pub mod looks;
 pub mod objects;
+pub mod parts;
 pub mod nav;
 pub mod sky;
 pub mod emittance;
@@ -631,6 +632,8 @@ pub mod face;
 pub mod water;
 pub mod worlds;
 
+#[cfg(test)]
+mod released;
 #[cfg(test)]
 mod tests {
     use super::*;

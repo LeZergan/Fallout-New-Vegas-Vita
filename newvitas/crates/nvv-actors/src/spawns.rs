@@ -85,7 +85,7 @@ pub struct Spawn {
 pub fn scan(lo: &LoadOrder, schema: &fnv_esm::Schema, table: &fnv_script::FunctionTable) -> (BTreeMap<u32, Spawn>, usize) {
     use fnv_script::ir::{Arg, Stmt, Token};
     use fnv_script::unit::RefSlot;
-    let opcodes: Vec<u16> = ["PlaceAtMe", "PlaceAtReticle"].iter().filter_map(|n| table.by_name(n)).collect();
+    let opcodes: Vec<u16> = ["PlaceAtMe", "PlaceAtReticle", "PlaceLeveledActorAtMe"].iter().filter_map(|n| table.by_name(n)).collect();
     let (units, _) = fnv_script::unit::read_load_order(lo, schema);
     let mut out: BTreeMap<u32, Spawn> = BTreeMap::new();
     let mut unknown = 0;

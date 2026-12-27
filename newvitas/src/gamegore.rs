@@ -359,6 +359,11 @@ impl CutPlans {
         Some(PlanState::Waiting)
     }
 
+    /// Whether body `i`'s cut is still on its worker, and in time: nothing to ask it for yet.
+    pub fn busy(&self, i: usize, now_us: u64) -> bool {
+        self.plans.get(&i).is_some_and(|p| now_us.saturating_sub(p.since_us) <= Self::WAIT_US && p.slot.lock().unwrap_or_else(|e| e.into_inner()).is_none())
+    }
+
     /// Whether body `i` has a cut being made.
     pub fn making(&self, i: usize) -> bool {
         self.plans.contains_key(&i)
@@ -390,6 +395,7 @@ mod cut_plan_tests {
         assert!(!plans.making(4));
         // A worker past its time: made in place.
         assert!(matches!(plans.cut(5, &g, Some(0), 0, dir, make, |_| {}), Some(PlanState::Waiting)));
+        assert!(plans.busy(5, CutPlans::WAIT_US) && !plans.busy(5, CutPlans::WAIT_US + 1) && !plans.busy(4, 0));
         assert!(matches!(plans.cut(5, &g, Some(0), CutPlans::WAIT_US + 1, dir, || panic!("asked again"), |_| panic!("made twice")), Some(PlanState::Ready(_))));
         // No pose: nothing started.
         assert!(plans.cut(6, &g, None, 0, dir, || None, |_| panic!("made")).is_none());

@@ -23,3 +23,7 @@ fnv-vfs = { path = "../../../nvforever/crates/fnv-vfs" }
 fnv-collide = { path = "../../../nvforever/crates/fnv-collide" }
 # Convex hulls of collision shapes (the version NVForever pins through rapier).
 parry3d = "=0.31.1"
+
+[dev-dependencies]
+# The archives' own lists (examples list_files and sky_files).
+fnv-bsa = { path = "../../../nvforever/crates/fnv-bsa" }

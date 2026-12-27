@@ -32,6 +32,9 @@ const SQUARE_X: f32 = 32.0;
 const SQUARE_UP: f32 = 18.0;
 const TEXT_FONT: u32 = 7;
 const NAME_FONT: u32 = 8;
+/// Objectives that stand at once. The first goes when its time is over, the others move up into
+/// its room and the next one comes (HUDMainMenu::HandleReminderFade @fnv 0x0077b430).
+const STANDING: usize = 3;
 /// Entries that may wait.
 const MOST: usize = 32;
 
@@ -111,8 +114,25 @@ impl Lines {
     fn lasts(e: &Entry) -> f32 {
         match e {
             Entry::Banner { .. } => SHOWN,
-            Entry::List { lines, .. } => SHOWN + MORE * (lines.len().max(1) - 1) as f32,
+            Entry::List { lines, .. } => Self::over(lines.len().max(1) - 1),
         }
+    }
+
+    /// When the `k`th objective of a list is gone, from the list's start.
+    fn over(k: usize) -> f32 {
+        SHOWN + MORE * k as f32
+    }
+
+    /// How strongly the `k`th objective of a list stands `t` into it.
+    fn strength(k: usize, t: f32) -> f32 {
+        // (Its room is free once the one that leaves it has gone and the others have moved up.)
+        let from = k.checked_sub(STANDING).map_or(0.0, |first| Self::over(first) + FADE);
+        ((t - from) / FADE).min((Self::over(k) - t) / FADE).clamp(0.0, 1.0)
+    }
+
+    /// How much of the `k`th objective's room the ones after it still leave, `t` into the list.
+    fn room(k: usize, t: f32) -> f32 {
+        1.0 - ((t - Self::over(k)) / FADE).clamp(0.0, 1.0)
     }
 
     /// What is on the screen, for the log.
@@ -127,9 +147,10 @@ impl Lines {
     /// `down`: how far a long corner message reaches into their room; they stand under it.
     pub fn draw(&self, ui: &mut Ui, _art: &HudArt, opacity: f32, down: f32) {
         let (Some((e, _)), Some(t)) = (self.waiting.front(), self.shown) else { return };
-        let a = (t / FADE).min((Self::lasts(e) - t) / FADE).clamp(0.0, 1.0) * opacity;
+        let faded = |k: f32| [AMBER[0], AMBER[1], AMBER[2], k * opacity];
+        let a = (t / FADE).min((Self::lasts(e) - t) / FADE).clamp(0.0, 1.0);
         let px = |v: f32| v * UNIT;
-        let col = |k: f32| [AMBER[0], AMBER[1], AMBER[2], a * k];
+        let col = |k: f32| faded(a * k);
         match e {
             Entry::Banner { label, name } => {
                 let label = ui.phrase(label);
@@ -157,19 +178,29 @@ impl Lines {
             Entry::List { lines, .. } => {
                 let up = ui.baseline(TEXT_FONT, UNIT);
                 let mut base = LIST_BASE + down;
-                for (_, text, done) in lines {
+                for (k, (_, text, done)) in lines.iter().enumerate() {
+                    let (stands, room) = (Self::strength(k, t), Self::room(k, t));
+                    if stands <= 0.0 && k >= STANDING && t < Self::over(k) {
+                        break;
+                    }
+                    let col = faded(stands);
+                    let text = if *done { ui.phrase(&format!("{{COMPLETED}}: {text}")) } else { text.clone() };
+                    let broken = crate::dialogue::wrap(ui, TEXT_FONT, UNIT, px(WIDTH), &text);
+                    if stands <= 0.0 {
+                        base += LINE * broken.len() as f32 * room;
+                        continue;
+                    }
                     let (x, y, s, w) = (px(SQUARE_X), px(base - SQUARE_UP), px(SQUARE), px(2.0).max(1.0));
                     if *done {
-                        ui.rect(x, y, s, s, col(1.0));
+                        ui.rect(x, y, s, s, col);
                     } else {
-                        ui.rect(x, y, s, w, col(1.0));
-                        ui.rect(x, y + s - w, s, w, col(1.0));
-                        ui.rect(x, y, w, s, col(1.0));
-                        ui.rect(x + s - w, y, w, s, col(1.0));
+                        ui.rect(x, y, s, w, col);
+                        ui.rect(x, y + s - w, s, w, col);
+                        ui.rect(x, y, w, s, col);
+                        ui.rect(x + s - w, y, w, s, col);
                     }
-                    let text = if *done { ui.phrase(&format!("{{COMPLETED}}: {text}")) } else { text.clone() };
-                    for l in crate::dialogue::wrap(ui, TEXT_FONT, UNIT, px(WIDTH), &text) {
-                        ui.text(TEXT_FONT, px(X), px(base) - up, UNIT, col(1.0), Align::Left, &l);
+                    for l in broken {
+                        ui.text(TEXT_FONT, px(X), px(base) - up, UNIT, col, Align::Left, &l);
                         base += LINE;
                     }
                 }
@@ -232,6 +263,34 @@ mod tests {
             l.step(0.1);
         }
         assert_eq!(l.told(), None);
+    }
+
+    /// A long list goes by in threes: at most three stand, each has its time, none is left out,
+    /// and the list ends with its last.
+    #[test]
+    fn a_long_list_goes_by_three_at_a_time() {
+        let n = 7;
+        let mut most_seen = [0.0f32; 7];
+        let end = SHOWN + MORE * (n - 1) as f32;
+        let mut t = 0.0;
+        while t < end {
+            let standing: Vec<usize> = (0..n).filter(|&k| Lines::strength(k, t) > 0.0).collect();
+            assert!(standing.len() <= STANDING, "{standing:?} at {t}");
+            // The ones that stand follow each other, and those before them have given their room
+            // up by the time the next comes.
+            assert!(standing.windows(2).all(|w| w[1] == w[0] + 1), "{standing:?} at {t}");
+            if let Some(&last) = standing.last().filter(|&&k| k >= STANDING) {
+                assert_eq!(Lines::room(last - STANDING, t), 0.0, "at {t}");
+            }
+            for (k, m) in most_seen.iter_mut().enumerate() {
+                *m = m.max(Lines::strength(k, t));
+            }
+            t += 0.05;
+        }
+        assert!(most_seen.iter().all(|m| *m == 1.0), "{most_seen:?}");
+        assert!((0..n).all(|k| Lines::strength(k, end) == 0.0));
+        // One objective alone stands its whole time, as before.
+        assert_eq!((Lines::over(0), Lines::strength(0, SHOWN / 2.0)), (SHOWN, 1.0));
     }
 
     #[test]

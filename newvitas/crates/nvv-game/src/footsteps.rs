@@ -95,8 +95,8 @@ pub fn family(code: u8) -> (&'static str, bool) {
         4 => "Grass",
         8 => "Water",
         9 | 12 => "Wood",
-        // Snow has no cooked footfalls here: dirt's.
-        14 => "Dirt",
+        // (Data from before 2026-12-26 has none: dirt's then, `Sound::footstep`.)
+        14 => "Snow",
         18 => "Sand",
         // Hollow metal, vehicle bodies and hollow parts, barrels, shopping carts.
         16 | 20 | 22 | 23 | 28 => "MetalHollow",
@@ -123,6 +123,10 @@ pub fn kinds(kind: &'static str, stairs: bool) -> Vec<&'static str> {
     v.push(kind);
     if kind.starts_with("Run") {
         v.push(if kind.ends_with('L') { "WalkL" } else { "WalkR" });
+    }
+    // Snow's have no side.
+    if side.is_some() {
+        v.push("Walk");
     }
     v
 }
@@ -174,7 +178,8 @@ mod tests {
         assert_eq!(family(9 + 64), ("Wood", true));
         assert_eq!(family(16), ("MetalHollow", false));
         assert_eq!(family(0), ("ConcSolid", false));
-        assert_eq!(kinds("RunL", true), vec!["StairsL", "RunL", "WalkL"]);
+        assert_eq!(kinds("RunL", true), vec!["StairsL", "RunL", "WalkL", "Walk"]);
+        assert_eq!(family(14), ("Snow", false));
         assert_eq!(kinds("Land", true), vec!["Land"]);
     }
 

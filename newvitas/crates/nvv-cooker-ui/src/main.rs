@@ -5,6 +5,9 @@
 #![windows_subsystem = "windows"]
 
 mod cooker;
+#[allow(dead_code)]
+#[path = "../../nvv-cooker/src/find.rs"]
+mod find;
 
 use cooker::{Cooker, Sample, Stage};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, RichText, Sense, Stroke, Theme, Ui, Vec2};
@@ -166,7 +169,7 @@ impl eframe::App for App {
             self.asked = None;
             // Dropped on the window: the game's folder, or mods.
             let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-            if let Some(g) = dropped.iter().find(|p| p.join("FalloutNV.esm").is_file() || p.join("Data/FalloutNV.esm").is_file()) {
+            if let Some(g) = dropped.iter().find(|p| find::is_game(p)) {
                 self.cooker.look(Some(g));
             } else {
                 self.cooker.add_mods(dropped);
@@ -177,9 +180,10 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(look(ui).back).inner_margin(24)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.cooker.stage {
-                Stage::Looking if self.cooker.game.is_empty() => {
+                Stage::Looking if self.cooker.game.is_empty() || self.cooker.unpacking => {
                     ui.add_space(150.0);
-                    ui.vertical_centered(|ui| ui.label(RichText::new("Looking for the game ...").color(look(ui).dim)));
+                    let what = if self.cooker.unpacking { self.cooker.said.clone() } else { "Looking for the game ...".to_string() };
+                    ui.vertical_centered(|ui| ui.label(RichText::new(what).color(look(ui).dim)));
                 }
                 Stage::Cooking => self.cooking(ui),
                 Stage::Looking => {
@@ -223,6 +227,7 @@ impl App {
         let l = look(ui);
         let k = &self.cooker;
         let (head, color, under) = match k.shown() {
+            _ if k.parts.is_some() && !k.more => ("The game is still packed".to_string(), l.text, "This copy, or a part of it, is still in the files it was downloaded in. The cooker can unpack it beside them.".to_string()),
             Stage::Done { copied: true, secs } => ("Copied to the Vita".to_string(), l.good, format!("It took {}. Start New Vitas on the Vita.", exact(*secs))),
             Stage::Done { secs, .. } => ("Done".to_string(), l.good, format!("It took {}. Next: copy it to the Vita.", exact(*secs))),
             Stage::Stopped => ("Stopped".to_string(), l.text, "Finished steps are kept: Cook goes on from there.".to_string()),
@@ -239,12 +244,16 @@ impl App {
         if !k.left.is_empty() {
             ui.label(RichText::new(format!("Left out, because it did not cook: {}. The log says why.", k.left.join(", "))).color(l.bad));
         }
+        if !k.lacks.is_empty() && !k.game.is_empty() {
+            ui.label(RichText::new(&k.lacks).color(l.bad));
+        }
         ui.add_space(14.0);
 
         let (mut game, mut out, mut open) = (false, false, None);
+        let unpack = k.parts.as_ref().is_some_and(|p| wide(ui, &format!("Unpack the rest of the game ({})", size(p.1 as f64)), !k.more));
         if !k.game.is_empty() {
             row(ui, "Game", &k.game, &format!("{}, {} of {} add-ons", k.text(), k.addons.0, k.addons.1), "Change", || game = true);
-        } else if wide(ui, "Choose the game's folder", true) {
+        } else if wide(ui, "Choose the game's folder", k.parts.is_none() || k.more) {
             game = true;
         }
         let room = k.free.map_or(String::new(), |f| format!("{} free", size(f as f64)));
@@ -335,7 +344,8 @@ impl App {
                     open = Some(k.out.clone());
                 }
                 if k.ready && k.newer > 0 {
-                    newer = ui.button("Update the game's data").on_hover_text("This cooker can add to it. Not needed to play; mods are cooked again afterwards.").clicked();
+                    let time = about(k.newer_takes);
+                    newer = ui.button(format!("Update the game's data ({time})")).on_hover_text("Some of it was left out, or this cooker makes it better than the one it was made with. Not needed to play: what is there goes on working. Only what changed is made again, and the ticked mods after it.").clicked();
                 }
                 let log = k.out.join("cook-log.txt");
                 if log.is_file() && ui.button("Show the log").clicked() {
@@ -356,7 +366,9 @@ impl App {
         if let Some((i, down)) = shift {
             self.cooker.shift(i, down);
         }
-        if game {
+        if unpack {
+            self.cooker.unpack();
+        } else if game {
             if let Some(p) = rfd::FileDialog::new().set_title("The folder of Fallout: New Vegas").pick_folder() {
                 self.cooker.look(Some(&p));
             }
@@ -367,7 +379,7 @@ impl App {
         } else if only {
             self.cooker.cook(true, &["--mods-only"]);
         } else if newer {
-            self.cooker.cook(false, &["--update-game", "--no-mods"]);
+            self.cooker.cook(false, &["--update-game"]);
         } else if cook || copy {
             self.cooker.cook(copy, &[]);
         }
@@ -543,13 +555,22 @@ fn main() -> eframe::Result {
     let given: Vec<String> = std::env::args().skip(1).collect();
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
     let view = egui::ViewportBuilder::default().with_inner_size([600.0, 560.0]).with_min_inner_size([480.0, 420.0]).with_icon(icon());
-    let options = eframe::NativeOptions { viewport: view, centered: true, ..Default::default() };
-    eframe::run_native("New Vitas cooker", options, Box::new(|cc| {
+    let mut options = eframe::NativeOptions { viewport: view, centered: true, ..Default::default() };
+    // (Not the strong graphics card of a laptop that has two.)
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(new) = &mut options.wgpu_options.wgpu_setup {
+        new.power_preference = wgpu::PowerPreference::LowPower;
+    }
+    let shown = eframe::run_native("New Vitas cooker", options, Box::new(|cc| {
         dress(&cc.egui_ctx);
         let mut cooker = Cooker::new(here, given);
         cooker.look(None);
         Ok(Box::new(App { cooker, asked: None, was_busy: false }))
-    }))
+    }));
+    if let Err(e) = &shown {
+        let text = format!("This PC cannot draw the cooker's window ({e}).\n\nnvv-cooker.exe in the same folder does the same in plain text: double-click it.");
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("New Vitas cooker").set_description(text).show();
+    }
+    shown
 }
 
 #[cfg(test)]

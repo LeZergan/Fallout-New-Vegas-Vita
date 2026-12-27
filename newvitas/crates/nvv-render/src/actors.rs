@@ -337,7 +337,7 @@ pub struct SkinPose {
 struct AnimRt {
     fps: f32,
     bones: Vec<usize>,
-    frames: Vec<Vec<Pose>>,
+    frames: nvv_cooked::actors::Frames,
 }
 
 fn affine(p: &Pose) -> Affine3A {
@@ -617,7 +617,7 @@ pub struct ActorSet {
     pub turning: HashMap<usize, (String, f32)>,
     /// A speaking actor's own copies of its head parts' batches (by the cooked model's
     /// batch), their vertices moved by its lip sync (`face_begin`, `face_update`).
-    face: HashMap<usize, Vec<(usize, GpuPart)>>,
+    face: HashMap<usize, (String, Vec<(usize, GpuPart)>)>,
     /// Bones a ragdoll moves, in the world (bone, matrix): they replace the clip's, and the
     /// bones under them follow (`nvv_ragdoll`).
     pub ragdoll: HashMap<usize, Vec<(usize, Mat4)>>,
@@ -1384,21 +1384,27 @@ impl ActorSet {
         }
         let any = !own.is_empty();
         if any {
-            self.face.insert(i, own);
+            self.face.insert(i, (name, own));
         }
         any
     }
 
     /// New vertices for actor `i`'s own copy of cooked batch `fb`.
     pub fn face_update(&mut self, r: &mut Renderer, i: usize, fb: usize, verts: &[u8]) {
-        if let Some(p) = self.face.get(&i).and_then(|f| f.iter().find(|(b, _)| *b == fb)) {
+        if let Some(p) = self.face.get(&i).and_then(|(_, f)| f.iter().find(|(b, _)| *b == fb)) {
             r.update_vertices(&p.1, verts);
         }
     }
 
+    /// Whether actor `i`'s own head batches are of the model it is drawn from now: not once it
+    /// has put on or taken off something that changes its model.
+    pub fn face_stands(&self, i: usize) -> bool {
+        self.model_of(i).is_some_and(|(model, _)| face_of(&self.face, i, model).is_some())
+    }
+
     /// Actor `i` back on its model's shared batches.
     pub fn face_end(&mut self, r: &mut Renderer, i: usize) {
-        if let Some(own) = self.face.remove(&i) {
+        if let Some((_, own)) = self.face.remove(&i) {
             for (_, p) in own {
                 r.delete_part(p);
             }
@@ -2535,7 +2541,8 @@ impl ActorSet {
                 });
                 SkinLook { tint, glow, fade, foliage: false, screen, states: look_states(model, &playing), half }
             };
-            let face = self.face.get(&i).map(Vec::as_slice);
+            let worn = layered.as_ref().and_then(|_| layers.get(&i)?.models.first()).unwrap_or(&p.model);
+            let face = face_of(&self.face, i, worn);
             let cuts = self.cut.get(&i);
             match layered {
                 Some((ms, skins, tints)) => {
@@ -3446,6 +3453,14 @@ pub(crate) enum Half {
     Rest,
 }
 
+/// Actor `i`'s own head batches when they are of `model`, the one it is drawn from. They go by
+/// the numbers of that model's batches and of its bones: of a person who has since put on other
+/// clothes they would hang from the wrong bones (Boone's face beside his body as he came up in
+/// layers and then as cooked; the Vita, 2026-12-27).
+fn face_of<'a>(faces: &'a HashMap<usize, (String, Vec<(usize, GpuPart)>)>, i: usize, model: &str) -> Option<&'a [(usize, GpuPart)]> {
+    faces.get(&i).filter(|(of, _)| of == model).map(|(_, own)| own.as_slice())
+}
+
 /// Whether a body of this radius at this distance covers so much of the picture that its solid
 /// parts are drawn before the world's cut-outs: a person within about 4 metres.
 fn close(distance: f32, radius: f32) -> bool {
@@ -4020,6 +4035,14 @@ mod tests {
     }
 
     #[test]
+    fn a_face_is_drawn_only_on_the_model_it_was_made_of() {
+        let faces = HashMap::from([(50, ("body.nvm".to_string(), Vec::new()))]);
+        assert!(face_of(&faces, 50, "body.nvm").is_some());
+        assert!(face_of(&faces, 50, "cooked.nvm").is_none(), "dressed otherwise since");
+        assert!(face_of(&faces, 51, "body.nvm").is_none(), "somebody else");
+    }
+
+    #[test]
     fn rig_reads_deduplicate_and_preserve_a_live_pose() {
         let mut reads = RigReads::new();
         let jobs = std::cell::RefCell::new(Vec::new());
@@ -4093,7 +4116,7 @@ mod tests {
             unlit: Vec::new(), skin: Vec::new(), shine: Vec::new(), falloff: Vec::new(), looks: Vec::new(), center: Vec3::X, radius: 1.0,
             body_size: (1.0, 1.0), half: Vec3::ONE, additive: false, file_batches: Vec::new() });
         let m = model();
-        let anim = || Rc::new(AnimRt { fps: 10.0, bones: vec![1], frames: vec![vec![pose(10.0, 0.0)], vec![pose(12.0, 0.4)], vec![pose(15.0, 1.1)]] });
+        let anim = || Rc::new(AnimRt { fps: 10.0, bones: vec![1], frames: vec![vec![pose(10.0, 0.0)], vec![pose(12.0, 0.4)], vec![pose(15.0, 1.1)]].into() });
         let (a, b) = (anim(), anim());
         let bits = |k: &ObjectKept| (k.pal.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), k.span);
         let mut clips: Vec<Option<ObjectClip>> = vec![None];
@@ -4385,9 +4408,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("nvv-clip-read-{}", std::process::id()));
         let anims = root.join(fmt::ACTOR_DIR).join("anims");
         std::fs::create_dir_all(&anims).unwrap();
-        let clip = AnimFile { fps: 30.0, bones: vec![1, 3], frames: vec![vec![Pose { t: [1.0, 2.0, 3.0], q: [1.0, 0.0, 0.0, 0.0], s: 1.0 }; 2]; 3] };
+        let clip = AnimFile { fps: 30.0, bones: vec![1, 3], frames: vec![vec![Pose { t: [1.0, 2.0, 3.0], q: [1.0, 0.0, 0.0, 0.0], s: 1.0 }; 2]; 3].into() };
         std::fs::write(anims.join("a.nvk"), clip.to_packed()).unwrap();
-        std::fs::write(anims.join("empty.nvk"), AnimFile { fps: 30.0, bones: vec![1], frames: Vec::new() }.to_packed()).unwrap();
+        std::fs::write(anims.join("empty.nvk"), AnimFile { fps: 30.0, bones: vec![1], frames: Vec::new().into() }.to_packed()).unwrap();
         let job = |name: &str| FileJob { dir: root.clone(), name: name.into(), clip: true };
         let FileRead::Clip(Some(read)) = job("a.nvk").read() else { panic!("a.nvk not read") };
         assert_eq!(read, clip);
@@ -4634,7 +4657,7 @@ mod tests {
             frames: (0..9).map(|f| bones.iter().map(|&b| {
                 let q = turn(seed + b as f32 + 0.3 * f as f32);
                 Pose { t: [seed + f as f32, b as f32, 8.0 + 0.1 * f as f32], q: [q.w, q.x, q.y, q.z], s: 1.0 }
-            }).collect()).collect(),
+            }).collect()).collect::<Vec<Vec<Pose>>>().into(),
             bones,
         };
         let (walk, arms, idle) = (clip(0.4, (0..7).collect()), clip(1.7, vec![2, 3, 6, 7]), clip(2.9, vec![3, 4]));
@@ -4709,7 +4732,7 @@ mod tests {
                     Pose { t: [0.0; 3], q: [1.0, 0.0, 0.0, 0.0], s: 1.0 },
                     Pose { t: [4.0, 5.0, 6.0], q: [1.0, 0.0, 0.0, 0.0], s: 1.0 },
                 ],
-            ],
+            ].into(),
         };
         // Simulate set_bone_rest_from_clip loading the equip clip's last Weapon pose into bind_local[1].
         if let Some(p) = equip.frames.last().and_then(|f| f.get(1)) {
@@ -4719,7 +4742,7 @@ mod tests {
         let aim = AnimRt {
             fps: 15.0,
             bones: vec![0],
-            frames: vec![vec![Pose { t: [2.0, 0.0, 0.0], q: [1.0, 0.0, 0.0, 0.0], s: 1.0 }]],
+            frames: vec![vec![Pose { t: [2.0, 0.0, 0.0], q: [1.0, 0.0, 0.0, 0.0], s: 1.0 }]].into(),
         };
         let local = pose_locals(&sk, Some(&aim), 0.0, None);
         assert_eq!(Vec3::from(local[1].translation), Vec3::new(4.0, 5.0, 6.0));

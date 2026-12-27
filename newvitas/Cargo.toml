@@ -23,6 +23,7 @@ nvv-audio = { path = "crates/nvv-audio" }
 nvv-ragdoll = { path = "crates/nvv-ragdoll" }
 # The original game's saves (.fos) imported from the main menu.
 nvv-fos = { path = "crates/nvv-fos" }
+nvv-gamedata = { path = "crates/nvv-gamedata" }
 fnv-nif = { path = "../nvforever/crates/fnv-nif" }
 # NVForever's game layer (quests, scripts, dialogue, AI), being brought to the Vita.
 fnv-game = { path = "../nvforever/crates/fnv-game" }
@@ -56,7 +57,7 @@ codegen-units = 1
 lto = "thin"
 
 [workspace]
-members = [".", "crates/nvv-esm", "crates/nvv-mesh", "crates/nvv-render", "crates/nvv-cooked", "crates/nvv-cook", "crates/nvv-actors", "crates/nvv-phys", "crates/nvv-game", "crates/nvv-dialogue", "crates/nvv-audio", "crates/nvv-music", "crates/nvv-navcook", "crates/nvv-ragdoll", "crates/nvv-cooker", "crates/nvv-fos", "crates/nvv-verify"]
+members = [".", "crates/nvv-esm", "crates/nvv-mesh", "crates/nvv-render", "crates/nvv-cooked", "crates/nvv-cook", "crates/nvv-actors", "crates/nvv-phys", "crates/nvv-game", "crates/nvv-dialogue", "crates/nvv-audio", "crates/nvv-music", "crates/nvv-navcook", "crates/nvv-ragdoll", "crates/nvv-cooker", "crates/nvv-fos", "crates/nvv-verify", "crates/nvv-gamedata"]
 
 [dev-dependencies]
 fnv-world = { path = "../nvforever/crates/fnv-world" }

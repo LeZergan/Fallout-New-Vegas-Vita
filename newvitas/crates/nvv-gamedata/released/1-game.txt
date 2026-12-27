@@ -1,0 +1,425 @@
+root 423
+struct fnv_sim::forms::FormStore bases:29 sigs:31 edids:33 globals:35 settings:39 setting_names:41 zones:44 issues:45
+struct fnv_sim::form::FormId 0:uint
+struct fnv_sim::forms::BaseForm id:1 sig:3 edid:4 name:4 script:5 prompt:4 voice_filter:bool data:6
+array 4 u8
+maybe text
+maybe 1
+enum fnv_sim::forms::BaseData |Item 0:7 |Container 0:17 |Door 0:21 |Activator |Furniture |Actor 0:22 |LeveledItem 0:25 |Projectile item:5 can_be_disabled:bool
+struct fnv_sim::forms::Item kind:8 value:9 money:9 weight:10 slots:11 projectile:5 health:9 non_playable:bool cant_drop:bool armor_class:12 power_armor:bool armor_dr:10 armor_dt:10 weapon_damage:10 weight_mods:13 drawable:bool not_for_npcs:bool thrown:bool quest_item:bool icon:4 placed_count:9 teaches:11 cant_be_taken:bool modulates_voice:bool weapon_traits:16
+enum fnv_sim::forms::ItemKind |Weapon |Armor |Ammo |Aid |Book |Key |Misc |Note |Light |ItemMod |CasinoChip |CaravanCard |CaravanMoney
+maybe int
+maybe f32
+maybe uint
+enum fnv_sim::forms::ArmorClass |Light |Medium |Heavy
+array 3 f32
+struct fnv_sim::forms::WeaponTraits skill:11 automatic:bool fire_rate:f32 shots_per_sec:f32 attack_mult:f32 ammo:5 max_range:f32 range_fixed:bool projectile_range:f32 blast:f32 flame:bool mods:15
+array 3 5
+maybe 14
+struct fnv_sim::forms::Container respawns:bool entries:20
+struct fnv_sim::forms::Entry item:1 count:int extra:19
+struct fnv_sim::inventory::Extra condition:10 owner:5 equipped:bool mods:u8 live:bool magazine:11
+many 18
+struct fnv_sim::forms::Door automatic:bool minimal_use:bool
+struct fnv_sim::forms::ActorBase entries:20 attributes:24
+array 7 u8
+maybe 23
+struct fnv_sim::forms::LeveledList chance_none:u8 all_levels:bool each:bool use_all:bool global:5 entries:27
+struct fnv_sim::forms::LeveledEntry level:uint item:1 count:uint condition:10
+many 26
+tuple 1 2
+many 28
+tuple 1 3
+many 30
+tuple text 1
+many 32
+tuple 1 f32
+many 34
+enum fnv_sim::settings::Setting |Float 0:f32 |Int 0:int |Str 0:text |Raw 0:37
+many u8
+tuple text 36
+many 38
+tuple text text
+many 40
+struct fnv_sim::forms::ZoneDef owner:5 rank:i8 min_level:i8 never_resets:bool match_pc_below_min:bool
+tuple 1 42
+many 43
+struct fnv_sim::extract::Issues counts:47 samples:50
+tuple text uint
+many 46
+many text
+tuple text 48
+many 49
+struct fnv_sim::refs::RefTable refs:70 edids:33 by_cell:73 cell_edids:33 cell_world:75 world_grid:80 world_persistent:75 world_parents:75 merchant_containers:73 activate_children:82 cell_zones:75 world_zones:75 deleted:uint issues:45 first_by_base:84 actors:unit
+struct fnv_sim::refs::PlacedRef id:1 sig:3 edid:4 base:1 cell:5 stored_in:5 plugin:u8 flags:uint in_persistent_group:bool pos:13 rot:13 scale:10 count:9 ammo:54 health:10 owner:5 lock:56 teleport:58 enable_parent:60 linked:5 patrol_idle:10 patrol_topic:5 merchant_container:5 marker_reputation:5 open_by_default:bool primitive:62 activate_parents:64 parent_activate_only:bool prompt:4 radiation:10 radius:10 encounter_zone:5 level_modifier:9 map_marker:66 radio:68
+tuple 1 int
+maybe 53
+struct fnv_sim::refs::Lock level:u8 key:5 leveled:bool
+maybe 55
+struct fnv_sim::refs::Teleport door:1 pos:13 rot:13 no_alarm:bool
+maybe 57
+struct fnv_sim::refs::EnableParent reference:1 opposite:bool pop_in:bool
+maybe 59
+struct fnv_sim::refs::Primitive sphere:bool bounds:13
+maybe 61
+struct fnv_sim::refs::ActivateParent reference:1 delay:f32
+many 63
+struct fnv_sim::refs::MapMarker flags:u8 kind:u8
+maybe 65
+struct fnv_sim::refs::RadioData radius:f32 range:uint static_percent:f32 position_ref:5
+maybe 67
+tuple 1 52
+many 69
+many 1
+tuple 1 71
+many 72
+tuple 1 1
+many 74
+tuple int int
+tuple 76 1
+many 77
+tuple 1 78
+many 79
+tuple 1 35
+many 81
+tuple uint 75
+maybe 83
+struct fnv_game::data::GameData table:86 param_types:108 itr_cover_source:111 itr_cover_meshes:138 load_order:48 form_overrides:140 plugin_versions:141 plugin_texts:143 units:188 unit_by_key:47 scripts:190 quests:212 infos:217 topics:73 lines_moved_by_previous:uint shared_lines:73 linked_from:73 follow_up_targets:71 topic_defs:223 top_level:71 greeting:5 goodbye:5 speech_challenge_failure:5 packages:226 patrol_scripts:190 package_defs:247 messages:251 terminals:256 notes:259 form_lists:73 repair_lists:75 menu_icons:261 actors:269 combat_styles:274 leveled_actors:279 form_script:75 edids:33 edid_of:261 form_flags:190 item_order:282 actor_order:282 object_bounds:285 full_names:261 sigs:31 forms_by_type_cache:287 record_fields:288 ini_texts:48 scripted_by_cell:73 template_scripted_by_cell:73 reputations:35 reputation_names:261 challenges:190 challenge_thresholds:190 challenge_defs:315 regions:326 magic_effects:329 effect_items:333 ingestibles:336 spell_types:337 spell_flags:339 race_spells:73 voices_without_default:71 armor_enchantments:75 enchantment_types:190 child_races:71 race_older:75 race_younger:75 race_hair_eye:340 faction_reactions:345 faction_modifiers:345 faction_flags:190 faction_reputations:75 cells:348 hnvse_merge_region_lists:bool merged_cell_regions:73 owner_ranks:337 destructibles:353 weapon_skills:337 weapon_anim_types:337 furniture:190 idle_markers:355 idles:359 idle_children:361 image_modifiers:364 station_flags:190 talking_voices:75 perks:374 perk_ability_spells:71 actor_value_infos:377 recipes:381 camera_paths:384 camera_shots:389 recipe_categories:392 casinos:396 caravan_cards:401 caravan_decks:404 need_stages:408 water_effects:75 drink_waters:75 radio_receivers:71 default_objects:409 water_damage:411 radiation_markers:415 placed_actors_by_cell:73 class_services:190 issues:45 read_issues:416 source_units:420 nif_block_scripts:95 story_reads:422
+struct fnv_script::table::FunctionTable functions:99 blocks:101 enums:103 begin_params:104 unnumbered:107 by_name:47
+struct fnv_script::table::Function opcode:uint name:text origin:4 aliases:48 observed_spellings:48 params:89 calling_reference:4 condition_index:11 script_calls:uint scripts_using:uint condition_uses:uint console_only:bool native_decode_deferred:bool encodings:91 trailer:93 encoding_source:94 param_count:11 block:95 number_types:97
+struct fnv_script::table::Param name:text wiki_type:4 kind:text optional:bool
+many 88
+enum fnv_script::table::ParamEnc |Value |Enum 0:text |Axis |String
+many 90
+enum fnv_script::table::TrailerEnc |FormatVars |Int32
+many 92
+enum fnv_script::table::EncodingSource |Observed |XeditType |Default
+maybe bool
+tuple uint bool
+many 96
+tuple uint 87
+many 98
+tuple uint text
+many 100
+tuple text 101
+many 102
+many uint
+struct fnv_script::table::Unnumbered name:text origin:text params:89 aware:bool own_page:bool
+tuple text 105
+many 106
+struct fnv_game::cond::ParamTypes 0:110
+tuple uint 48
+many 109
+struct fnv_game::itr_cover::CoverMeshSource master_maps:112 raw:116
+many 37
+struct fnv_game::itr_cover::RawCoverMesh form:1 plugin:u8 containing_cell:5 record:114
+struct fnv_esm::raw::Record header:115 raw:37 offset:uint
+struct fnv_esm::raw::RecordHeader sig:3 data_size:uint flags:uint form_id:uint vc_info:uint form_version:uint vc_info2:uint
+many 113
+struct fnv_game::itr_cover::CoverMeshes 0:137
+struct fnv_game::itr_cover::Mesh form:1 record:114 decoded:134
+struct fnv_nav::record::NavMeshRecord form_id:uint plugin:uint flags:uint edid:4 version:11 cell:11 counts:120 vertices:121 triangles:125 cover_triangles:104 door_links:127 grid:130 edge_links:132 issues:48
+array 5 uint
+many 13
+struct fnv_nav::record::Triangle v:123 edges:124 flags:uint cover:uint
+array 3 uint
+array 3 int
+many 122
+struct fnv_nav::record::DoorLink door:uint triangle:uint
+many 126
+struct fnv_nav::record::NavGrid divisor:uint max_x_distance:f32 max_y_distance:f32 min:13 max:13 cells:129
+many 104
+maybe 128
+struct fnv_nav::record::EdgeLink kind:uint navmesh:11 triangle:uint
+many 131
+maybe 119
+maybe 133
+many 118
+tuple 1 135
+many 136
+maybe 117
+tuple 1 37
+many 139
+many f32
+tuple 4 4
+many 142
+struct fnv_game::data::Compiled unit:145 program:155 raw:uint key:text
+struct fnv_script::unit::ScriptUnit plugin:text owner:146 kind:148 header:149 variables:152 refs:154 has_scda:bool bytes:37 source:4
+enum fnv_script::unit::UnitOwner |Script form:uint |QuestStage form:uint stage:int entry:uint |Info form:uint end:bool |Package form:uint event:147 |Terminal form:uint item:uint |Perk form:uint entry:uint |Patrol form:uint |Other sig:text form:uint ordinal:uint
+enum fnv_script::unit::PackageEvent |Begin |End |Change
+enum fnv_script::unit::ScriptKind |Object |Quest |Effect |Other 0:uint
+struct fnv_script::unit::Header ref_count:uint compiled_size:uint variable_count:uint flags:uint
+struct fnv_script::unit::VarDecl index:uint name:text ty:151
+enum fnv_script::unit::VarType |Int |FloatOrRef |Other 0:text
+many 150
+enum fnv_script::unit::RefSlot |Form 0:uint |Local 0:uint |Unmapped 0:uint
+many 153
+struct fnv_script::ir::Program script_name:bool blocks:187 top:179
+struct fnv_script::ir::Block event:uint params:164 body:179
+enum fnv_script::ir::Arg |Int 0:int |Float 0:f64 |Ref 0:158 |Var 0:159 |Enum 0:uint |Axis 0:char |String 0:text |FormatVars 0:163 |Int32 0:int |Raw 0:37
+struct fnv_script::ir::RefIndex 0:uint
+struct fnv_script::ir::VarRef on:160 var:161
+maybe 158
+enum fnv_script::ir::VarSlot |Local index:uint letter:162 |Global global:158
+enum fnv_script::ir::VarLetter |Short |Float
+many 157
+maybe 163
+enum fnv_script::ir::Stmt |Set target:159 expr:166 |If arms:182 otherwise:183 |Return |Call call:168 |Unmatched marker:184 skip:11 cond:185 |Let expr:170 |Eval expr:170 |While cond:170 body:179 |ForEach head:186 body:179 |Label n:int |GoTo n:int |GoToExpr expr:170 |Break |Continue |Raw opcode:uint body:37
+struct fnv_script::ir::Expr 0:180
+enum fnv_script::ir::Token |Num value:f64 text:text |Var var:159 |Ref r:158 |Call call:168 |Op op:169 |X e:170 |Raw bytes:37
+struct fnv_script::ir::Call on:160 opcode:uint has_params:bool args:163
+enum fnv_script::ir::Op |Eq |Ne |Lt |Le |Gt |Ge |And |Or |Add |Sub |Mul |Div |Mod |Neg
+enum fnv_script::ir::XExpr |Num value:f64 text:text |Str s:text |Var var:159 form:bool |Ref r:158 |Enum code:uint |Axis c:char |Call call:171 |Unary op:175 e:170 |Binary op:176 l:170 r:170 |Member l:170 key:text |Assign op:177 target:170 value:170 |Lambda params:178 body:179 value:172 index:uint
+struct fnv_script::ir::XCall on:172 func:173 args:174
+maybe 170
+enum fnv_script::ir::FuncId |Opcode 0:uint |Name 0:text
+many 170
+enum fnv_script::ir::XUnary |Neg |Stringize |Numericize |Unbox |Box |Not |BitNot
+enum fnv_script::ir::XOp |Or |And |Slice |Pair |Eq |Ne |Gt |Lt |Ge |Le |BitOr |BitAnd |Shl |Shr |Add |Sub |Mul |Div |Mod |Pow |Subscript
+enum fnv_script::ir::XAssign |Set |Add |Sub |Mul |Div |Pow |BitOr |BitAnd |Mod
+many 159
+many 165
+many 167
+struct fnv_script::ir::Arm cond:166 body:179
+many 181
+maybe 179
+enum fnv_script::ir::Marker |Else |ElseIf |EndIf
+maybe 166
+struct fnv_script::ir::XForEach var:170 source:170
+many 156
+many 144
+tuple 1 uint
+many 189
+struct fnv_game::quest::QuestDef form:1 edid:4 name:4 flags:u8 priority:u8 delay:10 script:5 conditions:200 stages:204 objectives:209 objective_order:210 next_quest:5
+struct fnv_game::cond::Condition cmp:193 or:bool run_on:194 function:uint params:198 rhs:199
+enum fnv_game::cond::Cmp |Eq |Ne |Gt |Ge |Lt |Le
+enum fnv_game::cond::RunOn |Subject |Target |Reference 0:11 |CombatTarget |LinkedReference |Other 0:uint
+enum fnv_script::vm::ArgValue |Value 0:196 |Enum 0:uint |Axis 0:char |Str 0:text |Vars 0:197 |Int32 0:int
+enum fnv_script::vm::Value |Num 0:f64 |Ref 0:uint
+many 196
+many 195
+enum fnv_game::cond::Operand |Value 0:f64 |Global 0:11
+many 192
+struct fnv_game::quest::StageEntry flags:u8 conditions:200 log:4 unit:11 next_quest:5
+many 201
+tuple int 202
+many 203
+struct fnv_game::quest::Objective index:int text:4 targets:207
+struct fnv_game::quest::Target target:5 ignores_locks:bool conditions:200
+many 206
+tuple int 205
+many 208
+many int
+tuple 1 191
+many 211
+struct fnv_game::data::InfoDef quest:5 speaker:5 conditions:200 begin:11 end:11 topic:5 say_once:bool goodbye:bool response_chars:104 record_flags:uint info_type:u8 next_speaker:u8 flags:uint prompt:4 responses:215 choices:71 link_from:71 follow_ups:71 add_topics:71 challenge_form:5 challenge_difficulty:11 has_previous:bool previous:5 previous_topic:5
+struct fnv_game::data::Response number:u8 emotion:u8 emotion_value:int sound:5 use_emotion_animation:bool text:text notes:text speaker_idle:5 listener_idle:5
+many 214
+tuple 1 213
+many 216
+struct fnv_game::data::TopicDef form:1 edid:4 name:4 topic_type:u8 flags:u8 priority:f32 quests:71 removed_quests:71 shared_infos:220 dumb_response:4 order:221
+struct fnv_game::data::SharedInfo quest:5 info:5 index:9
+many 219
+tuple uint uint
+tuple 1 218
+many 222
+array 3 11
+tuple 1 224
+many 225
+struct fnv_game::package::PackageDef ty:228 flags:uint fallout_flags:uint type_flags:uint location:231 location2:231 target:234 target2:234 schedule:235 conditions:200 combat_style:5 idles:237 patrol_repeatable:95 escort_distance:11 follow_trigger_radius:10 use_weapon:241 dialogue:243 events:245
+enum fnv_game::package::PackageType |Find |Follow |Escort |Eat |Sleep |Wander |Travel |Accompany |UseItemAt |Ambush |FleeNotCombat |Sandbox |Patrol |Guard |Dialogue |UseWeapon |Other 0:u8
+struct fnv_game::package::Location kind:230 radius:int
+enum fnv_game::package::LocationKind |NearReference 0:5 |InCell 0:5 |NearCurrent |NearEditor |ObjectId 0:5 |ObjectType 0:uint |NearLinked |AtPackageLocation |Other 0:int
+maybe 229
+struct fnv_game::package::Target kind:233 count_distance:int
+enum fnv_game::package::TargetKind |Reference 0:5 |ObjectId 0:5 |ObjectType 0:uint |LinkedReference |Other 0:int
+maybe 232
+struct fnv_game::package::Schedule month:i8 day_of_week:i8 date:i8 hour:i8 duration:uint
+struct fnv_game::package::IdleCollection run_in_sequence:bool do_once:bool timer:f32 idles:71
+maybe 236
+struct fnv_game::package::UseWeapon always_hit:bool do_no_damage:bool crouch_to_reload:bool hold_fire_when_blocked:bool volley_fire:bool repeat_fire:bool bursts:uint shots_per_volley:239 pause_between_volleys:240
+array 2 uint
+array 2 f32
+maybe 238
+struct fnv_game::package::DialogueData fov:f32 topic:5 no_headtracking:bool dont_control_target_movement:bool say_to:bool
+maybe 242
+struct fnv_game::package::PackageEventData idle:5 topic:5
+array 3 244
+tuple 1 227
+many 246
+struct fnv_game::data::MessageDef title:4 text:4 buttons:48 button_conditions:249 message_box:bool icon:5 display_seconds:11
+many 200
+tuple 1 248
+many 250
+struct fnv_game::data::TerminalDef name:4 welcome:text difficulty:u8 flags:u8 server:u8 password_note:5 items:254
+struct fnv_game::data::TerminalItem text:text result:text flags:u8 note:5 submenu:5 conditions:200 unit:11
+many 253
+tuple 1 252
+many 255
+struct fnv_game::data::NoteDef name:4 kind:u8 text:4 texture:4 snam:5 topic:5 quests:71
+tuple 1 257
+many 258
+tuple 1 text
+many 260
+struct fnv_game::data::ActorDef sig:3 factions:264 template_factions:bool voice:5 female:bool essential:bool race:5 class:5 packages:71 template:5 template_packages:bool creature_type:9 energy:265 base_health:int attributes:24 skills:267 skill_offsets:267 combat_skill:265 stealth_skill:265 attack_damage:9 attack_reach:265 sound_level:4 fatigue:int speed_mult:int karma:f64 disposition_base:int aggression:9 confidence:9 responsibility:9 mood:9 assistance:9 template_ai:bool aggro_radius_behavior:bool aggro_radius:uint services:uint autocalc_service:bool template_traits:bool template_model:bool template_inventory:bool template_script:bool combat_style:5 death_item:5 autocalc:bool no_vats_melee:bool not_pushable:bool no_head_track:bool no_head:bool no_right_arm:bool no_left_arm:bool no_blood_spray:bool no_blood_decal:bool allow_pc_dialogue:bool level_raw:int pc_level_mult:bool calc_min:int calc_max:int template_stats:bool invulnerable:bool is_ghost:bool allow_pickpocket:bool no_knockdowns:bool immobile:bool swims:bool walks:bool flies:bool no_combat_in_water:bool cant_open_doors:bool no_low_level:bool zero_health:bool respawn:bool template_base:bool unarmed_effect:5 unarmed_anim:4 template_spells:bool spells:71
+tuple 1 i8
+many 263
+maybe u8
+array 14 u8
+maybe 266
+tuple 1 262
+many 268
+struct fnv_game::data::CombatStyleDef block_chance:f32 attack_chance:f32 hand_to_hand_bonus:f32 power_attack_chance:f32 power_attack_dirs:271 recoil_stagger_power_bonus:f32 unconscious_power_bonus:f32 unconscious_bonus:f32 power_by_chance:bool hold_timer:272 attack_skill_mod:272 attack_under_attack_mult:f32 attack_not_under_attack_mult:f32 recoil_stagger_bonus:f32 block_skill_mod:272 block_under_attack_mult:f32 block_not_under_attack_mult:f32 attack_during_block_mult:f32 weapon_restrictions:uint range_mult:272 semi_auto_delay_mult:272 max_targeting_fov:f32 combat_radius:f32 flee_personal_survival:bool cover_search_radius:f32 take_cover_chance:f32 wait_timer:272 wait_to_fire_timer:272 fire_timer:272 dodge_chance:f32 left_right_chance:f32 dodge_lr_timer:272 dodge_forward_timer:272 dodge_back_timer:272 idle_timer:272 dodge_fatigue_mod:272 encumbered_speed_mod:272 dodge_mult:272 dodge_back_mult:272 dodge_forward_mult:272 power_attack_fatigue_mod:272 rushing_attack_chance:f32 rushing_attack_distance_mult:f32 melee_alert_ok:bool ignore_threats:bool ignore_damaging_self:bool ignore_damaging_group:bool ignore_damaging_spectators:bool cannot_use_stealthboy:bool
+array 5 f32
+tuple f32 f32
+tuple 1 270
+many 273
+struct fnv_game::data::LeveledActorDef chance_none:u8 all_levels:bool entries:277 counts:104 flags:u8
+tuple uint 1
+many 276
+tuple 1 275
+many 278
+tuple u8 uint
+tuple 1 280
+many 281
+array 6 int
+tuple 1 283
+many 284
+tuple int 71
+many 286
+struct fnv_game::data::RecordFields schema:289 records:312
+struct fnv_esm::schema::Schema types:300 common:303 records:306 files:48
+enum fnv_esm::schema::TypeDef |Prim 0:291 |Named 0:text |Struct 0:293 |Array elem:290 count:11 prefix:294 |Enum base:291 values:296 |Flags base:291 bits:101 |Union 0:298
+enum fnv_esm::schema::Prim |U8 |U16 |U32 |U64 |I8 |I16 |I32 |I64 |F32 |F64 |FormId |ZString |ZStringArray |String |LString |Bytes
+struct fnv_esm::schema::Field name:text ty:290 optional:bool
+many 292
+maybe 291
+tuple int text
+many 295
+tuple 11 290
+many 297
+tuple text 290
+many 299
+struct fnv_esm::schema::SubDef name:text ty:290 confidence:text note:4
+tuple 3 301
+many 302
+struct fnv_esm::schema::RecordDef name:text confidence:text subrecords:303 header_flags:101 header_flags_confidence:4
+tuple 3 304
+many 305
+tuple 3 text
+many 307
+maybe 308
+tuple 114 309
+tuple 1 310
+many 311
+struct fnv_game::challenges::ChallengeDef form:1 kind:int threshold:uint flags:uint interval:uint value1:uint value2:uint value3:uint form1:5 form2:5 name:4 description:4
+tuple 1 313
+many 314
+struct fnv_game::data::RegionDef world:5 areas:318 weathers:322 map:324 border:bool
+many 240
+many 317
+struct fnv_game::data::RegionWeathers flags:u8 priority:u8 list:321
+struct fnv_game::data::RegionWeather weather:1 chance:int global:5
+many 320
+maybe 319
+tuple text u8
+maybe 323
+tuple 1 316
+many 325
+struct fnv_game::data::MagicEffectDef flags:uint archetype:int script:5 actor_value:11 shader:5 resistance:11 effect_sound:5 hit_sound:5
+tuple 1 327
+many 328
+struct fnv_game::data::EffectItem effect:1 magnitude:uint area:uint duration:uint actor_value:11 conditions:200
+many 330
+tuple 1 331
+many 332
+struct fnv_game::data::IngestibleDef value:int flags:u8 withdrawal:5 addiction_chance:f32 consume_sound:5 equip_type:int
+tuple 1 334
+many 335
+many 53
+tuple 1 u8
+many 338
+struct fnv_sim::race_merge::RaceHairEyeData races:343 playable_hairs:71 playable_eyes:71
+struct fnv_sim::race_merge::RaceHairEyeEntry playable:bool winning_hairs:71 winning_eyes:71 merged_hairs:71 merged_eyes:71
+tuple 1 341
+many 342
+tuple 1 337
+many 344
+struct fnv_game::crime::CellDef owner:5 rank:9 public:bool interior:bool off_limits:bool cant_wait:bool
+tuple 1 346
+many 347
+struct fnv_game::data::DestructionDef health:int vats_targetable:bool stages:351
+struct fnv_game::data::DestructionStage health_percent:u8 index:u8 damage_stage:u8 flags:u8 self_damage_per_second:int explosion:5 debris:5 debris_count:int model:4
+many 350
+tuple 1 349
+many 352
+tuple 1 236
+many 354
+struct fnv_game::data::IdleDef model:4 loop_min:u8 loop_max:u8 conditions:357 parent:5 previous:5 replay_delay:int no_attacking:bool section:u8 loose:bool
+maybe 200
+tuple 1 356
+many 358
+tuple 5 71
+many 360
+struct fnv_game::data::ImageModifierDef animatable:bool duration:f32
+tuple 1 362
+many 363
+struct fnv_game::data::PerkDef name:text description:text icon:4 is_trait:bool min_level:u8 ranks:u8 playable:bool hidden:bool conditions:357 entries:372
+struct fnv_game::data::PerkEntry rank:u8 priority:u8 effect:367 ordinal:uint
+enum fnv_game::data::PerkEffect |Ability 0:1 |EntryPoint 0:368 |QuestStage quest:1 stage:u8 |Other
+struct fnv_game::data::EntryPointDef point:u8 function:u8 value:10 param_type:265 raw:37 conditions:371 button:4 run_immediately:bool unit:11 leveled_list:5
+tuple i8 192
+many 369
+maybe 370
+many 366
+tuple 1 365
+many 373
+struct fnv_game::data::ActorValueInfo name:text short_name:text description:text icon:4
+tuple 1 375
+many 376
+struct fnv_game::crafting::RecipeDef form:1 edid:4 name:text conditions:200 skill:379 category:5 subcategory:5 ingredients:337 outputs:337
+maybe 221
+tuple 1 378
+many 380
+struct fnv_game::camera_paths::CameraPathDef parent:5 previous:5 zoom:u8 shots:71 conditions:200
+tuple 1 382
+many 383
+struct fnv_game::camera_paths::CameraShotDef model:4 action:386 location:387 target:387 flags:uint time_player:f32 time_target:f32 time_global:f32 max_time:f32 min_time:f32 target_pct:f32 imod:5
+enum fnv_game::camera_paths::ShotAction |Shoot |Fly |Hit |Zoom
+enum fnv_game::camera_paths::ShotActor |Attacker |Projectile |Target
+tuple 1 385
+many 388
+struct fnv_game::crafting::RecipeCategoryDef name:text subcategory:bool
+tuple 1 390
+many 391
+struct fnv_game::casino::CasinoDef name:text shuffle_share:f32 payout:f32 decks:uint max_winnings:uint chip:5 quest:5 stay_soft17:bool table_model:4 roulette_model:4 back_texture:4 reel_stops:394 slot_model:4 symbols:48
+array 7 uint
+tuple 1 393
+many 395
+struct fnv_game::caravan::CardDef name:text suit:398 rank:399 face:4 back:4
+enum fnv_game::caravan::Suit |Hearts |Spades |Diamonds |Clubs |Joker
+enum fnv_game::caravan::Rank |Num 0:u8 |Jack |Queen |King |Joker
+tuple 1 397
+many 400
+struct fnv_game::caravan::DeckDef name:text cards:71
+tuple 1 402
+many 403
+struct fnv_game::data::NeedStage stage:1 threshold:uint spell:1
+many 405
+tuple uint 406
+many 407
+many 5
+tuple 1 f64
+many 410
+struct fnv_game::radiation::RadMarker id:1 pos:13 level:f32 radius:f32
+many 412
+tuple 1 413
+many 414
+struct fnv_script::unit::ReadIssues counts:47 samples:50
+struct fnv_game::source_compile::SourceUnit key:text plugin:text error:419 unknown_functions:48 unknown_enums:48
+struct fnv_game::source_compile::SourceError line:uint kind:text detail:text
+maybe 418
+many 417
+struct fnv_game::coop::StoryReads ref_vars:190 dead:71
+maybe 421
+tuple 0 51 85

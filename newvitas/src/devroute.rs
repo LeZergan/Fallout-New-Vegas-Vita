@@ -25,6 +25,10 @@ pub struct Route {
     begun: bool,
     /// Boxes answered by the action under way.
     boxes: u32,
+    /// The game's count of boxes answered as this action answered its own.
+    answered: u32,
+    /// Talks left because they were not the one waited for.
+    left: u32,
     /// What the action under way names, once found: `scripted:` and `placed:` go through every
     /// placed thing, too much for each frame.
     at: Option<FormId>,
@@ -50,7 +54,7 @@ impl Route {
         let given = given.into_iter().filter(|g| g.get("kind").and_then(Value::as_str) != Some("menu")).collect();
         let all = input.actions.len();
         info!("Route {name}: {all} actions");
-        Some(Route { name: name.into(), given, actions: input.actions.into(), all, applier: Applier::default(), t: 0.0, beat: 0.0, begun: false, boxes: 0, at: None, failed: 0, alone: false, pace: 1.0 })
+        Some(Route { name: name.into(), given, actions: input.actions.into(), all, applier: Applier::default(), t: 0.0, beat: 0.0, begun: false, boxes: 0, answered: 0, left: 0, at: None, failed: 0, alone: false, pace: 1.0 })
     }
 
     fn press(&mut self) -> u32 {
@@ -67,12 +71,32 @@ impl Route {
         // was ended with a goodbye (Marcus, device run r12q1).
         let under_way = usize::from(matches!(self.actions.front(), Some(Action::MovePlayer { .. })));
         let next = self.actions.iter().skip(under_way).find(|a| matches!(a, Action::Choose { .. } | Action::WaitTalk { .. } | Action::Talk { .. } | Action::EndTalk {} | Action::MovePlayer { .. }));
-        // Come up by themselves whom the route speaks to next: the same talk.
-        if let Some(Action::Talk { actor, topic: None, .. }) = next {
+        // Come up by themselves whom the route speaks to next: the same talk. About a subject of
+        // the route's (Arcade's request, which he makes himself): when it has what is chosen next.
+        if let Some(Action::Talk { actor, topic, .. }) = next {
             let with = w.dev_talker();
-            return with.is_some() && with == w.dev_game(|g| resolve(g, actor)).and_then(Result::ok).map(|r| r.0);
+            if with.is_none() || with != w.dev_game(|g| resolve(g, actor)).and_then(Result::ok).map(|r| r.0) {
+                return false;
+            }
+            let then = self.actions.iter().skip_while(|a| !matches!(a, Action::Talk { .. })).find(|a| matches!(a, Action::Choose { .. } | Action::WaitTalk { .. } | Action::EndTalk {}));
+            return match (topic, then) {
+                (Some(_), Some(Action::Choose { topic, prompt, index, .. })) => w.dev_list() == Some(0) || w.dev_game(|g| choice_index(g, topic, prompt, index)).is_some_and(|k| k.is_ok()),
+                _ => true,
+            };
         }
         matches!(next, Some(Action::Choose { .. } | Action::WaitTalk { .. } | Action::EndTalk {}))
+    }
+
+    /// Whether the next step answers what is asked.
+    fn chooses_next(&self) -> bool {
+        matches!(self.actions.iter().skip(1).find(|a| !matches!(a, Action::Note { .. } | Action::GetQuest { .. })), Some(Action::Choose { .. }))
+    }
+
+    /// Whether the next step chooses what the open list does not have.
+    fn not_offered(&self, w: &mut World) -> bool {
+        let next = self.actions.iter().skip(1).find(|a| !matches!(a, Action::Note { .. } | Action::GetQuest { .. }));
+        let Some(Action::Choose { topic, prompt, index, .. }) = next else { return false };
+        w.dev_game(|g| choice_index(g, topic, prompt, index)).is_some_and(|k| k.is_err())
     }
 
     /// What the action under way names, looked for once.
@@ -166,8 +190,15 @@ impl Route {
             info!("Route {}: over, {} failed", self.name, self.failed);
             return None;
         };
-        // Seconds of the game's to pass go by as fast as it is run.
-        self.t += if matches!(action, Action::AdvanceSeconds { .. }) { dt * paced } else { dt };
+        // Seconds of the game's to pass go by as fast as it is run, and no frame gives the scripts
+        // more than `MAX_FRAME`: counted in full, 40 s were some 20 of theirs, and the rockets of
+        // REPCONN had not flown when the player was taken away (device run r17q2).
+        // None pass under a box.
+        self.t += match action {
+            Action::AdvanceSeconds { .. } if w.dev_menu() == Some(MESSAGE) && self.begun => 0.0,
+            Action::AdvanceSeconds { .. } => (dt * paced).min(crate::gamequestevents::MAX_FRAME),
+            _ => dt,
+        };
         self.beat += dt;
         let first = !std::mem::replace(&mut self.begun, true);
         let mut held = 0;
@@ -228,11 +259,10 @@ impl Route {
                 if first {
                     match self.find(w, &trigger) {
                         // In it since they came here (a script's ride ends in it, the last step was
-                        // in it): it has had them, and put into it once more nobody walks in.
-                        Ok(r) if w.dev_inside(r.0) => {
-                            info!("Route {}: trigger {trigger} has the player already", self.name);
-                            return true;
-                        }
+                        // in it): it has had them, and put into it once more nobody walks in. Whoever
+                        // the last step put beside them walks in within the moment below (Ted
+                        // Gunderson, whose own way in sends him to his father).
+                        Ok(r) if w.dev_inside(r.0) => info!("Route {}: trigger {trigger} has the player already", self.name),
                         Ok(r) => w.dev_near(r.0, 0.0),
                         Err(e) => {
                             self.fail(format!("trigger_enter {trigger}: {e}"));
@@ -290,6 +320,21 @@ impl Route {
                     }
                 };
                 if first && w.dev_talker() == Some(who) {
+                    // About something else (Cass, about letters the route spoke of with her
+                    // itself; device run r20q3): said goodbye to, and spoken to.
+                    let on = w.dev_list();
+                    if on == Some(0) && t < 25.0 && self.chooses_next() {
+                        *held = self.press();
+                        self.begun = false;
+                        return false;
+                    }
+                    if on.is_some_and(|n| n > 0) && self.left < 10 && self.not_offered(w) {
+                        info!("Route {}: {actor} came up about something else, left", self.name);
+                        w.dev_game(|g| g.end_dialogue());
+                        self.left += 1;
+                        self.begun = false;
+                        return false;
+                    }
                     self.told(&label, json!("came up to talk"));
                     return true;
                 }
@@ -311,7 +356,12 @@ impl Route {
                         return false;
                     }
                     match w.dev_route_talk(who) {
-                        Ok(how) => self.told(&label, json!(how)),
+                        Ok(how) => {
+                            self.told(&label, json!(how));
+                            // Their words begin a frame later.
+                            self.t = 0.0;
+                            return false;
+                        }
                         Err(e) if t < 25.0 => {
                             if self.boxes == 0 {
                                 info!("Route {}: talk {actor}: {e}; tried again", self.name);
@@ -325,7 +375,9 @@ impl Route {
                         }
                     }
                 }
-                t > 0.1
+                // A greeting is heard to its end, where its script is run (Joana's last words end
+                // her quest; device run r24q2).
+                t > 0.1 && (w.dev_talker() == Some(who) || !w.dev_busy(who) || self.late(t, 60.0, "talk: its words"))
             }
             Action::Choose { topic, prompt, index, label, .. } => {
                 match w.dev_list() {
@@ -365,6 +417,15 @@ impl Route {
                 }
                 match on {
                     Some(0) => *held = self.press(),
+                    // Not the talk waited for: somebody's own greeting as the player came near (Captain
+                    // Graham's, before the briefing his quest's timer starts). A player says goodbye.
+                    Some(_) if start && t > 0.1 && self.left < 10 && self.not_offered(w) => {
+                        info!("Route {}: another talk was open, left", self.name);
+                        w.dev_game(|g| g.end_dialogue());
+                        self.left += 1;
+                        (self.boxes, self.t) = (0, 0.0);
+                        return false;
+                    }
                     _ if t > 0.1 => {
                         self.told(&label, json!(if on.is_some() { "choosing" } else { "ended" }));
                         return true;
@@ -402,12 +463,14 @@ impl Route {
                     // As a player's: the button chosen, CROSS on it.
                     if t > 0.07 && self.beat > 0.07 && w.dev_answer(usize::try_from(button).unwrap_or(0)) {
                         (self.boxes, self.t) = (1, 0.0);
+                        self.answered = w.dev_boxes_answered();
                         *held = CROSS;
                         return false;
                     }
                     return self.late(t, 25.0, &format!("press_button {button}"));
                 }
-                t > 0.15 && !w.dev_box() || self.late(t, 5.0, "press_button: the box stays")
+                // Its script may show the next one at once (ED-E's repair).
+                t > 0.07 && w.dev_boxes_answered() != self.answered || self.late(t, 5.0, "press_button: the box stays")
             }
             Action::WaitFrames { frames } => t >= frames as f32 / 30.0,
             Action::AdvanceSeconds { seconds } => {
@@ -420,8 +483,16 @@ impl Route {
                         }
                     }
                     *held = self.press();
+                    // No time passes under it: one that comes again at each answer ends the wait.
+                    self.boxes += u32::from(*held != 0);
+                    if self.boxes > 40 {
+                        self.fail("advance_seconds: the box stays".into());
+                        return true;
+                    }
                 }
-                self.pace = if seconds > 1.0 { 6.0 } else { 1.0 };
+                // As fast as the scripts can go at 30 frames a second (`MAX_FRAME`): any faster, the
+                // people alone would be ahead of them.
+                self.pace = if seconds > 1.0 { 3.0 } else { 1.0 };
                 t >= seconds as f32
             }
             Action::GetQuest { quest, fields, label } => {
@@ -467,6 +538,25 @@ impl Route {
                     Some(Err(e)) if before => info!("Route {}: {info} said by themselves already ({e})", self.name),
                     e => self.fail(format!("say_info {info}: {:?}", e.map(|r| r.err()))),
                 }
+                true
+            }
+            // The Pip-Boy, raised and put away as the player does it.
+            Action::Menu { menu: Some(fnv_game::game::menus::INVENTORY) } => {
+                w.dev_pipboy(true);
+                true
+            }
+            // The container's window is New Vitas's own, over the game's menu (a suitcase left
+            // open held every talk after it; device run r26q7).
+            Action::CloseMenus {} => {
+                w.dev_close_window();
+                match w.dev_game(|g| apply_now(g, &mut self.applier, &action)) {
+                    Some(Ok(_)) => {}
+                    e => self.fail(format!("close_menus: {:?}", e.map(|r| r.err()))),
+                }
+                true
+            }
+            Action::Menu { menu: None } => {
+                w.dev_pipboy(false);
                 true
             }
             a if applies_now(&a) => {

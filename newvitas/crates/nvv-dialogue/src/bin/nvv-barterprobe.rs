@@ -7,7 +7,7 @@
 //! Without the choice text it lists the choices offered; with it, it picks the first whose
 //! text holds it (case ignored) and reports the request.
 
-type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
+use nvv_gamedata::State;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,7 +19,7 @@ fn main() {
     let cooked = std::path::Path::new(cooked);
     nvv_cooked::text::from_cooked(cooked);
     let file = std::fs::File::open(cooked.join("game.snap")).expect("game.snap");
-    let state: &'static State = Box::leak(Box::new(fnv_snap::from_reader::<State>(file).expect("game.snap reads")));
+    let state: &'static State = Box::leak(Box::new(nvv_gamedata::open_game(file).and_then(|v| v.read::<State>()).expect("game.snap reads")));
     let cfg = fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, package_interval: Some(10.0), quest_scripts_per_frame: Some(16), ..Default::default() };
     // `-`: a new game, as the Vita starts one (src/gamelayer.rs).
     let mut g = if slot == "-" {

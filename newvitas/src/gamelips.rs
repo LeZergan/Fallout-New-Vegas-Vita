@@ -92,13 +92,14 @@ pub struct LipDriver {
     sets: HashMap<String, Option<Rc<MorphSet>>>,
     now: Option<Speaking>,
     ending: Option<Speaking>,
-    /// The last line tried that could not be shown (no animation, no face rig).
-    tried: Option<(usize, u64)>,
+    /// The last line tried that could not be shown (no animation, no face rig), and the
+    /// speaker's model then: of another one it may be.
+    tried: Option<(usize, u64, String)>,
     told: HashSet<String>,
     pub lines: usize,
     idle: Vec<Idle>,
-    /// Actors whose face cannot rest (no rig), not tried again.
-    no_face: HashSet<usize>,
+    /// Actors whose face cannot rest (no rig), and their model: not tried again while drawn from it.
+    no_face: HashMap<usize, String>,
     /// Model files read for faces (a few: reading one held the frame).
     files: Vec<(String, Rc<nvv_cooked::actors::ModelFile>)>,
     pub blinks: usize,
@@ -120,7 +121,7 @@ enum Loaded {
 impl LipDriver {
     pub fn new(cooked: &Path) -> LipDriver {
         let (tx, rx) = std::sync::mpsc::channel();
-        LipDriver { dir: cooked.to_path_buf(), stream: LipStream::open(cooked), line: None, line_time: 0.0, rigs: FaceRigs::load(cooked), sets: HashMap::new(), now: None, ending: None, tried: None, told: HashSet::new(), lines: 0, idle: Vec::new(), no_face: HashSet::new(), files: Vec::new(), blinks: 0, loading: HashSet::new(), tx, rx, bad_models: HashSet::new() }
+        LipDriver { dir: cooked.to_path_buf(), stream: LipStream::open(cooked), line: None, line_time: 0.0, rigs: FaceRigs::load(cooked), sets: HashMap::new(), now: None, ending: None, tried: None, told: HashSet::new(), lines: 0, idle: Vec::new(), no_face: HashMap::new(), files: Vec::new(), blinks: 0, loading: HashSet::new(), tx, rx, bad_models: HashSet::new() }
     }
 
     pub fn describe(&self) -> String {
@@ -157,6 +158,22 @@ impl LipDriver {
                     self.loading.remove(&format!("s:{name}"));
                     self.sets.insert(name, s.map(Rc::new));
                 }
+            }
+        }
+        // A face goes by its model's batches and bones: whoever is drawn from another model since
+        // (clothes put on, a hat taken off) lets it go, and gets it anew from that one below; a
+        // line goes on where it is.
+        self.idle.retain(|f| {
+            let stands = actors.face_stands(f.actor);
+            if !stands {
+                actors.face_end(r, f.actor);
+            }
+            stands
+        });
+        for s in [&mut self.now, &mut self.ending] {
+            if let Some(old) = s.take_if(|s| !actors.face_stands(s.actor)) {
+                actors.face_end(r, old.actor);
+                actors.nod.remove(&old.actor);
             }
         }
         let identity = line.map(|(actor, key, ..)| (actor, key));
@@ -201,7 +218,8 @@ impl LipDriver {
             self.ending = Some(s);
         }
         if let (None, Some((actor, key, emotion, value))) = (&self.now, line) {
-            if self.tried != Some((actor, key)) {
+            let model = actors.model_of(actor).map(|(m, _)| m).unwrap_or_default();
+            if self.tried.as_ref().is_none_or(|(a, k, m)| (*a, *k) != (actor, key) || m != model) {
                 let requested = match clip {
                     Clip::Ready(anim) => self.start(r, actors, actor, key, anim, emotion, value),
                     Clip::Missing => Err(Some(format!("no lip animation for voice {key:016x}"))),
@@ -225,7 +243,8 @@ impl LipDriver {
                         self.now = Some(s);
                     }
                     Err(Some(why)) => {
-                        self.tried = Some((actor, key));
+                        let model = actors.model_of(actor).map(|(m, _)| m.to_string()).unwrap_or_default();
+                        self.tried = Some((actor, key, model));
                         if self.told.insert(why.clone()) {
                             log = Some(format!("lip: {why}"));
                         }
@@ -266,7 +285,7 @@ impl LipDriver {
     /// and glance; given back when they leave or speak.
     fn idle_faces(&mut self, r: &mut nvv_render::Renderer, actors: &mut nvv_render::actors::ActorSet, near: &[usize], dt: f32) {
         let speaking: Vec<usize> = self.now.iter().chain(self.ending.iter()).map(|s| s.actor).collect();
-        let want: Vec<usize> = near.iter().copied().filter(|a| !speaking.contains(a) && !self.no_face.contains(a)).take(IDLE_FACES).collect();
+        let want: Vec<usize> = near.iter().copied().filter(|a| !speaking.contains(a) && !self.no_face.get(a).is_some_and(|m| actors.model_of(*a).is_some_and(|(now, _)| now == m))).take(IDLE_FACES).collect();
         let mut i = 0;
         while i < self.idle.len() {
             if want.contains(&self.idle[i].actor) {
@@ -282,7 +301,7 @@ impl LipDriver {
         if let Some(&a) = want.iter().find(|a| !self.idle.iter().any(|f| f.actor == **a)) {
             let got = self.setup(r, actors, a);
             if let Err(Some(_)) = &got {
-                self.no_face.insert(a);
+                self.no_face.insert(a, actors.model_of(a).map(|(m, _)| m.to_string()).unwrap_or_default());
             }
             if let Ok((parts, verts)) = got {
                 let rng = 0x9E37_79B9 ^ (a as u32).wrapping_mul(0x85EB_CA6B);

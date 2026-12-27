@@ -445,10 +445,21 @@ impl GameLayer {
     }
 }
 
+/// The menus New Vitas' container screen and Pip-Boy stand in for ([`GameLayer::page_menu`]).
+const PAGES: [u16; 4] = {
+    use fnv_game::game::menus::{CONTAINER, INVENTORY, MAP, STATS};
+    [CONTAINER, INVENTORY, STATS, MAP]
+};
+
+/// An open menu's code, and of a message box or a tutorial which one it is.
+pub type MenuShown = (u16, Option<fnv_game::game::BoxIdentity>);
+
 /// A menu NVForever has open over the game (a script's message box, a tutorial, another
 /// menu): what the screen shows and its buttons (index, label).
 pub struct MenuView {
     pub code: u16,
+    /// Which one it is ([`GameLayer::menu_shown`]).
+    pub of: MenuShown,
     pub title: String,
     pub text: String,
     pub buttons: Vec<(usize, String)>,
@@ -457,6 +468,17 @@ pub struct MenuView {
 }
 
 impl GameLayer {
+    /// The menu NVForever has open: another box or tutorial page is another one.
+    pub fn menu_shown(&self) -> Option<MenuShown> {
+        let GameLayer::Running(g, ..) = self else { return None };
+        let code = g.menu?;
+        Some((code, match code {
+            fnv_game::game::menus::MESSAGE => g.front_box_identity(),
+            fnv_game::game::menus::TUTORIAL => g.tutorial.first().map(|&m| (m, None)),
+            _ => None,
+        }))
+    }
+
     /// The menu NVForever has open, if any (not its level-up menu: New Vitas draws that one).
     /// While one is open NVForever holds its game, conversations included (2026-11-28: a
     /// conversation's greeting never ended on the Vita).
@@ -467,17 +489,20 @@ impl GameLayer {
         // wheel (`crate::gamewheel`) and the Sleep/Wait menu (`World::wait_frame`; opened in
         // the game only for its scripts' MenuMode 1012 blocks: shown as a box "(menu 1012)"
         // over the Vita's own Wait menu, device 2026-12-01).
-        if code == fnv_game::game::menus::LEVEL_UP || code == fnv_game::game::menus::BARTER || code == fnv_game::crafting::RECIPE_MENU || code == fnv_game::companion_wheel::MENU_CODE || code == fnv_game::game::menus::SLEEP_WAIT || code == fnv_game::repair::REPAIR_SERVICES_MENU || code == fnv_game::caravan::MENU_CODE {
+        if code == fnv_game::game::menus::LEVEL_UP || code == fnv_game::game::menus::BARTER || code == fnv_game::crafting::RECIPE_MENU || code == fnv_game::companion_wheel::MENU_CODE || code == fnv_game::game::menus::SLEEP_WAIT || code == fnv_game::repair::REPAIR_SERVICES_MENU || code == fnv_game::caravan::MENU_CODE || PAGES.contains(&code) {
             return None;
         }
         // The perks' choice list for an activation is drawn by New Vitas (`crate::gameact`).
         if code == fnv_game::game::menus::MESSAGE && g.activate_menu.is_some() && g.boxes.is_empty() {
             return None;
         }
+        let of = self.menu_shown()?;
         let shown = |m: FormId| -> (String, String, Vec<String>) {
+            // A page that tells of the mouse has a twin for the pad.
+            let m = Some(FormId(nvv_game::control_text::pad_page(m.0))).filter(|m| g.data.messages.contains_key(m)).unwrap_or(m);
             let d = g.data.messages.get(&m);
             let title = d.and_then(|d| d.title.clone()).unwrap_or_default();
-            let text = d.and_then(|d| d.text.clone()).map(|t| crate::gamelayer::shown_text(g, &t)).unwrap_or_default();
+            let text = d.and_then(|d| d.text.clone()).map(|t| crate::gamelayer::shown_text(g, &nvv_game::control_text::pad_words(m.0, &t))).unwrap_or_default();
             (title, text, d.map(|d| d.buttons.clone()).unwrap_or_default())
         };
         if code == fnv_game::game::menus::MESSAGE {
@@ -487,7 +512,7 @@ impl GameLayer {
             // the OK box up for ever: Old World Blues' second message, 76 times).
             if let Some(&front) = g.boxes.first() {
                 if let Some((title, text, standing)) = crate::gamecrime::reputation_box(g, front) {
-                    return Some(MenuView { code, title, text, buttons: vec![(0, "OK".to_string())], standing: Some(standing) });
+                    return Some(MenuView { code, of, title, text, buttons: vec![(0, "OK".to_string())], standing: Some(standing) });
                 }
                 let (title, text, labels) = shown(front);
                 let mut buttons: Vec<(usize, String)> = match &g.message_box {
@@ -497,16 +522,42 @@ impl GameLayer {
                 if buttons.is_empty() {
                     buttons.push((0, "OK".to_string()));
                 }
-                return Some(MenuView { code, title, text, buttons, standing: None });
+                return Some(MenuView { code, of, title, text, buttons, standing: None });
             }
         }
         if code == fnv_game::game::menus::TUTORIAL {
             if let Some(&m) = g.tutorial.first() {
                 let (title, text, _) = shown(m);
-                return Some(MenuView { code, title, text, buttons: vec![(0, "OK".to_string())], standing: None });
+                return Some(MenuView { code, of, title, text, buttons: vec![(0, "OK".to_string())], standing: None });
             }
         }
-        Some(MenuView { code, title: String::new(), text: format!("(menu {code})"), buttons: vec![(0, "Close".to_string())], standing: None })
+        Some(MenuView { code, of, title: String::new(), text: format!("(menu {code})"), buttons: vec![(0, "Close".to_string())], standing: None })
+    }
+
+    /// The original's menu that one of New Vitas' own pages stands in for, open or none, told
+    /// to the game each frame: the scripts' `MenuMode` blocks run while it is open, and a
+    /// message they show comes over the Pip-Boy or waits for the container to close, by
+    /// NVForever's rules (`Game::open_menu`, `Game::show_message`).
+    pub fn page_menu(&mut self, open: Option<u16>) {
+        let GameLayer::Running(g, ..) = self else { return };
+        let ours = |m: Option<u16>| m.is_some_and(|m| PAGES.contains(&m));
+        match open {
+            // Another tab of the Pip-Boy: the page left closes.
+            Some(code) if g.menu.is_none() || ours(g.menu) => {
+                if !g.set_pipboy_menu(code) {
+                    g.open_menu(code);
+                }
+            }
+            Some(_) => {}
+            None => {
+                if let Some(under) = g.menu_under.filter(|&m| ours(Some(m))) {
+                    g.engine_menu_closed(under);
+                }
+                if ours(g.menu) {
+                    g.close_menu();
+                }
+            }
+        }
     }
 
     /// A button of NVForever's open menu. Its script reads the answer before the menu closes.

@@ -3,7 +3,7 @@
 //! when actors changed state (device log 2026-12-02).
 //! Usage: cargo run --release -p nvv-verify --example barkbench -- cooked [speaker EDIDs…]
 
-type State = (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData);
+use nvv_gamedata::State;
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -13,7 +13,7 @@ fn main() {
         speakers = ["VFreeformGoodspringsWell2Gecko1REF", "VERGSGecko1REF", "SunnyREF", "TrudyREF", "GSChetREF"].iter().map(|s| s.to_string()).collect();
     }
     let t = std::time::Instant::now();
-    let state: State = fnv_snap::from_reader(std::fs::File::open(dir.join("game.snap")).expect("game.snap")).expect("read");
+    let state: State = nvv_gamedata::read_game(&dir.join("game.snap")).expect("read");
     let state: &'static State = Box::leak(Box::new(state));
     println!("snap read in {:.1} s", t.elapsed().as_secs_f32());
     let cfg = fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, package_interval: Some(10.0), quest_scripts_per_frame: Some(16), ..Default::default() };

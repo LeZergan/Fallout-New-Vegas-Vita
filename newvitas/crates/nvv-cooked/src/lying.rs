@@ -16,6 +16,11 @@ use std::sync::{Mutex, OnceLock};
 
 /// `<cell file's name> <its number of batches> <batch>:<steps> ...`, a line for each cell with any.
 pub const FILE: &str = "lying.txt";
+/// Which cells [`FILE`] was made from, and by which making of this: the next packing of the same cells need not look
+/// again (it takes minutes). In the cooker's own folder.
+const MADE_OF: &str = "_work/lying-of.txt";
+/// One more when [`find`] finds otherwise than before.
+const MAKING: u32 = 1;
 /// The most steps one is lifted by: what lies on what lies on a floor is two.
 pub const MOST: u8 = 4;
 /// Surfaces are compared at points so far apart, units.
@@ -191,8 +196,34 @@ pub fn cells(cooked: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Finds what lies on what in every cell and writes [`FILE`]: cells, and batches to lift.
+/// The world's pack as it is now, for [`MADE_OF`]; None where cells lie beside it, or over another cook.
+fn made_of(cooked: &Path) -> Option<String> {
+    let sum = |b: &[u8]| crate::voice_times::checksum(b);
+    let names = |d: &str| -> Vec<std::fs::DirEntry> { std::fs::read_dir(cooked.join(d)).into_iter().flatten().flatten().collect() };
+    let is_cell = |e: &std::fs::DirEntry| e.path().extension().is_some_and(|x| x == "nvc");
+    if std::env::var_os(crate::texpak::UNDER_ENV).is_some() || names("interiors").iter().any(is_cell) || names(crate::EXTERIOR_DIR).iter().any(|s| names(&format!("{}/{}", crate::EXTERIOR_DIR, s.file_name().to_string_lossy())).iter().any(is_cell)) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for e in names("world").into_iter().filter(|e| e.file_name().to_string_lossy().starts_with("world.")) {
+        let m = e.metadata().ok()?;
+        let time = m.modified().ok()?.duration_since(std::time::SystemTime::UNIX_EPOCH).ok()?.as_nanos();
+        parts.push(format!("{} {} {time}\n", e.file_name().to_string_lossy(), m.len()));
+    }
+    parts.sort();
+    let list = std::fs::read(cooked.join(FILE)).ok()?;
+    let rooms = std::fs::read(cooked.join("interiors/interiors.txt")).unwrap_or_default();
+    (!parts.is_empty()).then(|| format!("making {MAKING}\nlist {:x} rooms {:x}\n{}", sum(&list), sum(&rooms), parts.concat()))
+}
+
+/// Finds what lies on what in every cell and writes [`FILE`]: cells, and batches to lift. Nothing is done
+/// where it was made of the same cells before.
 pub fn write(cooked: &Path) -> std::io::Result<(usize, usize)> {
+    let note = cooked.join(MADE_OF);
+    if made_of(cooked).is_some_and(|now| std::fs::read_to_string(&note).is_ok_and(|was| was == now)) {
+        let lists = read(&std::fs::read_to_string(cooked.join(FILE))?);
+        return Ok((lists.len(), lists.values().map(|l| l.1.len()).sum()));
+    }
     let next = Mutex::new(cells(cooked).into_iter());
     let lines = Mutex::new(Vec::new());
     std::thread::scope(|s| {
@@ -217,6 +248,10 @@ pub fn write(cooked: &Path) -> std::io::Result<(usize, usize)> {
     }
     lines.sort();
     std::fs::write(cooked.join(FILE), lines.iter().map(|l| l.0.as_str()).collect::<String>())?;
+    if let Some(now) = made_of(cooked) {
+        std::fs::create_dir_all(cooked.join("_work"))?;
+        std::fs::write(note, now)?;
+    }
     Ok((lines.len(), lines.iter().map(|l| l.1).sum()))
 }
 
@@ -301,6 +336,26 @@ mod tests {
         // A mat on the rug, and a road wider than the ground it is on.
         assert_eq!(find(&cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.0, Small), (2, 40.0, 10.0, Small)])), [(1, 1), (2, 2)]);
         assert_eq!(find(&cell(&[(0, 100.0, 10.0, TerrainBase), (1, 512.0, 10.0, Large)])), [(1, 1)]);
+    }
+
+    #[test]
+    fn the_same_cells_are_not_looked_at_twice() {
+        let d = std::env::temp_dir().join(format!("nvv_lying_twice_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("world")).unwrap();
+        std::fs::write(d.join("world/world.idx"), "one").unwrap();
+        assert_eq!(write(&d).unwrap(), (0, 0));
+        // What it found is what it says without looking: here a list nobody found, and its note.
+        std::fs::write(d.join(FILE), "a.nvc 3 1:1 2:2\n").unwrap();
+        std::fs::write(d.join(MADE_OF), made_of(&d).unwrap()).unwrap();
+        assert_eq!(write(&d).unwrap(), (1, 2));
+        // Another world, or a cell beside it: looked at again.
+        std::fs::write(d.join("world/world.000"), "more").unwrap();
+        assert_eq!(write(&d).unwrap(), (0, 0));
+        std::fs::create_dir_all(d.join("exterior/0_0")).unwrap();
+        std::fs::write(d.join("exterior/0_0/x.nvc"), "").unwrap();
+        assert_eq!(made_of(&d), None);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

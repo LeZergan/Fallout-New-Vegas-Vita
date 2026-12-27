@@ -1,7 +1,7 @@
 [package]
 name = "nvv-cooker"
 description = "New Vitas's data cooker: finds the player's own Fallout: New Vegas and runs every cook step for the Vita"
-version = "1.0.0"
+version = "0.9.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 # The code page of the game's text: guessed from the plugins (NVForever's text_guess), given
 # to the tools and written in the cooked folder.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+fnv-bsa = { path = "../../../nvforever/crates/fnv-bsa" }
 fnv-esm = { path = "../../../nvforever/crates/fnv-esm" }
 # Zip files.
 fnv-inflate = { path = "../../../nvforever/crates/fnv-inflate" }

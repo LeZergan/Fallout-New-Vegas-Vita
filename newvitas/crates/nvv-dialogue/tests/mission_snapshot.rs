@@ -14,7 +14,7 @@ fn fort_consoles_read_the_button_while_the_vita_menu_is_open() {
 
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        nvv_gamedata::read_game(path.as_ref()).unwrap();
     for (script, cancel) in [(0x0012_5219, true), (0x0012_5219, false), (0x0012_af29, false)] {
         let world = fnv_sim::World::new(&forms, &refs, Default::default());
         let cfg = GameConfig { frame_seconds: 1.0 / 30.0, quest_scripts_per_frame: Some(16), ..Default::default() };
@@ -92,7 +92,7 @@ fn cell_arrival_and_credits_follow_the_original_script_events() {
 
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        nvv_gamedata::read_game(path.as_ref()).unwrap();
     let world = fnv_sim::World::new(&forms, &refs, Default::default());
     let cfg = GameConfig { frame_seconds: 1.0 / 30.0, quest_scripts_per_frame: Some(16), ..Default::default() };
     let mut game = fnv_game::Game::new(&data, world, cfg);
@@ -123,7 +123,7 @@ fn cell_arrival_and_credits_follow_the_original_script_events() {
 fn quest_scripts_survive_cooking_and_advance_the_opening() {
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        nvv_gamedata::read_game(path.as_ref()).unwrap();
     let mut attached = 0;
     let mut stage_scripts = 0;
     for quest in data.quests.values() {
@@ -250,7 +250,7 @@ fn walkthrough_detail() {
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
     let walk = std::env::var("NVV_WALK").expect("walkthrough name");
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        nvv_gamedata::read_game(path.as_ref()).unwrap();
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../nvforever/crates/fnv-game/walkthrough").join(format!("{walk}.actions.json"));
     let input = serde_json::from_value(longer_load_order(serde_json::from_reader(std::fs::File::open(file).unwrap()).unwrap(), has_add_ons(&data))).unwrap();
@@ -282,7 +282,7 @@ fn walkthrough_detail() {
 fn mission_walkthrough_coverage() {
     let path = std::env::var_os("NVV_GAME_SNAPSHOT").expect("snapshot path");
     let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
-        fnv_snap::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        nvv_gamedata::read_game(path.as_ref()).unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../nvforever/crates/fnv-game/walkthrough");
     let mut cases: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path())

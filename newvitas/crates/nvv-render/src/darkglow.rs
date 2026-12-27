@@ -10,6 +10,10 @@ use nvv_cooked::dark::{Lit, WORTH};
 /// A glow over a shape is that shape again: it takes the shape's shorter index lists as its own,
 /// which the cook makes for no see-through batch. It was drawn whole over a coarser body (1440
 /// triangles over 167 of a far Securitron's), and not where the body is.
+/// Many a glow leaves out some of the shape's triangles (8210 of a Securitron's 8566, 6223 of a
+/// Mister Handy's 6267): it takes what lies on it of the shape's lists ([`from_under`]). Those
+/// had none before, and a robot some way off was striped dark where its coarser body came
+/// before the whole glow (Searchlight's motel, the Vita, 2026-12-27).
 pub fn share_levels(m: &mut ModelFile) {
     // Place, texture place, bones and weights: all but the colour and the way it faces.
     let same = |a: &ActorBatch, b: &ActorBatch| {
@@ -24,8 +28,73 @@ pub fn share_levels(m: &mut ModelFile) {
         let under = (0..m.levels.len().min(m.batches.len())).find(|&k| m.batches[k].alpha & 0x0F <= 1 && m.levels[k].iter().any(|l| !l.is_empty()) && same(&m.batches[i], &m.batches[k]));
         if let Some(k) = under {
             m.levels[i] = m.levels[k].clone();
+            continue;
+        }
+        let part = (0..m.levels.len().min(m.batches.len()))
+            .filter(|&k| m.batches[k].alpha & 0x0F <= 1 && m.levels[k].iter().any(|l| !l.is_empty()))
+            .find_map(|k| from_under(&m.batches[i], &m.batches[k], &m.levels[k]));
+        if let Some(l) = part {
+            m.levels[i] = l;
         }
     }
+}
+
+/// A list shorter than the whole has to cover this much of the glow, else the one before serves:
+/// the shape's coarse triangles reach over the edge of a small glow, and are not its own.
+const COVERS: f32 = 0.75;
+
+/// The shape's shorter lists over a glow whose corners are all the shape's: the triangles whose
+/// three corners the glow has. None: some corner is not the shape's, or no list covers it.
+fn from_under<const N: usize>(glow: &ActorBatch, shape: &ActorBatch, levels: &[Vec<u16>; N]) -> Option<[Vec<u16>; N]> {
+    // Place, texture place, bones and weights, as above.
+    let key = |v: &[u8]| -> [u8; 28] {
+        let mut k = [0; 28];
+        k[..12].copy_from_slice(&v[..12]);
+        k[12..20].copy_from_slice(&v[16..24]);
+        k[20..].copy_from_slice(&v[28..36]);
+        k
+    };
+    let corners = |b: &'_ ActorBatch| b.vertices.len() / VERTEX_BYTES;
+    // Most glows lie on another shape or none: their first corner tells.
+    let first = glow.vertices.get(..12)?;
+    if corners(glow) > corners(shape) || !shape.vertices.chunks_exact(VERTEX_BYTES).any(|v| v[..12] == *first) {
+        return None;
+    }
+    let mut own: std::collections::HashMap<[u8; 28], (u16, bool)> = std::collections::HashMap::with_capacity(corners(glow));
+    for (n, v) in glow.vertices.chunks_exact(VERTEX_BYTES).enumerate() {
+        own.entry(key(v)).or_insert((n as u16, false));
+    }
+    let to: Vec<Option<u16>> = shape
+        .vertices
+        .chunks_exact(VERTEX_BYTES)
+        .map(|v| {
+            own.get_mut(&key(v)).map(|o| {
+                o.1 = true;
+                o.0
+            })
+        })
+        .collect();
+    if own.values().any(|o| !o.1) {
+        return None;
+    }
+    let area = |list: &[u16]| -> f32 {
+        let at = |i: u16| {
+            let v = &glow.vertices[i as usize * VERTEX_BYTES..];
+            glam::Vec3::from([0, 4, 8].map(|k| f32::from_le_bytes([v[k], v[k + 1], v[k + 2], v[k + 3]])))
+        };
+        list.chunks_exact(3).map(|t| (at(t[1]) - at(t[0])).cross(at(t[2]) - at(t[0])).length()).sum()
+    };
+    let whole = area(&glow.indices);
+    let lists = std::array::from_fn(|k| {
+        let mut list = Vec::new();
+        for t in levels[k].chunks_exact(3) {
+            if let [Some(a), Some(b), Some(c)] = [t[0], t[1], t[2]].map(|i| to.get(i as usize).copied().flatten()) {
+                list.extend([a, b, c]);
+            }
+        }
+        if list.is_empty() || area(&list) < whole * COVERS { Vec::new() } else { list }
+    });
+    lists.iter().any(|l: &Vec<u16>| !l.is_empty()).then_some(lists)
 }
 
 /// Whether batch `b` is one worth looking through.
@@ -38,7 +107,7 @@ fn added(b: &ActorBatch) -> bool {
 pub fn leave_out(m: &mut ModelFile, moves: impl Fn(usize) -> bool, mut texture: impl FnMut(&str) -> Option<Vec<u8>>) -> usize {
     let mut gone = 0;
     for (i, b) in m.batches.iter_mut().enumerate() {
-        if !added(b) || moves(i) || m.levels.get(i).is_some_and(|l| l.iter().any(|l| !l.is_empty())) {
+        if !added(b) || moves(i) {
             continue;
         }
         let Some(bytes) = m.textures.get(b.texture as usize).and_then(|n| texture(n)) else { continue };
@@ -47,18 +116,26 @@ pub fn leave_out(m: &mut ModelFile, moves: impl Fn(usize) -> bool, mut texture: 
             let v = b.vertices.get(i as usize * VERTEX_BYTES..(i as usize + 1) * VERTEX_BYTES)?;
             Some([16, 20].map(|at| f32::from_le_bytes([v[at], v[at + 1], v[at + 2], v[at + 3]])))
         };
-        let left: Vec<u16> = b
-            .indices
-            .chunks_exact(3)
-            .filter(|t| match (uv(t[0]), uv(t[1]), uv(t[2])) {
-                (Some(p), Some(q), Some(r)) => lit.touches([p, q, r]),
-                _ => true,
-            })
-            .flatten()
-            .copied()
-            .collect();
-        // One stays, so that the batch is there as it was for whatever asks for it.
-        let left = if left.is_empty() { b.indices[..3].to_vec() } else { left };
+        // One stays, so that the batch is there as it was for whatever asks for it (and a
+        // shorter list is not taken for one that is not there).
+        let left = |list: &[u16]| -> Vec<u16> {
+            let left: Vec<u16> = list
+                .chunks_exact(3)
+                .filter(|t| match (uv(t[0]), uv(t[1]), uv(t[2])) {
+                    (Some(p), Some(q), Some(r)) => lit.touches([p, q, r]),
+                    _ => true,
+                })
+                .flatten()
+                .copied()
+                .collect();
+            if left.is_empty() { list[..3].to_vec() } else { left }
+        };
+        if let Some(l) = m.levels.get_mut(i) {
+            for list in l.iter_mut().filter(|l| l.len() >= 3) {
+                *list = left(list);
+            }
+        }
+        let left = left(&b.indices);
         gone += (b.indices.len() - left.len()) / 3;
         b.indices = left;
     }
@@ -144,6 +221,43 @@ mod tests {
         m.levels = vec![Default::default(), short.clone(), Default::default()];
         share_levels(&mut m);
         assert_eq!(m.levels, [short.clone(), short, Default::default()]);
+    }
+
+    /// A glow without some of the shape's triangles, its corners numbered anew.
+    #[test]
+    fn a_glow_over_a_part_of_a_shape_takes_what_lies_on_it() {
+        let (mut m, _) = strip(0x14);
+        let shape = ActorBatch { alpha: 0, ..m.batches[0].clone() };
+        // The glow: the strip but for its first four squares (corners 0 to 7 are not its own).
+        let glow = &mut m.batches[0];
+        glow.vertices.drain(..8 * VERTEX_BYTES);
+        glow.indices = shape.indices[4 * 6..].iter().map(|i| i - 8).collect();
+        m.batches.push(shape);
+        // The shape's shorter lists: squares four times as long; half of it; one square.
+        let long: Vec<u16> = (0..16u16).flat_map(|x| [8 * x, 8 * x + 1, 8 * x + 8, 8 * x + 1, 8 * x + 9, 8 * x + 8]).collect();
+        let half = long[..long.len() / 2].to_vec();
+        m.levels = vec![Default::default(), [long.clone(), half, long[..6].to_vec()]];
+        let before = m.levels[1].clone();
+        share_levels(&mut m);
+        let want: Vec<u16> = long[6..].iter().map(|i| i - 8).collect();
+        assert_eq!(m.levels[0], [want, Vec::new(), Vec::new()], "what covers too little is left to the list before");
+        assert_eq!(m.levels[1], before);
+        // One corner that is not the shape's: another thing, no list.
+        m.levels[0] = Default::default();
+        m.batches[0].vertices[5 * VERTEX_BYTES] ^= 1;
+        share_levels(&mut m);
+        assert_eq!(m.levels[0], <[Vec<u16>; 3]>::default());
+    }
+
+    #[test]
+    fn what_adds_nothing_goes_from_the_shorter_lists_too() {
+        let (mut m, tex) = strip(0x14);
+        let whole = m.batches[0].indices.clone();
+        m.levels = vec![[whole.clone(), Vec::new(), whole[..6].to_vec()]];
+        leave_out(&mut m, |_| false, |_| Some(tex.clone()));
+        assert_eq!(m.levels[0][0], m.batches[0].indices);
+        assert!(m.levels[0][1].is_empty());
+        assert_eq!(m.levels[0][2], whole[..3], "all black: one stays");
     }
 
     #[test]
