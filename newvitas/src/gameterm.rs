@@ -673,8 +673,39 @@ pub struct DeathShot {
     pub reload: f32,
 }
 
+/// Which way round from behind the death camera stands: the nearest to it with room (`room`: the
+/// free part of the way there, 0 to 1), or the one with the most.
+pub fn death_side(mut room: impl FnMut(f32) -> f32) -> f32 {
+    let mut best = (0.0, f32::MIN);
+    for step in [0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0f32] {
+        let side = step * std::f32::consts::FRAC_PI_4;
+        let free = room(side);
+        if free >= 0.9 {
+            return side;
+        }
+        if free > best.1 {
+            best = (side, free);
+        }
+    }
+    best.0
+}
+
 impl Default for DeathShot {
     fn default() -> Self {
         DeathShot { time: 0.5, seconds: 2.5, imod: None, reload: 5.0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_death_camera_stands_where_there_is_room() {
+        use super::death_side;
+        assert_eq!(death_side(|_| 1.0), 0.0);
+        // A wall behind: the nearest side that is free of it.
+        let wall = |s: f32| if s.cos() > 0.1 { 0.05 } else { 1.0 };
+        assert!((death_side(wall).abs() - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        // A narrow place: the way with the most room.
+        assert_eq!(death_side(|s| 0.2 + 0.1 * (s - 1.6).abs().min(1.0).mul_add(-1.0, 1.0)), 2.0 * std::f32::consts::FRAC_PI_4);
     }
 }

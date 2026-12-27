@@ -1061,6 +1061,8 @@ pub struct World {
     turbo: f32,
     /// How far the death camera has circled.
     death_spin: f32,
+    /// How far round from behind the death camera stands, for its room ([`crate::gameterm::death_side`]).
+    death_side: Option<f32>,
     /// Actors killed this frame, whose ragdolls start after the fight.
     pending_rag: Vec<usize>,
     /// Only confirmed killing blows supply an impact to the next fall.
@@ -2600,6 +2602,7 @@ pub fn load() -> Option<World> {
         vats_helper: None,
         turbo: 1.0,
         death_spin: 0.0,
+        death_side: None,
         pending_rag: Vec::new(),
         kill_impact: Default::default(),
         carried: carried0,
@@ -3189,6 +3192,7 @@ impl World {
             (true, Some(t)) if !paused => self.death_clock = Some(t + dt),
             (false, Some(_)) => {
                 self.death_clock = None;
+                self.death_side = None;
                 if let Some(m) = self.music.as_mut() {
                     m.hushed = false;
                 }
@@ -14295,10 +14299,23 @@ impl World {
             .unwrap_or(self.body.pos + Vec3::Z * 30.0);
         let t = self.combat.dead_for.unwrap_or(0.0);
         self.death_spin += real_dt * 0.18;
-        let a = self.yaw + std::f32::consts::PI + 0.5 + self.death_spin;
-        let reach = 110.0 + 90.0 * (t / 2.0).min(1.0);
-        let want = focus + Vec3::new(a.cos(), a.sin(), 0.0) * reach + Vec3::Z * (60.0 + 40.0 * (t / 2.0).min(1.0));
+        let back = self.yaw + std::f32::consts::PI + 0.5;
         let start = (eye + focus) * 0.5;
+        let stand = |a: f32, t: f32| {
+            let k = (t / 2.0).min(1.0);
+            focus + Vec3::new(a.cos(), a.sin(), 0.0) * (110.0 + 90.0 * k) + Vec3::Z * (60.0 + 40.0 * k)
+        };
+        // Behind the player, unless a wall is there: the camera stood in their head then, the face
+        // seen from inside (a save made by a casino's door, the Vita, 2026-12-27).
+        let side = match self.death_side {
+            Some(s) => s,
+            None => {
+                let s = crate::gameterm::death_side(|s| self.camera_clearance(start, stand(back + s, 0.0)).min(self.camera_clearance(start, stand(back + s + 0.7, 2.0))));
+                self.death_side = Some(s);
+                s
+            }
+        };
+        let want = stand(back + side + self.death_spin, t);
         let cam = start.lerp(want, self.camera_clearance(start, want).max(0.3));
         self.camera_boom = 1.0;
         (cam, (focus - cam).normalize_or(Vec3::X))
@@ -19141,6 +19158,7 @@ impl World {
                 }
             }
             self.death_spin = 0.0;
+            self.death_side = None;
             self.game.revive_player();
             self.breath.under = false;
             self.drowning_damage = 0.0;
