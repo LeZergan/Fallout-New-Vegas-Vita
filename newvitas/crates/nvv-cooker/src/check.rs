@@ -5,10 +5,10 @@
 use crate::Step;
 use std::path::{Path, PathBuf};
 
-/// Files without which there is nothing to cook, and the folder an archive's files lie in when it was taken apart.
-const NEEDED: [(&str, &str); 3] = [("FalloutNV.esm", ""), ("Fallout - Meshes.bsa", "meshes"), ("Fallout - Textures.bsa", "textures")];
+/// Files without which there is nothing to cook (an archive may have been taken apart).
+const NEEDED: [&str; 3] = ["FalloutNV.esm", "Fallout - Meshes.bsa", "Fallout - Textures.bsa"];
 /// Those the game always has besides: without one, some of its sounds, voices or pictures are missing.
-const USUAL: [(&str, &str); 4] = [("Fallout - Textures2.bsa", "textures"), ("Fallout - Misc.bsa", "menus"), ("Fallout - Sound.bsa", "sound"), ("Fallout - Voices1.bsa", "sound")];
+const USUAL: [&str; 4] = ["Fallout - Textures2.bsa", "Fallout - Misc.bsa", "Fallout - Sound.bsa", "Fallout - Voices1.bsa"];
 
 /// The tools the steps name that are not next to the cooker.
 pub fn tools(here: &Path, steps: &[Step]) -> Result<(), String> {
@@ -23,31 +23,94 @@ pub fn unpack_again(here: &Path, what: &str) -> String {
     format!("Parts of the cooker are missing in {}: {what}.\nUnpack the whole download into a folder of its own and start it there, not from inside the .zip. If they were there before, an antivirus program may have taken them away.", here.display())
 }
 
-fn gone(data: &Path, names: &[(&str, &str)]) -> Vec<String> {
-    names.iter().filter(|(n, loose)| !data.join(n).is_file() && (loose.is_empty() || !crate::find::taken_apart(data, loose))).map(|(n, _)| n.to_string()).collect()
+fn gone(data: &Path, names: &[&str]) -> Vec<String> {
+    names.iter().filter(|n| !data.join(n).is_file() && !crate::find::taken_apart(data, n)).map(|n| n.to_string()).collect()
 }
 
-/// Whether the game's archives are there, and those of `plugins`, and none is cut short (a download or an unpacking
-/// that was broken off). Ok: those that are missing but not needed.
-pub fn game(data: &Path, plugins: &[&str]) -> Result<Vec<String>, String> {
+/// What a copy of the game that can be cooked has not, or not whole.
+#[derive(Debug, Default, PartialEq)]
+pub struct Lacks {
+    /// Archives that are not there, and those of which only a part reads: cooked without.
+    pub missing: Vec<String>,
+    pub damaged: Vec<String>,
+    /// Add-ons (their plugins) that are left out whole: the plugin does not read, or the archive with its land and
+    /// people does not, and one would walk through nothing there.
+    pub add_ons: Vec<String>,
+    /// The files of a missing archive lie loose in the Data folder.
+    pub loose: bool,
+}
+
+impl Lacks {
+    /// The same in a sentence or two for the player; empty when nothing is amiss.
+    pub fn text(&self) -> String {
+        let mut out = Vec::new();
+        if !self.add_ons.is_empty() {
+            let names: Vec<&str> = self.add_ons.iter().map(|a| a.trim_end_matches(".esm")).collect();
+            out.push(format!("Left out, because their files are damaged or not all there: {}.", names.join(", ")));
+        }
+        if !self.missing.is_empty() {
+            out.push(format!("Not in this copy: {}.", self.missing.join(", ")));
+        }
+        if !self.damaged.is_empty() {
+            out.push(format!("Damaged: {}.", self.damaged.join(", ")));
+        }
+        if !self.missing.is_empty() || !self.damaged.is_empty() {
+            out.push("Some sounds, voices or pictures will be missing.".to_string());
+        }
+        if !out.is_empty() {
+            out.push("Let the shop check the game's files, or download them again, to have everything.".to_string());
+        }
+        out.join(" ")
+    }
+}
+
+/// The add-ons with a land of their own.
+const LANDS: [&str; 4] = ["DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm"];
+
+/// Whether the game in `data` can be cooked: its plugin and the archives of its models and textures are there and
+/// whole. Ok: what else it lacks of itself and of the add-ons `plugins`, which is done without.
+pub fn game(data: &Path, plugins: &[&str]) -> Result<Lacks, String> {
     let missing = gone(data, &NEEDED);
     if !missing.is_empty() {
         return Err(format!("The game in {} is not whole: {} missing. If you downloaded or unpacked it in parts, some of it is not there yet. If it is from Steam, GOG or Epic, let that check its files. Then try again.", data.display(), missing.join(" and ")));
     }
-    let mut without = gone(data, &USUAL);
-    // The add-ons with an archive of their own.
-    let add_ons = plugins.iter().filter(|p| !p.eq_ignore_ascii_case("FalloutNV.esm")).filter_map(|p| Some(format!("{} - Main.bsa", p.strip_suffix(".esm")?)));
-    without.extend(add_ons.filter(|a| !data.join(a).is_file()));
-    let archives = std::fs::read_dir(data).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| NEEDED.iter().chain(&USUAL).any(|(a, _)| n.eq_ignore_ascii_case(a)) || plugins.iter().any(|p| n.to_ascii_lowercase().ends_with(".bsa") && n.to_ascii_lowercase().starts_with(&format!("{} - ", p.trim_end_matches(".esm").to_ascii_lowercase()))));
-    let archives = archives.filter(|n| n.to_ascii_lowercase().ends_with(".bsa") && fnv_bsa::check(data.join(n)).is_err());
-    let mut broken: Vec<String> = archives.chain(plugins.iter().filter(|p| cut_short(&data.join(p))).map(|p| p.to_string())).collect();
-    broken.sort();
-    if broken.is_empty() {
-        Ok(without)
-    } else {
-        Err(format!("The game in {} is damaged: {} ended too early or does not read. Download or unpack that again, or let Steam, GOG or Epic check the game's files. Then try again.", data.display(), broken.join(", ")))
+    let unread = |n: &str| fnv_bsa::check(data.join(n)).is_err();
+    let mut broken: Vec<&str> = NEEDED[1..].iter().copied().filter(|n| data.join(n).is_file() && unread(n)).collect();
+    if cut_short(&data.join(NEEDED[0])) {
+        broken.push(NEEDED[0]);
     }
+    if !broken.is_empty() {
+        return Err(format!("The game in {} is damaged: {} ended too early or does not read, and it cannot be cooked without. Download or unpack that again, or let Steam, GOG or Epic check the game's files. Then try again.", data.display(), broken.join(", ")));
+    }
+    let mut out = Lacks { missing: gone(data, &USUAL), ..Lacks::default() };
+    out.loose = NEEDED[1..].iter().chain(&USUAL).any(|n| !data.join(n).is_file() && crate::find::taken_apart(data, n));
+    let mut archives: Vec<String> = std::fs::read_dir(data).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.to_ascii_lowercase().ends_with(".bsa")).collect();
+    archives.sort();
+    out.damaged.extend(archives.iter().filter(|n| USUAL.iter().any(|a| n.eq_ignore_ascii_case(a)) && unread(n)).cloned());
+    for p in plugins.iter().filter(|p| !p.eq_ignore_ascii_case("FalloutNV.esm")) {
+        let Some(stem) = p.strip_suffix(".esm") else { continue };
+        let main = format!("{stem} - Main.bsa");
+        let there = data.join(&main).is_file();
+        let apart = !there && crate::find::taken_apart(data, &main);
+        let bad: Vec<&String> = archives.iter().filter(|n| n.to_ascii_lowercase().starts_with(&format!("{} - ", stem.to_ascii_lowercase())) && unread(n)).collect();
+        let no_main = !there && !apart || bad.iter().any(|b| b.eq_ignore_ascii_case(&main));
+        if cut_short(&data.join(p)) || no_main && LANDS.contains(p) {
+            out.add_ons.push(p.to_string());
+            continue;
+        }
+        out.loose |= apart;
+        if !there && !apart {
+            out.missing.push(main);
+        }
+        out.damaged.extend(bad.into_iter().cloned());
+    }
+    Ok(out)
+}
+
+/// Whether the archive or the plugin of the game `p` is not whole.
+pub fn damaged(p: &Path) -> bool {
+    let is = |e: &str| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(e));
+    is("bsa") && fnv_bsa::check(p).is_err() || is("esm") && cut_short(p)
 }
 
 /// Whether the plugin `p` is no plugin or ends before its last group does.
@@ -135,7 +198,7 @@ mod tests {
         let files = vec![fnv_bsa::WriteFile { name: b"a.nif".to_vec(), size_flag_bits: 0, data: b"abc".to_vec() }];
         fnv_bsa::write_archive(&mut bytes, 3, 0, 0, &[fnv_bsa::WriteFolder { name: b"meshes".to_vec(), files }]).unwrap();
         std::fs::write(&archive, bytes).unwrap();
-        for (n, _) in NEEDED[1..].iter().chain(&USUAL[1..]) {
+        for n in NEEDED[1..].iter().chain(&USUAL[1..]) {
             std::fs::copy(&archive, d.join(n)).unwrap();
         }
         // The head of a plugin and one group with nothing in it.
@@ -147,13 +210,37 @@ mod tests {
             std::fs::write(d.join(n), &plugin).unwrap();
         }
         let both = ["FalloutNV.esm", "DeadMoney.esm"];
-        assert_eq!(game(&d, &both[..1]).unwrap(), [USUAL[0].0]);
-        assert_eq!(game(&d, &both).unwrap(), [USUAL[0].0, "DeadMoney - Main.bsa"]);
-        // Broken off: an archive of an add-on, and a plugin.
+        assert_eq!(game(&d, &both[..1]).unwrap().missing, [USUAL[0]]);
+        // An add-on without its land's archive, or with a part of it, is left out; one of weapons alone is not.
+        std::fs::write(d.join("ClassicPack.esm"), &plugin).unwrap();
+        let all = ["FalloutNV.esm", "DeadMoney.esm", "ClassicPack.esm"];
+        let l = game(&d, &all).unwrap();
+        assert_eq!((l.add_ons, l.missing), (vec!["DeadMoney.esm".to_string()], vec![USUAL[0].to_string(), "ClassicPack - Main.bsa".to_string()]));
         std::fs::write(d.join("DeadMoney - Main.bsa"), "BSA\0").unwrap();
+        assert_eq!(game(&d, &both).unwrap().add_ons, ["DeadMoney.esm"]);
+        // A mod's loose files do not stand for it, its own do.
+        std::fs::remove_file(d.join("DeadMoney - Main.bsa")).unwrap();
+        std::fs::create_dir_all(d.join("meshes/a mod")).unwrap();
+        assert_eq!(game(&d, &both).unwrap().add_ons, ["DeadMoney.esm"]);
+        crate::find::take_apart(&d, "DeadMoney - Main.bsa");
+        let l = game(&d, &both).unwrap();
+        assert!(l.add_ons.is_empty() && l.loose);
+        // Whole, with its sounds broken off: they alone are done without.
+        std::fs::copy(&archive, d.join("DeadMoney - Main.bsa")).unwrap();
+        std::fs::write(d.join("DeadMoney - Sounds.bsa"), "BSA\0").unwrap();
+        std::fs::write(d.join(USUAL[2]), "").unwrap();
+        let l = game(&d, &both).unwrap();
+        assert_eq!((l.add_ons.len(), &l.damaged), (0, &vec![USUAL[2].to_string(), "DeadMoney - Sounds.bsa".to_string()]));
+        assert!(l.text().contains("Damaged: Fallout - Sound.bsa, DeadMoney - Sounds.bsa. Some sounds") && Lacks::default().text().is_empty());
+        // Its plugin broken off.
+        std::fs::write(d.join("DeadMoney.esm"), &plugin[..plugin.len() - 1]).unwrap();
+        let l = game(&d, &both).unwrap();
+        assert!(l.text().starts_with("Left out, because their files are damaged or not all there: DeadMoney. Not in"), "{}", l.text());
+        // The game's own cannot be done without.
         std::fs::write(d.join("FalloutNV.esm"), &plugin[..plugin.len() - 1]).unwrap();
+        std::fs::write(d.join(NEEDED[1]), "BSA\0").unwrap();
         let e = game(&d, &both).unwrap_err();
-        assert!(e.contains("DeadMoney - Main.bsa, FalloutNV.esm ended"), "{e}");
+        assert!(e.contains("Fallout - Meshes.bsa, FalloutNV.esm ended"), "{e}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

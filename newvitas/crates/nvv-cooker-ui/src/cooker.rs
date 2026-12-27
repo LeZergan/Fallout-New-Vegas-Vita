@@ -77,6 +77,10 @@ pub struct Cooker {
     /// A copy of the game downloaded in several .zip files: where it is, and the bytes still packed.
     pub parts: Option<(String, u64)>,
     pub unpacking: bool,
+    /// `parts` is what the game shown lacks: it can be cooked without.
+    pub more: bool,
+    /// What this copy of the game has not or not whole, in a sentence.
+    pub lacks: String,
     /// The folder just named is what is looked at, not the game known before.
     named: bool,
     /// Bytes and processor seconds told before, and when.
@@ -139,6 +143,8 @@ impl Cooker {
             said: String::new(),
             parts: None,
             unpacking: false,
+            more: false,
+            lacks: String::new(),
             named: false,
             before: None,
             after: None,
@@ -429,14 +435,19 @@ impl Cooker {
             "game" => {
                 self.game = at(1).to_string();
                 self.found = true;
-                if self.named {
+                if self.named || self.more {
                     self.parts = None;
                 }
+                self.lacks.clear();
                 self.mods.clear();
                 self.card = None;
                 self.newer = 0;
             }
-            "parts" => self.parts = Some((at(1).to_string(), at(3).parse().unwrap_or(0))),
+            "parts" => {
+                self.more = self.found && at(1) == self.game;
+                self.parts = Some((at(1).to_string(), at(3).parse().unwrap_or(0)));
+            }
+            "lacks" => self.lacks = at(1).to_string(),
             "text" => (self.page, self.translated) = (at(1).to_string(), !at(2).is_empty()),
             "addons" => self.addons = (num(1) as u32, num(2) as u32),
             "mod" => self.mods.push((at(1) == "1", at(2).to_string(), num(3) as u64)),
@@ -444,7 +455,7 @@ impl Cooker {
             "cooked" => (self.ready, self.guess, self.replaces) = (at(1) == "1", num(2) as f32, at(3) == "1"),
             "newer" => (self.newer, self.newer_takes) = (num(1) as u32, num(2) as f32),
             "set" => self.set = (at(1).to_string(), num(2) as u32, num(3) as u32),
-            "left" => self.left.push(at(1).to_string()),
+            "left" if !self.left.iter().any(|l| l == at(1)) => self.left.push(at(1).to_string()),
             "room" => self.room = at(1).parse().ok(),
             "card" if self.card.is_none() => self.card = Some(at(1).to_string()),
             "cook" => {
@@ -665,7 +676,16 @@ mod tests {
         assert!(k.parts.is_some());
         k.named = true;
         k.heard("@game\tC:\\Загрузки\\Fallout New Vegas\\Data");
-        assert!(k.parts.is_none());
+        assert!(k.parts.is_none() && !k.more);
+        // A game that can be cooked, and what it lacks lies packed beside it.
+        k.heard("@lacks\tNot in this copy: Fallout - Sound.bsa.");
+        k.heard("@parts\tC:\\Загрузки\\Fallout New Vegas\\Data\t1\t850000000");
+        assert!(k.parts.is_some() && k.more && k.lacks.contains("Sound"));
+        k.named = false;
+        k.heard("@game\tC:\\Загрузки\\Fallout New Vegas\\Data");
+        assert!(k.parts.is_none() && k.lacks.is_empty());
+        (0..2).for_each(|_| k.heard("@left\tthe music"));
+        assert_eq!(k.left, ["the music"]);
     }
 
     #[test]

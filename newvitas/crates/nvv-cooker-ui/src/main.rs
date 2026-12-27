@@ -227,7 +227,7 @@ impl App {
         let l = look(ui);
         let k = &self.cooker;
         let (head, color, under) = match k.shown() {
-            _ if k.parts.is_some() => ("Part of the game is still zipped".to_string(), l.text, "This copy was downloaded in several .zip files. The rest can be unpacked beside what is there.".to_string()),
+            _ if k.parts.is_some() && !k.more => ("The game is still packed".to_string(), l.text, "This copy, or a part of it, is still in the files it was downloaded in. The cooker can unpack it beside them.".to_string()),
             Stage::Done { copied: true, secs } => ("Copied to the Vita".to_string(), l.good, format!("It took {}. Start New Vitas on the Vita.", exact(*secs))),
             Stage::Done { secs, .. } => ("Done".to_string(), l.good, format!("It took {}. Next: copy it to the Vita.", exact(*secs))),
             Stage::Stopped => ("Stopped".to_string(), l.text, "Finished steps are kept: Cook goes on from there.".to_string()),
@@ -244,13 +244,16 @@ impl App {
         if !k.left.is_empty() {
             ui.label(RichText::new(format!("Left out, because it did not cook: {}. The log says why.", k.left.join(", "))).color(l.bad));
         }
+        if !k.lacks.is_empty() && !k.game.is_empty() {
+            ui.label(RichText::new(&k.lacks).color(l.bad));
+        }
         ui.add_space(14.0);
 
         let (mut game, mut out, mut open) = (false, false, None);
-        let unpack = k.parts.as_ref().is_some_and(|p| wide(ui, &format!("Unpack the rest of the game ({})", size(p.1 as f64)), true));
+        let unpack = k.parts.as_ref().is_some_and(|p| wide(ui, &format!("Unpack the rest of the game ({})", size(p.1 as f64)), !k.more));
         if !k.game.is_empty() {
             row(ui, "Game", &k.game, &format!("{}, {} of {} add-ons", k.text(), k.addons.0, k.addons.1), "Change", || game = true);
-        } else if wide(ui, "Choose the game's folder", k.parts.is_none()) {
+        } else if wide(ui, "Choose the game's folder", k.parts.is_none() || k.more) {
             game = true;
         }
         let room = k.free.map_or(String::new(), |f| format!("{} free", size(f as f64)));
@@ -342,7 +345,7 @@ impl App {
                 }
                 if k.ready && k.newer > 0 {
                     let time = about(k.newer_takes);
-                    newer = ui.button(format!("Update the game's data ({time})")).on_hover_text("This cooker makes some of it better than the one it was made with. Not needed to play: what is there goes on working. Only what changed is made again, and the ticked mods after it.").clicked();
+                    newer = ui.button(format!("Update the game's data ({time})")).on_hover_text("Some of it was left out, or this cooker makes it better than the one it was made with. Not needed to play: what is there goes on working. Only what changed is made again, and the ticked mods after it.").clicked();
                 }
                 let log = k.out.join("cook-log.txt");
                 if log.is_file() && ui.button("Show the log").clicked() {

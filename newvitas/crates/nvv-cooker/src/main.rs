@@ -16,7 +16,7 @@
 //!
 //! Usage: nvv-cooker [mods or the game's folder ...] [options]
 //!   --game <folder>       the game's folder, or any folder it lies in, if it is not found (remembered)
-//!   --unpack-game         a copy downloaded as several .zip files: unpack what is still in them, without asking
+//!   --unpack-game         a copy that is still in its .zip files, or in a .7z or .rar: unpack it, without asking
 //!   --out <folder>        where the plain game's data goes (else `cooked` next to the cooker)
 //!   --mods-folder <dir>   another mods folder
 //!   --installed           cook the mods that are in the game's own Data folder
@@ -32,6 +32,12 @@
 //!   --verbose             everything the tools say, on the screen too (it is in cook-log.txt)
 //!   --ui, --look          for the window over it (New Vitas Cooker.exe)
 //!   --list, --only <step>, --from <step>, --steps <file>   for work on the cooker itself
+//!
+//! Which copy of the game: any for the PC, of any shop and language, with or without add-ons, wherever it lies; also
+//! one whose archives were taken apart. Named by its folder, one above it, a file in it or a shortcut to it. It needs
+//! FalloutNV.esm and the archives of its models and textures. What else is missing or damaged is named and done
+//! without: an add-on, sounds, voices. A step that fails is left out where the game can be played without it, and
+//! --update-game tries it again.
 //!
 //! Translations: a Russian copy's language plugins (`<master>_lang.esp`) are loaded after the
 //! masters, and the text's code page is read from the plugins (Russian, Polish, Czech, Chinese; the
@@ -241,39 +247,63 @@ fn parse_steps(text: &str) -> Result<Vec<Step>, String> {
 /// The options that take a value.
 const VALUED: [&str; 12] = ["--for", "--pack-to", "--steps", "--game", "--out", "--from", "--only", "--mods", "--mods-folder", "--code-page", "--jobs", "--card"];
 
-/// What was dropped on the cooker's icon or named without an option.
 /// The Data folder of the game named by `p`. Where a part of it is still packed in the .zip files it was downloaded
 /// in, that is unpacked first when `unpack` says so, or the player does.
 fn the_game(p: &Path, unpack: bool) -> Result<PathBuf, String> {
-    if let Some(d) = find::data_dir(p) {
+    // A packed file of the whole game is that game, whatever other copy lies near it.
+    let packed = parts::in_it(p).filter(|r| r.lacking().is_empty());
+    let there = match &packed {
+        Some(r) => r.is_empty().then(|| find::data_dir(&r.data)).flatten(),
+        None => find::data_dir(p),
+    };
+    if let Some(d) = there {
+        // It can be cooked, but some of it may be packed still (its sounds, an add-on).
+        if let Some(rest) = more_of_it(&d) {
+            println!("Some of this copy is still packed: {:.1} GB in {}", rest.bytes() as f64 / 1e9, names(&rest.zips));
+            if unpack || !report::on() && yes(&format!("Unpack that into {}?", rest.data.display())) {
+                rest.unpack(|i, n, f| println!("Unpacking the game, {i} of {n}: {f}"))?;
+            }
+        }
         return Ok(d);
     }
     if !p.exists() {
         return Err(format!("{} is not there.", p.display()));
     }
     let some = find::some_of_it(p);
-    let whole = |r: &parts::Rest| ["FalloutNV.esm", find::ARCHIVES[0], find::ARCHIVES[1]].iter().all(|f| r.has(f) || r.data.join(f).is_file());
-    let Some(rest) = parts::rest(p) else {
+    let Some(rest) = packed.filter(|r| !r.is_empty()).or_else(|| parts::rest(p)) else {
         return Err(match some {
             Some(d) => check::game(&d, &[]).err().unwrap_or_else(|| format!("The game in {} is not whole.", d.display())),
-            None => format!("Fallout: New Vegas is not in {} nor in the folders under it (there is no FalloutNV.esm).", p.display()),
+            None => find::hint(p).map_or_else(|| format!("Fallout: New Vegas is not in {} nor in the folders under it (there is no FalloutNV.esm).", p.display()), str::to_string),
         });
     };
     let gb = format!("{:.1} GB", rest.bytes() as f64 / 1e9);
-    if !whole(&rest) {
-        let lacks: Vec<&str> = ["FalloutNV.esm", find::ARCHIVES[0], find::ARCHIVES[1]].into_iter().filter(|f| !rest.has(f) && !rest.data.join(f).is_file()).collect();
+    let lacks = rest.lacking();
+    if !lacks.is_empty() {
         return Err(format!("This copy of the game was downloaded in parts, and one is missing: {} is neither unpacked nor in the .zip files beside it. Download the missing part, then try again.", lacks.join(" and ")));
     }
-    let zips: Vec<String> = rest.zips.iter().filter_map(|z| Some(z.file_name()?.to_string_lossy().into_owned())).collect();
-    println!("The game is not all unpacked: {gb} of it are still in {}", zips.join(", "));
-    report::tell("parts", &[&p.to_string_lossy(), &zips.len().to_string(), &rest.bytes().to_string()]);
+    println!("The game is not all unpacked: {gb} of it are still in {}", names(&rest.zips));
+    report::tell("parts", &[&p.to_string_lossy(), &rest.zips.len().to_string(), &rest.bytes().to_string()]);
     if !unpack && (report::on() || !yes(&format!("Unpack them into {}?", rest.data.display()))) {
-        return Err(format!("This copy of the game was downloaded in parts, and {gb} of it are still in {} .zip files. Let the cooker unpack them (--unpack-game), or unpack them all into the same folder.", zips.len()));
+        return Err(format!("This copy of the game was downloaded in parts, and {gb} of it are still packed ({}). Let the cooker unpack that (--unpack-game), or unpack it all into the same folder.", names(&rest.zips)));
     }
     rest.unpack(|i, n, f| println!("Unpacking the game, {i} of {n}: {f}"))?;
     find::data_dir(&rest.data).ok_or_else(|| format!("The game in {} is still not whole.", rest.data.display()))
 }
 
+fn names(files: &[PathBuf]) -> String {
+    files.iter().filter_map(|z| Some(z.file_name()?.to_string_lossy().into_owned())).collect::<Vec<_>>().join(", ")
+}
+
+/// What the game in `data` lacks and is packed in files beside it. (Without a lack nothing is looked for.)
+fn more_of_it(data: &Path) -> Option<parts::Rest> {
+    let base: Vec<&str> = LOAD_ORDER.iter().copied().filter(|p| data.join(p).is_file()).collect();
+    let lacks = check::game(data, &base).ok()?;
+    let gone = lacks.missing.iter().map(String::as_str).chain(lacks.add_ons.iter().map(String::as_str)).chain(LOAD_ORDER.iter().copied().filter(|p| !base.contains(p)));
+    let gone: Vec<String> = gone.flat_map(|n| [n.to_string(), n.replace(".esm", " - Main.bsa")]).collect();
+    if gone.is_empty() { None } else { parts::more(data, &gone) }
+}
+
+/// What was dropped on the cooker's icon or named without an option.
 fn dropped(args: &[String]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut words = args.iter();
@@ -325,7 +355,7 @@ fn main() {
     // The game: named, dropped, named before, or where the shops put it.
     let (games, given): (Vec<PathBuf>, Vec<PathBuf>) = dropped(&args).into_iter().partition(|p| find::is_game(p));
     let kept = here.join("game-folder.txt");
-    let named = opt("--game").map(PathBuf::from).or_else(|| games.into_iter().next());
+    let named = opt("--game").map(PathBuf::from).or_else(|| games.into_iter().next()).map(|p| find::named(&p));
     let data = match &named {
         Some(g) => {
             let d = the_game(g, has("--unpack-game")).unwrap_or_else(|e| fail(&e));
@@ -344,8 +374,11 @@ fn main() {
         println!("Other languages here (--game \"<one of these>\" cooks it instead):");
         others.iter().for_each(|o| println!("  {}", o.display()));
     }
-    let base: Vec<&str> = LOAD_ORDER.iter().copied().filter(|p| data.join(p).is_file()).collect();
-    let missing: Vec<&str> = LOAD_ORDER.iter().copied().filter(|p| !base.contains(p)).collect();
+    let there: Vec<&str> = LOAD_ORDER.iter().copied().filter(|p| data.join(p).is_file()).collect();
+    let missing: Vec<&str> = LOAD_ORDER.iter().copied().filter(|p| !there.contains(p)).collect();
+    // What is damaged or not there is done without, as far as there is a game left.
+    let lacks = check::game(&data, &there).unwrap_or_else(|e| fail(&e));
+    let base: Vec<&str> = there.iter().copied().filter(|p| !lacks.add_ons.iter().any(|a| a == p)).collect();
     // A translated copy's language plugins (a Russian copy: the text of each master in
     // `<master>_lang.esp`, fonts.md §2.1), after the masters, as NVForever loads them.
     let langs: Vec<String> = base.iter().map(|m| format!("{}_lang.esp", m.trim_end_matches(".esm"))).filter(|l| data.join(l).is_file()).collect();
@@ -363,13 +396,20 @@ fn main() {
         std::env::set_var(fnv_vfs::layers::LOOSE_ENV, "1");
     }
 
-    if ["meshes", "textures"].iter().any(|f| !data.join(if *f == "meshes" { find::ARCHIVES[0] } else { find::ARCHIVES[1] }).is_file() && find::taken_apart(&data, f)) {
+    if !lacks.text().is_empty() {
+        println!("Warning: {}", lacks.text());
+    }
+    if lacks.loose {
         println!("Its archives were taken apart: the loose files are read.");
         std::env::set_var(fnv_vfs::layers::LOOSE_ENV, "1");
     }
 
     report::tell("game", &[&data.to_string_lossy()]);
     report::tell("text", &[&page.number().to_string(), if langs.is_empty() { "" } else { "translated" }]);
+    report::tell("lacks", &[&lacks.text()]);
+    if let Some(r) = has("--look").then(|| more_of_it(&data)).flatten() {
+        report::tell("parts", &[&data.to_string_lossy(), &r.zips.len().to_string(), &r.bytes().to_string()]);
+    }
     report::tell("addons", &[&base.iter().filter(|p| !p.eq_ignore_ascii_case("FalloutNV.esm")).count().to_string(), &(LOAD_ORDER.len() - 1).to_string()]);
 
     // Where the tools and NVForever's schemas are: next to this program.
@@ -394,7 +434,6 @@ fn main() {
     };
     if has("--look") {
         // For the window: how things stand. Nothing is written but the mods folder and its list.
-        check::game(&data, &base).unwrap_or_else(|e| fail(&e));
         make_mods_folder(&folder);
         let ours = out.parent().unwrap_or(&here).join("cooked-mods");
         let mut wait = 0;
@@ -423,10 +462,6 @@ fn main() {
         return;
     }
 
-    let without = check::game(&data, &base).unwrap_or_else(|e| fail(&e));
-    if !without.is_empty() {
-        println!("Warning: this copy of the game lacks {}: some sounds or pictures will be missing. The shop's \"verify files\" brings them back.", without.join(", "));
-    }
     check::apart(&out, &data).unwrap_or_else(|e| fail(&e));
     // Kept to the end: no second cooker writes there meanwhile.
     let _taken = check::take(&out).unwrap_or_else(|e| fail(&e));
@@ -563,7 +598,8 @@ fn taken(ours: &Path, folder: &Path, data: &Path, own: &[&str], given: &[PathBuf
         }
     }
     // In the game's own folder.
-    let there: Vec<String> = mods::in_the_games_folder(data, own);
+    // (An add-on that is left out is no mod.)
+    let there: Vec<String> = mods::in_the_games_folder(data, &[own, &LOAD_ORDER].concat());
     let ask = !installed && named.is_none() && sources.is_empty() && !there.is_empty();
     let there = match named {
         Some(list) => {

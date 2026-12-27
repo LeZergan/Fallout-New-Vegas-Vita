@@ -19,8 +19,22 @@ pub fn data_dir(p: &Path) -> Option<PathBuf> {
 
 /// The same of a game that is not whole (the rest was not downloaded, or not unpacked).
 pub fn some_of_it(p: &Path) -> Option<PathBuf> {
-    let some = |d: &Path| d.join("FalloutNV.esm").is_file() || ARCHIVES.iter().any(|a| d.join(a).is_file());
     near(p, some).or_else(|| around(p, some))
+}
+
+fn some(d: &Path) -> bool {
+    d.join("FalloutNV.esm").is_file() || ARCHIVES.iter().any(|a| d.join(a).is_file())
+}
+
+/// Whether `d` holds a part of the game itself. (A translation brings a FalloutNV.esm too, and no more.)
+fn part(d: &Path) -> bool {
+    ARCHIVES.iter().any(|a| d.join(a).is_file()) || d.join("FalloutNV.esm").is_file() && d.parent().is_some_and(|g| g.join("FalloutNV.exe").is_file())
+}
+
+/// The Data folder of such a part that `good` says yes to: `p`'s as in [`data_dir`], or one under `p` alone.
+pub fn part_of_it(p: &Path, about: bool, good: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let good = |d: &Path| part(d) && good(d);
+    near(p, good).or_else(|| if about { around(p, good) } else { None })
 }
 
 /// The game one of whose own folders was named (`Data/Music`).
@@ -55,10 +69,50 @@ fn under(p: &Path, deep: usize, good: &impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     found
 }
 
+/// What a player names, as a path: without the quotes and spaces around it, and a shortcut as what it leads to.
+pub fn named(p: &Path) -> PathBuf {
+    let plain = match p.to_str().map(|s| s.trim().trim_matches('"').trim()) {
+        Some(s) if !s.is_empty() && !p.exists() => PathBuf::from(s),
+        _ => p.to_path_buf(),
+    };
+    shortcut(&plain).unwrap_or(plain)
+}
+
+/// Where a shortcut to the game leads: a Windows one (.lnk) names a file of it, or the shop's program and the
+/// game's folder; Steam's (.url) names its number (22380, and 22490 in Russia).
+fn shortcut(p: &Path) -> Option<PathBuf> {
+    let is = |e: &str| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(e));
+    if !(is("lnk") || is("url")) || !p.metadata().is_ok_and(|m| m.is_file() && m.len() < 1 << 20) {
+        return None;
+    }
+    let bytes = std::fs::read(p).ok()?;
+    if is("url") {
+        let text = String::from_utf8_lossy(&bytes);
+        return ["rungameid/22380", "rungameid/22490"].iter().any(|g| text.contains(g)).then(game).flatten();
+    }
+    // The paths in it are texts of two bytes a letter, at an even or an odd place, and of one.
+    let wide = |from: usize| String::from_utf16_lossy(&bytes.get(from..).unwrap_or_default().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
+    [wide(0), wide(1), String::from_utf8_lossy(&bytes).into_owned()].iter().find_map(|text| {
+        text.split(['\0', '"']).filter_map(|t| {
+            let drive = t.find(":\\").filter(|&i| i > 0 && t.as_bytes()[i - 1].is_ascii_alphabetic())?;
+            Some(PathBuf::from(&t[drive - 1..]))
+        }).find(|f| f.is_absolute() && f.exists() && own(f))
+    })
+}
+
+/// Whether the folder `p`, or the one the file `p` lies in, is the game's or its Data folder.
+fn own(p: &Path) -> bool {
+    let Some(d) = (if p.is_file() { p.parent() } else { Some(p) }) else { return false };
+    [d.to_path_buf(), d.join("Data")].iter().any(|d| some(d))
+}
+
 /// The game, or a part of it, and not a mod: one that brings a FalloutNV.esm of its own has none of [`ARCHIVES`].
 pub fn is_game(p: &Path) -> bool {
+    let p = &named(p);
     if p.is_file() {
-        return p.file_name().is_some_and(|n| ["FalloutNV.exe", "FalloutNVLauncher.exe", "FalloutNV.esm"].iter().any(|g| n.eq_ignore_ascii_case(g))) && data_dir(p).is_some() || zip_of_it(p);
+        // Any program in its folder (its launcher, NVSE's, a 4 GB patch's), and its plugin.
+        let of_it = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) || p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("FalloutNV.esm"));
+        return of_it && own(p) && (data_dir(p).is_some() || some_of_it(p).is_some_and(|d| ARCHIVES.iter().any(|a| d.join(a).is_file()))) || zip_of_it(p) || !packed(p).is_empty();
     }
     // (Not what lies around it: a mod may be kept in the game's folder.)
     p.is_dir() && near(p, |d| ARCHIVES.iter().any(|a| d.join(a).is_file())).is_some()
@@ -80,14 +134,208 @@ pub fn zip_of_it(p: &Path) -> bool {
     ARCHIVES.iter().chain(&add_ons).any(|a| end.windows(a.len()).any(|w| w.eq_ignore_ascii_case(a.as_bytes())))
 }
 
-/// Whether the game in `data` has the files of an archive lying loose in `folder` (its archives were taken apart).
-pub fn taken_apart(data: &Path, folder: &str) -> bool {
-    data.parent().is_some_and(|g| g.join("FalloutNV.exe").is_file()) && std::fs::read_dir(data.join(folder)).is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| e.path().is_dir())))
+/// Smaller, a .7z or .rar is a mod's (a game's is of several GB), and is not opened to look.
+const PACKED_LEAST: u64 = if cfg!(test) { 1 } else { 700 << 20 };
+
+/// The files in the .7z or .rar file `p` if the game is in it, else none: their bytes and names.
+pub fn packed(p: &Path) -> Vec<(u64, String)> {
+    let kind = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("7z") || e.eq_ignore_ascii_case("rar"));
+    if !kind || !p.metadata().is_ok_and(|m| m.is_file() && m.len() >= PACKED_LEAST) {
+        return Vec::new();
+    }
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rar")) {
+        return rar(p).filter(|f| holds_it(f)).unwrap_or_default();
+    }
+    let Some(got) = tar(p).and_then(|mut t| t.arg("-tvf").arg("-").output().ok()) else { return Vec::new() };
+    let files: Vec<(u64, String)> = String::from_utf8_lossy(&got.stdout).lines().filter_map(listed).collect();
+    if holds_it(&files) { files } else { Vec::new() }
+}
+
+fn holds_it(files: &[(u64, String)]) -> bool {
+    files.iter().filter_map(|f| f.1.rsplit('/').next()).any(|n| ARCHIVES.iter().any(|a| n.eq_ignore_ascii_case(a)))
+}
+
+/// The files in a .rar, by the heads that lie before each (`tar` unpacks a whole solid one to list it: minutes).
+/// None for one of several volumes or with its names locked.
+fn rar(p: &Path) -> Option<Vec<(u64, String)>> {
+    use std::io::{Read, Seek, SeekFrom};
+    fn number(b: &[u8], i: &mut usize) -> Option<u64> {
+        let mut v = 0;
+        for k in 0..9 {
+            let c = *b.get(*i)?;
+            *i += 1;
+            v |= u64::from(c & 127) << (7 * k);
+            if c & 128 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    }
+    let mut f = std::fs::File::open(p).ok()?;
+    let mut head = Vec::new();
+    f.by_ref().take(8).read_to_end(&mut head).ok()?;
+    let five = head == *b"Rar!\x1a\x07\x01\0";
+    if !five && !head.starts_with(b"Rar!\x1a\x07\0") {
+        return None;
+    }
+    let (mut at, mut files) = (if five { 8u64 } else { 7 }, Vec::new());
+    for _ in 0..1_000_000 {
+        let mut b = Vec::new();
+        f.seek(SeekFrom::Start(at)).ok()?;
+        f.by_ref().take(70_000).read_to_end(&mut b).ok()?;
+        if b.len() < 7 {
+            break;
+        }
+        let mut file = |size: u64, name: &[u8]| files.push((size, String::from_utf8_lossy(name).replace('\\', "/")));
+        if five {
+            let mut i = 4;
+            let size = number(&b, &mut i)?;
+            let from = i as u64;
+            let (kind, flags) = (number(&b, &mut i)?, number(&b, &mut i)?);
+            if flags & 1 != 0 {
+                number(&b, &mut i)?;
+            }
+            let data = if flags & 2 != 0 { number(&b, &mut i)? } else { 0 };
+            match kind {
+                1 if number(&b, &mut i)? & 1 != 0 => return None,
+                2 => {
+                    let (own, bytes) = (number(&b, &mut i)?, number(&b, &mut i)?);
+                    number(&b, &mut i)?;
+                    i += if own & 2 != 0 { 4 } else { 0 } + if own & 4 != 0 { 4 } else { 0 };
+                    number(&b, &mut i)?;
+                    number(&b, &mut i)?;
+                    let len = usize::try_from(number(&b, &mut i)?).ok()?;
+                    if own & 1 == 0 {
+                        file(bytes, b.get(i..i.checked_add(len)?)?);
+                    }
+                }
+                4 => return None,
+                5 => break,
+                _ => {}
+            }
+            at = at.checked_add(from)?.checked_add(size)?.checked_add(data)?;
+        } else {
+            let two = |i: usize| Some(u64::from(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?)));
+            let four = |i: usize| Some(u64::from(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)));
+            let (kind, flags, size) = (b[2], two(3)?, two(5)?);
+            let mut data = if flags & 0x8000 != 0 { four(7)? } else { 0 };
+            match kind {
+                0x73 if flags & 0x81 != 0 => return None,
+                0x74 => {
+                    let large = flags & 0x100 != 0;
+                    data = four(7)? | if large { four(32)? << 32 } else { 0 };
+                    let bytes = four(11)? | if large { four(36)? << 32 } else { 0 };
+                    let from = if large { 40 } else { 32 };
+                    // (After a zero come the letters the first writing lacks.)
+                    let name = b.get(from..from + two(26)? as usize)?.split(|c| *c == 0).next()?;
+                    if flags & 0xe0 != 0xe0 {
+                        file(bytes, name);
+                    }
+                }
+                0x7b => break,
+                _ => {}
+            }
+            if size < 7 {
+                return None;
+            }
+            at = at.checked_add(size)?.checked_add(data)?;
+        }
+    }
+    Some(files)
+}
+
+/// Windows' own `tar`, which reads .7z and .rar too, given `p` as its input (it opens no path with letters the
+/// PC's code page lacks).
+pub fn tar(p: &Path) -> Option<std::process::Command> {
+    let windows = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("tar.exe")).filter(|p| p.is_file());
+    let mut c = std::process::Command::new(windows.unwrap_or_else(|| PathBuf::from("tar")));
+    c.stdin(std::fs::File::open(p).ok()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // No console window of its own (CREATE_NO_WINDOW).
+        c.creation_flags(0x0800_0000);
+    }
+    Some(c)
+}
+
+/// A line of `tar -tv`: rights, links, owner, group, bytes, month, day, time, name. None for a folder.
+fn listed(line: &str) -> Option<(u64, String)> {
+    let (mut rest, mut size) = (line, None);
+    for k in 0..8 {
+        let (word, more) = rest.trim_start().split_once(' ')?;
+        if k == 0 && !word.starts_with('-') {
+            return None;
+        }
+        if k == 4 {
+            size = word.parse().ok();
+        }
+        rest = more;
+    }
+    Some((size?, rest.trim().replace('\\', "/")))
+}
+
+/// What else `p` is, that is no game yet or none for this cooker, in words for the player.
+pub fn hint(p: &Path) -> Option<&'static str> {
+    let start = if p.is_file() { p.parent()?.to_path_buf() } else { p.to_path_buf() };
+    let mut files: Vec<String> = Vec::new();
+    for d in std::iter::once(start.clone()).chain(folders(&start).into_iter().take(200)) {
+        files.extend(std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()));
+    }
+    let any = |f: &dyn Fn(&str) -> bool| files.iter().any(|n| f(n));
+    let ours = |n: &str| named_so(Path::new(n)) || named_so(&start);
+    if any(&|n| ["default.xex", "ps3_game", "ps3_disc.sfb"].contains(&n)) {
+        return Some("This is the game for a console. The cooker needs the one for the PC.");
+    }
+    if any(&|n| ours(n) && (n.ends_with(".001") || n.ends_with(".r00") || n.ends_with(".z01") || n.contains(".part") && n.ends_with(".rar"))) {
+        return Some("The game is packed there in several volumes. Unpack them with 7-Zip or WinRAR (open the first one), then choose the folder that makes.");
+    }
+    // (`tar` does not read names in letters the PC's code page lacks; whatever else it could be, this one was not read.)
+    if any(&|n| ours(n) && (n.ends_with(".7z") || n.ends_with(".rar"))) {
+        return Some("There is a .7z or .rar file there that may hold the game, but Windows cannot read what is in it. Unpack it with 7-Zip or WinRAR, then choose the folder that makes.");
+    }
+    if any(&|n| ours(n) && (n.ends_with(".exe") && (n.starts_with("setup") || n.contains("install")) || [".iso", ".img", ".mdf", ".nrg"].iter().any(|e| n.ends_with(e)))) {
+        return Some("There is an installer or a disc of the game there. Install the game with it, then choose the folder it was installed into.");
+    }
+    None
+}
+
+/// Three files of each archive that no other has.
+const INSIDE: [(&str, [&str; 3]); 15] = [
+    ("Fallout - Meshes.bsa", ["meshes/armor/enclaveofficer/go.nif", "meshes/characters/_male/idleanims/floorbedleftenter.kf", "meshes/architecture/urban/signage/streetsigns/streetsigngtblanchardblvd.nif"]),
+    ("Fallout - Textures.bsa", ["textures/armor/ncr_civillian/ncr_civacces_n.dds", "textures/characters/bodymods/falloutnv.esm/000fe9a4modbodymale.dds", "textures/dlc03/architecture/military base/concretebasequad01.dds"]),
+    ("Fallout - Textures2.bsa", ["textures/interface/icons/pipboyimages_small/items_small/glow_items_laser_rifle_scope.dds", "textures/terminals/nv_playingcards/deckb/cardb_c04.dds", "textures/weapons/1handpistol/1stpersonlaserpistolunique_n.dds"]),
+    ("Fallout - Misc.bsa", ["menus/roulette_menu.xml", "menus/prefabs/button_companion_wheel.xml", "menus/generic/skill_perk.xml"]),
+    ("Fallout - Sound.bsa", ["sound/fx/phy/weapon/casing_pistol/wpn_casings_pistollarge_06.wav", "sound/fx/ui/items/ammo/bbs/up/ui_items_ammo_bbs_up_01.wav", "sound/fx/npc/mantis/foot_right/fst_mantis_11.wav"]),
+    ("Fallout - Voices1.bsa", ["sound/voice/falloutnv.esm/robotprotectron/genericrob_normaltocombat_000819f4_1.ogg", "sound/voice/falloutnv.esm/maleuniquedocmitchell/genericadu_alerttonormal_0017527e_1.lip", "sound/voice/falloutnv.esm/maleold01/vfreeformv_vfreeformvault2_000f28e9_1.lip"]),
+    ("DeadMoney - Main.bsa", ["textures/nvdlc01/clutter/signs/nvdlc01vdstarsign_n.dds", "sound/voice/deadmoney.esm/nvdlc01creatureuniquegod/nvdlc01dog_nvdlc01dogdialo_00012a93_3.ogg", "sound/voice/deadmoney.esm/nvdlc01femaleuniquechristine/nvdlc01chr_nvdlc01christin_00011c21_1.ogg"]),
+    ("HonestHearts - Main.bsa", ["sound/voice/honesthearts.esm/nvdlc02whitelegsfemale/nvdlc02whi_attack_000102f9_1.ogg", "sound/voice/honesthearts.esm/nvdlc02maleuniquejoshua/nvdlc02end_nvdlc02endingjo_0001010f_3.lip", "meshes/landscape/lod/nvdlc02zioncanyon/nvdlc02zioncanyon.level4.x-16.y-32.nif"]),
+    ("OldWorldBlues - Main.bsa", ["meshes/nvdlc03/clutter/posters/nvdlc03ralphieposter.nif", "sound/voice/oldworldblues.esm/nvdlc03muggyvoicesinkmale/nvdlc03end_nvdlc03endingsl_00016008_3.lip", "sound/voice/oldworldblues.esm/nvdlc03maleuniquemobius/nvdlc03dia_greeting_00013f1b_1.lip"]),
+    ("LonesomeRoad - Main.bsa", ["meshes/nvdlc04/dungeons/silo/nvdlc04_silokit-wallwindow06.nif", "sound/voice/lonesomeroad.esm/nvdlc04maleuniqueulysses/nvdlc04dia_nvdlc04dialogue_0000d9dd_1.lip", "meshes/nvdlc04/architecture/freeway/nvdlc04overpasssectionb02_lod.nif"]),
+    ("GunRunnersArsenal - Main.bsa", ["textures/nvdlc05/weapons/2handrifle/nvdlc05uniquebrushgunsaddle_n.dds", "meshes/nvdlc05/weapons/1handpistol/plasmadefender13.nif", "textures/nvdlc05/weapons/1handpistol/nvdlc051stpersonweap10mmsmgnew.dds"]),
+    ("CaravanPack - Main.bsa", ["textures/nvdlcpre3/armor/preordleather/preordleatherarmor_fn.dds", "textures/nvdlcpre3/interface/icons/pipboyimages/apparel/apparel_lightweight_leather_armor.dds", "meshes/nvdlcpre3/armor/preordleather/preordleatherarmor.nif"]),
+    ("ClassicPack - Main.bsa", ["textures/nvdlcpre1/armor/preordvault/vault13f.dds", "meshes/nvdlcpre1/clutter/canteen/v13canteen.nif", "textures/nvdlcpre1/weapons/1handpistol/1stperson10mmuniqpistol.dds"]),
+    ("MercenaryPack - Main.bsa", ["textures/nvdlcpre4/interface/icons/pipboyimages/weapons/weapons_grenade_rifle.dds", "textures/nvdlcpre4/weapons/2handrifle/grenaderiflemerc.dds", "meshes/nvdlcpre4/armor/preordmetal/preordltmetalarmor.nif"]),
+    ("TribalPack - Main.bsa", ["meshes/nvdlcpre2/armor/preordarmortribalraiding/outfit_go.nif", "textures/nvdlcpre2/armor/preordarmortribalraiding/outfitf.dds", "textures/nvdlcpre2/weapons/1handmelee/machete_n.dds"]),
+];
+
+/// Whether the files of `archive` lie loose in `data`: it was taken apart. (A mod that brings one of the three has not
+/// another.)
+pub fn taken_apart(data: &Path, archive: &str) -> bool {
+    INSIDE.iter().any(|(a, files)| a.eq_ignore_ascii_case(archive) && files.iter().filter(|f| data.join(f).is_file()).count() > 1)
+}
+
+/// Lays three files of `archive` loose in `data`.
+#[cfg(test)]
+pub fn take_apart(data: &Path, archive: &str) {
+    for f in INSIDE.iter().filter(|(a, _)| *a == archive).flat_map(|(_, f)| f) {
+        std::fs::create_dir_all(data.join(f).parent().unwrap()).unwrap();
+        std::fs::write(data.join(f), "").unwrap();
+    }
 }
 
 fn whole(data: &Path) -> bool {
-    let has = |a: &str, loose: &str| data.join(a).is_file() || taken_apart(data, loose);
-    data.join("FalloutNV.esm").is_file() && has(ARCHIVES[0], "meshes") && has(ARCHIVES[1], "textures")
+    data.join("FalloutNV.esm").is_file() && ARCHIVES[..2].iter().all(|a| data.join(a).is_file() || taken_apart(data, a))
 }
 
 fn folders(p: &Path) -> Vec<PathBuf> {
@@ -383,17 +631,80 @@ mod tests {
         assert!(is_game(&odd.join("FalloutNV.exe")) && is_game(&top.join("Загрузки")));
         assert!(!is_game(&odd.join("mods/A mod")) && !is_game(&odd.join("mods/A mod/a.esp")));
         assert_eq!(lying_about(&[top.join("nothing"), top.join("Загрузки")]), Some(odd.join("Data")));
+        // What is dropped on the cooker besides folders: programs beside the game's, shortcuts, a path in quotes.
+        std::fs::write(odd.join("nvse_loader.exe"), "MZ").unwrap();
+        assert!(is_game(&odd.join("nvse_loader.exe")));
+        assert!(is_game(Path::new(&format!("\"{}\"", odd.display()))));
+        let exe = odd.join("nvse_loader.exe").canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        let wide: Vec<u8> = format!("L\0{exe}\0").encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for (n, head) in [("even.lnk", vec![0u8; 4]), ("odd.lnk", vec![0u8; 5])] {
+            let l = top.join(n);
+            std::fs::write(&l, [head, wide.clone()].concat()).unwrap();
+            assert_eq!(named(&l), PathBuf::from(&exe));
+            assert!(is_game(&l));
+        }
+        let other = top.join("other.lnk");
+        std::fs::write(&other, r"C:\Windows\explorer.exe").unwrap();
+        assert!(!is_game(&other) && named(&other) == other);
+        // What is no game to cook from says so.
+        assert!(hint(&top.join("Epic")).is_none());
+        put("Fallout New Vegas GOG", &["setup_fallout_new_vegas_1.4.exe", "setup_fallout_new_vegas_1.4-1.bin"]);
+        assert!(hint(&top.join("Fallout New Vegas GOG")).unwrap().contains("installer"));
+        put("FNV rar", &["game.part1.rar", "game.part2.rar"]);
+        assert!(hint(&top.join("FNV rar")).unwrap().contains("volumes"));
+        put("Скачано", &["Fallout_New_Vegas.7z"]);
+        assert!(hint(&top.join("Скачано")).unwrap().contains("7-Zip"));
+        put("Xbox", &["default.xex"]);
+        assert!(hint(&top.join("Xbox")).unwrap().contains("console"));
         // Taken apart, and a part of one.
         put("Apart", &["FalloutNV.exe"]);
         put("Apart/Data", &["FalloutNV.esm"]);
         assert!(data_dir(&top.join("Apart")).is_none() && some_of_it(&top.join("Apart")).is_some());
-        put("Apart/Data/meshes/actors", &[]);
-        put("Apart/Data/textures/actors", &[]);
+        // (Loose files of a mod are not the game's.)
+        put("Apart/Data/meshes/actors", &["a.nif"]);
+        put("Apart/Data/textures/armor/ncr_civillian", &["ncr_civacces_n.dds"]);
+        take_apart(&top.join("Apart/Data"), ARCHIVES[0]);
+        assert!(data_dir(&top.join("Apart")).is_none());
+        take_apart(&top.join("Apart/Data"), ARCHIVES[1]);
         assert!(data_dir(&top.join("Apart")).is_some());
         put("Part/x/Data", &["Fallout - Sound.bsa"]);
         assert!(data_dir(&top.join("Part")).is_none() && is_game(&top.join("Part")));
         assert_eq!(some_of_it(&top.join("Part")), Some(top.join("Part/x/Data")));
         std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn a_line_of_tars_list() {
+        let l = "-rw-r--r--  0 0      0   245650747 Jan  1  2024 My games/Fallout NV/Data/Fallout - Meshes.bsa";
+        assert_eq!(listed(l), Some((245_650_747, "My games/Fallout NV/Data/Fallout - Meshes.bsa".to_string())));
+        assert_eq!(listed("drwxr-xr-x  0 0      0           0 Jan  1  2024 Data/"), None);
+        assert_eq!(listed("tar: broken"), None);
+    }
+
+    /// Files as WinRAR 7 and WinRAR 4 write them: a folder and a file in it, stored.
+    #[test]
+    fn the_files_in_a_rar() {
+        let f = std::env::temp_dir().join(format!("nvv-rar-{}.rar", std::process::id()));
+        let mut five = b"Rar!\x1a\x07\x01\0\x33\x92\xb5\xe5\x0a\x01\x05\x06\0\x05\x01\x01\x80\x80\0\x4a\x66\x77\x50\x37\x02\x03\x0b\x84\0\x04\x84\0\x20\x95\x5d\xf8\x77\x80\0\0\x1b".to_vec();
+        five.extend("Игра/Data/FalloutNV.esm".as_bytes());
+        five.extend(b"\x0a\x03\x02\x40\xa9\xc2\x73\x92\x95\xdd\x01aaa\x0a\x39\xa4\xf4\x9f\x1e\x02\x03\x0b\0\x01\0\x10\x80\0\0\x08");
+        five.extend("Игра".as_bytes());
+        five.extend(b"\x0a\x03\x02\x63\xf7\xc2\x73\x92\x95\xdd\x01\x1d\x77\x56\x51\x03\x05\x04\0");
+        std::fs::write(&f, &five).unwrap();
+        assert_eq!(rar(&f), Some(vec![(4, "Игра/Data/FalloutNV.esm".to_string())]));
+        // (Broken off in a head.)
+        std::fs::write(&f, &five[..50]).unwrap();
+        assert_eq!(rar(&f), None);
+        let block = |kind: u8, flags: u16, body: &[u8]| [&[0, 0, kind], &flags.to_le_bytes()[..], &(7 + body.len() as u16).to_le_bytes()[..], body].concat();
+        let name = b"FNV\\Data\\Fallout - Meshes.bsa";
+        let file = [&3u32.to_le_bytes()[..], &5u32.to_le_bytes(), &[2, 0, 0, 0, 0, 0, 0, 0, 0, 29, 0x30], &(name.len() as u16).to_le_bytes(), &[0; 4], name].concat();
+        let four = [b"Rar!\x1a\x07\0".to_vec(), block(0x73, 0, &[0; 6]), block(0x74, 0x8000, &file), b"abc".to_vec(), block(0x7b, 0, &[])].concat();
+        std::fs::write(&f, &four).unwrap();
+        assert_eq!(packed(&f), [(5, "FNV/Data/Fallout - Meshes.bsa".to_string())]);
+        let volume = [b"Rar!\x1a\x07\0".to_vec(), block(0x73, 1, &[0; 6]), four[20..].to_vec()].concat();
+        std::fs::write(&f, volume).unwrap();
+        assert_eq!(rar(&f), None);
+        std::fs::remove_file(&f).unwrap();
     }
 
     /// An Epic Games manifest's install folder, its backslashes escaped as JSON writes them.

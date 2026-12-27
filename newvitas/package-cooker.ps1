@@ -82,8 +82,8 @@ if (Test-Path "LICENSE") { Copy-Item "LICENSE" $Out } else { Copy-Item "..\nvfor
 @"
 New Vitas cooker $version
 
-Makes the data New Vitas needs on the PS Vita from YOUR OWN copy of Fallout: New Vegas (Steam, GOG or
-Epic Games). Nothing of the game comes with it. What you make is for your own use: do not share it.
+Makes the data New Vitas needs on the PS Vita from YOUR OWN copy of Fallout: New Vegas for the
+PC, from any shop. Nothing of the game comes with it. What you make is for your own use: do not share it.
 Needs Windows 10 or later (64-bit) and nothing else installed.
 
 QUICK START
@@ -94,6 +94,15 @@ QUICK START
 3. On the Vita open VitaShell, press SELECT and connect USB; then press "Copy to the Vita".
 4. Install newvitas.vpk with VitaShell and play.
 Windows may warn of an unknown program, because it is not signed: "More info", then "Run anyway".
+
+YOUR COPY OF THE GAME
+Any for the PC will do: any language, with or without add-ons, on any drive and in any folder.
+- Choose its folder, one above it, or drop a file of it or a shortcut to it on the window.
+- Still in the files it was downloaded in (several .zip, a .7z or .rar)? The window offers to unpack it. The
+  programs in them are left there: to play that copy on the PC too, unpack it yourself.
+- An add-on, sounds or voices missing or damaged? The window names them, and the rest is cooked. Only
+  FalloutNV.esm, "Fallout - Meshes.bsa" and "Fallout - Textures.bsa" cannot be done without.
+- An installer or a disc image has to be installed first. The console versions do not work.
 
 GAMEOS OR CLEAN
    GameOS  sharper people, clothes and walls (about 450 MB more), used by the game by itself.
@@ -117,7 +126,9 @@ IF SOMETHING GOES WRONG
 - "Show the log" in the window, or cooked\cook-log.txt. It names folders of your PC: look it over before you
   post it.
 - Parts missing: unpack the .zip again; an antivirus program may have taken a file away.
-- The game is not whole: let Steam, GOG or Epic check its files.
+- The game is damaged: let Steam, GOG or Epic check its files, or download it again.
+- Something was left out because it did not cook: the game plays without it. Press "Update the game's
+  data" to try again after what was missing is there.
 
 COPYING BY HAND (FTP)
    cooked  (without its _work folder)              ->  ux0:data/newvitas/cooked

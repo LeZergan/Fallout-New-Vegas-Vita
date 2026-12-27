@@ -171,7 +171,7 @@ impl Kitchen {
             let cook = Cook { k: self, out, plugins, under: None, log: log(out), log_dir: out };
             cook.run(&steps, state, Some(&done_dir)).map_err(|e| format!("{e}\nRun the cooker again to go on from there (what is done is kept)."))?;
             // The logic copies are work files: dropped once every step is done.
-            if steps.iter().all(|s| s.name == "pictures" || s.name == "finer" || done_dir.join(&s.name).exists()) {
+            if steps.iter().all(|s| s.name == "pictures" || s.name == "finer" || done_dir.join(&s.name).exists() || self.tried(out, &s.name)) {
                 let _ = std::fs::remove_dir_all(out.join(layer::WORK).join("logic"));
             }
             if deferred {
@@ -198,8 +198,14 @@ impl Kitchen {
             return Ok(None);
         }
         let done = out.join(layer::WORK).join("done");
-        let lacks = |s: &Step| !s.optional && s.name != "pictures" && s.name != "finer" && !is_done(s, &done);
+        let lacks = |s: &Step| !s.optional && s.name != "pictures" && (s.name != "finer" || self.finer && self.tried(out, "finer")) && !is_done(s, &done);
         Ok(Some(parse_steps(&self.steps)?.into_iter().filter(lacks).map(|s| s.name).collect()))
+    }
+
+    /// Whether this making of the step `name` failed in the finished cook `out`, which was made without it.
+    fn tried(&self, out: &Path, name: &str) -> bool {
+        let rev = std::fs::read_to_string(out.join(layer::WORK).join(LEFT_OUT).join(name)).ok().and_then(|t| t.trim().parse::<u32>().ok());
+        rev.is_some() && parse_steps(&self.steps).is_ok_and(|l| l.iter().any(|s| s.name == name && rev == Some(s.rev)))
     }
 
     /// About how many seconds adding `lacks` ([`Kitchen::standing`]) to a finished cook takes: those steps, and the
@@ -223,7 +229,7 @@ impl Kitchen {
         let there = !layer::finer_files(out).is_empty();
         // (A copy of a cook says nothing of its steps: it has all of them when their index, written last, is there.)
         let whole = || out.join(layer::WORK).join("done").join("finer").is_file() || !self.marked(out) && out.join("textures/fine.idx").is_file();
-        if self.finer { there && whole() } else { !there }
+        if self.finer { there && whole() || self.tried(out, "finer") } else { !there }
     }
 
     /// The player's choice, GameOS or clean, put to work on a finished cook: the larger textures alone are made or
@@ -243,7 +249,16 @@ impl Kitchen {
         let done = out.join(layer::WORK).join("done");
         std::fs::create_dir_all(&done).map_err(said(&done))?;
         let _ = std::fs::remove_file(done.join("finer"));
-        Cook { k: self, out, plugins, under: None, log: log(out), log_dir: out }.run(&steps, state, Some(&done))
+        let cook = Cook { k: self, out, plugins, under: None, log: log(out), log_dir: out };
+        match cook.run(&steps, state, Some(&done)) {
+            // The game is whole without them.
+            Err(e) if no_room(out, free_bytes(out)).is_none() => {
+                let s = steps.iter().find(|s| s.name == "finer" && self.tool_there(s)).ok_or(e.clone())?;
+                cook.leave_out(s, &e, true);
+                Ok(())
+            }
+            r => r.map(|_| ()),
+        }
     }
 
     /// For the window, before anything is cooked: whether the game is cooked in `out` already, about how long
@@ -280,7 +295,12 @@ impl Kitchen {
         let page = self.page_with(own, set);
         let stamp = format!("format {FORMAT}\nover {base_id}\ntext {}\n{}", page.number(), set.stamp(&self.data));
         let kept = private.join("stamp.txt");
-        if to.join(files::LAYER_FILE).is_file() && std::fs::read_to_string(&kept).is_ok_and(|s| s == stamp) {
+        // What was left out of it, with the making of the step that failed: another making may do better.
+        let lacked = private.join("left-out.txt");
+        let steps = parse_steps(&self.steps)?;
+        let same = |l: &str| l.split_once(' ').is_some_and(|(n, r)| steps.iter().any(|s| s.name == n && r == s.rev.to_string()));
+        let tried = std::fs::read_to_string(&lacked).unwrap_or_default().lines().all(same);
+        if tried && to.join(files::LAYER_FILE).is_file() && std::fs::read_to_string(&kept).is_ok_and(|s| s == stamp) {
             println!("\nThe mods are cooked already: {}", to.display());
             layer::finer_kept(&to, &private.join("finer"), self.finer).map_err(said(&to))?;
             return Ok(to);
@@ -324,10 +344,9 @@ impl Kitchen {
         }
         let plugins: Vec<&str> = own.iter().copied().chain(set.order.iter().map(String::as_str)).collect();
         let theirs = set.files(&self.data);
-        let steps = parse_steps(&self.steps)?;
         let state = steps.iter().map(|s| if needed(&s.name, !changed.is_empty() || page != self.page, &theirs) { State::Waiting } else { State::Done }).collect();
         let cook = Cook { k: self, out: &work, plugins: &plugins, under: Some(base), log: log(&private), log_dir: &private };
-        cook.run(&steps, state, None)?;
+        let left = cook.run(&steps, state, None)?;
 
         if layer::standing(base) != stood {
             return Err(format!("the game's own cook in {} was changed while the mods were cooked; close whatever else writes there, then cook the game again", base.display()));
@@ -349,6 +368,7 @@ impl Kitchen {
             std::fs::remove_dir_all(&aside).map_err(said(&aside))?;
         }
         layer::finer_kept(&to, &aside, self.finer).map_err(said(&to))?;
+        std::fs::write(&lacked, left.iter().map(|(n, r)| format!("{n} {r}\n")).collect::<String>()).map_err(said(&lacked))?;
         std::fs::write(&kept, stamp).map_err(said(&kept))?;
         if std::env::var_os("NVV_KEEP_WORK").is_none() {
             let _ = std::fs::remove_dir_all(&work);
@@ -398,7 +418,7 @@ fn first(steps: &[Step], times: &report::Times) -> Vec<usize> {
 /// Removes what a cook wrote into `out`, and nothing else there.
 fn clear(out: &Path) {
     let made = [
-        "_work/done", "_work/lists", "_work/logic", "_work/lying-of.txt", "_work/data-was.idx", "_work/data-was.txt", "actors", "collision", "combat", "data", "dialogue", "distant", "exterior", "interiors", "lips", "map", "music", "nav", "packs", "radio", "sky", "sound",
+        "_work/done", "_work/left-out", "_work/lists", "_work/logic", "_work/lying-of.txt", "_work/data-was.idx", "_work/data-was.txt", "actors", "collision", "combat", "data", "dialogue", "distant", "exterior", "interiors", "lips", "map", "music", "nav", "packs", "radio", "sky", "sound",
         "textures", "ui", "voice", "water", "weapon", "world",
     ];
     for d in made {
@@ -413,7 +433,9 @@ pub fn leave_out_finer(out: &Path) -> Result<bool, String> {
     for f in &there {
         std::fs::remove_file(f).map_err(said(f))?;
     }
-    let _ = std::fs::remove_file(out.join(layer::WORK).join("done").join("finer"));
+    for d in ["done", LEFT_OUT] {
+        let _ = std::fs::remove_file(out.join(layer::WORK).join(d).join("finer"));
+    }
     Ok(!there.is_empty())
 }
 
@@ -427,9 +449,70 @@ fn log(dir: &Path) -> Mutex<Option<std::fs::File>> {
     Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("cook-log.txt")).ok())
 }
 
+/// Below the work folder: a file for each step the cook was finished without, with its making.
+const LEFT_OUT: &str = "left-out";
+const CRASHED: &str = "the program was ended by Windows";
+
+/// Whether a step may have failed for a reason that passes: a file held by another program for a moment (an
+/// antivirus), too little memory beside the other steps, a program ended by Windows.
+fn passing(why: &str) -> bool {
+    ["(os error 5)", "(os error 8)", "(os error 32)", "(os error 33)", "(os error 1450)", "(os error 1455)", "memory allocation of", CRASHED].iter().any(|w| why.contains(w))
+}
+
+/// What the game is played without when the step `name` fails, in the player's words; None for the steps without
+/// which it is no game (its database, places, people, weapons, conversations, paths).
+fn can_lack(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "music" => "the music",
+        "radio" => "the radio",
+        "voices" => "the voices",
+        "lips" => "the lips' movements",
+        "ambient" | "soun" | "moresounds" => "some sounds",
+        "levels" => "the sounds' own loudness",
+        "footsteps" => "footsteps",
+        "scopes" => "the scopes' pictures",
+        "blastfx" | "impactfx" | "placedfx" => "some particles (sparks, smoke, fire)",
+        "marks" => "marks of shots",
+        "gore" | "bodies" => "torn limbs and how the dead fall",
+        "idles" => "people's idle gestures",
+        "creatureattacks" => "some creatures' attacks",
+        "moreweapons" => "the companions' own weapons",
+        "spawns" => "some people the game brings in later",
+        "imposters" => "some buildings seen from far off",
+        "pools" => "some pools of water",
+        "lamps" => "lamps' light",
+        "air" | "imads" | "weatherfx" => "some of the weather and screen effects",
+        "loading" => "the loading pictures",
+        "cjkfont" => "Chinese letters",
+        "lockmat" => "the lock's metal",
+        "newer" | "finer" => "the sharper textures",
+        _ => return None,
+    })
+}
+
+impl Kitchen {
+    /// Whether the step's program is still there (an antivirus may take one away while it cooks).
+    fn tool_there(&self, s: &Step) -> bool {
+        s.tool.starts_with('@') || self.here.join(format!("{}{}", s.tool, std::env::consts::EXE_SUFFIX)).is_file()
+    }
+}
+
 impl Cook<'_> {
-    /// Runs the steps waiting, side by side as far as they do not need each other.
-    fn run(&self, steps: &[Step], mut state: Vec<State>, done_dir: Option<&Path>) -> Result<(), String> {
+    /// Says and notes that the step `s` failed and the game goes without it; with `mark` in the cook's own folder.
+    fn leave_out(&self, s: &Step, e: &str, mark: bool) {
+        let what = can_lack(&s.name).unwrap_or(&s.name);
+        println!("  {} failed, and is left out: {what}. What it said is in {}", s.name, self.log_dir.join("cook-log.txt").display());
+        self.note(&format!("== {} is left out: {e}", s.name));
+        report::tell("left", &[what]);
+        if mark {
+            let d = self.out.join(layer::WORK).join(LEFT_OUT);
+            let _ = std::fs::create_dir_all(&d).and_then(|()| std::fs::write(d.join(&s.name), s.rev.to_string()));
+        }
+    }
+
+    /// Runs the steps waiting, side by side as far as they do not need each other. The steps left out, each with its
+    /// making, or 0 where it may go well the next time.
+    fn run(&self, steps: &[Step], mut state: Vec<State>, done_dir: Option<&Path>) -> Result<Vec<(String, u32)>, String> {
         let whole = state.iter().filter(|s| **s == State::Waiting).count();
         // The log is what a player sends when something went wrong.
         self.note(&format!("== New Vitas cooker {}: {whole} steps, {} side by side, {} free; {}", env!("CARGO_PKG_VERSION"), self.k.jobs, free_bytes(self.out).map_or("?".to_string(), gib), self.plugins.join(" ")));
@@ -442,13 +525,15 @@ impl Cook<'_> {
         report::tell("cook", &[if self.under.is_some() { "mods" } else { "game" }]);
         let (start, mut running) = (Instant::now(), Vec::<usize>::new());
         let mut failed: Option<(usize, String)> = None;
-        let mut without = Vec::new();
+        let (mut without, mut left) = (Vec::new(), Vec::new());
+        let mut again: Vec<usize> = Vec::new();
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
             loop {
                 // A step that failed lets those running end, and starts no other.
-                while failed.is_none() && running.len() < self.k.jobs {
-                    let ready = |k: &usize| state[*k] == State::Waiting && steps[*k].after.iter().all(|&a| state[a] == State::Done);
+                // (One that is tried again has the PC to itself.)
+                while failed.is_none() && running.len() < self.k.jobs && !running.iter().any(|r| again.contains(r)) {
+                    let ready = |k: &usize| state[*k] == State::Waiting && steps[*k].after.iter().all(|&a| state[a] == State::Done) && (running.is_empty() || !again.contains(k));
                     let Some(k) = order.iter().copied().find(ready) else { break };
                     let s = &steps[k];
                     if let Some(why) = no_room(self.out, free_bytes(self.out)) {
@@ -509,9 +594,21 @@ impl Cook<'_> {
                         times.keep();
                         if let Some(d) = done_dir {
                             let _ = std::fs::write(d.join(&s.name), crate::mark(s, secs));
+                            let _ = std::fs::remove_file(self.out.join(layer::WORK).join(LEFT_OUT).join(&s.name));
                         }
                         println!("  [{done:2}/{whole}] {} done in {}", s.name, duration(secs));
                         self.note(&format!("{} done in {secs:.0} s", s.name));
+                    }
+                    Err(e) if failed.is_none() && !again.contains(&k) && passing(&e) => {
+                        println!("  {} failed for now; it is tried once more by itself.", s.name);
+                        self.note(&format!("== {} is tried again: {e}", s.name));
+                        again.push(k);
+                        state[k] = State::Waiting;
+                    }
+                    // The game does without it: better a cook that lacks it than none. (Not where every step would fail, nor a step asked for by itself.)
+                    Err(e) if whole > 1 && can_lack(&s.name).is_some() && no_room(self.out, free_bytes(self.out)).is_none() && self.k.tool_there(s) => {
+                        self.leave_out(s, &e, done_dir.is_some());
+                        left.push((s.name.clone(), if passing(&e) { 0 } else { s.rev }));
                     }
                     Err(e) if s.optional => {
                         self.note(&format!("{}: {e}", s.name));
@@ -541,7 +638,7 @@ impl Cook<'_> {
         if steps.iter().zip(&state).all(|(s, _)| s.name != "texpak") || done_dir.is_some_and(|d| !d.join("texpak").exists()) {
             self.join(steps)?;
         }
-        Ok(())
+        Ok(left)
     }
 
     fn join(&self, steps: &[Step]) -> Result<(), String> {
@@ -643,6 +740,9 @@ impl Cook<'_> {
             return Ok(());
         }
         self.note(&format!("{tool} ended with {ended}"));
+        if ended.code().is_none_or(|c| c < 0) {
+            last.push_back(format!("{CRASHED} ({ended})"));
+        }
         Err(last.into_iter().map(|l| format!("  {}", l.chars().take(300).collect::<String>())).collect::<Vec<_>>().join("\n"))
     }
 
@@ -679,6 +779,17 @@ mod tests {
         for (a, b) in reads {
             assert!(waits(&steps, at(a), at(b)), "{a} reads what {b} writes");
         }
+    }
+
+    /// What may be left out: every one a step of the list, none that another step cannot do without.
+    #[test]
+    fn a_step_that_fails_is_left_out_or_stops_the_cook() {
+        let steps = parse_steps(crate::STEPS).unwrap();
+        for n in ["logic", "gamesnap", "survey", "objects", "destruct", "world", "actors", "weapons", "arms", "navcook", "navpieces", "dialogue", "loot", "texpak"] {
+            assert!(can_lack(n).is_none() && steps.iter().any(|s| s.name == n), "{n}");
+        }
+        assert!(steps.iter().filter(|s| can_lack(&s.name).is_some()).count() > 25);
+        assert!(passing("x: (os error 32)") && passing("memory allocation of 5 bytes failed") && !passing("panicked: (os error 2)"));
     }
 
     #[test]
