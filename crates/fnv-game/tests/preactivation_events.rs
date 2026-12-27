@@ -49,7 +49,7 @@ fn fixture(scripted: bool) -> Fixture {
         .concat(),
     ));
     bytes.extend(top(b"SCPT", &[
-        source_script(0x850,"OwnedActivationBlock","Begin OnActivate\nSetModLocalData \"owned.order\" 3\nSetModLocalData \"owned.block\" ((GetModLocalData \"owned.block\") + 1)\nEnd\n"),
+        source_script(0x850,"OwnedActivationBlock","Begin OnActivate\nSetModLocalData \"owned.order\" 3\nSetModLocalData \"owned.block\" ((GetModLocalData \"owned.block\") + 1)\nEnd\nBegin OnActivate\nSetModLocalData \"owned.second\" ((GetModLocalData \"owned.second\") + 1)\nEnd\n"),
         source_script(0x851,"OwnedVoid","Begin Function {}\nCall OwnedZero\nEnd\n"),
         source_script(0x852,"OwnedZero","Begin Function {}\nSetFunctionValue 0\nEnd\n"),
         source_script(0x853,"OwnedRemoveLater","Begin Function {ref actor, int allowed}\nRemoveEventHandler \"ShowOff:OnPreActivate\" OwnedLater\nEnd\n"),
@@ -326,6 +326,21 @@ fn script_activate_does_not_emit_regular_preactivation() {
     query(&mut g,"SetEventHandlerAlt \"ShowOff:OnPreActivate\" (Begin Function {ref actor, int allowed}\nSetModLocalData \"owned.pre_calls\" 1\nSetFunctionValue 0\nEnd)\nlet ownRef := GetModLocalData \"owned.trader\"\nownRef.Activate player 1");
     assert_eq!(num(&mut g, "owned.pre_calls"), 0.0);
     assert_eq!(num(&mut g, "owned.block"), 1.0);
+    no_errors(&g);
+}
+
+/// The first OnActivate block uses the activation up (EXE 0x005ca3f0): a second one in the same
+/// script does not run, on no activation.
+#[test]
+fn an_activation_runs_one_block_of_a_script() {
+    let f = fixture(true);
+    let mut g = game(&f);
+    let trader = target(&mut g, "owned.trader");
+    for times in 1..=2 {
+        g.activate(FormId::PLAYER_REF, trader, ActMode::Hand).unwrap();
+        assert_eq!(num(&mut g, "owned.block"), f64::from(times));
+        assert_eq!(num(&mut g, "owned.second"), 0.0);
+    }
     no_errors(&g);
 }
 

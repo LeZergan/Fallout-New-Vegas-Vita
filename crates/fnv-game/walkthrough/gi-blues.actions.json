@@ -86,6 +86,7 @@
     {"op": "note", "text": "Stand-in for the runner's run to the King (his package's end script SayTos VMS19PacerAttackingNews); the SayToDone chain and the King's StartConversation then run by themselves."},
     {"op": "package", "actor": "VFSKingTellsAboutPacerREF", "package": "VFSRunInAndTalkAboutPacerPackage", "event": "done"},
     {"op": "advance_seconds", "seconds": 20},
+    {"op": "wait_quest", "quest": "VMS19", "field": "done.50", "value": true, "max_frames": 1800, "label": "the King has sent the player after Pacer"},
     {"op": "get_quest", "quest": "VMS19", "fields": ["stage", "done.50", "objective.90.completed", "objective.95.displayed", "var.NCRFight"], "label": "milestone: VMS19 50"},
     {"op": "note", "text": "Stand-in for the gunfight at the train station: the player kills the six NCR troopers and Major Kieran (their OnDeath blocks count NumNCRKilled to 7)."},
     {"op": "move_player", "to": "VFSElizabethKieranREF"},

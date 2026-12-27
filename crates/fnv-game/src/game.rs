@@ -6171,6 +6171,16 @@ impl<'a> Game<'a> {
             if returned {
                 break;
             }
+            // The first OnActivate block uses the activation up: the block's own function
+            // answers with the reference's "activated" flag and clears it, so a second one
+            // in the same script never runs [observed: fnv_decomp_reference
+            // src/fallout_shared/tesscriptfunctions.cpp 0x005ca3f0, named by the block
+            // table at 0x0118e358]. FalloutNV.esm has two scripts with two such blocks,
+            // SCPT 0x001572E0 (the broken ED-E, whose repair box came twice) and
+            // 0x00143E27 (the Legate).
+            if event == event::ON_ACTIVATE {
+                break;
+            }
         }
         ran
     }

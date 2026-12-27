@@ -32,7 +32,7 @@ fn auto_source_recompile_keeps_a_grouped_second_argument_for_real_game_dispatch(
     let expected_owner = fnv_script::unit::UnitOwner::Script { form: OWNED_SCRIPT };
     let authored = &read_units[0];
     assert_eq!(authored.owner, expected_owner);
-    assert_eq!(authored.plugin, "OwnedInline.esm", "exact authored plugin identity");
+    assert_eq!(&*authored.plugin, "OwnedInline.esm", "exact authored plugin identity");
     assert!(authored.has_scda, "the real reader must retain the opaque compiled bytes");
     assert_eq!(authored.bytes, bytes, "the real reader retained the exact authored SCDA");
     assert_eq!(authored.source.as_deref(), Some(source), "SCTX belongs to this same unit");
@@ -45,7 +45,7 @@ fn auto_source_recompile_keeps_a_grouped_second_argument_for_real_game_dispatch(
     let unit_id = *data.scripts.get(&FormId(OWNED_SCRIPT)).expect("the exact enabled SCPT has a real dispatch entry");
     let compiled = &data.units[unit_id];
     assert_eq!(compiled.unit.owner, expected_owner, "the dispatch entry owns the authored SCPT");
-    assert_eq!(compiled.unit.plugin, "OwnedInline.esm");
+    assert_eq!(&*compiled.unit.plugin, "OwnedInline.esm");
     assert_eq!(compiled.key(), unit_key, "compiled identity matches the real reader key");
     assert_eq!(data.source_units.len(), 1, "exact selected source-unit census: {:?}", data.source_units);
     let selected: Vec<_> = data.source_units.iter().filter(|u| u.key == unit_key).collect();
