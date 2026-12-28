@@ -998,6 +998,16 @@ pub(crate) fn index_bytes(indices: &[u16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(indices.as_ptr().cast(), std::mem::size_of_val(indices)) }
 }
 
+/// `viewproj` (its near plane at 10) with everything some 0.35% of its distance nearer in depth and at the same
+/// place on the screen: for what lies loose on the cooked floors and shelves. Those are up to a quarter
+/// of a unit off by the cook's rounding, and up to a pixel at the far levels: papers and books sank into them and
+/// came up again as the view moved (the user's play, 2026-12-28).
+pub(crate) fn nearer(viewproj: &Mat4) -> Mat4 {
+    let mut vp = *viewproj;
+    vp.w_axis.z -= 0.07;
+    vp
+}
+
 /// `viewproj` for points given about `origin` (`viewproj` × a move by `origin`), worked
 /// in f64. The world is drawn about the camera: at absolute coordinates (Goodsprings
 /// lies near x = -67000, where an f32 step is 0.008 units) each vertex's product with
@@ -1309,6 +1319,27 @@ mod depth_precision_tests {
                     assert!(moved(one) < 0.05 && moved(two) < 0.05, "{gap} at {away}, {across}: {} pixels", moved(two));
                 }
             }
+        }
+    }
+
+    /// A paper on a floor the cook rounded up over it is seen, as far as loose things are drawn,
+    /// and what stands a hand's breadth behind something is not.
+    #[test]
+    fn what_lies_loose_on_a_floor_covers_it() {
+        let proj = Mat4::perspective_rh_gl(65f32.to_radians(), 960.0 / 544.0, 10.0, 302_000.0);
+        let eye = Vec3::new(0.0, 0.0, 110.0);
+        for away in [80.0f32, 200.0, 800.0, 2_000.0, crate::actors::LOOSE_DISTANCE] {
+            let to = Vec3::new(away, away * 0.1, 0.0) - eye;
+            let vp = super::about_origin(&(proj * Mat4::look_to_rh(eye, to.normalize(), Vec3::Z)), eye);
+            let near = super::nearer(&vp);
+            let floor = depth(vp, Mat4::IDENTITY, to).unwrap();
+            // The paper a quarter of a unit under the floor, where the same line of sight meets it.
+            let paper = to * (110.25 / 110.0);
+            assert!(depth(vp, Mat4::IDENTITY, paper).unwrap() > floor, "without it the floor wins at {away}");
+            assert!(depth(near, Mat4::IDENTITY, paper).unwrap() < floor, "at {away}");
+            assert!(depth(near, Mat4::IDENTITY, to * (1.0 + 16.0 / away.min(2_000.0))).unwrap() > floor, "through it at {away}");
+            let (a, b) = (vp * to.extend(1.0), near * to.extend(1.0));
+            assert_eq!((a.x, a.y, a.w), (b.x, b.y, b.w));
         }
     }
 

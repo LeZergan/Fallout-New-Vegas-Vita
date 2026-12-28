@@ -1,11 +1,11 @@
 # The port cook steps, in order. One step a line: `<name> <tool> <arguments>`.
 #
-# The tool is an executable next to nvv-cooker (`nvv-cook` runs `nvv-cook.exe`), or `@logic`,
+# The tool is one of those in the cooker (`inside.rs`), run as a process of its own, or `@logic`,
 # done by the cooker itself. Words in braces are filled in:
 #   {data}     the game's Data folder (read only, never written)
-#   {esm}      NVForever's ESM schema folder (schemas/fnv next to the cooker)
+#   {esm}      NVForever's ESM schema folder (schemas/fnv, kept in the program)
 #   {nif}      NVForever's NIF schema folder (schemas/nif)
-#   {out}      the cooked folder being made (copied to ux0:data/fnv/cooked)
+#   {out}      the cooked folder being made (copied to ux0:data/fnv)
 #   {logic}    the logic plugins' folder (`@logic` writes it under {out}/_work)
 #   {plugins}  the load order found in {data}, masters first
 # A step marked `?` before its name may fail without stopping the cook (it is reported).
@@ -42,7 +42,8 @@ destruct[objects]      nvv-actors    {data} {esm} {nif} {out} --destruct {plugin
 # its collision, the distant land, sky, water, map markers, interface text and fonts, the
 # Pip-Boy's map, the player's sounds; the worldspaces the doors lead to (Freeside, The
 # Strip...) and the add-ons' own; the interiors the doors of all of those reach.
-world[destruct]        nvv-cook      {data} {nif} {out} --all --collision --lod --sky --water --places --ui --map --sounds --worlds --dlc --interiors 5000 {plugins}
+# 2: the grass without the roots of other plants over its tops.
+world:2[destruct]      nvv-cook      {data} {nif} {out} --all --collision --lod --sky --water --places --ui --map --sounds --worlds --dlc --interiors 5000 {plugins}
 # The other ground carried over the landscape's hard edges; older cooks show them as a line.
 seams[world]           nvv-cook      {data} {nif} {out} --seams {plugins}
 # What stands in for places seen from far off is made with the worlds; older cooks had it in the cells.

@@ -14,19 +14,31 @@ use fnv_game::game::menus;
 use fnv_sim::FormId;
 use nvv_render::ui::{Align, Ui, AMBER};
 
-/// The name's keys, a row each; the last row is Delete and Done.
-const KEYS: [&str; 5] = ["ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz", "0123456789-' "];
+/// The name's keys, laid out as on any keyboard, a row each; under them Shift, Space, Delete and Done ([`UNDER`]).
+/// (Under GameOS there is no keyboard of the Vita's: these are the only ones.)
+const KEYS: [&str; 4] = ["1234567890-", "QWERTYUIOP", "ASDFGHJKL'", "ZXCVBNM"];
 /// The same for a copy in a Cyrillic code page: its own letters but Ё, which the game's font lacks (the Vita's
 /// keyboard has the rest).
-const CYRILLIC: [&str; 5] = ["АБВГДЕЖЗИЙКЛМНОП", "РСТУФХЦЧШЩЪЫЬЭЮЯ", "абвгдежзийклмноп", "рстуфхцчшщъыьэюя", "0123456789-' "];
+const CYRILLIC: [&str; 4] = ["1234567890-", "ЙЦУКЕНГШЩЗХЪ", "ФЫВАПРОЛДЖЭ'", "ЯЧСМИТЬБЮ"];
 
 /// The keys of this copy's language.
-pub fn keys() -> &'static [&'static str; 5] {
+fn keys() -> &'static [&'static str; 4] {
     if nvv_cooked::text::cyrillic() { &CYRILLIC } else { &KEYS }
 }
 
+/// The row under the keys: how wide each is, and what a touch on it does.
+const UNDER: [(f32, usize); 4] = [(130.0, SHIFT), (250.0, SPACE), (170.0, DELETE), (170.0, DONE)];
+
+/// The key `col` of `row`, large or small.
+fn key(row: usize, col: usize, large: bool) -> Option<char> {
+    let c = keys().get(row)?.chars().nth(col)?;
+    if large { Some(c) } else { c.to_lowercase().next() }
+}
+
 pub enum Sheet {
-    Name { text: String, row: usize, col: usize, limit: usize },
+    /// `fresh`: the name offered, which the first letter typed replaces. `shift`: large letters or small, where the
+    /// player chose; else a word begins with a large one.
+    Name { text: String, row: usize, col: usize, limit: usize, fresh: bool, shift: Option<bool> },
     Special { sheet: SpecialSheet, names: Vec<String> },
     /// The skills with their names and values now (a tagged one shows its bonus).
     Tags { sheet: TagSheet, rows: Vec<(u16, String)>, values: Vec<i32> },
@@ -79,6 +91,9 @@ impl Words {
 pub const DONE: usize = usize::MAX;
 /// The name's Delete key's touch target.
 pub const DELETE: usize = usize::MAX - 1;
+/// The name's other wide keys.
+pub const SHIFT: usize = usize::MAX - 3;
+pub const SPACE: usize = usize::MAX - 4;
 /// The Reset button's touch target (every sheet but the name's).
 pub const RESET: usize = usize::MAX - 2;
 
@@ -115,20 +130,50 @@ impl Chargen {
         }
     }
 
-    /// A key of the name's keyboard typed (or Delete).
-    pub fn type_key(&mut self, row: usize, col: usize) {
-        let Sheet::Name { text, limit, .. } = &mut self.sheet else { return };
-        if row >= keys().len() {
-            if col == 0 {
-                text.pop();
+    /// Whether the name's keys are large letters now.
+    fn large(&self) -> bool {
+        let Sheet::Name { text, fresh, shift, .. } = &self.sheet else { return false };
+        shift.unwrap_or(*fresh || text.is_empty() || text.ends_with([' ', '-']))
+    }
+
+    /// A key of the name's keyboard typed: a letter's place (`row * 100 + col`), [`SHIFT`], [`SPACE`] or [`DELETE`].
+    pub fn type_key(&mut self, what: usize) {
+        let large = self.large();
+        let Sheet::Name { text, limit, fresh, shift, .. } = &mut self.sheet else { return };
+        let c = match what {
+            SHIFT => {
+                *shift = Some(!large);
+                return;
             }
-            return;
-        }
-        if let Some(c) = keys()[row].chars().nth(col) {
-            if text.chars().count() < *limit {
-                text.push(c);
+            DELETE => {
+                // The name offered goes as one.
+                if std::mem::take(fresh) { text.clear() } else { drop(text.pop()) }
+                *shift = None;
+                return;
             }
+            SPACE => Some(' '),
+            _ => key(what / 100, what % 100, large),
+        };
+        let Some(c) = c else { return };
+        if std::mem::take(fresh) {
+            text.clear();
         }
+        if text.chars().count() < *limit && !(c == ' ' && text.is_empty()) {
+            text.push(c);
+            *shift = None;
+        }
+    }
+
+    /// The name the Vita's own keyboard gave: the cursor on Done, so that CROSS takes it.
+    pub fn typed(&mut self, name: String) {
+        if let Sheet::Name { text, row, col, fresh, .. } = &mut self.sheet {
+            (*text, *row, *col, *fresh) = (name, keys().len(), UNDER.len() - 1, false);
+        }
+    }
+
+    /// Whether nothing was typed yet.
+    pub fn untouched(&self) -> bool {
+        matches!(self.sheet, Sheet::Name { fresh: true, .. })
     }
 
     /// The pad: UP/DOWN (and LEFT/RIGHT on the keyboard and the S.P.E.C.I.A.L.) move or
@@ -139,13 +184,19 @@ impl Chargen {
         let n = self.rows().max(1);
         match &mut self.sheet {
             Sheet::Name { row, col, .. } => {
+                let wide = |row: usize| keys().get(row).map_or(UNDER.len(), |k| k.chars().count());
+                let was = wide(*row);
                 if up {
                     *row = (*row + keys().len()) % (keys().len() + 1);
                 }
                 if down {
                     *row = (*row + 1) % (keys().len() + 1);
                 }
-                let width = if *row >= keys().len() { 2 } else { keys()[*row].chars().count() };
+                let width = wide(*row);
+                if width != was {
+                    // The key above or below, where that row has more or fewer.
+                    *col = (*col * 2 + 1) * width / (2 * was);
+                }
                 if left {
                     *col = (*col + width - 1) % width;
                 }
@@ -155,13 +206,14 @@ impl Chargen {
                 *col = (*col).min(width - 1);
                 let (r, c) = (*row, *col);
                 if square {
-                    self.type_key(keys().len(), 0);
+                    self.type_key(DELETE);
                 }
                 if cross {
-                    if r >= keys().len() && c == 1 {
+                    let what = if r >= keys().len() { UNDER[c].1 } else { r * 100 + c };
+                    if what == DONE {
                         return Some(DONE);
                     }
-                    self.type_key(r, c);
+                    self.type_key(what);
                 }
                 None
             }
@@ -299,7 +351,7 @@ impl GameLayer {
         let GameLayer::Running(g, ..) = self else { return None };
         let code = g.menu?;
         let sheet = match code {
-            menus::NAME => Sheet::Name { text: chargen::name_offered(g), row: 0, col: 0, limit: chargen::name_limit(g) },
+            menus::NAME => Sheet::Name { text: chargen::name_offered(g), row: 1, col: 0, limit: chargen::name_limit(g), fresh: true, shift: None },
             // The attributes page is the tag-skill menu's other face (AddSPECIALPoints, which
             // Intense Training's stages call; SetSPECIALPoints): told by what the script
             // asked for [NVForever `functions::ui::add_special_points`, spec-notes/levelup.md §8].
@@ -435,7 +487,7 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
     ui.rect(80.0, 24.0, 800.0, 496.0, [0.02, 0.03, 0.02, 0.92]);
     ui.rect(80.0, 24.0, 800.0, 2.0, AMBER);
     ui.rect(80.0, 518.0, 800.0, 2.0, AMBER);
-    let complete = c.complete();
+    let (complete, large) = (c.complete(), c.large());
     let sel = c.sel;
     let words = &c.words;
     use crate::gamewords::counted;
@@ -445,27 +497,33 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
             ui.rect(260.0, 92.0, 440.0, 44.0, [0.0, 0.0, 0.0, 0.6]);
             ui.rect(260.0, 134.0, 440.0, 2.0, AMBER);
             ui.text(1, 480.0, 98.0, 1.1, AMBER, Align::Center, &format!("{text}_"));
-            let hint = c.notice.clone().map_or(ui.phrase("(R) {The Vita's keyboard}"), |n| ui.phrase(&format!("{n}   (X) {{Done}}   (R) {{The Vita's keyboard}}")));
-            ui.text(3, 480.0, 140.0, 0.8, AMBER, Align::Center, &hint);
-            // Centred, thirteen keys of 54 to a row, more of them narrower.
+            // (The Vita's own keyboard is not there under GameOS.)
+            let more = if crate::gameos::on() { "L) {Shift}   []) {Delete}   START) {Done}" } else { "[]) {Delete}   START) {Done}   R) {The Vita's keyboard}" };
+            let (hint, done) = (ui.phrase(more), ui.phrase("X) {Done}"));
+            ui.text(3, 480.0, 142.0, 0.8, AMBER, Align::Center, &c.notice.clone().map_or(hint, |n| format!("{n}   {done}")));
+            // Centred, each row by itself; large enough for a finger.
             let wide = keys().iter().map(|k| k.chars().count()).max().unwrap_or(1) as f32;
-            let step = (770.0 / wide).min(54.0);
+            let (step, high) = ((776.0 / wide).min(70.0), 60.0);
             for (r, line) in keys().iter().enumerate() {
-                for (k, ch) in line.chars().enumerate() {
-                    let rect = [480.0 + (k as f32 - wide * 0.5) * step, 160.0 + r as f32 * 50.0, step - 6.0, 44.0];
+                let n = line.chars().count();
+                for k in 0..n {
+                    let rect = [480.0 + (k as f32 - n as f32 * 0.5) * step + 3.0, 172.0 + r as f32 * high, step - 6.0, high - 6.0];
                     let on = *row == r && *col == k;
                     ui.rect(rect[0], rect[1], rect[2], rect[3], if on { lit } else { [0.0, 0.0, 0.0, 0.4] });
-                    ui.text(3, rect[0] + (step - 6.0) * 0.5, rect[1] + 10.0, 1.0, AMBER, Align::Center, &if ch == ' ' { '_' } else { ch }.to_string());
+                    ui.text(3, rect[0] + rect[2] * 0.5, rect[1] + 14.0, 1.1, AMBER, Align::Center, &key(r, k, large).unwrap_or(' ').to_string());
                     c.hits.push((rect, r * 100 + k));
                 }
             }
-            let y = 160.0 + keys().len() as f32 * 50.0 + 6.0;
-            for (k, label) in [&words.delete, &words.done].into_iter().enumerate() {
-                let rect = [260.0 + k as f32 * 240.0, y, 200.0, 44.0];
-                let on = *row == keys().len() && *col == k;
+            let mut x = 480.0 - UNDER.iter().map(|u| u.0 + 6.0).sum::<f32>() * 0.5 + 3.0;
+            let (shift, space) = (ui.phrase("{Shift}"), ui.phrase("{Space}"));
+            for (k, (w, what)) in UNDER.into_iter().enumerate() {
+                let rect = [x, 172.0 + keys().len() as f32 * high, w, high - 6.0];
+                x += w + 6.0;
+                let label = [&shift, &space, &words.delete, &words.done][k];
+                let on = *row == keys().len() && *col == k || what == SHIFT && large;
                 ui.rect(rect[0], rect[1], rect[2], rect[3], if on { lit } else { [0.0, 0.0, 0.0, 0.4] });
-                ui.text(3, rect[0] + 100.0, rect[1] + 10.0, 1.0, if k == 1 && !complete { dim } else { AMBER }, Align::Center, label);
-                c.hits.push((rect, if k == 0 { DELETE } else { DONE }));
+                ui.text(3, rect[0] + w * 0.5, rect[1] + 14.0, 1.0, if what == DONE && !complete { dim } else { AMBER }, Align::Center, label);
+                c.hits.push((rect, what));
             }
         }
         Sheet::Special { sheet, names } => {
@@ -545,5 +603,71 @@ pub fn draw(ui: &mut Ui, c: &mut Chargen, stat: &Option<(Option<usize>, String)>
         ui.rect(rect[0], rect[1], rect[2], rect[3], if some { lit } else { [0.0, 0.0, 0.0, 0.4] });
         ui.text(3, 196.0, 476.0, 1.0, if some { AMBER } else { dim }, Align::Center, &format!("[]) {}", words.reset));
         c.hits.push((rect, RESET));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sheet() -> Chargen {
+        let w = String::new;
+        let words = Words { name: w(), points: w(), skills: w(), traits: w(), traits_left: w(), done: w(), reset: w(), delete: w() };
+        let sheet = Sheet::Name { text: "Courier".into(), row: 1, col: 0, limit: 8, fresh: true, shift: None };
+        Chargen { code: menus::NAME, sheet, sel: 0, hits: Vec::new(), notice: None, words }
+    }
+
+    fn text(c: &Chargen) -> &str {
+        let Sheet::Name { text, .. } = &c.sheet else { panic!() };
+        text
+    }
+
+    /// The key that writes `c`.
+    fn on(c: char) -> usize {
+        keys().iter().enumerate().find_map(|(r, l)| l.chars().position(|k| k == c).map(|k| r * 100 + k)).unwrap()
+    }
+
+    #[test]
+    fn a_name_is_typed_as_on_a_telephone() {
+        let mut c = sheet();
+        assert!(c.untouched());
+        // The first letter replaces the name offered; words begin large.
+        for k in [on('J'), on('O'), SPACE, on('D'), on('O'), on('E')] {
+            c.type_key(k);
+        }
+        assert_eq!(text(&c), "Jo Doe");
+        c.type_key(SHIFT);
+        for k in "XYZ".chars() {
+            c.type_key(on(k));
+        }
+        assert_eq!(text(&c), "Jo DoeXy", "Shift for one letter, and no more than there is room for");
+        c.type_key(DELETE);
+        assert_eq!(text(&c), "Jo DoeX");
+        // Delete takes the name offered as one, and no name begins with a space.
+        let mut c = sheet();
+        c.type_key(DELETE);
+        c.type_key(SPACE);
+        assert_eq!(text(&c), "");
+        assert!(!c.complete());
+    }
+
+    #[test]
+    fn the_pad_reaches_every_key() {
+        let mut c = sheet();
+        assert_eq!(c.pad(false, false, false, false, true, false), None);
+        assert_eq!(text(&c), "Q");
+        for _ in 0..3 {
+            c.pad(false, true, false, false, false, false);
+        }
+        let at = |c: &Chargen| { let Sheet::Name { row, col, .. } = c.sheet else { panic!() }; (row, col) };
+        assert_eq!(at(&c).0, keys().len());
+        c.pad(false, false, true, false, false, false);
+        assert_eq!(c.pad(false, false, false, false, true, false), Some(DONE));
+        // Up from Done lands on the right side of the letters.
+        c.pad(true, false, false, false, false, false);
+        assert_eq!(at(&c), (3, 6));
+        c.typed("Six".into());
+        assert_eq!(c.pad(false, false, false, false, true, false), Some(DONE));
+        assert_eq!(text(&c), "Six");
     }
 }

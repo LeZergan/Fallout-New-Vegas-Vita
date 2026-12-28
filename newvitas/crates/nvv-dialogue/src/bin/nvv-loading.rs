@@ -407,10 +407,10 @@ fn cook_map(cooked: &str, vfs: &fnv_vfs::Vfs) {
     println!("map pictures: {map_pictures} of {}", wanted.len());
 }
 
-fn main() {
+pub fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = nvv_cooked::tool_args();
     if args.len() < 3 {
         eprintln!("usage: nvv-loading <Data dir> <cooked dir> [--menu <schema dir> | --credits-only | --hud-only] <plugin>...");
         std::process::exit(2);

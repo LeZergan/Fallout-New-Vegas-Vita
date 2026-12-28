@@ -3,15 +3,15 @@
 //! Usage: nvv-cook <Data dir> <nif schema dir> <out dir> [--world HEX] [--center X,Y] [--radius N]
 //!                 [--skip-mips N] [--lod] [--sky] [--water] [--interiors N] <plugin>...
 //! Defaults: WastelandNV (000DA726), Goodsprings (-18,0), radius 2, skip 2 mips.
-//! Output: <out>/cells/*.nvc and <out>/tex/*.dds; copy the folder to ux0:data/fnv/cooked.
+//! Output: <out>/cells/*.nvc and <out>/tex/*.dds; copy the folder to ux0:data/fnv.
 
 use nvv_cook::{Cooker, Vfs};
 use std::time::Instant;
 
-fn main() {
+pub fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = nvv_cooked::tool_args();
     let mut opt = |name: &str| -> Option<String> {
         let i = args.iter().position(|a| a == name)?;
         let v = args.get(i + 1).cloned();

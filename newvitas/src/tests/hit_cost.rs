@@ -1,5 +1,5 @@
 //! What one hit on the player costs, part by part (a measurement on the cooked game, not a
-//! check): `NVV_COOKED=<cooked> cargo test -p newvitas hit_cost -- --ignored --nocapture`.
+//! check): `NVV_COOKED=<cooked> cargo test -p fallout-new-vegas hit_cost -- --ignored --nocapture`.
 
 use super::*;
 use std::time::Instant;

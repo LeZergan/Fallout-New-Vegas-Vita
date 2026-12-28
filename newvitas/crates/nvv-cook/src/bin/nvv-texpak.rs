@@ -17,8 +17,8 @@
 //!
 //! Usage: nvv-texpak [--keep-loose] [--people] [--world-only] [--lying] <cooked dir>
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub fn main() {
+    let args: Vec<String> = nvv_cooked::tool_args();
     let keep_loose = args.iter().any(|a| a == "--keep-loose");
     let Some(dir) = args.iter().find(|a| !a.starts_with('-')) else {
         eprintln!("usage: nvv-texpak [--keep-loose] [--people] [--world-only] [--lying] <cooked dir>");

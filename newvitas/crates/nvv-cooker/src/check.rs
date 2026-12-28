@@ -1,6 +1,6 @@
 // Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! What is looked at before anything is cooked, so that it is said at once and not after ten minutes: whether the
-//! cooker is whole, the game is, and the data's folder can be written and is no one else's.
+//! game is whole, and the data's folder can be written and is no one else's.
 
 use crate::Step;
 use std::path::{Path, PathBuf};
@@ -10,17 +10,12 @@ const NEEDED: [&str; 3] = ["FalloutNV.esm", "Fallout - Meshes.bsa", "Fallout - T
 /// Those the game always has besides: without one, some of its sounds, voices or pictures are missing.
 const USUAL: [&str; 4] = ["Fallout - Textures2.bsa", "Fallout - Misc.bsa", "Fallout - Sound.bsa", "Fallout - Voices1.bsa"];
 
-/// The tools the steps name that are not next to the cooker.
-pub fn tools(here: &Path, steps: &[Step]) -> Result<(), String> {
-    let mut missing: Vec<String> = steps.iter().filter(|s| !s.tool.starts_with('@')).map(|s| format!("{}{}", s.tool, std::env::consts::EXE_SUFFIX)).filter(|t| !here.join(t).is_file()).collect();
-    missing.sort();
-    missing.dedup();
-    if missing.is_empty() { Ok(()) } else { Err(unpack_again(here, &missing.join(", "))) }
-}
-
-/// The words for a cooker that is not whole.
-pub fn unpack_again(here: &Path, what: &str) -> String {
-    format!("Parts of the cooker are missing in {}: {what}.\nUnpack the whole download into a folder of its own and start it there, not from inside the .zip. If they were there before, an antivirus program may have taken them away.", here.display())
+/// The tools the steps name (`--steps`) that this program has not.
+pub fn tools(steps: &[Step]) -> Result<(), String> {
+    match steps.iter().find(|s| !s.tool.starts_with('@') && !crate::inside::has(&s.tool)) {
+        Some(s) => Err(format!("step {}: there is no tool {}", s.name, s.tool)),
+        None => Ok(()),
+    }
 }
 
 fn gone(data: &Path, names: &[&str]) -> Vec<String> {
@@ -188,10 +183,8 @@ mod tests {
     #[test]
     fn a_cooker_or_a_game_that_is_not_whole_is_named() {
         let d = folder("whole");
-        let steps = crate::parse_steps("a one\nb @logic\nc two\nd one").unwrap();
-        std::fs::write(d.join(format!("one{}", std::env::consts::EXE_SUFFIX)), "").unwrap();
-        let e = tools(&d, &steps).unwrap_err();
-        assert!(e.contains("two") && !e.contains("one.exe") && !e.contains("logic"), "{e}");
+        let e = tools(&crate::parse_steps("a nvv-cook\nb @logic\nc two").unwrap()).unwrap_err();
+        assert!(e.contains("two") && !e.contains("logic"), "{e}");
         assert!(game(&d, &[]).unwrap_err().contains("Meshes.bsa and"));
         let archive = d.join("archive");
         let mut bytes = Vec::new();

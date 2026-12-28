@@ -57,6 +57,46 @@ pub fn kept_ref(bytes: &[u8], rect: [f32; 4], alpha_ref: u8) -> u8 {
     (alpha_ref / 2..=alpha_ref).rev().find(|t| share(&small, *t) >= want).unwrap_or(alpha_ref / 2)
 }
 
+/// How much of a plant's picture at `rect` (as [`kept_ref`]) to leave off at its top (`side`:
+/// 0 the left, 1 the top, 2 the right, 3 the bottom of the sheet), a share of it: sheets hold
+/// plants over each other, and the pictures of the lower ones begin among the roots of the upper.
+/// They stood as dark specks in the air over the grass (the user's play, 2026-12-28). It then begins
+/// in the middle of what is clear between the two; 0 where nothing of another's shows.
+pub fn foreign_top(bytes: &[u8], rect: [f32; 4], side: usize, alpha_ref: u8) -> f32 {
+    let Some((a, w, h)) = Dds::parse(bytes).ok().and_then(|d| alpha_of(&d, 0)) else { return 0.0 };
+    let span = |a: f32, b: f32, n: usize| {
+        let at = |k: f32| (k.clamp(0.0, 1.0) * n as f32).round() as usize;
+        at(a)..at(b)
+    };
+    let (xs, ys) = (span(rect[0], rect[2], w), span(rect[1], rect[3], h));
+    // The lines across the plant from its top on: how many texels of each pass.
+    let passes = |x: usize, y: usize| a[y * w + x] >= alpha_ref;
+    let mut lines: Vec<usize> = match side % 2 {
+        1 => ys.map(|y| xs.clone().filter(|&x| passes(x, y)).count()).collect(),
+        _ => xs.map(|x| ys.clone().filter(|&y| passes(x, y)).count()).collect(),
+    };
+    if side >= 2 {
+        lines.reverse();
+    }
+    past_the_other(&lines)
+}
+
+/// [`foreign_top`] from how many texels show in each line across the plant, from its top on.
+fn past_the_other(lines: &[usize]) -> f32 {
+    /// How far down the roots of the one above may reach.
+    const REACH: f32 = 0.25;
+    let reach = (lines.len() as f32 * REACH) as usize;
+    let Some(&least) = lines[..reach].iter().min() else { return 0.0 };
+    // A plant that itself reaches the edge gets no thinner below it; blades crossing a gap may.
+    let first = lines[..reach].iter().position(|n| *n == least).unwrap_or(0);
+    let above = lines[..first].iter().copied().max().unwrap_or(0);
+    if above < 2 || above <= least * 2 {
+        return 0.0;
+    }
+    let clear = lines[first..].iter().take_while(|n| **n == least).count();
+    (first + clear / 2) as f32 / lines.len() as f32
+}
+
 /// A texture's alpha, by block of 4 x 4 texels: its lowest and highest.
 pub struct Coverage {
     size: [usize; 2],
@@ -153,6 +193,16 @@ fn touches(p: [[f32; 2]; 3], at: [f32; 2], side: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plant_begins_under_the_roots_of_the_one_above_it_on_the_sheet() {
+        // Roots, a gap of four, the plant: from the gap's middle on.
+        assert_eq!(past_the_other(&[14, 9, 0, 0, 0, 0, 3, 8, 20, 30, 30, 30, 20, 10, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]), 4.0 / 24.0);
+        // Nothing above it, and one that reaches the edge itself and only gets wider below.
+        assert_eq!(past_the_other(&[0, 0, 0, 2, 9, 20, 20, 20]), 0.0);
+        assert_eq!(past_the_other(&[3, 4, 9, 20, 30, 30, 20, 10]), 0.0);
+        assert_eq!(past_the_other(&[]), 0.0);
+    }
 
     /// 64 x 64 texels, the left half solid, the right clear.
     fn half() -> Coverage {

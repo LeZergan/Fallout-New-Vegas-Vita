@@ -93,7 +93,9 @@ pub const EXPECTED_GPU_MHZ: i32 = 222;
 pub const DATA_DIR: &str = "ux0:data/fnv";
 pub const LOG_FILE: &str = "ux0:data/fnv/log.txt";
 /// Where the user's own game files go on the memory card.
-pub const GAME_DATA_DIR: &str = "ux0:data/fnv/Data";
+pub const GAME_DATA_DIR: &str = "ux0:data/fnv/original";
+/// The list of the cook that was found whole (`cut_short`).
+const WHOLE_FILE: &str = "ux0:data/fnv/cache/whole.txt";
 /// The ESM store's saved index (rebuilt when a plugin's size or date changes).
 pub const ESM_INDEX_FILE: &str = "ux0:data/fnv/cache/esm-index.bin";
 /// Bytes of decompressed records the ESM store keeps between reads (LRU).
@@ -140,9 +142,8 @@ pub const ANTIALIAS_FILE: &str = "ux0:data/fnv/antialias.txt";
 /// vita/nvv-game/native/nvv_render.c nvv_render_set_resolution. On this renderer
 /// Goodsprings runs B/B2 held 30 fps at both 720 and 960 without MSAA.
 pub const RESOLUTION_FILE: &str = "ux0:data/fnv/resolution.txt";
-/// Cooked cells and textures from `nvv-cook` (copy the PC's `cooked` folder here): the plain
-/// game's. A mod is a layer over it, or a whole cook of its own (see [`cooked_dir`]).
-pub const BASE_COOKED_DIR: &str = "ux0:data/fnv/cooked";
+/// The cook of a cooker before 0.9.2, whose folder `fnv` had it one folder further in.
+const OLD_COOKED_DIR: &str = "ux0:data/fnv/cooked";
 /// The mods, as `nvv-cooker` makes them: a folder each, `mods/<name>`, and `mods/All together`.
 pub const MODS_DIR: &str = "ux0:data/fnv/mods";
 /// The saves played with each: `mod-saves/<name>/saves`, apart from the mods so that taking one off the card or
@@ -182,6 +183,45 @@ fn startable(cooked: &std::path::Path, base: &std::path::Path) -> Result<(), &'s
     }
 }
 
+/// Where the plain game's cooked files lie: in the folder `fnv` itself, which the cooker makes and the player copies
+/// as it is. The game's own files (saves, settings, mods) are beside them (`nvv_cooked::datapack::OWN`). A mod is a
+/// layer over it, or a whole cook of its own (see [`cooked_dir`]).
+pub fn base_cooked_dir() -> &'static str {
+    static DIR: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| base_in(DATA_DIR, OLD_COOKED_DIR))
+}
+
+fn base_in<'a>(dir: &'a str, old: &'a str) -> &'a str {
+    if !is_cook(dir.as_ref()) && is_cook(old.as_ref()) { old } else { dir }
+}
+
+/// Where the folder `fnv` ends up by mistake: dragged into the one that was there, or to the card's root.
+const ELSEWHERE: [&str; 4] = ["ux0:data/fnv/fnv", OLD_COOKED_DIR, "ux0:fnv", "ux0:data/cooked"];
+
+/// Puts the game's folder in its place if it was copied to another. Before anything is read.
+pub fn settle() {
+    match nvv_cooked::whole::gather(DATA_DIR.as_ref(), &ELSEWHERE.map(std::path::Path::new)) {
+        Ok(true) => crate::info!("The game's folder was moved to {DATA_DIR}"),
+        Ok(false) => {}
+        Err(e) => crate::error!("The game's folder could not be moved to {DATA_DIR}: {e}"),
+    }
+}
+
+/// Whether the copy of the plain game on the card was cut short. Looked for once a cook, not at every start.
+pub fn cut_short() -> bool {
+    let (dir, seen) = (std::path::Path::new(base_cooked_dir()), std::path::Path::new(WHOLE_FILE));
+    let Ok(list) = std::fs::read(dir.join(nvv_cooked::whole::FILE)) else { return false };
+    if std::fs::read(seen).is_ok_and(|s| s == list) {
+        return false;
+    }
+    if let Some(f) = nvv_cooked::whole::missing(dir) {
+        crate::error!("The game's folder is not complete: {f}");
+        return true;
+    }
+    let _ = std::fs::create_dir_all(seen.parent().unwrap_or(dir)).and_then(|()| std::fs::write(seen, list));
+    false
+}
+
 /// A profile's folder name: one folder, not a path.
 fn is_profile_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', ':'])
@@ -195,11 +235,11 @@ fn played() -> &'static Played {
         let text = std::fs::read_to_string(PROFILE_FILE).unwrap_or_default();
         let name = text.lines().next().unwrap_or_default().trim();
         // The plain game's single files lie in one pack.
-        nvv_cooked::datapack::mount(std::path::Path::new(BASE_COOKED_DIR));
+        nvv_cooked::datapack::mount(std::path::Path::new(base_cooked_dir()));
         if !is_profile_name(name) {
             return Played::default();
         }
-        let (cooked, base) = (std::path::Path::new(MODS_DIR).join(name), std::path::Path::new(BASE_COOKED_DIR));
+        let (cooked, base) = (std::path::Path::new(MODS_DIR).join(name), std::path::Path::new(base_cooked_dir()));
         if !cooked.is_dir() {
             // No longer on the card.
             return Played::default();
@@ -236,7 +276,7 @@ pub fn cooked_dir() -> &'static str {
     static DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     DIR.get_or_init(|| match active_profile() {
         Some(p) => format!("{MODS_DIR}/{p}"),
-        None => BASE_COOKED_DIR.to_string(),
+        None => base_cooked_dir().to_string(),
     })
 }
 
@@ -282,7 +322,7 @@ const NOT_COOKED: &str = "This folder is not a cooked mod, or its copy was cut s
 /// The mods on the card, by name, all of them together last. Looked for once a run.
 pub fn list_profiles() -> &'static [Profile] {
     static LIST: std::sync::OnceLock<Vec<Profile>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| profiles_in(std::path::Path::new(MODS_DIR), std::path::Path::new(BASE_COOKED_DIR)))
+    LIST.get_or_init(|| profiles_in(std::path::Path::new(MODS_DIR), std::path::Path::new(base_cooked_dir())))
 }
 
 fn profiles_in(dir: &std::path::Path, base: &std::path::Path) -> Vec<Profile> {
@@ -383,6 +423,20 @@ mod profile_tests {
     use super::*;
 
     #[test]
+    fn the_game_lies_in_the_folder_itself_or_one_further_in() {
+        let d = std::env::temp_dir().join(format!("nvv_base_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (new, old) = (d.to_str().unwrap(), format!("{}/cooked", d.display()));
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(base_in(new, &old), new, "neither: the words on the screen name the folder itself");
+        std::fs::write(d.join("cooked/game.snap"), "").unwrap();
+        assert_eq!(base_in(new, &old), old);
+        std::fs::write(d.join("game.snap"), "").unwrap();
+        assert_eq!(base_in(new, &old), new);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn each_mod_has_its_folder_and_says_whether_it_can_start() {
         let d = std::env::temp_dir().join(format!("nvv_mods_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -422,7 +476,7 @@ mod reader_tests {
     /// the PC's cook, never for a cooked file. A new one belongs here only if it is none.
     const RAW: &[(&str, usize)] = &[
         ("src/blackbox.rs", 2),
-        ("src/config.rs", 7),
+        ("src/config.rs", 9), // With `cut_short`: the plain cook's list and the copy of it, whatever mod is played.
         ("src/cpu.rs", 1),
         ("src/devroute.rs", 1), // A test's route, beside the save.
         ("src/devscript.rs", 2),
@@ -444,6 +498,7 @@ mod reader_tests {
         ("crates/nvv-cooked/src/texpak.rs", 14), // With `Writer::finish`: nvv-texpak alone.
         ("crates/nvv-cooked/src/voice_times.rs", 1),
         ("crates/nvv-cooked/src/wanted.rs", 1),
+        ("crates/nvv-cooked/src/whole.rs", 12), // The folder itself: in its place, and all of it there. Before any mod.
         ("crates/nvv-cooked/src/worldpak.rs", 6),
         ("crates/nvv-game/src/achievements.rs", 1),
         ("crates/nvv-game/src/save.rs", 1),

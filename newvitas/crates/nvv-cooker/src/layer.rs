@@ -8,14 +8,16 @@ use std::path::{Path, PathBuf};
 
 /// The cook's own work files: never copied to the Vita.
 pub const WORK: &str = "_work";
-const PRIVATE: [&str; 3] = ["cook-log.txt", "cook-manifest.txt", "cook-id.txt"];
+const PRIVATE: [&str; 4] = ["cook-log.txt", "cook-files.txt", "cook-manifest.txt", "cook-id.txt"];
 
-/// Every file in `dir`, by its path there with `/`, without the work folder.
+/// Every file in `dir`, by its path there with `/`, without the work folder and what is not the cook's
+/// (`datapack::OWN`: the mods, the saves).
 pub fn files(dir: &Path) -> Vec<String> {
     fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = format!("{rel}{}", e.file_name().to_string_lossy());
             match e.file_type() {
+                Ok(_) if rel.is_empty() && datapack::own(&name) => {}
                 Ok(t) if t.is_dir() && name != WORK => walk(&e.path(), &format!("{name}/"), out),
                 Ok(t) if t.is_file() => out.push(name),
                 _ => {}
@@ -246,7 +248,7 @@ pub fn finer_kept(to: &Path, aside: &Path, wanted: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn empty_folders(dir: &Path) {
+pub fn empty_folders(dir: &Path) {
     let inside: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     for d in inside {
         empty_folders(&d);

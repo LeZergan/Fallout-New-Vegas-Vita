@@ -1,31 +1,22 @@
 [package]
 name = "nvv-cooker-ui"
-description = "the PS Vita port's cooker in a window: what it will do, how fast it goes, how long it takes"
-version = "0.9.0"
+description = "Fallout: New Vegas Cooker: the data for the PS Vita made in one program with a window"
+version = "0.9.3"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
-
-# A workspace of its own: the game's Cargo.lock has nothing of a window's libraries.
-[workspace]
 
 [[bin]]
 name = "nvv-cooker-ui"
 path = "src/main.rs"
 
 [features]
-# The window takes its own picture, for checking its looks.
+# The window shown as it is while it cooks, stops or fails, for checking its looks (NVV_SHOW).
 shots = []
 
 [dependencies]
-# Drawn by Direct3D 12, which every Windows 10 has, without a graphics card too. (OpenGL: Intel's driver showed an empty
-# window on 2026-12-27, one core busy.)
-eframe = { version = "0.38.1", default-features = false, features = ["wgpu_no_default_features", "default_fonts"] }
-wgpu = { version = "30.0", default-features = false, features = ["std", "dx12", "wgsl"] }
+# All that cooks, its tools with it.
+nvv-cooker = { path = "../nvv-cooker" }
+# Windows' own windows and buttons: they open at once and need no graphics driver.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 rfd = { version = "0.15", default-features = false }
-
-[profile.release]
-opt-level = "s"
-lto = "thin"
-codegen-units = 1
-strip = true

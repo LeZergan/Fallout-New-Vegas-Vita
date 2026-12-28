@@ -1,5 +1,5 @@
 // Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
-//! nvv-cooker.exe as the window runs it, and what it tells (nvv-cooker's report.rs).
+//! The cooker as the window runs it (this program again, `--cook`), and what it tells (nvv-cooker's report.rs).
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -20,13 +20,11 @@ pub enum Stage {
 /// How the cook goes now.
 #[derive(Default)]
 pub struct Sample {
-    pub gone: f32,
     pub left: f32,
     /// The part done of the time it takes, 0 to 1.
     pub part: f32,
     pub done: usize,
     pub whole: usize,
-    pub memory: f64,
     /// The part of the PC's processors used.
     pub processor: f64,
     /// Bytes a second, read and written.
@@ -35,7 +33,10 @@ pub struct Sample {
 }
 
 pub struct Cooker {
+    /// Where the program lies: the mods folder is beside it, and `fnv` unless another place is chosen.
     here: PathBuf,
+    /// Where the choices are kept.
+    settings: PathBuf,
     /// Options for every run.
     given: Vec<String>,
     pub stage: Stage,
@@ -93,6 +94,8 @@ pub struct Cooker {
     run: Option<(Child, Receiver<String>, tie::Job)>,
 }
 
+/// The folder that is copied to the Vita as it is.
+const FNV: &str = "fnv";
 /// What the window remembers: the data's folder, and on a line of its own [`CLEAN`] when it is chosen.
 const KEPT: &str = "cooker-window.txt";
 /// The second of the two choices (`--for clean`), as it is kept.
@@ -105,16 +108,17 @@ fn kept(text: &str) -> (Option<PathBuf>, bool) {
 }
 
 impl Cooker {
-    pub fn new(here: PathBuf, given: Vec<String>) -> Cooker {
+    pub fn new(here: PathBuf, settings: PathBuf, given: Vec<String>) -> Cooker {
         let named = given.iter().position(|a| a == "--out").and_then(|i| given.get(i + 1)).map(PathBuf::from);
-        let (folder, clean) = kept(&std::fs::read_to_string(here.join(KEPT)).unwrap_or_default());
+        let (folder, clean) = kept(&std::fs::read_to_string(settings.join(KEPT)).unwrap_or_default());
         let mut given = given;
         if clean && !given.iter().any(|a| a == "--for") {
             given.extend(["--for".to_string(), CLEAN.to_string()]);
         }
-        let out = named.or(folder).unwrap_or_else(|| here.join("cooked"));
+        let out = named.or(folder).unwrap_or_else(|| here.join(FNV));
         Cooker {
             here,
+            settings,
             given,
             stage: Stage::Ready,
             game: String::new(),
@@ -183,8 +187,9 @@ impl Cooker {
     }
 
     fn start(&mut self, more: &[&str]) {
-        let mut c = Command::new(self.here.join("nvv-cooker.exe"));
-        c.args(&self.given).arg("--ui").args(more).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let own = std::env::current_exe().unwrap_or_else(|_| self.here.join("Fallout New Vegas Cooker.exe"));
+        let mut c = Command::new(own);
+        c.arg("--cook").args(&self.given).arg("--ui").args(more).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if !self.given.iter().any(|a| a == "--out") {
             c.arg("--out").arg(&self.out);
         }
@@ -214,7 +219,7 @@ impl Cooker {
                 }
                 self.run = Some((child, rx, job));
             }
-            Err(e) => self.stage = Stage::Failed(format!("nvv-cooker.exe did not start ({e}). It must be next to this program.")),
+            Err(e) => self.stage = Stage::Failed(format!("The cooker did not start ({e}). An antivirus program may be holding it back.")),
         }
     }
 
@@ -313,17 +318,9 @@ impl Cooker {
         }
     }
 
-    /// The folder to drag onto the card, where the cooker made one (its `card.rs`), else the data's own.
-    pub fn for_card(&self) -> PathBuf {
-        let made = self.out.parent().unwrap_or(&self.out).join("fnv");
-        if made.join("cooked").is_dir() { made } else { self.out.clone() }
-    }
-
-    /// The data's folder from now on: `dir`, or a "cooked" folder in it when it holds other things.
+    /// The data goes into the folder `fnv` in `dir` from now on, or into `dir` itself where that is one.
     pub fn save_to(&mut self, dir: &Path) {
-        let ours = dir.join("cook-manifest.txt").is_file() || dir.join("cook-id.txt").is_file();
-        let empty = std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
-        self.out = if (ours || empty) && dir.file_name().is_none_or(|n| n != "fnv") { dir.to_path_buf() } else { dir.join("cooked") };
+        self.out = place(dir);
         if let Some(i) = self.given.iter().position(|a| a == "--out") {
             self.given.drain(i..(i + 2).min(self.given.len()));
         }
@@ -332,7 +329,7 @@ impl Cooker {
     }
 
     fn keep(&self) {
-        let _ = std::fs::write(self.here.join(KEPT), format!("{}\n{}", self.out.display(), if self.gameos() { "" } else { CLEAN }));
+        let _ = std::fs::write(self.settings.join(KEPT), format!("{}\n{}", self.out.display(), if self.gameos() { "" } else { CLEAN }));
     }
 
     /// The player's choice: for GameOS, else clean.
@@ -373,16 +370,18 @@ impl Cooker {
     }
 
     /// Moves a mod one place up in order.txt, or down: a later one wins.
-    pub fn shift(&mut self, i: usize, down: bool) {
+    pub fn shift(&mut self, i: usize, down: bool) -> bool {
         let file = self.mods_dir().join("order.txt");
         let j = if down { i + 1 } else { i.wrapping_sub(1) };
-        let (Some(a), Some(b)) = (self.mods.get(i), self.mods.get(j)) else { return };
-        let Ok(text) = std::fs::read_to_string(&file) else { return };
+        let (Some(a), Some(b)) = (self.mods.get(i), self.mods.get(j)) else { return false };
+        let Ok(text) = std::fs::read_to_string(&file) else { return false };
         if let Some(t) = swapped(&text, &a.1, &b.1) {
             if std::fs::write(&file, t).is_ok() {
                 self.mods.swap(i, j);
+                return true;
             }
         }
+        false
     }
 
     /// Takes in what the cooker has told since.
@@ -477,13 +476,11 @@ impl Cooker {
                 let last = self.sample.take().unwrap_or_default();
                 let part = if gone + left > 0.0 { (gone / (gone + left)) as f32 } else { 0.0 };
                 let mut s = Sample {
-                    gone: gone as f32,
                     left: left as f32,
                     // Never backwards, however the guess changes.
                     part: part.max(last.part),
                     done: num(3) as usize,
                     whole: num(4) as usize,
-                    memory: num(8),
                     now: at(9).split(',').filter(|n| !n.is_empty()).map(str::to_string).collect(),
                     processor: last.processor,
                     speed: last.speed,
@@ -508,6 +505,18 @@ impl Cooker {
             }
             _ => {}
         }
+    }
+}
+
+/// `dir` when it is the folder `fnv` or holds a cook, else the folder `fnv` in it.
+fn place(dir: &Path) -> PathBuf {
+    let cook = dir.join("cook-manifest.txt").is_file() || dir.join("cook-id.txt").is_file();
+    let own = dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case(FNV));
+    // (One of an older cooker is named `cooked`: `fnv` beside it takes it over.)
+    match dir.parent().filter(|_| cook && dir.file_name().is_some_and(|n| n == "cooked")) {
+        Some(p) => p.join(FNV),
+        None if cook || own => dir.to_path_buf(),
+        None => dir.join(FNV),
     }
 }
 
@@ -574,10 +583,17 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Shows the folder `p` in the one it lies in, picked: ready to be copied or dragged.
+pub fn reveal(p: &Path) {
+    let mut c = Command::new("explorer.exe");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::raw_arg(&mut c, format!("/select,\"{}\"", p.display()));
+    let _ = c.spawn();
+}
+
 /// Opens a folder or a file as Windows would.
 pub fn show(p: &Path) {
     let _ = std::fs::metadata(p).map(|_| Command::new("explorer.exe").arg(p).spawn());
-    std::thread::sleep(Duration::from_millis(50));
 }
 
 /// The cooker and its tools end with the window (a Windows job object), and the room on a drive.
@@ -649,6 +665,15 @@ mod tests {
     }
 
     #[test]
+    fn the_data_goes_into_a_folder_of_its_name() {
+        let d = std::env::temp_dir().join(format!("nvv-ui-place-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("cooked")).unwrap();
+        std::fs::write(d.join("cooked/cook-id.txt"), "1").unwrap();
+        assert_eq!([place(&d), place(&d.join("fnv")), place(&d.join("cooked"))], [d.join("fnv"), d.join("fnv"), d.join("fnv")]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn the_window_remembers_the_folder_and_the_choice() {
         assert_eq!(kept("C:\\Data\\cooked"), (Some(PathBuf::from("C:\\Data\\cooked")), false));
         assert_eq!(kept("C:\\Data\r\nclean"), (Some(PathBuf::from("C:\\Data")), true));
@@ -673,7 +698,7 @@ mod tests {
     /// A copy still partly in its .zip files: the offer stays while the game known before is looked over again.
     #[test]
     fn the_rest_of_a_download_is_offered_until_a_game_is_named() {
-        let mut k = Cooker::new(PathBuf::from("."), Vec::new());
+        let mut k = Cooker::new(PathBuf::from("."), PathBuf::from("nowhere"), Vec::new());
         k.named = true;
         k.heard("@parts\tC:\\Загрузки\\Fallout New Vegas\t4\t7300000000");
         assert_eq!(k.parts, Some(("C:\\Загрузки\\Fallout New Vegas".to_string(), 7_300_000_000)));
@@ -696,7 +721,7 @@ mod tests {
 
     #[test]
     fn speed_and_part_come_from_what_is_told() {
-        let mut k = Cooker::new(PathBuf::from("."), Vec::new());
+        let mut k = Cooker::new(PathBuf::from("."), PathBuf::from("nowhere"), Vec::new());
         k.heard("@game\tD:\\Игра");
         k.heard("@at\t10\t90\t1\t40\t0\t0\t0\t1000\tworld,actors");
         k.heard("@at\t12\t188\t1\t40\t20000000\t20000000\t2\t1000\tworld");

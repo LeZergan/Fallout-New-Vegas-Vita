@@ -3,50 +3,14 @@
 //! (`fnv_snap`, every field) for the Vita, which has not the memory to build it (a 568 MiB
 //! peak on the PC). Then reads the file back into fresh structures, starts a new game on
 //! each and checks they agree (every placed actor's hostility and equipped weapon, the
-//! player's actor values), reporting the file's size, the load's time and its heap.
+//! player's actor values), reporting the file's size and the load's time.
 //!
 //! Usage: nvv-gamesnap <logic Data dir> <ESM schema dir> <out file> <plugin>...
 
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_sim::FormId;
 use serde_json::Value;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
-
-struct Counting;
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(l) };
-        if !p.is_null() {
-            let now = LIVE.fetch_add(l.size(), Ordering::Relaxed) + l.size();
-            PEAK.fetch_max(now, Ordering::Relaxed);
-        }
-        p
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { System.dealloc(p, l) };
-        LIVE.fetch_sub(l.size(), Ordering::Relaxed);
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        let q = unsafe { System.realloc(p, l, new) };
-        if !q.is_null() {
-            if new > l.size() {
-                let now = LIVE.fetch_add(new - l.size(), Ordering::Relaxed) + new - l.size();
-                PEAK.fetch_max(now, Ordering::Relaxed);
-            } else {
-                LIVE.fetch_sub(l.size() - new, Ordering::Relaxed);
-            }
-        }
-        q
-    }
-}
-
-#[global_allocator]
-static A: Counting = Counting;
 
 fn mib(b: usize) -> f64 {
     b as f64 / 1048576.0
@@ -91,10 +55,10 @@ fn slim(state: &mut State) {
     println!("slimmed for the Vita: {:.1} MiB of script source and {:.1} MiB of compiled bytes left out", mib(texts), mib(bytes));
 }
 
-fn main() {
+pub fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = nvv_cooked::tool_args();
     if args.len() < 4 {
         eprintln!("usage: nvv-gamesnap <logic Data dir> <ESM schema dir> <out file> <plugin>...");
         std::process::exit(2);
@@ -114,7 +78,7 @@ fn main() {
         let gd = fnv_game::GameData::build(&lo, &schema, table, &fjson, &refs);
         (forms, refs, gd)
     };
-    println!("built in {:.1} s, live {:.1} MiB, peak {:.1} MiB", t.elapsed().as_secs_f32(), mib(LIVE.load(Ordering::Relaxed)), mib(PEAK.load(Ordering::Relaxed)));
+    println!("built in {:.1} s", t.elapsed().as_secs_f32());
     slim(&mut state);
     let t = Instant::now();
     // (The same game always cooks to the same bytes.)
@@ -128,19 +92,11 @@ fn main() {
     drop(state);
 
     // Read back as the Vita will: the file, then the structures (the file freed after).
-    let base = LIVE.load(Ordering::Relaxed);
-    PEAK.store(base, Ordering::Relaxed);
     let t = Instant::now();
     // Streamed from the file a piece at a time (the Vita's way: the file is never whole in
     // memory).
     let loaded: State = nvv_gamedata::read_game(&out).expect("snapshot reads back");
-    let peak = PEAK.load(Ordering::Relaxed) - base;
-    println!(
-        "read back (streamed) in {:.2} s: live {:.1} MiB, peak {:.1} MiB while reading",
-        t.elapsed().as_secs_f32(),
-        mib(LIVE.load(Ordering::Relaxed) - base),
-        mib(peak)
-    );
+    println!("read back (streamed) in {:.2} s", t.elapsed().as_secs_f32());
     let after = probe(&loaded.0, &loaded.1, &loaded.2);
     let differ = before.iter().zip(&after).filter(|(a, b)| a != b).count();
     println!("new game on the built and on the read-back data: {} answers, {differ} differ{}", before.len(), if before.len() != after.len() { " (lengths differ)" } else { "" });

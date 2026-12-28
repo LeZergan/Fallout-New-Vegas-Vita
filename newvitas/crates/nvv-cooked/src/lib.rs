@@ -597,6 +597,16 @@ pub fn read_textures(dir: &std::path::Path, names: &[String]) -> Vec<Option<Vec<
 pub mod again;
 pub mod codec;
 pub mod dark;
+/// What a tool of the cooker is given: its own words, whether it is a program of its own or a part of the one that has
+/// them all (`<cooker> --tool <name> ...`).
+pub fn tool_args() -> Vec<String> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--tool") {
+        args.drain(..args.len().min(2));
+    }
+    args
+}
+
 pub mod datapack;
 pub mod files;
 pub mod fine;
@@ -631,6 +641,7 @@ pub mod voice_times;
 pub mod lips;
 pub mod face;
 pub mod water;
+pub mod whole;
 pub mod worlds;
 
 #[cfg(test)]

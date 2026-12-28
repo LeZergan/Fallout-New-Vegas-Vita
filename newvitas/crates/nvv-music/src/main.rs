@@ -112,10 +112,10 @@ fn sound_takes(lo: &LoadOrder, vfs: &mut nvv_cook::Vfs, listing: &[String], cook
     out
 }
 
-fn main() {
+pub fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = nvv_cooked::tool_args();
     let data = PathBuf::from(&args[0]);
     let schema = Schema::load_dir(Path::new(&args[1])).expect("ESM schema");
     let cooked = PathBuf::from(&args[2]);

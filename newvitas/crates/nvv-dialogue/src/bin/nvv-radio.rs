@@ -68,10 +68,10 @@ fn copy_file(vfs: &fnv_vfs::Vfs, out_dir: &std::path::Path, copied: &mut HashMap
         .clone()
 }
 
-fn main() {
+pub fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = nvv_cooked::tool_args();
     if args.len() < 4 {
         eprintln!("usage: nvv-radio <Data dir> <ESM schema dir> <cooked dir> <plugin>...");
         std::process::exit(2);

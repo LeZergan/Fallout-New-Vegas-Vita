@@ -58,7 +58,7 @@ impl Achievements {
                 crate::warn!("Achievement catalog {}: {error}", catalog_path.display());
                 Catalog::new()
             });
-        let path = Path::new(crate::config::DATA_DIR).join(achievements::CATALOG_FILE);
+        let path = Path::new(crate::config::DATA_DIR).join(achievements::EARNED_FILE);
         match Profile::load(&path) {
             Ok(profile) => {
                 for id in profile.unlocked() {

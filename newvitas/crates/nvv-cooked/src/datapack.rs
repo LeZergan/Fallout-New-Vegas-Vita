@@ -44,7 +44,16 @@ const LARGEST_INDEX: usize = 16 << 20;
 const OPEN: usize = 8;
 
 /// Files that stay outside: read or written by themselves, by the cooker too.
-pub const BESIDE: [&str; 9] = ["game.snap", "cook-id.txt", "cook-log.txt", "cook-manifest.txt", "layer.txt", "profile.txt", "plugins.txt", "codepage.txt", "_work"];
+pub const BESIDE: [&str; 10] = ["cook-files.txt", "game.snap", "cook-id.txt", "cook-log.txt", "cook-manifest.txt", "layer.txt", "profile.txt", "plugins.txt", "codepage.txt", "_work"];
+/// What else lies in the folder `fnv` on the card and is no part of the cook there: the mods, and what the game writes.
+pub const OWN: [&str; 16] = ["fnv", "mods", "mod-saves", "saves", "save.txt", "settings.txt", "earned.json", "small.pack", "playing-mod.txt", "import", "cache", "profiles", "shots", "original", "cooked", "log.txt"];
+
+/// (Its `achievements.json` is the cook's, what the player earned is `earned.json`.)
+/// Whether `top`, a name in the folder of a cook, is not the cook's.
+pub fn own(top: &str) -> bool {
+    OWN.iter().any(|o| o.eq_ignore_ascii_case(top))
+}
+
 /// The folders with packs of their own.
 const PACKS: [&str; 5] = ["world", "textures", "packs", "voice", "lips"];
 
@@ -55,6 +64,7 @@ pub fn takes(rel: &str) -> bool {
     let end = name.rsplit_once('.').map_or("", |(_, e)| e);
     let part = end == "idx" || end == "times" || (end.len() == 3 && end.bytes().all(|b| b.is_ascii_digit()));
     !(BESIDE.contains(&top)
+        || own(top)
         || top == DIR
         || PACKS.contains(&top) && part
         || ["actors/models/", "actors/anims/", "actors/parts/"].iter().any(|d| low.starts_with(d))
@@ -236,7 +246,9 @@ impl DataPack {
 
     /// Whether files outside the pack may lie at this path.
     pub fn beside(&self, rel: &str) -> bool {
-        rel.is_empty() || self.beside.contains(&rel.split('/').next().unwrap_or_default().to_lowercase())
+        let top = rel.split('/').next().unwrap_or_default();
+        // (What the game writes may have come since the folder was looked at.)
+        top.is_empty() || own(top) || self.beside.contains(&top.to_lowercase())
     }
 
     /// The part's file, open. Nobody waits for the card here but who opens one.
@@ -447,10 +459,10 @@ pub enum Found {
     Card,
 }
 
-/// The pack of the folder `path` is in, and its path there.
+/// The pack of the folder `path` is in, and its path there. A mod's folder lies in the plain game's: the innermost.
 pub fn within(path: &Path) -> Option<(Arc<DataPack>, String)> {
     let all = MOUNTED.read().unwrap_or_else(|p| p.into_inner());
-    all.iter().find_map(|p| Some((p.clone(), rel(&p.root, path)?)))
+    all.iter().filter_map(|p| Some((p, rel(&p.root, path)?))).min_by_key(|(_, r)| r.len()).map(|(p, r)| (p.clone(), r))
 }
 
 pub fn find(path: &Path) -> Found {
@@ -534,7 +546,7 @@ fn loose(dir: &Path) -> io::Result<Vec<String>> {
             let e = e?;
             let name = format!("{rel}{}", e.file_name().to_str().ok_or(io::ErrorKind::InvalidData)?);
             let kind = e.file_type()?;
-            if kind.is_dir() && !(rel.is_empty() && (BESIDE.contains(&name.as_str()) || name == DIR)) {
+            if kind.is_dir() && !(rel.is_empty() && (BESIDE.contains(&name.as_str()) || name == DIR || own(&name))) {
                 walk(&e.path(), &format!("{name}/"), out)?;
             } else if kind.is_file() && takes(&name) {
                 out.push(name);
@@ -883,6 +895,31 @@ mod tests {
         for (f, t) in [("actors/walk.txt", WALK), ("actors/skeletons/A b.nvb", "bones"), ("sound/1.ogg", "bang"), ("sound/2.ogg", "bang"), ("sound/ab/3.ogg", "x"), ("weapon/0001.txt", "gun"), ("places.txt", ""), ("game.snap", "game"), ("cook-id.txt", "1"), ("world/world.idx", "i"), ("world/world.000", "cells"), ("world/lights.txt", "l\n"), ("_work/done/a", "")] {
             put(d, f, t);
         }
+    }
+
+    /// On the card the mods and the saves lie in the folder of the cook itself.
+    #[test]
+    fn what_lies_beside_the_cook_is_not_the_cooks() {
+        let d = fresh("own");
+        cook(&d);
+        for (f, t) in [("mods/Guns/weapon/0001.txt", "bigger gun"), ("mods/Guns/layer.txt", "NVL1\nbase 1\n"), ("saves/1/save.txt", "mine"), ("settings.txt", "s"), ("achievements.json", "names")] {
+            put(&d, f, t);
+        }
+        write(&d, &d, true).unwrap().unwrap();
+        assert!(!d.join("achievements.json").exists() && ["mods/Guns/weapon/0001.txt", "saves/1/save.txt", "settings.txt"].iter().all(|f| d.join(f).is_file()));
+        let guns = d.join("mods/Guns");
+        write_anew(&guns).unwrap().unwrap();
+        assert!(mount(&d) && mount(&guns));
+        // A mod's file is asked of the mod's pack, the innermost.
+        assert_eq!(files::read_to_string(guns.join("weapon/0001.txt")).unwrap(), "bigger gun");
+        assert_eq!(files::read_to_string(d.join("weapon/0001.txt")).unwrap(), "gun");
+        assert_eq!(files::read_to_string(d.join("achievements.json")).unwrap(), "names");
+        // What the game writes after the start is found, though the folder was looked at before.
+        put(&d, "mod-saves/Guns/saves/1/save.txt", "later");
+        assert_eq!(files::read_to_string(d.join("mod-saves/Guns/saves/1/save.txt")).unwrap(), "later");
+        unmount(&d);
+        unmount(&guns);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

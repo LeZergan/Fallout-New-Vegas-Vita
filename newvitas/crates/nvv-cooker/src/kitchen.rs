@@ -80,8 +80,10 @@ fn needed(step: &str, plugins: bool, files: &[String]) -> bool {
 }
 
 pub struct Kitchen {
-    /// Where the tools are.
-    pub here: PathBuf,
+    /// Where this PC's times are kept.
+    pub settings: PathBuf,
+    /// The mods unpacked, and what is to know of them besides (`<mods folder>/_work`).
+    pub mods_work: PathBuf,
     pub schemas: PathBuf,
     pub data: PathBuf,
     pub steps: String,
@@ -216,7 +218,7 @@ impl Kitchen {
         let Ok(steps) = parse_steps(&self.steps) else { return 0.0 };
         let runs = |s: &Step| lacks.contains(&s.name) || s.name == "texpak" || s.name == "finer" && self.finer;
         let state: Vec<State> = steps.iter().map(|s| if runs(s) { State::Waiting } else { State::Done }).collect();
-        let times = report::Times::read(&self.here, "game");
+        let times = report::Times::read(&self.settings, "game");
         report::Pace::new().left(&steps, &state, &first(&steps, &times), &times, self.jobs)
     }
 
@@ -269,14 +271,14 @@ impl Kitchen {
     pub fn look(&self, out: &Path, plugins: &[&str]) -> Result<(bool, f32, bool), String> {
         if self.standing(out, plugins)?.is_some() {
             let ready = self.as_chosen(out);
-            return Ok((ready, if ready || !self.finer { 0.0 } else { report::Times::read(&self.here, "game").of("finer") }, false));
+            return Ok((ready, if ready || !self.finer { 0.0 } else { report::Times::read(&self.settings, "game").of("finer") }, false));
         }
         let steps = parse_steps(&self.steps)?;
         let done = out.join(layer::WORK).join("done");
         let old = std::fs::read_to_string(out.join("cook-manifest.txt")).unwrap_or_default();
         let other = crate::another_copy(&old, &manifest_text(&self.data, plugins, self.page));
         let state: Vec<State> = steps.iter().map(|s| if s.name == "pictures" || s.name == "finer" && !self.finer || s.optional || (!other && is_done(s, &done)) { State::Done } else { State::Waiting }).collect();
-        let times = report::Times::read(&self.here, "game");
+        let times = report::Times::read(&self.settings, "game");
         Ok((false, report::Pace::new().left(&steps, &state, &first(&steps, &times), &times, self.jobs), other))
     }
 
@@ -284,15 +286,15 @@ impl Kitchen {
     pub fn mods_take(&self) -> f32 {
         let Ok(steps) = parse_steps(&self.steps) else { return 0.0 };
         let state: Vec<State> = steps.iter().map(|s| if s.optional { State::Done } else { State::Waiting }).collect();
-        let times = report::Times::read(&self.here, "mods");
+        let times = report::Times::read(&self.settings, "mods");
         report::Pace::new().left(&steps, &state, &first(&steps, &times), &times, self.jobs)
     }
 
     /// Cooks `set` over the plain game's cook in `base` into its own folder of `dir`; what the cooker needs of it
-    /// besides stays in `dir`'s work folder. Its folder.
+    /// besides stays in [`Kitchen::mods_work`]. Its folder.
     pub fn mods(&self, base: &Path, dir: &Path, own: &[&str], set: &Set) -> Result<PathBuf, String> {
         let t = Instant::now();
-        let (to, private) = (dir.join(&set.id), dir.join(layer::WORK).join(&set.id));
+        let (to, private) = (dir.join(&set.id), self.mods_work.join(&set.id));
         let base_id = std::fs::read_to_string(base.join(files::COOK_ID_FILE)).map_err(said(base))?.trim().to_string();
         let page = self.page_with(own, set);
         let stamp = format!("format {FORMAT}\nover {base_id}\ntext {}\n{}", page.number(), set.stamp(&self.data));
@@ -420,7 +422,7 @@ fn first(steps: &[Step], times: &report::Times) -> Vec<usize> {
 /// Removes what a cook wrote into `out`, and nothing else there.
 fn clear(out: &Path) {
     let made = [
-        "_work/done", "_work/left-out", "_work/lists", "_work/logic", "_work/lying-of.txt", "_work/data-was.idx", "_work/data-was.txt", "actors", "collision", "combat", "data", "dialogue", "distant", "exterior", "interiors", "lips", "map", "music", "nav", "packs", "radio", "sky", "sound",
+        "_work/done", "_work/left-out", "_work/lists", "_work/logic", "_work/lying-of.txt", "_work/data-was.idx", "_work/data-was.txt", "actors", "collision", "combat", "data", "dialogue", "distant", "exterior", "interiors", "lips", "fx", "map", "music", "nav", "packs", "radio", "sky", "sound",
         "textures", "ui", "voice", "water", "weapon", "world",
     ];
     for d in made {
@@ -495,9 +497,9 @@ fn can_lack(name: &str) -> Option<&'static str> {
 }
 
 impl Kitchen {
-    /// Whether the step's program is still there (an antivirus may take one away while it cooks).
+    /// Whether the step's program, this one, is still there (an antivirus may take it away while it cooks).
     fn tool_there(&self, s: &Step) -> bool {
-        s.tool.starts_with('@') || self.here.join(format!("{}{}", s.tool, std::env::consts::EXE_SUFFIX)).is_file()
+        s.tool.starts_with('@') || std::env::current_exe().is_ok_and(|e| e.is_file())
     }
 }
 
@@ -522,7 +524,7 @@ impl Cook<'_> {
         self.note(&format!("== Fallout: New Vegas Cooker {}: {whole} steps, {} side by side, {} free; {}", env!("CARGO_PKG_VERSION"), self.k.jobs, free_bytes(self.out).map_or("?".to_string(), gib), self.plugins.join(" ")));
         let logic_dir = self.out.join(layer::WORK).join("logic");
         let live = std::io::stdout().is_terminal();
-        let mut times = report::Times::read(&self.k.here, if self.under.is_some() { "mods" } else { "game" });
+        let mut times = report::Times::read(&self.k.settings, if self.under.is_some() { "mods" } else { "game" });
         let order = first(steps, &times);
         let mut pace = report::Pace::new();
         let mut told = Instant::now();
@@ -692,14 +694,15 @@ impl Cook<'_> {
         Ok(())
     }
 
-    /// Runs `tool` (an executable next to the cooker) with `args` for `step`, its output logged. What it said
+    /// Runs `tool` (this program again, `inside`) with `args` for `step`, its output logged. What it said
     /// last if it fails.
     fn tool(&self, tool: &str, args: &[String], step: &str) -> Result<(), String> {
-        let exe = self.k.here.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX));
+        let exe = std::env::current_exe().map_err(|e| format!("this program is not found: {e}"))?;
         if !exe.is_file() {
-            return Err(format!("{} is missing next to the cooker: unpack the whole download again", exe.display()));
+            return Err(format!("{} is gone: an antivirus program may have taken it away. Download it again", exe.display()));
         }
         let mut command = Command::new(&exe);
+        crate::quiet(&mut command).arg("--tool").arg(tool);
         command.env(lists::ENV, step);
         // The small development fixture must never replace a complete cook.
         if step == "weapons" {

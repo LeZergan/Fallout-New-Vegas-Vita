@@ -2693,22 +2693,23 @@ impl ActorSet {
             let scale = at.x_axis.truncate().length();
             level(kept, i, off, viewproj, camera, at.transform_point3(m.center), m.radius * scale, scale)
         };
+        // Small ones hang on a wall or lie on something as the loose ones do (posters, notes, mines).
+        let near_vp = crate::nearer(viewproj);
         for o in objects {
             let Some(m) = self.model(r, &o.model, spawn) else { continue };
+            let vp = if m.radius * o.world.x_axis.truncate().length() < LYING_RADIUS { &near_vp } else { viewproj };
             if !drew_any {
                 unsafe { begin(r) };
                 drew_any = true;
             }
             let light = &crate::lamps::lit(room_light, &lamps, o.world.transform_point3(m.center));
-            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, viewproj, &o.world, camera, light, o.texture.map(|t| r.textures.get(t)), level_of(&mut HashMap::new(), 0, &m, &o.world)) };
+            self.stats.triangles += unsafe { draw_model(r, &self.programs, &m, &ONE_BONE, vp, &o.world, camera, light, o.texture.map(|t| r.textures.get(t)), level_of(&mut HashMap::new(), 0, &m, &o.world)) };
         }
         mark(5, &mut t);
         // The loose objects: within their distance (a small one nearer) and the view.
         let loose = std::mem::take(&mut self.loose);
-        // A small clip-space separation from static floors and shelves. Leave
-        // depth ordering between loose objects unchanged.
-        let mut loose_vp = *viewproj;
-        loose_vp.w_axis.z -= 0.001;
+        // Over the floors and shelves they lie on; the order between them stays.
+        let loose_vp = crate::nearer(viewproj);
         for (index, o) in loose.iter().enumerate() {
             if !o.shown || o.place != place {
                 continue;
@@ -2941,6 +2942,8 @@ const BIG_RADIUS: f32 = 250.0;
 /// [`SMALL_RADIUS`] within [`SMALL_DISTANCE`] [design: a cup is a few pixels beyond it].
 pub const LOOSE_DISTANCE: f32 = 3500.0;
 const SMALL_RADIUS: f32 = 12.0;
+/// What is no larger may lie or hang on something ([`crate::nearer`]); larger is a thing of its own.
+const LYING_RADIUS: f32 = 100.0;
 const SMALL_DISTANCE: f32 = 1800.0;
 
 /// Crossfade the displayed pose and any queried bones on the same clock.

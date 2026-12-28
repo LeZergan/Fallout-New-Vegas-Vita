@@ -255,6 +255,7 @@ fn main() {
         heap_lock::LIFT_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
         info!("Lab: the heap's lock lifts nobody");
     }
+    config::settle();
     cpu::pin_main();
     let _ = nvv_render::par::PLACE_BACKGROUND.set(cpu::background);
 
@@ -308,6 +309,13 @@ fn main() {
         jobs::check_spread();
         formats::check_archives();
         formats::check_esm();
+    }
+    if config::cut_short() {
+        log::booted();
+        gfx::notice_no_data();
+        log::shutdown();
+        unsafe { sys::sceKernelExitProcess(1) };
+        return;
     }
     // The texture pack (`nvv-texpak`): a cell's textures read from a few open files.
     match nvv_cooked::texpak::pack(std::path::Path::new(config::cooked_dir())) {

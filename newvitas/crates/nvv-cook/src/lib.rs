@@ -1,6 +1,14 @@
 //! Cooking: exterior cells baked into `nvv_cooked` files, with their textures cut down to fit
 //! the Vita. Runs on the PC over the user's own game files; the output stays on their devices.
 
+/// The programs of this crate, for the cooker that has them all in one.
+#[path = "main.rs"]
+pub mod cook;
+#[path = "bin/nvv-texpak.rs"]
+pub mod texpak;
+
+extern crate self as nvv_cook;
+
 pub mod bake;
 pub mod cutout;
 pub mod dxt;
@@ -947,13 +955,14 @@ impl<'a> Cooker<'a> {
         let part = model.parts.iter().max_by_key(|p| p.indices.len())?;
         let texture = part.texture.clone()?;
         let threshold = match part.alpha { Some(Alpha::Test(t)) => t, _ => 100 };
-        let cards = grass::cards(part);
+        let mut cards = grass::cards(part);
         self.shaped_by(&texture);
         let sheet = self.vfs.read(&texture);
+        if let Some(sheet) = &sheet {
+            cards.iter_mut().for_each(|c| c.trim(|rect, side| cutout::foreign_top(sheet, rect, side, threshold)));
+        }
         let threshold = cards.iter().filter_map(|c| {
-            let (a, b) = ([c.uv[0], c.uv[2]], [c.uv[1].min(c.uv[3]), c.uv[1].max(c.uv[3])]);
-            let rect = if c.lying { [b[0], a[0], b[1], a[1]] } else { [a[0], b[0], a[1], b[1]] };
-            sheet.as_ref().map(|s| cutout::kept_ref(s, rect, threshold))
+            sheet.as_ref().map(|s| cutout::kept_ref(s, c.rect(), threshold))
         }).min().unwrap_or(threshold);
         (!cards.is_empty()).then(|| Arc::new((kind, cards, texture, threshold)))
     }

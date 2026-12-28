@@ -160,10 +160,10 @@ fn graph(gd: &fnv_game::GameData, forms: &fnv_sim::FormStore, refs: &fnv_sim::Re
     Some(Graph { order, nodes, runs })
 }
 
-fn main() {
+pub fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = nvv_cooked::tool_args();
     let near: Option<(f32, f32, f32)> = args.iter().position(|a| a == "--near").and_then(|i| {
         let v: Vec<f32> = args.get(i + 1)?.split(',').filter_map(|x| x.trim().parse().ok()).collect();
         args.drain(i..i + 2);

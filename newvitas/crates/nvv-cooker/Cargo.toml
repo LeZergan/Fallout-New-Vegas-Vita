@@ -1,7 +1,7 @@
 [package]
 name = "nvv-cooker"
 description = "the PS Vita port's data cooker: finds the player's own Fallout: New Vegas and runs every cook step for the Vita"
-version = "0.9.0"
+version = "0.9.3"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
@@ -22,3 +22,12 @@ fnv-util = { path = "../../../nvforever/crates/fnv-util" }
 # Where a file is when mods are laid over the game's folder.
 fnv-vfs = { path = "../../../nvforever/crates/fnv-vfs" }
 nvv-cooked = { path = "../nvv-cooked" }
+# The tools the steps run: all in the one program (src/inside.rs).
+nvv-cook = { path = "../nvv-cook" }
+nvv-actors = { path = "../nvv-actors" }
+nvv-dialogue = { path = "../nvv-dialogue" }
+nvv-music = { path = "../nvv-music" }
+nvv-navcook = { path = "../nvv-navcook" }
+
+[build-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

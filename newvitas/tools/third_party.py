@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 NATIVE = """This program is free software under the GNU General Public License, version 3 or later: see
-LICENSE.txt. Its source: https://github.com/elpepi21/NVForever (branch newvitas-source).
+LICENSE.txt. Its source: https://github.com/elpepi21/NVForever.
 
 It is made with these C libraries:
   vitaGL        LGPL-3.0   https://github.com/Rinnegatamante/vitaGL
@@ -30,7 +30,7 @@ def main():
                                       "--filter-platform", "armv7-sony-vita-newlibeabihf"], capture_output=True, check=True).stdout)
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-    todo, seen = [i for i, p in packages.items() if p["name"] == "newvitas"], set()
+    todo, seen = [i for i, p in packages.items() if p["name"] == "fallout-new-vegas"], set()
     while todo:
         i = todo.pop()
         if i in seen:

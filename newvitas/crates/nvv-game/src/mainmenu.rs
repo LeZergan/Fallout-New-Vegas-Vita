@@ -752,8 +752,8 @@ impl MainMenu {
                     // this page even with none on the card).
                     _ if self.profiles.len() <= 1 => vec![
                         "No mods on the card yet.".to_string(),
-                        "Cook them on the PC, then copy their folders".to_string(),
-                        "into ux0:data/fnv/mods".to_string(),
+                        "Cook them on the PC, then copy the".to_string(),
+                        "folder fnv into ux0:data again".to_string(),
                     ],
                     Some(p) => p.about((SAVES_WIDTH - 25.0) * k, |s| ui.measure(FONT, k, s)),
                     None => Vec::new(),

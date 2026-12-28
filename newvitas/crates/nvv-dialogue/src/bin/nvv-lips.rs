@@ -14,10 +14,10 @@ use std::time::Instant;
 #[path = "../voicelist.rs"]
 mod voicelist;
 
-fn main() {
+pub fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = nvv_cooked::tool_args();
     let only: Option<Vec<String>> = args.iter().position(|a| a == "--only").map(|i| {
         let v = args.remove(i + 1);
         args.remove(i);

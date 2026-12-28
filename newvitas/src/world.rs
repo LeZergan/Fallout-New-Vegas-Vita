@@ -230,6 +230,8 @@ pub struct World {
     /// See [`World::begins_again`].
     again: bool,
     ime_offered: bool,
+    /// How often it was asked for in vain.
+    ime_tries: u8,
     /// Index of the weather shown last frame (logged when it changes).
     weather: Option<usize>,
     water: Option<nvv_render::water::Water>,
@@ -461,7 +463,8 @@ pub struct World {
     /// laid, and whether the mark models are up (None: not tried yet).
     decals: Vec<nvv_game::decals::Decal>,
     decal_casts: Vec<nvv_game::decals::Cast>,
-    decal_ready: Option<bool>,
+    /// Their picture, once looked for: None in it where it is not cooked.
+    decal_ready: Option<Option<usize>>,
     /// The blood mark texture read on a worker (name, bytes): read on the first frame it
     /// cost 650-950 ms on the Vita (lab runs 1 and 2, 2026-12-21).
     decal_read: Option<std::sync::mpsc::Receiver<Option<(String, Vec<u8>)>>>,
@@ -2087,6 +2090,7 @@ pub fn load() -> Option<World> {
         ime: None,
         again: false,
         ime_offered: false,
+        ime_tries: 0,
         weather: None,
         water,
         seconds: 0.0,
@@ -10663,7 +10667,7 @@ impl World {
     /// traits menus the opening's scripts open, answered here; Done (TRIANGLE or START, or
     /// its button) writes the sheet into the game and closes the menu.
     fn chargen_frame(&mut self, pressed: u32, touch: Option<(f32, f32)>) -> u32 {
-        use crate::gamechargen::{Sheet, keys, DELETE, DONE, RESET};
+        use crate::gamechargen::{Sheet, DONE, RESET, SHIFT};
         // The Vita's keyboard up while the name menu went away: its name is still the
         // player's when it comes back.
         if self.ime.is_some() && !matches!(self.chargen.as_ref().map(|c| &c.sheet), Some(Sheet::Name { .. })) {
@@ -10708,7 +10712,7 @@ impl World {
                 if let Some(c) = self.game.chargen_open() {
                     crate::info!("Character creation: menu {} open", c.code);
                     self.chargen = Some(c);
-                    self.ime_offered = false;
+                    (self.ime_offered, self.ime_tries) = (false, 0);
                     return 0;
                 }
             }
@@ -10717,7 +10721,8 @@ impl World {
         let b = |m: u32| pressed & m != 0;
         // The name: the Vita's own keyboard comes up first; the name it enters is taken (as
         // Done). Closed without one, the port's keys stay; R brings the Vita's back.
-        let mut typed = false;
+        let mut typed = None;
+        let untouched = c.untouched();
         if let Sheet::Name { text, limit, .. } = &mut c.sheet {
             if let Some(ime) = self.ime.as_mut() {
                 match ime.poll() {
@@ -10731,7 +10736,7 @@ impl World {
                         let t: String = t.trim().chars().filter(|c| nvv_cooked::text::single_byte(*c).is_some()).take(*limit).collect();
                         if !t.is_empty() {
                             *text = t;
-                            typed = true;
+                            typed = Some(text.clone());
                             // Taken now, whatever the menu does next; the sheet stays up with
                             // it so the player sees it, DONE (or R to type again) next.
                             let name = self.game.set_player_name(text);
@@ -10753,25 +10758,25 @@ impl World {
                     self.chargen = Some(c);
                     return 0;
                 }
+                // The system may be busy yet: tried again for a second, unless the player types already.
+                self.ime_tries = self.ime_tries.saturating_add(1);
+                self.ime_offered = self.ime_tries > 30 || !untouched || crate::gameos::on();
             }
         }
-        let mut toggle = if typed { None } else { c.pad(b(SCE_CTRL_UP), b(SCE_CTRL_DOWN), b(SCE_CTRL_LEFT), b(SCE_CTRL_RIGHT), b(SCE_CTRL_CROSS), b(SCE_CTRL_SQUARE)) };
+        let mut toggle = if typed.is_some() { None } else { c.pad(b(SCE_CTRL_UP), b(SCE_CTRL_DOWN), b(SCE_CTRL_LEFT), b(SCE_CTRL_RIGHT), b(SCE_CTRL_CROSS), b(SCE_CTRL_SQUARE)) };
         let mut done = b(SCE_CTRL_TRIANGLE) || b(SCE_CTRL_START);
-        if typed {
-            // The cursor on DONE, so CROSS takes the name.
-            if let Sheet::Name { row, col, .. } = &mut c.sheet {
-                *row = keys().len();
-                *col = 1;
-            }
+        if let Some(t) = typed {
+            c.typed(t);
+        } else if b(SCE_CTRL_LTRIGGER) {
+            c.type_key(SHIFT);
         }
         if let Some((x, y)) = touch {
             let hit = c.hits.iter().find(|(r, _)| x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]).map(|h| h.1);
             let name = matches!(c.sheet, Sheet::Name { .. });
             match hit {
                 Some(DONE) => done = true,
-                Some(DELETE) => c.type_key(keys().len(), 0),
+                Some(w) if name => c.type_key(w),
                 Some(RESET) => toggle = Some(RESET),
-                Some(w) if name => c.type_key(w / 100, w % 100),
                 Some(w) if w >= 2000 => {
                     if let Sheet::Special { sheet, .. } = &mut c.sheet {
                         sheet.raise(w - 2000);
@@ -17360,10 +17365,9 @@ impl World {
         );
     }
 
-    /// Blood on the surfaces: the models of the marks are made once, what was asked to be laid
-    /// is cast (two a frame) and the marks of this place are drawn.
+    /// Blood on the surfaces: its picture is read once, and what was asked to be laid is cast
+    /// (two a frame). [`World::draw_marks`] draws it.
     fn decals_frame(&mut self) {
-        use nvv_game::decals::{model_name, quad_model, SHOWN};
         if self.actors.is_none() {
             return;
         }
@@ -17387,41 +17391,17 @@ impl World {
                 _ => None,
             };
             self.decal_read = None;
-            let mut ok = false;
-            if let Some((name, bytes)) = read {
-                {
-                    let gl = &self.renderer.gl;
-                    if self.renderer.textures.load_dds(gl, &name, &bytes, 0).is_some() {
-                        if let Some(actors) = self.actors.as_ref() {
-                            let mut a = actors.borrow_mut();
-                            for q in 0..4u8 {
-                                a.add_model(&mut self.renderer, &model_name(q), &quad_model(&name, q));
-                            }
-                        }
-                        ok = true;
-                    }
-                }
-            }
-            crate::info!("Decals: the blood marks are {}", if ok { "ready" } else { "not cooked" });
-            self.decal_ready = Some(ok);
+            let id = read.and_then(|(name, bytes)| self.renderer.textures.load_dds(&self.renderer.gl, &name, &bytes, 0));
+            crate::info!("Decals: the blood marks are {}", if id.is_some() { "ready" } else { "not cooked" });
+            self.decal_ready = Some(id);
         }
-        if self.decal_ready != Some(true) {
+        if !matches!(self.decal_ready, Some(Some(_))) {
             self.decal_casts.clear();
             return;
         }
         for _ in 0..2 {
             let Some(c) = self.decal_casts.pop() else { break };
             self.cast_decals(c);
-        }
-        if self.decals.is_empty() {
-            return;
-        }
-        let (place, eye) = (self.here(), self.eye);
-        if let Some(actors) = self.actors.as_ref() {
-            let mut a = actors.borrow_mut();
-            for d in self.decals.iter().filter(|d| d.place == place && d.pos.distance(eye) < SHOWN) {
-                a.objects.push(nvv_render::actors::SwapObject { place, world: d.matrix(), model: model_name(d.quad), texture: None, shown: true });
-            }
         }
     }
 
@@ -17520,7 +17500,7 @@ impl World {
 
     /// The marks near enough drawn on the world (`light`: the place's).
     fn draw_marks(&mut self, viewproj: &Mat4, camera: Vec3, light: &nvv_render::Lighting) {
-        if self.marks.is_empty() {
+        if self.marks.is_empty() && self.decals.is_empty() {
             return;
         }
         if self.mark_draw.is_none() {
@@ -17529,6 +17509,7 @@ impl World {
                 Err(e) => {
                     crate::info!("Marks: {e}");
                     self.marks.clear();
+                    self.decals.clear();
                     return;
                 }
             }
@@ -17543,7 +17524,14 @@ impl World {
             })
             .collect();
         near.sort_by_key(|m| m.0.texture);
-        let quads = near.iter().flat_map(|(m, color)| m.cells.iter().map(|(at, uv)| nvv_render::marks::Quad { at, uv, color: *color, texture: m.texture }));
+        // The blood under the marks of shots.
+        let blood: Vec<_> = self.decal_ready.flatten().into_iter()
+            .flat_map(|texture| self.decals.iter().map(move |d| (d, texture)))
+            .filter(|(d, _)| d.place == place && d.at.distance(camera) < nvv_game::decals::SHOWN && (camera - d.at).dot(d.normal) > 0.0)
+            .map(|(d, texture)| (d, texture, nvv_render::marks::light_on(light, &self.renderer.lamps, d.at, d.normal).extend(1.0).to_array()))
+            .collect();
+        let blood = blood.iter().flat_map(|(d, texture, color)| d.cells.iter().map(|(at, uv)| nvv_render::marks::Quad { at, uv, color: *color, texture: *texture }));
+        let quads = blood.chain(near.iter().flat_map(|(m, color)| m.cells.iter().map(|(at, uv)| nvv_render::marks::Quad { at, uv, color: *color, texture: m.texture })));
         draw.draw(&mut self.renderer, viewproj, camera, light, quads);
         self.mark_draw = Some(draw);
     }
@@ -17563,11 +17551,18 @@ impl World {
                 self.surface_hit(c.at + off + Vec3::Z * 40.0, -Vec3::Z, 220.0)
             };
             let Some((point, normal)) = hit else { continue };
+            let size = c.size * (0.7 + 0.6 * r3);
+            let cells = nvv_game::marks::lay(point, normal, size, r2 * std::f32::consts::TAU, nvv_game::decals::DEPTH, ((r1 * 4.0) as u8).min(3), &mut |a, b| {
+                let long = a.distance(b);
+                self.surface_hit(a, (b - a) / long.max(0.01), long).map(|h| h.0)
+            });
+            if cells.is_empty() {
+                continue;
+            }
             if self.decals.len() >= nvv_game::decals::MAX {
                 self.decals.remove(0);
             }
-            let size = c.size * (0.7 + 0.6 * r3);
-            self.decals.push(nvv_game::decals::Decal { place, pos: point, normal, size, quad: ((r1 * 4.0) as u8).min(3), spin: r2 * std::f32::consts::TAU });
+            self.decals.push(nvv_game::decals::Decal { place, at: point, normal, cells });
         }
     }
 

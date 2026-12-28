@@ -8,6 +8,8 @@ use std::io;
 use std::path::Path;
 
 pub const CATALOG_FILE: &str = "achievements.json";
+/// What the player earned: beside the cook, so not of the catalogue's name.
+pub const EARNED_FILE: &str = "earned.json";
 
 #[derive(Deserialize)]
 pub struct Definition {

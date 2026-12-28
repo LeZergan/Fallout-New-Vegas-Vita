@@ -1,5 +1,5 @@
 [package]
-name = "newvitas"
+name = "fallout-new-vegas"
 description = "Fallout: New Vegas on PS Vita, built on NVForever's format crates"
 version = "0.9.0"
 edition = "2021"
@@ -56,8 +56,14 @@ debug = 1          # line tables for crash dumps
 codegen-units = 1
 lto = "thin"
 
+# The cooker for players: one program, small.
+[profile.cooker]
+inherits = "release"
+debug = 0
+strip = "symbols"
+
 [workspace]
-members = [".", "crates/nvv-esm", "crates/nvv-mesh", "crates/nvv-render", "crates/nvv-cooked", "crates/nvv-cook", "crates/nvv-actors", "crates/nvv-phys", "crates/nvv-game", "crates/nvv-dialogue", "crates/nvv-audio", "crates/nvv-music", "crates/nvv-navcook", "crates/nvv-ragdoll", "crates/nvv-cooker", "crates/nvv-fos", "crates/nvv-verify", "crates/nvv-gamedata"]
+members = [".", "crates/nvv-esm", "crates/nvv-mesh", "crates/nvv-render", "crates/nvv-cooked", "crates/nvv-cook", "crates/nvv-actors", "crates/nvv-phys", "crates/nvv-game", "crates/nvv-dialogue", "crates/nvv-audio", "crates/nvv-music", "crates/nvv-navcook", "crates/nvv-ragdoll", "crates/nvv-cooker", "crates/nvv-cooker-ui", "crates/nvv-fos", "crates/nvv-verify", "crates/nvv-gamedata"]
 
 [dev-dependencies]
 fnv-world = { path = "../nvforever/crates/fnv-world" }

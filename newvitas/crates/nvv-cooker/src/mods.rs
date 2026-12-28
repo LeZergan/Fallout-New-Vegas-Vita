@@ -49,7 +49,7 @@ fn name_of(p: &Path) -> String {
 /// What lies in the player's mods folder, each entry one mod, by name (a number before the name orders them).
 /// Files that are no mod (a readme, order.txt) are passed over.
 pub fn sources(folder: &Path) -> Vec<PathBuf> {
-    entries(folder).into_iter().filter(|p| p.is_dir() || is_packed(p) || is_data_file(p)).collect()
+    entries(folder).into_iter().filter(|p| p.is_dir() && p.file_name().is_none_or(|n| n != crate::layer::WORK) || is_packed(p) || is_data_file(p)).collect()
 }
 
 /// The folder laid out as Data in `top`: `top` itself, a `Data` folder in it, or down a chain of folders that
@@ -278,7 +278,7 @@ fn with_tar(source: &Path, dir: &Path) -> Result<(), String> {
     let windows = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("tar.exe")).filter(|p| p.is_file());
     let tar = windows.unwrap_or_else(|| PathBuf::from("tar"));
     // bsdtar leaves out names that lead outside the folder (no -P).
-    let got = Command::new(&tar).arg("-xf").arg(format!("../{plain}")).current_dir(dir).output();
+    let got = crate::quiet(&mut Command::new(&tar)).arg("-xf").arg(format!("../{plain}")).current_dir(dir).output();
     let _ = std::fs::remove_file(&link);
     let got = got.map_err(|e| format!("Windows' tar did not start: {e}"))?;
     let said = String::from_utf8_lossy(&got.stderr);
@@ -375,7 +375,7 @@ pub fn load_order(base: &[&str], plugins: &[(String, Header)]) -> (Vec<String>, 
 
 /// Written into the mods folder when the cooker makes it.
 pub const README: &str = "Put your mods in this folder, just as you downloaded them (.zip, .7z, .rar), or as folders,\r\n\
-or as .esp, .esm and .bsa files. Then run nvv-cooker again.\r\n\r\n\
+or as .esp, .esm and .bsa files. Then press Cook again.\r\n\r\n\
 After that, order.txt here lists them: a mod further down wins over one above it, and a\r\n\
 - before a name leaves that mod out.\r\n\r\n\
 What works: new items, characters, places, quests, textures, models, sounds, music.\r\n\

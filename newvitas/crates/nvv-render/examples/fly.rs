@@ -1144,7 +1144,12 @@ fn main() {
         if let Some(g) = world.height_at(eye.x, eye.y) {
             eye.z = g + std::env::var("NVV_UP").ok().and_then(|v| v.parse().ok()).unwrap_or(180.0);
         }
-        for h in &hours {
+        // NVV_DOLLY=n: every picture that many units further on, numbered: what flashes shows between them.
+        let dolly: Option<f32> = std::env::var("NVV_DOLLY").ok().and_then(|v| v.parse().ok());
+        for (n, h) in hours.iter().enumerate() {
+            if n > 0 {
+                eye += dir_v * dolly.unwrap_or(0.0);
+            }
             let (wu, hu) = (W as usize, H as usize);
             // NVV_WEATHER=<editor ID>: that weather instead of the climate's (the weather
             // system's choice, as `nvv_game::weather` gives it).
@@ -1462,7 +1467,7 @@ Stimpak 4")),
             for y in 0..hu {
                 flipped[y * wu * 4..(y + 1) * wu * 4].copy_from_slice(&px[(hu - 1 - y) * wu * 4..(hu - y) * wu * 4]);
             }
-            let path = format!("{out}_h{:04.1}.png", h);
+            let path = if dolly.is_some() { format!("{out}_{n:03}.png") } else { format!("{out}_h{:04.1}.png", h) };
             let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&path).unwrap()), W as u32, H as u32);
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);

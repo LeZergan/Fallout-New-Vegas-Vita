@@ -234,6 +234,23 @@ pub struct Card {
     pub shade: [f32; 2],
 }
 
+impl Card {
+    /// Its place in the sheet: left, top, right, bottom.
+    pub fn rect(&self) -> [f32; 4] {
+        let (a, b) = ([self.uv[0], self.uv[2]], [self.uv[1].min(self.uv[3]), self.uv[1].max(self.uv[3])]);
+        if self.lying { [b[0], a[0], b[1], a[1]] } else { [a[0], b[0], a[1], b[1]] }
+    }
+
+    /// Ends it lower by the share `over` gives for its place and the side of it its top is at
+    /// ([`crate::cutout::foreign_top`]); the plant stays as large as it was.
+    pub fn trim(&mut self, over: impl FnOnce([f32; 4], usize) -> f32) {
+        let side = usize::from(!self.lying) + if self.uv[1] > self.uv[3] { 2 } else { 0 };
+        let off = over(self.rect(), side);
+        self.uv[1] += (self.uv[3] - self.uv[1]) * off;
+        self.height *= 1.0 - off;
+    }
+}
+
 /// How near the sheet's edges a card's picture may come: a texture repeats, and the roots of
 /// the plant at the sheet's foot showed as dark strips over the tops of those at its head.
 const RIM: f32 = 0.016;

@@ -327,7 +327,7 @@ macro_rules! perf { ($tag:ident, $($a:tt)*) => { $crate::log::write($crate::log:
 
 /// The C library's `abort`, said in the log first: its allocator calls it on a damaged heap, and
 /// Rust on what it cannot recover from, and neither leaves a word. The stack's words that point
-/// into the program are written (`arm-vita-eabi-addr2line -Cfpie newvitas.elf <address>`, after
+/// into the program are written (`arm-vita-eabi-addr2line -Cfpie fnv.unstripped.elf <address>`, after
 /// taking off how far the program was moved: the address of this function is given too).
 /// Allocates nothing: the heap may be what broke.
 /// Where the program's code lies (its first segment, `readelf -l`: 29 MiB from 0x81000000 on

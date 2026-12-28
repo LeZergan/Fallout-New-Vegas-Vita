@@ -28,9 +28,9 @@ const LINES: [f32; 5] = [36.0, 32.0, 28.0, 24.0, 20.0];
 /// Marks Chinese text uses that a translation may leave out of the sample: drawn always.
 const ALWAYS: &str = "，。、！？：；“”‘’（）《》〈〉【】「」『』…—·～￥％＋－＝０１２３４５６７８９";
 
-fn main() {
+pub fn main() {
     let page = nvv_cooked::text::from_env();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = nvv_cooked::tool_args();
     if args.len() < 3 {
         eprintln!("usage: nvv-cjkfont <Data folder> <cooked folder> <plugins...>");
         std::process::exit(2);

@@ -261,7 +261,7 @@ pub fn setting(english: &str) -> Option<&'static str> {
 
 /// The port's own words that no setting of the game holds (its extra options, hints and
 /// notices), in Russian: the copy's language is known from its settings (`Ui::own`).
-pub const RUSSIAN: [(&str, &str); 197] = [
+pub const RUSSIAN: [(&str, &str); 199] = [
     ("Inaccessible", "Недоступно"),
     ("You cannot wait here.", "Здесь нельзя ждать."),
     ("You cannot wait while swimming.", "Нельзя ждать в воде."),
@@ -312,6 +312,8 @@ pub const RUSSIAN: [(&str, &str); 197] = [
     ("What is your name?", "Как вас зовут?"),
     ("Your name is now", "Ваше имя:"),
     ("Done", "Готово"),
+    ("Shift", "Регистр"),
+    ("Space", "Пробел"),
     ("You are over-encumbered and cannot jump.", "Вы перегружены и не можете прыгать."),
     ("Cannot drop that.", "Это нельзя выбросить."),
     ("Bottle caps cannot be dropped.", "Крышки нельзя выбросить."),

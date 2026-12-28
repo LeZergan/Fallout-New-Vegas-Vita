@@ -15,10 +15,10 @@ mod voicelist;
 #[path = "../voicepack.rs"]
 mod voicepack;
 
-fn main() {
+pub fn main() {
     // The game's text in the cook's code page (nvv-cooker sets NVF_CODE_PAGE).
     nvv_cooked::text::from_env();
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = nvv_cooked::tool_args();
     let dry = if let Some(i) = args.iter().position(|a| a == "--dry") {
         args.remove(i);
         true
