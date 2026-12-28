@@ -166,9 +166,14 @@ struct Played {
     refused: Option<(String, &'static str)>,
 }
 
+/// Whether a cooked folder has the game's records, without which no game begins.
+fn has_game(dir: &std::path::Path) -> bool {
+    dir.join("game.snap").is_file()
+}
+
 /// Whether a cooked folder holds a whole cook (its game data).
 fn is_cook(dir: &std::path::Path) -> bool {
-    dir.join("game.snap").is_file() || dir.join("cells").is_dir()
+    has_game(dir) || dir.join("cells").is_dir()
 }
 
 /// Whether the cooked folder of a mod profile can be played over the plain game's in `base`: a
@@ -212,6 +217,12 @@ pub fn settle() {
 /// Whether the copy of the plain game on the card was cut short. Looked for once a cook, not at every start.
 pub fn cut_short() -> bool {
     let (dir, seen) = (std::path::Path::new(base_cooked_dir()), std::path::Path::new(WHOLE_FILE));
+    // Without it nothing can be played, whatever else is there (the list may be missing too). A mod that is a whole
+    // cook has its own.
+    if !has_game(dir) && !has_game(std::path::Path::new(cooked_dir())) {
+        crate::error!("The game's folder is not complete: game.snap");
+        return true;
+    }
     let Ok(list) = std::fs::read(dir.join(nvv_cooked::whole::FILE)) else { return false };
     if std::fs::read(seen).is_ok_and(|s| s == list) {
         return false;

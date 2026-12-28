@@ -21,6 +21,7 @@ mod heap_lock;
 mod waits;
 mod snap_pool;
 mod spare;
+mod page;
 mod steady;
 mod formats;
 mod gameachievements;

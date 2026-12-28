@@ -58,30 +58,40 @@ fn start_shader_compiler() {
 
 fn no_compiler() -> ! {
     crate::error!("Shader compiler: libshacccg.suprx is missing or cannot be loaded; install it with ShaRKBR33D");
-    notice(include_bytes!("notice_shaders.bits"));
+    notice(include_bytes!("notice_shaders.page"));
     crate::log::shutdown();
     unsafe { sys::sceKernelExitProcess(1) };
     unreachable!()
 }
 
-/// Shows a picture of 960 x 544 bits (`tools/notice_shaders.py`) until CROSS: needs no shader.
-fn notice(bits: &[u8]) {
+/// Shows a whole picture (`tools/notice_shaders.py`, [`crate::page`]) until CROSS: needs no shader and no graphics
+/// memory of its own. It is painted over the picture on the screen; asking vitaGL for another failed when the menu's
+/// pictures had taken all there is, and the program ended without a word (2026-12-28).
+fn notice(page: &[u8]) {
     crate::log::onto_card();
-    // 960 x 544 x 4 bytes out of vitaGL's video memory (it has taken all there is), placed at
-    // a step of 256 KiB as memory blocks for the display are.
+    const SIZE: u32 = core::mem::size_of::<sys::SceDisplayFrameBuf>() as u32;
+    // A step of 256 KiB, as memory blocks for the display have.
     const STEP: usize = 256 * 1024;
+    let mut buf = sys::SceDisplayFrameBuf { size: SIZE, base: core::ptr::null_mut(), pitch: 0, pixelformat: 0, width: 0, height: 0 };
     unsafe {
-        let at = sys::vglAlloc((960 * 544 * 4 + STEP) as u32, sys::VGL_MEM_VRAM as _) as usize;
-        if at == 0 {
-            return;
+        if sys::sceDisplayGetFrameBuf(&mut buf, 1) >= 0 && !buf.base.is_null() {
+            // What still waits for its turn is shown first, so nothing comes over the page.
+            sys::glFinish();
+            sys::sceKernelDelayThread(200_000);
+            buf.size = SIZE;
+            sys::sceDisplayGetFrameBuf(&mut buf, 1);
         }
-        let base = at.next_multiple_of(STEP) as *mut core::ffi::c_void;
-        let pixels = core::slice::from_raw_parts_mut(base as *mut u32, 960 * 544);
-        for (i, p) in pixels.iter_mut().enumerate() {
-            // ABGR: the game's amber on black.
-            *p = if bits[i / 8] >> (7 - i % 8) & 1 != 0 { 0xFF42_B6FF } else { 0xFF00_0000 };
+        if buf.base.is_null() || buf.pixelformat != 0 {
+            // Nothing was shown yet: vitaGL has its memory to give still.
+            let at = sys::vglAlloc((960 * 544 * 4 + STEP) as u32, sys::VGL_MEM_VRAM as _) as usize;
+            if at == 0 {
+                crate::error!("No memory for a page on the screen");
+                return;
+            }
+            buf = sys::SceDisplayFrameBuf { size: SIZE, base: at.next_multiple_of(STEP) as *mut core::ffi::c_void, pitch: 960, pixelformat: 0, width: 960, height: 544 };
         }
-        let buf = sys::SceDisplayFrameBuf { size: core::mem::size_of::<sys::SceDisplayFrameBuf>() as u32, base, pitch: 960, pixelformat: 0, width: 960, height: 544 };
+        let (pitch, w, h) = (buf.pitch as usize, buf.width as usize, buf.height as usize);
+        crate::page::paint(page, core::slice::from_raw_parts_mut(buf.base as *mut u32, pitch * h), pitch, w, h);
         let mut pad = sys::SceCtrlData::default();
         // A finger still on the button that started the app does not close it.
         let mut released = false;
@@ -101,7 +111,7 @@ fn notice(bits: &[u8]) {
 /// No game data on the card: says so until CROSS (an endless empty screen before).
 pub fn notice_no_data() {
     crate::error!("World: no cooked game data in {}", crate::config::cooked_dir());
-    notice(include_bytes!("notice_data.bits"));
+    notice(include_bytes!("notice_data.page"));
 }
 
 pub fn init() -> Option<Gfx> {
