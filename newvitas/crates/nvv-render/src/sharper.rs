@@ -22,8 +22,8 @@ const LOOK: f32 = 1.0;
 const REST: f32 = 3.0;
 /// And when one was read that there was no memory for after all.
 const LONG_REST: f32 = 15.0;
-/// What stays free of the GPU's memory.
-const MARGIN: usize = 12 << 20;
+/// What stays free of the GPU's memory where everything else lies in it too.
+pub const MARGIN: usize = 12 << 20;
 
 /// What the texture of a slot is, for [`Sharper`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,6 +52,8 @@ pub struct Now {
     pub quiet: bool,
     /// Free of the GPU's memory when it was last asked about (0: not known).
     pub free: usize,
+    /// What of it stays free for others.
+    pub margin: usize,
     pub seconds: f32,
 }
 
@@ -71,6 +73,7 @@ pub struct Sharper {
     /// The free memory last told, and what was taken of it since.
     told: usize,
     taken: usize,
+    margin: usize,
     /// One could not be put in place just now: so long a rest before the next.
     failed: Option<f32>,
     /// What was wanted when the textures here were looked at; those with other levels than wanted now.
@@ -83,7 +86,7 @@ pub struct Sharper {
 impl Sharper {
     pub fn new(dir: &Path) -> Sharper {
         let (tx, rx) = std::sync::mpsc::channel();
-        Sharper { dir: dir.to_path_buf(), tx, rx, reading: false, read: None, pour: None, near: Vec::new(), at: 0, close: 0, look: 0.0, told: 0, taken: 0, failed: None, asked: (0, 0), old: Vec::new(), made: 0, given_back: 0 }
+        Sharper { dir: dir.to_path_buf(), tx, rx, reading: false, read: None, pour: None, near: Vec::new(), at: 0, close: 0, look: 0.0, told: 0, taken: 0, margin: MARGIN, failed: None, asked: (0, 0), old: Vec::new(), made: 0, given_back: 0 }
     }
 
     /// Whether a texture is on its way.
@@ -94,6 +97,7 @@ impl Sharper {
     /// Once a frame. `near`: the textures near the eye, the nearest first (asked for now and
     /// then), and how many of them are a step away; `spawn` runs a job behind everything else.
     pub fn frame(&mut self, r: &mut Renderer, now: Now, near: impl FnOnce(&mut Vec<usize>) -> usize, spawn: impl FnOnce(Box<dyn FnOnce() + Send>)) {
+        self.margin = now.margin;
         if now.free != self.told {
             (self.told, self.taken) = (now.free, 0);
         }
@@ -177,7 +181,7 @@ impl Sharper {
             }
             // Each step is four times the bytes; both copies are there for a moment.
             let share = t.room();
-            let free = if self.told == 0 { usize::MAX } else { self.told.saturating_sub(self.taken + MARGIN) };
+            let free = if self.told == 0 { usize::MAX } else { self.told.saturating_sub(self.taken + self.margin) };
             if let Some(most) = (up + 1..=steps).rev().find(|s| (plain << (2 * s)) - plain <= share && plain << (2 * s) <= free) {
                 return Some((id, false, most, close));
             }

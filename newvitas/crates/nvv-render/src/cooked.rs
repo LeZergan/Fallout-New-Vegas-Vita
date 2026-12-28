@@ -372,7 +372,7 @@ impl CookedScene {
         for c in self.cells {
             free_cell(r, c);
         }
-        r.textures.prune(&r.gl, r.textures.budget_bytes);
+        r.textures.prune(&r.gl, r.textures.budget_now());
     }
 }
 
@@ -1084,7 +1084,7 @@ impl CookedWorld {
         self.queue.clear();
         self.stats.resident = 0;
         self.stats.resident_gpu_bytes = 0;
-        r.textures.prune(&r.gl, r.textures.budget_bytes);
+        r.textures.prune(&r.gl, r.textures.budget_now());
     }
 
     /// Time the main thread may spend uploading per frame from now on (more while a loading
@@ -1389,7 +1389,7 @@ impl CookedWorld {
         }
         self.feed(spawn);
         if tex_changed {
-            r.textures.prune(&r.gl, r.textures.budget_bytes);
+            r.textures.prune(&r.gl, r.textures.budget_now());
         }
         self.stats.upload_ms_max = self.stats.upload_ms_max.max(t.elapsed().as_secs_f32() * 1000.0);
         self.stats.resident = self.cells.len();
@@ -1670,11 +1670,11 @@ pub fn draw_world(
             // crosses a frame boundary. No helper touches the renderer.
             r.begin(viewproj, camera, light, clear);
             mark(0, r.stats.draws);
-            for &cell in &cells {
+            for &cell in cells.iter().filter(|_| !crate::without::left_out(12)) {
                 view.draw(r, cell, Pass::Objects, |_| true);
             }
             mark(1, r.stats.draws);
-            for &cell in &cells {
+            for &cell in cells.iter().filter(|_| !crate::without::left_out(11)) {
                 view.draw(r, cell, Pass::Terrain, |_| true);
             }
             mark(2, r.stats.draws);
@@ -1687,6 +1687,9 @@ pub fn draw_world(
     #[cfg(feature = "plan-trace")]
     trace.finish(&tasks, joined, tail_us);
     let submit = |r: &mut Renderer, range: std::ops::Range<usize>| {
+        if crate::without::left_out(10) && (ends[2]..ends[5]).contains(&range.start) {
+            return;
+        }
         PLAN_BUF.with(|buf| {
             let buf = buf.borrow();
             for k in range {

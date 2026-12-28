@@ -65,3 +65,4 @@ pub mod uisounds;
 pub mod scope;
 pub mod detail;
 pub mod quality;
+pub mod share;

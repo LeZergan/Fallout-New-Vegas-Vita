@@ -38,7 +38,24 @@ mod ffi {
         pub fn gameosSdkGetRuntimeVersion() -> u32;
         pub fn gameosSdkCheckInstallStatus(profile: i32) -> i32;
         pub fn gameosSdkBootSelf(profile: i32) -> i32;
+        #[cfg(feature = "devscript")]
+        pub fn gameosSdkBootEx(options: *const BootOptions) -> i32;
     }
+    /// `GameosSdkBootOptions`.
+    #[cfg(feature = "devscript")]
+    #[repr(C)]
+    pub struct BootOptions {
+        pub size: u32,
+        pub profile: i32,
+        pub self_path: *const core::ffi::c_char,
+        pub game_name: *const core::ffi::c_char,
+        pub flags: u32,
+        pub present: *const core::ffi::c_void,
+        pub present_data: *const core::ffi::c_void,
+    }
+    /// `GAMEOS_SDK_BOOT_FLAG_NO_DIALOG`.
+    #[cfg(feature = "devscript")]
+    pub const NO_DIALOG: u32 = 1;
 }
 
 #[cfg(target_os = "vita")]
@@ -86,10 +103,36 @@ pub fn not_started_again() {
     let _ = std::fs::remove_file(AGAIN_FILE);
 }
 
+/// Test builds: into GameOS without a question when `gameos.go` is there, once.
+#[cfg(all(target_os = "vita", feature = "devscript"))]
+fn go() {
+    let file = std::path::Path::new("ux0:data/fnv/gameos.go");
+    if on() || !file.exists() {
+        return;
+    }
+    // Gone first: a start that fails comes back here and goes on.
+    if std::fs::remove_file(file).is_err() {
+        return;
+    }
+    let status = unsafe { ffi::gameosSdkCheckInstallStatus(ffi::PROFILE_DEFAULT) };
+    crate::info!("GameOS: gameos.go, status {status}");
+    if status != ffi::STATUS_READY {
+        return;
+    }
+    crate::log::onto_card();
+    let nothing = core::ptr::null();
+    let options = ffi::BootOptions { size: core::mem::size_of::<ffi::BootOptions>() as u32, profile: ffi::PROFILE_DEFAULT, self_path: core::ptr::null(), game_name: core::ptr::null(),
+        flags: ffi::NO_DIALOG, present: nothing, present_data: nothing };
+    let r = unsafe { ffi::gameosSdkBootEx(&options) };
+    crate::warn!("GameOS: gameos.go did not start it ({r})");
+}
+
 /// On the stock system with GameOS installed: asks whether to restart into it, and does not
 /// come back on a yes. Everything else (not installed, a no, an error) goes on here. Before
 /// the graphics: the SDK sets up its own for the question and takes them down.
 pub fn offer() {
+    #[cfg(all(target_os = "vita", feature = "devscript"))]
+    go();
     let again = std::path::Path::new(AGAIN_FILE).exists();
     if again {
         not_started_again();

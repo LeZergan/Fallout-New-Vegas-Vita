@@ -131,11 +131,13 @@ pub(crate) struct Edges {
     at: [Option<glow::UniformLocation>; 3],
     copy: glow::Program,
     copy_at: Option<glow::UniformLocation>,
-    /// What the quads were last cut to.
-    cut: (f32, f32),
+    /// What the quads were last cut to, and the part of the picture they showed.
+    cut: ((f32, f32), [f32; 2]),
     quad: glow::Buffer,
     /// The world is being drawn into the picture: the screen's framebuffer and viewport.
     open: Option<(Option<glow::Framebuffer>, [i32; 4])>,
+    /// How much of the picture it is drawn into, from its lower left ([`Renderer::share`]).
+    part: [i32; 2],
 }
 
 impl Edges {
@@ -165,17 +167,25 @@ impl Edges {
             let copy_at = gl.get_uniform_location(copy, "u_tex");
             let quad = gl.create_buffer()?;
             let at = ["u_tex", "u_pixel", "u_edge"].map(|n| gl.get_uniform_location(program, n));
-            Ok(Edges { picture, program, at, copy, copy_at, cut: (f32::NAN, f32::NAN), quad, open: None })
+            Ok(Edges { picture, program, at, copy, copy_at, cut: ((f32::NAN, f32::NAN), [1.0; 2]), quad, open: None, part: [width, height] })
         }
     }
 }
 
-/// The screen's rows in three: softened from `cut.0` to `cut.1`, and what is under and over it.
-fn rows(cut: (f32, f32)) -> Vec<f32> {
+/// The part of a picture as large as `view` that `share` of the screen each way takes up: whole
+/// blocks of the graphics chip's across, whole pairs of lines up.
+fn part_of(view: [i32; 4], share: f32) -> [i32; 2] {
+    let of = |n: i32, step: i32| ((n as f32 * share.clamp(0.5, 1.0) / step as f32).round() as i32 * step).clamp(1, n);
+    if share >= 1.0 { [view[2], view[3]] } else { [of(view[2], 32), of(view[3], 2)] }
+}
+
+/// The screen's rows in three: softened from `cut.0` to `cut.1`, and what is under and over it;
+/// all of it from the `part` of the picture drawn into.
+fn rows(cut: (f32, f32), part: [f32; 2]) -> Vec<f32> {
     let mut v = Vec::with_capacity(3 * 30);
     for (a, b) in [cut, (0.0, cut.0), (cut.1, 1.0)] {
         for (x, y) in [(0.0, a), (1.0, a), (1.0, b), (0.0, a), (1.0, b), (0.0, b)] {
-            v.extend_from_slice(&[x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, x, y]);
+            v.extend_from_slice(&[x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, x * part[0], y * part[1]]);
         }
     }
     v
@@ -185,7 +195,8 @@ impl Renderer {
     /// The world's draws go into its own picture from here, when edges are to be smooth and it is
     /// the screen that is drawn to.
     pub(crate) fn open_edges(&mut self) {
-        if self.smooth == Smooth::Off || self.edges.as_ref().is_some_and(|e| e.as_ref().map_or(true, |e| e.open.is_some())) {
+        let wanted = self.smooth != Smooth::Off || self.share < 1.0;
+        if !(wanted || self.may_shrink && self.edges.is_none()) || self.edges.as_ref().is_some_and(|e| e.as_ref().map_or(true, |e| e.open.is_some())) {
             return;
         }
         let (screen, view) = unsafe { RenderTarget::current(&self.gl) };
@@ -195,14 +206,18 @@ impl Renderer {
         if self.edges.is_none() {
             self.edges = Some(Edges::new(self, view[2], view[3]));
         }
+        if !wanted {
+            return;
+        }
         if let Some(Ok(e)) = &mut self.edges {
             if (e.picture.width, e.picture.height) != (view[2], view[3]) {
                 return;
             }
             e.open = Some((screen, view));
+            e.part = part_of(view, self.share);
             unsafe {
                 self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(e.picture.fbo));
-                self.gl.viewport(0, 0, view[2], view[3]);
+                self.gl.viewport(0, 0, e.part[0], e.part[1]);
             }
         }
     }
@@ -210,7 +225,11 @@ impl Renderer {
     /// Lays the world's picture on the screen, its edges smooth: before the interface, after all
     /// that is the world. Nothing where it was drawn on the screen itself, or is there already.
     pub fn show_edges(&mut self) {
-        let cut = if self.smooth == Smooth::Distance { band(&self.seen_from) } else { (0.0, 1.0) };
+        let cut = match self.smooth {
+            Smooth::Off => (0.0, 0.0),
+            Smooth::Distance => band(&self.seen_from),
+            Smooth::Full => (0.0, 1.0),
+        };
         let Some(Ok(e)) = &mut self.edges else { return };
         let Some((screen, view)) = e.open else { return };
         let gl = &self.gl;
@@ -229,9 +248,10 @@ impl Renderer {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(e.picture.texture));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(e.quad));
-            if e.cut != cut {
-                e.cut = cut;
-                let v = rows(cut);
+            let part = [e.part[0] as f32 / view[2] as f32, e.part[1] as f32 / view[3] as f32];
+            if e.cut != (cut, part) {
+                e.cut = (cut, part);
+                let v = rows(cut, part);
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4), glow::STREAM_DRAW);
             }
             gl.enable_vertex_attrib_array(0);
@@ -240,11 +260,11 @@ impl Renderer {
             gl.disable_vertex_attrib_array(3);
             gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 20, 0);
             gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 20, 12);
-            gl.use_program(Some(e.program));
-            gl.uniform_1_i32(e.at[0].as_ref(), 0);
-            gl.uniform_2_f32(e.at[1].as_ref(), 1.0 / view[2] as f32, 1.0 / view[3] as f32);
-            gl.uniform_3_f32(e.at[2].as_ref(), SHARE, LEAST, ALONG);
             if cut.1 > cut.0 {
+                gl.use_program(Some(e.program));
+                gl.uniform_1_i32(e.at[0].as_ref(), 0);
+                gl.uniform_2_f32(e.at[1].as_ref(), 1.0 / view[2] as f32, 1.0 / view[3] as f32);
+                gl.uniform_3_f32(e.at[2].as_ref(), SHARE, LEAST, ALONG);
                 gl.draw_arrays(glow::TRIANGLES, 0, 6);
             }
             if cut != (0.0, 1.0) {
@@ -313,9 +333,21 @@ mod tests {
         // It moves with the view, and all three parts are the whole picture, once.
         let up = band(&seen(0.2, Vec3::ZERO));
         assert!(up.0 < low && up.1 < high);
-        let v = rows(up);
+        let v = rows(up, [1.0; 2]);
         let area: f32 = v.chunks(30).map(|q| (q[11] - q[1]) * (q[5] - q[0])).sum();
         assert!((area - 4.0).abs() < 1e-5, "{area}");
+    }
+
+    #[test]
+    fn a_smaller_picture_is_shown_whole_on_the_screen() {
+        let screen = [0, 0, 960, 544];
+        assert_eq!([1.0, 0.9, 0.8].map(|s| part_of(screen, s)), [[960, 544], [864, 490], [768, 436]]);
+        let part = part_of(screen, 0.9);
+        let v = rows((0.0, 0.0), [part[0] as f32 / 960.0, part[1] as f32 / 544.0]);
+        // The screen's corners show the corners of what was drawn.
+        for p in v.chunks(5).filter(|p| p[3] > 0.0 && p[4] > 0.0) {
+            assert_eq!((p[0], p[1], p[3] * 960.0, (p[4] * 544.0).round()), (1.0, 1.0, 864.0, 490.0));
+        }
     }
 
     #[test]

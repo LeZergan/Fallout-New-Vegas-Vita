@@ -1099,6 +1099,7 @@ impl GameAi {
 
     /// One update of the AI (its packages carried out, the walks taken a step).
     pub fn step(&mut self, g: &mut fnv_game::Game<'static>, dt: f32) -> Vec<String> {
+        g.greet_budget_us = 4_000;
         self.let_go_of_moved(g);
         // The frame before the first area is in has time for this.
         self.furniture_facts(g);

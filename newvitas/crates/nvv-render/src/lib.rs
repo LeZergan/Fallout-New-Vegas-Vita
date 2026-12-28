@@ -65,6 +65,12 @@ uniform mediump vec3 u_sun_dir;
 uniform highp vec4 u_sink_rect;
 uniform highp float u_sink;
 uniform highp vec4 u_point;
+uniform mediump vec3 u_ambient;
+uniform mediump vec3 u_sun_col;
+uniform mediump vec3 u_point_col;
+// The fog's colour through the grade, but for its offset ([`fog_through`]).
+uniform mediump vec3 u_fog_col;
+uniform mediump vec3 u_grade_off;
 attribute highp vec3 a_pos;
 #ifdef PACKED
 // Cooked vertices: the normal on an unfolded octahedron, texture coordinates in steps.
@@ -76,15 +82,19 @@ attribute mediump vec3 a_nrm;
 attribute highp vec2 a_uv;
 attribute lowp vec4 a_col;
 varying highp vec2 v_uv;
-varying lowp vec4 v_col;
-varying mediump float v_light;
-varying mediump float v_point;
-varying mediump float v_fog;
+// All the light that falls here, what the fog leaves of it, and the opacity; what the fog adds
+// (graded), and the share that shows or the alpha it is cut at. The pixels only have the texture
+// left to do: a forest's leaves and ground are each drawn some times over, and light, fog and
+// grade for every pixel of them took the Vita 41 ms a frame at Jacobstown (2026-12-28).
+varying mediump vec4 v_lit;
+varying mediump vec4 v_add;
 #ifdef FADE
 // What comes or goes: (how far it is drawn, 1 / the band it fades over, the share of a
 // cell just loaded that shows, 1 for a cutout: lifted as below).
 uniform highp vec4 u_fade;
-varying mediump float v_keep;
+#ifdef CUTOUT
+uniform mediump float u_alpha_ref;
+#endif
 #endif
 #ifdef LIES
 // What lies on another surface: (0, 0, 0, the steps it is lifted off it).
@@ -146,100 +156,115 @@ void main() {
 #ifdef LIFT
     gl_Position.z -= (0.001 + 0.0000015 * gl_Position.w) * lift;
 #endif
-    v_light = max(dot(n, u_sun_dir), 0.0);
+    mediump float sun = max(dot(n, u_sun_dir), 0.0);
     // The point light: half-Lambert (so a face turned a little away still catches it) by
     // a fall-off to its radius; none at radius 0.
     highp vec3 pd = u_point.xyz - wp.xyz;
     highp float pl = length(pd);
-    v_point = (0.5 + 0.5 * dot(n, pd / max(pl, 1.0))) * clamp(1.0 - pl / max(u_point.w, 1.0), 0.0, 1.0) * step(1.0, u_point.w);
+    mediump float lamp = (0.5 + 0.5 * dot(n, pd / max(pl, 1.0))) * clamp(1.0 - pl / max(u_point.w, 1.0), 0.0, 1.0) * step(1.0, u_point.w);
 #ifdef PACKED
     v_uv = a_uv * u_uv_scale;
 #else
     v_uv = a_uv;
 #endif
-    v_col = a_col;
+    // The point light is added after the vertex colour (baked interiors keep their light
+    // there, dark where the Pip-Boy's is wanted).
+    v_lit = vec4(a_col.rgb * (u_ambient + u_sun_col * sun) + u_point_col * lamp, a_col.a);
     highp float away = length(wp.xyz - u_camera);
-    v_fog = fog_share(away);
+    mediump float fog = fog_share(away);
 #ifdef FALL
     // [NOLIGHT006.vso] (`nvv_cooked::falloff::opacity`).
     highp float side = clamp((abs(dot(n, (wp.xyz - u_camera) / max(away, 0.001))) - u_fade.x) * u_fade.y, 0.0, 1.0);
-    v_col = vec4(a_col.rgb, a_col.a * (u_fade.z + u_fade.w * side * side * (3.0 - 2.0 * side)));
+    v_lit.a *= u_fade.z + u_fade.w * side * side * (3.0 - 2.0 * side);
     // It goes at the end of its reach, and comes with its cell, bit by bit: a light's glow on a
     // floor came and went at once as one walked. What multiplies the picture goes to white, as in fog.
     mediump float keep = clamp((u_lies.x - away) * u_lies.y, 0.0, abs(u_lies.z));
-    v_col.a *= keep;
-    v_fog = mix(v_fog, 1.0, (1.0 - keep) * step(u_lies.z, 0.0));
+    v_lit.a *= keep;
+    fog = mix(fog, 1.0, (1.0 - keep) * step(u_lies.z, 0.0));
 #endif
+    v_lit.rgb *= 1.0 - fog;
+    v_add = vec4(u_fog_col * fog + u_grade_off, 1.0);
 #ifdef FADE
-    v_keep = clamp((u_fade.x - away) * u_fade.y, 0.0, u_fade.z);
+    v_add.w = clamp((u_fade.x - away) * u_fade.y, 0.0, u_fade.z);
+#ifdef CUTOUT
+    // A cut-out (grass, twigs) shrinks away by its picture's own alpha: the grain of what is
+    // solid left single dots standing over the tops of the grass.
+    v_add.w = mix(1.01, u_alpha_ref, min(v_add.w * 1.5, 1.0));
+#endif
 #endif
 }
 "#;
 
-pub(crate) const FS: &str = r#"
+/// The world's pixels: the texture in the light its corners were given (`VS`), through the grade.
+const FS: &str = r#"
 uniform sampler2D u_tex;
-uniform mediump float u_alpha_ref;
 uniform mediump float u_tex_alpha;
-uniform mediump vec3 u_ambient;
-uniform mediump vec3 u_sun_col;
-uniform mediump vec3 u_point_col;
-uniform lowp vec3 u_fog_col;
 uniform mediump vec3 u_grade_r;
 uniform mediump vec3 u_grade_g;
 uniform mediump vec3 u_grade_b;
-uniform mediump vec3 u_grade_off;
 varying highp vec2 v_uv;
-varying lowp vec4 v_col;
-varying mediump float v_light;
-varying mediump float v_point;
-varying mediump float v_fog;
-#ifdef SHINE
-// An actor's shine (the original's specular and environment light, `actors::shine`):
-// (specular strength, environment strength, glossiness).
-uniform mediump vec3 u_shine;
-varying mediump vec3 v_nrm;
-varying mediump vec3 v_half;
-varying mediump float v_rim;
-#endif
-#ifdef FADE
-varying mediump float v_keep;
+varying mediump vec4 v_lit;
+varying mediump vec4 v_add;
+#if defined(CUTOUT) && !defined(FADE)
+uniform mediump float u_alpha_ref;
 #endif
 void main() {
     lowp vec4 t = texture2D(u_tex, v_uv);
-    mediump float a = mix(v_col.a, t.a * v_col.a, u_tex_alpha);
+    mediump float a = v_lit.a * mix(1.0, t.a, u_tex_alpha);
 #ifdef CUTOUT
+#ifdef FADE
+    if (a < v_add.w) discard;
+#else
     if (a < u_alpha_ref) discard;
 #endif
+#else
 #ifdef FADE
     // Dissolved over the screen's pixels, as no order of drawing is needed so (the
     // original's BSFadeNode fades objects in and out by their distance).
     highp float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    // A cut-out (grass, twigs) shrinks away by its picture's own alpha instead: the grain left
-    // single dots standing over the tops of the grass.
-    if (u_alpha_ref > 0.0 ? a < mix(1.01, u_alpha_ref, min(v_keep * 1.5, 1.0)) : v_keep <= grain) discard;
+    if (v_add.w <= grain) discard;
 #endif
-    // The point light is added after the vertex colour (baked interiors keep their light
-    // there, dark where the Pip-Boy's is wanted).
+#endif
+    mediump vec3 c = t.rgb * v_lit.rgb;
+    gl_FragColor = vec4(vec3(dot(u_grade_r, c), dot(u_grade_g, c), dot(u_grade_b, c)) + v_add.rgb, a);
+}
+"#;
+
+/// The pixels of people and what they hold (`actors`): as the world's, with the shine of what they
+/// wear (the original's specular and environment light, `actors::shine`).
+pub(crate) const PEOPLE_FS: &str = r#"
+uniform sampler2D u_tex;
+uniform mediump vec3 u_grade_r;
+uniform mediump vec3 u_grade_g;
+uniform mediump vec3 u_grade_b;
+varying highp vec2 v_uv;
+varying mediump vec4 v_lit;
+varying mediump vec4 v_add;
+#ifdef CUTOUT
+uniform mediump float u_alpha_ref;
+#endif
 #ifdef SHINE
-    // People and what they carry have no light baked in: their vertex colour is their own, the
-    // tone of the skin on bodies and hands. Lit by a lamp without it, hands and necks went pale
-    // beside the face, whose tone is in its picture.
-    mediump vec3 c = t.rgb * v_col.rgb * (u_ambient + u_sun_col * v_light + u_point_col * v_point);
-#else
-    mediump vec3 c = t.rgb * (v_col.rgb * (u_ambient + u_sun_col * v_light) + u_point_col * v_point);
+// The highlight's glossiness and colour, and the light of the sky and ground that metal mirrors.
+uniform mediump float u_gloss;
+uniform mediump vec3 u_high;
+uniform mediump vec3 u_mirror;
+// The normal and the way half between the sun and the eye; how strong the mirrored light and the
+// highlight are here.
+varying mediump vec4 v_nrm;
+varying mediump vec4 v_half;
 #endif
+void main() {
+    lowp vec4 t = texture2D(u_tex, v_uv);
+    mediump float a = v_lit.a * t.a;
+#ifdef CUTOUT
+    if (a < u_alpha_ref) discard;
+#endif
+    mediump vec3 c = t.rgb * v_lit.rgb;
 #ifdef SHINE
-    // Blinn's highlight from the sun on the lit side, and the sky and ground the metal
-    // mirrors, stronger at grazing angles.
-    mediump float nh = max(dot(normalize(v_nrm), normalize(v_half)), 0.0);
-    // It comes in with the light: cut off at the shadow's edge, it went on and off all over a
-    // shirt the sun only grazed.
-    c += u_sun_col * (u_shine.x * pow(nh, u_shine.z) * clamp(v_light * 5.0, 0.0, 1.0));
-    c += (u_ambient + u_sun_col * 0.35) * (u_shine.y * (0.25 + 0.75 * v_rim));
+    // Blinn's highlight.
+    c += u_mirror * v_nrm.w + u_high * (v_half.w * pow(max(dot(normalize(v_nrm.xyz), v_half.xyz), 0.0), u_gloss));
 #endif
-    mediump vec3 f = mix(c, u_fog_col, v_fog);
-    mediump vec3 graded = vec3(dot(u_grade_r, f), dot(u_grade_g, f), dot(u_grade_b, f)) + u_grade_off;
-    gl_FragColor = vec4(graded, a);
+    gl_FragColor = vec4(vec3(dot(u_grade_r, c), dot(u_grade_g, c), dot(u_grade_b, c)) + v_add.rgb, a);
 }
 "#;
 
@@ -285,6 +310,14 @@ void main() {
     gl_FragColor = vec4(dot(u_grade_r, c) + u_grade_off.r, dot(u_grade_g, c) + u_grade_off.g, dot(u_grade_b, c) + u_grade_off.b, a);
 }
 "#;
+
+/// Which buffers go to main memory first, a test's: 1 vertices, 2 indices, 3 both. vitaGL gives
+/// `STATIC_DRAW` video memory while there is some.
+pub static ASIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn place(what: u8) -> u32 {
+    if ASIDE.load(std::sync::atomic::Ordering::Relaxed) & what != 0 { glow::DYNAMIC_DRAW } else { glow::STATIC_DRAW }
+}
 
 /// Bytes per interleaved vertex: position 3f, normal 3f, uv 2f, colour 4ub.
 pub const VERTEX_BYTES: i32 = 36;
@@ -461,11 +494,16 @@ pub struct Renderer {
     pub gl: glow::Context,
     /// The world's edges are made smooth on its way to the screen ([`edges`]).
     pub smooth: edges::Smooth,
+    /// The world is drawn at this share of the screen's size each way, and made larger on its way
+    /// to the screen; the interface is as sharp as ever. 1: on the screen itself.
+    pub share: f32,
+    /// `share` may be less than 1 sometime: the picture for it is made at once, while there is room.
+    pub may_shrink: bool,
     edges: Option<Result<edges::Edges, String>>,
     /// [plain, cutout]: without and with `discard`.
     programs: [(glow::Program, Uniforms); 2],
-    /// The same two for cooked pages ([`packed`]), and one for what fades in or out.
-    packed_programs: [(glow::Program, Uniforms); 5],
+    /// The same two for cooked pages ([`packed`]), and those for what fades in or out.
+    packed_programs: [(glow::Program, Uniforms); 6],
     packed: packed::State,
     /// How far off cooked geometry may be drawn from afar, in pixels (`cooked::LOD_PIXELS`).
     pub lod_pixels: f32,
@@ -531,7 +569,7 @@ impl Renderer {
             let prelude = if vita { PRELUDE_VITA } else { PRELUDE_DESKTOP };
             let plain = build_program(&gl, prelude, vita, "")?;
             let cutout = build_program(&gl, prelude, vita, "#define CUTOUT\n")?;
-            let packed_programs = [build_program(&gl, prelude, vita, "#define PACKED\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n#define LIES\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FADE\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FALL\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define LIES\n#define LIFT\n")?];
+            let packed_programs = [build_program(&gl, prelude, vita, "#define PACKED\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n#define LIES\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FADE\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define FALL\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define LIES\n#define LIFT\n")?, build_program(&gl, prelude, vita, "#define PACKED\n#define CUTOUT\n#define FADE\n#define LIFT\n")?];
             let sky = build_sky_program(&gl, prelude, vita)?;
             let mut textures = texture::TextureCache::new(&gl);
             if vita {
@@ -539,7 +577,7 @@ impl Renderer {
                 textures.gxm_direct = true; // full DXT mip chains through gxm_tex
                 textures.budget_bytes = 38 * 1024 * 1024;
             }
-            Ok(Renderer { gl, smooth: Default::default(), edges: None, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, people_pixels: actors::LOD_PIXELS, lamps: Vec::new(), split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, actor_given: None, shadows: None, vita, textures, stats: FrameStats::default(), origin: Vec3::ZERO, behind: None, seen_from: Mat4::IDENTITY, mirrors: Default::default() })
+            Ok(Renderer { gl, smooth: Default::default(), share: 1.0, may_shrink: false, edges: None, programs: [plain, cutout], packed_programs, packed: Default::default(), current: 0,lod_pixels: cooked::LOD_PIXELS, people_pixels: actors::LOD_PIXELS, lamps: Vec::new(), split_alpha: true, emittance: Default::default(), sky, sky_grade: NO_GRADE, actor_programs: None, actor_given: None, shadows: None, vita, textures, stats: FrameStats::default(), origin: Vec3::ZERO, behind: None, seen_from: Mat4::IDENTITY, mirrors: Default::default() })
         }
     }
 
@@ -556,7 +594,7 @@ impl Renderer {
         unsafe {
             let vbo = gl.create_buffer()?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.buffer_data_size(glow::ARRAY_BUFFER, vertex_bytes as i32, glow::STATIC_DRAW);
+            gl.buffer_data_size(glow::ARRAY_BUFFER, vertex_bytes as i32, place(1));
             if !stored(gl, glow::ARRAY_BUFFER, vertex_bytes) {
                 gl.delete_buffer(vbo);
                 self.textures.no_room = true;
@@ -570,7 +608,7 @@ impl Renderer {
                 }
             };
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
-            gl.buffer_data_size(glow::ELEMENT_ARRAY_BUFFER, index_bytes as i32, glow::STATIC_DRAW);
+            gl.buffer_data_size(glow::ELEMENT_ARRAY_BUFFER, index_bytes as i32, place(2));
             if !stored(gl, glow::ELEMENT_ARRAY_BUFFER, index_bytes) {
                 gl.delete_buffer(vbo);
                 gl.delete_buffer(ibo);
@@ -1037,7 +1075,8 @@ pub(crate) unsafe fn set_frame(gl: &glow::Context, program: glow::Program, u: &U
     gl.uniform_3_f32(u.sun_dir.as_ref(), light.sun_dir.x, light.sun_dir.y, light.sun_dir.z);
     gl.uniform_3_f32(u.sun_col.as_ref(), light.sun_col.x, light.sun_col.y, light.sun_col.z);
     gl.uniform_3_f32(u.ambient.as_ref(), light.ambient.x, light.ambient.y, light.ambient.z);
-    gl.uniform_3_f32(u.fog_col.as_ref(), light.fog_col.x, light.fog_col.y, light.fog_col.z);
+    let fog = fog_through(&light.grade, light.fog_col);
+    gl.uniform_3_f32(u.fog_col.as_ref(), fog.x, fog.y, fog.z);
     gl.uniform_1_f32(u.fog_near.as_ref(), light.fog_near);
     gl.uniform_1_f32(u.fog_far.as_ref(), light.fog_far);
     set_haze(gl, &u.haze, light);
@@ -1073,6 +1112,11 @@ pub(crate) fn grade_of_added(grade: &[f32; 12]) -> [f32; 12] {
     std::array::from_fn(|i| if i < 9 { grade[i] } else { 0.0 })
 }
 
+/// The fog's colour through `grade`, but for its offset: the world's corners add that.
+pub(crate) fn fog_through(g: &[f32; 12], fog: Vec3) -> Vec3 {
+    Vec3::new(Vec3::from_slice(&g[0..3]).dot(fog), Vec3::from_slice(&g[3..6]).dot(fog), Vec3::from_slice(&g[6..9]).dot(fog))
+}
+
 /// `c` through `grade`, as the shaders do it.
 fn graded(grade: &[f32; 12], c: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|r| ((0..3).map(|k| grade[r * 3 + k] * c[k]).sum::<f32>() + grade[9 + r]).clamp(0.0, 1.0))
@@ -1085,11 +1129,27 @@ pub(crate) unsafe fn set_grade(gl: &glow::Context, u: &[Option<glow::UniformLoca
     }
 }
 
+/// A shader's text with the Vita's own half-size numbers where it asks for medium precision. vitaGL
+/// drops the word and makes them all full ones; what a corner hands to the pixels is kept in the
+/// graphics chip's memory for triangles, and with too much of it there a frame is drawn in parts:
+/// the Securitron vault 15 frames a second instead of 29, Jacobstown 21 (the Vita, 2026-12-28).
+/// Texture places stay whole: a half has too few steps for them.
+fn halves(src: &str, pixels: bool) -> String {
+    let src = src.replace("varying mediump vec4 ", "varying half4 ").replace("varying lowp vec4 ", "varying half4 ");
+    if !pixels {
+        return src;
+    }
+    // The pixels' own sums as well: inside `main` alone, what the program is given stays as vitaGL sets it.
+    ["\n    mediump ", "\n    lowp "].iter().fold(src, |s, word| s.replace(&format!("{word}vec4 "), "\n    half4 ").replace(&format!("{word}vec3 "), "\n    half3 ").replace(&format!("{word}float "), "\n    half "))
+}
+
+
 /// Compiles both stages with `defines` after the prelude and links them.
 pub(crate) unsafe fn compile(gl: &glow::Context, program: glow::Program, prelude: &str, vita: bool, defines: &str, vs: &str, fs: &str) -> Result<(), String> {
     let compile_stage = |kind: u32, src: &str| -> Result<glow::Shader, String> {
         let s = gl.create_shader(kind)?;
         let fs_precision = if vita && kind == glow::FRAGMENT_SHADER { "precision mediump float;\n" } else { "" };
+        let src = if vita { halves(src, kind == glow::FRAGMENT_SHADER) } else { src.to_string() };
         gl.shader_source(s, &format!("{prelude}{defines}{fs_precision}{src}"));
         gl.compile_shader(s);
         if !gl.get_shader_compile_status(s) {
@@ -1259,6 +1319,17 @@ mod depth_precision_tests {
             }
         }
         (miss, all)
+    }
+
+    #[test]
+    fn what_the_corners_hand_on_is_in_halves_on_the_vita() {
+        let (corners, pixels) = (super::halves(super::VS, false), super::halves(super::FS, true));
+        for text in [&corners, &pixels] {
+            assert!(text.contains("varying half4 v_lit;") && text.contains("varying half4 v_add;"));
+            assert!(text.contains("varying highp vec2 v_uv;"));
+        }
+        assert!(pixels.contains("    half3 c = ") && pixels.contains("uniform mediump vec3 u_grade_r;"));
+        assert!(corners.contains("    mediump vec3 n = "));
     }
 
     /// `LIFT` in the vertex shader: a piece lying on a floor covers it, near and far, also

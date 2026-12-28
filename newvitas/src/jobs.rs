@@ -236,6 +236,38 @@ pub fn start_first() {
     crate::info!("Jobs: {started} threads for the places around the player");
 }
 
+/// The physics steps' own thread, ahead of [`start_first`]'s.
+const STEP_PRIORITY: i32 = FIRST_PRIORITY - 2;
+
+/// Runs a physics step begun beside the drawing, on a thread of its own: behind the reads of new
+/// cells in [`spawn_first`]'s queue none had begun by the next frame, which then did the step
+/// itself (12 to 14 ms at once while running over a cell's border, the Vita, 2026-12-28).
+pub fn spawn_step(job: Box<dyn FnOnce() + Send>) {
+    static QUEUE: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let spawned = std::thread::Builder::new().name("nv_steps".into()).stack_size(1024 * 1024).spawn(move || {
+            cpu::allow_cores();
+            unsafe {
+                crate::sys::sceKernelChangeThreadPriority(0, STEP_PRIORITY);
+            }
+            for job in rx {
+                let t0 = crate::now_us();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                add_busy(crate::now_us() - t0);
+            }
+        });
+        spawned.is_ok().then(|| std::sync::Mutex::new(tx))
+    });
+    let left = match queue {
+        Some(tx) => tx.lock().unwrap_or_else(|p| p.into_inner()).send(job).err().map(|e| e.0),
+        None => Some(job),
+    };
+    if let Some(job) = left {
+        spawn_first(job);
+    }
+}
+
 /// One thread for the sounds asked for ahead of their need, behind everything else.
 pub fn spawn_sound(job: Box<dyn FnOnce() + Send>) {
     static QUEUE: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>>> = std::sync::OnceLock::new();

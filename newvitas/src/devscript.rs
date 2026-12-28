@@ -527,12 +527,25 @@ impl Script {
                 }
                 true
             }
+            // `vsync 0`: no waiting for the display, to see what a frame costs; `vsync 2` as it is played.
+            "vsync" => {
+                crate::gfx::lab_swap(num(1, 2.0) as i32);
+                true
+            }
             // Pixels a level of detail may be off by (`Renderer::lod_pixels`), held: `lodpx`
             // alone gives it back to the quality.
             "lodpx" => {
                 if let Some(w) = world {
                     w.dev_lod_px = words.get(1).and_then(|q| q.parse().ok());
                     crate::info!("Script: level of detail pixels {:?}", w.dev_lod_px);
+                }
+                true
+            }
+            // The share of the screen's size the world is drawn at, held: `share 0.9`; alone gives it back.
+            "share" => {
+                if let Some(w) = world {
+                    w.dev_share = words.get(1).and_then(|q| q.parse().ok());
+                    crate::info!("Script: the world at {:?} of the screen's size", w.dev_share);
                 }
                 true
             }
@@ -574,6 +587,8 @@ impl Script {
                 // SAFETY: vitaGL's counters, written by this thread.
                 let (frame, spilled) = unsafe { (sys::nvv_unif_frame, sys::nvv_unif_spilled) };
                 info!("Script: uniforms: {:.2} MiB in the last frame, {:.1} MiB beside the ring so far", frame as f32 / 1048576.0, spilled as f32 / 1048576.0);
+                let b: Vec<u32> = crate::gfx::BEHINDS.iter().map(|b| b.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+                info!("Script: pictures ready 0, 1, 2, more refreshes behind their turn since the last: {b:?}");
                 true
             }
             other => {

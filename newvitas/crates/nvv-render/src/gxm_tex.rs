@@ -38,6 +38,7 @@ mod ffi {
     use core::ffi::{c_int, c_uint, c_void};
     extern "C" {
         pub fn vglForceAllocAligned(alignment: c_uint, size: c_uint, for_gpu: u8) -> *mut c_void;
+        pub fn vgl_memalign(alignment: usize, size: usize, pool: c_uint) -> *mut c_void;
         pub fn vglFree(at: *mut c_void);
         pub fn vglSetupTexture(target: c_uint, data: *mut c_void, format: c_uint, ty: c_uint, w: c_int, h: c_int, mips: c_int);
     }
@@ -97,11 +98,26 @@ pub struct Pour {
     done: usize,
 }
 
+/// Whether what is poured lies in the contiguous part of main memory first: vitaGL turns there last, so on the
+/// Vita's own system it is free while the video memory is full to the last MiB.
+static SPARE_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn spare_first(on: bool) {
+    SPARE_FIRST.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Pour {
     /// Room for `len` bytes; None when there is none (or off the Vita).
     #[cfg(target_os = "vita")]
     pub fn begin(len: usize) -> Option<Pour> {
-        let at = unsafe { ffi::vglForceAllocAligned(256, len as u32, 1) }.cast::<u8>();
+        const PHYCONT: u32 = 2;
+        let spare = SPARE_FIRST.load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: both give a block of the size asked for, mapped for the GPU, or null.
+        let at = unsafe {
+            let at = if spare { ffi::vgl_memalign(256, len, PHYCONT) } else { core::ptr::null_mut() };
+            if at.is_null() { ffi::vglForceAllocAligned(256, len as u32, 1) } else { at }
+        }
+        .cast::<u8>();
         (!at.is_null()).then_some(Pour { at, len, done: 0 })
     }
 

@@ -123,8 +123,24 @@ struct FrameStats {
     tris: u64,
 }
 
+/// Every frame's time in a test build's log, a line for each second (`TIMES 33 33 34 ...`): averages hide single
+/// late frames.
+#[cfg(feature = "devscript")]
+fn every_frame(interval: u64) {
+    static SECOND: std::sync::Mutex<(u64, String)> = std::sync::Mutex::new((0, String::new()));
+    let mut s = SECOND.lock().unwrap_or_else(|e| e.into_inner());
+    s.0 += interval;
+    let _ = std::fmt::Write::write_fmt(&mut s.1, format_args!(" {:.1}", interval as f32 / 1000.0));
+    if s.0 >= 1_000_000 {
+        info!("TIMES{}", s.1);
+        *s = (0, String::with_capacity(256));
+    }
+}
+
 impl FrameStats {
     fn add(&mut self, interval: u64, cpu: u64) {
+        #[cfg(feature = "devscript")]
+        every_frame(interval);
         self.frames += 1;
         self.over_34 += u32::from(interval > 34_000);
         self.interval_sum += interval;
@@ -544,7 +560,9 @@ fn main() {
                 w.note_present(present_us, waited_us);
                 let f = w.frame(&pad, tap, back_tap, dt);
                 w.note_frame(now_us() - start);
-                w.pace_quality(interval as f32 > config::FRAME_BUDGET_MS * 1200.0);
+                let late = interval as f32 > config::FRAME_BUDGET_MS * 1200.0;
+                // The processor long done and waiting: the graphics chip was late.
+                w.pace_quality(late, nvv_game::share::Seen { behind: gfx::behind(), late: late && present_us > 12_000 });
                 stats.draws = f.draws;
                 stats.tris = f.triangles;
                 if frame % config::STATS_EVERY_FRAMES == 0 {

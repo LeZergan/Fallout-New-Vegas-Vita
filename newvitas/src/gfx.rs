@@ -102,12 +102,22 @@ pub fn init() -> Option<Gfx> {
         }
         sys::vglSetCircularPoolSize(config::GL_CIRCULAR_POOL);
         sys::vglSetParamBufferSize(config::GXM_PARAMETER_BUFFER);
+        // With one, a frame's world could not be begun in its own picture before the graphics chip was done with the
+        // last frame's: the two took turns, 11 ms more a frame in Jacobstown (the Vita, 2026-12-28).
+        sys::vglSetupRenderTargetScenesNum(1, 3);
         // Other sizes, to compare.
         #[cfg(feature = "devscript")]
-        for mib in [8, 16, 32, 40, 48] {
+        for mib in [8, 12, 16, 20, 32, 40, 48] {
             if crate::blackbox::lab(&format!("pb{mib}")) {
                 sys::vglSetParamBufferSize(mib << 20);
                 crate::info!("Lab: a parameter buffer of {mib} MiB");
+            }
+        }
+        #[cfg(feature = "devscript")]
+        for (word, what) in [("verts-aside", 1), ("indices-aside", 2)] {
+            if crate::blackbox::lab(word) {
+                nvv_render::ASIDE.fetch_or(what, Ordering::Relaxed);
+                crate::info!("Lab: {word}");
             }
         }
     }
@@ -123,6 +133,10 @@ pub fn init() -> Option<Gfx> {
         _ => (0, sys::SCE_GXM_MULTISAMPLE_NONE),
     };
     SAMPLES.store(samples, Ordering::Relaxed);
+    #[cfg(target_os = "vita")]
+    unsafe {
+        sys::vglSetDisplayCallback(picture_ready)
+    };
     // The sizes the Vita's display scales up itself (the user's port, nvv_render.c
     // `nvv_render_set_resolution`); vitaGL pads the rows to 64 pixels as that port did.
     let (width, height) = match std::fs::read_to_string(config::RESOLUTION_FILE).ok().and_then(|t| t.trim().parse().ok()) {
@@ -211,6 +225,43 @@ pub fn timer_pacing() -> bool {
 /// Vblanks per flip: 1 under the timer pacer, else 2 (a steady 30 fps from the display).
 pub fn swap_interval() -> i32 {
     if timer_pacing() { config::SWAP_INTERVAL } else { 2 }
+}
+
+/// Lab: so many refreshes a picture from now on; 0 waits for none, and a frame takes as long as the slower of
+/// the processor and the graphics chip.
+#[cfg(feature = "devscript")]
+pub fn lab_swap(n: i32) {
+    unsafe { sys::eglSwapInterval(core::ptr::null_mut(), n) };
+}
+
+/// The refresh at which the picture shown has been up for its time, and the most refreshes that one was not ready
+/// by then since last asked ([`behind`]).
+static TURN: AtomicU32 = AtomicU32::new(0);
+static BEHIND: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "devscript")]
+pub static BEHINDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// The display queue's thread: a picture is ready, and the one before it has been up for its time (vitaGL's
+/// `display_queue_callback` waits for that at its end, `sceDisplayWaitVblankStartMulti`).
+#[cfg(target_os = "vita")]
+extern "C" fn picture_ready(_: *mut core::ffi::c_void) {
+    let now = unsafe { sys::sceDisplayGetVcount() } as u32;
+    let turn = TURN.load(Ordering::Relaxed);
+    let behind = now.wrapping_sub(turn);
+    // (A stand still, a load: begun anew.)
+    let behind = if behind > 20 { 0 } else { behind };
+    BEHIND.fetch_max(behind, Ordering::Relaxed);
+    #[cfg(feature = "devscript")]
+    BEHINDS[behind.min(3) as usize].fetch_add(1, Ordering::Relaxed);
+    let next = if behind == 0 { now.wrapping_add(2) } else { turn.wrapping_add(2) };
+    // Shown at the next refresh at the soonest.
+    TURN.store(if next.wrapping_sub(now) as i32 >= 1 { next } else { now.wrapping_add(1) }, Ordering::Relaxed);
+}
+
+/// How many refreshes late the graphics chip was with a picture, at the most, since this was last asked
+/// (`nvv_game::share`).
+pub fn behind() -> u32 {
+    BEHIND.swap(0, Ordering::Relaxed)
 }
 
 pub fn present() {

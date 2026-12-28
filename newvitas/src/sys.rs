@@ -260,6 +260,8 @@ extern "C" {
     pub fn vglSetupGarbageCollector(priority: c_int, affinity: c_int);
     pub fn vglSetCircularPoolSize(size: c_uint);
     pub fn vglSetParamBufferSize(size: c_uint);
+    /// Scenes a frame the render targets hold: the screen's, and each framebuffer's.
+    pub fn vglSetupRenderTargetScenesNum(display: u8, framebuffers: u8);
     /// `vitagl/uniform_ring.patch`: uniform bytes of the last whole frame, and those that
     /// did not fit vitaGL's 2 MiB ring beside the frames in flight.
     #[cfg(feature = "devscript")]
@@ -291,6 +293,8 @@ extern "C" {
     pub fn vglMemTotal(ty: c_uint) -> usize;
     pub fn eglSwapInterval(display: *mut c_void, interval: c_int) -> c_uint;
     pub fn vglSwapBuffers(has_commondialog: u8);
+    /// Called by the display queue when a picture is ready and its turn has come, before it is shown.
+    pub fn vglSetDisplayCallback(callback: extern "C" fn(*mut c_void));
     pub fn vglGetProcAddress(name: *const c_char) -> *mut c_void;
     pub fn vglMemFree(ty: c_uint) -> usize;
     /// vitaGL's own start of the shader compiler (done at the first shader otherwise): 0 when
@@ -298,6 +302,8 @@ extern "C" {
     pub fn start_shader_compiler() -> u8;
     pub fn vglAlloc(size: c_uint, ty: c_uint) -> *mut c_void;
     pub fn sceDisplayGetFrameBuf(buf: *mut SceDisplayFrameBuf, sync: c_int) -> c_int;
+    /// The screen's refreshes since the console was started.
+    pub fn sceDisplayGetVcount() -> c_int;
     pub fn sceDisplaySetFrameBuf(buf: *const SceDisplayFrameBuf, sync: c_int) -> c_int;
     pub fn glClearColor(r: f32, g: f32, b: f32, a: f32);
     pub fn glClear(mask: c_uint);

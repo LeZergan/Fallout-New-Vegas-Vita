@@ -59,6 +59,13 @@ pub fn gl_ram_free_seen() -> usize {
     GL_RAM_FREE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static SPARE_FREE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What vitaGL's contiguous share of main memory had free at the last [`report`]: it turns there last.
+pub fn spare_free_seen() -> usize {
+    SPARE_FREE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`vram_low`], but under GameOS what does not fit in video memory goes into the large share
 /// of main memory there: only when that runs short too.
 pub fn gpu_low(vram_free: usize, ram_free: usize, gameos: bool) -> bool {
@@ -160,6 +167,8 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
     let heap = unsafe { sys::mallinfo() }.uordblks;
     let gl_ram_free = unsafe { sys::vglMemFree(sys::VGL_MEM_RAM) };
     let gl_vram_free = unsafe { sys::vglMemFree(sys::VGL_MEM_VRAM) };
+    let gl_spare_free = unsafe { sys::vglMemFree(sys::VGL_MEM_SLOW) };
+    SPARE_FREE.store(gl_spare_free.max(1), std::sync::atomic::Ordering::Relaxed);
     // Never 0 once asked: a pool with nothing left counted as "not known", so nothing was
     // given back when it was needed most (2026-12-25).
     VRAM_FREE.store(gl_vram_free.max(1), std::sync::atomic::Ordering::Relaxed);
@@ -177,7 +186,7 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
     let granted = *GRANTED.lock().unwrap();
     crate::info!(
         "MEM {label} | RAM now {:.1} peak {:.1} / {:.0} MiB (heap {:.1}/{:.0}, glRAM {:.1}/{:.0}, arena {:.0}, DMR +{:.0}, free {:.1}) \
-         | VMEM now {:.1} peak {:.1} / {:.0} MiB (pool {:.1}, free {:.1}) | phycont free {:.1}",
+         | VMEM now {:.1} peak {:.1} / {:.0} MiB (pool {:.1}, free {:.1}) | phycont free {:.1}, of the pool {:.1}",
         mib(ram_now),
         mib(ram_peak),
         mib(config::RAM_CEILING as u64),
@@ -195,6 +204,7 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
         mib(gl_vram_pool as u64),
         mib(f.cdram as u64),
         mib(f.phycont as u64),
+        mib(gl_spare_free as u64),
     );
     #[cfg(all(target_os = "vita", feature = "devscript"))]
     crate::info!("MEM largest block of the heap to be had: {:.1} MiB", mib(largest() as u64));

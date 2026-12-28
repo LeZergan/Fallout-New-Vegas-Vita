@@ -85,11 +85,14 @@ pub struct Quality {
     fresh: u32,
     /// Held where it is (tests).
     pub held: bool,
+    /// The place the player is in, and what the ones before could bear.
+    place: u64,
+    borne: std::collections::HashMap<u64, f32>,
 }
 
 impl Default for Quality {
     fn default() -> Self {
-        Quality { at: 1.0, shown: 1.0, frames: 0, late: 0, good: 0, steady: 0, patience: PATIENCE, since_up: u32::MAX, fresh: 0, held: false }
+        Quality { at: 1.0, shown: 1.0, frames: 0, late: 0, good: 0, steady: 0, patience: PATIENCE, since_up: u32::MAX, fresh: 0, held: false, place: 0, borne: Default::default() }
     }
 }
 
@@ -141,8 +144,19 @@ impl Quality {
         false
     }
 
-    /// Another place: what was learned of the last one is forgotten, what is drawn stays.
-    pub fn moved(&mut self) {
+    /// Another place, behind a loading picture: all of it is drawn, or what it could bear the last time. (What the
+    /// last place could bear stayed: after Jacobstown the litter of Goodsprings came in bit by bit for a minute
+    /// and a half, the Vita's log of 2026-12-28; the user saw things load and unload all the time.)
+    pub fn moved(&mut self, place: u64) {
+        if self.held {
+            return;
+        }
+        if self.borne.len() > 64 {
+            self.borne.clear();
+        }
+        self.borne.insert(self.place, self.at);
+        self.place = place;
+        self.at = self.borne.get(&place).copied().unwrap_or(1.0);
         (self.frames, self.late, self.good, self.steady, self.patience, self.since_up) = (0, 0, 0, 0, PATIENCE, u32::MAX);
         self.fresh = FRESH;
     }
@@ -194,15 +208,31 @@ mod tests {
         play(&mut q, 10, -1.0);
         assert_eq!((q.at(), q.reach().small, q.reach().fewer_shadows, q.reach().glow, q.reach().people), (0.0, 2000.0, 1, 0.0, 4.0));
         assert_eq!(q.reach().pixels, 1.0);
-        q.moved();
+        q.moved(1);
+        assert_eq!(q.at(), 1.0, "a place not seen yet is drawn whole");
         play(&mut q, 80, 1.0);
         assert_eq!(q.at(), 1.0);
     }
 
     #[test]
+    fn a_place_is_as_it_was_left() {
+        let mut q = Quality::default();
+        q.moved(7);
+        play(&mut q, 4, 0.25);
+        let at = q.at();
+        assert!(at <= 0.25);
+        q.moved(8);
+        play(&mut q, 4, 1.0);
+        assert_eq!((q.at(), q.reach().small), (1.0, 3500.0));
+        q.moved(7);
+        q.frame(false);
+        assert_eq!((q.at(), q.reach().small), (at, LEAST.0 + (BEST.0 - LEAST.0) * at));
+    }
+
+    #[test]
     fn a_new_place_too_heavy_is_light_enough_at_once() {
         let mut q = Quality::default();
-        q.moved();
+        q.moved(1);
         // Two steps in eight late frames, drawn at once.
         for _ in 0..9 {
             q.frame(q.at() > 0.5);
@@ -210,7 +240,7 @@ mod tests {
         assert_eq!((q.at(), q.reach().small), (0.5, 2750.0));
         // A late frame or two of a new place's first change nothing.
         let mut q = Quality::default();
-        q.moved();
+        q.moved(1);
         assert!(!(0..90).any(|i| q.frame(i < 3)));
     }
 

@@ -7,7 +7,7 @@ static LEFT_OUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 
 /// The parts, by name. `pixels`: all of it drawn, but only a small window of it kept, so what
 /// is left is the cost of the corners.
-pub const PARTS: [&str; 9] = ["sprites", "shadows", "marks", "sky", "water", "blended", "cutout", "pixels", "glass"];
+pub const PARTS: [&str; 13] = ["sprites", "shadows", "marks", "sky", "water", "blended", "cutout", "pixels", "glass", "layers", "far", "ground", "objects"];
 
 /// Leaves the parts named out from now on, all others drawn.
 #[cfg(feature = "plan-trace")]

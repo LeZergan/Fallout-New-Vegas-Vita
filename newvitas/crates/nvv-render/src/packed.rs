@@ -91,7 +91,7 @@ struct Set {
 }
 
 pub(crate) struct State {
-    given: [Option<Given>; 5],
+    given: [Option<Given>; 6],
     set: Option<Set>,
     /// The frame's.
     light: Lighting,
@@ -164,7 +164,7 @@ impl Renderer {
         if tested && look.texture.is_none() {
             return;
         }
-        if (look.alpha.blended() && crate::without::left_out(5)) || (tested && crate::without::left_out(6)) {
+        if (look.alpha.blended() && crate::without::left_out(5)) || (tested && crate::without::left_out(6)) || (look.layer && crate::without::left_out(9)) {
             return;
         }
         let blend = look.alpha.blended().then_some(Onto::of(look.alpha));
@@ -172,7 +172,7 @@ impl Renderer {
         let falloff = nvv_cooked::falloff::of(look.falloff).filter(|_| blend.is_some());
         // What is blended lies on something as a cut-out does (`LIFT` in the shader): the falloff's
         // program with none.
-        let program = if blend.is_some() { 3 } else if fade.is_some() { 2 } else if look.lies > 0 && !tested { 4 } else { usize::from(tested || !self.split_alpha) };
+        let program = if blend.is_some() { 3 } else if fade.is_some() { if tested || !self.split_alpha { 5 } else { 2 } } else if look.lies > 0 && !tested { 4 } else { usize::from(tested || !self.split_alpha) };
         // How far it is lifted: the ground's layers half a step, so that a road on the ground (one)
         // is over them; a cut-out or a stain one, or more on what is lifted itself.
         let lift = if look.layer { 0.5 } else { look.lies.max(u8::from(tested || blend.is_some())) as f32 };
@@ -214,7 +214,7 @@ impl Renderer {
             if differs(&|g| g.model != give.model) {
                 gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &give.model);
             }
-            let cuts = tested || program == 2;
+            let cuts = matches!(program, 1 | 5);
             if program >= 1 && differs(&|g| g.fade != give.fade) {
                 gl.uniform_4_f32(u.fade.as_ref(), give.fade[0], give.fade[1], give.fade[2], give.fade[3]);
             }
@@ -249,7 +249,7 @@ impl Renderer {
                     }
                 }
                 let (fog, grade) = crate::blended_look(look.alpha, light.fog_col, &light.grade);
-                three(&u.fog_col, fog);
+                three(&u.fog_col, crate::fog_through(&grade, fog));
                 crate::set_grade(gl, &u.grade, &grade);
             }
             // The reference is only set where it is read.

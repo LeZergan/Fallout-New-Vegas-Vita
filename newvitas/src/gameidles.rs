@@ -131,6 +131,9 @@ const LIFE_EVERY: f32 = 1.0;
 /// vault of Securitrons, all come into sight at once, was asked whole every 2 s: 22 ms of that
 /// frame on the Vita (2026-12-25).
 const STANDING_LOOKS: usize = 2;
+/// Those who look for something to do in one frame: each asks the idle tree, and several at once
+/// took 10 ms on the Strip (the Vita, 2026-12-28). The others look in the next frames.
+const PICKS: u32 = 1;
 /// Seconds between two looks at who needs a stimpak, and before one whose idle was broken
 /// off tries again [design].
 const STIMPAK_EVERY: f32 = 0.25;
@@ -430,6 +433,7 @@ impl IdleDriver {
             self.look_check.retain(|a, _| keep.contains(a));
         }
         let mut looks = STANDING_LOOKS;
+        let mut picks = PICKS;
         for k in 0..self.life_near.len() {
             let i = self.life_near[k];
             let (Some(p), Some(st)) = (actors.placed.get(i), actors.states.get(i)) else { continue };
@@ -504,6 +508,10 @@ impl IdleDriver {
                     continue;
                 }
                 if c.2.is_none() {
+                    if picks == 0 {
+                        continue;
+                    }
+                    picks -= 1;
                     let mut seed = self.seed;
                     for _ in 0..coll.idles.len().max(1) {
                         let roll = |n: usize| {
@@ -551,9 +559,10 @@ impl IdleDriver {
             };
             let check = self.fidget_check.entry(id).or_insert_with(|| first_check(id.0, kind));
             *check -= dt;
-            if *check > 0.0 || busy {
+            if *check > 0.0 || busy || picks == 0 {
                 continue;
             }
+            picks -= 1;
             *check = FIDGET_CHECK_SECONDS;
             if (kind == FidgetKind::WeaponAway && (g.draws_weapon(id) || g.fidget_held_off(id))) || (kind == FidgetKind::Calm && g.draws_weapon(id)) {
                 continue;

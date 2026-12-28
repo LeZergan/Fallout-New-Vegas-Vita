@@ -13,13 +13,12 @@ use std::collections::HashMap;
 /// A greeting check under way ([`GameLayer::can_talk_step`]).
 pub struct TalkScan {
     pub actor: u32,
-    lines: Option<Vec<FormId>>,
-    next: usize,
+    greetings: fnv_game::dialogue::GreetingScan,
 }
 
 impl TalkScan {
     pub fn new(actor: u32) -> TalkScan {
-        TalkScan { actor, lines: None, next: 0 }
+        TalkScan { actor, greetings: Default::default() }
     }
 }
 use std::io::{Read, Seek, SeekFrom};
@@ -446,20 +445,8 @@ impl GameLayer {
         if g.dialogue.is_some() || g.is_dead(actor) || g.is_talking(actor) {
             return Some(false);
         }
-        let Some(topic) = g.data.greeting else { return Some(false) };
-        let lines = scan.lines.get_or_insert_with(|| g.data.lines_tried(topic));
         let t0 = crate::now_us();
-        while scan.next < lines.len() {
-            let line = lines[scan.next];
-            scan.next += 1;
-            if g.can_say(actor, Some(FormId::PLAYER_REF), line) {
-                return Some(true);
-            }
-            if crate::now_us() - t0 >= budget_us {
-                return None;
-            }
-        }
-        Some(false)
+        g.greeting_step(&mut scan.greetings, actor, || crate::now_us() - t0 < budget_us)
     }
 
     /// The player starts talking to `actor`. Ok(true): a conversation opened; Ok(false): the
@@ -470,7 +457,8 @@ impl GameLayer {
         matches!(self, GameLayer::Running(g, ..) if busy_saying(g, FormId(actor)))
     }
 
-    pub fn talk_start(&mut self, actor: u32) -> Result<bool, String> {
+    /// (`scan`: a check that has just found a greeting.)
+    pub fn talk_start(&mut self, actor: u32, scan: Option<&TalkScan>) -> Result<bool, String> {
         let GameLayer::Running(g, ..) = self else { return Err("the game layer is not running".into()) };
         // Not while the actor says a line: a conversation cuts it without its end script,
         // and the opening's lines carry the next step in theirs (Doc Mitchell's line after
@@ -488,7 +476,10 @@ impl GameLayer {
             g.wake_talk = Some((FormId(actor), g.time));
             return Err(format!("{} is asleep: it wakes and gets up first", g.data.name(FormId(actor))));
         }
-        g.start_dialogue(FormId(actor), None)?;
+        match scan.filter(|s| s.actor == actor) {
+            Some(s) => g.start_dialogue_found(FormId(actor), &s.greetings)?,
+            None => g.start_dialogue(FormId(actor), None)?,
+        };
         Ok(g.dialogue.is_some())
     }
 

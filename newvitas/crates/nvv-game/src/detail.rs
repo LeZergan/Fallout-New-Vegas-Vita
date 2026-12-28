@@ -30,6 +30,9 @@ pub struct Detail {
     pub world: u8,
     /// The GPU's memory textures may take.
     pub textures: usize,
+    /// What people's and the world's larger textures may take whatever the plain ones do, in the memory
+    /// nothing else asks for first (`nvv_render::gxm_tex::spare_first`). 0: only what the others leave.
+    pub sharp: usize,
     /// What of it is the mods' alone, whatever else is wanted: their textures come before the
     /// larger ones of the game's ([`Detail::with_mods`]).
     pub mods: usize,
@@ -42,20 +45,24 @@ pub struct Detail {
 /// The textures' share before there was a choice: 38 MiB, so that with some 38 MiB of the
 /// world's and people's shapes and the screen's own pictures they stay inside the Vita's 95 MiB
 /// of video memory. Under GameOS there are 16 MiB more of it.
-const PLAIN: Detail = Detail { people: 0, world: 0, textures: 38 * MIB, mods: 0, small: 1.0, shadows: 0 };
+const PLAIN: Detail = Detail { people: 0, world: 0, textures: 38 * MIB, sharp: 0, mods: 0, small: 1.0, shadows: 0 };
 const PLAIN_GAMEOS: Detail = Detail { textures: 52 * MIB, ..PLAIN };
 
 /// What `choice` means here. The memory: a console under GameOS had 67 MiB of the GPU's share
 /// of main memory unused in play, one on its own system 23 (the user's logs, 2026-12-24).
+/// Clothes a quarter as wide as the game's were a blur from a step away (the user, 2026-12-28): people near the
+/// eye have theirs one step larger on the Vita's own system too, some 0.13 MiB each, out of the 23 MiB of memory
+/// vitaGL turns to last.
 /// Auto had 76 under GameOS: in Freeside the plain textures alone came within 2 MiB of what the larger ones
 /// may have, and most clothes stayed at their plain 256 texels, with 44 MiB unused (the user's log, 2026-12-26).
 pub fn detail(choice: Choice, gameos: bool) -> Detail {
     match (gameos, choice) {
-        (false, Choice::Auto | Choice::Standard) => PLAIN,
-        (false, Choice::High) => Detail { people: 1, textures: 48 * MIB, ..PLAIN },
+        (false, Choice::Standard) => PLAIN,
+        (false, Choice::Auto) => Detail { people: 1, sharp: 8 * MIB, ..PLAIN },
+        (false, Choice::High) => Detail { people: 1, textures: 48 * MIB, sharp: 10 * MIB, ..PLAIN },
         (true, Choice::Standard) => PLAIN_GAMEOS,
         (true, Choice::Auto) => Detail { people: 1, textures: 96 * MIB, small: 1.15, ..PLAIN_GAMEOS },
-        (true, Choice::High) => Detail { people: 2, world: 1, textures: 100 * MIB, small: 1.3, shadows: 1, mods: 0 },
+        (true, Choice::High) => Detail { people: 2, world: 1, textures: 100 * MIB, small: 1.3, shadows: 1, sharp: 0, mods: 0 },
     }
 }
 
@@ -114,7 +121,9 @@ mod tests {
 
     #[test]
     fn as_before_unless_asked_for() {
-        assert_eq!(detail(Choice::Auto, false), detail(Choice::Standard, false));
+        // Auto differs on the Vita's own system by people's larger textures alone, from memory of their own.
+        assert_eq!(detail(Choice::Auto, false), Detail { people: 1, sharp: 8 << 20, ..detail(Choice::Standard, false) });
+        assert_eq!((detail(Choice::Standard, false).people, detail(Choice::Standard, false).sharp), (0, 0));
         assert_eq!((detail(Choice::Auto, false).textures, detail(Choice::Standard, true).textures), (38 << 20, 52 << 20));
         assert_eq!((detail(Choice::Standard, true).people, detail(Choice::Standard, true).small), (0, 1.0));
     }

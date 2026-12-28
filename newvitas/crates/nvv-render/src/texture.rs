@@ -238,6 +238,8 @@ pub struct TextureCache {
     pub budget_bytes: usize,
     /// What of the budget is kept for the textures mods bring, and which those are by their names.
     pub mods_share: usize,
+    /// What larger levels may take whatever the plain ones do, over the budget.
+    pub sharp_share: usize,
     pub of_mods: Option<Box<dyn Fn(&str) -> bool>>,
     /// Most mip levels uploaded per texture through glCompressedTexImage2D. 1 on the Vita:
     /// vitaGL grows a compressed texture's storage with sceClibMspaceRealloc for each level
@@ -279,6 +281,7 @@ impl TextureCache {
             bytes: 0,
             budget_bytes: usize::MAX,
             mods_share: 0,
+            sharp_share: 0,
             of_mods: None,
             max_levels: u32::MAX,
             gxm_direct: false,
@@ -600,7 +603,7 @@ impl TextureCache {
     /// Whether the plain textures have come into the last sixteenth of the budget while others have
     /// larger levels.
     pub fn over_share(&self) -> bool {
-        self.bytes > self.budget_bytes - self.budget_bytes / 16
+        self.bytes > self.budget_bytes - self.budget_bytes / 16 && (self.sharp_share == 0 || self.sharp().1 > self.sharp_share)
     }
 
     /// See [`SlotTable::sharp_far`].
@@ -674,7 +677,13 @@ impl TextureCache {
     /// budget is the plain levels', and what is left of the mods' share theirs.
     pub fn room(&self) -> usize {
         let theirs = if self.mods_share == 0 { 0 } else { self.mods_share.saturating_sub(self.mods().1) };
-        (self.budget_bytes - self.budget_bytes / 8).saturating_sub(self.bytes + theirs)
+        let left = (self.budget_bytes - self.budget_bytes / 8).saturating_sub(self.bytes + theirs);
+        if self.sharp_share == 0 { left } else { left.max(self.sharp_share.saturating_sub(self.sharp().1)) }
+    }
+
+    /// The budget with what the larger levels have of their own share: their bytes do not push plain ones out.
+    pub fn budget_now(&self) -> usize {
+        self.budget_bytes.saturating_add(if self.sharp_share == 0 { 0 } else { self.sharp().1.min(self.sharp_share) })
     }
 
     /// A texture stored for the GPU (`nvv_cooked::gputex`): on the Vita one copy.

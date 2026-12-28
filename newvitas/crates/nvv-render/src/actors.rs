@@ -48,6 +48,12 @@ uniform lowp vec4 u_skin_tint;
 uniform lowp vec4 u_hlcol;
 uniform lowp float u_opacity;
 uniform highp vec4 u_point;
+uniform mediump vec3 u_ambient;
+uniform mediump vec3 u_sun_col;
+uniform mediump vec3 u_point_col;
+// The fog's colour through the grade, but for its offset (`crate::fog_through`).
+uniform mediump vec3 u_fog_col;
+uniform mediump vec3 u_grade_off;
 #ifdef FALL
 // A view-angle falloff, as the world's shader has it (`crate::VS`).
 uniform highp vec4 u_fall;
@@ -63,14 +69,15 @@ attribute lowp vec4 a_col;
 attribute mediump vec4 a_bones;
 attribute mediump vec4 a_weights;
 varying highp vec2 v_uv;
-varying lowp vec4 v_col;
-varying mediump float v_light;
-varying mediump float v_point;
-varying mediump float v_fog;
+// The light and what the fog adds, worked out here as the world's are (`crate::VS`): robots that
+// fill the view in the Securitron vault took the Vita 30 ms a frame pixel by pixel (2026-12-28).
+varying mediump vec4 v_lit;
+varying mediump vec4 v_add;
 #ifdef SHINE
-varying mediump vec3 v_nrm;
-varying mediump vec3 v_half;
-varying mediump float v_rim;
+// (specular strength, environment strength).
+uniform mediump vec2 u_shine;
+varying mediump vec4 v_nrm;
+varying mediump vec4 v_half;
 #endif
 mediump float hl_at(highp float b) {
     highp float g = floor(b * 0.0625);
@@ -105,10 +112,10 @@ void main() {
     highp vec4 wp = rp + vec4(u_origin, 0.0);
     gl_Position = u_viewproj * rp;
     mediump vec3 n = normalize((u_model * vec4(sn, 0.0)).xyz);
-    v_light = max(dot(n, u_sun_dir), 0.0);
+    mediump float sun = max(dot(n, u_sun_dir), 0.0);
     highp vec3 pd = u_point.xyz - wp.xyz;
     highp float pl = length(pd);
-    v_point = (0.5 + 0.5 * dot(n, pd / max(pl, 1.0))) * clamp(1.0 - pl / max(u_point.w, 1.0), 0.0, 1.0) * step(1.0, u_point.w);
+    mediump float lamp = (0.5 + 0.5 * dot(n, pd / max(pl, 1.0))) * clamp(1.0 - pl / max(u_point.w, 1.0), 0.0, 1.0) * step(1.0, u_point.w);
     v_uv = a_uv;
     // V.A.T.S.: the picked part (the vertices carried mostly by its bones, u_hl per palette
     // slot) filled in the HUD's colour u_hlcol; the rest of the body as it is (the original
@@ -124,26 +131,32 @@ void main() {
     // dark (u_hlcol.a: the pulse; 0 for every other actor).
     mediump vec3 to_eye = normalize(u_camera - wp.xyz);
     mediump float rim = pow(1.0 - max(dot(n, to_eye), 0.0), 2.2);
-#ifdef SHINE
-    v_nrm = n;
-    v_half = normalize(u_sun_dir + to_eye);
-    v_rim = rim;
-#endif
     mediump float sel = step(0.5, h) * u_hlcol.a;
     mediump float edge = step(0.001, u_hlcol.a) * (1.0 - step(0.5, h)) * 0.4 * rim;
     lowp vec3 lit = u_hlcol.rgb * (1.5 + 0.9 * rim);
-    v_col = vec4(mix(skin, lit, clamp(sel * (0.65 + 0.35 * rim) + edge, 0.0, 1.0)), a_col.a * u_opacity);
+    mediump vec4 col = vec4(mix(skin, lit, clamp(sel * (0.65 + 0.35 * rim) + edge, 0.0, 1.0)), a_col.a * u_opacity);
 #ifdef FALL
     // [NOLIGHT006.vso] (`nvv_cooked::falloff::opacity`).
     highp float side = clamp((abs(dot(n, to_eye)) - u_fall.x) * u_fall.y, 0.0, 1.0);
-    v_col.a *= u_fall.z + u_fall.w * side * side * (3.0 - 2.0 * side);
+    col.a *= u_fall.z + u_fall.w * side * side * (3.0 - 2.0 * side);
 #endif
 #ifdef LOOK
     // What a sequence makes of this batch (`nvv_cooked::looks`).
-    v_col *= u_look;
+    col *= u_look;
     v_uv = (a_uv - 0.5) * u_look_uv.zw + 0.5 + u_look_uv.xy;
 #endif
-    v_fog = fog_share(length(wp.xyz - u_camera));
+    mediump float fog = fog_share(length(wp.xyz - u_camera));
+    // People and what they carry have no light baked in: their vertex colour is their own, the
+    // tone of the skin on bodies and hands. Lit by a lamp without it, hands and necks went pale
+    // beside the face, whose tone is in its picture.
+    v_lit = vec4(col.rgb * (u_ambient + u_sun_col * sun + u_point_col * lamp) * (1.0 - fog), col.a);
+    v_add = vec4(u_fog_col * fog + u_grade_off, 1.0);
+#ifdef SHINE
+    // The highlight comes in with the light: cut off at the shadow's edge, it went on and off all
+    // over a shirt the sun only grazed. What metal mirrors is stronger at grazing angles.
+    v_nrm = vec4(n, u_shine.y * (0.25 + 0.75 * rim) * (1.0 - fog));
+    v_half = vec4(normalize(u_sun_dir + to_eye), u_shine.x * clamp(sun * 5.0, 0.0, 1.0) * (1.0 - fog));
+#endif
 }
 "#;
 
@@ -167,7 +180,6 @@ pub(crate) struct Uniforms {
     opacity: Option<glow::UniformLocation>,
     tex: Option<glow::UniformLocation>,
     alpha_ref: Option<glow::UniformLocation>,
-    tex_alpha: Option<glow::UniformLocation>,
     ambient: Option<glow::UniformLocation>,
     sun_col: Option<glow::UniformLocation>,
     fog_col: Option<glow::UniformLocation>,
@@ -175,6 +187,9 @@ pub(crate) struct Uniforms {
     point: Option<glow::UniformLocation>,
     point_col: Option<glow::UniformLocation>,
     shine: Option<glow::UniformLocation>,
+    gloss: Option<glow::UniformLocation>,
+    high: Option<glow::UniformLocation>,
+    mirror: Option<glow::UniformLocation>,
     fall: Option<glow::UniformLocation>,
     look: Option<glow::UniformLocation>,
     look_uv: Option<glow::UniformLocation>,
@@ -200,6 +215,8 @@ struct GivenOne {
     edge: f32,
     fall: u8,
     ambient: Option<Vec3>,
+    /// The light the shine is of: the ambient and the sun's.
+    sky: Option<(Vec3, Vec3)>,
     /// The point light and its colour.
     point: Option<([f32; 4], Vec3)>,
     /// The marked bones, their colour, the skin's tint, the opacity.
@@ -208,7 +225,7 @@ struct GivenOne {
 
 impl Default for GivenOne {
     fn default() -> Self {
-        GivenOne { frame: false, put: None, ambient: None, point: None, shine: [f32::NAN; 3], edge: f32::NAN, fall: 0, body: [f32::NAN; 13] }
+        GivenOne { frame: false, put: None, ambient: None, sky: None, point: None, shine: [f32::NAN; 3], edge: f32::NAN, fall: 0, body: [f32::NAN; 13] }
     }
 }
 
@@ -3730,6 +3747,7 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             let sun = if unlit { Vec3::ZERO } else { light.sun_col };
             gl.uniform_3_f32(u.sun_col.as_ref(), sun.x, sun.y, sun.z);
             let (fog, grade) = crate::blended_look(onto, light.fog_col, &light.grade);
+            let fog = crate::fog_through(&grade, fog);
             gl.uniform_3_f32(u.fog_col.as_ref(), fog.x, fog.y, fog.z);
             crate::set_grade(gl, &u.grade, &grade);
         }
@@ -3743,12 +3761,18 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
             gl.uniform_1_f32(u.fog_far.as_ref(), light.fog_far);
             crate::set_haze(gl, &u.haze, light);
             gl.uniform_1_i32(u.tex.as_ref(), 0);
-            gl.uniform_1_f32(u.tex_alpha.as_ref(), 1.0);
         }
         let ambient = if unlit { Vec3::ONE } else { light.ambient };
         if given.ambient != Some(ambient) {
             given.ambient = Some(ambient);
             gl.uniform_3_f32(u.ambient.as_ref(), ambient.x, ambient.y, ambient.z);
+        }
+        // What has no light on it has no shine either (below): the frame's own light will do.
+        if given.sky != Some((light.ambient, light.sun_col)) {
+            given.sky = Some((light.ambient, light.sun_col));
+            let (high, mirror) = (light.sun_col, light.ambient + light.sun_col * 0.35);
+            gl.uniform_3_f32(u.high.as_ref(), high.x, high.y, high.z);
+            gl.uniform_3_f32(u.mirror.as_ref(), mirror.x, mirror.y, mirror.z);
         }
         if given.point != Some((light.point, light.point_col)) {
             given.point = Some((light.point, light.point_col));
@@ -3775,7 +3799,8 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         // The wearer's skin on a worn model: the skin's own faint sheen.
         let shine = if unlit || adds { [0.0, 0.0, 18.0] } else if skin_kind != 0 { [0.12, 0.0, 14.0] } else { shine };
         if given.shine != shine {
-            gl.uniform_3_f32(u.shine.as_ref(), shine[0], shine[1], shine[2]);
+            gl.uniform_2_f32(u.shine.as_ref(), shine[0], shine[1]);
+            gl.uniform_1_f32(u.gloss.as_ref(), shine[2]);
             given.shine = shine;
         }
         // A cut-out's edge where it was, the alpha being lowered with the rest.
@@ -4065,7 +4090,7 @@ unsafe fn build(r: &Renderer, defines: &str) -> Result<(glow::Program, Uniforms)
     let gl = &r.gl;
     let prelude = if r.vita { crate::PRELUDE_VITA } else { crate::PRELUDE_DESKTOP };
     let program = gl.create_program()?;
-    if let Err(e) = crate::compile(gl, program, prelude, r.vita, defines, VS, crate::FS) {
+    if let Err(e) = crate::compile(gl, program, prelude, r.vita, defines, VS, crate::PEOPLE_FS) {
         gl.delete_program(program);
         return Err(format!("actor {e}"));
     }
@@ -4088,7 +4113,6 @@ unsafe fn build(r: &Renderer, defines: &str) -> Result<(glow::Program, Uniforms)
             opacity: loc("u_opacity"),
             tex: loc("u_tex"),
             alpha_ref: loc("u_alpha_ref"),
-            tex_alpha: loc("u_tex_alpha"),
             ambient: loc("u_ambient"),
             sun_col: loc("u_sun_col"),
             fog_col: loc("u_fog_col"),
@@ -4096,6 +4120,9 @@ unsafe fn build(r: &Renderer, defines: &str) -> Result<(glow::Program, Uniforms)
             point: loc("u_point"),
             point_col: loc("u_point_col"),
             shine: loc("u_shine"),
+            gloss: loc("u_gloss"),
+            high: loc("u_high"),
+            mirror: loc("u_mirror"),
             fall: loc("u_fall"),
             look: loc("u_look"),
             look_uv: loc("u_look_uv"),

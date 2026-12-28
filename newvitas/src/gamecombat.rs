@@ -49,14 +49,18 @@ pub fn settle(g: &mut fnv_game::Game<'static>, people: &[Seen], hits: &[(u32, u3
     npcsense::settle_round(data(), g, people, hits, checks, log, &mut |k| t = detect_us(k, t))
 }
 
-/// What it costs a frame at most, but for the step it is in, µs.
-const SETTLE_US: u64 = 4_000;
+/// What it costs a frame at most, but for the step it is in, µs: more with more people, so that a
+/// round of a big fight is over before the next; a few on a street wait a frame longer (the
+/// Strip's late frames were those with two of its steps in them, the Vita, 2026-12-28).
+fn settle_us(people: usize) -> u64 {
+    (1_500 + 100 * people as u64).min(4_000)
+}
 
 /// As much of a round's settling as a frame has room for; true once it is done.
 pub fn settle_some(g: &mut fnv_game::Game<'static>, s: &mut crate::rulesaside::Settle) -> bool {
     let from = crate::now_us();
     let mut t = from;
-    npcsense::settle_some(data(), g, &s.people, &s.hits, &mut s.checks, &mut s.log, &mut |k| t = detect_us(k, t), &mut s.at, &mut s.found, &|| crate::now_us() - from > SETTLE_US)
+    npcsense::settle_some(data(), g, &s.people, &s.hits, &mut s.checks, &mut s.log, &mut |k| t = detect_us(k, t), &mut s.at, &mut s.found, &|| crate::now_us() - from > settle_us(s.people.len()))
 }
 
 /// Reads `combat/` under the cooked folder on a thread of its own.
