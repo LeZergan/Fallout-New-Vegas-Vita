@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub const STEM: &str = "fine";
+/// People's first step up is in a pack of its own, `textures/close.*`, which every cook has: clothes at a
+/// quarter of their size are a blur from a step away on the Vita's own system too.
+pub const CLOSE: &str = "close";
 const MAGIC: &[u8; 4] = b"NVFL";
 /// The most steps over the plain size there are.
 pub const STEPS: u8 = 2;
@@ -74,9 +77,11 @@ pub fn entry(dxt: u8, step: u8, w: u32, h: u32, mark: u32, blocks: &[u8]) -> Vec
     if packed.len() + packed.len() / 16 < raw.len() { packed } else { raw }
 }
 
-/// The pack of a cooked folder, opened once.
-fn pack(cooked: &Path) -> Option<Arc<Pack>> {
-    static OPEN: RwLock<Option<(PathBuf, u64, Option<Arc<Pack>>)>> = RwLock::new(None);
+/// The two packs of a cooked folder ([`CLOSE`], [`STEM`]), opened once.
+type Both = [Option<Arc<Pack>>; 2];
+
+fn packs(cooked: &Path) -> Both {
+    static OPEN: RwLock<Option<(PathBuf, u64, Both)>> = RwLock::new(None);
     static OPENING: Mutex<()> = Mutex::new(());
     let known = || OPEN.read().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|(d, s, _)| d == cooked && *s == crate::files::stamp()).map(|o| o.2.clone());
     if let Some(p) = known() {
@@ -86,14 +91,19 @@ fn pack(cooked: &Path) -> Option<Arc<Pack>> {
     if let Some(p) = known() {
         return p;
     }
-    let p = Pack::open_stem(&cooked.join(crate::TEXTURE_DIR), STEM, false).map(Arc::new);
+    let p = [CLOSE, STEM].map(|s| Pack::open_stem(&cooked.join(crate::TEXTURE_DIR), s, false).map(Arc::new));
     *OPEN.write().unwrap_or_else(|p| p.into_inner()) = Some((cooked.to_path_buf(), crate::files::stamp(), p.clone()));
     p
 }
 
-/// How many levels the folder's pack has; None without one.
+/// How many levels the folder's packs have; None without any.
 pub fn len(cooked: &Path) -> Option<usize> {
-    pack(cooked).map(|p| p.len())
+    packs(cooked).iter().flatten().map(|p| p.len()).reduce(|a, b| a + b)
+}
+
+/// Whether the pack `stem` of the folder has the level `key`.
+pub fn has(cooked: &Path, stem: &str, key: u64) -> bool {
+    packs(cooked)[usize::from(stem == STEM)].as_ref().is_some_and(|p| p.find(key).is_some())
 }
 
 fn unpacked(b: Arc<Vec<u8>>) -> Option<Vec<u8>> {
@@ -104,16 +114,16 @@ fn unpacked(b: Arc<Vec<u8>>) -> Option<Vec<u8>> {
 /// index alone).
 pub fn steps(cooked: &Path, name: &str) -> u8 {
     let (people, world) = wanted();
-    let Some((pack, k)) = pack(cooked).zip(texpak::key_of(name)) else { return 0 };
-    entries(&pack, k, people, world).len() as u8
+    let Some(k) = texpak::key_of(name) else { return 0 };
+    entries(&packs(cooked), k, people, world).len() as u8
 }
 
 /// As [`steps`], of people's textures one looks at from a step away: as many as there are, where
 /// larger ones are wanted at all.
 pub fn steps_close(cooked: &Path, name: &str) -> u8 {
     let (people, world) = wanted();
-    let Some((pack, k)) = pack(cooked).zip(texpak::key_of(name)).filter(|_| people > 0) else { return 0 };
-    entries(&pack, k, STEPS, world).len() as u8
+    let Some(k) = texpak::key_of(name).filter(|_| people > 0) else { return 0 };
+    entries(&packs(cooked), k, STEPS, world).len() as u8
 }
 
 /// The texture `name` with its larger levels up to `most`, whatever is wanted of others
@@ -129,22 +139,30 @@ pub fn sharper(cooked: &Path, name: &str, most: u8) -> Option<Vec<u8>> {
     larger(cooked, name, &crate::read_plain_texture(cooked, name)?, people.min(most), world.min(most))
 }
 
-fn entries(pack: &Pack, k: u64, people: u8, world: u8) -> Vec<Entry> {
-    let of = |step: u8| -> Option<Entry> { [(true, people), (false, world)].into_iter().filter(|(_, most)| step <= *most).find_map(|(who, _)| pack.find(key(k, step, who))) };
+/// Each step's level and the pack it is in.
+fn entries(packs: &Both, k: u64, people: u8, world: u8) -> Vec<(usize, Entry)> {
+    let of = |step: u8| -> Option<(usize, Entry)> {
+        let mut whose = [(true, people), (false, world)].into_iter().filter(|(_, most)| step <= *most);
+        whose.find_map(|(who, _)| packs.iter().enumerate().find_map(|(i, p)| Some((i, p.as_ref()?.find(key(k, step, who))?))))
+    };
     (1..=STEPS).map_while(of).collect()
 }
 
 fn larger(cooked: &Path, name: &str, plain: &[u8], people: u8, world: u8) -> Option<Vec<u8>> {
     let t = GpuTexture::parse(plain).filter(|t| t.extra == 0)?;
-    let (pack, k) = (pack(cooked)?, texpak::key_of(name)?);
-    let entries = entries(&pack, k, people, world);
+    let packs = packs(cooked);
+    let entries = entries(&packs, texpak::key_of(name)?, people, world);
     if entries.is_empty() {
         return None;
     }
     // They lie beside each other, the smaller first: one read. Not kept: they are the largest
     // files there are, and stay on the GPU.
-    let one = entries.windows(2).all(|e| e[0].part == e[1].part && e[0].offset + e[0].len == e[1].offset);
-    let read = if one { pack.read_once(&entries)? } else { entries.iter().map_while(|e| pack.read_once(&[*e])?.pop()).collect() };
+    let one = entries.windows(2).all(|e| e[0].0 == e[1].0 && e[0].1.part == e[1].1.part && e[0].1.offset + e[0].1.len == e[1].1.offset);
+    let read = if one {
+        packs[entries[0].0].as_ref()?.read_once(&entries.iter().map(|e| e.1).collect::<Vec<_>>())?
+    } else {
+        entries.iter().map_while(|(i, e)| packs[*i].as_ref()?.read_once(&[*e])?.pop()).collect()
+    };
     let mark = mark(t.chain);
     let block = t.block_bytes();
     let mut levels: Vec<Vec<u8>> = Vec::new();
@@ -176,9 +194,9 @@ fn larger(cooked: &Path, name: &str, plain: &[u8], people: u8, world: u8) -> Opt
     Some(out)
 }
 
-/// Writes the pack anew from `levels` ((key, bytes) in the order they are to lie).
-pub fn write(cooked: &Path, levels: &mut dyn Iterator<Item = (u64, Vec<u8>)>) -> std::io::Result<texpak::Made> {
-    texpak::write_new(&cooked.join(crate::TEXTURE_DIR), STEM, levels)
+/// Writes the pack `stem` anew from `levels` ((key, bytes) in the order they are to lie).
+pub fn write(cooked: &Path, stem: &str, levels: &mut dyn Iterator<Item = (u64, Vec<u8>)>) -> std::io::Result<texpak::Made> {
+    texpak::write_new(&cooked.join(crate::TEXTURE_DIR), stem, levels)
 }
 
 #[cfg(test)]
@@ -216,9 +234,11 @@ mod tests {
         let level = |step: u8, at: usize, n: usize| entry(1, step, 64 << step, 64 << step, m, &w.chain[at..at + n]);
         let (big, half) = (64 * 64 * 8, 32 * 32 * 8);
         let name = "00000000000000aa.dds";
-        let all = vec![(key(0xaa, 1, true), level(1, big, half)), (key(0xaa, 2, true), level(2, 0, big))];
-        write(&d, &mut all.into_iter()).unwrap();
+        // The first step in the pack every cook has, the second in the larger one.
+        write(&d, CLOSE, &mut vec![(key(0xaa, 1, true), level(1, big, half))].into_iter()).unwrap();
+        write(&d, STEM, &mut vec![(key(0xaa, 2, true), level(2, 0, big))].into_iter()).unwrap();
         assert_eq!(len(&d), Some(2));
+        assert!(has(&d, CLOSE, key(0xaa, 1, true)) && !has(&d, STEM, key(0xaa, 1, true)));
         let grown = |people, world| larger(&d, name, &plain, people, world);
         let two = grown(2, 0).unwrap();
         let t = GpuTexture::parse(&two).unwrap();

@@ -4,13 +4,14 @@
 use std::collections::HashMap;
 
 const WASTELAND_NV: u32 = 0x000D_A726;
-const CENTRE: (i32, i32) = (-18, 0);
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let data = std::path::PathBuf::from(&args[1]);
     let schema = fnv_nif::schema::Schema::load_dir(std::path::Path::new(&args[2])).unwrap();
     let radius: i32 = args[3].parse().unwrap();
+    // `NVV_CENTRE=x,y`: another cell than Goodsprings.
+    let centre = std::env::var("NVV_CENTRE").ok().and_then(|v| v.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))).unwrap_or((-18, 0));
     let plugins: Vec<&str> = args[4..].iter().map(|s| s.as_str()).collect();
     let store = nvv_esm::Store::open(&data, &plugins, 16 << 20).unwrap();
     let mut vfs = nvv_cook::Vfs::open(&data, &plugins);
@@ -20,7 +21,7 @@ fn main() {
     let mut total = 0usize;
     for dy in -radius..=radius {
         for dx in -radius..=radius {
-            let Some(cell) = store.exterior_cell(WASTELAND_NV, CENTRE.0 + dx, CENTRE.1 + dy) else { continue };
+            let Some(cell) = store.exterior_cell(WASTELAND_NV, centre.0 + dx, centre.1 + dy) else { continue };
             let sc = store.load_scene_cell(cell).unwrap();
             for p in &sc.placements {
                 let Some(path) = store.model_of(p.base).ok().flatten() else { continue };

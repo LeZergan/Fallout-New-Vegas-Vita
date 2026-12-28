@@ -43,7 +43,7 @@ destruct[objects]      nvv-actors    {data} {esm} {nif} {out} --destruct {plugin
 # Pip-Boy's map, the player's sounds; the worldspaces the doors lead to (Freeside, The
 # Strip...) and the add-ons' own; the interiors the doors of all of those reach.
 # 2: the grass without the roots of other plants over its tops.
-world:3[destruct]      nvv-cook      {data} {nif} {out} --all --collision --lod --sky --water --places --ui --map --sounds --worlds --dlc --interiors 5000 {plugins}
+world:4[destruct]      nvv-cook      {data} {nif} {out} --all --collision --lod --sky --water --places --ui --map --sounds --worlds --dlc --interiors 5000 {plugins}
 # The other ground carried over the landscape's hard edges; older cooks show them as a line.
 seams[world]           nvv-cook      {data} {nif} {out} --seams {plugins}
 # What stands in for places seen from far off is made with the worlds; older cooks had it in the cells.
@@ -128,4 +128,5 @@ newer[*]               nvv-cook      {data} {nif} {out} --newer-textures {plugin
 texpak[*]              nvv-texpak    {out}
 # The larger levels of what the packed textures leave out (`nvv_cook::fine`), for the higher
 # Quality settings: the Vita reads them only where it has the memory (GameOS, most of all).
-finer[texpak]          nvv-cook      {data} {nif} {out} --fine {plugins}
+close[texpak]          nvv-cook      {data} {nif} {out} --close {plugins}
+finer[close]           nvv-cook      {data} {nif} {out} --fine {plugins}

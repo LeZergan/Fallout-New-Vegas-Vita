@@ -62,7 +62,7 @@ fn plain(step: &str) -> &str {
         "dialogue" => "conversations",
         "world" | "places" | "air" | "lamps" | "opening" | "seams" | "imposters" => "the world",
         "texpak" | "newer" => "textures",
-        "finer" => "sharper textures",
+        "close" | "finer" => "sharper textures",
         "pipboy" | "loading" | "pictures" | "cjkfont" | "achievements" => "screens",
         "copy" => "copying to the Vita",
         other => other,
@@ -73,6 +73,11 @@ fn plain(step: &str) -> &str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     Cook,
+    /// The mods alone.
+    Mods,
+    /// The game, in the place of a finished cook of another copy.
+    Anew,
+    ModsFolder,
     Copy,
     Open,
     Unpack,
@@ -123,15 +128,20 @@ fn view(k: &Cooker) -> View {
         _ => {}
     }
     let waits = k.any_mods() && k.mods_guess > 0.0;
+    // The game's data is on the Vita connected and not here: mods go over that, and the game is not cooked again.
+    let there = !k.ready && k.base.is_some();
     let packed = k.parts.is_some() && !k.more;
     let (head, tone, mut text) = match k.shown() {
         _ if packed => ("The game is still packed", Tone::Plain, "It is still in the files it was downloaded in. The cooker can unpack it beside them.".to_string()),
         Stage::Done { copied: true, secs } => ("Copied to the Vita", Tone::Good, format!("It took {}. Install Fallout-New-Vegas.vpk with VitaShell if you have not yet, then start the game.", exact(*secs))),
+        Stage::Done { secs, .. } if k.only_mods => ("The mods are done", Tone::Good, format!("It took {}. Copy only the folder mods (it is in fnv) to the Vita, into ux0:data/fnv. The game there stays.", exact(*secs))),
         Stage::Done { secs, .. } => ("Done", Tone::Good, format!("It took {}. Copy the folder fnv to the Vita, into ux0:data.", exact(*secs))),
         Stage::Stopped => ("Stopped", Tone::Plain, "What is done is kept: it goes on from there.".to_string()),
         Stage::Failed(why) => ("It did not work", Tone::Bad, why.clone()),
         _ if k.game.is_empty() => ("Where is the game?", Tone::Plain, "Fallout: New Vegas was not found. Choose its folder, or drop it here.".to_string()),
-        _ if k.ready && waits => ("The game is cooked", Tone::Plain, format!("The new mods take {}.", about(k.mods_guess))),
+        _ if there && waits => ("The game is on the Vita", Tone::Plain, format!("The new mods take {}. The game is not cooked again.", about(k.mods_guess))),
+        _ if there && !k.begun => ("The game is on the Vita", Tone::Good, "To add mods, drop them on this window. The game is not cooked again.".to_string()),
+        _ if k.ready && waits => ("The game is cooked", Tone::Plain, format!("The new mods take {}. The game stays as it is.", about(k.mods_guess))),
         _ if k.ready => ("Ready for the Vita", Tone::Good, "Copy the folder fnv to the Vita, into ux0:data. In VitaShell press SELECT to connect USB.".to_string()),
         _ if k.replaces => ("Ready to cook", Tone::Plain, format!("{}. The data there is of another copy of the game and will be replaced.", first_up(&about(k.guess)))),
         _ => ("Ready to cook", Tone::Plain, format!("{} on this PC. You can go on using it meanwhile.", first_up(&about(k.guess)))),
@@ -143,7 +153,10 @@ fn view(k: &Cooker) -> View {
     if !k.lacks.is_empty() && !k.game.is_empty() {
         say(k.lacks.clone());
     }
-    let full = k.free.zip(k.room).filter(|(free, need)| !k.ready && free < need && !k.game.is_empty());
+    if !k.ready && !there && waits && !packed && !k.game.is_empty() {
+        say("Is the game on the Vita already? Connect it (VitaShell: SELECT), and the mods are cooked alone.".to_string());
+    }
+    let full = k.free.zip(k.room).filter(|(free, need)| !k.ready && !(there && (waits || !k.begun)) && free < need && !k.game.is_empty());
     if let Some((free, need)) = full {
         say(format!("That drive is too full: about {} are needed and {} are free. Make room, or choose a folder on another drive.", size(need as f64), size(free as f64)));
     }
@@ -154,14 +167,24 @@ fn view(k: &Cooker) -> View {
         Some((Act::Game, "Choose the game's folder".to_string()))
     } else if k.adding() {
         None
+    } else if (k.ready || there) && waits {
+        if there {
+            more.push((Act::Cook, "Cook the game".to_string()));
+        }
+        Some((Act::Mods, if matches!(k.shown(), Stage::Failed(_)) { "Try again" } else { "Cook the mods" }.to_string()))
+    } else if there && !k.begun {
+        more.push((Act::Cook, "Cook the game".to_string()));
+        Some((Act::ModsFolder, "Open the mods folder".to_string()))
     } else if full.is_some() {
         more.push((Act::Cook, "Cook anyway".to_string()));
         Some((Act::Place, "Choose another folder".to_string()))
-    } else if !k.ready || waits {
+    } else if k.whole && k.replaces && !k.ready {
+        more.push((Act::Place, "Choose another folder".to_string()));
+        Some((Act::Anew, "Cook the game anew".to_string()))
+    } else if !k.ready {
         let label = match k.shown() {
             Stage::Failed(_) => "Try again",
             Stage::Stopped => "Go on",
-            _ if k.ready => "Cook the mods",
             _ => "Cook",
         };
         Some((Act::Cook, label.to_string()))
@@ -233,7 +256,12 @@ fn cooking(k: &Cooker, name: String) -> View {
     }
 }
 
+/// The tools bake on every processor at once: their large blocks are kept, not asked of Windows each time.
+#[global_allocator]
+static MEMORY: nvv_cooker::Blocks = nvv_cooker::Blocks::new();
+
 fn main() {
+    nvv_cooker::for_meshes();
     // One of the tools, started by the cooker.
     if nvv_cooker::run_tool() {
         return;
@@ -282,10 +310,20 @@ mod tests {
         // A new mod is cooked first; one that is cooked already needs nothing.
         k.mods = vec![(true, "Guns.7z".into(), 0)];
         k.mods_guess = 60.0;
-        assert_eq!(next(&k), Some(Act::Cook));
+        assert_eq!(next(&k), Some(Act::Mods));
         assert!(view(&k).more.iter().any(|m| m.0 == Act::Copy));
         k.mods_guess = 0.0;
         assert_eq!(next(&k), Some(Act::Copy));
+        // The game is on the Vita alone: new mods are cooked over that, and nothing asks for the game again.
+        (k.ready, k.base, k.free, k.room, k.mods_guess) = (false, Some("E:\\data\\fnv".into()), Some(1 << 30), Some(9 << 30), 60.0);
+        assert_eq!(next(&k), Some(Act::Mods));
+        k.mods_guess = 0.0;
+        assert_eq!(next(&k), Some(Act::ModsFolder));
+        k.base = None;
+        // A finished cook of another copy is replaced only by its own button.
+        (k.replaces, k.whole, k.free) = (true, true, Some(99 << 30));
+        assert_eq!(next(&k), Some(Act::Anew));
+        (k.replaces, k.whole) = (false, false);
         (k.ready, k.free, k.room) = (false, Some(1 << 30), Some(9 << 30));
         assert_eq!(next(&k), Some(Act::Place));
         k.parts = Some(("D:\\Zips".into(), 7_000_000_000));

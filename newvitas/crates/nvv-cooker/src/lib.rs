@@ -23,11 +23,14 @@
 //!   --mods <a.esp,b.esm>  only those of them
 //!   --no-mods             the plain game alone
 //!   --mods-only           the mods alone: the game's own cook is neither changed nor copied
+//!   --base <folder>       with --mods-only: the game's data they go over, when it is not on the PC any more (else that
+//!                         of the Vita connected)
+//!   --new-game            a finished cook of another copy of the game may be replaced (never done unasked)
 //!   --update-game         also what this cooker can add to a cook an older one made (its mods are cooked again)
 //!   --copy | --card <X:> | --no-copy   copy to the Vita without asking, to that drive, or never
 //!   --code-page <1252|1251|1250|936>   the language of the text, if it is guessed wrongly
 //!   --for <gameos|clean>  gameos: with the sharper textures GameOS has the memory for (some 450 MB); clean: the
-//!                         game alone, no additions, and those of an earlier cook are taken away. Else gameos
+//!                         game alone, no additions, and those of an earlier cook are taken away. Else clean
 //!   --jobs <n>            steps side by side (else as many as the PC's memory allows)
 //!   --verbose             everything the tools say, on the screen too (it is in cook-log.txt)
 //!   --ui, --look          for the window over it (`nvv-cooker-ui`)
@@ -47,6 +50,8 @@
 //!
 //! Nothing of the game is in the port or in this program: what it writes comes from the copy it is
 //! pointed at, for that player's own use. The game's folder is only read.
+
+pub use nvv_cook::blocks::{for_meshes, Blocks};
 
 mod achievements;
 mod check;
@@ -187,12 +192,12 @@ fn schedule(steps: &mut [Step], out: &Path, done_dir: &Path, only: Option<&str>,
     // old pack before the weapons worker starts, even on an interrupted cook.
     // (Of the other steps, what one leaves behind is packed and its lists are joined by the packing too.)
     // Not after the weapons' small repair, which leaves one list.
-    let own = |s: &Step| ["texpak", "finer", "pictures", "weapons"].contains(&s.name.as_str());
+    let own = |s: &Step| ["texpak", "close", "finer", "pictures", "weapons"].contains(&s.name.as_str());
     let repack = steps.iter().zip(&state).any(|(s, st)| *st == State::Waiting && (full_weapons(s) || only.is_none() && !own(s)));
     let mut deferred_pack = false;
     for (k, s) in steps.iter().enumerate() {
         // The larger textures go with the packed ones.
-        let stale_pack = repack && (s.name == "texpak" || s.name == "finer" && only.is_none());
+        let stale_pack = repack && (s.name == "texpak" || (s.name == "close" || s.name == "finer") && only.is_none());
         if stale_pack {
             if only.is_none() {
                 state[k] = State::Waiting;
@@ -251,7 +256,7 @@ fn parse_steps(text: &str) -> Result<Vec<Step>, String> {
 }
 
 /// The options that take a value.
-const VALUED: [&str; 12] = ["--for", "--pack-to", "--steps", "--game", "--out", "--from", "--only", "--mods", "--mods-folder", "--code-page", "--jobs", "--card"];
+const VALUED: [&str; 13] = ["--base", "--for", "--pack-to", "--steps", "--game", "--out", "--from", "--only", "--mods", "--mods-folder", "--code-page", "--jobs", "--card"];
 
 /// The Data folder of the game named by `p`. Where a part of it is still packed in the .zip files it was downloaded
 /// in, that is unpacked first when `unpack` says so, or the player does.
@@ -376,7 +381,7 @@ pub fn main() {
         println!("{}", include_str!("lib.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!").trim_start_matches(' ')).collect::<Vec<_>>().join("\n"));
         return;
     }
-    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look", "--pack", "--mods-only", "--update-game", "--unpack-game"].contains(&a.as_str())) {
+    if let Some(a) = args.iter().find(|a| a.starts_with("--") && !VALUED.contains(&a.as_str()) && !["--installed", "--no-mods", "--copy", "--no-copy", "--verbose", "--ui", "--look", "--pack", "--mods-only", "--update-game", "--new-game", "--unpack-game"].contains(&a.as_str())) {
         fail(&format!("{a}: no such option (nvv-cooker --help shows them)"));
     }
     if has("--pack") {
@@ -476,10 +481,16 @@ pub fn main() {
         // For the window: how things stand. Nothing is written but the mods folder and its list.
         make_mods_folder(&mods_folder);
         let ours = out.join(folder::MODS);
+        let standing = k.standing(&out, &plugins).ok().flatten();
+        let elsewhere = if standing.is_none() { base_elsewhere(&k, None, &plugins) } else { None };
+        if let Some(b) = &elsewhere {
+            report::tell("base", &[&b.to_string_lossy(), if out.join("cook-manifest.txt").is_file() { "begun" } else { "" }]);
+        }
+        let base = elsewhere.as_deref().unwrap_or(&out);
         let mut wait = 0;
         for (on, name) in mods::listed(&mods_folder) {
             // Its room on the Vita, when it is cooked and still as it was then.
-            let size = mods::cooked_size(&mods_folder.join(&name), &ours, &out).unwrap_or(0);
+            let size = mods::cooked_size(&mods_folder.join(&name), &ours, base).unwrap_or(0);
             wait += u32::from(on && size == 0);
             report::tell("mod", &[if on { "1" } else { "0" }, &name, &size.to_string()]);
         }
@@ -487,13 +498,13 @@ pub fn main() {
         let wait = if wait > 0 && mods::ordered(&mods_folder).len() > 1 { wait + 1 } else { wait };
         report::tell("mods", &[&format!("{:.0}", k.mods_take() * wait as f32)]);
         let (ready, secs, other) = k.look(&out, &plugins).unwrap_or_else(|e| fail(&e));
-        if let Some(l) = k.standing(&out, &plugins).ok().flatten().filter(|l| !l.is_empty() && k.marked(&out)) {
+        if let Some(l) = standing.filter(|l| !l.is_empty() && k.marked(&out)) {
             // (Every mod is cooked again over it.)
             let ticked = mods::ordered(&mods_folder).len();
             let all = if ticked > 1 { ticked + 1 } else { ticked };
             report::tell("newer", &[&l.len().to_string(), &format!("{:.0}", k.update_takes(&l) + k.mods_take() * all as f32)]);
         }
-        report::tell("cooked", &[if ready { "1" } else { "0" }, &format!("{secs:.0}"), if other { "1" } else { "0" }]);
+        report::tell("cooked", &[if ready { "1" } else { "0" }, &format!("{secs:.0}"), if !other { "0" } else if out.join("cook-id.txt").is_file() { "whole" } else { "1" }]);
         report::tell("room", &[&kitchen::room_needed(&out).to_string()]);
         for c in vita_cards() {
             report::tell("card", &[&c]);
@@ -529,7 +540,17 @@ pub fn main() {
         fail(&format!("--update-game: {} does not say how it was made (its _work folder is missing), so all of it would be cooked. For that, cook into an empty folder.", out.display()));
     }
     let standing = k.standing(&out, &plugins).unwrap_or_else(|e| fail(&e)).filter(|_| !on_the_game);
+    // The game's data the mods go over: the cook here, or the one on the Vita when there is none here.
+    let mut base = out.clone();
+    let elsewhere = if mods_only && standing.is_none() { base_elsewhere(&k, opt("--base"), &plugins) } else { None };
     match standing {
+        _ if elsewhere.is_some() => {
+            base = elsewhere.unwrap_or(base);
+            println!("\nThe game's data in {} is what the mods are cooked over. It is only read.", base.display());
+            if !any {
+                fail("--mods-only: there are no mods to cook");
+            }
+        }
         Some(lacks) => {
             println!("\nThe game is cooked already and is left as it is: {}", out.display());
             if !lacks.is_empty() && k.marked(&out) {
@@ -544,20 +565,22 @@ pub fn main() {
                 kitchen::together(&out).unwrap_or_else(|e| fail(&e));
             }
         }
-        _ if mods_only => fail(&format!("--mods-only: the game is not cooked in {} yet. Cook it once without it.", out.display())),
+        _ if mods_only => fail(&format!("--mods-only: the game is not cooked in {} yet, and no Vita with this copy of it is connected. Connect the Vita (VitaShell: SELECT for USB), or cook the game once.", out.display())),
         _ => {
-            if !k.game(&out, &plugins, from.as_deref(), only.as_deref()).unwrap_or_else(|e| fail(&e)) {
+            if !k.game(&out, &plugins, from.as_deref(), only.as_deref(), has("--new-game")).unwrap_or_else(|e| fail(&e)) {
                 return; // One step alone, and the packing left for later: said there.
             }
         }
     }
-    let made = if any && only.is_none() { cook_mods(&k, &out, &ours, &plugins, mods, &installed) } else { Vec::new() };
+    let made = if any && only.is_none() { cook_mods(&k, &base, &ours, &plugins, mods, &installed) } else { Vec::new() };
     if any && only.is_none() && made.is_empty() {
         fail("None of the mods could be cooked (why is said above). The game itself is as it was.");
     }
     // The game looks by it whether all of it came to the card.
-    if let Err(e) = nvv_cooked::whole::write(&out) {
-        println!("(The list of the files was not written: {e}.)");
+    if !mods_only {
+        if let Err(e) = nvv_cooked::whole::write(&out) {
+            println!("(The list of the files was not written: {e}.)");
+        }
     }
     println!("\nEverything is ready ({}).", duration(total.elapsed().as_secs_f32()));
     if !made.is_empty() {
@@ -567,13 +590,17 @@ pub fn main() {
         }
     }
 
-    println!("\nFor the Vita: {}\nCopy this folder as it is into ux0:data (it becomes ux0:data/fnv).", out.display());
+    if mods_only {
+        println!("\nFor the Vita: {}\nCopy this folder alone into ux0:data/fnv. The game there stays as it is.", ours.display());
+    } else {
+        println!("\nFor the Vita: {}\nCopy this folder as it is into ux0:data (it becomes ux0:data/fnv).", out.display());
+    }
 
     // Straight to the Vita when it is connected (VitaShell's USB), or the card named.
     let sent = card_to_copy(opt("--card"), has("--copy"), has("--no-copy")).and_then(|card| {
         let Some(card) = card else { return Ok(false) };
         if mods_only {
-            card_has(&out, &card)?;
+            card_has(&base, &card)?;
         } else {
             copy_to_card(&out, &card, None)?;
         }
@@ -602,8 +629,8 @@ pub fn main() {
 /// The player's one choice: whether the data is for GameOS, with its additions, or clean.
 fn for_gameos(given: Option<&str>) -> Result<bool, String> {
     match given {
-        None | Some("gameos") => Ok(true),
-        Some("clean") => Ok(false),
+        Some("gameos") => Ok(true),
+        None | Some("clean") => Ok(false),
         Some(other) => Err(format!("--for {other}: gameos or clean")),
     }
 }
@@ -794,6 +821,12 @@ fn card_to_copy(given: Option<String>, copy: bool, never: bool) -> Result<Option
             Ok(None)
         }
     }
+}
+
+/// The game's data to cook mods over when the PC has no cook of it: in the folder named, else on the Vita connected.
+fn base_elsewhere(k: &kitchen::Kitchen, named: Option<String>, plugins: &[&str]) -> Option<PathBuf> {
+    let all = named.map_or_else(|| vita_cards().iter().map(|c| PathBuf::from(format!("{c}\\data\\fnv"))).collect(), |n| vec![PathBuf::from(n)]);
+    all.into_iter().find(|b| k.stands_on(b, plugins))
 }
 
 /// Whether the game's data on the card is the cook in `out`, so that mods made over it can go there alone.
@@ -999,11 +1032,25 @@ fn manifest_text(data: &Path, plugins: &[&str], page: fnv_util::text::CodePage) 
     t + &format!("cooker {}\n", env!("CARGO_PKG_VERSION"))
 }
 
-/// Whether a cook made from `old` has to be made again for `new` (a line an older cooker did not write, and the
+/// Whether an archive is the game's own or an add-on's, by its name in small letters. What mod managers put beside them
+/// ("Fallout - AI!.bsa") is not.
+fn games_archive(name: &str) -> bool {
+    let of = |stem: &str| name.strip_prefix(stem).is_some_and(|r| r == ".bsa" || r.starts_with(" - "));
+    name == "update.bsa" || find::ARCHIVES.iter().any(|a| a.eq_ignore_ascii_case(name)) || LOAD_ORDER.iter().any(|p| of(&p.trim_end_matches(".esm").to_ascii_lowercase()))
+}
+
+/// Whether a finished cook made from `old` is of another game than `new`: other plugins or another language. Its archives
+/// do not count: a mod manager or a tool may have packed them anew, and the cook is whole without them.
+fn another_game(old: &str, new: &str) -> bool {
+    let plain = |t: &str| t.lines().filter(|l| !l.starts_with("archive ")).map(|l| format!("{l}\n")).collect::<String>();
+    another_copy(&plain(old), &plain(new))
+}
+
+/// Whether a cook begun from `old` has to be made again for `new` (a line an older cooker did not write, and the
 /// cooker's version, are no reason; nor is where the game lies: its files' names and sizes tell one copy from another,
 /// and the same folder can be written in several ways).
 fn another_copy(old: &str, new: &str) -> bool {
-    let of = |t: &str, kind: &str| t.lines().filter(|l| l.split(' ').next() == Some(kind)).map(str::to_string).collect::<Vec<_>>();
+    let of = |t: &str, kind: &str| t.lines().filter(|l| l.split(' ').next() == Some(kind) && (kind != "archive" || l.splitn(3, ' ').nth(2).is_some_and(games_archive))).map(str::to_string).collect::<Vec<_>>();
     ["plugins", "plugin", "text", "archive"].iter().any(|k| {
         let was = of(old, k);
         !was.is_empty() && was != of(new, k)
@@ -1200,7 +1247,8 @@ mod step_tests {
         // 48, `pictures`, `newer` and `finer`; without `furniture`, which `loot` writes too, and `voicepak`, which `voices` does;
         // and `impactfx` (what shots strike), `imposters`, `moreweapons` and `moresounds` (for older cooks);
         // `props` (what people hold in their idles) and `seams` (the land over its squares' edges).
-        assert_eq!(steps.len(), 57);
+        // `close` (people's sharper textures, which every cook has).
+        assert_eq!(steps.len(), 58);
         let k = |n: &str| steps.iter().position(|s| s.name == n).unwrap();
         for n in ["placedfx", "air", "ambient", "pools", "marks", "pictures", "impactfx"] {
             k(n);
@@ -1214,7 +1262,7 @@ mod step_tests {
         // Who carries what is read by the arms, and the stances go into the weapons' files.
         assert_eq!((after("arms"), after("creatureattacks")), (vec!["hostility", "weapons"], vec!["actors", "weapons"]));
         // The packing waits for every step but the one that goes by the pack.
-        assert_eq!((steps[k("texpak")].after.len(), after("finer"), k("finer")), (k("texpak"), vec!["texpak"], steps.len() - 1));
+        assert_eq!((steps[k("texpak")].after.len(), after("close"), after("finer"), k("finer")), (k("texpak"), vec!["texpak"], vec!["close"], steps.len() - 1));
         assert!(steps[k("achievements")].optional);
         assert!(kitchen::READS.iter().all(|(n, _)| steps.iter().any(|s| s.name == *n)));
     }
@@ -1228,8 +1276,19 @@ mod step_tests {
     }
 
     #[test]
+    fn mods_beside_the_games_files_are_no_other_copy() {
+        let was = "plugins FalloutNV.esm\nplugin FalloutNV.esm 5\ntext 1252\narchive 9 fallout - meshes.bsa\narchive 3 deadmoney - main.bsa\n";
+        let with = format!("{was}archive 1 fallout - ai!.bsa\narchive 7 falloutnv_better.bsa\n");
+        assert!(!another_copy(was, &with) && !another_copy(&with, was) && !another_game(was, &with));
+        // The archives packed anew: a finished cook stands, one that was only begun would be of two copies.
+        let packed = was.replace("archive 9", "archive 20");
+        assert!(another_copy(was, &packed) && !another_game(was, &packed));
+        assert!(another_game(was, &was.replace("esm 5", "esm 6")) && another_game(was, &was.replace("1252", "1251")));
+    }
+
+    #[test]
     fn the_player_has_two_choices_and_clean_leaves_no_larger_textures() {
-        assert_eq!((for_gameos(None), for_gameos(Some("gameos")), for_gameos(Some("clean"))), (Ok(true), Ok(true), Ok(false)));
+        assert_eq!((for_gameos(None), for_gameos(Some("gameos")), for_gameos(Some("clean"))), (Ok(false), Ok(true), Ok(false)));
         assert!(for_gameos(Some("both")).is_err());
         let d = std::env::temp_dir().join(format!("nvv-two-{}", std::process::id()));
         let (out, card) = (d.join("out"), d.join("card"));

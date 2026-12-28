@@ -445,7 +445,7 @@ const LAST_LITERALS: usize = 5;
 const LAST_START: usize = 12;
 const WINDOW: usize = 65535;
 /// Places looked at for each match, and a match long enough to stop looking.
-const DEPTH: usize = 128;
+const DEPTH: usize = 40;
 const LONG: usize = 256;
 
 /// How many bytes from `a` and from `b` (later) are the same, `b` up to `end`.

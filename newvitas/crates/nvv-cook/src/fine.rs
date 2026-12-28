@@ -72,13 +72,14 @@ fn as_packed(whole: &[u8], t: &GpuTexture, n: u8, cut: bool) -> Option<Vec<u8>> 
 }
 
 /// The levels of the texture at `path`; None: it is no larger, or not what the pack has.
-fn levels(vfs: &mut Vfs, plain: &[u8], path: &str, key: u64, cut: bool, other: &AtomicUsize) -> Option<Made> {
+/// Of the steps those from `first` on, `most` at the most.
+fn levels(vfs: &mut Vfs, plain: &[u8], path: &str, key: u64, cut: bool, first: u8, most: u8, other: &AtomicUsize) -> Option<Made> {
     let t = GpuTexture::parse(plain)?;
     let bytes = vfs.read(path)?;
     let (w, h) = fnv_dds::DdsHeader::parse(&bytes).ok()?.level_dims(0);
     let people = fine::of_people(path);
-    let n = steps(people, t.width.max(t.height), w.max(h) as u32);
-    if n == 0 {
+    let n = steps(people, t.width.max(t.height), w.max(h) as u32).min(most);
+    if n < first {
         return None;
     }
     let (whole, _) = whole_texture(vfs, path, bytes)?;
@@ -91,7 +92,7 @@ fn levels(vfs: &mut Vfs, plain: &[u8], path: &str, key: u64, cut: bool, other: &
     let mut at = 0;
     let mut made: Vec<(u64, Vec<u8>)> = whole
         .sizes()
-        .take(n as usize)
+        .take((n + 1 - first) as usize)
         .enumerate()
         .map(|(i, (w, h, bytes))| {
             let step = n - i as u8;
@@ -103,8 +104,10 @@ fn levels(vfs: &mut Vfs, plain: &[u8], path: &str, key: u64, cut: bool, other: &
     Some(Made { people, levels: made })
 }
 
-/// Writes the pack of the larger levels into `cooked`, a cook whose textures are packed.
-pub fn cook(vfs: &Vfs, cooked: &Path) -> std::io::Result<Stats> {
+/// Writes a pack of larger levels into `cooked`, a cook whose textures are packed: `close` the one every cook
+/// has (people's first step, [`fine::CLOSE`]), else the one of the higher settings, of all that is not in the
+/// first.
+pub fn cook(vfs: &Vfs, cooked: &Path, close: bool) -> std::io::Result<Stats> {
     let Some(pack) = texpak::Pack::open(&cooked.join(nvv_cooked::TEXTURE_DIR)) else {
         return Err(std::io::Error::other("the textures are not packed yet"));
     };
@@ -119,6 +122,9 @@ pub fn cook(vfs: &Vfs, cooked: &Path) -> std::io::Result<Stats> {
         .filter_map(|p| {
             let key = texpak::key_of(&hash_name(&p))?;
             pack.find(key)?;
+            if close && !fine::of_people(&p) {
+                return None;
+            }
             Some((if fine::of_people(&p) { u32::MAX } else { order.get(&key).copied().unwrap_or(u32::MAX - 1) }, key, p))
         })
         .collect();
@@ -139,7 +145,9 @@ pub fn cook(vfs: &Vfs, cooked: &Path) -> std::io::Result<Stats> {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some((_, key, path)) = group.get(i) else { break };
                         let plain = pack.find(*key).and_then(|e| pack.read_once(&[e])?.pop()).and_then(nvv_cooked::unpack_shared);
-                        *made[i].lock().unwrap_or_else(|p| p.into_inner()) = plain.and_then(|p| levels(&mut vfs, &p, path, *key, cutouts.contains(key), &other));
+                        let first = if !close && fine::has(cooked, fine::CLOSE, fine::key(*key, 1, true)) { 2 } else { 1 };
+                        let most = if close { 1 } else { fine::STEPS };
+                        *made[i].lock().unwrap_or_else(|p| p.into_inner()) = plain.and_then(|p| levels(&mut vfs, &p, path, *key, cutouts.contains(key), first, most, &other));
                     }
                 });
             }
@@ -159,7 +167,7 @@ pub fn cook(vfs: &Vfs, cooked: &Path) -> std::io::Result<Stats> {
         }
         ready = levels_of(groups.next()?).into_iter();
     });
-    let made = fine::write(cooked, &mut all)?;
+    let made = fine::write(cooked, if close { fine::CLOSE } else { fine::STEM }, &mut all)?;
     drop(all);
     stats.other = other.into_inner();
     stats.made = made;

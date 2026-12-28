@@ -40,9 +40,15 @@ pub fn main() {
         return;
     }
     // The world first: the textures go in the order its cells need them. Then what does not need each other.
+    let known = nvv_cooked::lying::known(cooked);
     world_only(cooked, clean_loose);
+    if known {
+        if let Err(e) = nvv_cooked::lying::packed(cooked) {
+            println!("lying: the note was not kept ({e}): a later packing looks again");
+        }
+    }
     std::thread::scope(|s| {
-        s.spawn(|| lying(cooked));
+        s.spawn(|| if !known { lying(cooked) });
         s.spawn(|| people(cooked, clean_loose));
         textures(cooked, clean_loose);
     });

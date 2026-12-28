@@ -10,6 +10,7 @@ pub mod texpak;
 extern crate self as nvv_cook;
 
 pub mod bake;
+pub mod blocks;
 pub mod cutout;
 pub mod dxt;
 pub mod fine;
@@ -170,6 +171,8 @@ struct Common {
     /// Lines of `nvv_cooked::lists::{GLOWS, CUTOUTS}`.
     glows: std::sync::Mutex<std::collections::BTreeSet<String>>,
     cutouts: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// What lies on what in the cells baked (`nvv_cooked::lying`): found while a cell is at hand.
+    lying: std::sync::Mutex<Vec<String>>,
     /// Per worldspace, its persistent references by the grid cell they stand in.
     persistent: Memo<u32, Arc<HashMap<(i32, i32), Vec<Placement>>>>,
     /// Model path → its static collision triangles (model space).
@@ -661,9 +664,22 @@ impl<'a> Cooker<'a> {
             cell.info.water_height.filter(|h| *h < 1e30).or_else(default)
         });
         let cooked = self.bake(world, grid, origin, cell.land.as_ref(), &placements, cell.info.hidden_land, water.flatten());
+        self.note_lying(&to, &cooked, false);
         let bytes = cooked.to_packed()?;
         self.stats.cell_bytes += bytes.len();
         write_file(&to, &bytes)
+    }
+
+    fn note_lying(&self, to: &Path, cell: &CookedCell, room: bool) {
+        if let Some(l) = nvv_cooked::lying::line(to, cell, room) {
+            self.common.lying.lock().unwrap_or_else(|e| e.into_inner()).push(l);
+        }
+    }
+
+    /// After every cell of a new cook was baked: what lies on what in them, so that the packing need not read them all
+    /// again for it.
+    pub fn write_lying(&self) -> std::io::Result<()> {
+        nvv_cooked::lying::keep(&self.out, std::mem::take(&mut *self.common.lying.lock().unwrap_or_else(|e| e.into_inner())))
     }
 
     /// The strips over the hard edges between grounds in every worldspace of the cook
@@ -2263,6 +2279,7 @@ impl<'a> Cooker<'a> {
             let before = self.stats.out_of_range_instances;
             let cooked = self.bake_lit(0, (0, 0), origin, None, &shown, Some(&bake), 0, None);
             stats.out_of_range += self.stats.out_of_range_instances - before;
+            self.note_lying(&to, &cooked, true);
             let bytes = cooked.to_packed()?;
             stats.bytes += bytes.len();
             std::fs::write(&to, bytes)?;

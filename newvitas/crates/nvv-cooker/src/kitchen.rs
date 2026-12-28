@@ -71,7 +71,7 @@ fn needed(step: &str, plugins: bool, files: &[String]) -> bool {
     match step {
         "texpak" => true,
         "achievements" | "newer" => false,
-        "pictures" | "finer" => any(&["textures\\"]),
+        "pictures" | "close" | "finer" => any(&["textures\\"]),
         v if VOICES.contains(&v) => any(&["sound\\voice\\"]),
         _ if plugins => true,
         "radio" => any(&["sound\\songs\\"]),
@@ -131,14 +131,20 @@ fn said(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
 
 impl Kitchen {
     /// Cooks the plain game into `out`: the steps not done yet. False when the packing was left for later (a step
-    /// run alone).
-    pub fn game(&self, out: &Path, plugins: &[&str], from: Option<&str>, only: Option<&str>) -> Result<bool, String> {
+    /// run alone). `anew`: a finished cook of another copy may be replaced.
+    pub fn game(&self, out: &Path, plugins: &[&str], from: Option<&str>, only: Option<&str>, anew: bool) -> Result<bool, String> {
         let done_dir = out.join(layer::WORK).join("done");
         std::fs::create_dir_all(&done_dir).map_err(said(&done_dir))?;
         let manifest = manifest_text(&self.data, plugins, self.page);
         let kept = out.join("cook-manifest.txt");
         let old = std::fs::read_to_string(&kept).unwrap_or_default();
-        if crate::another_copy(&old, &manifest) {
+        // A finished cook is never thrown away unasked; only one that is not whole may be mixed of two copies.
+        let whole = out.join(files::COOK_ID_FILE).is_file();
+        if whole && !anew && crate::another_game(&old, &manifest) {
+            return Err(format!("The cook in {} is whole, and it was made from another copy of the game. Nothing was changed. Choose that copy, or another folder; --new-game cooks this one in its place.", out.display()));
+        }
+        let other = if whole { crate::another_game } else { crate::another_copy };
+        if other(&old, &manifest) {
             println!("\nThe game's files are not those of the last cook: it is cooked anew.");
             clear(out);
             std::fs::create_dir_all(&done_dir).map_err(said(&done_dir))?;
@@ -198,12 +204,21 @@ impl Kitchen {
     /// copy of the game. Else it is whole and is played as it is: the steps this cooker has that it was made without.
     pub fn standing(&self, out: &Path, plugins: &[&str]) -> Result<Option<Vec<String>>, String> {
         let old = std::fs::read_to_string(out.join("cook-manifest.txt")).unwrap_or_default();
-        if old.is_empty() || !out.join(files::COOK_ID_FILE).is_file() || crate::another_copy(&old, &manifest_text(&self.data, plugins, self.page)) {
+        if old.is_empty() || !out.join(files::COOK_ID_FILE).is_file() || crate::another_game(&old, &manifest_text(&self.data, plugins, self.page)) {
             return Ok(None);
         }
         let done = out.join(layer::WORK).join("done");
         let lacks = |s: &Step| !s.optional && s.name != "pictures" && (s.name != "finer" || self.finer && self.tried(out, "finer")) && !is_done(s, &done);
         Ok(Some(parse_steps(&self.steps)?.into_iter().filter(lacks).map(|s| s.name).collect()))
+    }
+
+    /// Whether the folder `card` holds a whole cook of this game that mods can be cooked over: the game's data as it
+    /// was copied to the Vita, which says nothing of how it was made, when there is none on the PC any more.
+    pub fn stands_on(&self, card: &Path, plugins: &[&str]) -> bool {
+        let text = |f: &str| std::fs::read_to_string(card.join(f)).unwrap_or_default();
+        let same = text(files::PLUGINS_FILE).lines().map(str::trim).filter(|l| !l.is_empty()).eq(plugins.iter().copied());
+        let page = fnv_util::text::CodePage::from_name(text(nvv_cooked::text::FILE).trim()).unwrap_or_default();
+        same && page == self.page && card.join(files::COOK_ID_FILE).is_file() && nvv_cooked::whole::missing(card).is_none()
     }
 
     /// Whether this making of the step `name` failed in the finished cook `out`, which was made without it.
@@ -216,7 +231,7 @@ impl Kitchen {
     /// packing after them.
     pub fn update_takes(&self, lacks: &[String]) -> f32 {
         let Ok(steps) = parse_steps(&self.steps) else { return 0.0 };
-        let runs = |s: &Step| lacks.contains(&s.name) || s.name == "texpak" || s.name == "finer" && self.finer;
+        let runs = |s: &Step| lacks.contains(&s.name) || s.name == "texpak" || s.name == "close" || s.name == "finer" && self.finer;
         let state: Vec<State> = steps.iter().map(|s| if runs(s) { State::Waiting } else { State::Done }).collect();
         let times = report::Times::read(&self.settings, "game");
         report::Pace::new().left(&steps, &state, &first(&steps, &times), &times, self.jobs)
@@ -422,7 +437,7 @@ fn first(steps: &[Step], times: &report::Times) -> Vec<usize> {
 /// Removes what a cook wrote into `out`, and nothing else there.
 fn clear(out: &Path) {
     let made = [
-        "_work/done", "_work/left-out", "_work/lists", "_work/logic", "_work/lying-of.txt", "_work/data-was.idx", "_work/data-was.txt", "actors", "collision", "combat", "data", "dialogue", "distant", "exterior", "interiors", "lips", "fx", "map", "music", "nav", "packs", "radio", "sky", "sound",
+        "_work/done", "_work/left-out", "_work/lists", "_work/logic", "_work/lying-of.txt", "_work/lying-loose.txt", "_work/data-was.idx", "_work/data-was.txt", "actors", "collision", "combat", "data", "dialogue", "distant", "exterior", "interiors", "lips", "fx", "map", "music", "nav", "packs", "radio", "sky", "sound",
         "textures", "ui", "voice", "water", "weapon", "world",
     ];
     for d in made {
@@ -491,7 +506,7 @@ fn can_lack(name: &str) -> Option<&'static str> {
         "loading" => "the loading pictures",
         "cjkfont" => "Chinese letters",
         "lockmat" => "the lock's metal",
-        "newer" | "finer" => "the sharper textures",
+        "newer" | "close" | "finer" => "the sharper textures",
         _ => return None,
     })
 }
@@ -708,8 +723,8 @@ impl Cook<'_> {
         if step == "weapons" {
             command.env_remove("NVV_WEAPONS_FEW");
         }
-        // The packer makes the mods' own packs, and `finer` goes by them; the other tools see the plain cook through theirs.
-        if let Some(under) = self.under.filter(|_| tool == "nvv-texpak" || step == "finer") {
+        // The packer makes the mods' own packs, and `close` and `finer` go by them; the other tools see the plain cook through theirs.
+        if let Some(under) = self.under.filter(|_| tool == "nvv-texpak" || step == "close" || step == "finer") {
             command.env(nvv_cooked::texpak::UNDER_ENV, under).env_remove("NVV_COOK_BASE").env_remove("NVV_COOK_OUT");
         }
         let mut child = command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{tool} did not start: {e}"))?;

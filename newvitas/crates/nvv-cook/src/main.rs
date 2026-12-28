@@ -93,6 +93,8 @@ pub fn main() {
     let pictures = args.iter().position(|a| a == "--pictures").map(|i| args.remove(i)).is_some();
     // --fine: the larger levels of the packed textures (`nvv_cook::fine`), after `nvv-texpak`.
     let fine = args.iter().position(|a| a == "--fine").map(|i| args.remove(i)).is_some();
+    // --close: people's first larger level, which every cook has.
+    let close = args.iter().position(|a| a == "--close").map(|i| args.remove(i)).is_some();
     // --newer-textures: those of an older cooker's pack this one makes otherwise (`nvv_cook::newer`), before `nvv-texpak`.
     let newer = args.iter().position(|a| a == "--newer-textures").map(|i| args.remove(i)).is_some();
     // --seams: the strips over the landscape's hard edges (`world/seams.bin`) alone.
@@ -117,9 +119,9 @@ pub fn main() {
         println!("newer textures: {} with a relief, {} cut-outs, {} made otherwise and left, in {:.1} s", made.relief, made.thinner, made.other, t.elapsed().as_secs_f32());
         return;
     }
-    if fine {
-        let made = nvv_cook::fine::cook(&Vfs::open(&data, &plugins), &out).unwrap_or_else(|e| {
-            eprintln!("nvv-cook --fine: {e}");
+    if fine || close {
+        let made = nvv_cook::fine::cook(&Vfs::open(&data, &plugins), &out, close).unwrap_or_else(|e| {
+            eprintln!("nvv-cook {}: {e}", if close { "--close" } else { "--fine" });
             std::process::exit(1);
         });
         let mib = |b: u64| b as f64 / 1048576.0;
@@ -637,6 +639,9 @@ pub fn main() {
             st.types,
             t.elapsed().as_secs_f32()
         );
+    }
+    if all && interiors.is_some() {
+        cooker.write_lying().expect("lying.txt");
     }
     if !cooker.stats.markers_skipped.is_empty() {
         println!("editor markers left out: {:?}", cooker.stats.markers_skipped);

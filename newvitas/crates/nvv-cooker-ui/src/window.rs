@@ -412,11 +412,22 @@ fn stop() -> bool {
 fn act(a: Act) {
     match a {
         Act::Cook => drop(cook(|k| k.cook(false, &[]))),
+        Act::Mods => drop(cook(|k| k.cook_mods())),
+        Act::Anew => {
+            if ask("Cook the game anew?\n\nThe finished data in the folder is of another copy of the game. It will be replaced.", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) {
+                cook(|k| k.cook(false, &["--new-game"]));
+            }
+        }
+        Act::ModsFolder => {
+            if let Some(p) = cook(|k| k.mods_dir()) {
+                cooker::show(&p);
+            }
+        }
         Act::Copy => drop(cook(|k| k.cook(true, &[]))),
         Act::Update => drop(cook(|k| k.cook(false, &["--update-game"]))),
         Act::Unpack => drop(cook(|k| k.unpack())),
         Act::Open => {
-            if let Some(p) = cook(|k| k.out.clone()) {
+            if let Some(p) = cook(|k| k.to_copy()) {
                 cooker::reveal(&p);
             }
         }

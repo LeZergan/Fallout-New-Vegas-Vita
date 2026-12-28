@@ -56,6 +56,14 @@ pub struct Cooker {
     pub note: String,
     /// The data in the folder is of another copy of the game.
     pub replaces: bool,
+    /// And that data is a finished cook.
+    pub whole: bool,
+    /// The game's data on the Vita connected, that mods can be cooked over: the PC has none.
+    pub base: Option<String>,
+    /// A cook of the game was begun in the folder.
+    pub begun: bool,
+    /// The last run was of mods alone.
+    pub only_mods: bool,
     /// Seconds what is missing may take.
     pub guess: f32,
     pub room: Option<u64>,
@@ -96,24 +104,24 @@ pub struct Cooker {
 
 /// The folder that is copied to the Vita as it is.
 const FNV: &str = "fnv";
-/// What the window remembers: the data's folder, and on a line of its own [`CLEAN`] when it is chosen.
+/// What the window remembers: the data's folder, and on a line of its own [`GAMEOS`] when it is ticked.
 const KEPT: &str = "cooker-window.txt";
-/// The second of the two choices (`--for clean`), as it is kept.
-const CLEAN: &str = "clean";
+/// The one choice (`--for gameos`), as it is kept. Off unless the player ticks it: the plain data runs everywhere.
+const GAMEOS: &str = "gameos";
 
-/// The folder and whether [`CLEAN`] in what was kept.
+/// The folder and whether [`GAMEOS`] in what was kept.
 fn kept(text: &str) -> (Option<PathBuf>, bool) {
     let mut lines = text.lines().map(str::trim);
-    (lines.next().map(PathBuf::from).filter(|p| p.is_absolute()), lines.any(|l| l == CLEAN))
+    (lines.next().map(PathBuf::from).filter(|p| p.is_absolute()), lines.any(|l| l == GAMEOS))
 }
 
 impl Cooker {
     pub fn new(here: PathBuf, settings: PathBuf, given: Vec<String>) -> Cooker {
         let named = given.iter().position(|a| a == "--out").and_then(|i| given.get(i + 1)).map(PathBuf::from);
-        let (folder, clean) = kept(&std::fs::read_to_string(settings.join(KEPT)).unwrap_or_default());
+        let (folder, gameos) = kept(&std::fs::read_to_string(settings.join(KEPT)).unwrap_or_default());
         let mut given = given;
-        if clean && !given.iter().any(|a| a == "--for") {
-            given.extend(["--for".to_string(), CLEAN.to_string()]);
+        if gameos && !given.iter().any(|a| a == "--for") {
+            given.extend(["--for".to_string(), GAMEOS.to_string()]);
         }
         let out = named.or(folder).unwrap_or_else(|| here.join(FNV));
         Cooker {
@@ -131,6 +139,10 @@ impl Cooker {
             adding: None,
             note: String::new(),
             replaces: false,
+            whole: false,
+            base: None,
+            begun: false,
+            only_mods: false,
             guess: 0.0,
             mods_guess: 0.0,
             room: None,
@@ -299,6 +311,21 @@ impl Cooker {
         self.mods.iter().any(|m| m.0)
     }
 
+    /// Cooks the mods alone: the game's cook, here or on the Vita, is only read. Where it is on the Vita they go there.
+    pub fn cook_mods(&mut self) {
+        let base = self.base.clone().filter(|_| !self.ready);
+        match &base {
+            Some(b) => self.cook(true, &["--mods-only", "--base", b]),
+            None => self.cook(false, &["--mods-only"]),
+        }
+        self.only_mods = true;
+    }
+
+    /// The folder to copy to the Vita: of mods cooked later their own is enough.
+    pub fn to_copy(&self) -> PathBuf {
+        if self.only_mods { self.out.join("mods") } else { self.out.clone() }
+    }
+
     /// Cooks what is missing; `more`: options of the cooker's.
     pub fn cook(&mut self, copy: bool, more: &[&str]) {
         self.note.clear();
@@ -306,7 +333,7 @@ impl Cooker {
         self.sample = None;
         self.before = None;
         self.speeds.clear();
-        self.over_mods = false;
+        (self.over_mods, self.only_mods) = (false, false);
         self.left.clear();
         self.set = Default::default();
         self.said = "Getting ready ...".to_string();
@@ -329,20 +356,20 @@ impl Cooker {
     }
 
     fn keep(&self) {
-        let _ = std::fs::write(self.settings.join(KEPT), format!("{}\n{}", self.out.display(), if self.gameos() { "" } else { CLEAN }));
+        let _ = std::fs::write(self.settings.join(KEPT), format!("{}\n{}", self.out.display(), if self.gameos() { GAMEOS } else { "" }));
     }
 
-    /// The player's choice: for GameOS, else clean.
+    /// The player's choice: with the sharper textures for GameOS, or the plain data.
     pub fn gameos(&self) -> bool {
-        !self.given.windows(2).any(|a| a[0] == "--for" && a[1] == CLEAN)
+        self.given.windows(2).any(|a| a[0] == "--for" && a[1] == GAMEOS)
     }
 
     pub fn set_gameos(&mut self, on: bool) {
         if let Some(i) = self.given.iter().position(|a| a == "--for") {
             self.given.drain(i..(i + 2).min(self.given.len()));
         }
-        if !on {
-            self.given.extend(["--for".to_string(), CLEAN.to_string()]);
+        if on {
+            self.given.extend(["--for".to_string(), GAMEOS.to_string()]);
         }
         self.keep();
         self.look(None);
@@ -446,6 +473,7 @@ impl Cooker {
                 self.lacks.clear();
                 self.mods.clear();
                 self.card = None;
+                (self.base, self.begun) = (None, false);
                 self.newer = 0;
             }
             "parts" => {
@@ -457,7 +485,8 @@ impl Cooker {
             "addons" => self.addons = (num(1) as u32, num(2) as u32),
             "mod" => self.mods.push((at(1) == "1", at(2).to_string(), num(3) as u64)),
             "mods" => self.mods_guess = num(1) as f32,
-            "cooked" => (self.ready, self.guess, self.replaces) = (at(1) == "1", num(2) as f32, at(3) == "1"),
+            "cooked" => (self.ready, self.guess, self.replaces, self.whole) = (at(1) == "1", num(2) as f32, ["1", "whole"].contains(&at(3)), at(3) == "whole"),
+            "base" => (self.base, self.begun) = (Some(at(1).to_string()), !at(2).is_empty()),
             "newer" => (self.newer, self.newer_takes) = (num(1) as u32, num(2) as f32),
             "set" => self.set = (at(1).to_string(), num(2) as u32, num(3) as u32),
             "left" if !self.left.iter().any(|l| l == at(1)) => self.left.push(at(1).to_string()),
@@ -676,7 +705,7 @@ mod tests {
     #[test]
     fn the_window_remembers_the_folder_and_the_choice() {
         assert_eq!(kept("C:\\Data\\cooked"), (Some(PathBuf::from("C:\\Data\\cooked")), false));
-        assert_eq!(kept("C:\\Data\r\nclean"), (Some(PathBuf::from("C:\\Data")), true));
+        assert_eq!(kept("C:\\Data\r\ngameos"), (Some(PathBuf::from("C:\\Data")), true));
         assert_eq!(kept(""), (None, false));
     }
 

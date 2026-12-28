@@ -140,8 +140,67 @@ const MOST_OVER: u8 = 3;
 
 /// Where a batch has surface, at points [`Planes::STEP`] apart: litter, stains and floors of one look that
 /// overlap in one plane flashed through one another, as nothing told one from the other within a batch.
+///
+/// The points lie in squares of 8 by 8, each looked up once for a row of them: with an entry and a list for
+/// every point this was the larger half of the whole cook.
 #[derive(Default)]
-struct Planes(HashMap<u64, Vec<(f32, [f32; 3])>>);
+struct Planes {
+    /// A square's place in `heads`, by its number.
+    squares: HashMap<u64, u32, Quick>,
+    /// The last point put at each place of each square.
+    heads: Vec<[u32; 64]>,
+    points: Vec<At>,
+    normals: Vec<[f32; 3]>,
+}
+
+/// A point that is there: how high, which way it faces, the one before it at its place.
+struct At {
+    high: f32,
+    normal: u32,
+    before: u32,
+}
+
+/// A part's points.
+#[derive(Default)]
+struct Points {
+    /// The square (axis and place in one number), the place in it, how high there, the way it faces.
+    all: Vec<(u64, u8, f32, u32)>,
+    normals: Vec<[f32; 3]>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Quick;
+
+struct QuickHash(u64);
+
+impl std::hash::BuildHasher for Quick {
+    type Hasher = QuickHash;
+    fn build_hasher(&self) -> QuickHash {
+        QuickHash(0)
+    }
+}
+
+impl std::hash::Hasher for QuickHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes.chunks(8) {
+            let mut x = [0; 8];
+            x[..b.len()].copy_from_slice(b);
+            self.write_u64(u64::from_le_bytes(x));
+        }
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+    fn write_u64(&mut self, x: u64) {
+        let h = (self.0.rotate_left(5) ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ h >> 32;
+    }
+}
+
+const NONE: u32 = u32::MAX;
 
 impl Planes {
     const STEP: f32 = 4.0;
@@ -150,9 +209,9 @@ impl Planes {
     /// Fewer points shared than this are an edge or a corner.
     const SHARED: usize = 6;
 
-    /// A part's points: (axis and place in one number, how high there, the way it faces).
-    fn of(vertices: &[Vertex], indices: &[u32]) -> Vec<(u64, f32, [f32; 3])> {
-        let mut out = Vec::new();
+    /// A part's points.
+    fn of(vertices: &[Vertex], indices: &[u32]) -> Points {
+        let mut out = Points::default();
         for t in indices.chunks_exact(3) {
             let [Some(a), Some(b), Some(c)] = [0, 1, 2].map(|k| vertices.get(t[k] as usize)) else { continue };
             // As they are kept, in whole steps.
@@ -168,14 +227,34 @@ impl Planes {
             let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
             let from = |k: usize| (a[k].min(b[k]).min(c[k]) / Self::STEP - 0.5).ceil() as i32;
             let to = |k: usize| (a[k].max(b[k]).max(c[k]) / Self::STEP - 0.5).floor() as i32;
+            let normal = out.normals.len() as u32;
+            out.normals.push(n);
             for iu in from(u)..=to(u) {
-                for iw in from(w)..=to(w) {
-                    let (x, y) = ((iu as f32 + 0.5) * Self::STEP, (iw as f32 + 0.5) * Self::STEP);
+                let x = (iu as f32 + 0.5) * Self::STEP;
+                let row = ((iu + (1 << 19)) as u64) & 0xF_FFFF;
+                // Only where the row can be inside: from the lowest to the highest of the edges that cross it,
+                // a point more at each end for what rounding does.
+                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                for (p, q) in [(a, b), (b, c), (c, a)] {
+                    let (d, along) = (q[u] - p[u], x - p[u]);
+                    if d != 0.0 && (along / d) >= -0.01 && (along / d) <= 1.01 {
+                        let y = p[w] + (q[w] - p[w]) * (along / d);
+                        (lo, hi) = (lo.min(y), hi.max(y));
+                    }
+                }
+                if lo > hi {
+                    continue;
+                }
+                let first = from(w).max((lo / Self::STEP - 1.6).ceil() as i32);
+                let last = to(w).min((hi / Self::STEP + 0.6).floor() as i32);
+                for iw in first..=last {
+                    let y = (iw as f32 + 0.5) * Self::STEP;
                     let side = |p: [f32; 3], q: [f32; 3]| (q[u] - p[u]) * (y - p[w]) - (q[w] - p[w]) * (x - p[u]);
                     let s = [side(a, b), side(b, c), side(c, a)];
                     if s.iter().all(|s| *s > 0.0) || s.iter().all(|s| *s < 0.0) {
-                        let place = (axis as u64) << 40 | ((iu + (1 << 19)) as u64 & 0xF_FFFF) << 20 | ((iw + (1 << 19)) as u64 & 0xF_FFFF);
-                        out.push((place, a[axis] - (n[u] * (x - a[u]) + n[w] * (y - a[w])) / n[axis], n));
+                        let column = ((iw + (1 << 19)) as u64) & 0xF_FFFF;
+                        let square = (axis as u64) << 40 | (row >> 3) << 20 | column >> 3;
+                        out.all.push((square, ((row & 7) << 3 | column & 7) as u8, a[axis] - (n[u] * (x - a[u]) + n[w] * (y - a[w])) / n[axis], normal));
                     }
                 }
             }
@@ -184,29 +263,86 @@ impl Planes {
     }
 
     /// Whether what is there already shares a plane with these.
-    fn meet(&self, points: &[(u64, f32, [f32; 3])]) -> bool {
-        points.iter().filter(|p| self.has(p)).take(Self::SHARED).count() == Self::SHARED
+    fn meet(&self, points: &Points) -> bool {
+        if self.points.is_empty() {
+            return false;
+        }
+        let (mut square, mut shared) = ((u64::MAX, NONE), 0);
+        for p in &points.all {
+            if p.0 != square.0 {
+                square = (p.0, self.squares.get(&p.0).copied().unwrap_or(NONE));
+            }
+            if square.1 != NONE && self.has(square.1, p, &points.normals[p.3 as usize]) {
+                shared += 1;
+                if shared == Self::SHARED {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
-    fn has(&self, p: &(u64, f32, [f32; 3])) -> bool {
-        let alike = |n: &[f32; 3]| (0..3).map(|k| n[k] * p.2[k]).sum::<f32>() > 0.995;
-        self.0.get(&p.0).is_some_and(|l| l.iter().any(|(h, n)| (h - p.1).abs() < Self::NEAR && alike(n)))
+    /// Whether there is one in a plane with `p`, which faces `n`, in the square `s`.
+    fn has(&self, s: u32, p: &(u64, u8, f32, u32), n: &[f32; 3]) -> bool {
+        let mut at = self.heads[s as usize][p.1 as usize];
+        while let Some(q) = self.points.get(at as usize) {
+            if (q.high - p.2).abs() < Self::NEAR && (0..3).map(|k| self.normals[q.normal as usize][k] * n[k]).sum::<f32>() > 0.995 {
+                return true;
+            }
+            at = q.before;
+        }
+        false
     }
 
     /// Whether a part has surface in one plane with its own.
-    fn folded(points: &[(u64, f32, [f32; 3])]) -> bool {
-        let mut own = Planes::default();
-        let twice = points.iter().filter(|&&p| {
-            let there = own.has(&p);
-            own.put(vec![p]);
-            there
-        });
-        twice.take(Self::SHARED).count() == Self::SHARED
+    fn folded(points: &Points) -> bool {
+        thread_local!(static OWN: std::cell::RefCell<Planes> = std::cell::RefCell::default());
+        OWN.with_borrow_mut(|own| {
+            own.squares.clear();
+            own.heads.clear();
+            own.points.clear();
+            own.normals.clear();
+            own.normals.extend(&points.normals);
+            let (mut square, mut shared) = ((u64::MAX, NONE), 0);
+            for p in &points.all {
+                if p.0 != square.0 {
+                    square = (p.0, own.square(p.0));
+                }
+                if own.has(square.1, p, &points.normals[p.3 as usize]) {
+                    shared += 1;
+                    if shared == Self::SHARED {
+                        return true;
+                    }
+                }
+                own.add(square.1, p, 0);
+            }
+            false
+        })
     }
 
-    fn put(&mut self, points: Vec<(u64, f32, [f32; 3])>) {
-        for (place, h, n) in points {
-            self.0.entry(place).or_default().push((h, n));
+    fn square(&mut self, number: u64) -> u32 {
+        *self.squares.entry(number).or_insert_with(|| {
+            self.heads.push([NONE; 64]);
+            self.heads.len() as u32 - 1
+        })
+    }
+
+    fn add(&mut self, s: u32, p: &(u64, u8, f32, u32), normals: u32) {
+        let head = &mut self.heads[s as usize][p.1 as usize];
+        self.points.push(At { high: p.2, normal: normals + p.3, before: *head });
+        *head = self.points.len() as u32 - 1;
+    }
+
+    fn put(&mut self, points: &Points) {
+        let normals = self.normals.len() as u32;
+        self.normals.extend(&points.normals);
+        self.points.reserve(points.all.len());
+        let mut square = (u64::MAX, NONE);
+        for p in &points.all {
+            if p.0 != square.0 {
+                square = (p.0, self.square(p.0));
+            }
+            self.add(square.1, p, normals);
         }
     }
 }
@@ -263,14 +399,14 @@ struct Builder {
     key: Key,
     vertices: Vec<u8>,
     indices: Vec<u32>,
-    welded: HashMap<[u8; VERTEX_BYTES], u32>,
-    seen: HashSet<[u32; 3]>,
+    welded: HashMap<[u8; VERTEX_BYTES], u32, Quick>,
+    seen: HashSet<[u32; 3], Quick>,
     planes: Planes,
 }
 
 impl Builder {
     fn new(key: Key) -> Builder {
-        Builder { key, vertices: Vec::new(), indices: Vec::new(), welded: HashMap::new(), seen: HashSet::new(), planes: Planes::default() }
+        Builder { key, vertices: Vec::new(), indices: Vec::new(), welded: HashMap::default(), seen: HashSet::default(), planes: Planes::default() }
     }
 
     fn count(&self) -> usize {
@@ -387,20 +523,22 @@ impl Builder {
         let shapes = Shapes::new(&levels[0], &positions);
         let mut from = levels[0].clone();
         for (l, error) in errors.iter().enumerate().filter(|(_, e)| **e > 0.0) {
-            let relative = error / extent;
-            let less = meshopt::simplify_with_attributes_and_locks_decoder(
-                &from,
-                &positions,
-                &attributes,
-                &[relative; 9],
-                9 * 4,
-                &vec![false; n],
-                0,
-                relative,
-                options,
-                None,
-            );
-            let less = shapes.keep_whole(&from, less, &positions, *error, seen);
+            let simpler = |from: &[u32], error: f32| {
+                let relative = error / extent;
+                meshopt::simplify_with_attributes_and_locks_decoder(from, &positions, &attributes, &[relative; 9], 9 * 4, &vec![false; n], 0, relative, options, None)
+            };
+            // The shapes that spoils are tried again more carefully before they stay as they are: a palisade's logs
+            // kept all their sides at any distance, two thirds of Jacobstown's triangles.
+            let (mut less, mut left) = shapes.part(&from, simpler(&from, *error), &positions, *error, seen);
+            for share in [0.5, 0.25] {
+                if left.is_empty() {
+                    break;
+                }
+                let (good, spoiled) = shapes.part(&left, simpler(&left, error * share), &positions, *error, seen);
+                less.extend(good);
+                left = spoiled;
+            }
+            less.extend(left);
             if less.len() * 7 <= from.len() * 6 && !less.is_empty() {
                 from = meshopt::optimize_vertex_cache(&less, n);
                 levels[l].clone_from(&from);
@@ -493,6 +631,13 @@ impl Shapes {
 
     /// `less`, made from `from`, with the shapes it spoiled as they are in `from`.
     pub(crate) fn keep_whole(&self, from: &[u32], less: Vec<u32>, positions: &[[f32; 3]], error: f32, seen: f32) -> Vec<u32> {
+        let (mut less, whole) = self.part(from, less, positions, error, seen);
+        less.extend(whole);
+        less
+    }
+
+    /// `less`, made from `from`, without the shapes it spoiled; and those as they are in `from`.
+    fn part(&self, from: &[u32], less: Vec<u32>, positions: &[[f32; 3]], error: f32, seen: f32) -> (Vec<u32>, Vec<u32>) {
         let (was, now) = (self.sizes(from, positions), self.sizes(&less, positions));
         let spoiled: HashSet<u32> = was
             .iter()
@@ -506,10 +651,10 @@ impl Shapes {
             .map(|(shape, _)| *shape)
             .collect();
         if spoiled.is_empty() {
-            return less;
+            return (less, Vec::new());
         }
         let of = |t: &[u32]| spoiled.contains(&self.of[t[0] as usize]);
-        less.chunks_exact(3).filter(|t| !of(t)).chain(from.chunks_exact(3).filter(|t| of(t))).flatten().copied().collect()
+        (less.chunks_exact(3).filter(|t| !of(t)).flatten().copied().collect(), from.chunks_exact(3).filter(|t| of(t)).flatten().copied().collect())
     }
 }
 
@@ -652,7 +797,7 @@ impl Batches {
         // Over what is in its plane, unless that is the very same piece again.
         let parted = self.detail == Detail::Cell && matches!(key.tier, Tier::Large | Tier::Medium | Tier::Small) && matches!(key.alpha, AlphaKind::Opaque | AlphaKind::Test);
         if !parted {
-            return self.put(key, &vertices, indices, off, Vec::new(), ground);
+            return self.put(key, &vertices, indices, off, Points::default(), ground);
         }
         let points = Planes::of(&vertices, indices);
         if !Planes::folded(&points) {
@@ -666,7 +811,7 @@ impl Batches {
     }
 
     /// Puts a piece into its look's batch, or into the one over it ([`Key::over`]).
-    fn put(&mut self, mut key: Key, vertices: &[Vertex], indices: &[u32], off: [f32; 2], points: Vec<(u64, f32, [f32; 3])>, ground: Option<&Ground>) {
+    fn put(&mut self, mut key: Key, vertices: &[Vertex], indices: &[u32], off: [f32; 2], points: Points, ground: Option<&Ground>) {
         let n = vertices.len();
         while key.over < MOST_OVER && self.open.get(&key).is_some_and(|b| b.planes.meet(&points) && !b.has(vertices, indices, off)) {
             key.over += 1;
@@ -676,7 +821,7 @@ impl Batches {
             self.done.extend(self.open.remove(&key));
         }
         let b = self.open.entry(key).or_insert_with(|| Builder::new(key));
-        b.planes.put(points);
+        b.planes.put(&points);
         let mut place = vec![u32::MAX; n];
         let mut packed = Vec::with_capacity(VERTEX_BYTES);
         for t in indices.chunks_exact(3) {

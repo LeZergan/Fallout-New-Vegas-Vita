@@ -33,6 +33,9 @@ const NEAR: f32 = 0.26;
 const FINE_SHARED: f32 = 6.0;
 const SHARED: f32 = 4.0;
 
+/// The side of the squares nearness is looked up in first, in points.
+const SQUARE: i32 = 4;
+
 /// Two batches in one plane: how much they share, and how far `a` is before `b`, summed over the points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pair {
@@ -66,10 +69,16 @@ pub fn pairs(c: &CookedCell, room: bool) -> (Vec<Pair>, Vec<f32>) {
     let mut at: Vec<(u64, f32, [f32; 3])> = Vec::new();
     let place = |axis: usize, iu: i32, iw: i32, k: usize| (axis as u64) << 62 | ((iu + (1 << 19)) as u64 & 0xF_FFFF) << 42 | ((iw + (1 << 19)) as u64 & 0xF_FFFF) << 22 | k as u64;
     let mut surface = vec![0.0f32; c.batches.len()];
+    // Where the batches are at all, in squares of [`SQUARE`] points a side: (batch, from, to along the axis). Points of a
+    // triangle are taken only where another batch comes as near as this, which leaves few of them.
+    let mut near: HashMap<(usize, i32, i32), Vec<(usize, f32, f32)>> = HashMap::new();
+    let mut triangles: Vec<(usize, usize, [[f32; 3]; 3], [f32; 3])> = Vec::new();
+    let span = |t: &[[f32; 3]; 3], k: usize| ((t[0][k].min(t[1][k]).min(t[2][k]) / grid - 0.5).ceil() as i32, (t[0][k].max(t[1][k]).max(t[2][k]) / grid - 0.5).floor() as i32);
+    let heights = |t: &[[f32; 3]; 3], k: usize| (t[0][k].min(t[1][k]).min(t[2][k]), t[0][k].max(t[1][k]).max(t[2][k]));
     for (k, b) in c.batches.iter().enumerate().filter(|(_, b)| b.tier != Tier::TerrainLayer) {
         let p = &c.pages[b.page as usize];
-        let span = b.lods[0];
-        for t in p.indices[span.first as usize..][..span.count as usize].chunks_exact(3) {
+        let first = b.lods[0];
+        for t in p.indices[first.first as usize..][..first.count as usize].chunks_exact(3) {
             let [p0, p1, p2] = [t[0], t[1], t[2]].map(|i| corner(&p.vertices, i));
             let (e, f): ([f32; 3], [f32; 3]) = (std::array::from_fn(|i| p1[i] - p0[i]), std::array::from_fn(|i| p2[i] - p0[i]));
             let n = [e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]];
@@ -80,24 +89,53 @@ pub fn pairs(c: &CookedCell, room: bool) -> (Vec<Pair>, Vec<f32>) {
             surface[k] += l * 0.5;
             let n = n.map(|x| x / l);
             let axis = (0..3).max_by(|i, j| n[*i].abs().total_cmp(&n[*j].abs())).unwrap_or(2);
-            let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
-            let from = |k: usize| (p0[k].min(p1[k]).min(p2[k]) / grid - 0.5).ceil() as i32;
-            let to = |k: usize| (p0[k].max(p1[k]).max(p2[k]) / grid - 0.5).floor() as i32;
-            for iu in from(u)..=to(u) {
-                for iw in from(w)..=to(w) {
-                    let (x, y) = ((iu as f32 + 0.5) * grid, (iw as f32 + 0.5) * grid);
-                    let side = |p: [f32; 3], q: [f32; 3]| (q[u] - p[u]) * (y - p[w]) - (q[w] - p[w]) * (x - p[u]);
-                    let s = [side(p0, p1), side(p1, p2), side(p2, p0)];
-                    // Inside, not on an edge: the land's pieces meet along lines through these
-                    // points, lie on nothing, and were lifted level with their own layers.
-                    if s.iter().all(|s| *s > 0.0) || s.iter().all(|s| *s < 0.0) {
-                        at.push((place(axis, iu, iw, k), p0[axis] - (n[u] * (x - p0[u]) + n[w] * (y - p0[w])) / n[axis], n));
+            let t = [p0, p1, p2];
+            let ((u0, u1), (w0, w1)) = (span(&t, (axis + 1) % 3), span(&t, (axis + 2) % 3));
+            if u0 > u1 || w0 > w1 {
+                continue;
+            }
+            let (lo, hi) = heights(&t, axis);
+            for iu in u0.div_euclid(SQUARE)..=u1.div_euclid(SQUARE) {
+                for iw in w0.div_euclid(SQUARE)..=w1.div_euclid(SQUARE) {
+                    let l = near.entry((axis, iu, iw)).or_default();
+                    match l.last_mut().filter(|e| e.0 == k) {
+                        Some(e) => (e.1, e.2) = (e.1.min(lo), e.2.max(hi)),
+                        None => l.push((k, lo, hi)),
+                    }
+                }
+            }
+            triangles.push((k, axis, t, n));
+        }
+    }
+    for (k, axis, t, n) in triangles {
+        let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+        let ((u0, u1), (w0, w1)) = (span(&t, u), span(&t, w));
+        let (lo, hi) = heights(&t, axis);
+        let [p0, p1, p2] = t;
+        // (The height at a point is worked out, and may lie a hair outside the corners'.)
+        let met = |su: i32, sw: i32| near.get(&(axis, su, sw)).is_some_and(|l| l.iter().any(|e| e.0 != k && e.1 <= hi + 2.0 * NEAR && e.2 >= lo - 2.0 * NEAR));
+        for su in u0.div_euclid(SQUARE)..=u1.div_euclid(SQUARE) {
+            for sw in w0.div_euclid(SQUARE)..=w1.div_euclid(SQUARE) {
+                if !met(su, sw) {
+                    continue;
+                }
+                for iu in u0.max(su * SQUARE)..=u1.min(su * SQUARE + SQUARE - 1) {
+                    for iw in w0.max(sw * SQUARE)..=w1.min(sw * SQUARE + SQUARE - 1) {
+                        let (x, y) = ((iu as f32 + 0.5) * grid, (iw as f32 + 0.5) * grid);
+                        let side = |p: [f32; 3], q: [f32; 3]| (q[u] - p[u]) * (y - p[w]) - (q[w] - p[w]) * (x - p[u]);
+                        let s = [side(p0, p1), side(p1, p2), side(p2, p0)];
+                        // Inside, not on an edge: the land's pieces meet along lines through these
+                        // points, lie on nothing, and were lifted level with their own layers.
+                        if s.iter().all(|s| *s > 0.0) || s.iter().all(|s| *s < 0.0) {
+                            at.push((place(axis, iu, iw, k), p0[axis] - (n[u] * (x - p0[u]) + n[w] * (y - p0[w])) / n[axis], n));
+                        }
                     }
                 }
             }
         }
     }
-    at.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    // By the way they face too: level points came in any order, and with it which of two lay on top.
+    at.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| (0..3).map(|k| a.2[k].total_cmp(&b.2[k])).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)));
     let mut found: HashMap<(u32, u32), (f32, f32)> = HashMap::new();
     for l in at.chunk_by(|a, b| a.0 >> 22 == b.0 >> 22) {
         // One batch alone there lies on nothing.
@@ -221,6 +259,57 @@ fn made_of(cooked: &Path) -> Option<String> {
     (!parts.is_empty()).then(|| format!("making {MAKING}\nlist {:x} rooms {:x}\n{}", sum(&list), sum(&rooms), parts.concat()))
 }
 
+/// The list's line for one cell, None when nothing in it lies on anything. `room`: an interior.
+pub fn line(path: &Path, c: &CookedCell, room: bool) -> Option<String> {
+    let found = find(c, room);
+    let list: String = found.iter().map(|(i, s)| format!(" {i}:{s}")).collect();
+    (!found.is_empty()).then(|| format!("{} {}{list}\n", path.file_name().unwrap_or_default().to_string_lossy(), c.batches.len()))
+}
+
+/// Below the cooker's own folder: the single cells [`FILE`] was made of while they were baked.
+const LOOSE_OF: &str = "_work/lying-loose.txt";
+
+/// The cells of a new cook as they lie singly, before they are packed; None for a cook that has a pack already, or
+/// one over another.
+fn loose(cooked: &Path) -> Option<String> {
+    if std::env::var_os(crate::texpak::UNDER_ENV).is_some() || cooked.join("world/world.idx").is_file() {
+        return None;
+    }
+    let mut all = format!("making {MAKING}\n");
+    for p in cells(cooked) {
+        let Ok(m) = std::fs::metadata(&p) else { continue };
+        let time = m.modified().ok()?.duration_since(std::time::SystemTime::UNIX_EPOCH).ok()?.as_nanos();
+        all += &format!("{} {} {time}\n", p.file_name()?.to_string_lossy(), m.len());
+    }
+    Some(format!("{:x}", crate::voice_times::checksum(all.as_bytes())))
+}
+
+/// Writes [`FILE`] from the lines of every cell of a new cook ([`line`]). Nothing where that is not one: the packing
+/// finds them then.
+pub fn keep(cooked: &Path, mut lines: Vec<String>) -> std::io::Result<()> {
+    let note = cooked.join(LOOSE_OF);
+    let _ = std::fs::remove_file(&note);
+    let Some(now) = loose(cooked) else { return Ok(()) };
+    lines.sort();
+    std::fs::write(cooked.join(FILE), lines.concat())?;
+    std::fs::create_dir_all(cooked.join("_work"))?;
+    std::fs::write(note, now)
+}
+
+/// Whether [`FILE`] is of the single cells there now, before they are packed.
+pub fn known(cooked: &Path) -> bool {
+    std::fs::read_to_string(cooked.join(LOOSE_OF)).is_ok_and(|was| loose(cooked).is_some_and(|now| was == now)) && cooked.join(FILE).is_file()
+}
+
+/// Those cells are packed now, and the list is still theirs.
+pub fn packed(cooked: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(cooked.join(LOOSE_OF));
+    match made_of(cooked) {
+        Some(now) => std::fs::write(cooked.join(MADE_OF), now),
+        None => Ok(()),
+    }
+}
+
 /// Finds what lies on what in every cell and writes [`FILE`]: cells, and batches to lift. Nothing is done
 /// where it was made of the same cells before.
 pub fn write(cooked: &Path) -> std::io::Result<(usize, usize)> {
@@ -236,11 +325,9 @@ pub fn write(cooked: &Path) -> std::io::Result<(usize, usize)> {
             s.spawn(|| loop {
                 let Some(path) = next.lock().unwrap_or_else(|e| e.into_inner()).next() else { break };
                 let Some(c) = worldpak::read(cooked, &path).and_then(|b| CookedCell::from_bytes(&b).ok()) else { continue };
-                let found = find(&c, path.parent().is_some_and(|p| p.ends_with("interiors")));
-                if !found.is_empty() {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    let list: String = found.iter().map(|(i, s)| format!(" {i}:{s}")).collect();
-                    lines.lock().unwrap_or_else(|e| e.into_inner()).push((format!("{name} {}{list}\n", c.batches.len()), found.len()));
+                if let Some(l) = line(&path, &c, path.parent().is_some_and(|p| p.ends_with("interiors"))) {
+                    let found = l.split(' ').count() - 2;
+                    lines.lock().unwrap_or_else(|e| e.into_inner()).push((l, found));
                 }
             });
         }
@@ -415,5 +502,116 @@ mod tests {
         let l = read("A.nvc 3 1:1 2:9\nbroken\nB.nvc 2 x\n");
         assert_eq!(l.len(), 1);
         assert_eq!(l["A.nvc"], (3, vec![(1, 1), (2, MOST)]), "no more than {MOST}");
+    }
+
+    /// [`pairs`] without its first look at where anything is near: every point of every triangle, as it was written first.
+    fn every_point(c: &CookedCell, room: bool) -> (Vec<Pair>, Vec<f32>) {
+        let (grid, least) = if room { (FINE, FINE_SHARED) } else { (GRID, SHARED) };
+        // (axis, place on the grid and batch in one number, how high there, the way it faces): a cell has
+        // millions, so they are sorted as numbers.
+        let mut at: Vec<(u64, f32, [f32; 3])> = Vec::new();
+        let place = |axis: usize, iu: i32, iw: i32, k: usize| (axis as u64) << 62 | ((iu + (1 << 19)) as u64 & 0xF_FFFF) << 42 | ((iw + (1 << 19)) as u64 & 0xF_FFFF) << 22 | k as u64;
+        let mut surface = vec![0.0f32; c.batches.len()];
+        for (k, b) in c.batches.iter().enumerate().filter(|(_, b)| b.tier != Tier::TerrainLayer) {
+            let p = &c.pages[b.page as usize];
+            let span = b.lods[0];
+            for t in p.indices[span.first as usize..][..span.count as usize].chunks_exact(3) {
+                let [p0, p1, p2] = [t[0], t[1], t[2]].map(|i| corner(&p.vertices, i));
+                let (e, f): ([f32; 3], [f32; 3]) = (std::array::from_fn(|i| p1[i] - p0[i]), std::array::from_fn(|i| p2[i] - p0[i]));
+                let n = [e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]];
+                let l = n.iter().map(|x| x * x).sum::<f32>().sqrt();
+                if l < 1.0 {
+                    continue;
+                }
+                surface[k] += l * 0.5;
+                let n = n.map(|x| x / l);
+                let axis = (0..3).max_by(|i, j| n[*i].abs().total_cmp(&n[*j].abs())).unwrap_or(2);
+                let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+                let from = |k: usize| (p0[k].min(p1[k]).min(p2[k]) / grid - 0.5).ceil() as i32;
+                let to = |k: usize| (p0[k].max(p1[k]).max(p2[k]) / grid - 0.5).floor() as i32;
+                for iu in from(u)..=to(u) {
+                    for iw in from(w)..=to(w) {
+                        let (x, y) = ((iu as f32 + 0.5) * grid, (iw as f32 + 0.5) * grid);
+                        let side = |p: [f32; 3], q: [f32; 3]| (q[u] - p[u]) * (y - p[w]) - (q[w] - p[w]) * (x - p[u]);
+                        let s = [side(p0, p1), side(p1, p2), side(p2, p0)];
+                        // Inside, not on an edge: the land's pieces meet along lines through these
+                        // points, lie on nothing, and were lifted level with their own layers.
+                        if s.iter().all(|s| *s > 0.0) || s.iter().all(|s| *s < 0.0) {
+                            at.push((place(axis, iu, iw, k), p0[axis] - (n[u] * (x - p0[u]) + n[w] * (y - p0[w])) / n[axis], n));
+                        }
+                    }
+                }
+            }
+        }
+        // By the way they face too: level points came in any order, and with it which of two lay on top.
+        at.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| (0..3).map(|k| a.2[k].total_cmp(&b.2[k])).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)));
+        let mut found: HashMap<(u32, u32), (f32, f32)> = HashMap::new();
+        for l in at.chunk_by(|a, b| a.0 >> 22 == b.0 >> 22) {
+            // One batch alone there lies on nothing.
+            if l[0].0 == l[l.len() - 1].0 {
+                continue;
+            }
+            let batch = |p: &(u64, f32, [f32; 3])| (p.0 & 0x3F_FFFF) as u32;
+            let mut met: Vec<(u32, u32)> = Vec::new();
+            for (i, p) in l.iter().enumerate() {
+                for q in &l[i + 1..] {
+                    if p.0 == q.0 || (p.1 - q.1).abs() > NEAR {
+                        continue;
+                    }
+                    let alike = (0..3).map(|k| p.2[k] * q.2[k]).sum::<f32>();
+                    let two = (batch(p), batch(q));
+                    if alike < 0.995 || met.contains(&two) {
+                        continue;
+                    }
+                    met.push(two);
+                    let f = found.entry(two).or_default();
+                    f.0 += grid * grid;
+                    f.1 += (p.1 - q.1) * p.2[(l[0].0 >> 62) as usize].signum();
+                }
+            }
+        }
+        let mut out: Vec<Pair> = found.into_iter().filter(|(_, f)| f.0 >= least * grid * grid).map(|((a, b), f)| Pair { a: a as usize, b: b as usize, shared: f.0, points: f.0 / (grid * grid), ahead: f.1 }).collect();
+        out.sort_unstable_by_key(|p| (p.a, p.b));
+        (out, surface)
+    }
+
+    #[test]
+    fn looking_only_where_something_is_near_finds_the_same() {
+        // Numbers without a library: the same scenes every time.
+        let mut seed = 7u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        for scene in 0..60 {
+            let mut c = CookedCell { pages: vec![Page::default()], ..Default::default() };
+            for k in 0..14u16 {
+                let p = &mut c.pages[0];
+                let first = p.indices.len() as u32;
+                for _ in 0..3 {
+                    // Leaning pieces, walls and floors, some half a step apart and some level.
+                    let (axis, h) = (next(3) as usize, 8.0 + next(120) as f32);
+                    let at = [next(300) as f32 - 150.0, next(300) as f32 - 150.0, next(6) as f32 * 0.5];
+                    let lean = if next(3) == 0 { next(5) as f32 * 0.25 } else { 0.0 };
+                    let v = (p.vertices.len() / VERTEX_BYTES) as u16;
+                    for (x, y) in [(-h, -h), (h, -h), (h, h), (-h, h)] {
+                        let mut q = [0.0f32; 3];
+                        (q[(axis + 1) % 3], q[(axis + 2) % 3], q[axis]) = (at[0] + x, at[1] + y, at[2] + lean * x);
+                        pack_vertex(&mut p.vertices, q, [0.0, 0.0, 1.0], [0.0; 2], 0, [255; 4]);
+                    }
+                    p.indices.extend(if next(4) == 0 { [0, 2, 1, 0, 3, 2] } else { [0, 1, 2, 0, 2, 3] }.map(|i| v + i));
+                }
+                let count = c.pages[0].indices.len() as u32 - first;
+                let tier = [Tier::TerrainBase, Tier::TerrainLayer, Tier::Large, Tier::Small][next(4) as usize];
+                c.batches.push(Batch { texture: k % 5, tier, lods: [Span { first, count }; 4], ..cell(&[(0, 1.0, 0.0, Tier::Large)]).batches[0].clone() });
+            }
+            for room in [false, true] {
+                let (a, b) = (pairs(&c, room), every_point(&c, room));
+                assert_eq!(a.1, b.1, "scene {scene}");
+                let plain = |l: &[Pair]| l.iter().map(|p| (p.a, p.b, p.shared)).collect::<Vec<_>>();
+                assert_eq!(plain(&a.0), plain(&b.0), "scene {scene}");
+                assert!(a.0.iter().zip(&b.0).all(|(x, y)| (x.ahead - y.ahead).abs() < 1.0));
+            }
+        }
     }
 }
