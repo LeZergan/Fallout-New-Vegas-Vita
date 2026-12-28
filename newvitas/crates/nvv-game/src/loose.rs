@@ -81,6 +81,15 @@ impl LooseObj {
     pub fn radius(&self) -> f32 {
         Vec3::from(self.half).length() * self.scale
     }
+
+    /// Its box where it lies.
+    pub fn shape(&self) -> crate::pick::Shape {
+        crate::pick::Shape {
+            centre: self.pos + self.rot * (Vec3::from(self.centre) * self.scale),
+            axes: [self.rot * Vec3::X, self.rot * Vec3::Y, self.rot * Vec3::Z],
+            half: Vec3::from(self.half) * self.scale,
+        }
+    }
 }
 
 /// Loose objects nearer the player's feet than this (across) are walked against
@@ -612,6 +621,20 @@ impl LooseSet {
             }
         }
         best.map(|(k, t)| (k, t, origin + dir * t))
+    }
+}
+
+impl LooseSet {
+    /// Of `among`, the object that lies least aside of the view within `radius` of it and `reach`, with nothing
+    /// between it and the eye (`clear` of its point), as the original's sphere cast picks it
+    /// ([`crate::pick::choose`]): what is asked is whether the thing is in sight, not whether the view goes past
+    /// it freely. (A bottle on a table looked at over its foot was behind the table's edge, 2026-12-28.)
+    pub fn pick_beside(&self, among: &[usize], eye: Vec3, dir: Vec3, reach: f32, radius: f32, which: impl Fn(&LooseObj) -> bool, clear: &mut dyn FnMut(Vec3) -> bool) -> Option<(usize, f32, Vec3)> {
+        let near = among.iter().copied().filter(|&k| {
+            let o = &self.objs[k];
+            !o.taken && o.pos.distance(eye) <= reach + radius + o.radius() + Vec3::from(o.centre).length() * o.scale && which(o)
+        });
+        crate::pick::beside(eye, dir, reach, radius, near.map(|k| (k, self.objs[k].shape())), clear)
     }
 }
 

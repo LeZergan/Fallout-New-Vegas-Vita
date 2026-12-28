@@ -415,6 +415,13 @@ mod budget_tests {
         assert!(crate::mem::vram_low(1), "none left, as `report` keeps it");
         assert!(crate::mem::gpu_low(1 << 20, 60 << 20, false) && !crate::mem::gpu_low(1 << 20, 60 << 20, true) && crate::mem::gpu_low(1 << 20, 10 << 20, true));
         assert!(!crate::mem::vram_low(0) && crate::mem::vram_low(9 << 20) && !crate::mem::vram_low(10 << 20));
+        // Counted now and then only: what came in since is taken off.
+        let mut room = crate::mem::GpuRoom::default();
+        assert!(!room.little(0, 5 << 20), "not counted yet");
+        assert!(!room.little(20 << 20, 60 << 20) && !room.little(20 << 20, 69 << 20) && room.little(20 << 20, 71 << 20));
+        assert!(!room.little(21 << 20, 71 << 20), "counted again");
+        room.none_left();
+        assert!(room.little(21 << 20, 71 << 20) && !room.little(22 << 20, 71 << 20));
     }
 }
 
@@ -482,7 +489,7 @@ mod reader_tests {
         ("src/devscript.rs", 2),
         ("src/formats.rs", 2),
         ("src/gameos.rs", 4), // With `gameos.go`, a test build's own mark.
-        ("src/gfx.rs", 4),
+        ("src/gfx.rs", 6), // With the program's own shaders, `app0:shaders.pack` (twice): no cooked file.
         ("src/log.rs", 1),
         ("src/main.rs", 2), // With `emulator.txt`, a test build's own mark.
         ("src/storage.rs", 3),

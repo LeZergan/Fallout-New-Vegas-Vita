@@ -20,8 +20,7 @@ void main() {
 /// The light comes at half its strength in the colour, so that a lamp's can pass 1.
 const FS: &str = r#"
 uniform sampler2D u_tex;
-uniform mediump vec3 u_grade_r;
-uniform mediump vec3 u_grade_g;
+uniform mediump vec3 u_grade_a;
 uniform mediump vec3 u_grade_b;
 uniform mediump vec3 u_grade_off;
 varying mediump vec2 v_uv;
@@ -29,7 +28,7 @@ varying lowp vec4 v_col;
 void main() {
     lowp vec4 t = texture2D(u_tex, v_uv);
     mediump vec3 c = t.rgb * v_col.rgb * 2.0;
-    gl_FragColor = vec4(vec3(dot(u_grade_r, c), dot(u_grade_g, c), dot(u_grade_b, c)) + u_grade_off, t.a * v_col.a);
+    gl_FragColor = vec4(c * u_grade_a + u_grade_off + u_grade_b * dot(c, vec3(0.299, 0.587, 0.114)), t.a * v_col.a);
 }
 "#;
 
@@ -56,7 +55,7 @@ pub struct Marks {
     program: glow::Program,
     tex: Option<glow::UniformLocation>,
     viewproj: Option<glow::UniformLocation>,
-    grade: [Option<glow::UniformLocation>; 4],
+    grade: [Option<glow::UniformLocation>; 3],
     vbo: glow::Buffer,
     verts: Vec<f32>,
     batches: Vec<(usize, i32, i32)>,
@@ -80,7 +79,7 @@ impl Marks {
                 }
             };
             let at = |n: &str| gl.get_uniform_location(program, n);
-            Ok(Self { program, tex: at("u_tex"), viewproj: at("u_viewproj"), grade: [at("u_grade_r"), at("u_grade_g"), at("u_grade_b"), at("u_grade_off")], vbo, verts: Vec::new(), batches: Vec::new() })
+            Ok(Self { program, tex: at("u_tex"), viewproj: at("u_viewproj"), grade: crate::GRADE.map(at), vbo, verts: Vec::new(), batches: Vec::new() })
         }
     }
 

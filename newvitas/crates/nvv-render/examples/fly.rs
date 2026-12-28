@@ -1281,6 +1281,97 @@ fn main() {
     }
     println!("initial {}x{} load: {:.0} ms, {} cells", 2 * radius + 1, 2 * radius + 1, t0.elapsed().as_secs_f32() * 1000.0, world.stats.resident);
 
+    // NVV_BLINK_OUT=<pixels>: at each of NVV_SPOTS ("x,y;x,y"), eight ways round, what flips to and fro while the
+    // eye creeps by NVV_STEP units (as NVV_BLINK in rooms), and its two surfaces nearest each other. A picture of each.
+    if let Some(most) = std::env::var("NVV_BLINK_OUT").ok().and_then(|v| v.parse::<usize>().ok()) {
+        let sky = sky.as_ref().expect("NVV_BLINK_OUT needs cooked/sky");
+        let (wu, hu) = (W as usize, H as usize);
+        let step: f32 = std::env::var("NVV_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.03);
+        let spots = std::env::var("NVV_SPOTS").expect("NVV_SPOTS");
+        for (at, spot) in spots.split(';').enumerate() {
+            let f: Vec<f32> = spot.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            let mut eye = Vec3::new(f[0], f[1], 9000.0);
+            let mut calm = 0;
+            for _ in 0..6000 {
+                world.update(&mut r, eye, &spawn);
+                if let Some(l) = lod.as_mut() {
+                    l.update(&mut r, eye, &spawn);
+                }
+                r.textures.no_room = false;
+                calm = if world.settled(eye) && lod.as_ref().is_none_or(|l| l.settled(eye)) { calm + 1 } else { 0 };
+                if calm > 260 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(6));
+            }
+            let Some(ground) = world.height_at(eye.x, eye.y) else { println!("NO GROUND at {spot}"); continue };
+            eye.z = f.get(2).copied().unwrap_or(ground) + 110.0;
+            let day = sky.frame(12.0, &light).unwrap();
+            r.emittance.update(&sky.data, 12.0, Some(sky.data.weathers[day.weather].id), None);
+            for turn in 0..8 {
+                let yaw = turn as f32 * std::f32::consts::FRAC_PI_4;
+                let fwd = Vec3::new(yaw.cos(), yaw.sin(), -0.12).normalize();
+                let along = (fwd + Vec3::new(-yaw.sin(), yaw.cos(), 0.3)) * step;
+                let mut shots: Vec<Vec<u8>> = Vec::new();
+                for n in 0..6 {
+                    let e = eye + along * n as f32;
+                    let vp = proj * Mat4::look_to_rh(e, fwd, Vec3::Z);
+                    unsafe { r.gl.depth_mask(true) };
+                    draw_world(&mut r, &world, lod.as_ref(), &vp, e, &day.light, day.clear, 3500.0, 14000.0, &Environment { sky: None, water: None, actors: None, spawn: None, seconds: 0.0 });
+                    r.show_edges();
+                    let mut px = vec![0u8; wu * hu * 4];
+                    unsafe { r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px))) };
+                    shots.push(px);
+                }
+                let apart = |a: &[u8], b: &[u8]| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+                let flips = |k: usize| shots.windows(3).filter(|w| {
+                    let [a, m, c] = [0, 1, 2].map(|n| &w[n][k * 4..k * 4 + 4]);
+                    apart(a, m) > 24 && apart(c, m) > 24 && apart(a, c) < 12
+                }).count();
+                let seen: Vec<usize> = (0..wu * hu).filter(|&k| flips(k) > 0).collect();
+                if seen.len() < most {
+                    continue;
+                }
+                println!("BLINK {:5} spot {at} ({spot}) turn {turn}", seen.len());
+                let g = [(eye.x / 4096.0).floor() as i32, (eye.y / 4096.0).floor() as i32];
+                let cells: Vec<(String, nvv_cooked::CookedCell)> = (-2..=2).flat_map(|a| (-2..=2).map(move |b| (g[0] + a, g[1] + b))).filter_map(|g| {
+                    let path = nvv_cooked::cell_path(&dir, "exterior", view_world, g);
+                    let mut cell = nvv_cooked::CookedCell::from_bytes(&nvv_cooked::worldpak::read(&dir, &path)?).ok()?;
+                    nvv_cooked::lying::mark(&dir, &path, &mut cell.batches);
+                    Some((format!("{},{}", g.0, g.1), cell))
+                }).collect();
+                let inv = (proj * Mat4::look_to_rh(Vec3::ZERO, fwd, Vec3::Z)).inverse();
+                let mut why = std::collections::BTreeMap::<String, usize>::new();
+                for k in (0..24).map(|n| seen[(n * seen.len() + seen.len() / 2) / 24]) {
+                    let (x, y) = (((k % wu) as f32 + 0.5) / W as f32 * 2.0 - 1.0, ((k / wu) as f32 + 0.5) / H as f32 * 2.0 - 1.0);
+                    let d = inv.project_point3(Vec3::new(x, y, 0.5)).normalize();
+                    let mut all: Vec<(f32, usize, usize, f32)> = cells.iter().enumerate().flat_map(|(c, (_, cell))| hits(cell, eye, d).into_iter().map(move |h| (h.0, c, h.1, h.2))).collect();
+                    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let say = |h: &(f32, usize, usize, f32)| {
+                        let b = &cells[h.1].1.batches[h.2];
+                        format!("{}:{} {:?}{}{} {:?} {:?}", cells[h.1].0, h.2, b.tier, if b.lies > 0 { format!("+{}", b.lies) } else { String::new() }, if b.two_sided { " two" } else { "" }, b.alpha, cells[h.1].1.textures.get(b.texture as usize))
+                    };
+                    let line = match all.windows(2).take(4).min_by(|a, b| (a[1].0 - a[0].0).total_cmp(&(b[1].0 - b[0].0))) {
+                        Some(w) => format!("{:5.0} away, {:.1} apart | {} | {}", (w[0].0 / 500.0).round() * 500.0, ((w[1].0 - w[0].0) * w[0].3 * 5.0).round() / 5.0, say(&w[0]), say(&w[1])),
+                        None => "one surface or none (far land?)".into(),
+                    };
+                    *why.entry(line).or_default() += 1;
+                }
+                let mut why: Vec<_> = why.into_iter().collect();
+                why.sort_by_key(|w| std::cmp::Reverse(w.1));
+                why.iter().take(5).for_each(|(w, n)| println!("   {n:2} {w}"));
+                let mut shown = shots.swap_remove(0);
+                seen.iter().for_each(|k| shown[k * 4..k * 4 + 3].copy_from_slice(&[255, 0, 255]));
+                let rows: Vec<u8> = shown.chunks_exact(wu * 4).rev().flatten().copied().collect();
+                let file = std::fs::File::create(format!("{out}_{at:02}_{turn}_{:05}.png", seen.len())).unwrap();
+                let mut enc = png::Encoder::new(std::io::BufWriter::new(file), W as u32, H as u32);
+                enc.set_color(png::ColorType::Rgba);
+                enc.write_header().unwrap().write_image_data(&rows).unwrap();
+            }
+            println!("spot {at} ({spot}) looked at");
+        }
+        return;
+    }
     if !hours.is_empty() {
         let sky = sky.as_ref().expect("NVV_HOURS needs cooked/sky");
         let dir_v = Vec3::new(heading.cos(), heading.sin(), 0.0);

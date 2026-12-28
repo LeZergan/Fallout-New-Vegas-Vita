@@ -4,6 +4,9 @@
  * (real Vita, 2026-12-24). A shader the pack lacks is read from its own file as before; when the
  * start is over (nvv_shader_pack_done) a pack of exactly what this start used is written if
  * anything was missing. A pack that is damaged is not used and made anew.
+ * The program brings a pack of its own (app0:shaders.pack, tools/shader_pack.py): with it a first
+ * start compiles nothing, which took 50 s behind a bar that stood still, and needs no shader
+ * compiler on the console (2026-12-28). The card's is asked for what that one lacks.
  *
  * File: head, then `count` entries, then the shaders. */
 #include "shared.h"
@@ -14,12 +17,16 @@
 #define PACK_VERSION 1u
 #define PACK_MOST 512u
 #define PACK_BYTES (8u << 20)
+#define OURS "app0:shaders.pack"
 
 typedef struct { uint32_t magic, version, count, bytes; uint64_t sum; } pack_head;
 typedef struct { uint64_t hash; uint32_t kind, at, size, pad; } pack_entry;
 
-static uint8_t *pack;            /* the file as read, checked */
+static uint8_t *pack;            /* the card's file as read, checked */
 static uint32_t packed;          /* its shaders */
+static uint8_t *ours;            /* the program's own */
+static uint32_t ours_packed;
+static int card_read;
 static pack_entry used[PACK_MOST]; /* this start's; `at` is unused */
 static void *held[PACK_MOST];    /* their bytes when they came from files of their own */
 static uint32_t uses, fresh;
@@ -45,21 +52,27 @@ static void *whole_file(const char *name, size_t most, size_t *size) {
 	return b;
 }
 
-static void pack_open(void) {
-	char name[300];
+/* A pack's bytes when it is whole; the sum of the program's own is 0: its package was checked. */
+static uint8_t *pack_read(const char *name, int is_ours, uint32_t *shaders) {
 	size_t n = 0;
-	state = 1;
-	pack_name(name, "pack");
 	uint8_t *b = whole_file(name, PACK_BYTES, &n);
-	if (!b) return;
+	if (!b) return NULL;
 	const pack_head *h = (const pack_head *)b;
 	int good = n >= sizeof(*h) && h->magic == PACK_MAGIC && h->version == PACK_VERSION && h->count <= PACK_MOST && h->bytes == n
-		&& n >= sizeof(*h) + h->count * sizeof(pack_entry) && h->sum == XXH3_64bits(b + sizeof(*h), n - sizeof(*h));
+		&& n >= sizeof(*h) + h->count * sizeof(pack_entry) && ((is_ours && !h->sum) || h->sum == XXH3_64bits(b + sizeof(*h), n - sizeof(*h)));
 	const pack_entry *e = (const pack_entry *)(b + sizeof(*h));
 	for (uint32_t i = 0; good && i < h->count; i++) good = e[i].at <= n && e[i].size <= n - e[i].at;
-	if (!good) { vgl_free(b); return; }
-	pack = b;
-	packed = h->count;
+	if (!good) { vgl_free(b); return NULL; }
+	*shaders = h->count;
+	return b;
+}
+
+static void card_open(void) {
+	char name[300];
+	if (card_read) return;
+	card_read = 1;
+	pack_name(name, "pack");
+	pack = pack_read(name, 0, &packed);
 }
 
 static void note(uint32_t kind, uint64_t hash, void *own, uint32_t size) {
@@ -70,24 +83,41 @@ static void note(uint32_t kind, uint64_t hash, void *own, uint32_t size) {
 	if (own) fresh++;
 }
 
-static const pack_entry *in_pack(uint32_t kind, uint64_t hash) {
-	const pack_entry *e = pack ? (const pack_entry *)(pack + sizeof(pack_head)) : NULL;
-	for (uint32_t i = 0; i < packed; i++) if (e[i].hash == hash && e[i].kind == kind) return &e[i];
+static const uint8_t *in(const uint8_t *b, uint32_t count, uint32_t kind, uint64_t hash, uint32_t *size) {
+	const pack_entry *e = b ? (const pack_entry *)(b + sizeof(pack_head)) : NULL;
+	for (uint32_t i = 0; b && i < count; i++) if (e[i].hash == hash && e[i].kind == kind) { *size = e[i].size; return b + e[i].at; }
 	return NULL;
 }
 
-/* A compiled shader's bytes (vgl_free them), NULL when it was never compiled here. */
+static const uint8_t *in_pack(uint32_t kind, uint64_t hash, uint32_t *size) {
+	const uint8_t *b = in(ours, ours_packed, kind, hash, size);
+	if (b) return b;
+	card_open();
+	return in(pack, packed, kind, hash, size);
+}
+
+static void *copy_of(const uint8_t *from, uint32_t n, size_t *size) {
+	void *b = vglMalloc(n);
+	if (b) { sceClibMemcpy(b, from, n); *size = n; }
+	return b;
+}
+
+/* A compiled shader's bytes (vgl_free them), NULL when it is not in the program and was never compiled here. */
 void *nvv_shader_read(const char *fname, char kind, uint64_t hash, size_t *size) {
-	if (state == 0) pack_open();
-	const pack_entry *e = state == 1 ? in_pack(kind, hash) : NULL;
-	if (e) {
-		void *b = vglMalloc(e->size);
-		if (b) {
-			sceClibMemcpy(b, pack + e->at, e->size);
-			*size = e->size;
-			note(kind, hash, NULL, e->size);
-			return b;
-		}
+	uint32_t n = 0;
+	if (state == 0) { state = 1; ours = pack_read(OURS, 1, &ours_packed); }
+	if (state == 1) {
+		const uint8_t *from = in_pack(kind, hash, &n);
+		void *b = from ? copy_of(from, n, size) : NULL;
+		if (b) { note(kind, hash, NULL, n); return b; }
+	} else {
+		/* In play: a setting put on for the first time. */
+		uint32_t count = 0;
+		uint8_t *all = pack_read(OURS, 1, &count);
+		const uint8_t *from = in(all, count, kind, hash, &n);
+		void *b = from ? copy_of(from, n, size) : NULL;
+		if (all) vgl_free(all);
+		if (b) return b;
 	}
 	void *b = whole_file(fname, PACK_BYTES, size);
 	if (b && state == 1) {
@@ -112,7 +142,8 @@ void nvv_shader_pack_done(int *from_pack, int *from_files) {
 		int good = 0;
 		if (b) {
 			for (uint32_t i = 0; i < uses; i++) {
-				const void *from = held[i] ? held[i] : pack + in_pack(used[i].kind, used[i].hash)->at;
+				uint32_t n;
+				const void *from = held[i] ? held[i] : in_pack(used[i].kind, used[i].hash, &n);
 				sceClibMemcpy(b + at, from, used[i].size);
 				used[i].at = at;
 				at += used[i].size;
@@ -136,4 +167,5 @@ void nvv_shader_pack_done(int *from_pack, int *from_files) {
 	}
 	for (uint32_t i = 0; i < uses; i++) if (held[i]) { vgl_free(held[i]); held[i] = NULL; }
 	if (pack) { vgl_free(pack); pack = NULL; packed = 0; }
+	if (ours) { vgl_free(ours); ours = NULL; ours_packed = 0; }
 }

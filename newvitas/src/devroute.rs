@@ -245,7 +245,7 @@ impl Route {
             Action::MovePlayer { to } => {
                 if first {
                     match w.dev_game(|g| resolve(g, &to)) {
-                        Some(Ok(r)) => w.dev_near(r.0, 110.0),
+                        Some(Ok(r)) => w.dev_near(r.0, 110.0, 0.0),
                         e => self.fail(format!("move_player {to}: {e:?}")),
                     }
                 }
@@ -263,7 +263,7 @@ impl Route {
                         // the last step put beside them walks in within the moment below (Ted
                         // Gunderson, whose own way in sends him to his father).
                         Ok(r) if w.dev_inside(r.0) => info!("Route {}: trigger {trigger} has the player already", self.name),
-                        Ok(r) => w.dev_near(r.0, 0.0),
+                        Ok(r) => w.dev_near(r.0, 0.0, 0.0),
                         Err(e) => {
                             self.fail(format!("trigger_enter {trigger}: {e}"));
                             return true;

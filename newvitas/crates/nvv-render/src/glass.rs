@@ -511,7 +511,9 @@ impl Glass {
                 gl.uniform_1_i32(u[0].as_ref(), 0);
                 gl.uniform_2_f32(u[1].as_ref(), share, glow);
             }
-            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            if !crate::without::left_out(13) {
+                gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            }
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             gl.disable(glow::BLEND);
             gl.enable(glow::DEPTH_TEST);

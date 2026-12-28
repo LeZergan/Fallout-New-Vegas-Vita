@@ -1,0 +1,88 @@
+--- a/source/custom_shaders.c	2026-12-28 14:57:59.493510500 +0300
++++ b/source/custom_shaders.c	2026-12-28 15:03:55.144059300 +0300
+@@ -780,6 +780,11 @@
+ #endif
+ 	// Compiling shader source
+ 	s->prog = shark_compile_shader_extended((const char *)s->source, &s->size, s->type == GL_FRAGMENT_SHADER ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint);
++	// Fallout: a compile that failed is tried once more (memory short for a moment), and nothing is kept of one that failed.
++	if (!s->prog) {
++		shark_clear_output();
++		s->prog = shark_compile_shader_extended((const char *)s->source, &s->size, s->type == GL_FRAGMENT_SHADER ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint);
++	}
+ 	if (s->prog) {
+ 		vgl_free(s->source);
+ 		s->source = NULL;
+@@ -819,14 +824,23 @@
+ #endif
+ 	shark_clear_output();
+ #ifdef HAVE_SHADER_CACHE
++	if (!s->prog)
++		return;
+ 	cache_fname[fname_len - 21] = 0;
+ 	sceIoMkdir(cache_fname, 0777);
+ 	cache_fname[fname_len - 21] = '/';
+-	SceUID f = sceIoOpen(cache_fname, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
++	// Under another name until it is whole: the power may go while it is written.
++	char part[300];
++	sprintf(part, "%s.part", cache_fname);
++	SceUID f = sceIoOpen(part, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
+ 	size_t sz;
+ 	void *buf = serialize_shader(NULL, &sz, s, save_bindings);
+-	sceIoWrite(f, buf, sz);
+-	sceIoClose(f);
++	int wrote = f < 0 ? -1 : sceIoWrite(f, buf, sz);
++	if (f >= 0)
++		sceIoClose(f);
++	sceIoRemove(cache_fname);
++	if (wrote != (int)sz || sceIoRename(part, cache_fname) < 0)
++		sceIoRemove(part);
+ 	vgl_free(buf);
+ #endif
+ }
+@@ -2035,17 +2049,17 @@
+ void glCompileShader(GLuint handle) {
+ 	THREAD_SAFE()
+ 
+-	// If vitaShaRK is not enabled, we try to initialize it
+-	if (!is_shark_online && !start_shader_compiler()) {
+-		SET_GL_ERROR(GL_INVALID_OPERATION)
+-	}
+-	
+ 	// Grabbing passed shader
+ 	shader *s = shaders[handle - 1];
+ 	
+ 	// If we use VGL_MODE_POSTPONED, we compile shaders in glLinkProgram
+ 	if (s->is_glsl && glsl_sema_mode == VGL_MODE_POSTPONED)
+ 		return;
++
++	// If vitaShaRK is not enabled, we try to initialize it
++	if (!is_shark_online && !start_shader_compiler()) {
++		SET_GL_ERROR(GL_INVALID_OPERATION)
++	}
+ 	
+ #ifdef HAVE_SHADER_CACHE
+ 	char fname[256];
+@@ -2458,6 +2472,11 @@
+ 		}
+ #endif
+ 		if (!p->vshader->prog || !p->fshader->prog) {
++			// Fallout: the compiler is started for the first shader the program does not bring; without one it is not linked.
++			if (!is_shark_online && !start_shader_compiler()) {
++				glsl_sema_mode = VGL_MODE_POSTPONED;
++				return;
++			}
+ 			if (p->vshader->is_glsl || p->fshader->is_glsl) {
+ 				glsl_translator_set_process(p->vshader, p->fshader);
+ 			}
+@@ -2473,6 +2492,11 @@
+ #endif
+ 				vgl_compile_shader(p->fshader, GL_TRUE);
+ 			}
++			// Not linked, then: the caller is told, and the shaders' logs say why.
++			if (!p->vshader->prog || !p->fshader->prog) {
++				glsl_sema_mode = VGL_MODE_POSTPONED;
++				return;
++			}
+ 		}
+ 
+ 		// Setting progressive default attribute bindings

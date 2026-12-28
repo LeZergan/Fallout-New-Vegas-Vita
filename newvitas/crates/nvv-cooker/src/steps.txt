@@ -124,8 +124,8 @@ lockmat[world]         nvv-actors    --lockpick-material {data} {out}
 voices[logic]          nvv-voices    {data} {out} {plugins}
 lips[logic]            nvv-lips      {data} {out} {plugins}
 # What an older cooker packed otherwise than this one would (nothing in a new cook).
-newer[*]               nvv-cook      {data} {nif} {out} --newer-textures {plugins}
-texpak[*]              nvv-texpak    {out}
+newer:2[*]             nvv-cook      {data} {nif} {out} --newer-textures {plugins}
+texpak:2[*]            nvv-texpak    {out}
 # The larger levels of what the packed textures leave out (`nvv_cook::fine`), for the higher
 # Quality settings: the Vita reads them only where it has the memory (GameOS, most of all).
 close[texpak]          nvv-cook      {data} {nif} {out} --close {plugins}

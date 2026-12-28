@@ -196,7 +196,7 @@ impl Renderer {
     /// the screen that is drawn to.
     pub(crate) fn open_edges(&mut self) {
         let wanted = self.smooth != Smooth::Off || self.share < 1.0;
-        if !(wanted || self.may_shrink && self.edges.is_none()) || self.edges.as_ref().is_some_and(|e| e.as_ref().map_or(true, |e| e.open.is_some())) {
+        if !wanted || self.edges.as_ref().is_some_and(|e| e.as_ref().map_or(true, |e| e.open.is_some())) {
             return;
         }
         let (screen, view) = unsafe { RenderTarget::current(&self.gl) };

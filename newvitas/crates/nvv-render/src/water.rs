@@ -60,8 +60,7 @@ uniform mediump vec3 u_sun_dir;
 uniform lowp vec3 u_sun_col;
 uniform lowp vec3 u_fog_col;
 uniform mediump vec4 u_params;
-uniform mediump vec3 u_grade_r;
-uniform mediump vec3 u_grade_g;
+uniform mediump vec3 u_grade_a;
 uniform mediump vec3 u_grade_b;
 uniform mediump vec3 u_grade_off;
 varying highp vec3 v_view;
@@ -102,7 +101,7 @@ void main() {
     // At the shore it thins away, whatever it mirrors.
     a *= clamp(thick * 3.0, 0.0, 1.0);
     mediump vec3 f = mix(col, u_fog_col, v_fog);
-    mediump vec3 graded = vec3(dot(u_grade_r, f) + u_grade_off.r, dot(u_grade_g, f) + u_grade_off.g, dot(u_grade_b, f) + u_grade_off.b);
+    mediump vec3 graded = f * u_grade_a + u_grade_off + u_grade_b * dot(f, vec3(0.299, 0.587, 0.114));
     // The mirrored picture has its fog and grade already.
     gl_FragColor = vec4(mix(graded, mirrored, r * held * (1.0 - v_fog)), max(a, v_fog));
 }
@@ -130,7 +129,7 @@ struct Uniforms {
     sun_col: Option<glow::UniformLocation>,
     fog_col: Option<glow::UniformLocation>,
     params: Option<glow::UniformLocation>,
-    grade: [Option<glow::UniformLocation>; 4],
+    grade: [Option<glow::UniformLocation>; 3],
 }
 
 /// Cells per side of a merged water block.
@@ -468,7 +467,7 @@ unsafe fn build(r: &Renderer) -> Result<(glow::Program, Uniforms), String> {
             sun_col: loc("u_sun_col"),
             fog_col: loc("u_fog_col"),
             params: loc("u_params"),
-            grade: ["u_grade_r", "u_grade_g", "u_grade_b", "u_grade_off"].map(|n| gl.get_uniform_location(program, n)),
+            grade: crate::GRADE.map(|n| gl.get_uniform_location(program, n)),
         },
     ))
 }

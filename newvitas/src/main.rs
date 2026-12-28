@@ -561,8 +561,7 @@ fn main() {
                 let f = w.frame(&pad, tap, back_tap, dt);
                 w.note_frame(now_us() - start);
                 let late = interval as f32 > config::FRAME_BUDGET_MS * 1200.0;
-                // The processor long done and waiting: the graphics chip was late.
-                w.pace_quality(late, nvv_game::share::Seen { behind: gfx::behind(), late: late && present_us > 12_000 });
+                w.pace_quality(late);
                 stats.draws = f.draws;
                 stats.tris = f.triangles;
                 if frame % config::STATS_EVERY_FRAMES == 0 {

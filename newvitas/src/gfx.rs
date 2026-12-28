@@ -28,20 +28,40 @@ pub struct Gfx {
 /// Where vitaGL looks for the shader compiler.
 const SHADER_COMPILER: [&str; 2] = ["ur0:data/libshacccg.suprx", "ur0:data/external/libshacccg.suprx"];
 
+/// The shaders the program brings, compiled (vitagl/nvv_shader_pack.c, tools/shader_pack.py): with
+/// them the compiler is started for one that is not among them alone, so a player needs none.
+const SHADERS: &str = "app0:shaders.pack";
+
+/// No shader could be had: says on the screen what is missing, when that is the compiler.
+pub fn no_shaders() {
+    if !SHADER_COMPILER.iter().any(|p| std::path::Path::new(p).exists()) {
+        no_compiler();
+    }
+}
+
 /// Starts the shader compiler; without one nothing can be drawn, and the first shader crashed
 /// or the screen stayed empty: says so on the screen and ends the program. The log keeps its
 /// size and the moment, for a crash inside it.
 fn start_shader_compiler() {
+    if cfg!(shader_pack) && std::path::Path::new(SHADERS).exists() {
+        crate::info!("Shader compiler: not started, the program brings its shaders");
+        return;
+    }
     let found: Vec<String> = SHADER_COMPILER.iter().filter_map(|p| Some(format!("{p}, {} bytes", std::fs::metadata(p).ok()?.len()))).collect();
     crate::info!("Shader compiler: starting ({})", if found.is_empty() { "no libshacccg.suprx".to_string() } else { found.join("; ") });
     if unsafe { sys::start_shader_compiler() } != 0 {
         crate::info!("Shader compiler: ready");
         return;
     }
+    no_compiler();
+}
+
+fn no_compiler() -> ! {
     crate::error!("Shader compiler: libshacccg.suprx is missing or cannot be loaded; install it with ShaRKBR33D");
     notice(include_bytes!("notice_shaders.bits"));
     crate::log::shutdown();
     unsafe { sys::sceKernelExitProcess(1) };
+    unreachable!()
 }
 
 /// Shows a picture of 960 x 544 bits (`tools/notice_shaders.py`) until CROSS: needs no shader.
@@ -133,7 +153,7 @@ pub fn init() -> Option<Gfx> {
         _ => (0, sys::SCE_GXM_MULTISAMPLE_NONE),
     };
     SAMPLES.store(samples, Ordering::Relaxed);
-    #[cfg(target_os = "vita")]
+    #[cfg(all(target_os = "vita", feature = "devscript"))]
     unsafe {
         sys::vglSetDisplayCallback(picture_ready)
     };
@@ -234,34 +254,26 @@ pub fn lab_swap(n: i32) {
     unsafe { sys::eglSwapInterval(core::ptr::null_mut(), n) };
 }
 
-/// The refresh at which the picture shown has been up for its time, and the most refreshes that one was not ready
-/// by then since last asked ([`behind`]).
+/// The refresh at which the picture shown has been up for its time, and how many pictures were ready so many
+/// refreshes after it: test builds alone.
+#[cfg(feature = "devscript")]
 static TURN: AtomicU32 = AtomicU32::new(0);
-static BEHIND: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "devscript")]
 pub static BEHINDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
 /// The display queue's thread: a picture is ready, and the one before it has been up for its time (vitaGL's
 /// `display_queue_callback` waits for that at its end, `sceDisplayWaitVblankStartMulti`).
-#[cfg(target_os = "vita")]
+#[cfg(all(target_os = "vita", feature = "devscript"))]
 extern "C" fn picture_ready(_: *mut core::ffi::c_void) {
     let now = unsafe { sys::sceDisplayGetVcount() } as u32;
     let turn = TURN.load(Ordering::Relaxed);
     let behind = now.wrapping_sub(turn);
     // (A stand still, a load: begun anew.)
     let behind = if behind > 20 { 0 } else { behind };
-    BEHIND.fetch_max(behind, Ordering::Relaxed);
-    #[cfg(feature = "devscript")]
     BEHINDS[behind.min(3) as usize].fetch_add(1, Ordering::Relaxed);
     let next = if behind == 0 { now.wrapping_add(2) } else { turn.wrapping_add(2) };
     // Shown at the next refresh at the soonest.
     TURN.store(if next.wrapping_sub(now) as i32 >= 1 { next } else { now.wrapping_add(1) }, Ordering::Relaxed);
-}
-
-/// How many refreshes late the graphics chip was with a picture, at the most, since this was last asked
-/// (`nvv_game::share`).
-pub fn behind() -> u32 {
-    BEHIND.swap(0, Ordering::Relaxed)
 }
 
 pub fn present() {

@@ -94,6 +94,11 @@ pub struct IdleDriver {
     /// The actors near the camera that may idle (refreshed every [`LIFE_EVERY`]).
     life_near: Vec<usize>,
     life_in: f32,
+    /// The game's last frame was full (`World::full`): fewer look for something to do; frames since any did.
+    pub full: bool,
+    waited: u32,
+    /// Whether a package's idles are the crucified's.
+    cross_package: HashMap<FormId, bool>,
     pub fidgets: usize,
     pub collection_idles: usize,
     /// The crucifixes (furniture whose Editor ID names one) and the hanging loop played on
@@ -134,6 +139,8 @@ const STANDING_LOOKS: usize = 2;
 /// Those who look for something to do in one frame: each asks the idle tree, and several at once
 /// took 10 ms on the Strip (the Vita, 2026-12-28). The others look in the next frames.
 const PICKS: u32 = 1;
+/// Of full frames one in so many looks: 3 to 6 ms each on the Strip, where those frames came late.
+const FULL_TURN: u32 = 6;
 /// Seconds between two looks at who needs a stimpak, and before one whose idle was broken
 /// off tries again [design].
 const STIMPAK_EVERY: f32 = 0.25;
@@ -168,6 +175,9 @@ impl IdleDriver {
             look_check: HashMap::new(),
             life_near: Vec::new(),
             life_in: 0.0,
+            full: false,
+            waited: 0,
+            cross_package: HashMap::new(),
             fidgets: 0,
             collection_idles: 0,
             cross: None,
@@ -432,8 +442,13 @@ impl IdleDriver {
             self.fidget_check.retain(|a, _| keep.contains(a));
             self.look_check.retain(|a, _| keep.contains(a));
         }
-        let mut looks = STANDING_LOOKS;
-        let mut picks = PICKS;
+        // Where the frames are full only every [`FULL_TURN`]th looks for anything.
+        self.waited += 1;
+        let turn = !self.full || self.waited >= FULL_TURN;
+        if turn {
+            self.waited = 0;
+        }
+        let (mut looks, mut picks) = if turn { (STANDING_LOOKS, PICKS) } else { (0, 0) };
         for k in 0..self.life_near.len() {
             let i = self.life_near[k];
             let (Some(p), Some(st)) = (actors.placed.get(i), actors.states.get(i)) else { continue };
@@ -484,7 +499,15 @@ impl IdleDriver {
             let hang = *hang_idle;
             let on_furniture_cross = g.furniture_use(id).and_then(|u| g.world.placed.get(u.reference)).is_some_and(|r| cross_bases.contains(&r.base));
             // (Or its package's idles are the crucified's own.)
-            let cross_idles = || g.package_idles(id).is_some_and(|(_, c)| c.idles.iter().any(|&x| g.idle_animation_path(x).is_some_and(|p| p.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"nvcrucif")))));
+            // (Asked of a package once: the paths of its idles were gone through for everybody in sight, each frame.)
+            let cross_package = &mut self.cross_package;
+            let mut cross_idles = || {
+                g.package_idles(id).is_some_and(|(pkg, c)| {
+                    *cross_package.entry(pkg).or_insert_with(|| {
+                        c.idles.iter().any(|&x| g.idle_animation_path(x).is_some_and(|p| p.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"nvcrucif"))))
+                    })
+                })
+            };
             let on_cross = hang.is_some() && (on_furniture_cross || cross_idles());
             // (Seated on it, the loop is its seat's own pose: `hanging`.)
             if on_cross && !busy && !(seated && self.hanging.is_some()) {

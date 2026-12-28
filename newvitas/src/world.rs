@@ -207,8 +207,6 @@ pub struct World {
     renderer: Renderer,
     /// How much of the far world is drawn.
     pub quality: nvv_game::quality::Quality,
-    /// How large the world is drawn, by what the graphics chip can do.
-    share: nvv_game::share::Share,
     /// What the Quality setting asks for here.
     detail: nvv_game::detail::Detail,
     scene: Loaded,
@@ -260,6 +258,8 @@ pub struct World {
     door: Option<usize>,
     /// The load door the crosshair is on, and how far the view goes before a surface.
     picked_door: Option<usize>,
+    /// What the crosshair is on was found by looking wider than the original does ([`nvv_game::pick::HELP_RADIUS`]).
+    picked_wide: bool,
     pick_wall: Option<f32>,
     actors: Option<std::cell::RefCell<nvv_render::actors::ActorSet>>,
     /// On foot (collision, gravity) or flying (debug, SELECT).
@@ -319,6 +319,8 @@ pub struct World {
     corpses_laid: usize,
     pose_check: f32,
     ai_speed: std::collections::HashMap<usize, f32>,
+    /// How long something solid has been in a walker's way (`nvv_game::combat::walk_past`).
+    walk_kept: std::collections::HashMap<usize, f32>,
     /// The next actor whose presence and death are checked (a slice a frame), and whether
     /// the first pass over all of them is done (corpses placed dead then just lie).
     status_next: usize,
@@ -561,9 +563,13 @@ pub struct World {
     settled: Option<Box<crate::rulesaside::Settle>>,
     /// Milliseconds from the uploads' end to the frame's end, of late, and when they ended.
     after_uploads: f32,
+    /// The last frame took nearly all of its time ([`FULL_FRAME_MS`]): what can wait some frames does.
+    full: bool,
     /// The larger textures, read after everything else.
     /// Frames since the start, for [`Self::sharpen`]'s turns.
     sharp_turn: u32,
+    /// How much room the GPU has left, asked every frame.
+    gpu_room: crate::mem::GpuRoom,
     sharper: nvv_render::sharper::Sharper,
     uploads_end_us: u64,
     frame_from_us: u64,
@@ -1441,6 +1447,7 @@ impl World {
             let after = (crate::now_us() - self.uploads_end_us) as f32 / 1000.0;
             self.after_uploads = after.max(self.after_uploads + (after - self.after_uploads) * 0.1);
         }
+        self.full = total > FULL_FRAME_MS;
         let rest = (total - self.noted_ms).max(0.0);
         self.noted_ms = 0.0;
         let now = crate::now_us();
@@ -1631,6 +1638,8 @@ fn renderer() -> Option<Renderer> {
         Ok(r) => Some(r),
         Err(e) => {
             crate::error!("World: renderer failed: {e}");
+            #[cfg(target_os = "vita")]
+            crate::gfx::no_shaders();
             None
         }
     }
@@ -2112,6 +2121,7 @@ pub fn load() -> Option<World> {
         inside: None,
         door: None,
         picked_door: None,
+        picked_wide: false,
         pick_wall: None,
         actors,
         ui,
@@ -2146,6 +2156,7 @@ pub fn load() -> Option<World> {
         corpses_laid: 0,
         pose_check: 0.0,
         ai_speed: std::collections::HashMap::new(),
+        walk_kept: std::collections::HashMap::new(),
         status_next: 0,
         status_done: false,
         nearby: Nearby::default(),
@@ -2293,7 +2304,9 @@ pub fn load() -> Option<World> {
         settle_due: None,
         settled: None,
         after_uploads: 12.0,
+        full: false,
         sharp_turn: 0,
+        gpu_room: Default::default(),
         sharper: nvv_render::sharper::Sharper::new(Path::new(config::cooked_dir())),
         uploads_end_us: 0,
         frame_from_us: 0,
@@ -2608,7 +2621,6 @@ pub fn load() -> Option<World> {
         talk_fov: 65.0,
         talk_speed: [0.0; 3],
         quality: Default::default(),
-        share: Default::default(),
         detail,
         select_held: None,
         stick_move: (0.0, 0.0),
@@ -2974,6 +2986,9 @@ fn stick(v: u8) -> f32 {
     let x = ((v as f32 - 128.0) / 127.0).clamp(-1.0, 1.0);
     if x.abs() < DEAD { 0.0 } else { x.signum() * (x.abs() - DEAD) / (1.0 - DEAD) }
 }
+
+/// Main-thread milliseconds of a frame after which the next one takes up less that can wait.
+const FULL_FRAME_MS: f32 = 26.0;
 
 /// Seconds somebody else's weapon sounds on after a shot: longer than between two of a burst's.
 const NPC_LOOP_HOLD: f32 = 0.3;
@@ -4253,7 +4268,7 @@ impl World {
         }
         // A press with nothing in reach waits a tenth of a second for something to come
         // into reach (a frame or two of turning onto it).
-        let item = self.item.filter(|&k| self.loose.objs[k].item && self.holding.is_none());
+        let item = self.item_to_take();
         let in_reach = self.npc.is_some() || self.corpse.is_some() || self.chest.is_some() || item.is_some();
         let buffered = self.cross_buffer.take_if(real_dt, |_| in_reach).is_some();
         let mut cross = cross_now || buffered || self.act_default.is_some();
@@ -4719,8 +4734,9 @@ impl World {
                 0 => nvv_render::edges::Smooth::Off,
                 _ => nvv_render::edges::Smooth::Distance,
             };
-            self.renderer.share = self.dev_share.or(self.settings.world_size()).unwrap_or(self.share.size());
-            self.renderer.may_shrink = self.settings.world_size().is_none() && !crate::gfx::many_samples();
+            // Always as large as the screen: smaller, it is one picture more to copy, and Jacobstown at four fifths
+            // was slower than whole (24.3 FPS and 24.9, the Vita, 2026-12-28).
+            self.renderer.share = self.dev_share.unwrap_or(1.0);
             if let Some(e) = self.renderer.edges_trouble() {
                 crate::warn!("Smooth edges: {e}");
             }
@@ -4987,6 +5003,10 @@ impl World {
             let spent = crate::now_us().saturating_sub(self.frame_from_us) as f32 / 1000.0;
             w.set_upload_budget(if uploading { config::LOADING_UPLOAD_BUDGET_MS } else { config::upload_budget(spent, self.after_uploads) });
             w.loading = self.travel_loading.is_some();
+            // Room is made before the GPU has none: with a tour's people and textures still there,
+            // Jacobstown's land found none twice, and each time the game stood (Vita, 2026-12-28).
+            let held = self.renderer.textures.bytes + w.stats.resident_gpu_bytes + lod.as_ref().map_or(0, |l| l.stats.resident_gpu_bytes);
+            w.tight = self.gpu_room.little(crate::mem::gpu_free_seen(), held);
             w.update(&mut self.renderer, self.eye, &crate::jobs::spawn_first);
             if let Some(l) = lod {
                 l.update(&mut self.renderer, self.eye, &crate::jobs::spawn_first);
@@ -5513,6 +5533,7 @@ impl World {
         if self.ai_index.is_empty() {
             self.ai_index = actors.borrow().placed.iter().enumerate().map(|(i, p)| (p.form_id, i)).collect();
         }
+        self.idles.full = self.full;
         for l in self.idles.frame(g, &mut actors.borrow_mut(), &self.ai_index, place, eye, dt) {
             crate::info!("{l}");
         }
@@ -6485,6 +6506,7 @@ impl World {
                 self.flee_checks.remove(&r);
                 self.sight_kept.remove(&r);
                 self.ai_speed.remove(&i);
+                self.walk_kept.remove(&i);
                 self.npc_seen.remove(&i);
                 self.npc_seats.remove(&i);
                 self.out_cold.remove(&i);
@@ -7693,6 +7715,8 @@ impl World {
             g.player.live_capsule = Some([nvv_phys::RADIUS, nvv_phys::HEIGHT]);
             gai.viewer = Some((here, self.eye.to_array()));
             gai.ai.choices_a_step = 1;
+            // Some 0.6 ms each on the Vita.
+            gai.ai.low_steps_most = Some(8);
             for l in ahead.unwrap_or_else(|| gai.step(g, dt)) {
                 crate::info!("{l}");
             }
@@ -7764,13 +7788,21 @@ impl World {
             let old = a.states[i].pos;
             if a.placed[i].place == me_place && old != new && !rested && !self.npc_seats.contains_key(&i)
                 && (new - old).truncate().length_squared() <= 400.0 * 400.0
-                && !nvv_game::combat::walk_clear(old, new, a.movement_body_size(i).1,
-                    &mut |a, b| self.collision.segment_clear(a, b))
             {
-                new = old;
-                gai.set_feet(r, old.to_array());
-                let cell = g.world.peek(fnv_sim::FormId(r)).and_then(|state| state.cell);
-                let _ = g.set_actor_place(fnv_sim::FormId(r), cell, old.to_array(), heading);
+                let mut kept = self.walk_kept.get(&i).copied().unwrap_or(0.0);
+                let to = nvv_game::combat::walk_past(old, new, a.movement_body_size(i).1, &mut kept, dt,
+                    &mut |a, b| self.collision.segment_clear(a, b)).unwrap_or(old);
+                if kept > 0.0 {
+                    self.walk_kept.insert(i, kept);
+                } else {
+                    self.walk_kept.remove(&i);
+                }
+                if to != new {
+                    new = to;
+                    gai.set_feet(r, to.to_array());
+                    let cell = g.world.peek(fnv_sim::FormId(r)).and_then(|state| state.cell);
+                    let _ = g.set_actor_place(fnv_sim::FormId(r), cell, to.to_array(), heading);
+                }
             }
             let s = &mut a.states[i];
             let moved = (new - s.pos).truncate().length();
@@ -9941,11 +9973,19 @@ impl World {
         let n = &mut self.nearby;
         n.age += dt;
         if changed {
-            let near = |p: Vec3| (p - feet).truncate().length() < NEAR_OBJECTS;
-            n.containers = self.loot.containers.iter().enumerate().filter(|(_, c)| c.place == here && near(c.pos)).map(|(i, _)| i).collect();
-            n.activators = self.activators.iter().enumerate().filter(|(_, t)| t.1 == here && near(t.2)).map(|(i, _)| i).collect();
-            n.seats = self.seats.iter().enumerate().filter(|(_, t)| t.1 == here && near(t.2)).map(|(i, _)| i).collect();
-            n.terminals = self.terminals.iter().enumerate().filter(|(_, t)| t.1 == here && near(t.2)).map(|(i, _)| i).collect();
+            let spots = &mut n.spots;
+            if spots.place != Some(here) {
+                *spots = Spots { place: Some(here), ..Default::default() };
+            }
+            // (Each list is only ever added to.)
+            spots.of[0].add(&self.loot.containers, |c| (c.place == here).then_some(c.pos));
+            spots.of[1].add(&self.activators, |t| (t.1 == here).then_some(t.2));
+            spots.of[2].add(&self.seats, |t| (t.1 == here).then_some(t.2));
+            spots.of[3].add(&self.terminals, |t| (t.1 == here).then_some(t.2));
+            for (list, of) in [&mut n.containers, &mut n.activators, &mut n.seats, &mut n.terminals].into_iter().zip(&spots.of) {
+                list.clear();
+                list.extend(of.within(feet, NEAR_OBJECTS));
+            }
             n.at = feet;
             n.reach_left = 0;
         }
@@ -9955,7 +9995,12 @@ impl World {
         if changed || n.doors_running != running {
             n.doors_running = running;
             n.doors = self.interiors.as_ref().map_or(Vec::new(), |data| {
-                let shaped = data.doors.iter().enumerate().filter(|(_, d)| d.at == here && (Vec3::from(d.pos) - feet).truncate().length() < NEAR_OBJECTS + DOOR_MODEL_OFF).map(|(k, d)| (k, self.game.ref_shape(d.form_id).unwrap_or_else(|| nvv_game::pick::Shape::upright(d.pos.into(), 45.0, 180.0))));
+                let spots = &mut n.spots;
+                if spots.place != Some(here) {
+                    *spots = Spots { place: Some(here), ..Default::default() };
+                }
+                spots.doors.add(&data.doors, |d| (d.at == here).then_some(Vec3::from(d.pos)));
+                let shaped = spots.doors.within(feet, NEAR_OBJECTS + DOOR_MODEL_OFF).filter_map(|k| Some((k, data.doors.get(k)?))).map(|(k, d)| (k, self.game.ref_shape(d.form_id).unwrap_or_else(|| nvv_game::pick::Shape::upright(d.pos.into(), 45.0, 180.0))));
                 shaped.filter(|(_, s)| (s.closest(feet) - feet).truncate().length() < NEAR_OBJECTS).collect()
             });
         }
@@ -10459,7 +10504,10 @@ impl World {
             return if self.live.is_none() { pressed & !SCE_CTRL_CROSS } else { pressed };
         }
         let asked = self.seat_asked.take();
-        let picked = self.seat.filter(|_| self.activator.is_none() && pressed & SCE_CTRL_CROSS != 0);
+        // The prompt names an item before a seat, a switch or a terminal, and CROSS does what it says: on the
+        // glasses of a table it sat the player down on the stool beside it (the Vita, check7, 2026-12-28).
+        let takes = self.item_to_take().is_some();
+        let picked = self.seat.filter(|_| self.activator.is_none() && !takes && pressed & SCE_CTRL_CROSS != 0);
         if let Some(k) = asked.or(picked).filter(|&k| free && !self.npc_seats.values().any(|n| n.k == k)) {
             if asked.is_none() && self.by_script(self.seats[k].0) {
                 return pressed & !SCE_CTRL_CROSS;
@@ -10514,7 +10562,7 @@ impl World {
             }
             return pressed & !SCE_CTRL_CROSS;
         }
-        let Some(k) = self.activator.filter(|_| free && pressed & SCE_CTRL_CROSS != 0) else { return pressed };
+        let Some(k) = self.activator.filter(|_| free && !takes && pressed & SCE_CTRL_CROSS != 0) else { return pressed };
         let (id, name) = (self.activators[k].0, self.activators[k].3.clone());
         if self.game.door_use(id) != crate::gamelayer::DoorUse::Free {
             return pressed & !SCE_CTRL_CROSS;
@@ -10550,7 +10598,7 @@ impl World {
     /// back a menu or leaves. Returns the buttons left.
     fn term_frame(&mut self, pressed: u32, touch: Option<(f32, f32)>) -> u32 {
         if self.term.is_none() {
-            let free = self.walking && !self.pipboy.open && self.live.is_none() && self.npc.is_none() && self.corpse.is_none() && self.chest.is_none();
+            let free = self.walking && !self.pipboy.open && self.live.is_none() && self.npc.is_none() && self.corpse.is_none() && self.chest.is_none() && self.item_to_take().is_none();
             if let (Some(k), true, true) = (self.terminal, free, pressed & SCE_CTRL_CROSS != 0) {
                 let (id, name) = (self.terminals[k].0, self.terminals[k].3.clone());
                 if !self.by_script(id) {
@@ -11206,7 +11254,7 @@ impl World {
         };
         // With NVForever: only an NPC with a greeting now (asked again after 4 s), or one with
         // a cooked conversation.
-        let near = near.filter(|&(_, r, _)| !self.game.running() || self.talkers.contains(&r) || self.talk_ok_now(r));
+        let near = near.filter(|&(i, r, _)| !self.game.running() || self.talkers.contains(&r) || self.talk_ok_now(i, r));
         // The nearest along the view is what is used (ViewCaster::FindActivateREFR @fnv
         // 0x00631d60): a bottle looked at before one who sits at the table, whose post is up to
         // 71 wide.
@@ -11226,11 +11274,13 @@ impl World {
     }
 
     /// Whether NPC `r` can be talked to (a greeting now, its companion wheel, its pockets),
-    /// asked again after 4 s. The greeting's lines are gone through 5 ms a frame
-    /// (`GameLayer::can_talk_step`): the last answer stands meanwhile (none the first time:
-    /// the prompt comes up some frames later), so the 90-130 ms of one NPC's greetings no
-    /// longer fall in one frame (device logs 2026-12-17 o195, o196).
-    fn talk_ok_now(&mut self, r: u32) -> bool {
+    /// asked again after 4 s. The greeting's lines are gone through 3 ms a frame
+    /// (`GameLayer::can_talk_step`), 1 ms where the frames are full ([`World::full`]: on the Strip
+    /// they made each frame late while a passer-by was looked at, 2026-12-28); the last answer
+    /// stands meanwhile, so the 90-130 ms of one NPC's greetings no longer fall in one frame
+    /// (device logs 2026-12-17 o195, o196). The first time a person can be spoken to, as in the
+    /// original, where nearly everyone has a hello; a creature only once a greeting is found.
+    fn talk_ok_now(&mut self, i: usize, r: u32) -> bool {
         let now = self.seconds;
         let cached = self.talk_ok.get(&r).copied();
         if let Some((ok, at)) = cached {
@@ -11242,14 +11292,17 @@ impl World {
             self.talk_scan = Some(crate::gametalk::TalkScan::new(r));
         }
         let Some(scan) = self.talk_scan.as_mut() else { return false };
-        match self.game.can_talk_step(scan, 5_000) {
+        match self.game.can_talk_step(scan, if self.full { 1_000 } else { 3_000 }) {
             Some(talk) => {
                 self.talk_scan = None;
                 let ok = talk || self.game.has_wheel(r) || self.game.can_pickpocket(r);
                 self.talk_ok.insert(r, (ok, now));
                 ok
             }
-            None => cached.is_some_and(|c| c.0),
+            None => cached.map_or_else(
+                || self.actors.as_ref().is_some_and(|a| a.borrow().placed.get(i).is_some_and(|p| !p.skeleton.to_ascii_lowercase().contains("creatures"))),
+                |c| c.0,
+            ),
         }
     }
 
@@ -13242,14 +13295,7 @@ impl World {
 
     /// The time the last frame took: what is drawn of the far world goes by it while the game
     /// is played (`nvv_game::quality`), not while a place loads or a menu stands over it.
-    pub fn pace_quality(&mut self, late: bool, chip: nvv_game::share::Seen) {
-        if self.settings.world_size().is_some() || self.dev_share.is_some() {
-            self.share = Default::default();
-        } else if self.playing() && !self.in_menu && self.share.frame(chip) {
-            crate::info!("Quality: the world at {:.0}% of the screen's size", self.share.size() * 100.0);
-        }
-        // The graphics chip's share of it is the size's to mend, while that can.
-        let late = late && (!chip.late || self.share.least() || self.settings.world_size().is_some());
+    pub fn pace_quality(&mut self, late: bool) {
         // Close-ups change focal length, not the outdoor visibility budget.
         // Avoid degrading the entire landscape for the next minute of play.
         if self.playing() && !self.in_menu && self.talk_cam == 0.0 && self.settings.auto_detail && self.quality.frame(late) {
@@ -13329,7 +13375,7 @@ impl World {
     }
 
     #[cfg(feature = "devscript")]
-    pub fn dev_near(&mut self, r: u32, far: f32) {
+    pub fn dev_near(&mut self, r: u32, far: f32, side: f32) {
         let Some((place, at)) = self.actors.as_ref().and_then(|a| {
             let a = a.borrow();
             let i = a.placed.iter().position(|p| p.form_id == r)?;
@@ -13338,12 +13384,13 @@ impl World {
             crate::warn!("Script: no actor or thing {r:08X}");
             return;
         };
-        // South of it, facing north.
+        // South of it, facing north; or `side` degrees round it.
         self.dev_stand();
         DEV_WALKED.with_borrow_mut(Vec::clear);
         // In a room less high up: under a low ceiling they came to stand on top of it.
         let up = if matches!(place, Place::Interior(_)) { 24.0 } else { 60.0 };
-        self.enter(place, at + Vec3::new(0.0, -far, up), 0.0);
+        let (s, c) = side.to_radians().sin_cos();
+        self.enter(place, at + Vec3::new(-far * s, -far * c, up), 0.0);
     }
 
     /// Whether trigger `r` has had the player in it since the script's last way.
@@ -13452,6 +13499,9 @@ impl World {
                     g.combat_target_of(id).map(|t| t.0), g.awareness.tactics.flights.get(&id).map(|f| (f.from.0, f.forced)),
                     self.combat.arms.hostile.contains_key(&r), self.combat.fleeing.get(&r));
             }
+        }
+        if let (crate::gamelayer::GameLayer::Running(g, ..), Some(x)) = (&self.game, self.gai.as_ref()) {
+            crate::info!("Script: walk {r:08X}: {}", x.describe(g, r));
         }
         // Where it is drawn, and how it moves (the fork's own walks and chases).
         if let Some(a) = self.actors.as_ref() {
@@ -14166,7 +14216,7 @@ impl World {
     /// For the test scripts: the setting, not written down.
     #[cfg(feature = "devscript")]
     pub fn dev_smooth(&mut self, how: u8) {
-        self.settings.edges = how.min(2);
+        self.settings.edges = how.min(1);
         crate::info!("Script: smooth edges {}", nvv_game::settings::EDGES[self.settings.edges as usize]);
     }
 
@@ -15107,7 +15157,6 @@ impl World {
         self.renderer.lamps = nvv_render::lamps::nearest(near, FAR);
     }
 
-    /// One of the interface's sounds (`nvv_game::uisounds`), not placed; 0 is none.
     /// Why what the player just tried to use cannot be: heard each time, and said at once, before
     /// the messages that wait [HUDMainMenu::ShowMessage @fnv 0x00775380, abMoveToHead; its sound
     /// is `UIPopUpMessageGeneral`, LockPickMenu::Create @fnv 0x0078db00]. In the queue it came
@@ -15120,6 +15169,7 @@ impl World {
         self.notice_age = 0.0;
     }
 
+    /// One of the interface's sounds (`nvv_game::uisounds`), not placed; 0 is none.
     fn ui_sound(&mut self, soun: u32) {
         if soun != 0 && !self.sound.scripted(soun, None, self.eye, Vec3::X) {
             crate::warn!("Interface sound {soun:08X} is not cooked (nvv-actors --soun)");
@@ -15696,14 +15746,23 @@ impl World {
         // looked at, not the one whose grown box begins sooner.
         let hit = if self.walking && self.holding.is_none() {
             use nvv_game::loose::{ACTIVATE_PICK_RADIUS as WIDE, REACH};
-            self.loose
-                .pick(&self.loose_near, eye, dir, REACH, |o| o.item || o.holdable)
-                .or_else(|| self.loose.pick_wide(&self.loose_near, eye, dir, REACH, WIDE, |o| o.item))
-                .or_else(|| self.loose.pick_wide(&self.loose_near, eye, dir, REACH, WIDE, |o| o.holdable))
+            use nvv_game::pick::{HELP_RADIUS, HELP_REACH, SURFACE_SLACK};
+            let (loose, near, collision) = (&self.loose, &self.loose_near, &mut self.collision);
+            let on = loose.pick(near, eye, dir, REACH, |o| o.item || o.holdable).filter(|h| h.1 < 3.0 || collision.segment_clear(eye, eye + dir * (h.1 - 2.0)));
+            // Whether a thing's own point is in sight: a table's edge the view meets hides nothing on the table.
+            let mut clear = |p: Vec3| collision.segment_first(eye, p).is_none_or(|(k, _)| (p - eye).length() * (1.0 - k) <= SURFACE_SLACK);
+            let other = !self.picked_wide && (self.activator.is_some() || self.chest.is_some() || self.terminal.is_some() || self.seat.is_some() || self.picked_door.is_some());
+            on.or_else(|| loose.pick_beside(near, eye, dir, REACH, WIDE, |o| o.item, &mut clear))
+                .or_else(|| if other { None } else { loose.pick_beside(near, eye, dir, HELP_REACH, HELP_RADIUS, |o| o.item, &mut clear) })
+                .or_else(|| loose.pick_beside(near, eye, dir, REACH, WIDE, |o| o.holdable, &mut clear))
         } else {
             None
         };
-        let item = hit.filter(|h| h.1 < 3.0 || self.collision.segment_clear(eye, eye + dir * (h.1 - 2.0))).map(|h| h.0);
+        // What was found only by looking wider gives way to an item.
+        if self.picked_wide && hit.is_some_and(|h| self.loose.objs[h.0].item) {
+            (self.activator, self.chest, self.terminal, self.picked_wide) = (None, None, None, false);
+        }
+        let item = hit.map(|h| h.0);
         if item != self.item {
             if let (Some(k), None) = (self.item, item) {
                 let o = &self.loose.objs[k];
@@ -15716,6 +15775,11 @@ impl World {
             }
             self.item = item;
         }
+    }
+
+    /// The loose object CROSS would take.
+    fn item_to_take(&self) -> Option<usize> {
+        self.item.filter(|&k| self.holding.is_none() && self.loose.objs.get(k).is_some_and(|o| o.item))
     }
 
     /// CROSS on a loose item: NVForever takes it into the player's inventory (its OnAdd,
@@ -20183,7 +20247,10 @@ impl World {
         use nvv_game::hud::Prompt;
         let prompt = if let Some(name) = npc_name {
             Some(Prompt { verb: ui.string(if npc_steal { "sSteal" } else { "sTargetTypeTalk" }).into(), name, figures: None, note: None, crime: npc_steal })
-        } else if let Some((take, name)) = item_prompt {
+        } else if let Some((take, name)) = item_prompt.filter(|p| {
+            // One that is only to be moved about gives way to what CROSS uses.
+            p.0 || corpse_name.is_none() && self.terminal.is_none() && self.activator.is_none() && self.seat.is_none() && door_name.is_none()
+        }) {
             let crime = take && item_owned;
             let verb = if take { ui.string(if crime { "sSteal" } else { "sTargetTypeTake" }).to_string() } else { String::new() };
             Some(Prompt { verb, name, figures: item_figures.filter(|_| take), note: None, crime })
@@ -21575,6 +21642,7 @@ impl World {
     /// The dead actor in reach to search (logged when it changes).
     fn find_corpse(&mut self) {
         self.picked_door = None;
+        self.picked_wide = false;
         // Nothing is used while the opening's camera plays either, as for people and loose objects.
         if self.controls_off[5] || self.opening_cam.is_some() {
             self.corpse = None;
@@ -21729,9 +21797,16 @@ impl World {
         } else {
             let wall = self.pick_wall;
             let collision = &mut self.collision;
-            nvv_game::pick::choose(eye, view, wall, &things, &mut |p| {
+            let mut clear = |p: Vec3| {
                 let d = p - eye;
                 collision.segment_first(eye, p).is_none_or(|(k, _)| d.length() * (1.0 - k) <= nvv_game::pick::SURFACE_SLACK)
+            };
+            nvv_game::pick::choose(eye, view, wall, &things, &mut clear).or_else(|| {
+                use nvv_game::pick::{HELP_RADIUS, HELP_REACH};
+                let small = things.iter().copied().filter(|(k, s)| !matches!(k, Thing::Seat(_) | Thing::Door(_)) && s.half.max_element() < HELPED_SIZE);
+                let found = nvv_game::pick::beside(eye, view, HELP_REACH, HELP_RADIUS, small, &mut clear).map(|n| n.0);
+                self.picked_wide = found.is_some();
+                found
             })
         };
         let (mut chest, mut terminal, mut activator, mut seat) = (None, None, None, None);
@@ -23499,6 +23574,7 @@ impl World {
         if !std::mem::take(&mut self.renderer.textures.no_room) {
             return;
         }
+        self.gpu_room.none_left();
         crate::error!("No room on the GPU: giving back what can come back later{}", if self.inside.is_some() { ", the land outside with it" } else { "" });
         if self.inside.is_some() {
             self.clear_outside();
@@ -23704,7 +23780,6 @@ impl World {
         // first, or the seat would hold the player where it stands, in the place left behind.
         // (Far off in the same open air as well: fast travel.)
         if to != self.here() || self.body.pos.distance(pos) > 8192.0 {
-            self.share.moved();
             self.quality.moved(match to {
                 Place::Interior(cell) => cell as u64,
                 Place::Exterior(w) => (w as u64) << 32 | (((pos.x / 16384.0).floor() as i64 & 0xFFFF) << 16 | (pos.y / 16384.0).floor() as i64 & 0xFFFF) as u64,
@@ -24907,13 +24982,52 @@ const SHADOW_SLACK: f32 = 40.0;
 /// before they are at once, and how near a shape is to be one: the pick's 166 units
 /// (`nvv_game::pick`: its reach and its sphere), that step, and room for what moves meanwhile.
 const REACH_EVERY: i32 = 8;
+/// The biggest thing (half its longest side) found by looking wider than the original does: plants, drawers, boxes.
+const HELPED_SIZE: f32 = 70.0;
 const REACH_STEP: f32 = 50.0;
 const REACH_NEAR: f32 = nvv_game::pick::PICK_REACH + nvv_game::pick::PICK_RADIUS + REACH_STEP + 84.0;
+
+/// Where the things of the player's place stand, numbers beside each other: looked through whole for what is near
+/// every [`NEAR_MOVE`]. Read out of the lists themselves (every container, seat and door of the game) it took the
+/// Vita 8 to 17 ms in one frame on each such step (Jacobstown, 2026-12-28).
+#[derive(Default)]
+struct Spots {
+    place: Option<Place>,
+    of: [Spot; 4],
+    doors: Spot,
+}
+
+#[derive(Default)]
+struct Spot {
+    /// So many of the list are looked at already.
+    seen: usize,
+    at: Vec<([f32; 2], u32)>,
+}
+
+impl Spot {
+    fn add<T>(&mut self, list: &[T], at: impl Fn(&T) -> Option<Vec3>) {
+        if list.len() < self.seen {
+            *self = Spot::default();
+        }
+        for (i, t) in list.iter().enumerate().skip(self.seen) {
+            if let Some(p) = at(t) {
+                self.at.push(([p.x, p.y], i as u32));
+            }
+        }
+        self.seen = list.len();
+    }
+
+    /// Those less than `reach` from `p` on the ground, in the list's order.
+    fn within(&self, p: Vec3, reach: f32) -> impl Iterator<Item = usize> + '_ {
+        self.at.iter().filter(move |(at, _)| glam::vec2(at[0] - p.x, at[1] - p.y).length() < reach).map(|(_, i)| *i as usize)
+    }
+}
 
 /// What lies near the player (`World::refresh_nearby`): indices into the actors, the
 /// loot's containers, the activators, the seats and the terminals.
 #[derive(Default)]
 struct Nearby {
+    spots: Spots,
     place: Option<Place>,
     at: Vec3,
     age: f32,

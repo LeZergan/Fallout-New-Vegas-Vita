@@ -255,7 +255,7 @@ impl Script {
             "den" => {
                 if let Some(w) = world {
                     match w.dev_form("VCG02Gecko1REF") {
-                        Some(gecko) => w.dev_near(gecko, num(1, 900.0)),
+                        Some(gecko) => w.dev_near(gecko, num(1, 900.0), 0.0),
                         None => warn!("Script: den: VCG02Gecko1REF not in the load order"),
                     }
                     w.dev_free();
@@ -415,7 +415,7 @@ impl Script {
                         warn!("Script: no form {}", words[1]);
                     }
                     match words[0].as_str() {
-                        "near" => w.dev_near(id, num(2, 600.0)),
+                        "near" => w.dev_near(id, num(2, 600.0), num(3, 0.0)),
                         "hour" => w.dev_hour(num(1, 12.0)),
                         "give" => w.dev_give(id),
                         "fit" => w.dev_fit(id, num(2, 1.0) as u8),

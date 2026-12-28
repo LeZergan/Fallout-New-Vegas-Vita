@@ -85,3 +85,36 @@ fn greeting_steps() {
     for _ in 0..100 { game.player_dim(); }
     eprintln!("100 player_dim {:?}", t.elapsed());
 }
+
+/// A greeting looked for in the smallest steps is the one found at once, for people of every kind.
+#[test]
+#[ignore = "requires NVV_COOKED pointing to the cooked game"]
+fn greetings_found_in_steps_are_those_found_at_once() {
+    let cooked = std::path::PathBuf::from(std::env::var_os("NVV_COOKED").expect("cooked data"));
+    let (forms, refs, data): (fnv_sim::FormStore, fnv_sim::RefTable, fnv_game::GameData) =
+        nvv_gamedata::read_game(cooked.join("game.snap").as_ref()).unwrap();
+    let (mut found, mut steps, mut longest) = (0, 0usize, std::time::Duration::ZERO);
+    let names = ["SunnyRef", "TrudyRef", "EasyPeteRef", "DocMitchellREF", "GSChetREF", "VStreetBot01REF", "VStreetTravelerCREF", "MarcusRef", "GoodspringsSettler01Ref", "RingoRef"];
+    let people: Vec<_> = names.iter().filter_map(|n| refs.by_edid(n)).collect();
+    assert!(people.len() >= 8, "{} of {}", people.len(), names.len());
+    for who in people {
+        let game = || {
+            let mut g = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+            g.new_game();
+            g
+        };
+        let whole = game().has_greeting(who);
+        let (mut g, mut scan) = (game(), Default::default());
+        let stepped = loop {
+            let t = std::time::Instant::now();
+            let r = g.greeting_step(&mut scan, who, || false);
+            // (The first gathers the topic's lines, which the game does while it loads.)
+            if steps > 0 { longest = longest.max(t.elapsed()); }
+            steps += 1;
+            if let Some(r) = r { break r; }
+        };
+        assert_eq!(whole, stepped, "{who}");
+        found += stepped as u32;
+    }
+    eprintln!("{found} greet, {steps} steps, the longest {longest:?}");
+}

@@ -57,6 +57,59 @@ pub fn walk_clear(from: Vec3, to: Vec3, height: f32, solid_clear: &mut dyn FnMut
     solid_clear(from + chest, to + chest)
 }
 
+/// How long, in seconds, something solid keeps one who walks by the game's own paths.
+const KEPT_MOST: f32 = 1.5;
+
+/// Where one comes to stand whose path leads from `old` to `new`: there; beside it where something
+/// solid lies between, along that; nowhere new for want of both. `kept`: the seconds it was in the way
+/// so far. The paths lead over the walkable mesh, which knows nothing of a sheet of metal leaning on
+/// it, and one put down inside a thing stood there for good, walking on the spot (Trudy on her way home,
+/// device run check6, 2026-12-28): after [`KEPT_MOST`] it goes on all the same.
+pub fn walk_past(old: Vec3, new: Vec3, height: f32, kept: &mut f32, dt: f32, solid_clear: &mut dyn FnMut(Vec3, Vec3) -> bool) -> Option<Vec3> {
+    if walk_clear(old, new, height, solid_clear) {
+        *kept = (*kept - dt * 0.5).max(0.0);
+        return Some(new);
+    }
+    *kept = (*kept + dt).min(KEPT_MOST + 0.5);
+    if *kept >= KEPT_MOST {
+        return Some(new);
+    }
+    let step = (new - old).truncate();
+    [0.6f32, -0.6, 1.2, -1.2].into_iter().find_map(|turn| {
+        let to = old + (Vec2::from_angle(turn).rotate(step) * 0.9).extend(new.z - old.z);
+        walk_clear(old, to, height, solid_clear).then_some(to)
+    })
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+
+    #[test]
+    fn a_walker_slides_along_what_is_in_its_way_and_is_not_kept_for_good() {
+        // A sheet of metal across x = 10, from y = -50 to 50.
+        let mut wall = |a: Vec3, b: Vec3| {
+            let k = (10.0 - a.x) / (b.x - a.x);
+            !((a.x < 10.0) != (b.x < 10.0) && (a.y + (b.y - a.y) * k).abs() < 50.0)
+        };
+        let goal = Vec3::new(200.0, 30.0, 0.0);
+        let (mut at, mut kept, mut t) = (Vec3::new(-60.0, 0.0, 0.0), 0.0, 0.0);
+        while at.x < 100.0 && t < 20.0 {
+            let to = at + (goal - at).normalize() * 85.0 / 30.0;
+            at = walk_past(at, to, 120.0, &mut kept, 1.0 / 30.0, &mut wall).unwrap_or(at);
+            t += 1.0 / 30.0;
+        }
+        assert!(t < 6.0, "{t}");
+        // Shut in all round: kept, then let go.
+        let mut kept = 0.0;
+        let step = |kept: &mut f32| walk_past(Vec3::ZERO, Vec3::X, 120.0, kept, 0.1, &mut |_, _| false);
+        assert!((0..14).all(|_| step(&mut kept).is_none()));
+        assert_eq!((0..3).filter_map(|_| step(&mut kept)).last(), Some(Vec3::X));
+        // Clear ground is walked as ever.
+        assert_eq!(walk_past(Vec3::ZERO, Vec3::X, 120.0, &mut kept, 0.1, &mut |_, _| true), Some(Vec3::X));
+    }
+}
+
 /// The most a step on the walkable mesh rises or falls.
 const STEP_RISE: f32 = 36.0;
 /// How steep a bank an actor walks up away from the mesh: the original's 56 degrees

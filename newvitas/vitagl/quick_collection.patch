@@ -1,0 +1,45 @@
+--- a/source/utils/gpu_utils.c	2026-12-28 16:21:23.390824700 +0300
++++ b/source/utils/gpu_utils.c	2026-12-28 16:21:23.674051200 +0300
+@@ -154,6 +154,20 @@
+ }
+ #endif
+ 
++#if !defined(HAVE_SINGLE_THREADED_GC) || defined(HAVE_PTHREAD)
++// Has the collector free what the next frame's turn is and waits until it has: that is done in well
++// under a millisecond, where a second was slept blindly each time, eight of them in one frame for
++// two things there was no room for (Fallout: New Vegas, 2026-12-28). The second is the most it waits.
++static void collect_garbage_now(void) {
++	SceUInt timeout = 1000000;
++	sceKernelWaitSema(gc_mutex[1], 1, NULL);
++	sceKernelSignalSema(gc_mutex[0], 1);
++	// All of its turns are given back once no collection is under way.
++	if (sceKernelWaitSema(gc_mutex[1], FRAME_PURGE_FREQ, &timeout) >= 0)
++		sceKernelSignalSema(gc_mutex[1], FRAME_PURGE_FREQ);
++}
++#endif
++
+ int unsafe_allocator_counter = 0;
+ void *gpu_alloc_mapped_aligned_unsafe_for_cpu(size_t alignment, size_t size) {
+ 	// Performing a garbage collection cycle prior to attempting to allocate the memory again
+@@ -164,9 +178,7 @@
+ #if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
+ 	garbage_collector(0, NULL);
+ #else
+-	sceKernelWaitSema(gc_mutex[1], 1, NULL);
+-	sceKernelSignalSema(gc_mutex[0], 1);
+-	sceKernelDelayThread(1000000);
++	collect_garbage_now();
+ #endif
+ 
+ 	// Allocating requested memblock
+@@ -190,9 +202,7 @@
+ #if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
+ 	garbage_collector(0, NULL);
+ #else
+-	sceKernelWaitSema(gc_mutex[1], 1, NULL);
+-	sceKernelSignalSema(gc_mutex[0], 1);
+-	sceKernelDelayThread(1000000);
++	collect_garbage_now();
+ #endif
+ 
+ 	// Allocating requested memblock

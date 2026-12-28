@@ -10,7 +10,7 @@ pub const ROWS: &[Row] = &[
     // Test travel: the test builds only.
     #[cfg(feature = "devscript")]
     Row::TestMode,
-    Row::Quality, Row::Resolution, Row::SmoothEdges, Row::Objects, Row::Shadows, Row::Glow, Row::AutoDetail,
+    Row::Quality, Row::SmoothEdges, Row::Objects, Row::Shadows, Row::Glow, Row::AutoDetail,
     Row::Brightness, Row::HudColor, Row::PipColor, Row::PipText, Row::HudOpacity, Row::Crosshair, Row::Subtitles, Row::DialogueSubtitles,
     Row::Volume(Volume::Master), Row::Volume(Volume::Effects), Row::Volume(Volume::Footsteps),
     Row::Volume(Volume::Voice), Row::Volume(Volume::Music), Row::Volume(Volume::Radio),
@@ -83,8 +83,6 @@ pub enum Row {
     Bind(u8),
     /// `detail.rs`: what the system the game runs on has room for, or less, or more.
     Quality,
-    /// How large the world is drawn, the interface aside: [`RESOLUTIONS`].
-    Resolution,
     /// The jagged edges far off are made smooth (`nvv_render`'s `edges`): [`EDGES`].
     SmoothEdges,
     /// How far small objects are drawn: [`OBJECTS`].
@@ -117,7 +115,7 @@ impl Row {
     pub fn group(self) -> Group {
         match self {
             Row::Difficulty | Row::Hardcore | Row::TrueIronSights | Row::SaveOnTravel | Row::SaveOnWait | Row::SaveOnRest | Row::SaveEveryMinute | Row::TestMode => Group::Gameplay,
-            Row::Quality | Row::Resolution | Row::SmoothEdges | Row::Objects | Row::Shadows | Row::Glow | Row::AutoDetail => Group::Performance,
+            Row::Quality | Row::SmoothEdges | Row::Objects | Row::Shadows | Row::Glow | Row::AutoDetail => Group::Performance,
             Row::Brightness | Row::HudColor | Row::PipColor | Row::PipText | Row::HudOpacity | Row::Crosshair | Row::Subtitles | Row::DialogueSubtitles => Group::Display,
             Row::Volume(_) => Group::Audio,
             Row::Look | Row::InvertY | Row::Gyro | Row::FreeBody | Row::Ds4 | Row::Bind(_) => Group::Controls,
@@ -136,7 +134,6 @@ impl Row {
             Row::Ds4 => "DualShock 4 Controller",
             Row::Bind(k) => ["CROSS Button", "CIRCLE Button", "SQUARE Button", "TRIANGLE Button", "L Button", "R Button"][k as usize % BINDABLE.len()],
             Row::Quality => "Quality",
-            Row::Resolution => "World Resolution",
             Row::SmoothEdges => "Smooth Edges",
             Row::Objects => "Object Distance",
             Row::Shadows => "Shadows",
@@ -173,9 +170,6 @@ pub const PIP_TEXTS: [(&str, f32); 3] = [("Large", 1.0), ("Medium", 0.8), ("Smal
 /// Smooth Edges' choices: about the horizon alone, where edges are the smallest and the most (the user, 2026-12-28:
 /// "minimal solution for ladder stuff especially in distance"; the whole picture's took too long).
 pub const EDGES: [&str; 2] = ["Off", "On"];
-/// World Resolution's choices: name and share of the screen each way; none: what the graphics chip can do
-/// ([`crate::share`]).
-pub const RESOLUTIONS: [(&str, Option<f32>); 4] = [("Auto", None), ("Full", Some(1.0)), ("90%", Some(0.9)), ("80%", Some(0.8))];
 /// How far small objects are drawn: name and share of the usual.
 pub const OBJECTS: [(&str, f32); 3] = [("Near", 0.65), ("Normal", 1.0), ("Far", 1.3)];
 /// People's shadows at once: name and the most.
@@ -207,8 +201,6 @@ pub struct Settings {
     /// A DualShock 4 through a Bluetooth plugin ([`Row::Ds4`]); off by default.
     pub ds4: bool,
     pub quality: Choice,
-    /// Index into [`RESOLUTIONS`].
-    pub resolution: u8,
     /// Index into [`EDGES`]. Off by default (the user, 2026-12-27 and 28).
     pub edges: u8,
     /// Index into [`OBJECTS`].
@@ -243,7 +235,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, free_body: false, ds4: false, quality: Choice::Auto, resolution: 0, edges: 0, objects: 1, shadows: 2, glow: true, auto_detail: true, brightness: 5, hud_color: 0, pip_color: None, pip_text: 0,
+            difficulty: 2, true_iron_sights: true, look: 5, invert_y: false, gyro: true, free_body: false, ds4: false, quality: Choice::Auto, edges: 0, objects: 1, shadows: 2, glow: true, auto_detail: true, brightness: 5, hud_color: 0, pip_color: None, pip_text: 0,
             hud_opacity: 100, crosshair: true, subtitles: true, dialogue_subtitles: true,
             save_on_travel: true, save_on_wait: true, save_on_rest: true, save_every_minute: false, test_mode: false, volumes: [100; Volume::ALL.len()],
             binds: [0, 1, 2, 3, 4, 5],
@@ -267,11 +259,6 @@ impl Settings {
     /// The share of the usual distance small objects are drawn to.
     pub fn object_scale(&self) -> f32 {
         OBJECTS[self.objects as usize % OBJECTS.len()].1
-    }
-
-    /// The share of the screen the world is drawn at, where one is chosen.
-    pub fn world_size(&self) -> Option<f32> {
-        RESOLUTIONS[self.resolution as usize % RESOLUTIONS.len()].1
     }
 
     /// The most shadows of people at once.
@@ -323,7 +310,6 @@ impl Settings {
             Row::Ds4 => on(self.ds4),
             Row::Bind(k) => BINDABLE[self.binds[k as usize % 6] as usize % BINDABLE.len()].0.to_string(),
             Row::Quality => CHOICES[self.quality as usize].0.to_string(),
-            Row::Resolution => RESOLUTIONS[self.resolution as usize % RESOLUTIONS.len()].0.to_string(),
             Row::SmoothEdges => EDGES[self.edges as usize % EDGES.len()].to_string(),
             Row::Objects => OBJECTS[self.objects as usize % OBJECTS.len()].0.to_string(),
             Row::Shadows => SHADOWS[self.shadows as usize % SHADOWS.len()].0.to_string(),
@@ -363,7 +349,6 @@ impl Settings {
                 *b = (*b as i32 + by).rem_euclid(BINDABLE.len() as i32) as u8;
             }
             Row::Quality => self.quality = CHOICES[(self.quality as i32 + by).rem_euclid(CHOICES.len() as i32) as usize].1,
-            Row::Resolution => self.resolution = round(self.resolution, RESOLUTIONS.len()),
             Row::SmoothEdges => self.edges = round(self.edges, EDGES.len()),
             Row::Objects => self.objects = round(self.objects, OBJECTS.len()),
             Row::Shadows => self.shadows = round(self.shadows, SHADOWS.len()),
@@ -399,7 +384,6 @@ impl Settings {
             ("quality", self.quality as u8),
             // (`smooth_edges` was twice the samples, `soft_edges` the whole picture softened and
             // on by default: neither says what is wished for now.)
-            ("resolution", self.resolution),
             ("edges", self.edges),
             ("objects", self.objects),
             ("shadows", self.shadows),
@@ -443,7 +427,6 @@ impl Settings {
                 ("pip_text", Some(n)) => s.pip_text = n % PIP_TEXTS.len() as u8,
                 ("ds4", Some(n)) => s.ds4 = n != 0,
                 ("quality", Some(n)) => s.quality = CHOICES.get(usize::from(n)).map_or(Choice::Auto, |c| c.1),
-                ("resolution", Some(n)) if usize::from(n) < RESOLUTIONS.len() => s.resolution = n,
                 // (2 was the whole picture.)
                 ("edges", Some(n)) if n <= 2 => s.edges = n.min(1),
                 ("objects", Some(n)) if usize::from(n) < OBJECTS.len() => s.objects = n,
@@ -592,12 +575,12 @@ mod tests {
     fn the_performance_page_goes_round_and_is_kept() {
         let mut s = Settings::read("quality 2\n");
         assert_eq!((s.object_scale(), s.most_shadows(), s.glow, s.auto_detail), (1.0, usize::MAX, true, true), "as before");
-        for (row, by, says) in [(Row::Resolution, 1, "Full"), (Row::Resolution, 1, "90%"), (Row::Objects, -1, "Near"), (Row::Shadows, 1, "Off"), (Row::Glow, 1, "Off"), (Row::AutoDetail, 1, "Off")] {
+        for (row, by, says) in [(Row::Objects, -1, "Near"), (Row::Shadows, 1, "Off"), (Row::Glow, 1, "Off"), (Row::AutoDetail, 1, "Off")] {
             assert_eq!(row.group(), Group::Performance);
             s.step(row, by);
             assert_eq!(s.value(row, false), says);
         }
-        assert_eq!((s.object_scale(), s.most_shadows(), s.world_size()), (0.65, 0, Some(0.9)));
+        assert_eq!((s.object_scale(), s.most_shadows()), (0.65, 0));
         assert_eq!(Settings::read(&s.write()), s);
         assert_eq!(Settings::read("shadows 9\nobjects 7\nedges 3\n"), Settings::default());
         // The pages come in their order, each row on its own page.

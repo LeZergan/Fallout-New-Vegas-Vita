@@ -59,13 +59,15 @@ fn as_packed(whole: &[u8], t: &GpuTexture, n: u8, cut: bool) -> Option<Vec<u8>> 
         let same = w.chain.ends_with(t.chain);
         Some((large, same))
     };
-    if let Some((large, true)) = cut.then(|| nvv_cooked::thin::keep(whole)).flatten().and_then(|w| larger(&w)) {
-        return Some(large);
+    for made in [nvv_cooked::thin::keep, nvv_cooked::thin::raised] {
+        if let Some((large, true)) = cut.then(|| made(whole)).flatten().and_then(|w| larger(&w)) {
+            return Some(large);
+        }
     }
     let (large, same) = larger(whole)?;
     let raised = || {
         let small = nvv_cooked::wanted::shrink(whole, side)?;
-        let small = stored(&nvv_cooked::thin::keep(&small)?)?;
+        let small = stored(&nvv_cooked::thin::raised(&small)?)?;
         Some(GpuTexture::parse(&small)?.chain == t.chain)
     };
     (same || cut && raised().unwrap_or(false)).then_some(large)
@@ -198,9 +200,10 @@ mod tests {
         let small = nvv_cooked::wanted::shrink(&dds, 64).unwrap();
         let packed = |from: &[u8]| nvv_cooked::unpack(&gputex::prepare(from)).unwrap().into_owned();
         let first = nvv_cooked::wanted::shrink(&nvv_cooked::thin::keep(&dds).expect("it fades"), 64).unwrap();
-        let after = nvv_cooked::thin::keep(&small).expect("it fades here too");
+        let older = nvv_cooked::wanted::shrink(&nvv_cooked::thin::raised(&dds).expect("it fades"), 64).unwrap();
+        let after = nvv_cooked::thin::raised(&small).expect("it fades here too");
         let is = |pack: &[u8], cut| as_packed(&dds, &GpuTexture::parse(&packed(pack)).unwrap(), 1, cut).is_some();
-        assert!(is(&first, true) && is(&after, true) && is(&small, true));
+        assert!(is(&first, true) && is(&older, true) && is(&after, true) && is(&small, true));
         assert_ne!(packed(&after), packed(&small));
         assert!(!is(&after, false), "not what the pack has");
     }

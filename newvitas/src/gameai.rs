@@ -525,6 +525,17 @@ mod marker_tests {
 /// Where the people's AI spends its time, in microseconds (`world.rs` `AI_NPC_PARTS` names the parts).
 pub static AI_NPC_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
+/// Where a step's time went, for a slow one's line (the lab's log).
+#[cfg(feature = "devscript")]
+static STEP_PARTS: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// `name` took from `from` (µs) until now.
+#[allow(unused_variables)]
+fn step_part(name: &'static str, from: u64) {
+    #[cfg(feature = "devscript")]
+    STEP_PARTS.lock().unwrap_or_else(|p| p.into_inner()).push((name, crate::now_us().saturating_sub(from)));
+}
+
 impl GameAi {
     /// Reads the pieces' index and the door facts (100 KiB); None without them.
     pub fn load(cooked: &Path) -> Option<GameAi> {
@@ -1100,6 +1111,9 @@ impl GameAi {
     /// One update of the AI (its packages carried out, the walks taken a step).
     pub fn step(&mut self, g: &mut fnv_game::Game<'static>, dt: f32) -> Vec<String> {
         g.greet_budget_us = 4_000;
+        #[cfg(feature = "devscript")]
+        STEP_PARTS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        let from = crate::now_us();
         self.let_go_of_moved(g);
         // The frame before the first area is in has time for this.
         self.furniture_facts(g);
@@ -1110,7 +1124,9 @@ impl GameAi {
         }
         // Where the step's time goes (`World::npc_ai`, the frame's parts 3 on).
         let t = crate::now_us();
+        step_part("before", from);
         self.plan_travel(g);
+        step_part("travel", t);
         if self.wanted_route != self.route && self.pending.is_none() && self.ready.is_none() {
             self.want(area, false);
         }
@@ -1118,13 +1134,19 @@ impl GameAi {
         // whose way it is sit this step out.
         let mut out = Vec::new();
         if self.wanted_route == self.route {
+            let t = crate::now_us();
             self.place_arrivals(g);
+            step_part("arrivals", t);
+            let t = crate::now_us();
             self.after_hour_jump(g);
+            step_part("hour", t);
             // One a frame takes up its package on this graph, the others stand meanwhile. All
             // those of an area that stayed did in one step, at each cell the player walked into
             // and each door: 40 to 90 ms (the user's play, 2026-12-24).
             if let Some((id, Some(was))) = self.turns.pop_front() {
+                let t = crate::now_us();
                 self.plan_again(g, id, was);
+                step_part("package again", t);
             }
         }
         out.extend(self.turns.iter().filter_map(|(id, _)| self.ai.agents.remove_entry(id)));
@@ -1133,8 +1155,15 @@ impl GameAi {
         } else {
             self.waiting.clear();
         }
-        let lines = self.step_ready(g, dt, t);
+        #[allow(unused_mut)]
+        let mut lines = self.step_ready(g, dt, t);
         self.ai.agents.extend(out);
+        #[cfg(feature = "devscript")]
+        if crate::now_us().saturating_sub(from) > 11_000 {
+            let parts = STEP_PARTS.lock().unwrap_or_else(|p| p.into_inner());
+            let each: Vec<String> = parts.iter().filter(|p| p.1 >= 500).map(|p| format!("{} {:.1}", p.0, p.1 as f32 / 1000.0)).collect();
+            lines.push(format!("People's step took {:.1} ms: {}", crate::now_us().saturating_sub(from) as f32 / 1000.0, each.join(", ")));
+        }
         lines
     }
 
@@ -1143,6 +1172,7 @@ impl GameAi {
         let mut mark = |k: usize| {
             let now = crate::now_us();
             AI_NPC_US[k].fetch_add(now.saturating_sub(t), std::sync::atomic::Ordering::Relaxed);
+            step_part(["places, held", "walks", "talk", "seats, rest"][k - 3], t);
             t = now;
         };
         self.level_check -= dt;
@@ -1172,6 +1202,12 @@ impl GameAi {
                     format!("{} {:.0} ms ({:.0} at once), {} searches ({} failed){} {doing}", g.data.name(id), c.us as f32 / 1000.0, c.most_us as f32 / 1000.0, c.searches, c.failed,
                         if own.contains_key(&id.0) { ", moved by the fight," } else { "" })
                 }).collect();
+                let mut scripts: Vec<_> = g.ref_script_times.replace(Default::default()).into_iter().flatten().collect();
+                scripts.sort_by_key(|s| std::cmp::Reverse(s.1.0));
+                if scripts.iter().map(|s| s.1.0).sum::<u32>() > 60_000 {
+                    let dear: Vec<String> = scripts.iter().take(8).map(|(id, (us, runs))| format!("{} {:.0} ms in {runs}", g.data.name(*id), *us as f32 / 1000.0)).collect();
+                    lines.push(format!("Object scripts of 2 s: {} of them, {}", scripts.len(), dear.join("; ")));
+                }
                 if !costs.is_empty() {
                     lines.push(format!("Walk costs of 2 s: {}", costs.join("; ")));
                 }
@@ -1219,6 +1255,30 @@ impl GameAi {
         lines.append(&mut self.notes);
         mark(6);
         lines
+    }
+
+    /// How `r`'s walk stands, and what holds it (tests).
+    #[cfg(feature = "devscript")]
+    pub fn describe(&self, g: &fnv_game::Game<'static>, r: u32) -> String {
+        let id = FormId(r);
+        let Some(a) = self.ai.agents.get(&id) else { return "not the AI's".to_string() };
+        let holds: Vec<&str> = [
+            ("talk", g.in_actor_conversation(id) && !g.conversation_moves(id)),
+            ("chat", self.ai.holds_for_chat(id)),
+            ("greeting", g.greets_player(id)),
+            ("stimpak", g.using_stimpak(id)),
+            ("clip", self.held.contains_key(&r)),
+            ("way", self.waiting.contains(&id)),
+            ("turn", self.turns.iter().any(|t| t.0 == id)),
+        ].into_iter().filter(|h| h.1).map(|h| h.0).collect();
+        let w = &a.walker;
+        let way = w.follower.as_ref().map(|f| {
+            let leg = f.path.legs.get(f.leg);
+            format!("leg {} of {}, point {} of {}: {:?}, door stop {} {} of {:?}", f.leg, f.path.legs.len(), f.next, leg.map_or(0, |l| l.points.len()),
+                leg.and_then(|l| l.points.get(f.next)).map(|p| p.map(|x| x.round())), f.stop, f.holding, leg.map(|l| &l.door_stops))
+        });
+        let said: Vec<String> = g.speech.iter().filter(|s| s.speaker == id).map(|s| format!("{:08X} {:.1} s left", s.info.0, s.remaining)).collect();
+        format!("{:?}, held by {holds:?}, at {:?} speed {:.0} moving {} turning {} air {}, says {said:?}, way {way:?}", a.activity, w.feet.map(|x| x.round()), w.moving_speed(), w.moving, w.turning, w.air.is_some())
     }
 
     /// Where the AI has an actor: its feet and heading (the records' z rotation).

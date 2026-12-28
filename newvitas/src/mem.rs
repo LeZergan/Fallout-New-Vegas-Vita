@@ -77,6 +77,38 @@ pub fn vram_low(free: usize) -> bool {
     free > 0 && free < 10 * MIB as usize
 }
 
+/// What the GPU had free of all its memory at the last [`report`]; 0 before the first.
+pub fn gpu_free_seen() -> usize {
+    vram_free_seen() + gl_ram_free_seen() + spare_free_seen()
+}
+
+/// What the GPU has free by now: what the last [`report`] counted (the count is too slow for every
+/// frame), less what the land and the textures have grown by since.
+#[derive(Default)]
+pub struct GpuRoom {
+    counted: usize,
+    held: usize,
+}
+
+impl GpuRoom {
+    /// A place's land with its textures, and a person or two beside it.
+    const LITTLE: usize = 10 * MIB as usize;
+
+    /// Whether less than that is left; `counted` is [`gpu_free_seen`], `held` what the land and the
+    /// textures have now.
+    pub fn little(&mut self, counted: usize, held: usize) -> bool {
+        if counted != self.counted {
+            *self = GpuRoom { counted, held };
+        }
+        counted > 0 && (counted + self.held).saturating_sub(held) < Self::LITTLE
+    }
+
+    /// Something found no room: little is left until it is counted again.
+    pub fn none_left(&mut self) {
+        self.held = 0;
+    }
+}
+
 fn mib(bytes: u64) -> f32 {
     bytes as f32 / MIB as f32
 }

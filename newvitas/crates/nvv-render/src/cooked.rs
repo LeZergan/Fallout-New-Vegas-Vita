@@ -92,13 +92,26 @@ pub struct Cell {
     /// Vertex + index bytes uploaded for this cell.
     pub gpu_bytes: usize,
     heights: Option<std::sync::Arc<Vec<f32>>>,
-    /// Since when it is in, while it still fades in over its distant look; the share shown.
+    /// Since when it comes in over its distant look, or goes; the share shown.
     born: Option<Instant>,
     share: f32,
+    /// Whether it is to be drawn in full, not as it looks from afar ([`in_full`]).
+    shown: bool,
 }
 
 /// A cell come in fades in over this, seconds.
-const CELL_FADE: f32 = 0.7;
+const CELL_FADE: f32 = 0.8;
+
+/// The share of that time a patch of the cell (1,024 units, [`Batch::cell`]) takes, each at its own.
+const PATCH_FADE: f32 = 0.25;
+
+/// How much of patch `cell` shows of a cell that is `share` in. Patch by patch, for what dissolves is drawn
+/// pixel by pixel whatever lies before it: with a whole cell dissolving at once, one after another as one ran
+/// through Jacobstown, the Vita's graphics chip fell under 25 fps where it does 45 standing still (cost11, 2026-12-28).
+fn patch_share(share: f32, cell: u8) -> f32 {
+    let turn = (cell as u32 * 7 % 16) as f32 / 16.0;
+    ((share * (1.0 + PATCH_FADE) - turn) / PATCH_FADE).clamp(0.0, 1.0)
+}
 
 #[derive(Default, Clone, Debug)]
 pub struct CookedStats {
@@ -199,6 +212,7 @@ fn new_cell(cooked: &CookedCell) -> Cell {
         gpu_bytes: 0,
         heights: cooked.heights.clone().map(std::sync::Arc::new),
         born: None,
+        shown: true,
         share: 1.0,
     }
 }
@@ -857,6 +871,31 @@ fn kept(g: (i32, i32), centre: (i32, i32), ahead: (i32, i32), step: i32, radius:
     d <= radius || (d <= unload && ring(g, ahead, step) <= unload)
 }
 
+/// The loaded squares that are neither around the camera nor where it is going.
+fn left_behind<'a>(loaded: impl Iterator<Item = &'a (i32, i32)>, wanted: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    loaded.copied().filter(|g| !wanted.contains(g)).collect()
+}
+
+/// As much of the land's geometry as is drawn in full at once, bytes: what lies around the camera always is, the
+/// squares loaded ahead or left behind only within this, and else as they look from afar. In Jacobstown's forest
+/// nine squares are 39 MiB and the Vita's graphics chip draws them in 21 ms; the sixteen there after a run,
+/// 54 MiB, took it past 33 (cost11, 2026-12-28). In the wasteland sixteen are under it.
+const FULL_BYTES: usize = 40 << 20;
+
+/// The squares of `cells` (with their bytes) to draw in full, `order` being the ones wanted, the nearest first.
+fn in_full(mut cells: Vec<((i32, i32), usize)>, centre: (i32, i32), order: &[(i32, i32)], step: i32, radius: i32, bytes: usize) -> Vec<(i32, i32)> {
+    let beside = |g: (i32, i32)| ring(g, centre, step).saturating_sub(radius).max(0);
+    let rank = |g: (i32, i32)| order.iter().position(|o| *o == g).unwrap_or(order.len());
+    cells.sort_by_key(|c| (beside(c.0) > 0, rank(c.0), beside(c.0), c.0));
+    let mut sum = 0;
+    cells.retain(|c| {
+        let fits = beside(c.0) == 0 || sum + c.1 <= bytes;
+        sum += if fits { c.1 } else { 0 };
+        fits
+    });
+    cells.into_iter().map(|c| c.0).collect()
+}
+
 /// The squares to have: those around the camera first, then those around where it is going;
 /// each nearest first to `p`, the place it is going.
 fn wanted_squares(centre: (i32, i32), ahead: (i32, i32), p: Vec3, step: i32, radius: i32) -> Vec<(i32, i32)> {
@@ -970,6 +1009,9 @@ pub struct CookedWorld {
     /// Behind a loading picture: nothing beyond the place is read ahead, its people wait for
     /// the card.
     pub loading: bool,
+    /// The GPU has little room left: a cell that comes in takes the place of those left behind
+    /// ([`left_behind`]), which else stay for a player who turns round.
+    pub tight: bool,
     settled_grids: Option<((i32, i32), (i32, i32))>,
     /// What freed cells still hold on the GPU, given back within the frame's budget.
     dying: Vec<Cell>,
@@ -1028,6 +1070,7 @@ impl CookedWorld {
             motion: Motion::default(),
             reads_ahead: Ahead::default(),
             loading: false,
+            tight: false,
             settled_grids: None,
             dying: Vec::new(),
             stats: StreamStats::default(),
@@ -1152,10 +1195,7 @@ impl CookedWorld {
             i.update(&self.dir, r, camera, self.cfg.upload_budget_ms, self.stats.queued == 0, spawn);
         }
         for c in self.cells.values_mut() {
-            if let Some(born) = c.born {
-                c.share = (born.elapsed().as_secs_f32() / CELL_FADE).min(1.0);
-                c.born = c.born.filter(|_| c.share < 1.0);
-            }
+            c.fade(Instant::now());
         }
         let centre = self.key_of(camera);
         let st = self.kind.step();
@@ -1222,6 +1262,14 @@ impl CookedWorld {
                 self.read_ahead(centre, going, spawn);
             } else {
                 self.reads_ahead.hurry.store(true, Ordering::Relaxed);
+            }
+        }
+        if self.tight && (in_flight > 0 || !requests.is_empty()) {
+            for g in left_behind(self.cells.keys(), &order) {
+                if let Some(cell) = self.cells.remove(&g) {
+                    self.dying.push(cell);
+                    self.stats.unloaded += 1;
+                }
             }
         }
         self.again.retain(|g| order.contains(g));
@@ -1382,9 +1430,15 @@ impl CookedWorld {
                 self.stats.loaded += 1;
                 // Behind a loading picture nobody sees it come.
                 if self.kind == Kind::Cells && budget < 10.0 {
-                    (done.cell.born, done.cell.share) = (Some(Instant::now()), 0.0);
+                    (done.cell.shown, done.cell.share) = (false, 0.0);
                 }
                 self.cells.insert(done.cell.grid, done.cell);
+            }
+        }
+        if self.kind == Kind::Cells {
+            let shown = in_full(self.cells.values().map(|c| (c.grid, c.gpu_bytes)).collect(), centre, &order, st, radius, FULL_BYTES);
+            for c in self.cells.values_mut() {
+                c.show(shown.contains(&c.grid), budget < 10.0, Instant::now());
             }
         }
         self.feed(spawn);
@@ -1556,7 +1610,7 @@ pub fn draw_world(
     // Not by `Renderer::lod_pixels`: the ground under the loaded cells must be at a whole level.
     let far_view = View::new(viewproj, &planes, camera, [light.fog_far; 3], nvv_cooked::DISTANT_LOD_ERRORS, LOD_PIXELS);
     // Nearest first: an alpha-tested surface hides nothing behind it, but is hidden itself.
-    let mut cells: Vec<&Cell> = near.cells.values().collect();
+    let mut cells: Vec<&Cell> = near.cells.values().filter(|c| c.drawn()).collect();
     let away = |c: &Cell| (Vec3::from(c.matrix.w_axis.truncate()) - camera).truncate().length_squared();
     cells.sort_by(|a, b| away(a).total_cmp(&away(b)));
     let squares: Vec<&Cell> = lod.map_or(Vec::new(), |l| l.cells.values().collect());
@@ -1646,7 +1700,7 @@ pub fn draw_world(
         let mut buf = buf.borrow_mut();
         let total = starts.last().copied().unwrap_or(0);
         if buf.len() < total {
-            buf.resize(total, Run { batch: 0, level: 0, first: 0, end: 0, reach: 0, lamp: crate::lamps::NONE, fade: 0.0 });
+            buf.resize(total, Run { batch: 0, level: 0, first: 0, end: 0, reach: 0, lamp: crate::lamps::NONE, fade: 0.0, share: 1.0 });
         }
         let plan = |k: usize, out: &mut [Run]| match tasks[k] {
             Task::All(v, cell, pass) => v.plan(cell, pass, |_| true, out),
@@ -1718,10 +1772,10 @@ pub fn draw_world(
         if !squares.is_empty() {
             // Rectangle around the loaded cells.
             let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-            for g in near.cells.keys() {
+            for g in cells.iter().map(|c| c.grid) {
                 rect = [rect[0].min(g.0 as f32 * 4096.0), rect[1].min(g.1 as f32 * 4096.0), rect[2].max((g.0 + 1) as f32 * 4096.0), rect[3].max((g.1 + 1) as f32 * 4096.0)];
             }
-            if near.cells.is_empty() {
+            if cells.is_empty() {
                 rect = [0.0; 4];
             }
             r.set_sink(rect, 2000.0);
@@ -1907,6 +1961,8 @@ struct Run {
     lamp: u8,
     /// How far it is drawn, when it is near the end of that and fades; else 0.
     fade: f32,
+    /// The share of it that shows, of a cell that comes in ([`Cell::share_of`]).
+    share: f32,
 }
 
 impl<'a> View<'a> {
@@ -1936,6 +1992,9 @@ impl<'a> View<'a> {
     /// How far `b` is drawn when part of it is in the last [`FADE_BAND`](crate::packed) of
     /// that, else 0.
     fn fade_of(&self, b: &Batch) -> f32 {
+        if crate::without::left_out(16) {
+            return 0.0;
+        }
         let reach = match b.tier {
             Tier::Small => self.reach[2],
             Tier::Medium => self.reach[1],
@@ -2002,14 +2061,31 @@ impl<'a> View<'a> {
             return 0;
         }
         let mut n = 0;
-        let seen = |b: &Batch| if wanted(b) { self.sees(b) } else { Seen::Never };
+        let near = |b: &Batch| !(b.look.layer && crate::without::left_out(15) && b.center.distance(self.camera) - b.radius > 4000.0);
+        let ground = pass == Pass::Terrain;
+        let seen = |b: &Batch| if wanted(b) && near(b) && cell.share_of(b, ground) > 0.0 { self.sees(b) } else { Seen::Never };
         let mask = self.lamps_in(cell, pass);
-        runs(&cell.batches, cell.passes[pass as usize].clone(), seen, |b| (self.lamp_of(mask, b), self.fade_of(b)), &mut |run| {
+        runs(&cell.batches, cell.passes[pass as usize].clone(), seen, |b| (self.lamp_of(mask, b), self.fade_of(b), cell.share_of(b, ground)), &mut |run| {
             if let Some(run) = run {
                 out[n] = run;
                 n += 1;
             }
         });
+        if pass == Pass::Cutout {
+            // The near ones first: what is behind a leaf need not be worked out (nothing hides a cut-out's
+            // pixels from the graphics chip but the depth already there). A forest is many leaves deep.
+            // In steps, not each by its distance: beside each other they lie by their picture, and a change of it
+            // for each cost the main thread half a millisecond (the Strip, the Vita, 2026-12-28).
+            let step = |r: &Run| {
+                let b = &cell.batches[r.batch];
+                let away = b.center.distance(self.camera) - b.radius;
+                if crate::without::left_out(14) {
+                    return (away.max(0.0) / 200.0) as u32;
+                }
+                (away > 700.0) as u32 + (away > 2500.0) as u32
+            };
+            out[..n].sort_by_key(step);
+        }
         n
     }
 
@@ -2027,19 +2103,56 @@ impl<'a> View<'a> {
                 }
             }
         };
-        let seen = |b: &Batch| if wanted(b) { self.sees(b) } else { Seen::Never };
+        let ground = pass == Pass::Terrain;
+        let seen = |b: &Batch| if wanted(b) && cell.share_of(b, ground) > 0.0 { self.sees(b) } else { Seen::Never };
         let mask = self.lamps_in(cell, pass);
-        runs(&cell.batches, cell.passes[pass as usize].clone(), seen, |b| (self.lamp_of(mask, b), self.fade_of(b)), &mut flush);
+        runs(&cell.batches, cell.passes[pass as usize].clone(), seen, |b| (self.lamp_of(mask, b), self.fade_of(b), cell.share_of(b, ground)), &mut flush);
         (r.packed.lamp, r.packed.fade) = (crate::lamps::NONE, None);
     }
 }
 
 impl Cell {
-    /// How `run` fades: at the end of its reach, and while the cell comes in (but for its
-    /// ground, which stands where the distant one sinks at once).
+    /// To be drawn in full from now on, or no more: over [`CELL_FADE`], or at once where nobody sees it.
+    fn show(&mut self, shown: bool, seen: bool, now: Instant) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        if !seen {
+            (self.share, self.born) = (shown as u8 as f32, None);
+            return;
+        }
+        // One turned back half way goes on from there.
+        let done = if shown { self.share } else { 1.0 - self.share };
+        self.born = now.checked_sub(std::time::Duration::from_secs_f32(done * CELL_FADE)).or(Some(now));
+    }
+
+    fn fade(&mut self, now: Instant) {
+        if let Some(born) = self.born {
+            let done = if crate::without::left_out(16) { 1.0 } else { (now.saturating_duration_since(born).as_secs_f32() / CELL_FADE).min(1.0) };
+            self.share = if self.shown { done } else { 1.0 - done };
+            self.born = self.born.filter(|_| done < 1.0);
+        }
+    }
+
+    /// Whether any of it is drawn.
+    fn drawn(&self) -> bool {
+        self.shown || self.share > 0.0
+    }
+
+    /// How much of `b` shows while the cell comes in: of its ground all, which stands where the distant one
+    /// sinks at once; the layers over that together, or their patches' edges would show; the rest patch by patch.
+    fn share_of(&self, b: &Batch, ground: bool) -> f32 {
+        match () {
+            _ if ground || self.share >= 1.0 => 1.0,
+            _ if b.look.layer => self.share,
+            _ => patch_share(self.share, b.cell),
+        }
+    }
+
+    /// How `run` fades: at the end of its reach, and while the cell comes in.
     fn fades(&self, run: &Run) -> Option<(f32, f32)> {
-        let share = if self.passes[Pass::Terrain as usize].contains(&run.batch) { 1.0 } else { self.share };
-        (run.fade > 0.0 || share < 1.0).then_some((if run.fade > 0.0 { run.fade } else { 1e6 }, share))
+        (run.fade > 0.0 || run.share < 1.0).then_some((if run.fade > 0.0 { run.fade } else { 1e6 }, run.share))
     }
 
     /// Draws the runs [`View::plan`] chose, as [`View::draw`] draws them.
@@ -2065,7 +2178,7 @@ fn by_cell(mut lookup: impl FnMut(u8) -> bool) -> impl FnMut(&Batch) -> bool {
 }
 
 /// Goes through `range` of a cell's batches and gives each run of indices to draw to `flush`.
-fn runs(batches: &[Batch], range: std::ops::Range<usize>, mut seen: impl FnMut(&Batch) -> Seen, look: impl Fn(&Batch) -> (u8, f32), flush: &mut dyn FnMut(Option<Run>)) {
+fn runs(batches: &[Batch], range: std::ops::Range<usize>, mut seen: impl FnMut(&Batch) -> Seen, look: impl Fn(&Batch) -> (u8, f32, f32), flush: &mut dyn FnMut(Option<Run>)) {
     let mut run: Option<Run> = None;
     for i in range {
         let b = &batches[i];
@@ -2077,10 +2190,10 @@ fn runs(batches: &[Batch], range: std::ops::Range<usize>, mut seen: impl FnMut(&
             Seen::At(level) => {
                 let span = b.lods[level];
                 let end = span.first + span.count;
-                let (lamp, fade) = look(b);
-                match run.as_mut().filter(|r| joins(r) && span.first == r.reach && r.lamp == lamp && r.fade == fade) {
+                let (lamp, fade, share) = look(b);
+                match run.as_mut().filter(|r| joins(r) && span.first == r.reach && r.lamp == lamp && r.fade == fade && r.share == share) {
                     Some(r) => (r.level, r.end, r.reach) = (level, end, end),
-                    None => flush(run.replace(Run { batch: i, level, first: span.first, end, reach: end, lamp, fade })),
+                    None => flush(run.replace(Run { batch: i, level, first: span.first, end, reach: end, lamp, fade, share })),
                 }
             }
             Seen::Beside => {
@@ -2184,7 +2297,7 @@ mod streaming_tests {
 
     fn drawn(batches: &[Batch], seen: &[Seen]) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
-        runs(batches, 0..batches.len(), |b| seen[b.cell as usize], |_| (crate::lamps::NONE, 0.0), &mut |r| out.extend(r.map(|r| (r.first, r.end))));
+        runs(batches, 0..batches.len(), |b| seen[b.cell as usize], |_| (crate::lamps::NONE, 0.0, 1.0), &mut |r| out.extend(r.map(|r| (r.first, r.end))));
         out
     }
 
@@ -2202,7 +2315,7 @@ mod streaming_tests {
         }
         let planes = frustum_planes(&Mat4::IDENTITY);
         let view = View::new(&Mat4::IDENTITY, &planes, Vec3::ZERO, [100.0; 3], [1.0; 4], 1.0);
-        let empty = Run { batch: 0, level: 0, first: 0, end: 0, reach: 0, lamp: crate::lamps::NONE, fade: 0.0 };
+        let empty = Run { batch: 0, level: 0, first: 0, end: 0, reach: 0, lamp: crate::lamps::NONE, fade: 0.0, share: 1.0 };
         let key = |r: &Run| (r.batch, r.level, r.first, r.end, r.reach);
         for phase in [0u8, 1, 23, 255, 0] {
             let wanted = |id: u8| id.wrapping_add(phase) % 3 != 0;
@@ -2262,12 +2375,68 @@ mod streaming_tests {
         // A cell coming in: its objects fade, its ground does not.
         let mut cell = new_cell(&CookedCell::default());
         (cell.passes[Pass::Objects as usize], cell.passes[Pass::Terrain as usize]) = (0..1, 1..2);
-        let run = |batch, fade| Run { batch, level: 0, first: 0, end: 0, reach: 0, lamp: crate::lamps::NONE, fade };
-        assert_eq!(cell.fades(&run(0, 0.0)), None);
-        assert_eq!(cell.fades(&run(0, 3500.0)), Some((3500.0, 1.0)));
-        cell.share = 0.5;
-        assert_eq!(cell.fades(&run(0, 0.0)), Some((1e6, 0.5)));
-        assert_eq!(cell.fades(&run(1, 0.0)), None);
+        let run = |cell: &Cell, ground, fade| Run { batch: 0, level: 0, first: 0, end: 0, reach: 0, lamp: crate::lamps::NONE, fade, share: cell.share_of(&b, ground) };
+        assert_eq!(cell.fades(&run(&cell, false, 0.0)), None);
+        assert_eq!(cell.fades(&run(&cell, false, 3500.0)), Some((3500.0, 1.0)));
+        cell.share = 0.1;
+        assert_eq!(cell.fades(&run(&cell, false, 0.0)), Some((1e6, 0.5)));
+        assert_eq!(cell.fades(&run(&cell, true, 0.0)), None);
+    }
+
+    #[test]
+    fn with_little_room_only_what_lies_behind_goes() {
+        let loaded: Vec<(i32, i32)> = (-2..=1).flat_map(|x| (-1..=1).map(move |y| (x, y))).collect();
+        // Going east from (0, 0): the column two behind goes, what is about the camera stays.
+        let wanted = wanted_squares((0, 0), (1, 0), Vec3::new(6000.0, 2000.0, 0.0), 1, 1);
+        assert_eq!(left_behind(loaded.iter(), &wanted), [(-2, -1), (-2, 0), (-2, 1)]);
+        let stands = wanted_squares((0, 0), (0, 0), Vec3::new(2000.0, 2000.0, 0.0), 1, 1);
+        assert_eq!(left_behind(stands.iter(), &stands), []);
+    }
+
+    #[test]
+    fn squares_ahead_are_drawn_in_full_while_there_is_room() {
+        let cells = |bytes: usize| -> Vec<((i32, i32), usize)> { (-2..=2).flat_map(|x| (-1..=1).map(move |y| ((x, y), bytes))).collect() };
+        let order = wanted_squares((0, 0), (1, 0), Vec3::new(6000.0, 2000.0, 0.0), 1, 1);
+        // Open land: all that is there.
+        assert_eq!(in_full(cells(2), (0, 0), &order, 1, 1, 40).len(), 15);
+        // A forest: what lies about the camera, whatever it holds.
+        let mut close = in_full(cells(5), (0, 0), &order, 1, 1, 40);
+        close.sort();
+        assert_eq!(close, (-1..=1).flat_map(|x| (-1..=1).map(move |y| (x, y))).collect::<Vec<_>>());
+        // Between the two the ones ahead before the ones behind.
+        let some = in_full(cells(3), (0, 0), &order, 1, 1, 38);
+        assert!(some.len() == 12 && some.iter().all(|g| g.0 >= -1), "{some:?}");
+    }
+
+    #[test]
+    fn a_cell_turned_back_half_way_goes_on_from_there() {
+        let mut c = Cell { grid: (0, 0), matrix: Mat4::IDENTITY, pages: Vec::new(), batches: Vec::new(), passes: Default::default(), bounds: Default::default(), tex_ids: Vec::new(), gpu_bytes: 0, heights: None, born: None, share: 0.0, shown: false };
+        let t = Instant::now() + std::time::Duration::from_secs(60);
+        let after = |s: f32| t + std::time::Duration::from_secs_f32(s);
+        assert!(!c.drawn());
+        c.show(true, true, t);
+        c.fade(after(CELL_FADE * 0.25));
+        assert!((c.share - 0.25).abs() < 0.01 && c.drawn());
+        c.show(false, true, after(CELL_FADE * 0.25));
+        c.fade(after(CELL_FADE * 0.35));
+        assert!((c.share - 0.15).abs() < 0.01 && c.drawn(), "{}", c.share);
+        c.fade(after(CELL_FADE * 2.0));
+        assert!(c.share == 0.0 && !c.drawn() && c.born.is_none());
+        // Behind a loading picture at once.
+        c.show(true, false, t);
+        assert!(c.share == 1.0 && c.born.is_none());
+    }
+
+    #[test]
+    fn a_cell_comes_in_patch_by_patch_few_of_them_at_once() {
+        for k in 0..=100 {
+            let shares: Vec<f32> = (0..16).map(|c| patch_share(k as f32 / 100.0, c)).collect();
+            assert!(shares.iter().filter(|&&s| s > 0.0 && s < 1.0).count() <= 4, "{k}");
+            assert!(k > 0 || shares.iter().all(|&s| s == 0.0));
+            assert!(k < 100 || shares.iter().all(|&s| s == 1.0));
+        }
+        // What is in stays in.
+        assert!((0..16).all(|c| (0..100).all(|k| patch_share(k as f32 / 100.0, c) <= patch_share((k + 1) as f32 / 100.0, c))));
     }
 
     #[test]

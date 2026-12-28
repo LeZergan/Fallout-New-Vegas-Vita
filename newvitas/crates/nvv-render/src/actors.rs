@@ -39,18 +39,21 @@ const VS: &str = r#"
 uniform highp mat4 u_viewproj;
 uniform highp mat4 u_model;
 uniform highp vec3 u_origin;
-uniform highp vec3 u_camera;
 uniform mediump vec3 u_sun_dir;
 //FOG
 uniform highp vec4 u_pal[192];
+#ifdef MARKED
 uniform highp vec4 u_hl;
-uniform lowp vec4 u_skin_tint;
 uniform lowp vec4 u_hlcol;
+#endif
+uniform lowp vec4 u_skin_tint;
 uniform lowp float u_opacity;
+#ifdef LAMP
 uniform highp vec4 u_point;
+uniform mediump vec3 u_point_col;
+#endif
 uniform mediump vec3 u_ambient;
 uniform mediump vec3 u_sun_col;
-uniform mediump vec3 u_point_col;
 // The fog's colour through the grade, but for its offset (`crate::fog_through`).
 uniform mediump vec3 u_fog_col;
 uniform mediump vec3 u_grade_off;
@@ -79,6 +82,7 @@ uniform mediump vec2 u_shine;
 varying mediump vec4 v_nrm;
 varying mediump vec4 v_half;
 #endif
+#ifdef MARKED
 mediump float hl_at(highp float b) {
     highp float g = floor(b * 0.0625);
     highp float m = g < 1.5 ? (g < 0.5 ? u_hl.x : u_hl.y) : (g < 2.5 ? u_hl.z : u_hl.w);
@@ -93,30 +97,42 @@ mediump float hl_at(highp float b) {
     highp float q = floor(m);
     return q - 2.0 * floor(q * 0.5);
 }
+#endif
 void main() {
     highp vec4 p = vec4(a_pos, 1.0);
     int i0 = int(a_bones.x) * 3;
     int i1 = int(a_bones.y) * 3;
     int i2 = int(a_bones.z) * 3;
     int i3 = int(a_bones.w) * 3;
-    highp vec3 sp = a_weights.x * vec3(dot(u_pal[i0], p), dot(u_pal[i0 + 1], p), dot(u_pal[i0 + 2], p))
-                  + a_weights.y * vec3(dot(u_pal[i1], p), dot(u_pal[i1 + 1], p), dot(u_pal[i1 + 2], p))
-                  + a_weights.z * vec3(dot(u_pal[i2], p), dot(u_pal[i2 + 1], p), dot(u_pal[i2 + 2], p))
-                  + a_weights.w * vec3(dot(u_pal[i3], p), dot(u_pal[i3 + 1], p), dot(u_pal[i3 + 2], p));
-    mediump vec3 sn = a_weights.x * vec3(dot(u_pal[i0].xyz, a_nrm), dot(u_pal[i0 + 1].xyz, a_nrm), dot(u_pal[i0 + 2].xyz, a_nrm))
-                    + a_weights.y * vec3(dot(u_pal[i1].xyz, a_nrm), dot(u_pal[i1 + 1].xyz, a_nrm), dot(u_pal[i1 + 2].xyz, a_nrm))
-                    + a_weights.z * vec3(dot(u_pal[i2].xyz, a_nrm), dot(u_pal[i2 + 1].xyz, a_nrm), dot(u_pal[i2 + 2].xyz, a_nrm))
-                    + a_weights.w * vec3(dot(u_pal[i3].xyz, a_nrm), dot(u_pal[i3 + 1].xyz, a_nrm), dot(u_pal[i3 + 2].xyz, a_nrm));
-    // About the origin, as the world is drawn (`crate::about_origin`).
+    // The four bones' rows are put together first, for the place and the normal alike.
+    highp vec4 r0 = a_weights.x * u_pal[i0] + a_weights.y * u_pal[i1] + a_weights.z * u_pal[i2] + a_weights.w * u_pal[i3];
+    highp vec4 r1 = a_weights.x * u_pal[i0 + 1] + a_weights.y * u_pal[i1 + 1] + a_weights.z * u_pal[i2 + 1] + a_weights.w * u_pal[i3 + 1];
+    highp vec4 r2 = a_weights.x * u_pal[i0 + 2] + a_weights.y * u_pal[i1 + 2] + a_weights.z * u_pal[i2 + 2] + a_weights.w * u_pal[i3 + 2];
+    highp vec3 sp = vec3(dot(r0, p), dot(r1, p), dot(r2, p));
+    mediump vec3 sn = vec3(dot(r0.xyz, a_nrm), dot(r1.xyz, a_nrm), dot(r2.xyz, a_nrm));
+    // About the origin, as the world is drawn (`crate::about_origin`): the camera, so `rp` is the way from it.
     highp vec4 rp = u_model * vec4(sp, 1.0);
-    highp vec4 wp = rp + vec4(u_origin, 0.0);
+    highp float away = length(rp.xyz);
     gl_Position = u_viewproj * rp;
     mediump vec3 n = normalize((u_model * vec4(sn, 0.0)).xyz);
     mediump float sun = max(dot(n, u_sun_dir), 0.0);
-    highp vec3 pd = u_point.xyz - wp.xyz;
+    mediump vec3 light = u_ambient + u_sun_col * sun;
+#ifdef LAMP
+    highp vec3 pd = (u_point.xyz - u_origin) - rp.xyz;
     highp float pl = length(pd);
-    mediump float lamp = (0.5 + 0.5 * dot(n, pd / max(pl, 1.0))) * clamp(1.0 - pl / max(u_point.w, 1.0), 0.0, 1.0) * step(1.0, u_point.w);
+    light += u_point_col * ((0.5 + 0.5 * dot(n, pd / max(pl, 1.0))) * clamp(1.0 - pl / max(u_point.w, 1.0), 0.0, 1.0) * step(1.0, u_point.w));
+#endif
     v_uv = a_uv;
+    lowp vec3 skin = mix(a_col.rgb, u_skin_tint.rgb, u_skin_tint.a);
+    mediump vec4 col = vec4(skin, a_col.a * u_opacity);
+#if defined(MARKED) || defined(FALL) || defined(SHINE)
+    mediump vec3 to_eye = rp.xyz / -max(away, 0.001);
+#endif
+#if defined(MARKED) || defined(SHINE)
+    // A Fresnel rim (the edges turned from the eye glow).
+    mediump float rim = pow(1.0 - max(dot(n, to_eye), 0.0), 2.2);
+#endif
+#ifdef MARKED
     // V.A.T.S.: the picked part (the vertices carried mostly by its bones, u_hl per palette
     // slot) filled in the HUD's colour u_hlcol; the rest of the body as it is (the original
     // neither tints nor darkens the target). All in this shader, folded into the vertex
@@ -125,16 +141,14 @@ void main() {
     mediump float h = u_hlcol.a > 0.0
         ? dot(a_weights, vec4(hl_at(a_bones.x), hl_at(a_bones.y), hl_at(a_bones.z), hl_at(a_bones.w)))
         : 0.0;
-    lowp vec3 skin = mix(a_col.rgb, u_skin_tint.rgb, u_skin_tint.a);
-    // A Fresnel rim (the edges turned from the eye glow): the picked part filled and its
+    // The picked part filled and its
     // rim brighter, the rest of the target only a faint rim so its outline reads in the
     // dark (u_hlcol.a: the pulse; 0 for every other actor).
-    mediump vec3 to_eye = normalize(u_camera - wp.xyz);
-    mediump float rim = pow(1.0 - max(dot(n, to_eye), 0.0), 2.2);
     mediump float sel = step(0.5, h) * u_hlcol.a;
     mediump float edge = step(0.001, u_hlcol.a) * (1.0 - step(0.5, h)) * 0.4 * rim;
     lowp vec3 lit = u_hlcol.rgb * (1.5 + 0.9 * rim);
-    mediump vec4 col = vec4(mix(skin, lit, clamp(sel * (0.65 + 0.35 * rim) + edge, 0.0, 1.0)), a_col.a * u_opacity);
+    col.rgb = mix(skin, lit, clamp(sel * (0.65 + 0.35 * rim) + edge, 0.0, 1.0));
+#endif
 #ifdef FALL
     // [NOLIGHT006.vso] (`nvv_cooked::falloff::opacity`).
     highp float side = clamp((abs(dot(n, to_eye)) - u_fall.x) * u_fall.y, 0.0, 1.0);
@@ -145,11 +159,11 @@ void main() {
     col *= u_look;
     v_uv = (a_uv - 0.5) * u_look_uv.zw + 0.5 + u_look_uv.xy;
 #endif
-    mediump float fog = fog_share(length(wp.xyz - u_camera));
+    mediump float fog = fog_share(away);
     // People and what they carry have no light baked in: their vertex colour is their own, the
     // tone of the skin on bodies and hands. Lit by a lamp without it, hands and necks went pale
     // beside the face, whose tone is in its picture.
-    v_lit = vec4(col.rgb * (u_ambient + u_sun_col * sun + u_point_col * lamp) * (1.0 - fog), col.a);
+    v_lit = vec4(col.rgb * light * (1.0 - fog), col.a);
     v_add = vec4(u_fog_col * fog + u_grade_off, 1.0);
 #ifdef SHINE
     // The highlight comes in with the light: cut off at the shadow's edge, it went on and off all
@@ -183,7 +197,7 @@ pub(crate) struct Uniforms {
     ambient: Option<glow::UniformLocation>,
     sun_col: Option<glow::UniformLocation>,
     fog_col: Option<glow::UniformLocation>,
-    grade: [Option<glow::UniformLocation>; 4],
+    grade: [Option<glow::UniformLocation>; 3],
     point: Option<glow::UniformLocation>,
     point_col: Option<glow::UniformLocation>,
     shine: Option<glow::UniformLocation>,
@@ -231,7 +245,10 @@ impl Default for GivenOne {
 
 /// The actor shader's variants: plain, cut out, with a view-angle falloff, with a look a
 /// sequence drives (all of these at once).
-pub(crate) const PROGRAMS: usize = 5;
+pub(crate) const PROGRAMS: usize = 3 * KINDS;
+/// What they do; each as it is, then each with a lamp's light, then each marked in V.A.T.S. as well: that alone is
+/// more work for a corner than all the rest (the Vita, 2026-12-28).
+const KINDS: usize = 5;
 
 #[derive(Clone)]
 struct SkelRt {
@@ -3723,6 +3740,7 @@ unsafe fn draw_model_skin(r: &mut Renderer, programs: &[(glow::Program, Uniforms
         // A muzzle flash is light added, a third of the screen several times over: without the
         // shine's sums, which are nothing for it, the picture is the same.
         let p = if state.is_some() { 3 } else if fall.is_some() { 2 } else if m.additive && !cut { 4 } else { cut as usize };
+        let p = p + KINDS * if look.glow.is_some() { 2 } else { usize::from(light.point[3] >= 1.0) };
         let (program, u) = &programs[p];
         let given = &mut known.programs[p];
         if current != Some(p) {
@@ -4080,7 +4098,13 @@ pub(crate) fn shared_programs(r: &mut Renderer) -> Result<[(glow::Program, Unifo
     if let Some(cached) = r.actor_programs {
         return Ok(cached);
     }
-    let programs = unsafe { [build(r, "#define SHINE\n")?, build(r, "#define SHINE\n#define CUTOUT\n")?, build(r, "#define SHINE\n#define FALL\n")?, build(r, "#define SHINE\n#define CUTOUT\n#define FALL\n#define LOOK\n")?, build(r, "")?] };
+    const DO: [&str; KINDS] = ["#define SHINE\n", "#define SHINE\n#define CUTOUT\n", "#define SHINE\n#define FALL\n", "#define SHINE\n#define CUTOUT\n#define FALL\n#define LOOK\n", ""];
+    const LIT: [&str; 3] = ["", "#define LAMP\n", "#define LAMP\n#define MARKED\n"];
+    let mut all = Vec::with_capacity(PROGRAMS);
+    for (lit, kind) in LIT.iter().flat_map(|l| DO.iter().map(move |d| (l, d))) {
+        all.push(unsafe { build(r, &format!("{lit}{kind}"))? });
+    }
+    let programs: [(glow::Program, Uniforms); PROGRAMS] = std::array::from_fn(|k| all[k]);
     r.actor_programs = Some(programs);
     Ok(programs)
 }
@@ -4116,7 +4140,7 @@ unsafe fn build(r: &Renderer, defines: &str) -> Result<(glow::Program, Uniforms)
             ambient: loc("u_ambient"),
             sun_col: loc("u_sun_col"),
             fog_col: loc("u_fog_col"),
-            grade: ["u_grade_r", "u_grade_g", "u_grade_b", "u_grade_off"].map(|n| gl.get_uniform_location(program, n)),
+            grade: crate::GRADE.map(|n| gl.get_uniform_location(program, n)),
             point: loc("u_point"),
             point_col: loc("u_point_col"),
             shine: loc("u_shine"),

@@ -9,7 +9,7 @@
 //! allocates.
 
 use core::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 
 const PATIENCE_US: u32 = 1000;
 /// Behind the sound's mix (64) alone.
@@ -20,6 +20,39 @@ struct Work(core::cell::UnsafeCell<[i64; 4]>);
 // SAFETY: only the kernel's calls touch it.
 unsafe impl Sync for Work {}
 static WORK: Work = Work(core::cell::UnsafeCell::new([0; 4]));
+
+/// The thread lifted now and its own priority (`entry`), 0: none. Who takes an entry out gives the thread its
+/// priority back: the thread itself as it lets go of the lock. Only the one that waited did that, once it ran
+/// again: a thread lifted on the main thread's core kept it for as long as it worked, 50 to 104 ms with the lock
+/// long free (the Vita, 2026-12-28).
+static UP: AtomicU64 = AtomicU64::new(0);
+
+fn entry(id: c_int, own: c_int) -> u64 {
+    (id as u32 as u64) << 32 | own as u32 as u64
+}
+
+/// The thread of entry `e` has its own priority again, unless another has seen to it.
+fn drop_back(e: u64) {
+    if e != 0 && UP.compare_exchange(e, 0, SeqCst, Relaxed).is_ok() {
+        unsafe { crate::sys::sceKernelChangeThreadPriority((e >> 32) as u32 as c_int, e as u32 as c_int) };
+    }
+}
+
+/// Lifts thread `id`, whose own priority is `own`.
+fn lift_up(id: c_int, own: c_int) {
+    let new = entry(id, own);
+    let old = UP.swap(new, SeqCst);
+    if old != 0 && old != new {
+        unsafe { crate::sys::sceKernelChangeThreadPriority((old >> 32) as u32 as c_int, old as u32 as c_int) };
+    }
+    if unsafe { crate::sys::sceKernelChangeThreadPriority(id, LIFTED) } >= 0 {
+        LIFTS.fetch_add(1, Relaxed);
+    }
+    // It let go of the lock, and of the entry, before it was lifted.
+    if UP.load(SeqCst) != new {
+        unsafe { crate::sys::sceKernelChangeThreadPriority(id, own) };
+    }
+}
 
 /// Nobody is lifted (a test's comparison, `crate::blackbox::lab`).
 pub static LIFT_OFF: AtomicBool = AtomicBool::new(false);
@@ -87,6 +120,12 @@ unsafe extern "C" fn __wrap___malloc_unlock(_: *mut c_void) {
         }
     }
     unsafe { sceKernelUnlockLwMutex(WORK.0.get().cast(), 1) };
+    if depth == 0 {
+        let up = UP.load(Relaxed);
+        if up != 0 && (up >> 32) as u32 as c_int == unsafe { crate::sys::sceKernelGetThreadId() } {
+            drop_back(up);
+        }
+    }
 }
 
 /// How often the lock was taken, and since when it is held (µs).
@@ -205,22 +244,12 @@ fn wait_and_lift() {
     // stood 110-170 ms behind it, 128 in the user's play of 2026-12-24.) A holder another has
     // lifted already has the lifted priority and is left alone, so its own is never mistaken.
     let lift = !LIFT_OFF.load(Relaxed);
-    let mut lifted: Option<(c_int, c_int)> = None;
-    let settle = |l: &mut Option<(c_int, c_int)>| {
-        if let Some((id, own)) = l.take() {
-            unsafe { crate::sys::sceKernelChangeThreadPriority(id, own) };
-        }
-    };
     #[cfg(feature = "devscript")]
     let first = holder().map(|h| (h, told(h.0), TAKEN.load(Relaxed)));
     loop {
         if lift {
-            if let Some((id, priority)) = holder().filter(|h| lifted.is_none_or(|l| l.0 != h.0)) {
-                settle(&mut lifted);
-                if priority > LIFTED && unsafe { crate::sys::sceKernelChangeThreadPriority(id, LIFTED) } >= 0 {
-                    lifted = Some((id, priority));
-                    LIFTS.fetch_add(1, Relaxed);
-                }
+            if let Some((id, own)) = holder().filter(|h| h.1 > LIFTED) {
+                lift_up(id, own);
             }
         }
         ASKED.store(true, Relaxed);
@@ -231,7 +260,8 @@ fn wait_and_lift() {
     }
     // (Another's request goes with it: it is made again within the millisecond.)
     ASKED.store(false, Relaxed);
-    settle(&mut lifted);
+    // (One that was lifted as it let go, and has not wanted memory since.)
+    drop_back(UP.load(Relaxed));
     #[cfg(feature = "devscript")]
     if let Some(((id, own), was, taken)) = first {
         let us = (crate::now_us() - began) as u32;

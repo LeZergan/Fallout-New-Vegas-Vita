@@ -41,7 +41,21 @@ pub struct Look {
     pub uv_scale: f32,
 }
 
-/// The values one of the two programs was last given.
+/// The programs, by what they do beside the plain; [`Renderer::draw_packed`] picks one.
+pub(crate) const PROGRAMS: [&str; 7] = [
+    "",
+    "#define CUTOUT\n#define LIES\n#define LIFT\n",
+    "#define FADE\n#define LIFT\n",
+    "#define FALL\n#define LIFT\n",
+    "#define LIES\n#define LIFT\n",
+    "#define CUTOUT\n#define FADE\n#define LIFT\n",
+    // The ground's layers: blended by their corners alone, over most of the picture.
+    "#define FALL\n#define LAYER\n#define LIFT\n",
+];
+/// All of them `PLAIN`, and all with lamp and sinking.
+const ALL: usize = 2 * PROGRAMS.len();
+
+/// The values one of the programs was last given.
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Given {
     model: [f32; 16],
@@ -76,7 +90,7 @@ impl Onto {
     }
 }
 
-/// The mood [`Renderer::begin_packed`] leaves the programs in.
+/// The mood a frame's camera and light leave a program in ([`crate::set_frame`]).
 const FRAMES_OWN: (bool, Onto, u16, u8) = (false, Onto::Over, 0, crate::lamps::NONE);
 
 /// What is set while packed batches are drawn one after the other.
@@ -91,7 +105,12 @@ struct Set {
 }
 
 pub(crate) struct State {
-    given: [Option<Given>; 6],
+    given: [Option<Given>; ALL],
+    /// Not given this frame's camera and light yet: most frames need half of the programs.
+    stale: [bool; ALL],
+    viewproj: Mat4,
+    /// What sinks, and how far ([`Renderer::set_sink`]).
+    sink: ([f32; 4], f32),
     set: Option<Set>,
     /// The frame's.
     light: Lighting,
@@ -107,7 +126,7 @@ pub(crate) const FADE_BAND: f32 = 500.0;
 
 impl Default for State {
     fn default() -> State {
-        State { given: Default::default(), set: None, light: Default::default(), lamp: crate::lamps::NONE, fade: None }
+        State { given: Default::default(), stale: [true; ALL], viewproj: Mat4::IDENTITY, sink: Default::default(), set: None, light: Default::default(), lamp: crate::lamps::NONE, fade: None }
     }
 }
 
@@ -115,6 +134,11 @@ impl State {
     /// The programs were given other values elsewhere.
     pub(crate) fn forget(&mut self) {
         self.set = None;
+    }
+
+    pub(crate) fn sinks(&mut self, rect: [f32; 4], amount: f32) {
+        self.sink = (rect, amount);
+        self.stale[PROGRAMS.len()..].fill(true);
     }
 }
 
@@ -172,7 +196,12 @@ impl Renderer {
         let falloff = nvv_cooked::falloff::of(look.falloff).filter(|_| blend.is_some());
         // What is blended lies on something as a cut-out does (`LIFT` in the shader): the falloff's
         // program with none.
-        let program = if blend.is_some() { 3 } else if fade.is_some() { if tested || !self.split_alpha { 5 } else { 2 } } else if look.lies > 0 && !tested { 4 } else { usize::from(tested || !self.split_alpha) };
+        let program = if blend.is_some() { if look.layer { 6 } else { 3 } } else if fade.is_some() { if tested || !self.split_alpha { 5 } else { 2 } } else if look.lies > 0 && !tested { 4 } else { usize::from(tested || !self.split_alpha) };
+        let lamp = if look.unlit { crate::lamps::NONE } else { self.packed.lamp };
+        // (What is unlit has no lamp's colour either.)
+        let lamp_on = !look.unlit && self.lamps.get(lamp as usize).map_or(self.packed.light.point[3], |l| l.radius) >= 1.0;
+        let program = if lamp_on || self.packed.sink.1 != 0.0 { program + PROGRAMS.len() } else { program };
+        let kind = program % PROGRAMS.len();
         // How far it is lifted: the ground's layers half a step, so that a road on the ground (one)
         // is over them; a cut-out or a stain one, or more on what is lifted itself.
         let lift = if look.layer { 0.5 } else { look.lies.max(u8::from(tested || blend.is_some())) as f32 };
@@ -198,27 +227,42 @@ impl Renderer {
                 }
                 None => [0.0; 4],
             },
-            mood: (look.unlit, Onto::of(look.alpha), look.emit, if look.unlit { crate::lamps::NONE } else { self.packed.lamp }),
+            mood: (look.unlit, Onto::of(look.alpha), look.emit, lamp),
         };
         let t_gl = std::time::Instant::now();
         let gl = &self.gl;
         let was = self.packed.set;
         let same = |f: &dyn Fn(&Set) -> bool| was.as_ref().is_some_and(f);
         unsafe {
-            if !same(&|s| s.program == program) {
+            let u = &self.packed_programs[program].1;
+            if std::mem::take(&mut self.packed.stale[program]) {
+                crate::set_frame(gl, self.packed_programs[program].0, u, &self.packed.viewproj, self.origin, &self.packed.light);
+                if program >= PROGRAMS.len() {
+                    let (rect, amount) = self.packed.sink;
+                    crate::give_sink(gl, u, rect, amount);
+                }
+                if let Some(given) = &mut self.packed.given[program] {
+                    given.mood = FRAMES_OWN;
+                }
+            } else if !same(&|s| s.program == program) {
                 gl.use_program(Some(self.packed_programs[program].0));
             }
-            let u = &self.packed_programs[program].1;
             let had = self.packed.given[program];
             let differs = |f: &dyn Fn(&Given) -> bool| had.as_ref().is_none_or(f);
             if differs(&|g| g.model != give.model) {
-                gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &give.model);
+                if program < PROGRAMS.len() {
+                    let m = &give.model;
+                    debug_assert!(m[0] == m[5] && m[5] == m[10] && [1, 2, 4, 6, 8, 9].iter().all(|&k| m[k] == 0.0), "turned: {m:?}");
+                    gl.uniform_4_f32(u.place.as_ref(), m[12], m[13], m[14], m[0]);
+                } else {
+                    gl.uniform_matrix_4_f32_slice(u.model.as_ref(), false, &give.model);
+                }
             }
-            let cuts = matches!(program, 1 | 5);
-            if program >= 1 && differs(&|g| g.fade != give.fade) {
+            let cuts = matches!(kind, 1 | 5);
+            if kind >= 1 && differs(&|g| g.fade != give.fade) {
                 gl.uniform_4_f32(u.fade.as_ref(), give.fade[0], give.fade[1], give.fade[2], give.fade[3]);
             }
-            if program == 3 && differs(&|g| g.lies != give.lies) {
+            if matches!(kind, 3 | 6) && differs(&|g| g.lies != give.lies) {
                 gl.uniform_4_f32(u.lies.as_ref(), give.lies[0], give.lies[1], give.lies[2], give.lies[3]);
             }
             if cuts && differs(&|g| g.alpha_ref != give.alpha_ref) {
@@ -317,16 +361,12 @@ impl Renderer {
         }
     }
 
-    /// Gives both programs the frame's camera and light.
+    /// The programs get the frame's camera and light, each where it is first drawn with.
     pub(crate) fn begin_packed(&mut self, viewproj: &Mat4, camera: glam::Vec3, light: &Lighting) {
         self.origin = camera;
         self.packed.forget();
         self.packed.light = *light;
-        for given in self.packed.given.iter_mut().flatten() {
-            given.mood = FRAMES_OWN;
-        }
-        for (program, u) in &self.packed_programs {
-            unsafe { crate::set_frame(&self.gl, *program, u, viewproj, camera, light) };
-        }
+        self.packed.viewproj = *viewproj;
+        self.packed.stale.fill(true);
     }
 }

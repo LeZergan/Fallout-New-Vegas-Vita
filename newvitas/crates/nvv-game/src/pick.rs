@@ -148,29 +148,47 @@ pub fn choose<K: Copy>(eye: Vec3, dir: Vec3, wall: Option<f32>, things: &[(K, Sh
             return Some(*k);
         }
     }
-    let mut near: Vec<(K, f32, f32, Vec3)> = Vec::new();
-    for (k, s) in things {
-        if let Some(t) = s.entry(eye, dir) {
-            if t <= PICK_REACH {
-                near.push((*k, 0.0, t, eye + dir * t));
-            }
-            continue;
-        }
-        // Closest points of the ray and the box, found by going from one to the other.
-        let mut t = (s.centre - eye).dot(dir).clamp(0.0, PICK_REACH);
-        let mut p = s.closest(eye + dir * t);
-        for _ in 0..12 {
-            t = (p - eye).dot(dir).clamp(0.0, PICK_REACH);
-            p = s.closest(eye + dir * t);
-        }
-        let aside = (p - (eye + dir * t)).length();
-        if t > 0.0 && aside <= PICK_RADIUS {
-            near.push((*k, aside, t, p));
-        }
-    }
-    near.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)));
-    near.into_iter().find(|n| clear(n.3)).map(|n| n.0)
+    beside(eye, dir, PICK_REACH, PICK_RADIUS, things.iter().copied(), clear).map(|n| n.0)
 }
+
+/// Where the ray from `eye` along `dir`, `reach` long, passes `s` closest: how far aside of it, how far along the
+/// ray, and the point of the box there.
+pub fn aside(s: &Shape, eye: Vec3, dir: Vec3, reach: f32) -> (f32, f32, Vec3) {
+    if let Some(t) = s.entry(eye, dir) {
+        // (Entered beyond the reach: no nearer than its near side.)
+        return if t <= reach { (0.0, t, eye + dir * t) } else { (t - reach, reach, eye + dir * t) };
+    }
+    // Closest points of the ray and the box, found by going from one to the other.
+    let mut t = (s.centre - eye).dot(dir).clamp(0.0, reach);
+    let mut p = s.closest(eye + dir * t);
+    for _ in 0..12 {
+        t = (p - eye).dot(dir).clamp(0.0, reach);
+        p = s.closest(eye + dir * t);
+    }
+    ((p - (eye + dir * t)).length(), t, p)
+}
+
+/// Of `things`, the one that lies least aside of the view within `radius` of it and `reach`, unless something
+/// stands between it and the eye (`clear` of its point): the thing, how far along the view, its point.
+pub fn beside<K: Copy>(eye: Vec3, dir: Vec3, reach: f32, radius: f32, things: impl IntoIterator<Item = (K, Shape)>, clear: &mut dyn FnMut(Vec3) -> bool) -> Option<(K, f32, Vec3)> {
+    let mut near: Vec<(K, f32, f32, Vec3)> = things
+        .into_iter()
+        .filter(|(_, s)| (s.centre - eye).cross(dir).length() <= radius + s.half.length())
+        .filter_map(|(k, s)| {
+            let (off, t, p) = aside(&s, eye, dir, reach);
+            (off == 0.0 || t > 0.0 && off <= radius).then_some((k, off, t, p))
+        })
+        .collect();
+    near.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)));
+    near.into_iter().find(|n| clear(n.3)).map(|n| (n.0, n.2, n.3))
+}
+
+/// Where the original's pick finds nothing at all: a little farther and wider, for what is small and picked up,
+/// picked or opened (a flower, a cap, a drawer). A stick does not point as a mouse does, and what lies on the
+/// ground is 117 units under the eye, of the 150 the pick reaches (the user, 2026-12-28: "hard to find their
+/// pickup hitbox"). [design]
+pub const HELP_REACH: f32 = 190.0;
+pub const HELP_RADIUS: f32 = 34.0;
 
 #[cfg(test)]
 mod tests {
@@ -201,6 +219,22 @@ mod tests {
         assert_eq!(choose(eye, dir, None, &[(1, stool.seat())], &mut |_| true), None);
         let down = (Vec3::new(90.0, 0.0, 50.0) - eye).normalize();
         assert_eq!(choose(eye, down, None, &[(1, stool.seat())], &mut |_| true), Some(1));
+    }
+
+    /// A flower at the feet, looked at past its side: out of the original's pick, within the wider one.
+    #[test]
+    fn what_lies_a_little_aside_is_found_when_nothing_else_is() {
+        let eye = Vec3::new(0.0, 0.0, 117.0);
+        let flower = Shape::upright(Vec3::new(110.0, 0.0, 0.0), 8.0, 20.0);
+        let dir = (Vec3::new(110.0, 36.0, 10.0) - eye).normalize();
+        assert_eq!(choose(eye, dir, None, &[(1, flower)], &mut |_| true), None);
+        assert_eq!(beside(eye, dir, HELP_REACH, HELP_RADIUS, [(1, flower)], &mut |_| true).map(|n| n.0), Some(1));
+        // Behind something it is not; and of two the one less aside.
+        assert!(beside(eye, dir, HELP_REACH, HELP_RADIUS, [(1, flower)], &mut |_| false).is_none());
+        let nearer = Shape::upright(Vec3::new(110.0, 30.0, 0.0), 4.0, 20.0);
+        assert_eq!(beside(eye, dir, HELP_REACH, HELP_RADIUS, [(1, flower), (2, nearer)], &mut |_| true).map(|n| n.0), Some(2));
+        // Behind the back nothing is.
+        assert!(beside(eye, -dir, HELP_REACH, HELP_RADIUS, [(1, flower)], &mut |_| true).is_none());
     }
 
     #[test]
