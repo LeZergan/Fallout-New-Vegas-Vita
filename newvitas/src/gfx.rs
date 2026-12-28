@@ -325,10 +325,10 @@ pub fn shown_seconds() -> String {
 extern "C" fn picture_ready(_: *mut core::ffi::c_void) {
     TAKEN.fetch_add(1, Ordering::Release);
     let now = unsafe { sys::sceDisplayGetVcount() } as u32;
-    let turn = TURN.load(Ordering::Relaxed);
-    let behind = now.wrapping_sub(turn);
-    // (A stand still, a load: begun anew.)
-    let behind = if behind > 20 { 0 } else { behind };
+    // (Of this thread alone.)
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    let (behind, next) = crate::steady::turn(now, LAST.swap(now, Ordering::Relaxed), TURN.load(Ordering::Relaxed));
+    TURN.store(next, Ordering::Relaxed);
     #[cfg(feature = "devscript")]
     {
         BEHINDS[behind.min(3) as usize].fetch_add(1, Ordering::Relaxed);
@@ -337,9 +337,6 @@ extern "C" fn picture_ready(_: *mut core::ffi::c_void) {
     if behind > 0 {
         LATE.fetch_add(1, Ordering::Relaxed);
     }
-    let next = if behind == 0 { now.wrapping_add(2) } else { turn.wrapping_add(2) };
-    // Shown at the next refresh at the soonest.
-    TURN.store(if next.wrapping_sub(now) as i32 >= 1 { next } else { now.wrapping_add(1) }, Ordering::Relaxed);
 }
 
 /// The pictures that may wait their turn as the next frame begins: as many as with vitaGL's three, and one more where the
