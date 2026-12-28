@@ -618,6 +618,11 @@ impl Script {
                 let b: Vec<u32> = crate::gfx::BEHINDS.iter().map(|b| b.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
                 let w: Vec<u32> = crate::gfx::WAITING.iter().map(|b| b.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
                 crate::info!("Script: frames sent with 0, 1, 2, 3, more pictures waiting: {w:?}");
+                #[cfg(target_os = "vita")]
+                {
+                    let was = crate::cpu::DISPLAY_WAS.load(std::sync::atomic::Ordering::Relaxed);
+                    info!("Script: the display queue's thread was started with priority {} on cores {:x}", was >> 16, was & 0xFF);
+                }
                 info!("Script: pictures ready 0, 1, 2, more refreshes behind their turn since the last: {b:?}");
                 true
             }

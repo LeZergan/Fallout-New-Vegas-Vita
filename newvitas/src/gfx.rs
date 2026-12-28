@@ -340,7 +340,9 @@ pub fn shown_seconds() -> String {
 /// `display_queue_callback` waits for that at its end, `sceDisplayWaitVblankStartMulti`).
 #[cfg(target_os = "vita")]
 extern "C" fn picture_ready(_: *mut core::ffi::c_void) {
-    TAKEN.fetch_add(1, Ordering::Release);
+    if TAKEN.fetch_add(1, Ordering::Release) == 0 {
+        crate::cpu::free_display_thread();
+    }
     let now = unsafe { sys::sceDisplayGetVcount() } as u32;
     // (Of this thread alone.)
     static LAST: AtomicU32 = AtomicU32::new(0);

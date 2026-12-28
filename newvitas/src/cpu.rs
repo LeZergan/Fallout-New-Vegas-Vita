@@ -121,6 +121,27 @@ pub fn ahead_of_loaders() {
     }
 }
 
+/// Lets the display queue's thread, which gives the screen its next picture, run on every core but the main thread's. The
+/// system starts it as urgent as can be (64) but on core 0 alone, and something held it there: some 177 frames a minute
+/// began 3 to 15 ms late, and ten pictures a minute of the endings' slides came a whole refresh late with two more ready.
+/// On the other cores two and none (tour-disp-s44.log, the Vita, 2026-12-28).
+#[cfg(target_os = "vita")]
+pub fn free_display_thread() {
+    #[cfg(feature = "devscript")]
+    if let Some(s) = RunSample::read(unsafe { sys::sceKernelGetThreadId() }) {
+        // (This thread's stack is small: the main one writes it to the log.)
+        DISPLAY_WAS.store((s.header[16] & 0xFFFF) << 16 | (s.header[18] >> 16) & 0xFF, std::sync::atomic::Ordering::Relaxed);
+        if crate::blackbox::lab("display-as-it-was") {
+            return;
+        }
+    }
+    allow_cores();
+}
+
+/// The display queue's thread as the system started it: its priority << 16, its cores.
+#[cfg(all(feature = "devscript", target_os = "vita"))]
+pub static DISPLAY_WAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// The background threads' priority (lower is more urgent): the port's STREAM_PRIORITY.
 const BACKGROUND_PRIORITY: i32 = 0xB0;
 
