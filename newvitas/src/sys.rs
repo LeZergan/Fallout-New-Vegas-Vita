@@ -260,6 +260,7 @@ extern "C" {
     pub fn vglSetupGarbageCollector(priority: c_int, affinity: c_int);
     pub fn vglSetCircularPoolSize(size: c_uint);
     pub fn vglSetParamBufferSize(size: c_uint);
+    pub fn vglSetDisplayBufferCount(count: c_int);
     /// Scenes a frame the render targets hold: the screen's, and each framebuffer's.
     pub fn vglSetupRenderTargetScenesNum(display: u8, framebuffers: u8);
     /// `vitagl/uniform_ring.patch`: uniform bytes of the last whole frame, and those that

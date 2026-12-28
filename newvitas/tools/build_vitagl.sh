@@ -24,6 +24,8 @@ patch --binary --batch --forward -p1 -d "$out/build" < "$here/vitagl/layout_cach
 patch --binary --batch --forward -p1 -d "$out/build" < "$here/vitagl/failed_shader.patch"
 # Out of memory, it waits for the collector itself and not a second each time.
 patch --binary --batch --forward -p1 -d "$out/build" < "$here/vitagl/quick_collection.patch"
+# With four pictures the graphics chip may be a frame further behind: what it still draws with is kept as long.
+patch --binary --batch --forward -p1 -d "$out/build" < "$here/vitagl/four_pictures.patch"
 # An older vitashark has no shader association path; the game never sets one.
 if ! grep -q "shark_set_shader_association_path" "$VITASDK/arm-vita-eabi/include/vitashark.h"; then
     echo 'void shark_set_shader_association_path(const char *path) { (void)path; }' > "$out/build/source/nvv_shark.c"

@@ -15,6 +15,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::{Acquire, 
 pub const BYTES: usize = 10 << 20;
 const STEP: usize = 64 << 10;
 const STEPS: usize = BYTES / STEP;
+/// Small ones have slots of their own behind the steps: a whole step for each of some hundred names and lists filled the
+/// block while there was little in it (Vita, 2026-12-28).
+const SLOT: usize = 1 << 10;
+const SLOTS: usize = 256;
 
 /// Where the block lies (0: none yet).
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -41,11 +45,33 @@ fn with<R>(f: impl FnOnce(&mut [u8; STEPS]) -> R) -> R {
     r
 }
 
+/// The small slots in use, a bit each.
+static SMALL: [AtomicU32; SLOTS / 32] = [const { AtomicU32::new(0) }; SLOTS / 32];
+
+fn take_slot() -> Option<usize> {
+    for (k, w) in SMALL.iter().enumerate() {
+        let mut now = w.load(Relaxed);
+        while now != u32::MAX {
+            let bit = (!now).trailing_zeros();
+            match w.compare_exchange_weak(now, now | 1 << bit, Acquire, Relaxed) {
+                Ok(_) => return Some(k * 32 + bit as usize),
+                Err(n) => now = n,
+            }
+        }
+    }
+    None
+}
+
+/// The small slot `p` ([`holds`]) begins, if it does.
+fn slot_of(p: *mut u8) -> Option<usize> {
+    (p as usize - BASE.load(Relaxed)).checked_sub(BYTES).map(|at| at / SLOT)
+}
+
 /// Takes the block, once, as the first of the heap's.
 pub fn open() {
     if BASE.load(Relaxed) == 0 {
         // SAFETY: a plain block, its size not 0, kept for good.
-        BASE.store(unsafe { System.alloc(Layout::from_size_align_unchecked(BYTES, 4096)) } as usize, Release);
+        BASE.store(unsafe { System.alloc(Layout::from_size_align_unchecked(BYTES + SLOTS * SLOT, 4096)) } as usize, Release);
     }
 }
 
@@ -53,7 +79,7 @@ pub fn open() {
 #[inline]
 pub fn holds(p: *mut u8) -> bool {
     let base = BASE.load(Relaxed);
-    base != 0 && (p as usize).wrapping_sub(base) < BYTES
+    base != 0 && (p as usize).wrapping_sub(base) < BYTES + SLOTS * SLOT
 }
 
 /// A block for `l`, null when there is no room either.
@@ -66,6 +92,11 @@ pub fn take(l: Layout) -> *mut u8 {
     }
     ASKED.fetch_add(1, Relaxed);
     LAST.store(l.size(), Relaxed);
+    if l.size() <= SLOT && l.align() <= SLOT {
+        if let Some(k) = take_slot() {
+            return (base + BYTES + k * SLOT) as *mut u8;
+        }
+    }
     with(|t| {
         let mut at = 0;
         while at + n <= STEPS {
@@ -86,6 +117,10 @@ pub fn take(l: Layout) -> *mut u8 {
 /// Block `p` ([`holds`]) is given back.
 #[cold]
 pub fn give(p: *mut u8) {
+    if let Some(k) = slot_of(p) {
+        SMALL[k / 32].fetch_and(!(1 << (k % 32)), Release);
+        return;
+    }
     let at = (p as usize - BASE.load(Relaxed)) / STEP;
     with(|t| USED.fetch_sub(std::mem::take(&mut t[at]) as u32, Relaxed));
 }
@@ -93,6 +128,9 @@ pub fn give(p: *mut u8) {
 /// Whether block `p` ([`holds`]) has room for `n` bytes where it is.
 #[cold]
 pub fn fits(p: *mut u8, n: usize) -> bool {
+    if slot_of(p).is_some() {
+        return n <= SLOT;
+    }
     let at = (p as usize - BASE.load(Relaxed)) / STEP;
     with(|t| n <= t[at] as usize * STEP)
 }
@@ -127,19 +165,30 @@ mod tests {
             assert_eq!(ends, (i as u8 + 1, i as u8 + 1), "none lies in another");
         }
         assert!(take(l(BYTES / 4)).is_null(), "full for so much");
-        let small = take(l(10));
+        let small = take(l(SLOT + 1));
         assert!(holds(small) && fits(small, STEP) && !fits(small, STEP + 1));
+        // The small ones beside the steps, till their slots are out.
+        let slots: Vec<*mut u8> = (0..SLOTS).map(|_| take(l(10))).collect();
+        assert!(slots.iter().all(|&p| holds(p) && p as usize >= first + BYTES && fits(p, SLOT) && !fits(p, SLOT + 1)));
+        assert_eq!(slots.iter().collect::<std::collections::HashSet<_>>().len(), SLOTS);
+        let over = take(l(10));
+        assert!((over as usize) < first + BYTES && fits(over, STEP));
+        give(over);
+        slots.iter().for_each(|p| give(*p));
+        assert_eq!(take(l(10)), slots[0]);
+        give(slots[0]);
+        let _ = needed();
         // A gap is used again, and by no more than fits in it.
         give(four[1]);
         assert!(take(l(33 * STEP + 1)).is_null());
         assert_eq!(take(l(33 * STEP)), four[1]);
-        assert_eq!(needed(), (8, 33 * STEP, (4 * 33 + 1) * STEP));
+        assert_eq!(needed(), (2, 33 * STEP, (4 * 33 + 1) * STEP));
         four.iter().for_each(|p| give(*p));
         give(small);
         assert_eq!(needed(), (0, 33 * STEP, 0));
         let whole = take(l(BYTES));
         assert_eq!(whole as usize, first);
-        assert!(take(Layout::from_size_align(8, 8192).unwrap()).is_null() && !holds((first + BYTES) as *mut u8));
+        assert!(take(Layout::from_size_align(8, 8192).unwrap()).is_null() && !holds((first + BYTES + SLOTS * SLOT) as *mut u8));
         give(whole);
     }
 }

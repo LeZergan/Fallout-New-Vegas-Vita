@@ -220,6 +220,9 @@ impl Ambient {
                 _ => {}
             }
         }
+        // (They grew to 2 MiB, up to half of it empty.)
+        a.markers.shrink_to_fit();
+        a.once.shrink_to_fit();
         for (k, m) in a.markers.iter().enumerate() {
             let (x, y) = square(m.pos);
             a.squares.entry((m.place, x, y)).or_default().push(k as u32);

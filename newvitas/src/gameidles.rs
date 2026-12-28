@@ -94,9 +94,8 @@ pub struct IdleDriver {
     /// The actors near the camera that may idle (refreshed every [`LIFE_EVERY`]).
     life_near: Vec<usize>,
     life_in: f32,
-    /// The game's last frame was full (`World::full`): fewer look for something to do; frames since any did.
-    pub full: bool,
-    waited: u32,
+    /// How many standing looks and idles are looked for in this frame ([`share`]).
+    pub share: (usize, u32),
     /// Whether a package's idles are the crucified's.
     cross_package: HashMap<FormId, bool>,
     pub fidgets: usize,
@@ -141,6 +140,21 @@ const STANDING_LOOKS: usize = 2;
 const PICKS: u32 = 1;
 /// Of full frames one in so many looks: 3 to 6 ms each on the Strip, where those frames came late.
 const FULL_TURN: u32 = 6;
+
+/// Whether frame `beat` is the idles' where the frames are full.
+pub fn beat(beat: u32) -> bool {
+    beat % FULL_TURN == 0
+}
+
+/// What is looked for in frame `at`, [`IdleDriver::share`]: where they are full (`World::full`) the looks and the idles in turn.
+pub fn share(full: bool, at: u32) -> (usize, u32) {
+    match (full, beat(at), at / FULL_TURN % 2) {
+        (false, ..) => (STANDING_LOOKS, PICKS),
+        (true, false, _) => (0, 0),
+        (true, true, 0) => (STANDING_LOOKS, 0),
+        (true, true, _) => (0, PICKS),
+    }
+}
 /// Seconds between two looks at who needs a stimpak, and before one whose idle was broken
 /// off tries again [design].
 const STIMPAK_EVERY: f32 = 0.25;
@@ -175,8 +189,7 @@ impl IdleDriver {
             look_check: HashMap::new(),
             life_near: Vec::new(),
             life_in: 0.0,
-            full: false,
-            waited: 0,
+            share: (STANDING_LOOKS, PICKS),
             cross_package: HashMap::new(),
             fidgets: 0,
             collection_idles: 0,
@@ -443,12 +456,7 @@ impl IdleDriver {
             self.look_check.retain(|a, _| keep.contains(a));
         }
         // Where the frames are full only every [`FULL_TURN`]th looks for anything.
-        self.waited += 1;
-        let turn = !self.full || self.waited >= FULL_TURN;
-        if turn {
-            self.waited = 0;
-        }
-        let (mut looks, mut picks) = if turn { (STANDING_LOOKS, PICKS) } else { (0, 0) };
+        let (mut looks, mut picks) = self.share;
         for k in 0..self.life_near.len() {
             let i = self.life_near[k];
             let (Some(p), Some(st)) = (actors.placed.get(i), actors.states.get(i)) else { continue };

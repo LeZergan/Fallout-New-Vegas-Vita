@@ -122,6 +122,15 @@ pub fn init() -> Option<Gfx> {
         }
         sys::vglSetCircularPoolSize(config::GL_CIRCULAR_POOL);
         sys::vglSetParamBufferSize(config::GXM_PARAMETER_BUFFER);
+        // One more than vitaGL's three, for [`hold_back`] (its garbage is kept a frame longer for it:
+        // `vitagl/four_pictures.patch`).
+        #[cfg(feature = "devscript")]
+        let four = !crate::blackbox::lab("three-pictures");
+        #[cfg(not(feature = "devscript"))]
+        let four = true;
+        if four {
+            sys::vglSetDisplayBufferCount(4);
+        }
         // With one, a frame's world could not be begun in its own picture before the graphics chip was done with the
         // last frame's: the two took turns, 11 ms more a frame in Jacobstown (the Vita, 2026-12-28).
         sys::vglSetupRenderTargetScenesNum(1, 3);
@@ -153,7 +162,7 @@ pub fn init() -> Option<Gfx> {
         _ => (0, sys::SCE_GXM_MULTISAMPLE_NONE),
     };
     SAMPLES.store(samples, Ordering::Relaxed);
-    #[cfg(all(target_os = "vita", feature = "devscript"))]
+    #[cfg(target_os = "vita")]
     unsafe {
         sys::vglSetDisplayCallback(picture_ready)
     };
@@ -254,31 +263,121 @@ pub fn lab_swap(n: i32) {
     unsafe { sys::eglSwapInterval(core::ptr::null_mut(), n) };
 }
 
-/// The refresh at which the picture shown has been up for its time, and how many pictures were ready so many
-/// refreshes after it: test builds alone.
-#[cfg(feature = "devscript")]
+/// The refresh at which the picture shown has been up for its time.
 static TURN: AtomicU32 = AtomicU32::new(0);
+/// How many pictures were ready so many refreshes after it: test builds alone.
 #[cfg(feature = "devscript")]
 pub static BEHINDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// Pictures the display took up so far, those sent to it, and those late since last asked ([`keep_ahead`]).
+static TAKEN: AtomicU32 = AtomicU32::new(0);
+static SENT: AtomicU32 = AtomicU32::new(0);
+static LATE: AtomicU32 = AtomicU32::new(0);
+/// Another picture may wait its turn ([`hold_back`]).
+static AHEAD: AtomicBool = AtomicBool::new(false);
+/// How many pictures waited as a frame was sent, before [`hold_back`]: test builds alone.
+#[cfg(feature = "devscript")]
+pub static WAITING: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+
+/// What the display showed, second by second, for a test build's log: the refreshes a picture was up beyond its two, added
+/// up, and the most of one picture. Written by the display queue's thread, read by [`shown_seconds`].
+#[cfg(feature = "devscript")]
+static SECONDS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+#[cfg(feature = "devscript")]
+static SECONDS_DONE: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(all(feature = "devscript", target_os = "vita"))]
+fn note_second(now: u32, behind: u32) {
+    // (Of the display queue's thread alone.)
+    static OF: AtomicU32 = AtomicU32::new(0);
+    static SUM: AtomicU32 = AtomicU32::new(0);
+    static MOST: AtomicU32 = AtomicU32::new(0);
+    if OF.swap(now / 60, Ordering::Relaxed) != now / 60 {
+        let n = SECONDS_DONE.load(Ordering::Relaxed);
+        SECONDS[n as usize % 16].store(SUM.swap(0, Ordering::Relaxed) << 8 | MOST.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        SECONDS_DONE.store(n.wrapping_add(1), Ordering::Release);
+    }
+    SUM.fetch_add(behind, Ordering::Relaxed);
+    MOST.fetch_max(behind, Ordering::Relaxed);
+}
+
+/// The seconds over since the last time this was asked: ` late/most` in refreshes, each.
+#[cfg(feature = "devscript")]
+pub fn shown_seconds() -> String {
+    static READ: AtomicU32 = AtomicU32::new(0);
+    let done = SECONDS_DONE.load(Ordering::Acquire);
+    let from = READ.swap(done, Ordering::Relaxed).max(done.saturating_sub(16));
+    (from..done).map(|n| SECONDS[n as usize % 16].load(Ordering::Relaxed)).map(|s| format!(" {}/{}", s >> 8, s & 0xFF)).collect()
+}
 
 /// The display queue's thread: a picture is ready, and the one before it has been up for its time (vitaGL's
 /// `display_queue_callback` waits for that at its end, `sceDisplayWaitVblankStartMulti`).
-#[cfg(all(target_os = "vita", feature = "devscript"))]
+#[cfg(target_os = "vita")]
 extern "C" fn picture_ready(_: *mut core::ffi::c_void) {
+    TAKEN.fetch_add(1, Ordering::Release);
     let now = unsafe { sys::sceDisplayGetVcount() } as u32;
     let turn = TURN.load(Ordering::Relaxed);
     let behind = now.wrapping_sub(turn);
     // (A stand still, a load: begun anew.)
     let behind = if behind > 20 { 0 } else { behind };
-    BEHINDS[behind.min(3) as usize].fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "devscript")]
+    {
+        BEHINDS[behind.min(3) as usize].fetch_add(1, Ordering::Relaxed);
+        note_second(now, behind);
+    }
+    if behind > 0 {
+        LATE.fetch_add(1, Ordering::Relaxed);
+    }
     let next = if behind == 0 { now.wrapping_add(2) } else { turn.wrapping_add(2) };
     // Shown at the next refresh at the soonest.
     TURN.store(if next.wrapping_sub(now) as i32 >= 1 { next } else { now.wrapping_add(1) }, Ordering::Relaxed);
 }
 
+/// The pictures that may wait their turn as the next frame begins: as many as with vitaGL's three, and one more where the
+/// frames are nearly full.
+const WAIT_MOST: u32 = 1;
+
+/// Told each frame how long the processor had it: where two in a second are nearly full, or a picture came late, another
+/// picture may wait its turn for the next twenty seconds. A frame of 45 ms among those of 31 is then still in time (the Strip
+/// showed 8 to 28 late ones a minute, the Vita, 2026-12-28); everywhere else what the buttons do shows as soon as before.
+pub fn keep_ahead(cpu_us: u64) {
+    use std::sync::atomic::AtomicU64;
+    static FULL: AtomicU64 = AtomicU64::new(0);
+    static UNTIL: AtomicU64 = AtomicU64::new(0);
+    let now = crate::now_us();
+    let late = LATE.swap(0, Ordering::Relaxed) > 0;
+    if late || cpu_us > 27_000 {
+        if late || now - FULL.swap(now, Ordering::Relaxed) < 1_000_000 {
+            UNTIL.store(now + 20_000_000, Ordering::Relaxed);
+        }
+    }
+    AHEAD.store(now < UNTIL.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+/// Waits until no more pictures wait than may.
+#[cfg(target_os = "vita")]
+fn hold_back() {
+    let sent = SENT.load(Ordering::Relaxed);
+    let waiting = || sent.wrapping_sub(TAKEN.load(Ordering::Acquire));
+    #[cfg(feature = "devscript")]
+    WAITING[waiting().min(4) as usize].fetch_add(1, Ordering::Relaxed);
+    let most = WAIT_MOST + u32::from(AHEAD.load(Ordering::Relaxed));
+    // (A tenth of a second at most: a display that stands still, as when the console sleeps, holds nobody.)
+    for _ in 0..200 {
+        if waiting() as i32 <= most as i32 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(500));
+    }
+}
+
 pub fn present() {
     // With a system dialog up (the Vita's keyboard) vitaGL runs the dialogs' update too.
     unsafe { sys::vglSwapBuffers(crate::ime::dialog_up() as u8) };
+    SENT.fetch_add(1, Ordering::Relaxed);
+    #[cfg(target_os = "vita")]
+    if !timer_pacing() {
+        hold_back();
+    }
     #[cfg(all(feature = "devscript", target_os = "vita"))]
     note_black();
 }

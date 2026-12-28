@@ -169,9 +169,8 @@ fn last_words() -> Option<std::sync::MutexGuard<'static, Option<File>>> {
     None
 }
 
-/// An allocation the heap could not give (the run is about to abort: Rust's allocation
-/// failure ends the process without a panic, and the queued lines with it): one line
-/// written straight into the log file without allocating, the heap's use with it. Only the
+/// An allocation the heap could not give (the thread is about to die, `crate::mem::no_memory`): one line written
+/// straight into the log file without allocating, the heap's use with it. Only the
 /// first few are written.
 pub fn out_of_memory(bytes: usize) {
     if !ON {
@@ -197,13 +196,13 @@ pub fn out_of_memory(bytes: usize) {
     let _ = std::fmt::Write::write_fmt(
         &mut buf,
         format_args!(
-            "{:9.3} [error] OUT OF MEMORY: {bytes} bytes not given (heap {:.1} MiB in use of {} MiB) on {}, after the frame part {}; the run ends\n",
+            "{:9.3} [error] OUT OF MEMORY: {bytes} bytes not given (heap {:.1} MiB in use of {} MiB) on {}, after the frame part {}\n",
             crate::now_us() as f64 / 1e6,
             heap_mib(),
             crate::config::NEWLIB_HEAP / crate::config::MIB,
-            if ON_MAIN.with(|m| m.get()) { "the main thread" } else { "a helper thread" },
+            if crate::mem::on_main() { "the main thread" } else { "a helper thread" },
             // Read only on the thread that writes it: no torn pointer and length pair.
-            if ON_MAIN.with(|m| m.get()) { last_part() } else { "(not followed on helpers)" },
+            if crate::mem::on_main() { last_part() } else { "(not followed on helpers)" },
         ),
     );
     if let Some(mut g) = last_words() {
@@ -212,16 +211,6 @@ pub fn out_of_memory(bytes: usize) {
             let _ = f.flush();
         }
     }
-}
-
-thread_local! {
-    /// Set on the frame's own thread: an out-of-memory line says which side asked.
-    static ON_MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Marks this thread as the frame's (`main`).
-pub fn mark_main_thread() {
-    ON_MAIN.with(|m| m.set(true));
 }
 
 /// The frame part last timed (`World::note_span`), kept without allocating so the
@@ -243,7 +232,7 @@ pub fn last_part() -> &'static str {
         return "(none yet)";
     }
     // SAFETY: only ever set from a `&'static str`, by the main thread, and read only there
-    // (`out_of_memory` checks `ON_MAIN`), so pointer and length are always one pair.
+    // (`out_of_memory` asks `crate::mem::on_main`), so pointer and length are always one pair.
     std::str::from_utf8(unsafe { std::slice::from_raw_parts(p, n) }).unwrap_or("?")
 }
 

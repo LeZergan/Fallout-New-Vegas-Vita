@@ -19,6 +19,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// A file kept: its pack's number and its key in that pack.
 pub type Id = (u32, u64);
 
+/// The heap has little left: whoever reads a place reads one thing after the other ([`set_short`]).
+static SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Said by the game when it counts its heap. Three squares, three of the distance and four of the horizon read at once
+/// hold 18 MiB until they are on the GPU: after seven rooms in a row that was more than there was (Vita, 2026-12-28).
+pub fn set_short(short: bool) {
+    SHORT.store(short, Ordering::Relaxed);
+}
+
+pub fn short() -> bool {
+    SHORT.load(Ordering::Relaxed)
+}
+
 /// The block's size goes by these.
 const STEP: usize = 8 << 20;
 

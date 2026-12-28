@@ -11,6 +11,18 @@ const TIMES: u32 = 4;
 /// The first pause; each after it is twice as long: 1.5 s in all.
 const PAUSE: Duration = Duration::from_millis(100);
 
+/// What `read` gives, begun again when it dies halfway (no memory for a moment), at last None. Who asked a worker waits
+/// for the answer: with none, a square stayed "being read" and the place never came (Vita, 2026-12-28).
+pub fn tried<T>(mut read: impl FnMut() -> T) -> Option<T> {
+    for n in 0..TIMES {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut read)) {
+            Ok(t) => return Some(t),
+            Err(_) => std::thread::sleep(PAUSE * 2u32.pow(n)),
+        }
+    }
+    None
+}
+
 /// What is to be asked for again, by its key: the times it failed and when it is due.
 pub struct Again<K>(HashMap<K, (u32, Instant)>);
 
@@ -60,6 +72,18 @@ impl<K: Hash + Eq> Again<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_that_dies_is_begun_again_and_always_answers() {
+        let mut n = 0;
+        let third = tried(|| {
+            n += 1;
+            assert!(n > 2, "no memory");
+            n
+        });
+        assert_eq!((third, tried(|| 7)), (Some(3), Some(7)));
+        assert_eq!(tried(|| -> u32 { panic!("never any") }), None);
+    }
 
     #[test]
     fn a_failed_read_is_asked_for_again_a_few_times_then_given_up() {

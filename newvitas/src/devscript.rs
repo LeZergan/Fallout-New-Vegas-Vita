@@ -512,6 +512,28 @@ impl Script {
                 std::thread::sleep(std::time::Duration::from_millis(num(1, 400.0) as u64));
                 true
             }
+            // The heap's memory taken away for good in pieces, as a long evening leaves it: `heap-fill <MiB>`.
+            "heap-fill" => {
+                let pieces = num(1, 0.0) as usize * 16;
+                for _ in 0..pieces {
+                    let piece = vec![1u8; 60 << 10];
+                    std::hint::black_box(piece.as_ptr());
+                    std::mem::forget(piece);
+                }
+                crate::info!("Script: {} MiB of the heap taken", pieces / 16);
+                true
+            }
+            // Ends the run with a crash dump: where every thread stands (a loading that never ends). `crash <seconds>`
+            // does it later, while the script waits for that loading.
+            "crash" => {
+                let wait = std::time::Duration::from_secs_f32(num(1, 0.0));
+                let _ = std::thread::Builder::new().name("nv_crash".into()).stack_size(64 * 1024).spawn(move || {
+                    std::thread::sleep(wait);
+                    // SAFETY: none: this is the crash asked for.
+                    unsafe { std::ptr::write_volatile(std::hint::black_box(8 as *mut u32), 1) };
+                });
+                true
+            }
             // `without sprites sky`: the picture without them, to see what they cost the
             // graphics chip (`nvv_render::without::PARTS`); `without` alone: whole again.
             "without" => {
@@ -588,6 +610,8 @@ impl Script {
                 let (frame, spilled) = unsafe { (sys::nvv_unif_frame, sys::nvv_unif_spilled) };
                 info!("Script: uniforms: {:.2} MiB in the last frame, {:.1} MiB beside the ring so far", frame as f32 / 1048576.0, spilled as f32 / 1048576.0);
                 let b: Vec<u32> = crate::gfx::BEHINDS.iter().map(|b| b.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+                let w: Vec<u32> = crate::gfx::WAITING.iter().map(|b| b.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+                crate::info!("Script: frames sent with 0, 1, 2, 3, more pictures waiting: {w:?}");
                 info!("Script: pictures ready 0, 1, 2, more refreshes behind their turn since the last: {b:?}");
                 true
             }

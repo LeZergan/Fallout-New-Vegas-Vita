@@ -1,5 +1,6 @@
 //! The port: memory budget (DMR), cores (CapUnlocker), vitaGL at a locked
 //! 30 FPS, structured logs, and a first run of NVForever's BSA reader on the Vita.
+#![feature(alloc_error_hook)]
 
 mod audio;
 mod config;
@@ -20,6 +21,7 @@ mod heap_lock;
 mod waits;
 mod snap_pool;
 mod spare;
+mod steady;
 mod formats;
 mod gameachievements;
 mod gamequestevents;
@@ -133,6 +135,7 @@ fn every_frame(interval: u64) {
     let _ = std::fmt::Write::write_fmt(&mut s.1, format_args!(" {:.1}", interval as f32 / 1000.0));
     if s.0 >= 1_000_000 {
         info!("TIMES{}", s.1);
+        info!("SHOWN{}", gfx::shown_seconds());
         *s = (0, String::with_capacity(256));
     }
 }
@@ -242,6 +245,8 @@ fn small_stamp() -> String {
 fn main() {
     // Before all else, so that it lies below what stays for good.
     spare::open();
+    mem::mark_main_thread();
+    std::alloc::set_alloc_error_hook(mem::no_memory);
     log::init(config::DATA_DIR, config::LOG_FILE);
     info!("Fallout: New Vegas {}, target {} FPS", env!("CARGO_PKG_VERSION"), config::TARGET_FPS);
     #[cfg(for_emulator)]
@@ -409,6 +414,7 @@ fn main() {
     // Rust port, vita/nvv-game/src/frame_pacer.rs `FramePacer` (device run r26n: up to 9 ms
     // a frame no longer waited, a 41 ms frame alternating 33/50 ms on screen instead of 50).
     let mut next_start = 0u64;
+    let mut share = steady::Share::default();
     let mut present_us = 0u64;
     // The last frame's main-thread time, and how many late frames were named this window.
     let mut last_cpu = 0u64;
@@ -418,7 +424,6 @@ fn main() {
     let mut samples: Option<(cpu::RunSample, cpu::RunSample)> = None;
     let mut spikes_named = 0u32;
     let mut memory_due = false;
-    log::mark_main_thread();
     #[cfg(feature = "devscript")]
     stallwatch::start(main_tid);
     #[cfg(all(feature = "devscript", target_os = "vita"))]
@@ -549,7 +554,7 @@ fn main() {
         }
         match world.as_mut() {
             Some(w) => {
-                let dt = (interval as f32 / 1e6).min(0.1);
+                let dt = share.step(interval as f32 / 1e6);
                 #[cfg(feature = "devscript")]
                 let dt = script.as_ref().map_or(dt, |s| (dt * s.pace).min(0.5));
                 w.ds4_pressed = extra.pressed;
@@ -597,6 +602,7 @@ fn main() {
             }
         }
         last_cpu = cpu;
+        gfx::keep_ahead(cpu);
         jobs::add_main_busy(cpu);
         #[cfg(feature = "devscript")]
         if let Some(s) = script.as_mut() {

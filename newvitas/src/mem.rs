@@ -320,6 +320,13 @@ pub static KEEP_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// the pieces beside them grow together again.
 pub fn balance(sounds: usize, loading: bool) {
     use nvv_cooked::keep;
+    let used = unsafe { sys::mallinfo() }.uordblks;
+    let free = (config::NEWLIB_HEAP as usize).saturating_sub(used);
+    let short = free + keep::budget() < config::HEAP_SHORT;
+    if short != keep::short() {
+        crate::info!("Memory: {:.0} MiB of the heap free: {}", mib(free as u64), if short { "places are read one square at a time" } else { "read as usual again" });
+        keep::set_short(short);
+    }
     let (asked, last, out) = crate::spare::needed();
     if asked > 0 {
         crate::info!("Memory: the heap had no piece {asked} times, the last of {last} bytes; {:.1} MiB of the spare block in use", mib(out as u64));
@@ -340,8 +347,6 @@ pub fn balance(sounds: usize, loading: bool) {
         keep::set_budget(0);
         return;
     }
-    let used = unsafe { sys::mallinfo() }.uordblks;
-    let free = (config::NEWLIB_HEAP as usize).saturating_sub(used);
     nvv_game::sound::set_room((free + keep::held() + sounds).saturating_sub(config::HEAP_RESERVE).max(config::SOUNDS_LEAST));
     let budget = (keep::budget() + free).saturating_sub(config::HEAP_RESERVE).min(config::KEEP_MOST);
     #[cfg(feature = "devscript")]
@@ -381,7 +386,7 @@ pub fn report_kept() {
 }
 
 /// The system allocator: when it has no memory to give, the files kept in memory go and it is
-/// asked once more; then the log is told (`crate::log::out_of_memory`) before the process aborts.
+/// asked once more; then the spare block, then for a moment longer ([`later`]).
 /// Small blocks go through the Rust port's small-block cache first (`small_cache`), as its
 /// `DecodeArena` does (`vita/nvv-game/src/decode_arena.rs`, `impl GlobalAlloc`).
 pub struct Guarded;
@@ -398,6 +403,55 @@ fn timed<R>(kind: usize, was: usize, size: usize, f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// The frame's own thread (0: not said yet).
+static MAIN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+fn this_thread() -> i32 {
+    #[cfg(target_os = "vita")]
+    return unsafe { crate::sys::sceKernelGetThreadId() };
+    #[cfg(not(target_os = "vita"))]
+    1
+}
+
+/// Marks this thread as the frame's (`main`).
+pub fn mark_main_thread() {
+    MAIN.store(this_thread(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this is the frame's own thread. (Asked by the allocator: by number, since a thread's own store takes memory.)
+pub fn on_main() -> bool {
+    MAIN.load(std::sync::atomic::Ordering::Relaxed) == this_thread()
+}
+
+/// Nobody has a piece for `l` now. What others hold for a moment comes back (a file on its way to the GPU), so a thread
+/// beside the frame's waits up to 3 s for it, the frame's own 0.1 s.
+#[cold]
+fn later(l: std::alloc::Layout) -> *mut u8 {
+    // More than the heap ever has in one piece: no use.
+    let times = if l.size() > crate::spare::BYTES * 3 { 0 } else if on_main() { 10 } else { 300 };
+    for _ in 0..times {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let mut p = unsafe { std::alloc::System.alloc(l) };
+        if p.is_null() {
+            p = crate::spare::take(l);
+        }
+        if !p.is_null() {
+            return p;
+        }
+    }
+    crate::log::out_of_memory(l.size());
+    std::ptr::null_mut()
+}
+
+/// What asked for memory and got none dies like any other mistake: a read is begun again (`nvv_cooked::again::tried`), the
+/// log is told. Before, the process was to end; on the Vita that ended the one thread alone, without a word, and the
+/// places it was to read never came: a loading picture for good (2026-12-28).
+pub fn no_memory(l: std::alloc::Layout) {
+    if !std::thread::panicking() {
+        panic!("no memory for {} bytes", l.size());
+    }
+}
+
 impl Guarded {
     unsafe fn system(&self, l: std::alloc::Layout) -> *mut u8 {
         let mut p = timed(0, 0, l.size(), || unsafe { std::alloc::System.alloc(l) });
@@ -407,10 +461,7 @@ impl Guarded {
         if p.is_null() {
             p = crate::spare::take(l);
         }
-        if p.is_null() {
-            crate::log::out_of_memory(l.size());
-        }
-        p
+        if p.is_null() { later(l) } else { p }
     }
 }
 
@@ -450,7 +501,10 @@ impl Guarded {
             }
         }
         if p.is_null() {
-            crate::log::out_of_memory(l.size());
+            p = later(l);
+            if !p.is_null() {
+                unsafe { p.write_bytes(0, l.size()) };
+            }
         }
         p
     }
@@ -507,13 +561,13 @@ impl Guarded {
         if q.is_null() {
             // A refused block is still where it was.
             q = crate::spare::take(new_l);
+            if q.is_null() {
+                q = later(new_l);
+            }
             if !q.is_null() {
                 unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(n)) };
                 unsafe { std::alloc::System.dealloc(p, l) };
             }
-        }
-        if q.is_null() {
-            crate::log::out_of_memory(n);
         }
         q
     }
@@ -549,3 +603,18 @@ unsafe impl std::alloc::GlobalAlloc for Guarded {
 
 #[global_allocator]
 static ALLOC: Guarded = Guarded;
+
+#[cfg(test)]
+mod no_memory_tests {
+    #[test]
+    fn a_read_with_no_memory_dies_alone_and_is_begun_again() {
+        std::alloc::set_alloc_error_hook(super::no_memory);
+        let mut asked = 0;
+        let got = nvv_cooked::again::tried(|| {
+            asked += 1;
+            // More than there is the first time.
+            vec![1u8; if asked == 1 { 1 << 46 } else { 16 }].len()
+        });
+        assert_eq!((got, asked), (Some(16), 2));
+    }
+}

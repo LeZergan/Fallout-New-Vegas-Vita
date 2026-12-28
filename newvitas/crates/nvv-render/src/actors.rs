@@ -296,7 +296,7 @@ impl RigReads {
         self.pending.insert(name.to_owned());
         let (dir, name, tx) = (dir.to_owned(), name.to_owned(), self.tx.clone());
         spawn(Box::new(move || {
-            let rig = read_rig(&dir, &name);
+            let rig = nvv_cooked::again::tried(|| read_rig(&dir, &name)).flatten();
             let _ = tx.send((name, rig));
         }));
     }
@@ -1587,7 +1587,8 @@ impl ActorSet {
             &mut self.near_buf, &mut near, |_| true, || {});
         let mut keep_models: HashSet<&str> = HashSet::new();
         let mut keep_anims: HashSet<&str> = HashSet::new();
-        let trim_anims = self.anims.len() > 96;
+        // (Their number says little: 49 clips read in seven rooms were 6 MiB.)
+        let trim_anims = self.anims.len() > 96 || nvv_cooked::keep::short();
         for i in near.into_iter().chain(self.face.keys().chain(self.cut.keys()).copied()) {
             let Some(p) = self.placed.get(i) else { continue };
             keep_models.insert(p.model.as_str());
@@ -2138,7 +2139,7 @@ impl ActorSet {
             let (dir, n, tx) = (self.dir.clone(), name.to_string(), self.tx.clone());
             let known = r.textures.resident_set();
             spawn(Box::new(move || {
-                let load = Self::read_model(&dir, &n, Some(&known));
+                let load = nvv_cooked::again::tried(|| Self::read_model(&dir, &n, Some(&known))).flatten();
                 let _ = tx.send((n, load));
             }));
         }
@@ -2172,7 +2173,8 @@ impl ActorSet {
         if self.clips_pending.insert(name.to_string()) {
             let (dir, n, tx) = (self.dir.clone(), name.to_string(), self.clip_tx.clone());
             spawn(Box::new(move || {
-                let a = nvv_cooked::texpak::read_actor_file(&dir, "anims", &n).and_then(|b| AnimFile::from_bytes(&b).ok()).filter(|a| !a.frames.is_empty());
+                let read = || nvv_cooked::texpak::read_actor_file(&dir, "anims", &n).and_then(|b| AnimFile::from_bytes(&b).ok()).filter(|a| !a.frames.is_empty());
+                let a = nvv_cooked::again::tried(read).flatten();
                 let _ = tx.send((n, a));
             }));
         }

@@ -317,7 +317,7 @@ impl NavWorld {
                 self.pending.insert(k);
                 let (dir, tx) = (self.dir.clone(), self.tx.clone());
                 spawn(Box::new(move || {
-                    let _ = tx.send((k, Self::read(&dir, k)));
+                    let _ = tx.send((k, nvv_cooked::again::tried(|| Self::read(&dir, k)).flatten()));
                 }));
             }
         }

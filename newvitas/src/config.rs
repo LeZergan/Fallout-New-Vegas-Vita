@@ -120,6 +120,8 @@ pub const LOD_UPLOAD_BUDGET_MS: f32 = 2.0;
 /// grows by as much again. (The heap's last resort, `crate::spare`, is beside it.)
 pub const KEEP_MOST: usize = 32 * MIB as usize;
 pub const HEAP_RESERVE: usize = 46 * MIB as usize;
+/// With less than this free, the kept files counted as free, a place is read one square at a time (`nvv_cooked::keep::short`).
+pub const HEAP_SHORT: usize = 32 * MIB as usize;
 /// The largest piece one read may need, a full page of a room's vertices (2.4 MiB). With none so
 /// large left in the heap, what may go goes (`crate::mem::balance`).
 pub const HEAP_PIECE: usize = 3 * MIB as usize;

@@ -617,12 +617,12 @@ fn read_textures(dir: &Path, mut names: Vec<String>) -> Vec<(String, TextureFile
     names.sort_unstable();
     names.dedup();
     let files: Vec<(String, TextureFile)> = names.into_iter().map(|n| { let f = in_flight(dir, &n); (n, f) }).collect();
-    let mine: Vec<&(String, TextureFile)> = files.iter().filter(|(_, f)| !f.claimed.swap(true, Ordering::AcqRel)).collect();
+    let mine = Mine(files.iter().filter(|(_, f)| !f.claimed.swap(true, Ordering::AcqRel)).collect());
     // Those the card is asked for, by their places; the others are in memory or loose.
     let pack = nvv_cooked::texpak::pack(dir);
     let mut asked: Vec<(nvv_cooked::texpak::Entry, &TextureFile)> = Vec::new();
     let mut others: Vec<&(String, TextureFile)> = Vec::new();
-    for &f in &mine {
+    for &f in &mine.0 {
         match pack.as_ref().and_then(|p| p.entry(&f.0).filter(|e| !p.kept(*e))) {
             Some(e) => asked.push((e, &f.1)),
             None => others.push(f),
@@ -645,7 +645,7 @@ fn read_textures(dir: &Path, mut names: Vec<String>) -> Vec<(String, TextureFile
             let _ = f.bytes.set(nvv_cooked::read_texture(dir, n));
         }
     };
-    if mine.len() < 8 {
+    if mine.0.len() < 8 {
         read();
     } else {
         // The readers on small stacks (a file read needs little), and read here alone when no
@@ -662,10 +662,39 @@ fn read_textures(dir: &Path, mut names: Vec<String>) -> Vec<(String, TextureFile
             read();
         });
     }
+    drop(mine);
     for (_, f) in &files {
         f.bytes.wait();
     }
     files
+}
+
+/// The files a read has claimed. However it ends, each has its bytes or none: another load may wait for them.
+struct Mine<'a>(Vec<&'a (String, TextureFile)>);
+
+impl Drop for Mine<'_> {
+    fn drop(&mut self) {
+        for (_, f) in &self.0 {
+            let _ = f.bytes.set(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod mine_tests {
+    use super::*;
+
+    #[test]
+    fn a_read_that_dies_leaves_nobody_waiting_for_its_files() {
+        let files: Vec<(String, TextureFile)> = ["a", "b"].map(|n| (n.to_string(), TextureFile::default())).into();
+        let _ = files[0].1.bytes.set(Some(vec![1]));
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _mine = Mine(files.iter().collect());
+            panic!("no memory");
+        }));
+        assert!(died.is_err());
+        assert_eq!((files[0].1.bytes.wait(), files[1].1.bytes.wait()), (&Some(vec![1]), &None));
+    }
 }
 
 /// Reads one cooked file of `dir/sub` and the textures it names that are not `known`.
@@ -1151,7 +1180,7 @@ impl CookedWorld {
         u.reading = true;
         let (dir, tx) = (self.dir.clone(), self.piece_tx.clone());
         spawn(Box::new(move || {
-            let next = pieces.next(&dir);
+            let next = nvv_cooked::again::tried(|| pieces.next(&dir)).flatten();
             if next.is_none() {
                 (pieces.file, pieces.names) = (None, Vec::new());
             }
@@ -1236,7 +1265,8 @@ impl CookedWorld {
         // the old loop still sorted every square twice per frame.
         let order = wanted_squares(centre, ahead, going, st, radius);
         let in_flight = self.pending.len() + self.queue.len() + usize::from(self.uploading.is_some());
-        let room = self.cfg.max_in_flight.saturating_sub(in_flight);
+        let most = if nvv_cooked::keep::short() { self.cfg.max_in_flight.min(1) } else { self.cfg.max_in_flight };
+        let room = most.saturating_sub(in_flight);
         let mut requests: Vec<(i32, i32)> = Vec::new();
         let now = Instant::now();
         for &g in &order {
@@ -1288,7 +1318,8 @@ impl CookedWorld {
                     // With its collision and navmesh, which lie beside it and are asked for next.
                     nvv_cooked::worldpak::ahead(&dir, &nvv_cooked::worldpak::cell_files(&dir, world, g), &|| true);
                 }
-                let load = if room { read_room(&dir, &path, g, Some(&known)) } else { read_path(&dir, &path, g, Some(&known)) };
+                let read = || if room { read_room(&dir, &path, g, Some(&known)) } else { read_path(&dir, &path, g, Some(&known)) };
+                let load = nvv_cooked::again::tried(read).flatten();
                 let _ = tx.send((g, load));
             }));
         }
@@ -1371,7 +1402,7 @@ impl CookedWorld {
                     self.pending.insert(load.grid);
                     let (dir, tx) = (self.dir.clone(), self.tx.clone());
                     spawn(Box::new(move || {
-                        load.textures.extend(read_textures(&dir, gone));
+                        load.textures.extend(nvv_cooked::again::tried(|| read_textures(&dir, gone.clone())).unwrap_or_default());
                         let _ = tx.send((load.grid, Some(load)));
                     }));
                     continue;

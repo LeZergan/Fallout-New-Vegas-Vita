@@ -565,6 +565,8 @@ pub struct World {
     after_uploads: f32,
     /// The last frame took nearly all of its time ([`FULL_FRAME_MS`]): what can wait some frames does.
     full: bool,
+    /// Frames counted: where they are full, what looks for something now and then has frames of its own ([`talk_beat`]).
+    beat: u32,
     /// The larger textures, read after everything else.
     /// Frames since the start, for [`Self::sharpen`]'s turns.
     sharp_turn: u32,
@@ -1448,6 +1450,7 @@ impl World {
             self.after_uploads = after.max(self.after_uploads + (after - self.after_uploads) * 0.1);
         }
         self.full = total > FULL_FRAME_MS;
+        self.beat = self.beat.wrapping_add(1);
         let rest = (total - self.noted_ms).max(0.0);
         self.noted_ms = 0.0;
         let now = crate::now_us();
@@ -2305,6 +2308,7 @@ pub fn load() -> Option<World> {
         settled: None,
         after_uploads: 12.0,
         full: false,
+        beat: 0,
         sharp_turn: 0,
         gpu_room: Default::default(),
         sharper: nvv_render::sharper::Sharper::new(Path::new(config::cooked_dir())),
@@ -2989,6 +2993,38 @@ fn stick(v: u8) -> f32 {
 
 /// Main-thread milliseconds of a frame after which the next one takes up less that can wait.
 const FULL_FRAME_MS: f32 = 26.0;
+
+/// Of six full frames one is the idles' (`crate::gameidles`, 4 ms on the Strip) and two are the greetings' (3 to 6 ms);
+/// who is there and who is dead is looked at in the other three. Together in one frame they made it late (Vita, 2026-12-28).
+fn talk_beat(beat: u32) -> bool {
+    beat % 3 == 1
+}
+
+/// Actors whose presence is checked in a frame ([`STATUS_BATCH`] on average, full or not).
+fn status_batch(full: bool, beat: u32) -> usize {
+    match full {
+        false => STATUS_BATCH,
+        true if talk_beat(beat) || crate::gameidles::beat(beat) => 0,
+        true => 2 * STATUS_BATCH,
+    }
+}
+
+#[cfg(test)]
+mod beat_tests {
+    use super::*;
+
+    #[test]
+    fn full_frames_look_for_one_kind_of_thing_each_and_nobody_waits_longer() {
+        let share = |k| crate::gameidles::share(true, k);
+        for k in 0..12 {
+            let busy = [share(k) != (0, 0), talk_beat(k), status_batch(true, k) > 0];
+            assert_eq!(busy.iter().filter(|b| **b).count(), 1, "frame {k}");
+        }
+        let sums = (0..12).fold((0, 0, 0), |s, k| (s.0 + share(k).0, s.1 + share(k).1, s.2 + status_batch(true, k)));
+        assert_eq!(sums, (2, 1, 12 * STATUS_BATCH));
+        assert!((0..12).all(|k| status_batch(false, k) == STATUS_BATCH && crate::gameidles::share(false, k) == (2, 1)));
+    }
+}
 
 /// Seconds somebody else's weapon sounds on after a shot: longer than between two of a burst's.
 const NPC_LOOP_HOLD: f32 = 0.3;
@@ -5533,7 +5569,7 @@ impl World {
         if self.ai_index.is_empty() {
             self.ai_index = actors.borrow().placed.iter().enumerate().map(|(i, p)| (p.form_id, i)).collect();
         }
-        self.idles.full = self.full;
+        self.idles.share = crate::gameidles::share(self.full, self.beat);
         for l in self.idles.frame(g, &mut actors.borrow_mut(), &self.ai_index, place, eye, dt) {
             crate::info!("{l}");
         }
@@ -7255,7 +7291,7 @@ impl World {
             let mut a = actors.borrow_mut();
             let n = a.placed.len().max(1);
             let first = !self.status_done;
-            let count = if first { n } else { STATUS_BATCH.min(n) };
+            let count = if first { n } else { status_batch(self.full, self.beat).min(n) };
             let feet = self.body.pos;
             let (mut shown, mut gone, mut died) = (Vec::new(), Vec::new(), Vec::new());
             let mut enabled: Vec<usize> = Vec::new();
@@ -11275,7 +11311,7 @@ impl World {
 
     /// Whether NPC `r` can be talked to (a greeting now, its companion wheel, its pockets),
     /// asked again after 4 s. The greeting's lines are gone through 3 ms a frame
-    /// (`GameLayer::can_talk_step`), 1 ms where the frames are full ([`World::full`]: on the Strip
+    /// (`GameLayer::can_talk_step`), 2 ms of every third where they are full ([`World::full`]: on the Strip
     /// they made each frame late while a passer-by was looked at, 2026-12-28); the last answer
     /// stands meanwhile, so the 90-130 ms of one NPC's greetings no longer fall in one frame
     /// (device logs 2026-12-17 o195, o196). The first time a person can be spoken to, as in the
@@ -11292,7 +11328,11 @@ impl World {
             self.talk_scan = Some(crate::gametalk::TalkScan::new(r));
         }
         let Some(scan) = self.talk_scan.as_mut() else { return false };
-        match self.game.can_talk_step(scan, if self.full { 1_000 } else { 3_000 }) {
+        let step = match self.full {
+            true if !talk_beat(self.beat) => None,
+            full => self.game.can_talk_step(scan, if full { 2_000 } else { 3_000 }),
+        };
+        match step {
             Some(talk) => {
                 self.talk_scan = None;
                 let ok = talk || self.game.has_wheel(r) || self.game.can_pickpocket(r);

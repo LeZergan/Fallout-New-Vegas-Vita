@@ -15,6 +15,9 @@ pub fn init(use_core3: bool) -> usize {
         .num_threads(workers)
         .stack_size(1024 * 1024)
         .thread_name(|i| format!("nv_worker{}", i + 1))
+        // A job that dies (said by the hook, `main`) does not take its worker along: without this rayon aborts, and
+        // on the Vita that ends the one thread, for good.
+        .panic_handler(|_| {})
         .start_handler(|i| {
             let core = cpu::physical(i + 1);
             // On any of the workers' cores: one pinned stood still, with whatever lock it
