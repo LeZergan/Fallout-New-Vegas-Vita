@@ -46,7 +46,7 @@ mod tests {
 
     #[test]
     fn the_pages_are_whole_and_fit_any_screen() {
-        for page in [&include_bytes!("notice_data.page")[..], include_bytes!("notice_shaders.page")] {
+        for page in [&include_bytes!("notice_data.page")[..], include_bytes!("notice_shaders.page"), include_bytes!("notice_wait.page")] {
             let runs: usize = {
                 let (mut n, mut at) = (0, 48);
                 while at < page.len() {

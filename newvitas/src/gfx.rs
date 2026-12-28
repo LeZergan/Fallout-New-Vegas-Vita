@@ -108,6 +108,23 @@ fn notice(page: &[u8]) {
     }
 }
 
+/// The game's name and "Please wait" from the second second on: the screen was black for four more, until the loading
+/// picture had its shaders, its words and its textures. Painted over an empty picture, as [`notice`] does; what is drawn
+/// next takes its place.
+pub fn please_wait() {
+    draw_black();
+    present();
+    unsafe {
+        sys::glFinish();
+        sys::sceKernelDelayThread(50_000);
+        let mut buf = sys::SceDisplayFrameBuf { size: core::mem::size_of::<sys::SceDisplayFrameBuf>() as u32, base: core::ptr::null_mut(), pitch: 0, pixelformat: 0, width: 0, height: 0 };
+        if sys::sceDisplayGetFrameBuf(&mut buf, 1) >= 0 && !buf.base.is_null() && buf.pixelformat == 0 {
+            let (pitch, w, h) = (buf.pitch as usize, buf.width as usize, buf.height as usize);
+            crate::page::paint(include_bytes!("notice_wait.page"), core::slice::from_raw_parts_mut(buf.base as *mut u32, pitch * h), pitch, w, h);
+        }
+    }
+}
+
 /// No game data on the card: says so until CROSS (an endless empty screen before).
 pub fn notice_no_data() {
     crate::error!("World: no cooked game data in {}", crate::config::cooked_dir());

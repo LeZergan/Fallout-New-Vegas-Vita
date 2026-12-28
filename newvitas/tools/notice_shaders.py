@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Draws the error pages src/notice_shaders.page (libshacccg.suprx is missing or cannot start) and
 src/notice_data.page (no game data, or its copy was cut short), in the manner of the game's own
-message boxes. Nothing else can draw text then, so each is a whole picture of 960 x 544: 16 colours
+message boxes, and src/notice_wait.page, what stands there until the loading picture can be drawn.
+Nothing else can draw text then, so each is a whole picture of 960 x 544: 16 colours
 (red, green, blue), then runs: the colour in the high four bits, in the low four the length less one,
 or 15 and the length less one in two bytes. Read by src/gfx.rs `paint`.
 notice_shaders.py [folder for PNG copies]. Needs Pillow and matplotlib (its DejaVu Sans Mono)."""
@@ -66,6 +67,15 @@ def draw(title, why, steps, code):
     return im
 
 
+def wait():
+    im = Image.new("RGB", (W, H), (0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.text((W / 2, H / 2 - 34), "Fallout: New Vegas", AMBER, font=font(44, True), anchor="mm")
+    d.line((W / 2 - 236, H / 2 + 6, W / 2 + 236, H / 2 + 6), DIM, 2)
+    d.text((W / 2, H / 2 + 40), "Please wait...", SOFT, font=font(20), anchor="mm")
+    return im
+
+
 def page(im):
     q = im.quantize(16, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE, kmeans=8)
     colours = (q.getpalette() + [0] * 48)[:48]
@@ -81,8 +91,8 @@ def page(im):
 
 
 here = os.path.dirname(os.path.abspath(__file__))
-for name, what in (("shaders", SHADERS), ("data", DATA)):
-    data, seen = page(draw(*what))
+for name, im in (("shaders", draw(*SHADERS)), ("data", draw(*DATA)), ("wait", wait())):
+    data, seen = page(im)
     open(os.path.join(here, "..", "src", f"notice_{name}.page"), "wb").write(data)
     print(name, len(data), "bytes")
     if len(sys.argv) > 1:

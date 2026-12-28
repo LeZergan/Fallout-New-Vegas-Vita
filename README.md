@@ -19,15 +19,15 @@ The endings, quests and companions were checked on a real Vita by test scripts. 
 
 ## Speed
 
-Measured on a real Vita at 960x544. The aim is 30 frames a second.
+Measured on a real Vita at 960x544 with its normal clocks, by what the screen showed. The screen is locked at 30 pictures a second (29.97 is the most it shows).
 
 | Where | Average | Lowest second |
 |---|---|---|
-| Endings, whole route | about 29 | 21 to 28 |
-| 83 rooms, average of each | 28 or more | not listed |
-| Hoover Dam battle | 29 | 24 |
-| Biggest test fights | 26 to 27 | about 21 |
-| Jacobstown forest | 22 to 29 | lower at night |
+| Wasteland, Goodsprings, Primm, Novac, Jacobstown | 29.96 or more | 29.5 |
+| Strip, Freeside, casinos, vault, by day and by night | 29.93 or more | 29.5 |
+| Normal fights | 29.97 | 30 |
+| Hoover Dam battle | 29.7 | 27.5 |
+| Thirty people fighting at once | 29.1 | 25.5 |
 
 ## What you need
 
@@ -39,13 +39,14 @@ Measured on a real Vita at 960x544. The aim is 30 frames a second.
 
 ## Install
 
-Both files are on the [Releases](https://github.com/LeZergan/Fallout-New-Vegas-PS-Vita-edition/releases) page.
+1. **On the PC:** put `Fallout New Vegas Cooker.exe` into a folder of its own, outside the game's folder. Start it and press **Cook**. It finds your game, only reads it, and makes the folder `fnv`. This takes 10 to 20 minutes, and it goes on where it was if you stop it.
+2. **Copy:** on the Vita open VitaShell, press SELECT and connect USB. Drag the folder `fnv` into `data` on the card (it becomes `ux0:data/fnv`).
+3. **On the Vita:** install the `.vpk` with VitaShell. It asks whether to install, and then about extended permissions, as for most homebrew: answer both with X.
+4. **Start the game.** Where GameOS is installed, it asks first whether to go there. No plays on the normal system.
 
-1. **On the PC:** unpack the cooker zip into a folder of its own, outside the game's folder. Start `Fallout New Vegas Cooker.exe` and press **Cook**. It only reads your game, and makes the data the Vita needs.
-2. **Copy:** on the Vita open VitaShell, press SELECT and connect USB. Drag the `fnv` folder the cooker made into `data` on the card (it becomes `ux0:data/fnv`), or press **Copy to the Vita** in the cooker.
-3. **On the Vita:** install the `.vpk` with VitaShell and start the game.
+**Updating:** install the new `.vpk` over the old one. Saves, settings and the cooked data stay.
 
-**Updating:** install the new `.vpk` over the old one; saves stay. Then press **Update the game's data** in the new cooker and copy again.
+A page with "Error DATA-1" means that `ux0:data/fnv` is missing or was not copied whole: copy it again.
 
 Saves and settings are in `ux0:data/fnv/`. Never share the `fnv` folder: it is made from your game.
 
@@ -60,11 +61,11 @@ Saves and settings are in `ux0:data/fnv/`. Never share the `fnv` folder: it is m
 ## Mods & importing PC saves
 
 ### Mods
-1. Put your mods in the `mods` folder next to `nvv-cooker.exe`, just as you downloaded them: `.zip`, `.7z`, `.rar`, folders, or single `.esp`, `.esm` and `.bsa` files.
-2. Double-click `nvv-cooker.exe`. It unpacks them, puts the plugins in load order, says what it leaves out and why, and cooks them over the game: only what they change is made, so it is far quicker and smaller than the game's own cook.
-3. Copy them over (the cooker offers to, or drag the `fnv` folder over again) and pick them in the **MODS** entry of the Vita's main menu. The plain game stays as it is, and each set of mods keeps its own saves.
+1. Drop your mods onto the cooker's window, just as you downloaded them: `.zip`, `.7z`, `.rar`, folders, or single `.esp`, `.esm` and `.bsa` files.
+2. Press **Cook the mods**. The game is not cooked again: only what the mods change is made, into `fnv/mods`. This takes from half a minute to a few minutes.
+3. Copy only the folder `mods` to the Vita, into `ux0:data/fnv`, and turn the mods on or off in the **MODS** entry of the main menu. The plain game stays as it is, and each set of mods keeps its own saves.
 
-`mods/order.txt` lists the mods: a later one wins over an earlier one, and a `-` before a name leaves that mod out. Mods dropped onto the cooker's icon make a set of their own. Mods already installed into the game's `Data` folder are found too (`--installed`).
+`mods/order.txt` lists the mods: a later one wins over an earlier one, and a `-` before a name leaves that mod out. Mods already installed into the game's `Data` folder are found too (`--installed`).
 
 **What works:** plugins (items, characters, places, quests), textures, models, sounds and music. **What cannot:** anything that needs NVSE, JIP or xNVSE, ENB, and the PC's `.xml` menus.
 
@@ -84,12 +85,13 @@ Then copy the generated save slot folder into `ux0:data/fnv/saves/`. Your origin
 ## Known limits
 
 - The add-ons are cooked when your copy has them, but their stories have not been played through on the Vita.
-- Short stutters while a new place loads. Forests and the largest fights can fall below 30.
+- The largest fights can fall below 30 for a moment.
+- Going back to the main menu starts the game again, which takes about ten seconds.
 - After many starts in one day it can run a few frames slower. Restarting the Vita brings the speed back.
 - Lamps in rooms that should go out by day stay lit, and a few quiet sounds are missing.
 - Mods that need a script extender (xNVSE) or graphics injectors (ENB) do not work.
 
-**Reporting a fault:** say where you were and what you did, and add `log.txt`. Never add game files, cooked data or saves from others.
+**Reporting a fault:** say where you were and what you did, with a picture if you can. Never add game files, cooked data or saves from others.
 
 ## Build it yourself
 

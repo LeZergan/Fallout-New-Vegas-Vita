@@ -339,6 +339,7 @@ fn main() {
         unsafe { sys::sceKernelExitProcess(1) };
         return;
     }
+    gfx::please_wait();
     // The texture pack (`nvv-texpak`): a cell's textures read from a few open files.
     match nvv_cooked::texpak::pack(std::path::Path::new(config::cooked_dir())) {
         Some(p) => info!("Textures: the pack indexes {} textures in {} parts", p.len(), p.parts()),

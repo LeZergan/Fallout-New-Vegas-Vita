@@ -23,7 +23,7 @@ pub fn name<'a>(catalog: &'a Catalog, id: i32, language: &str) -> Option<&'a str
     names.get(language).or_else(|| names.get("english")).map(String::as_str)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Profile {
     unlocked: BTreeSet<i32>,
     dirty: bool,
@@ -63,6 +63,17 @@ impl Profile {
         new
     }
 
+    /// Whether there are awards the file does not have.
+    pub fn changed(&self) -> bool {
+        self.dirty
+    }
+
+    /// `other`, taken from this one before, was written: what came since is still to be.
+    pub fn written(&mut self, other: &Profile) {
+        self.write_backup = other.write_backup;
+        self.dirty = self.unlocked != other.unlocked;
+    }
+
     pub fn save(&mut self, path: &Path) -> io::Result<()> {
         if !self.dirty {
             return Ok(());
@@ -96,7 +107,15 @@ fn awards_survive_reloading_older_characters_without_duplicates() {
     profile.save(&path).unwrap();
     let mut profile = Profile::load(&path).unwrap();
     assert_eq!(profile.merge(&BTreeSet::from([31, 1])), [1]);
-    profile.save(&path).unwrap();
+    // Written from a copy, as beside the frames: an award that comes meanwhile is still to be written.
+    let mut copy = profile.clone();
+    copy.save(&path).unwrap();
+    assert_eq!(profile.merge(&BTreeSet::from([5])), [5]);
+    profile.written(&copy);
+    assert!(profile.changed());
+    profile.unlocked.remove(&5);
+    profile.written(&copy);
+    assert!(!profile.changed());
     assert_eq!(fs::read_to_string(path.with_extension("bak")).unwrap(), "[1,31,75]");
     // A crash after removing the old slot, before moving the temporary file.
     fs::remove_file(&path).unwrap();

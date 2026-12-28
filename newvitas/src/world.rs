@@ -7751,6 +7751,7 @@ impl World {
             g.player.live_capsule = Some([nvv_phys::RADIUS, nvv_phys::HEIGHT]);
             gai.viewer = Some((here, self.eye.to_array()));
             gai.ai.choices_a_step = 1;
+            gai.ai.ways_a_step = 1;
             // Some 0.6 ms each on the Vita.
             gai.ai.low_steps_most = Some(8);
             for l in ahead.unwrap_or_else(|| gai.step(g, dt)) {

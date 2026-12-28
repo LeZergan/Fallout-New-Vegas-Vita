@@ -1,6 +1,8 @@
 use nvv_game::achievements::{self, Catalog, Profile};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::thread::JoinHandle;
 
 pub struct UnlockNotice {
     pub id: i32,
@@ -13,12 +15,14 @@ pub struct Achievements {
     path: Option<PathBuf>,
     seen: usize,
     retry_after_us: u64,
+    /// The profile as it is being written.
+    writing: Option<JoinHandle<std::io::Result<Profile>>>,
 }
 
 impl Default for Achievements {
     fn default() -> Self {
         Self { catalog: Catalog::new(), profile: Profile::default(), path: None, seen: 0,
-               retry_after_us: 0 }
+               retry_after_us: 0, writing: None }
     }
 }
 
@@ -30,7 +34,7 @@ fn language() -> (&'static str, &'static str) {
     if nvv_cooked::text::cyrillic() {
         return ("russian", "Достижение получено");
     }
-    match crate::sys::system_language() {
+    match console_language() {
         2 => ("french", "Succès déverrouillé"),
         3 => ("spanish", "Logro desbloqueado"),
         4 => ("german", "Erfolg freigeschaltet"),
@@ -40,8 +44,17 @@ fn language() -> (&'static str, &'static str) {
     }
 }
 
+/// The console's language, asked for once, as the names are loaded: the system's service is
+/// started and ended for it, 40 to 280 ms, and it was asked at each award, in the frame where a
+/// quest ends (the end of the battle at Hoover Dam, the Vita, 2026-12-28).
+fn console_language() -> i32 {
+    static LANGUAGE: OnceLock<i32> = OnceLock::new();
+    *LANGUAGE.get_or_init(crate::sys::system_language)
+}
+
 impl Achievements {
     pub fn load() -> Self {
+        console_language();
         let catalog_path = Path::new(crate::config::cooked_dir()).join(achievements::CATALOG_FILE);
         let catalog = nvv_cooked::files::read(&catalog_path)
             .and_then(|bytes| Ok(serde_json::from_slice::<Catalog>(&bytes)?))
@@ -87,13 +100,36 @@ impl Achievements {
                 }
             }
         }
-        if let Some(path) = &self.path {
-            let now = crate::now_us();
-            if now >= self.retry_after_us {
-                if let Err(error) = self.profile.save(path) {
+        self.write();
+    }
+
+    /// The new awards to the card, on a thread of its own: 23 ms of the frame before, and more
+    /// while the card is busy.
+    fn write(&mut self) {
+        let now = crate::now_us();
+        if self.writing.as_ref().is_some_and(JoinHandle::is_finished) {
+            let written = self.writing.take().map(JoinHandle::join);
+            match written {
+                Some(Ok(Ok(written))) => self.profile.written(&written),
+                Some(Ok(Err(error))) => {
                     crate::warn!("Achievement profile write: {error}");
                     self.retry_after_us = now + 5_000_000;
                 }
+                _ => self.retry_after_us = now + 5_000_000,
+            }
+        }
+        let Some(path) = self.path.as_ref().filter(|_| self.profile.changed() && self.writing.is_none() && now >= self.retry_after_us) else { return };
+        let (mut profile, path) = (self.profile.clone(), path.clone());
+        let spawned = std::thread::Builder::new().name("nv_awards".into()).stack_size(128 * 1024).spawn(move || {
+            crate::cpu::background();
+            profile.save(&path)?;
+            Ok(profile)
+        });
+        match spawned {
+            Ok(thread) => self.writing = Some(thread),
+            Err(error) => {
+                crate::warn!("Achievement profile: no thread to write it ({error})");
+                self.retry_after_us = now + 5_000_000;
             }
         }
     }

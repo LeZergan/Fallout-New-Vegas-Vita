@@ -62,6 +62,8 @@ pub struct Script {
     black: u32,
     /// The game's time against the clock's (`pace 8`), for what is long to wait for.
     pub pace: f32,
+    /// `real-time`: a route's waits and walks are not hurried, for what is measured on the way.
+    real_time: bool,
     /// Sticks held across the lines after (`hold lx ly rx ry`; `hold` alone lets go): moving
     /// while pictures are taken.
     hold: Option<(u8, u8, u8, u8)>,
@@ -129,7 +131,7 @@ impl Script {
             info!("Script: writes isolated in bench-saves");
         }
         info!("Script: {} lines", lines.len());
-        Some(Self { lines, t: 0.0, shot: None, black: 0, pace: 1.0, hold: None, hold_buttons: 0, beat: 0.0, quiet: 0.0, route: None })
+        Some(Self { lines, t: 0.0, shot: None, black: 0, pace: 1.0, real_time: false, hold: None, hold_buttons: 0, beat: 0.0, quiet: 0.0, route: None })
     }
 
     /// One frame: what the pad holds now. False: the script ends the run.
@@ -365,7 +367,7 @@ impl Script {
                 match (self.route.as_mut(), world) {
                     (Some(r), Some(w)) => {
                         let held = r.step(w, dt);
-                        self.pace = r.pace;
+                        self.pace = if self.real_time { 1.0 } else { r.pace };
                         pad.buttons |= held.unwrap_or(0);
                         if held.is_none() {
                             (self.route, self.pace) = (None, 1.0);
@@ -599,6 +601,10 @@ impl Script {
                     Ok(()) => crate::info!("Script: memory written to {path}"),
                     Err(e) => crate::error!("Script: {path}: {e}"),
                 }
+                true
+            }
+            "real-time" => {
+                self.real_time = words.get(1).is_none_or(|w| w != "off");
                 true
             }
             "pace" => {
