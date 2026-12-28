@@ -597,6 +597,24 @@ fn a_player_within_the_activate_distance_is_greeted_on_the_spot() {
     assert!((s.game.world.peek(FormId(R_GREET)).unwrap().rot[2] - heading).abs() < 1e-4);
 }
 
+/// A slow machine looks for the greeting over some steps (`Game::greet_ready`): the same talk
+/// opens some steps later, and nothing is left for the next one.
+#[test]
+fn a_greeting_looked_for_over_some_steps_opens_the_same_talk() {
+    let f = fixture();
+    let mut s = sim(&f, R_GREET, [750.0, 1050.0, 0.0]);
+    s.game.greet_budget_us = 1;
+    s.run(1.0);
+    let ev = s.events();
+    assert!(matches!(ev[1], AiEvent::Talk { line, .. } if line.0 == I_HELLO), "{ev:?}");
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    assert_eq!(s.game.dialogue.as_ref().map(|c| c.actor), Some(FormId(R_GREET)));
+    assert_eq!(s.agent(R_GREET).walker.feet, GREETER);
+    s.run(20.0);
+    assert!(s.game.dialogue.is_none());
+    assert!(matches!(s.events()[2], AiEvent::TalkOver { package } if package.0 == P_GREET), "{:?}", s.events());
+}
+
 /// Case 2 with "Do Not Control Target Movement" off: the player is walked into the
 /// trigger location (`Game::player_lead`, which the engine carries out) and the
 /// conversation opens there. Paladin Ramos's "Follow me" leaves the escort to the

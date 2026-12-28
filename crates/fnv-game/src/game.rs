@@ -2130,6 +2130,13 @@ pub struct Game<'a> {
     /// 32 quests' conditions, each again, for a Gecko that says none (New Vitas on the
     /// Vita, 2026-12-02)]. Conditions with GetRandomPercent are asked each time.
     pub(crate) quest_cond_memo: Option<std::collections::HashMap<FormId, bool>>,
+    /// The first greeting an actor could say, just looked for ([`Game::start_dialogue_found`]).
+    pub(crate) greeting_from: Option<(FormId, FormId)>,
+    /// How long the greeting of an actor that talks to the player of itself is looked for in one
+    /// step, µs ([`Game::greet_ready`]; 0: all of it in the step it talks in).
+    pub greet_budget_us: u64,
+    /// Whose greeting is looked for so.
+    pub(crate) greet_ahead: Option<(FormId, crate::dialogue::GreetingScan)>,
     /// The lines each kind of speaker may say of a topic (`crate::sayable`).
     pub(crate) sayable_kept: crate::sayable::Kept,
     /// The same kept over all the topics of one list the player is offered
@@ -3152,7 +3159,7 @@ impl PlayerLead {
 /// `fnv_save::remap_json_with`: in a save's JSON such a tuple looks like a list of form
 /// IDs, and the remap must not shorten it when a plugin is gone (#1981). Every such
 /// field is listed, saved or not (`tests/save_pairs.rs` reads the sources for them).
-pub const SAVE_PAIR_FIELDS: [&str; 12] = ["trespassing", "then", "tape_playing", "talking_through", "farewell_then", "farewell_said", "set_climate", "recipe_menu", "item_running", "poison_asked", "set_aside", "line_after_menu"];
+pub const SAVE_PAIR_FIELDS: [&str; 13] = ["trespassing", "then", "tape_playing", "talking_through", "farewell_then", "farewell_said", "set_climate", "recipe_menu", "item_running", "poison_asked", "set_aside", "line_after_menu", "greeting_from"];
 
 /// What the default action of the player's own activation did
 /// ([`Game::default_activation_by_hand`]).
@@ -3682,6 +3689,9 @@ impl<'a> Game<'a> {
             detection_round: None,
             faction_frame: None,
             quest_cond_memo: None,
+            greeting_from: None,
+            greet_budget_us: 0,
+            greet_ahead: None,
             sayable_kept: Default::default(),
             offer_cond_memo: None,
             awareness: Default::default(),

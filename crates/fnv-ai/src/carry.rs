@@ -2718,6 +2718,9 @@ impl Ai {
         }
         // The force greet: a conversation also for a greeting with the Goodbye flag
         // (`Game::force_greet`).
+        if !game.greet_ready(actor, talk.topic) {
+            return;
+        }
         match game.force_greet(actor, talk.topic) {
             Ok(line) => {
                 Self::end_lead(game, actor);

@@ -578,6 +578,9 @@ impl Ai {
                 }
                 return;
             }
+            if !game.greet_ready(actor, None) {
+                return;
+            }
             self.unseen_greets.remove(&actor);
             match game.force_greet(actor, None) {
                 Ok(line) => {

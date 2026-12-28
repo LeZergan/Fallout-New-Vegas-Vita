@@ -317,6 +317,15 @@ pub(crate) fn group_end(dv: &crate::dialogue_edits::DialogueView, lines: &[FormI
     end
 }
 
+/// The greetings of one speaker, some of them asked ([`Game::greeting_step`]).
+#[derive(Debug, Default)]
+pub struct GreetingScan {
+    lines: Option<std::sync::Arc<Sayable>>,
+    /// The group of lines to ask next, or the first that has one to say.
+    at: usize,
+    memo: std::collections::HashMap<FormId, bool>,
+}
+
 impl<'a> Game<'a> {
     // ---- which line ---------------------------------------------------------------
 
@@ -542,6 +551,63 @@ impl<'a> Game<'a> {
         self.sayable(speaker, topic).lines.iter().any(|&i| self.can_say(speaker, Some(FormId::PLAYER_REF), i))
     }
 
+    /// [`Game::has_greeting`] gone through while `more` says there is time: None when lines are
+    /// left for the next call. A slow machine takes 50 ms over all of them at once.
+    pub fn greeting_step(&mut self, scan: &mut GreetingScan, speaker: FormId, mut more: impl FnMut() -> bool) -> Option<bool> {
+        let Some(topic) = self.data.greeting else { return Some(false) };
+        if scan.lines.is_none() {
+            scan.lines = Some(self.sayable(speaker, topic));
+            if !more() {
+                return None;
+            }
+        }
+        let lines = std::sync::Arc::clone(scan.lines.as_ref()?);
+        let outer = self.quest_cond_memo.replace(std::mem::take(&mut scan.memo));
+        let mut found = Some(false);
+        while scan.at < lines.lines.len() {
+            let end = lines.group_end(scan.at);
+            if lines.lines[scan.at..end].iter().any(|&i| self.can_say(speaker, Some(FormId::PLAYER_REF), i)) {
+                found = Some(true);
+                break;
+            }
+            scan.at = end;
+            if !more() {
+                found = None;
+                break;
+            }
+        }
+        scan.memo = std::mem::replace(&mut self.quest_cond_memo, outer).unwrap_or_default();
+        found
+    }
+
+    /// [`Game::start_dialogue`] for the player's own talk, just after `scan` found a greeting
+    /// ([`Game::greeting_step`]): the lines it refused are not asked again.
+    pub fn start_dialogue_found(&mut self, actor: FormId, scan: &GreetingScan) -> Result<FormId, String> {
+        let first = scan.lines.as_ref().and_then(|l| l.lines.get(scan.at));
+        self.greeting_from = first.map(|&line| (actor, line));
+        let r = self.start_dialogue(actor, None);
+        self.greeting_from = None;
+        r
+    }
+
+    /// Whether `actor` may start its talk with the player now ([`Game::force_greet`]): on a slow
+    /// machine its greeting is looked for over a few steps first ([`Game::greet_budget_us`]). All
+    /// of it in one step held a frame of the Vita for 30 ms (the Tops' greeter, 2026-12-28).
+    pub fn greet_ready(&mut self, actor: FormId, topic: Option<FormId>) -> bool {
+        if self.greet_budget_us == 0 || (topic.is_some() && topic != self.data.greeting) || self.dialogue.is_some() || self.coop_guest {
+            return true;
+        }
+        let speaker = self.talker(actor).0;
+        let mut scan = match self.greet_ahead.take() {
+            Some((who, scan)) if who == speaker => scan,
+            _ => GreetingScan::default(),
+        };
+        let (t, budget) = (std::time::Instant::now(), self.greet_budget_us);
+        let found = self.greeting_step(&mut scan, speaker, || (t.elapsed().as_micros() as u64) < budget);
+        self.greet_ahead = Some((speaker, scan));
+        found.is_some()
+    }
+
     /// [`Game::select_line`] among the lines `keep` accepts: the others count as lines
     /// the speaker cannot say.
     pub(crate) fn select_line_where(&mut self, speaker: FormId, listener: Option<FormId>, topic: FormId, keep: impl Fn(&InfoDef) -> bool) -> Option<FormId> {
@@ -613,7 +679,8 @@ impl<'a> Game<'a> {
         let listener = listener.map(|l| self.conditions_target(l));
         let kept = |i: &FormId| !(lead_only && dv.is_follow_up(i)) && dv.info(i).is_some_and(keep);
         let lines = &groups.lines;
-        let mut at = 0;
+        let known = self.greeting_from.take_if(|(who, _)| *who == speaker);
+        let mut at = known.and_then(|(_, first)| lines.iter().position(|&i| i == first)).unwrap_or(0);
         while at < lines.len() {
             let end = groups.group_end(at);
             // A plain line is a group of one; a Random pool may be more.
@@ -793,7 +860,13 @@ impl<'a> Game<'a> {
     /// during conversation", so by default the player does not move; hypothesis: the
     /// same for a Dialogue package; docs/spec-notes/dialogue.md §5].
     pub fn force_greet(&mut self, actor: FormId, topic: Option<FormId>) -> Result<FormId, String> {
-        self.open_dialogue(actor, topic, true).map(|(info, _)| info)
+        let speaker = self.talker(actor).0;
+        let scan = self.greet_ahead.take().filter(|(who, _)| *who == speaker && (topic.is_none() || topic == self.data.greeting));
+        let first = scan.and_then(|(_, s)| s.lines.as_ref().and_then(|l| l.lines.get(s.at).copied()));
+        self.greeting_from = first.map(|line| (speaker, line));
+        let r = self.open_dialogue(actor, topic, true).map(|(info, _)| info);
+        self.greeting_from = None;
+        r
     }
 
     /// A successful interaction with the woken actor fulfils its pending wake-and-talk.
