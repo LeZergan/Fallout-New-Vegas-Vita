@@ -1016,7 +1016,8 @@ pub struct GameData {
     /// SCPT FormID → unit.
     pub scripts: FormMap<UnitId>,
     pub quests: BTreeMap<FormId, QuestDef>,
-    pub infos: HashMap<FormId, InfoDef>,
+    /// (A tree, its nodes full: the hash table of these was half empty, 6 MiB on a machine with 288.)
+    pub infos: BTreeMap<FormId, InfoDef>,
     /// The dialogue lines (INFO) of each topic (DIAL), in topic order: the order of the
     /// plugin that first defines each line, then its place in that file, then each line a
     /// later plugin adds moved up behind the line its Previous INFO (PNAM) names
@@ -1041,7 +1042,7 @@ pub struct GameData {
     /// (`Game::select_line`, dialogue.md §3.4).
     pub follow_up_targets: HashSet<FormId>,
     /// Every topic (DIAL) from its winning record.
-    pub topic_defs: HashMap<FormId, TopicDef>,
+    pub topic_defs: BTreeMap<FormId, TopicDef>,
     /// The top-level topics of type Topic, in the order they are offered: priority,
     /// highest first, then record order ([`TopicDef::order`]).
     pub top_level: Vec<FormId>,
@@ -1093,7 +1094,7 @@ pub struct GameData {
     pub object_bounds: HashMap<FormId, [i16; 6]>,
     /// The name the player sees (FULL) of every winning record that has one.
     pub full_names: HashMap<FormId, String>,
-    pub sigs: FormMap<[u8; 4]>,
+    pub sigs: fnv_sim::sig_map::SigMap,
     /// Lazy cache for [`GameData::forms_of_type`], keyed by form type code, populated on
     /// first query so repeat `GetLoadedTypeArray` calls avoid scanning all `sigs` [design].
     forms_by_type_cache: std::sync::RwLock<HashMap<i32, Vec<FormId>>>,
@@ -1803,7 +1804,8 @@ pub type Fields = Vec<([u8; 4], Json)>;
 #[derive(fnv_snap::Snap)]
 pub struct RecordFields {
     schema: Schema,
-    records: HashMap<FormId, (Record, OnceLock<Fields>)>,
+    /// (A tree for its full nodes, like [`GameData::infos`]: 5 MiB where a hash table took 9.)
+    records: BTreeMap<FormId, (Record, OnceLock<Fields>)>,
 }
 
 impl RecordFields {
@@ -2117,13 +2119,13 @@ impl GameData {
             unit_by_key: HashMap::new(),
             scripts: FormMap::default(),
             quests: BTreeMap::new(),
-            infos: HashMap::new(),
+            infos: BTreeMap::new(),
             topics: HashMap::new(),
             lines_moved_by_previous: 0,
             shared_lines: HashMap::new(),
             linked_from: HashMap::new(),
             follow_up_targets: HashSet::new(),
-            topic_defs: HashMap::new(),
+            topic_defs: BTreeMap::new(),
             top_level: Vec::new(),
             greeting: None,
             goodbye: None,
@@ -2148,7 +2150,7 @@ impl GameData {
             object_bounds,
             form_flags,
             full_names: HashMap::new(),
-            sigs: FormMap::default(),
+            sigs: Default::default(),
             forms_by_type_cache: std::sync::RwLock::new(HashMap::new()),
             ini_texts: Vec::new(),
             record_fields,
@@ -2853,7 +2855,7 @@ impl GameData {
 /// order wins); missing INFOs are skipped. A topic with a valid pair under no QSTI keeps
 /// the topic-wide merge (the index as a place in the whole list). Maps here are lookups
 /// only: the order comes from the stored lines, the QSTI list and sorted keys.
-fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, TopicDef>, infos: &HashMap<FormId, InfoDef>) -> HashMap<FormId, Vec<FormId>> {
+fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &BTreeMap<FormId, TopicDef>, infos: &BTreeMap<FormId, InfoDef>) -> HashMap<FormId, Vec<FormId>> {
     let mut out = HashMap::new();
     for (id, t) in defs {
         let mut pairs: Vec<_> = t.shared_infos.iter().filter(|s| s.info.is_some_and(|i| infos.contains_key(&i))).collect();
@@ -2937,7 +2939,7 @@ fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, To
 
 /// [`GameData::linked_from`]: each line with a Link From list puts its topic under
 /// every topic the list names, once, in the topics' record order.
-fn linked_from(defs: &HashMap<FormId, TopicDef>, infos: &HashMap<FormId, InfoDef>) -> HashMap<FormId, Vec<FormId>> {
+fn linked_from(defs: &BTreeMap<FormId, TopicDef>, infos: &BTreeMap<FormId, InfoDef>) -> HashMap<FormId, Vec<FormId>> {
     let mut out: HashMap<FormId, Vec<FormId>> = HashMap::new();
     for i in infos.values().filter(|i| !i.link_from.is_empty()) {
         let Some(t) = i.topic else { continue };
@@ -2978,7 +2980,7 @@ type TopicLines = (
 /// straight behind it), a PNAM 0 line from a later plugin (left at the end), and broken
 /// chains (left in file order)].
 /// Returns how many lines it moved.
-pub fn follow_previous(list: &mut Vec<FormId>, first_plugin: &HashMap<FormId, usize>, infos: &HashMap<FormId, InfoDef>) -> usize {
+pub fn follow_previous(list: &mut Vec<FormId>, first_plugin: &HashMap<FormId, usize>, infos: &BTreeMap<FormId, InfoDef>) -> usize {
     let plugin = |i: &FormId| first_plugin.get(i).copied().unwrap_or(usize::MAX);
     let mut out: Vec<FormId> = Vec::with_capacity(list.len());
     let mut moved: std::collections::HashSet<FormId> = std::collections::HashSet::new();

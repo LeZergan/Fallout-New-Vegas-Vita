@@ -1235,7 +1235,7 @@ impl Game<'_> {
             reference,
             cell: cell?,
             pos,
-            rot: placed.and_then(|p| p.primitive).map(|_| rot),
+            rot: placed.and_then(|p| p.primitive.as_ref()).map(|_| rot),
         })
     }
 

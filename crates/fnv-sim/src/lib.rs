@@ -29,6 +29,7 @@ pub mod race_merge;
 pub mod refs;
 pub mod sample;
 pub mod settings;
+pub mod sig_map;
 pub mod world;
 pub mod zones;
 

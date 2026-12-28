@@ -176,7 +176,9 @@ pub struct PlacedRef {
     pub health: Option<f32>,
     pub owner: Option<FormId>,
     pub lock: Option<Lock>,
-    pub teleport: Option<Teleport>,
+    /// (In a box, like `primitive` and `radio`: few of some 90,000 references have one, and each kept 64 bytes free for
+    /// them, 5.5 MiB in all.)
+    pub teleport: Option<Box<Teleport>>,
     pub enable_parent: Option<EnableParent>,
     pub linked: Option<FormId>,
     /// XPRD: seconds an actor waits at this patrol point before going on to the next
@@ -196,7 +198,7 @@ pub struct PlacedRef {
     /// XPRM, when it is a box or a sphere (not written to JSON: the tools' output
     /// stays as it was).
     #[serde(skip)]
-    pub primitive: Option<Primitive>,
+    pub primitive: Option<Box<Primitive>>,
     /// XAPR, one per parent (not written to JSON).
     #[serde(skip)]
     pub activate_parents: Vec<ActivateParent>,
@@ -232,7 +234,7 @@ pub struct PlacedRef {
     pub map_marker: Option<MapMarker>,
     /// XRDO: a radio station's broadcast. Not written to JSON.
     #[serde(skip)]
-    pub radio: Option<RadioData>,
+    pub radio: Option<Box<RadioData>>,
 }
 
 impl PlacedRef {
@@ -528,7 +530,7 @@ impl RefTable {
     /// teleport, or one whose partner is not placed in a cell.
     pub fn door_link(&self, door: FormId) -> Option<DoorLink> {
         let p = self.get(door)?;
-        let tp = p.teleport?;
+        let tp = p.teleport.as_deref().copied()?;
         let from_cell = p.cell?;
         let to_cell = self.teleport_cell(&tp)?;
         let kind = match (self.world_of(from_cell), self.world_of(to_cell)) {
@@ -538,7 +540,7 @@ impl RefTable {
             (Some(a), Some(b)) if a == b => LinkKind::SameWorld,
             (Some(_), Some(_)) => LinkKind::WorldGate,
         };
-        let mutual = self.get(tp.door).and_then(|d| d.teleport).is_some_and(|t| t.door == door);
+        let mutual = self.get(tp.door).and_then(|d| d.teleport.as_ref()).is_some_and(|t| t.door == door);
         Some(DoorLink { door, to_door: tp.door, from_cell, to_cell, kind, mutual })
     }
 
@@ -697,7 +699,7 @@ fn load_ref(
         health: first(&d, b"XHLP").and_then(serde_json::Value::as_f64).map(|h| h as f32),
         owner: fid(first(&d, b"XOWN"), "XOWN", issues),
         lock,
-        teleport,
+        teleport: teleport.map(Box::new),
         enable_parent,
         linked: fid(first(&d, b"XLKR"), "XLKR", issues),
         patrol_idle: first(&d, b"XPRD").and_then(|v| v.as_f64()).map(|x| x as f32),
@@ -712,7 +714,7 @@ fn load_ref(
                 Some("Sphere") => true,
                 _ => return None,
             };
-            Some(Primitive { sphere, bounds: vec3(v.get("bounds"))?.map(f32::abs) })
+            Some(Box::new(Primitive { sphere, bounds: vec3(v.get("bounds"))?.map(f32::abs) }))
         }),
         activate_parents: all(&d, b"XAPR")
             .filter_map(|v| Some(ActivateParent { reference: fid(v.get("reference"), "XAPR", issues)?, delay: num(v, "delay").unwrap_or(0.0) as f32 }))
@@ -727,12 +729,12 @@ fn load_ref(
             flags: first(&d, b"FNAM").and_then(code).unwrap_or(0) as u8,
             kind: all(&d, b"TNAM").find_map(|v| v.get("marker_type").and_then(code)).unwrap_or(0) as u8,
         }),
-        radio: first(&d, b"XRDO").map(|v| RadioData {
+        radio: first(&d, b"XRDO").map(|v| Box::new(RadioData {
             radius: num(v, "range_radius").unwrap_or(0.0) as f32,
             range: v.get("broadcast_range_type").and_then(broadcast_range_code).unwrap_or(0) as u32,
             static_percent: num(v, "static_percentage").unwrap_or(0.0) as f32,
             position_ref: fid(v.get("position_reference"), "XRDO", issues),
-        }),
+        })),
     })
 }
 
@@ -763,7 +765,7 @@ mod tests {
             id: FormId(id), sig: *b"REFR", edid: None, base: FormId(0x100), cell: Some(FormId(cell)), stored_in: Some(FormId(cell)),
             plugin: 0, flags: 0, in_persistent_group: false, pos: [10.0, 10.0, 0.0], rot: [0.0; 3], scale: None, count: None, ammo: None,
             health: None, owner: None, lock: None,
-            teleport: to.map(|d| Teleport { door: FormId(d), pos: [10.0, 10.0, 0.0], rot: [0.0; 3], no_alarm: false }),
+            teleport: to.map(|d| Box::new(Teleport { door: FormId(d), pos: [10.0, 10.0, 0.0], rot: [0.0; 3], no_alarm: false })),
             enable_parent: None, linked: None, patrol_idle: None, patrol_topic: None, merchant_container: None, marker_reputation: None,
             open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false, prompt: None, radiation: None,
             radius: None, encounter_zone: None, level_modifier: None, map_marker: None, radio: None,

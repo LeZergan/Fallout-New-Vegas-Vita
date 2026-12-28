@@ -279,7 +279,7 @@ fn seamless_doors(lo: &LoadOrder, schema: &Schema, forms: &FormStore, refs: &Ref
         // The opening staging weighs the eye against: the bounds facing the arrival marker
         // (the partner's XTEL); none for a door that is not upright or has no bounds.
         let record = fnv_world::placed::door_record(lo, schema, p.base.0);
-        let marker = p.teleport.and_then(|tp| refs.get(tp.door)).and_then(|q| q.teleport).filter(|t| t.door == p.id).map(|t| t.pos);
+        let marker = p.teleport.as_ref().and_then(|tp| refs.get(tp.door)).and_then(|q| q.teleport.as_ref()).filter(|t| t.door == p.id).map(|t| t.pos);
         let frame = record.as_ref().and_then(|d| d.bounds).and_then(|b| door_frame(p.pos, p.rot, p.scale.unwrap_or(1.0), b, marker.unwrap_or(p.pos)));
         rows.push(json!({
             "door": p.id.to_string(), "edid": p.edid, "model": record.and_then(|d| d.model),
@@ -305,8 +305,8 @@ fn doors(ix: &fnv_world::WorldIndex, refs: &RefTable) -> Value {
     let mut pairs: BTreeMap<String, u64> = BTreeMap::new();
     let mut cross = Vec::new();
     for p in refs.refs.values() {
-        let Some(tp) = p.teleport else { continue };
-        let to_cell = refs.teleport_cell(&tp);
+        let Some(tp) = p.teleport.as_deref() else { continue };
+        let to_cell = refs.teleport_cell(tp);
         let (from_w, to_w) = (p.cell.and_then(|c| refs.world_of(c)), to_cell.and_then(|c| refs.world_of(c)));
         let kind = match (from_w, to_w, to_cell) {
             (_, _, None) => "unresolved",
@@ -332,7 +332,7 @@ fn doors(ix: &fnv_world::WorldIndex, refs: &RefTable) -> Value {
                 "to_cell_name": to_cell.and_then(cell_name),
                 "to_pos": tp.pos,
                 "to_rot": tp.rot,
-                "back": refs.get(tp.door).and_then(|d| d.teleport).is_some_and(|t| t.door == p.id),
+                "back": refs.get(tp.door).and_then(|d| d.teleport.as_ref()).is_some_and(|t| t.door == p.id),
                 "lock": p.lock.map(|l| json!({"level": l.level, "key": l.key.map(|k| k.to_string())})),
             }));
         }
@@ -504,11 +504,11 @@ fn forms_report(lo: &LoadOrder, forms: &FormStore, refs: &RefTable) -> Value {
             };
             bump(&mut pgre, class);
         }
-        if let Some(t) = r.teleport {
+        if let Some(t) = r.teleport.as_deref() {
             let class = match refs.get(t.door) {
                 None => "destination missing".to_string(),
                 Some(d) if forms.sig(d.base) != Some(*b"DOOR") => "destination not a door".into(),
-                Some(d) => match d.teleport {
+                Some(d) => match d.teleport.as_deref() {
                     Some(back) if back.door == r.id => "reciprocal".into(),
                     Some(_) => "destination teleports elsewhere".into(),
                     None => "destination has no teleport".into(),

@@ -11,7 +11,7 @@ fn load_door(id: FormId, cell: FormId, to: FormId, pos: [f32; 3], rot: [f32; 3])
         id, sig: *b"REFR", edid: None, base: DOOR, cell: Some(cell), stored_in: Some(cell),
         plugin: 0, flags: 0, in_persistent_group: false, pos: [0.0; 3], rot: [0.0; 3], scale: None, count: None, ammo: None,
         health: None, owner: None, lock: None,
-        teleport: Some(Teleport { door: to, pos, rot, no_alarm: false }),
+        teleport: Some(Box::new(Teleport { door: to, pos, rot, no_alarm: false })),
         enable_parent: None, linked: None, patrol_idle: None, patrol_topic: None, merchant_container: None, marker_reputation: None,
         open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false, prompt: None, radiation: None,
         radius: None, encounter_zone: None, level_modifier: None, map_marker: None, radio: None,

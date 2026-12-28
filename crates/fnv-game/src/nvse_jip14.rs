@@ -528,7 +528,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // -1 for a reference with no primitive [observed: jip14 primitivebound.doc].
         "getprimitivebound" | "setprimitivebound" => {
             let (Some(r), Some(a)) = (subject, axis(args, 0)) else { return Some(Ok(zero)) };
-            let own = g.world.placed.get(r).and_then(|p| p.primitive).map(|p| ScriptPrimitive { shape: if p.sphere { 2 } else { 1 }, bounds: p.bounds });
+            let own = g.world.placed.get(r).and_then(|p| p.primitive.as_ref()).map(|p| ScriptPrimitive { shape: if p.sphere { 2 } else { 1 }, bounds: p.bounds });
             let none = if name == "getprimitivebound" { -1.0 } else { 0.0 };
             let Some(mut p) = g.other.jip14.primitives.get(&r).copied().or(own) else { return Some(Ok(XVal::Num(none))) };
             if name == "setprimitivebound" {

@@ -412,7 +412,7 @@ pub const BASE_SIGS: &[&[u8; 4]] = &[
 pub struct FormStore {
     pub bases: BTreeMap<FormId, BaseForm>,
     /// Signature of the winning record of every global FormID.
-    pub sigs: HashMap<FormId, [u8; 4]>,
+    pub sigs: crate::sig_map::SigMap,
     /// Lower-case Editor ID -> FormID, for the base forms and globals.
     pub edids: HashMap<String, FormId>,
     /// GLOB values as authored.

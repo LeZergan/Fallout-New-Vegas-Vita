@@ -129,7 +129,7 @@ impl Game<'_> {
 
     /// A station reference's radio data as it stands: a script's, else XRDO's.
     pub fn radio_data(&self, r: FormId) -> Option<fnv_sim::refs::RadioData> {
-        self.other.lutana.lu2.radio.get(&r).copied().or_else(|| self.world.placed.get(r).and_then(|p| p.radio))
+        self.other.lutana.lu2.radio.get(&r).copied().or_else(|| self.world.placed.get(r).and_then(|p| p.radio.as_deref().copied()))
     }
 
     /// Change a station's radio data, and the copy GetAvailableRadios reads

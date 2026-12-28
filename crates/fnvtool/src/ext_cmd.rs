@@ -727,7 +727,7 @@ pub(crate) fn report(units: &[ScriptUnit], cat: &Catalogue, table: &FunctionTabl
     let mut per: BTreeMap<String, PluginUse> = order.iter().map(|p| (p.clone(), PluginUse::default())).collect();
     // Units with neither compiled bytes nor source (empty result scripts) are not scripts.
     for u in units.iter().filter(|u| u.has_scda || u.source.is_some()) {
-        let p = per.entry(u.plugin.clone()).or_default();
+        let p = per.entry(u.plugin.to_string()).or_default();
         p.units += 1;
         match &u.source {
             Some(src) => {

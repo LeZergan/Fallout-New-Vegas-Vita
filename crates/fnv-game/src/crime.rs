@@ -1294,7 +1294,7 @@ impl Game<'_> {
     /// the player leaves it; any other door ends an earlier excuse (module notes).
     pub fn arrived_through(&mut self, door: FormId, cell: Option<FormId>) {
         self.note_player_door(door);
-        let no_alarm = self.world.placed.get(door).and_then(|p| p.teleport).is_some_and(|t| t.no_alarm);
+        let no_alarm = self.world.placed.get(door).and_then(|p| p.teleport.as_ref()).is_some_and(|t| t.no_alarm);
         self.crimes.no_alarm_cell = cell.filter(|_| no_alarm);
         if let Some(cell) = self.crimes.no_alarm_cell {
             self.crimes.notes.push(Note::NoAlarm { door, cell });

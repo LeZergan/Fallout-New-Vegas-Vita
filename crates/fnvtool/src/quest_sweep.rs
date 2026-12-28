@@ -472,7 +472,7 @@ pub fn extract(data: &GameData, refs: &RefTable, nav: Option<&fnv_nav::NavRecord
     for (id, e) in &data.edid_of {
         f.edids.insert(id.0, e.clone());
     }
-    for (id, s) in &data.sigs {
+    for (id, s) in data.sigs.iter() {
         f.sigs.insert(id.0, String::from_utf8_lossy(s).into_owned());
     }
     f.greeting = data.greeting.map(|x| x.0);
@@ -585,7 +585,7 @@ pub fn extract(data: &GameData, refs: &RefTable, nav: Option<&fnv_nav::NavRecord
                 enable_parent: r.enable_parent.map(|e| e.reference.0),
                 lock: r.lock.map(|l| (l.level, l.key.map(|k| k.0))),
                 teleport: r.teleport.is_some(),
-                radius: r.primitive.map(|p| if p.sphere { p.bounds[0] } else { p.bounds[0].max(p.bounds[1]) }),
+                radius: r.primitive.as_ref().map(|p| if p.sphere { p.bounds[0] } else { p.bounds[0].max(p.bounds[1]) }),
                 nav_near: None,
             },
         );

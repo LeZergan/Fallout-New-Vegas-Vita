@@ -405,7 +405,7 @@ impl Game<'_> {
         if let Some(&t) = self.other.doors.get(&door) {
             return Some(t);
         }
-        let t = self.world.placed.get(door)?.teleport?;
+        let t = self.world.placed.get(door)?.teleport.as_deref()?;
         Some((t.door, t.pos, t.rot[2]))
     }
 }

@@ -77,7 +77,7 @@ struct Mesh {
 }
 
 impl CoverMeshes {
-    pub(crate) fn build(source: &CoverMeshSource, sigs: &fnv_sim::form::FormMap<[u8; 4]>) -> Self {
+    pub(crate) fn build(source: &CoverMeshSource, sigs: &fnv_sim::sig_map::SigMap) -> Self {
         let mut cells: BTreeMap<FormId, Vec<Mesh>> = BTreeMap::new();
         for raw in &source.raw {
             let mut cell = None;

@@ -309,7 +309,7 @@ fn trigger_primitive(game: &Game, reference: FormId) -> Option<(bool, [f32; 3])>
     if let Some((sphere, bounds)) = game.script_primitive(reference) {
         return Some((sphere, bounds.map(f32::abs)));
     }
-    let prim = game.world.placed.get(reference)?.primitive?;
+    let prim = game.world.placed.get(reference)?.primitive.as_deref()?;
     Some((prim.sphere, prim.bounds.map(f32::abs)))
 }
 

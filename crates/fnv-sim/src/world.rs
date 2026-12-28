@@ -1074,7 +1074,7 @@ impl<'a> World<'a> {
         if base.and_then(|b| self.forms.sig(b)).as_ref() != Some(b"DOOR") {
             return id;
         }
-        placed.and_then(|p| p.teleport).map(|t| t.door).filter(|&d| self.own_lock_of(d).is_some()).unwrap_or(id)
+        placed.and_then(|p| p.teleport.as_ref()).map(|t| t.door).filter(|&d| self.own_lock_of(d).is_some()).unwrap_or(id)
     }
 
     fn own_lock_of(&self, id: FormId) -> Option<LockState> {
@@ -3160,7 +3160,7 @@ impl<'a> World<'a> {
         let outcome = match &base.data {
             BaseData::Item(_) => unreachable!("items are handled above"),
             BaseData::Container(_) => Outcome::OpenedContainer { container: target },
-            BaseData::Door(_) => match self.placed.get(target).and_then(|p| p.teleport) {
+            BaseData::Door(_) => match self.placed.get(target).and_then(|p| p.teleport.as_deref().copied()) {
                 Some(tp) => {
                     let door_cell = match self.placed.get(tp.door) {
                         Some(d) => d.cell,
