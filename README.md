@@ -26,6 +26,7 @@ Measured on a real Vita at 960x544 with its normal clocks, by what the screen sh
 | Wasteland, Goodsprings, Primm, Novac, Jacobstown | 29.96 or more | 29.5 |
 | Strip, Freeside, casinos, vault, by day and by night | 29.93 or more | 29.5 |
 | Normal fights | 29.97 | 30 |
+| Ending slides and credits | 29.96 | 30 |
 | Hoover Dam battle | 29.7 | 27.5 |
 | Thirty people fighting at once | 29.1 | 25.5 |
 
