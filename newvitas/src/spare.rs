@@ -61,6 +61,14 @@ pub fn crumbs(kib: usize) -> usize {
     all.len()
 }
 
+/// Takes `mib` of the heap in pieces of 4 KiB, for good (a test); how many there were.
+#[cfg(feature = "devscript")]
+pub fn fill(mib: usize) -> usize {
+    let l = Layout::from_size_align(4 << 10, 8).unwrap();
+    // SAFETY: plain blocks, never given back.
+    (0..mib * 256).take_while(|_| !std::hint::black_box(unsafe { System.alloc(l) }).is_null()).count() / 256
+}
+
 /// The game runs: what stays for good has been made ([`first`]).
 static RUNS: AtomicBool = AtomicBool::new(false);
 

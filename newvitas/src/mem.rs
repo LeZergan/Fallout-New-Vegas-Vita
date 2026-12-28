@@ -239,7 +239,10 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
         mib(gl_spare_free as u64),
     );
     #[cfg(all(target_os = "vita", feature = "devscript"))]
-    crate::info!("MEM largest block of the heap to be had: {:.1} MiB; large pieces: {:.1} of {:.0} MiB free", mib(largest() as u64), mib(crate::spare::free() as u64), mib(crate::spare::BYTES as u64));
+    crate::info!(
+        "MEM largest block of the heap to be had: {:.1} MiB; large pieces: {:.1} of {:.0} MiB free; sounds: {:.1} of {:.0} MiB free",
+        mib(largest() as u64), mib(crate::spare::free() as u64), mib(crate::spare::BYTES as u64), mib(crate::sound_room::free() as u64), mib(crate::sound_room::BYTES as u64)
+    );
     #[cfg(target_os = "vita")]
     {
         let (waits, lifts, worst) = crate::heap_lock::take_waits();
@@ -318,15 +321,13 @@ fn as_it_was() -> bool {
 pub static KEEP_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Gives what the heap has over ([`config::HEAP_RESERVE`]) to the files kept in memory
-/// (`nvv_cooked::keep`), or takes it back; the decoded sound effects (`sounds`: the bytes of those
-/// that may go) are held within what is left over too, never under [`config::SOUNDS_LEAST`]: 18 MiB
-/// of them stayed while the heap ran out at Gomorrah's door (run92, 2026-12-23). Every few seconds
-/// and at every door: the count walks the free chunks.
+/// (`nvv_cooked::keep`), or takes it back. (The decoded sounds have a block of their own, `crate::sound_room`.) Every few
+/// seconds and at every door: the count walks the free chunks.
 /// `loading`: behind a loading picture. What is kept goes when the room for it shrinks, so it
 /// does not shrink there while the heap has some left (`keep::release` still frees it in need).
-/// A heap whose free memory lies in small pieces only gives up all of both, however much it is:
-/// the pieces beside them grow together again.
-pub fn balance(sounds: usize, loading: bool) {
+/// A heap whose free memory lies in small pieces only gives all of it up, however much it is:
+/// the pieces beside it grow together again.
+pub fn balance(loading: bool) {
     use nvv_cooked::keep;
     let used = unsafe { sys::mallinfo() }.uordblks;
     // With what the large pieces' own block has over the last resort.
@@ -340,12 +341,12 @@ pub fn balance(sounds: usize, loading: bool) {
     if asked > 0 {
         crate::info!("Memory: the heap had no piece {asked} times, the last of {last} bytes; {:.1} MiB of the spare block in use", mib(out as u64));
     }
-    // For half a minute (this is asked every three seconds): given back at once the sounds would
-    // be read and dropped by turns.
+    // For half a minute (this is asked every three seconds): given back at once the files kept
+    // would be read and dropped by turns.
     static BROKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let was = BROKEN.load(std::sync::atomic::Ordering::Relaxed);
     // Not for what still lies in the spare block: a block that stays there for good would hold
-    // the files and the sounds off for good, and letting them go does not move it.
+    // the files off for good, and letting them go does not move it.
     // Nor for a heap in small pieces alone: the large ones have a block of their own (`crate::spare::first`); a place is
     // read one square after the other then.
     let whole = whole();
@@ -353,14 +354,12 @@ pub fn balance(sounds: usize, loading: bool) {
     let now = if asked > 0 || (!whole && as_it_was()) { 10 } else { was.saturating_sub(1) };
     BROKEN.store(now, std::sync::atomic::Ordering::Relaxed);
     if (was > 0) != (now > 0) {
-        crate::info!("Memory: {}", if now > 0 { "in small pieces only: the files kept and the sounds go" } else { "whole pieces for a while now" });
+        crate::info!("Memory: {}", if now > 0 { "in small pieces only: the files kept go" } else { "whole pieces for a while now" });
     }
     if now > 0 {
-        nvv_game::sound::set_room(config::SOUNDS_LEAST);
         keep::set_budget(0);
         return;
     }
-    nvv_game::sound::set_room((free + keep::held() + sounds).saturating_sub(config::HEAP_RESERVE).max(config::SOUNDS_LEAST));
     let budget = (keep::budget() + free).saturating_sub(config::HEAP_RESERVE).min(config::KEEP_MOST);
     #[cfg(feature = "devscript")]
     let budget = if KEEP_OFF.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { budget };
@@ -465,9 +464,16 @@ pub fn no_memory(l: std::alloc::Layout) {
     }
 }
 
+/// A block for `l` of those with memory of their own: the decoded sounds' pieces, the large ones. Null: the heap's.
+#[inline]
+fn own_room(l: std::alloc::Layout) -> *mut u8 {
+    let p = crate::sound_room::take(l);
+    if p.is_null() { crate::spare::first(l) } else { p }
+}
+
 impl Guarded {
     unsafe fn system(&self, l: std::alloc::Layout) -> *mut u8 {
-        let p = crate::spare::first(l);
+        let p = own_room(l);
         if !p.is_null() {
             return p;
         }
@@ -507,7 +513,7 @@ impl Guarded {
             }
             return q;
         }
-        let p = crate::spare::first(l);
+        let p = own_room(l);
         if !p.is_null() {
             unsafe { p.write_bytes(0, l.size()) };
             return p;
@@ -537,6 +543,9 @@ impl Guarded {
         if crate::spare::holds(p) {
             return crate::spare::give(p);
         }
+        if crate::sound_room::holds(p) {
+            return crate::sound_room::give(p);
+        }
         if let Some((class, size)) = crate::small_cache::class_of(l) {
             if !crate::small_cache::keep(p, class) {
                 unsafe { crate::small_cache::free(p, size) };
@@ -556,6 +565,14 @@ impl Guarded {
             if !q.is_null() {
                 unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(n)) };
                 crate::snap_pool::give(p, l);
+            }
+            return q;
+        }
+        if crate::sound_room::holds(p) {
+            let q = unsafe { self.alloc_(new_l) };
+            if !q.is_null() {
+                unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(n)) };
+                crate::sound_room::give(p);
             }
             return q;
         }
@@ -588,7 +605,7 @@ impl Guarded {
             }
             return q;
         }
-        let q = crate::spare::first(new_l);
+        let q = own_room(new_l);
         if !q.is_null() {
             unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(n)) };
             unsafe { self.dealloc_(p, l) };

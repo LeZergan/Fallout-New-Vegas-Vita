@@ -16,6 +16,8 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 static BY_SIZE: [AtomicUsize; 66] = [const { AtomicUsize::new(0) }; 66];
 static EVER: AtomicUsize = AtomicUsize::new(0);
 static BIG: AtomicUsize = AtomicUsize::new(0);
+/// Live blocks of 513 to 16,384 bytes by their very size, in steps of 8.
+static MIDDLE: [AtomicUsize; 2049] = [const { AtomicUsize::new(0) }; 2049];
 
 fn sized(l: usize, more: bool) {
     let k = l.div_ceil(8).min(65);
@@ -23,6 +25,9 @@ fn sized(l: usize, more: bool) {
     add(&BY_SIZE[k], 1);
     if k == 65 {
         add(&BIG, l);
+        if l <= 16384 {
+            add(&MIDDLE[l.div_ceil(8)], 1);
+        }
     }
     if more {
         EVER.fetch_add(1, Ordering::Relaxed);
@@ -95,6 +100,11 @@ fn main() {
     println!("game.snap held: {:.1} MiB in {} blocks (peak while reading {:.1} MiB)", mib(whole), COUNT.load(Ordering::Relaxed), mib(peak));
     let (heap, pool, big) = costs();
     println!("  small blocks: {:.1} MiB as the Vita's heap keeps them, {:.1} MiB in a pool; bigger ones {:.1} MiB; {} blocks asked for in all", mib(heap), mib(pool), mib(big), EVER.load(Ordering::Relaxed));
+    let mut most: Vec<(usize, usize)> = MIDDLE.iter().enumerate().map(|(k, n)| (k * 8 * n.load(Ordering::Relaxed), k * 8)).collect();
+    most.sort_unstable_by(|a, b| b.cmp(a));
+    for (bytes, size) in most.iter().take(16) {
+        println!("  {:.1} MiB in {} blocks of {size} bytes", mib(*bytes), bytes / size.max(&1));
+    }
     // With a save slot: what the running game adds on top (as `src/gamelayer.rs` restores it).
     if let Some(slot) = std::env::args().nth(2) {
         let st: &'static State = Box::leak(Box::new(s));
@@ -115,6 +125,11 @@ fn main() {
         println!("running game: world {:.1} MiB, world + game {:.1} MiB, after 300 ticks {:.1} MiB", mib(w), mib(after), mib(ticked));
         return;
     }
+
+    println!(
+        "  entries: sigs {}, lines {}, topics {}, record fields {}, packages {}; on this machine a reference takes {} B",
+        s.2.sigs.len(), s.2.infos.len(), s.2.topic_defs.len(), s.2.record_fields.len(), s.2.package_defs.len(), size_of::<fnv_sim::refs::PlacedRef>()
+    );
 
     // Inside the script units: the source text, the compiled bytes, the decoded program.
     {

@@ -594,6 +594,12 @@ impl Script {
                 crate::info!("Script: {taken} MiB of the GPU's memory taken");
                 true
             }
+            // `fill <MiB>` of the heap are in use from now on, as after so many quests and places.
+            "fill" => {
+                let mib = num(1, 19.0) as usize;
+                crate::info!("Script: {} of {mib} MiB of the heap filled", crate::spare::fill(mib));
+                true
+            }
             // The heap's free memory in pieces of `crumbs <KiB>` at most, as after an hour of places.
             "crumbs" => {
                 let n = crate::spare::crumbs(num(1, 448.0) as usize);

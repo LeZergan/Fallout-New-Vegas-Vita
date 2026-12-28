@@ -118,7 +118,11 @@ impl Pour {
             if at.is_null() { ffi::vglForceAllocAligned(256, len as u32, 1) } else { at }
         }
         .cast::<u8>();
-        (!at.is_null()).then_some(Pour { at, len, done: 0 })
+        // Not `then_some(Pour { .. })`: that is made, and dropped (null given back to vitaGL), in either case.
+        if at.is_null() {
+            return None;
+        }
+        Some(Pour { at, len, done: 0 })
     }
 
     #[cfg(not(target_os = "vita"))]

@@ -64,7 +64,13 @@ impl Pool {
         let l = Layout::from_size_align(len, 64).ok().filter(|_| len > 0)?;
         // SAFETY: a layout of more than no bytes.
         let at = unsafe { System.alloc(l) };
-        (!at.is_null()).then_some(Pool { at, len })
+        // Not `then_some(Pool { .. })`: made in either case, the one without memory was dropped, which gives a null
+        // block back; the compiler may take that as never happening, and left the question out. The first file kept
+        // was then written to address 0 (Vita, crumb3-s49, 2026-12-29).
+        if at.is_null() {
+            return None;
+        }
+        Some(Pool { at, len })
     }
 
     fn write(&mut self, off: usize, b: &[u8]) {
@@ -315,6 +321,14 @@ mod tests {
             assert!(v.iter().all(|&b| b == v.len() as u8));
             v.len()
         })
+    }
+
+    #[test]
+    fn no_such_hole_keeps_nothing() {
+        assert!(Pool::new(std::hint::black_box(isize::MAX as usize - 4096)).is_none());
+        let mut k = Keep { pool: Pool::new(isize::MAX as usize - 4096), ..Default::default() };
+        k.put((0, 1), &file(25));
+        assert_eq!((k.size(), k.bytes, got(&mut k, 1)), (0, 0, None));
     }
 
     #[test]

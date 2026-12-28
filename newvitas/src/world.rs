@@ -1528,14 +1528,12 @@ impl World {
         s
     }
 
-    /// Shares out what the heap has over ([`crate::mem::balance`]) and lets the sound effects go
-    /// that have no room.
+    /// Shares out what the heap has over ([`crate::mem::balance`]).
     pub fn balance_memory(&self) {
         if !self.in_menu && !self.loading_was {
             crate::spare::runs();
         }
-        crate::mem::balance(self.sound.fit(), self.loading_was);
-        self.sound.fit();
+        crate::mem::balance(self.loading_was);
     }
 
     /// The textures' memory, and whose it is.

@@ -20,6 +20,7 @@ mod heap_lock;
 #[cfg(all(feature = "devscript", target_os = "vita"))]
 mod waits;
 mod snap_pool;
+mod sound_room;
 mod spare;
 mod page;
 mod steady;
@@ -246,6 +247,7 @@ fn small_stamp() -> String {
 fn main() {
     // Before all else, so that it lies below what stays for good.
     spare::open();
+    sound_room::open();
     mem::mark_main_thread();
     std::alloc::set_alloc_error_hook(mem::no_memory);
     log::init(config::DATA_DIR, config::LOG_FILE);
