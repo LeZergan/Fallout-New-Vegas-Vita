@@ -359,10 +359,31 @@ impl Ai {
                 LOW_PROCESS_SECONDS
             };
             if *owed >= every {
-                due.push((*actor, std::mem::take(owed)));
+                due.push((*actor, *owed / every.max(f32::MIN_POSITIVE), every == 0.0));
             }
         }
-        for (actor, owed) in due {
+        // Those who left the loaded cells together have owed the same time ever since: all of
+        // them came due in one step and walked their 18 s in it, 17 to 28 ms of a frame on the
+        // Vita every few seconds on the Strip (2026-12-28). In one step go only as many as go in
+        // each when they come evenly, whoever has waited longest first; the time the others owe
+        // runs on, so nobody's is lost [design].
+        due.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.total_cmp(&a.1)));
+        // One whose update was not done with in the last step goes on first ([`Ai::low_steps_most`]).
+        self.low_steps_left = self.low_steps_most.unwrap_or(usize::MAX);
+        if let Some((actor, left)) = self.low_rest.take() {
+            if self.low.contains_key(&actor) && self.agents.contains_key(&actor) && !game.teleported.contains(&actor) {
+                self.low_walk(game, nav, actor, left);
+            }
+        }
+        let mut turns = ((self.low.len() as f32 * dt / LOW_PROCESS_SECONDS).ceil() as usize).max(1);
+        for (actor, _, coming) in due {
+            if !coming {
+                if turns == 0 || self.low_steps_left == 0 {
+                    break;
+                }
+                turns -= 1;
+            }
+            let Some(owed) = self.low.get_mut(&actor).and_then(|o| o.as_mut()).map(std::mem::take) else { continue };
             self.process_stats.far_updates += usize::from(self.far.contains(&actor));
             self.process_stats.coming_updates += usize::from(self.coming.contains(&actor));
             self.low_update(game, nav, actor, owed);
@@ -389,11 +410,22 @@ impl Ai {
         if game.runs_packages() && game.present(actor) && !game.extra.get(&actor).is_some_and(|e| e.dead) && !game.ai_off(actor) {
             game.update_package(actor);
         }
+        self.low_walk(game, nav, actor, seconds);
+    }
+
+    /// `seconds` of `actor`'s low-process walk; what is over [`Ai::low_steps_most`] waits for the next step.
+    fn low_walk(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, seconds: f32) {
         let mut left = seconds;
         let package = self.agents.get(&actor).and_then(|a| a.package);
         let far = self.far.contains(&actor);
         let walk = self.calm_speeds(actor).walk;
         while left > 0.0 {
+            let coming = self.coming.contains(&actor);
+            if self.low_steps_left == 0 && !coming {
+                self.low_rest = Some((actor, left));
+                break;
+            }
+            self.low_steps_left -= usize::from(!coming);
             let step = LOW_STEP_SECONDS.min(left);
             // At the Low level it goes at a walk, also when its package runs (module notes).
             let kept = self.agents.get_mut(&actor).filter(|_| far).map(|a| {

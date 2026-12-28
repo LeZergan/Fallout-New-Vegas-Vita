@@ -321,9 +321,40 @@ pub(crate) fn group_end(dv: &crate::dialogue_edits::DialogueView, lines: &[FormI
 #[derive(Debug, Default)]
 pub struct GreetingScan {
     lines: Option<std::sync::Arc<Sayable>>,
+    part: Option<crate::sayable::Part>,
     /// The group of lines to ask next, or the first that has one to say.
     at: usize,
     memo: std::collections::HashMap<FormId, bool>,
+}
+
+/// Which of a topic's lines a search is for ([`Game::line_ready`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinesWanted {
+    All,
+    /// Link From blank: a hello.
+    Openers,
+    /// A hello from one actor to another.
+    Conversation,
+}
+
+impl LinesWanted {
+    fn takes(self, d: &InfoDef) -> bool {
+        match self {
+            LinesWanted::All => true,
+            LinesWanted::Openers => d.link_from.is_empty(),
+            LinesWanted::Conversation => between_actors(d) && d.link_from.is_empty(),
+        }
+    }
+}
+
+/// A line looked for some steps ahead of its saying ([`Game::line_ready`]).
+#[derive(Debug)]
+pub(crate) struct LineAhead {
+    /// The speaker, the listener, the topic and which of its lines.
+    whose: (FormId, FormId, FormId, LinesWanted),
+    scan: GreetingScan,
+    /// Whether there is one to say, once all it takes to know was asked.
+    found: Option<bool>,
 }
 
 impl<'a> Game<'a> {
@@ -553,10 +584,16 @@ impl<'a> Game<'a> {
 
     /// [`Game::has_greeting`] gone through while `more` says there is time: None when lines are
     /// left for the next call. A slow machine takes 50 ms over all of them at once.
-    pub fn greeting_step(&mut self, scan: &mut GreetingScan, speaker: FormId, mut more: impl FnMut() -> bool) -> Option<bool> {
+    pub fn greeting_step(&mut self, scan: &mut GreetingScan, speaker: FormId, more: impl FnMut() -> bool) -> Option<bool> {
         let Some(topic) = self.data.greeting else { return Some(false) };
+        self.topic_step(scan, speaker, FormId::PLAYER_REF, topic, |_| true, more)
+    }
+
+    /// [`Game::greeting_step`] for any topic and listener, among the lines `keep` accepts.
+    fn topic_step(&mut self, scan: &mut GreetingScan, speaker: FormId, listener: FormId, topic: FormId, keep: impl Fn(&InfoDef) -> bool, mut more: impl FnMut() -> bool) -> Option<bool> {
+        let listener = self.conditions_target(listener);
         if scan.lines.is_none() {
-            scan.lines = Some(self.sayable(speaker, topic));
+            scan.lines = Some(self.sayable_step(speaker, topic, &mut scan.part, &mut more)?);
             if !more() {
                 return None;
             }
@@ -566,7 +603,7 @@ impl<'a> Game<'a> {
         let mut found = Some(false);
         while scan.at < lines.lines.len() {
             let end = lines.group_end(scan.at);
-            if lines.lines[scan.at..end].iter().any(|&i| self.can_say(speaker, Some(FormId::PLAYER_REF), i)) {
+            if lines.lines[scan.at..end].iter().any(|&i| self.dialogue_view().info(&i).is_some_and(&keep) && self.can_say(speaker, Some(listener), i)) {
                 found = Some(true);
                 break;
             }
@@ -578,6 +615,32 @@ impl<'a> Game<'a> {
         }
         scan.memo = std::mem::replace(&mut self.quest_cond_memo, outer).unwrap_or_default();
         found
+    }
+
+    /// Whether the line `speaker` says to `listener` of its own accord can be picked in this step
+    /// (a hello, idle chatter, a talk between two: `fnv_ai::social`): on a slow machine the topic's
+    /// lines are gone through over some steps first ([`Game::greet_budget_us`]), and the pick that
+    /// follows starts at the first that can be said. One search at a time: another's begins anew.
+    /// All of it in one step was 16 to 34 ms of a frame of the Vita (the Ultra-Luxe, 2026-12-28).
+    pub fn line_ready(&mut self, speaker: FormId, listener: FormId, topic: FormId, wanted: LinesWanted) -> bool {
+        if self.greet_budget_us == 0 {
+            return true;
+        }
+        let whose = (speaker, listener, topic, wanted);
+        let mut a = self.line_ahead.take().filter(|a| a.whose == whose && a.found.is_none()).unwrap_or_else(|| LineAhead { whose, scan: GreetingScan::default(), found: None });
+        let (t, budget) = (std::time::Instant::now(), self.greet_budget_us);
+        a.found = self.topic_step(&mut a.scan, speaker, listener, topic, |d| wanted.takes(d), || (t.elapsed().as_micros() as u64) < budget);
+        let done = a.found.is_some();
+        self.line_ahead = Some(a);
+        done
+    }
+
+    /// What [`Game::line_ready`] found: the first line there is to say, or that there is none; None without
+    /// such a search.
+    fn take_ahead(&mut self, speaker: FormId, listener: FormId, topic: FormId, wanted: LinesWanted) -> Option<Option<FormId>> {
+        let a = self.line_ahead.take_if(|a| a.whose == (speaker, listener, topic, wanted) && a.found.is_some())?;
+        let first = a.scan.lines.as_ref().and_then(|l| l.lines.get(a.scan.at)).copied();
+        Some(first.filter(|_| a.found == Some(true)))
     }
 
     /// [`Game::start_dialogue`] for the player's own talk, just after `scan` found a greeting
@@ -2126,7 +2189,12 @@ impl<'a> Game<'a> {
         // [documented: Conversation Tab], and only with a Conversation line
         // ([`between_actors`]).
         let starts = |d: &InfoDef| between_actors(d) && (Some(topic) != hello || d.link_from.is_empty());
-        let Some(info) = self.select_line_where(speaker, Some(target), topic, starts) else {
+        // Just looked for ([`Game::conversation_opener`]): the lines before it are not asked again.
+        let now = self.time;
+        self.greeting_from = self.opener_found.take().filter(|o| Some(topic) == hello && (o.0, o.1, o.3) == (speaker, target, now)).map(|o| (speaker, o.2));
+        let info = self.select_line_where(speaker, Some(target), topic, starts);
+        self.greeting_from = None;
+        let Some(info) = info else {
             self.emit(EventKind::NoLine { speaker, topic });
             return Err(format!("{} has no line of {} to say to {}", data.name(speaker), data.name(topic), data.name(target)));
         };
@@ -2140,7 +2208,15 @@ impl<'a> Game<'a> {
     /// for (`fnv_ai::social`). The line said when they meet is chosen again then.
     pub fn conversation_opener(&mut self, speaker: FormId, target: FormId) -> Option<FormId> {
         let topic = self.hello_topic()?;
-        self.select_line_where(speaker, Some(target), topic, |d| between_actors(d) && d.link_from.is_empty())
+        self.opener_found = None;
+        let ahead = self.take_ahead(speaker, target, topic, LinesWanted::Conversation);
+        if let Some(first) = ahead {
+            self.greeting_from = Some((speaker, first?));
+        }
+        let line = self.select_line_where(speaker, Some(target), topic, |d| LinesWanted::Conversation.takes(d));
+        self.greeting_from = None;
+        self.opener_found = ahead.flatten().filter(|_| line.is_some()).map(|first| (speaker, target, first, self.time));
+        line
     }
 
     /// The HELLO topic, when the load order has it.
@@ -2179,22 +2255,27 @@ impl<'a> Game<'a> {
     /// documented].
     pub fn say_hello_fresh(&mut self, actor: FormId) -> Option<FormId> {
         let topic = self.hello_topic()?;
-        self.say_idle(actor, topic, |d| d.link_from.is_empty(), LineKind::Hello)
+        self.say_idle(actor, topic, LinesWanted::Openers, LineKind::Hello)
     }
 
     /// `actor` says its line of `topic` (IdleChatter) to nobody, as [`Game::say`] does,
     /// unless the line was said of late ([`Game::say_hello_fresh`]).
     pub fn say_chatter(&mut self, actor: FormId, topic: FormId) -> Option<FormId> {
-        self.say_idle(actor, topic, |_| true, LineKind::Say)
+        self.say_idle(actor, topic, LinesWanted::All, LineKind::Say)
     }
 
-    fn say_idle(&mut self, actor: FormId, topic: FormId, keep: impl Fn(&InfoDef) -> bool, kind: LineKind) -> Option<FormId> {
+    fn say_idle(&mut self, actor: FormId, topic: FormId, wanted: LinesWanted, kind: LineKind) -> Option<FormId> {
         let now = self.time;
         self.idle_said.retain(|_, at| now - *at < IDLE_LINE_MEMORY);
         let stale: BTreeSet<FormId> = self.idle_said.keys().copied().collect();
         let lines = self.sayable(actor, topic);
         let listener = Some(FormId::PLAYER_REF);
-        let Some(info) = self.select_among_but(actor, listener, &lines, &keep, false, Says::Actor, &stale) else {
+        // Looked for already ([`Game::line_ready`]).
+        let ahead = self.take_ahead(actor, FormId::PLAYER_REF, topic, wanted);
+        self.greeting_from = ahead.flatten().map(|first| (actor, first));
+        let info = if ahead == Some(None) { None } else { self.select_among_but(actor, listener, &lines, &|d: &InfoDef| wanted.takes(d), false, Says::Actor, &stale) };
+        self.greeting_from = None;
+        let Some(info) = info else {
             if kind != LineKind::Hello {
                 self.emit(EventKind::NoLine { speaker: actor, topic });
             }

@@ -107,6 +107,7 @@ use crate::sandbox::Rng;
 use fnv_game::ai::SandboxPhase;
 use fnv_game::game::Game;
 use fnv_game::anim_state::AnimAction;
+use fnv_game::dialogue::LinesWanted;
 use fnv_game::package::{fallout, flags, type_flags, PackageDef, PackageType};
 use fnv_nav::follow::{heading_delta, heading_of, turn_towards};
 use fnv_nav::{NavGraph, Place, Space};
@@ -208,6 +209,10 @@ pub(crate) struct Social {
     observed: BTreeMap<FormId, f64>,
     /// Spectators running from a fight: when they last set off.
     fleeing: BTreeMap<FormId, f64>,
+    /// Whose idle chatter is looked for ([`Game::line_ready`]).
+    chatter_try: Option<FormId>,
+    /// The pairs of the try under way still to ask, in their drawn order ([`Ai::next_pair`]).
+    pairs: std::collections::VecDeque<(FormId, FormId)>,
     /// The player's body last frame: a gun's shot going, a throw going.
     player_was: (bool, bool),
     /// The Looks turning bodies, by actor: the target, how far the turn is, and the body's
@@ -260,6 +265,8 @@ impl Default for Social {
             next_comment: 0.0,
             observed: BTreeMap::new(),
             fleeing: BTreeMap::new(),
+            chatter_try: None,
+            pairs: Default::default(),
             player_was: (false, false),
             looks: BTreeMap::new(),
         }
@@ -376,6 +383,8 @@ impl Ai {
         let near = self.agents.iter().filter(|(id, a)| self.is_high(**id) && here(game, **id) && near_player(&Place { space: a.walker.space, pos: a.walker.feet })).count();
         self.social.stats.near_player_seconds += near as f64 * f64::from(dt);
         let mut events: Vec<(FormId, AiEvent)> = Vec::new();
+        // A line is being looked for over some steps ([`Game::line_ready`]): nobody else's meanwhile.
+        let mut searching = false;
         // Hellos.
         if let Some(p) = player {
             for f in &free {
@@ -392,10 +401,15 @@ impl Ai {
                 }
                 // Greeted, or its hello missed: another idle line is being said or was
                 // said just now, or it has said one itself of late.
-                self.social.greeted.insert(f.actor);
                 if game.speech.iter().any(|s| s.hello) || !self.may_say_idle_line(f.actor, now) {
+                    self.social.greeted.insert(f.actor);
                     continue;
                 }
+                if game.hello_topic().is_some_and(|t| !game.line_ready(f.actor, FormId::PLAYER_REF, t, LinesWanted::Openers)) {
+                    searching = true;
+                    break;
+                }
+                self.social.greeted.insert(f.actor);
                 if let Some(line) = game.say_hello_fresh(f.actor) {
                     self.said_idle_line(f.actor, now);
                     events.push((f.actor, AiEvent::Hello { line, away }));
@@ -403,12 +417,23 @@ impl Ai {
             }
         }
         if let Some(p) = player {
-            self.idle_chatter(game, p, &mut events);
+            if !searching {
+                self.idle_chatter(game, p, &mut events);
+                searching = self.social.chatter_try.is_some();
+            }
             self.player_actions(game, p, &mut events);
             self.observe_combat(game, nav, p, &mut events);
         }
         for (actor, e) in events {
             self.log(game, actor, e);
+        }
+        if searching {
+            return;
+        }
+        if !self.social.pairs.is_empty() {
+            let there: Vec<(FormId, Place, bool)> = free.iter().map(|f| (f.actor, f.at, f.seated)).collect();
+            self.next_pair(game, nav, &there);
+            return;
         }
         // Random conversations, only next to the player: one try for the whole loaded
         // area when its timer is due.
@@ -462,6 +487,11 @@ impl Ai {
                 if away > TALK_DISTANCE && f.seated {
                     continue;
                 }
+                // On a slow machine the pairs are asked over the next steps.
+                if game.greet_budget_us > 0 {
+                    self.social.pairs.push_back((f.actor, o.actor));
+                    continue;
+                }
                 if game.conversation_opener(f.actor, o.actor).is_none() {
                     continue;
                 }
@@ -469,6 +499,35 @@ impl Ai {
                 if started {
                     return;
                 }
+            }
+        }
+    }
+
+    /// The next pairs of the try under way ([`Game::greet_budget_us`] of them a step): the first where the
+    /// one has something to say to the other starts, if both are `free` and as near as when they were drawn.
+    fn next_pair(&mut self, game: &mut Game, nav: &NavGraph, free: &[(FormId, Place, bool)]) {
+        let (t, budget) = (std::time::Instant::now(), u128::from(game.greet_budget_us));
+        let Some(topic) = game.hello_topic() else { return self.social.pairs.clear() };
+        while let Some(&(from, to)) = self.social.pairs.front() {
+            let one = |who: FormId| free.iter().find(|f| f.0 == who).copied();
+            let both = one(from).zip(one(to)).filter(|(a, b)| a.1.space == b.1.space);
+            let Some((a, b)) = both.filter(|_| !game.is_talking(from)) else {
+                self.social.pairs.pop_front();
+                continue;
+            };
+            if !game.line_ready(from, to, topic, LinesWanted::Conversation) {
+                return;
+            }
+            self.social.pairs.pop_front();
+            let away = dist(a.1.pos, b.1.pos);
+            if (away <= TALK_DISTANCE || !a.2) && game.conversation_opener(from, to).is_some() {
+                let started = if away <= TALK_DISTANCE { self.chat_start(game, from, to, away) } else { self.chat_set_off(game, nav, from, to, b.1, away) };
+                if started {
+                    return self.social.pairs.clear();
+                }
+            }
+            if t.elapsed().as_micros() >= budget {
+                return;
             }
         }
     }
@@ -505,10 +564,15 @@ impl Ai {
         let social = &mut self.social;
         can.retain(|(a, _)| *social.next_chatter.entry(*a).or_insert_with(|| now + social.rng.range(lo, hi) as f64) <= now);
         while !can.is_empty() {
-            let i = ((self.social.rng.next() * can.len() as f32) as usize).min(can.len() - 1);
+            let begun = self.social.chatter_try.take().and_then(|a| can.iter().position(|c| c.0 == a));
+            let i = begun.unwrap_or_else(|| ((self.social.rng.next() * can.len() as f32) as usize).min(can.len() - 1));
             let (actor, away) = can.swap_remove(i);
             if !game.greet_sight(actor, FormId::PLAYER_REF) {
                 continue;
+            }
+            if !game.line_ready(actor, FormId::PLAYER_REF, topic, LinesWanted::All) {
+                self.social.chatter_try = Some(actor);
+                return;
             }
             // Its timer starts again whether it had a line or not.
             let next = now + self.social.rng.range(lo, hi) as f64;

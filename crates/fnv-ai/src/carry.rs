@@ -785,6 +785,14 @@ pub struct Ai {
     pub(crate) low: BTreeMap<FormId, Option<f32>>,
     /// Updates given to actors out of the high process, and changes of level.
     pub process_stats: crate::process::ProcessStats,
+    /// At most so many steps of low-process walks ([`crate::process::LOW_STEP_SECONDS`] each) in one update of
+    /// everybody, those on their way in not counted: the rest of one's update goes on in the next. None: each
+    /// update whole, as the original's. For a slow processor: one person's 18 s at a time are 13 to 22 ms on the
+    /// Vita [design].
+    pub low_steps_most: Option<usize>,
+    pub(crate) low_steps_left: usize,
+    /// Whose update is not done with, and the seconds left of it.
+    pub(crate) low_rest: Option<(FormId, f32)>,
     /// Of the actors out of the high process, those in the original's Low level (cells
     /// neither loaded nor buffered): updated every [`crate::process::FAR_PROCESS_SECONDS`]
     /// instead of [`crate::process::LOW_PROCESS_SECONDS`] ([`crate::process`]).
@@ -1040,7 +1048,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), queued: Vec::new(), costs: BTreeMap::new(), choices_a_step: usize::MAX, choices_left: usize::MAX, applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), low_steps_most: None, low_steps_left: usize::MAX, low_rest: None, far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), queued: Vec::new(), costs: BTreeMap::new(), choices_a_step: usize::MAX, choices_left: usize::MAX, applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),

@@ -1311,6 +1311,32 @@ fn chatter_is_heard_across_a_room() {
     assert!(s.events().iter().any(|e| matches!(e, AiEvent::IdleChatter { away, .. } if *away > fnv_ai::social::HELLO_DISTANCE)), "{:?}", s.events());
 }
 
+/// With the lines looked for a little at a time (`Game::greet_budget_us`) people chatter, say hello and
+/// talk with each other all the same.
+#[test]
+fn lines_looked_for_over_some_steps_are_said() {
+    let f = fixture();
+    let mut s = sim(&f, R_IDLE, [CORNER[0] + 100.0, CORNER[1], 0.0]);
+    s.game.greet_budget_us = 1;
+    s.run_social(70.0);
+    assert!(s.events().iter().any(|e| matches!(e, AiEvent::IdleChatter { line, .. } if line.0 == I_CHATTER)), "{:?}", s.events());
+    let f = fixture_hello();
+    let mut s = sim(&f, R_STAND, [CORNER[0] + 150.0, CORNER[1], 0.0]);
+    s.game.greet_budget_us = 1;
+    s.run_social(5.0);
+    assert_eq!(s.events().iter().filter(|e| matches!(e, AiEvent::Hello { line, .. } if line.0 == I_HI)).count(), 1, "{:?}", s.events());
+    for budget in [0, 1] {
+        let mut f = fixture_hello();
+        f.data.infos.get_mut(&FormId(I_HI)).unwrap().info_type = 1;
+        f.data.package_defs.get_mut(&FormId(P_STAND)).unwrap().ty = fnv_game::package::PackageType::Guard;
+        let mut s = sim(&f, R_STAND, [CORNER[0] + 150.0, CORNER[1], 0.0]);
+        s.ai.add(&s.game, FormId(R_IDLE)).unwrap();
+        s.game.greet_budget_us = budget;
+        s.run_social(300.0);
+        assert!(s.events().iter().any(|e| matches!(e, AiEvent::Chat { partner, line, .. } if partner.0 == R_IDLE && line.0 == I_HI)), "budget {budget}: {:?}", s.events());
+    }
+}
+
 /// Hellos (fnv-ai social.rs; #2156, owner's playtest 2026-11-11): said from
 /// `HELLO_DISTANCE` (200, a third closer than before), and only with nothing solid
 /// between the actor and the player.

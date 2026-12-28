@@ -3171,6 +3171,39 @@ fn a_package_say_to_line_leads_on_to_the_reply() {
     assert_eq!(said(&h), vec![(a, K_OPEN)], "a scripted SayTo is one line");
 }
 
+/// Lines looked for a little at a time ([`Game::line_ready`]) are those picked in one go.
+#[test]
+fn lines_looked_for_over_some_steps_are_the_same() {
+    use fnv_game::dialogue::LinesWanted;
+    let f = fixture();
+    let (a, b, me) = (FormId(NPC1_REF), FormId(NPC2_REF), FormId::PLAYER_REF);
+    let mut most = 0;
+    let mut find = |g: &mut Game, to: FormId, topic: FormId, wanted: LinesWanted| {
+        most = most.max((1..1000).find(|_| g.line_ready(a, to, topic, wanted)).expect("the search ends"));
+    };
+    for seed in 0..8 {
+        let (mut whole, mut steps) = (game_seeded(&f, seed), game_seeded(&f, seed));
+        steps.greet_budget_us = 1;
+        for g in [&mut whole, &mut steps] {
+            set_global(g, G_GATE, 5.0);
+        }
+        let hello = whole.hello_topic().unwrap();
+        find(&mut steps, b, hello, LinesWanted::Conversation);
+        assert_eq!(steps.conversation_opener(a, b), Some(FormId(K_HELLO)));
+        assert_eq!(whole.conversation_opener(a, b), Some(FormId(K_HELLO)));
+        find(&mut steps, me, hello, LinesWanted::Openers);
+        assert_eq!(steps.say_hello_fresh(a), whole.say_hello_fresh(a));
+        for _ in 0..4 {
+            (whole.speech.clear(), steps.speech.clear());
+            find(&mut steps, me, FormId(T_POOL), LinesWanted::All);
+            assert_eq!(steps.say_chatter(a, FormId(T_POOL)), whole.say_chatter(a, FormId(T_POOL)), "seed {seed}");
+        }
+        // Without such a search all is asked at the pick, as ever.
+        assert_eq!(steps.start_actor_conversation(a, b, None), whole.start_actor_conversation(a, b, None));
+    }
+    assert!(most > 1, "not all in one step");
+}
+
 #[test]
 fn actors_talk_to_each_other_only_with_conversation_lines() {
     let f = fixture();

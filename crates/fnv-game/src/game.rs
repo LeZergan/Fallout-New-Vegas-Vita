@@ -2137,6 +2137,10 @@ pub struct Game<'a> {
     pub greet_budget_us: u64,
     /// Whose greeting is looked for so.
     pub(crate) greet_ahead: Option<(FormId, crate::dialogue::GreetingScan)>,
+    /// The line looked for ahead of its saying ([`Game::line_ready`]).
+    pub(crate) line_ahead: Option<crate::dialogue::LineAhead>,
+    /// The opener just found for one actor to say to another ([`Game::conversation_opener`]), and when.
+    pub(crate) opener_found: Option<(FormId, FormId, FormId, f64)>,
     /// The lines each kind of speaker may say of a topic (`crate::sayable`).
     pub(crate) sayable_kept: crate::sayable::Kept,
     /// The same kept over all the topics of one list the player is offered
@@ -2469,6 +2473,9 @@ pub struct Game<'a> {
     start_frame: u32,
     start_depth: u32,
     start_times: Option<crate::start_frames::ScriptTimes>,
+    /// What the references' scripts took since the host last looked, microseconds and runs by
+    /// script; none are counted while it is `None`. Not saved.
+    pub ref_script_times: Option<BTreeMap<FormId, (u32, u32)>>,
     /// The perks' choice list open for an activation (`crate::activate_choices`). Not
     /// saved.
     pub activate_menu: Option<crate::activate_choices::ActivateMenu>,
@@ -3692,6 +3699,8 @@ impl<'a> Game<'a> {
             greeting_from: None,
             greet_budget_us: 0,
             greet_ahead: None,
+            line_ahead: None,
+            opener_found: None,
             sayable_kept: Default::default(),
             offer_cond_memo: None,
             awareness: Default::default(),
@@ -3795,6 +3804,7 @@ impl<'a> Game<'a> {
             start_frame: 0,
             start_depth: 0,
             start_times: None,
+            ref_script_times: None,
             activate_menu: None,
             perk_acts: Vec::new(),
             story_guards: Default::default(),
@@ -6694,7 +6704,12 @@ impl<'a> Game<'a> {
                 }
                 let own_ref = own.contains(&r);
                 self.guest_service += u32::from(own_ref);
+                let began = self.ref_script_times.is_some().then(std::time::Instant::now);
                 self.run_event(key, script, ev, subject, RunCtx { self_ref: Some(r), ..Default::default() });
+                if let (Some(began), Some(times)) = (began, self.ref_script_times.as_mut()) {
+                    let t = times.entry(script).or_default();
+                    *t = (t.0 + began.elapsed().as_micros() as u32, t.1 + 1);
+                }
                 self.guest_service -= u32::from(own_ref);
             }
         }

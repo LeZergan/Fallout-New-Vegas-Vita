@@ -4288,6 +4288,49 @@ fn an_actor_out_of_the_loaded_area_walks_on_in_coarse_updates() {
     assert_eq!((s.ai.process_stats.left, s.ai.process_stats.came_back), (1, 1));
 }
 
+/// With a most of steps the same walk is done in pieces: none longer, none of its time lost.
+#[test]
+fn a_coarse_update_can_be_walked_a_few_steps_at_a_time() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    s.run(1.0);
+    let actor = FormId(R_TRAVEL);
+    s.ai.low_steps_most = Some(4);
+    assert!(s.ai.set_high(&s.game, actor, false));
+    let (mut moves, mut before, mut at) = (0, s.ai.process_stats.low_steps, s.feet(R_TRAVEL));
+    for _ in 0..(2.0 * (fnv_ai::LOW_PROCESS_SECONDS + 1.0)) as usize {
+        s.run(0.5);
+        moves += usize::from(dist(s.feet(R_TRAVEL), at) > 1e-3);
+        at = s.feet(R_TRAVEL);
+        assert!(s.ai.process_stats.low_steps - before <= 4);
+        before = s.ai.process_stats.low_steps;
+    }
+    assert!(moves >= 3, "{moves}: the walk takes about 8 s, four steps are 2");
+    assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "there all the same");
+    assert!(matches!(s.events(R_TRAVEL).last(), Some(AiEvent::Arrived { .. })));
+}
+
+/// They leave the loaded area together and owe the same time from then on: their updates
+/// still come one after another, not all in one step.
+#[test]
+fn those_who_left_the_loaded_area_together_are_updated_one_after_another() {
+    let f = fixture();
+    let all = [R_TRAVEL, R_IN, R_RADIUS, R_PATROL, R_LOOP, R_HERE];
+    let mut s = sim(&f, &all);
+    s.run(1.0);
+    for a in all {
+        assert!(s.ai.set_high(&s.game, FormId(a), false));
+    }
+    let (mut most, mut before) = (0, s.ai.process_stats.low_updates);
+    for _ in 0..(2.0 * (fnv_ai::LOW_PROCESS_SECONDS + 4.0)) as usize {
+        s.run(0.5);
+        most = most.max(s.ai.process_stats.low_updates - before);
+        before = s.ai.process_stats.low_updates;
+    }
+    assert_eq!(most, 1);
+    assert!(before >= all.len(), "each had its turn: {before}");
+}
+
 #[test]
 fn an_actor_out_of_the_loaded_area_searches_no_more_and_takes_up_its_package() {
     let f = fixture();
