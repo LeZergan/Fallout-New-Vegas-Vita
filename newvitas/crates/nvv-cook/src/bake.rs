@@ -26,11 +26,13 @@ pub struct Key {
     pub cell: u8,
     /// `nvv_cooked::Batch::uv_exp`.
     uv_exp: u8,
+    /// Pieces of one look in one plane, papers strewn over papers: how many this one lies on ([`Planes`]).
+    over: u8,
 }
 
 impl Key {
     pub fn new(cell: u8, texture: u16, alpha: AlphaKind, alpha_ref: u8, tier: Tier) -> Key {
-        Key { tier, alpha, layer: 0, two_sided: false, unlit: false, emit: 0, texture, alpha_ref, cell, uv_exp: 0 }
+        Key { tier, alpha, layer: 0, two_sided: false, unlit: false, emit: 0, texture, alpha_ref, cell, uv_exp: 0, over: 0 }
     }
 
     pub fn unlit(self, unlit: bool) -> Key {
@@ -69,7 +71,7 @@ impl Key {
         // The 4 x 4 chunks along a Hilbert curve.
         const CURVE: [u8; 16] = [0, 1, 14, 15, 3, 2, 13, 12, 4, 7, 8, 11, 5, 6, 9, 10];
         let place = CURVE.get(self.cell as usize).copied().unwrap_or(self.cell);
-        ((pass, self.layer, self.two_sided, self.unlit, self.emit, self.alpha, self.alpha_ref, self.uv_exp), (self.texture, self.tier, place))
+        ((pass, self.layer, self.two_sided, self.unlit, self.emit, self.alpha, self.alpha_ref, self.uv_exp), (self.texture, self.tier, place, self.over))
     }
 }
 
@@ -132,21 +134,164 @@ pub struct Saved {
     pub buried: usize,
 }
 
+/// The most pieces of one look that are told apart in one plane, over the first: what is lifted
+/// further is lifted no more (`nvv_cooked::lying::MOST`).
+const MOST_OVER: u8 = 3;
+
+/// Where a batch has surface, at points [`Planes::STEP`] apart: litter, stains and floors of one look that
+/// overlap in one plane flashed through one another, as nothing told one from the other within a batch.
+#[derive(Default)]
+struct Planes(HashMap<u64, Vec<(f32, [f32; 3])>>);
+
+impl Planes {
+    const STEP: f32 = 4.0;
+    /// As near as this, two surfaces are in one plane once their places are rounded.
+    const NEAR: f32 = 0.26;
+    /// Fewer points shared than this are an edge or a corner.
+    const SHARED: usize = 6;
+
+    /// A part's points: (axis and place in one number, how high there, the way it faces).
+    fn of(vertices: &[Vertex], indices: &[u32]) -> Vec<(u64, f32, [f32; 3])> {
+        let mut out = Vec::new();
+        for t in indices.chunks_exact(3) {
+            let [Some(a), Some(b), Some(c)] = [0, 1, 2].map(|k| vertices.get(t[k] as usize)) else { continue };
+            // As they are kept, in whole steps.
+            let [a, b, c] = [a, b, c].map(|v| v.0.map(|x| (x / POS_SCALE).round() * POS_SCALE));
+            let (e, f): ([f32; 3], [f32; 3]) = (std::array::from_fn(|i| b[i] - a[i]), std::array::from_fn(|i| c[i] - a[i]));
+            let n = [e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]];
+            let l = n.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if l < 1.0 {
+                continue;
+            }
+            let n = n.map(|x| x / l);
+            let axis = (0..3).max_by(|i, j| n[*i].abs().total_cmp(&n[*j].abs())).unwrap_or(2);
+            let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+            let from = |k: usize| (a[k].min(b[k]).min(c[k]) / Self::STEP - 0.5).ceil() as i32;
+            let to = |k: usize| (a[k].max(b[k]).max(c[k]) / Self::STEP - 0.5).floor() as i32;
+            for iu in from(u)..=to(u) {
+                for iw in from(w)..=to(w) {
+                    let (x, y) = ((iu as f32 + 0.5) * Self::STEP, (iw as f32 + 0.5) * Self::STEP);
+                    let side = |p: [f32; 3], q: [f32; 3]| (q[u] - p[u]) * (y - p[w]) - (q[w] - p[w]) * (x - p[u]);
+                    let s = [side(a, b), side(b, c), side(c, a)];
+                    if s.iter().all(|s| *s > 0.0) || s.iter().all(|s| *s < 0.0) {
+                        let place = (axis as u64) << 40 | ((iu + (1 << 19)) as u64 & 0xF_FFFF) << 20 | ((iw + (1 << 19)) as u64 & 0xF_FFFF);
+                        out.push((place, a[axis] - (n[u] * (x - a[u]) + n[w] * (y - a[w])) / n[axis], n));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether what is there already shares a plane with these.
+    fn meet(&self, points: &[(u64, f32, [f32; 3])]) -> bool {
+        points.iter().filter(|p| self.has(p)).take(Self::SHARED).count() == Self::SHARED
+    }
+
+    fn has(&self, p: &(u64, f32, [f32; 3])) -> bool {
+        let alike = |n: &[f32; 3]| (0..3).map(|k| n[k] * p.2[k]).sum::<f32>() > 0.995;
+        self.0.get(&p.0).is_some_and(|l| l.iter().any(|(h, n)| (h - p.1).abs() < Self::NEAR && alike(n)))
+    }
+
+    /// Whether a part has surface in one plane with its own.
+    fn folded(points: &[(u64, f32, [f32; 3])]) -> bool {
+        let mut own = Planes::default();
+        let twice = points.iter().filter(|&&p| {
+            let there = own.has(&p);
+            own.put(vec![p]);
+            there
+        });
+        twice.take(Self::SHARED).count() == Self::SHARED
+    }
+
+    fn put(&mut self, points: Vec<(u64, f32, [f32; 3])>) {
+        for (place, h, n) in points {
+            self.0.entry(place).or_default().push((h, n));
+        }
+    }
+}
+
+/// A part's pieces that share no corner (its place, way and place in the texture), each as its triangles: the one furthest back the way
+/// it faces first, by its places before they are rounded.
+fn islands(vertices: &[Vertex], indices: &[u32]) -> Vec<Vec<u32>> {
+    let mut first: HashMap<([u32; 3], [u32; 3], [u32; 2]), usize> = HashMap::new();
+    let same = |v: &Vertex| (v.0.map(f32::to_bits), v.1.map(f32::to_bits), v.2.map(f32::to_bits));
+    let mut up: Vec<usize> = (0..vertices.len()).map(|i| *first.entry(same(&vertices[i])).or_insert(i)).collect();
+    fn root(up: &mut [usize], mut i: usize) -> usize {
+        while up[i] != i {
+            up[i] = up[up[i]];
+            i = up[i];
+        }
+        i
+    }
+    let whole = |t: &&[u32]| t.iter().all(|&i| (i as usize) < vertices.len());
+    for t in indices.chunks_exact(3).filter(whole) {
+        let a = root(&mut up, t[0] as usize);
+        for &i in &t[1..] {
+            let b = root(&mut up, i as usize);
+            up[b] = a;
+        }
+    }
+    let mut at: HashMap<usize, usize> = HashMap::new();
+    let mut out: Vec<(Vec<u32>, [f32; 3], [f32; 3], f32)> = Vec::new();
+    for t in indices.chunks_exact(3).filter(whole) {
+        let k = *at.entry(root(&mut up, t[0] as usize)).or_insert(out.len());
+        if k == out.len() {
+            out.push(Default::default());
+        }
+        let [a, b, c] = [0, 1, 2].map(|k| vertices[t[k] as usize].0);
+        let (e, f): ([f32; 3], [f32; 3]) = (std::array::from_fn(|i| b[i] - a[i]), std::array::from_fn(|i| c[i] - a[i]));
+        let n = [e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]];
+        let l = n.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let o = &mut out[k];
+        o.0.extend(t);
+        for i in 0..3 {
+            o.1[i] += n[i];
+            o.2[i] += (a[i] + b[i] + c[i]) / 3.0 * l;
+        }
+        o.3 += l;
+    }
+    let ahead = |o: &(Vec<u32>, [f32; 3], [f32; 3], f32)| {
+        let l = o.1.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        (0..3).map(|i| o.1[i] / l * o.2[i] / o.3.max(1e-6)).sum::<f32>()
+    };
+    out.sort_by(|a, b| ahead(a).total_cmp(&ahead(b)));
+    out.into_iter().map(|o| o.0).collect()
+}
+
 struct Builder {
     key: Key,
     vertices: Vec<u8>,
     indices: Vec<u32>,
     welded: HashMap<[u8; VERTEX_BYTES], u32>,
     seen: HashSet<[u32; 3]>,
+    planes: Planes,
 }
 
 impl Builder {
     fn new(key: Key) -> Builder {
-        Builder { key, vertices: Vec::new(), indices: Vec::new(), welded: HashMap::new(), seen: HashSet::new() }
+        Builder { key, vertices: Vec::new(), indices: Vec::new(), welded: HashMap::new(), seen: HashSet::new(), planes: Planes::default() }
     }
 
     fn count(&self) -> usize {
         self.welded.len()
+    }
+
+    /// Whether every triangle of a part is here already.
+    fn has(&self, vertices: &[Vertex], indices: &[u32], off: [f32; 2]) -> bool {
+        let mut packed = Vec::with_capacity(VERTEX_BYTES);
+        let mut place = |i: u32| {
+            let (p, nrm, uv, c) = *vertices.get(i as usize)?;
+            packed.clear();
+            pack_vertex(&mut packed, p, nrm, [uv[0] - off[0], uv[1] - off[1]], self.key.uv_exp, c);
+            self.welded.get(&packed[..]).copied()
+        };
+        indices.chunks_exact(3).all(|t| {
+            let [Some(a), Some(b), Some(c)] = [place(t[0]), place(t[1]), place(t[2])] else { return false };
+            let at = [a, b, c];
+            let first = (0..3).min_by_key(|&k| at[k]).unwrap();
+            self.seen.contains(&[at[first], at[(first + 1) % 3], at[(first + 2) % 3]])
+        })
     }
 
     fn position(&self, i: usize) -> [f32; 3] {
@@ -504,11 +649,34 @@ impl Batches {
         let off: [f32; 2] = std::array::from_fn(|k| ((lo[k] + hi[k]) * 0.5).floor());
         let reach = (0..2).map(|k| (hi[k] - off[k]).abs().max((lo[k] - off[k]).abs())).fold(0.0, f32::max);
         let key = Key { uv_exp: nvv_cooked::uv_exp_for(reach), ..key };
+        // Over what is in its plane, unless that is the very same piece again.
+        let parted = self.detail == Detail::Cell && matches!(key.tier, Tier::Large | Tier::Medium | Tier::Small) && matches!(key.alpha, AlphaKind::Opaque | AlphaKind::Test);
+        if !parted {
+            return self.put(key, &vertices, indices, off, Vec::new(), ground);
+        }
+        let points = Planes::of(&vertices, indices);
+        if !Planes::folded(&points) {
+            return self.put(key, &vertices, indices, off, points, ground);
+        }
+        // A heap of papers in one mesh, a tenth of a unit between them: each on its own, the lowest first.
+        for piece in islands(&vertices, indices) {
+            let points = Planes::of(&vertices, &piece);
+            self.put(key, &vertices, &piece, off, points, ground);
+        }
+    }
 
-        if self.open.get(&key).is_some_and(|b| b.count() > 0 && b.count() + n > MAX_BATCH_VERTICES) {
+    /// Puts a piece into its look's batch, or into the one over it ([`Key::over`]).
+    fn put(&mut self, mut key: Key, vertices: &[Vertex], indices: &[u32], off: [f32; 2], points: Vec<(u64, f32, [f32; 3])>, ground: Option<&Ground>) {
+        let n = vertices.len();
+        while key.over < MOST_OVER && self.open.get(&key).is_some_and(|b| b.planes.meet(&points) && !b.has(vertices, indices, off)) {
+            key.over += 1;
+        }
+
+        if self.open.get(&key).is_some_and(|b| b.count() > 0 && b.count() + n.min(indices.len()) > MAX_BATCH_VERTICES) {
             self.done.extend(self.open.remove(&key));
         }
         let b = self.open.entry(key).or_insert_with(|| Builder::new(key));
+        b.planes.put(points);
         let mut place = vec![u32::MAX; n];
         let mut packed = Vec::with_capacity(VERTEX_BYTES);
         for t in indices.chunks_exact(3) {
@@ -621,6 +789,49 @@ mod tests {
             let x = used(&c, l, 0);
             assert_eq!((x.iter().min(), x.iter().max()), (Some(&0), Some(&2048)));
         }
+    }
+
+    #[test]
+    fn papers_over_papers_are_told_apart_and_floors_side_by_side_are_not() {
+        let at = |x: f32, z: f32, turn: bool| {
+            let (mut v, i) = sheet(1, 64.0, z);
+            v.iter_mut().for_each(|p| p.0 = if turn { [x + 64.0 - p.0[1], p.0[0], z] } else { [x + p.0[0], p.0[1], z] });
+            (v, i)
+        };
+        let batches = |pieces: &[(f32, f32, bool)]| {
+            let mut b = Batches::default();
+            for &(x, z, turn) in pieces {
+                let (v, i) = at(x, z, turn);
+                b.add(key(), v.len(), |k| v[k], &i, None);
+            }
+            bake(b)
+        };
+        // Tiles that meet, one a step higher, and the same one twice: one batch as before.
+        assert_eq!(batches(&[(0.0, 0.0, false), (64.0, 0.0, false), (0.0, 1.0, false), (0.0, 0.0, false)]).batches.len(), 1);
+        // One laid across the first is another, and lifted over it.
+        let c = batches(&[(0.0, 0.0, false), (32.0, 0.1, true), (64.0, 0.0, false)]);
+        assert_eq!(c.batches.iter().map(|b| b.lods[0].count).collect::<Vec<_>>(), [12, 6]);
+        assert_eq!(nvv_cooked::lying::find(&c, true), [(1, 1)]);
+        // Two in one mesh, the upper one first in it.
+        let ((mut v, mut i), (w, j)) = (at(32.0, 0.1, true), at(0.0, 0.0, false));
+        i.extend(j.iter().map(|k| k + v.len() as u32));
+        v.extend(w);
+        let mut b = Batches::default();
+        b.add(key(), v.len(), |k| v[k], &i, None);
+        let c = bake(b);
+        assert_eq!(c.batches.iter().map(|b| b.center[0]).collect::<Vec<_>>(), [32.0, 64.0]);
+        // One over the other in a mesh of thousands of corners: no batch of its own for each piece.
+        let (mut v, mut i) = sheet(100, 1600.0, 0.0);
+        for k in 0..200 {
+            let first = v.len() as u32;
+            v.extend([(0.0, 0.0), (24.0, 0.0), (24.0, 24.0)].map(|(x, y)| flat(x + (k % 20) as f32 * 40.0, y + (k / 20) as f32 * 40.0, 0.1)));
+            i.extend([first, first + 1, first + 2]);
+        }
+        let mut b = Batches::default();
+        b.add(key(), v.len(), |k| v[k], &i, None);
+        assert_eq!(bake(b).batches.len(), 2);
+        // A heap of them: as many as can be lifted apart.
+        assert_eq!(batches(&[(0.0, 0.0, false), (8.0, 0.0, false), (16.0, 0.0, false), (24.0, 0.0, false), (32.0, 0.0, false)]).batches.len(), 4);
     }
 
     #[test]

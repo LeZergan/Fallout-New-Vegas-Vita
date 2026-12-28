@@ -9,7 +9,7 @@ fn main() {
     let mut same = (0.0, 0.0);
     for path in lying::cells(dir).iter().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(&part))) {
         let Some(c) = worldpak::read(dir, path).and_then(|b| CookedCell::from_bytes(&b).ok()) else { continue };
-        for p in lying::pairs(&c).0 {
+        for p in lying::pairs(&c, std::env::args().any(|a| a == "room")).0 {
             let (x, y) = (&c.batches[p.a], &c.batches[p.b]);
             let t = |t: u16| c.textures.get(t as usize).cloned().unwrap_or_default();
             if x.texture == y.texture { same.0 += p.shared } else { same.1 += p.shared }

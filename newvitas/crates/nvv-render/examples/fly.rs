@@ -24,6 +24,33 @@ const W: i32 = 960;
 const H: i32 = 544;
 const WASTELAND_NV: u32 = 0x000D_A726;
 
+/// Where a line from `eye` along `d` meets a cell: how far, which batch, the share of the way that is square to it.
+fn hits(c: &nvv_cooked::CookedCell, eye: Vec3, d: Vec3) -> Vec<(f32, usize, f32)> {
+    let mut out = Vec::new();
+    for (k, b) in c.batches.iter().enumerate() {
+        let p = &c.pages[b.page as usize];
+        let at = |i: u16| Vec3::from(std::array::from_fn::<f32, 3, _>(|a| {
+            let q = i as usize * nvv_cooked::VERTEX_BYTES + a * 2;
+            i16::from_le_bytes([p.vertices[q], p.vertices[q + 1]]) as f32 * nvv_cooked::POS_SCALE + c.origin[a]
+        })) - eye;
+        for t in p.indices[b.lods[0].first as usize..][..b.lods[0].count as usize].chunks_exact(3) {
+            let [a, e, f] = [at(t[0]), at(t[1]), at(t[2])];
+            let n = (e - a).cross(f - a).normalize_or_zero();
+            let along = n.dot(d);
+            if along.abs() < 1e-5 || (along > 0.0 && !b.two_sided) {
+                continue;
+            }
+            let far = n.dot(a) / along;
+            let q = d * far;
+            if far > 0.0 && [(a, e), (e, f), (f, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-3) {
+                out.push((far, k, along.abs()));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
 #[allow(deprecated)]
 /// The shadows of the nearest people about `eye`, cast for the next frame.
 fn cast_shadows(r: &mut nvv_render::Renderer, actors: (&std::cell::RefCell<nvv_render::actors::ActorSet>, nvv_cooked::interiors::Place), coll: &mut nvv_phys::CollisionWorld, world: Option<&CookedWorld>, eye: Vec3, light: &Lighting, lamps: &[nvv_render::lamps::Lamp]) {
@@ -914,8 +941,125 @@ fn main() {
         let text = nvv_cooked::files::read_to_string(dir.join("interiors").join("interiors.txt")).expect("interiors.txt");
         let data = InteriorData::read(&text).expect("interiors.txt");
         let (wu, hu) = (W as usize, H as usize);
-        for i in data.interiors.iter().filter(|i| filter == "all" || i.name.to_lowercase().contains(&filter.to_lowercase())) {
+        // NVV_PART=k/n: every n-th from the k-th, for runs side by side.
+        let part: (usize, usize) = std::env::var("NVV_PART").ok().and_then(|v| v.split_once('/').and_then(|(k, n)| Some((k.parse().ok()?, n.parse().ok()?)))).unwrap_or((0, 1));
+        // NVV_BLINK=<pixels>: instead of a picture, from up to two doors four ways round, what flips to and fro
+        // while the eye creeps by hundredths of a unit: two surfaces in one place. A picture of each view with so many.
+        let blink: Option<usize> = std::env::var("NVV_BLINK").ok().and_then(|v| v.parse().ok());
+        if blink.is_some() {
+            r.textures.budget_bytes = 3 << 30; // hundreds of rooms' people in one run
+        }
+        // NVV_LIE=1: finds what lies on what anew first (a cook made for a look has the old list).
+        if std::env::var("NVV_LIE").is_ok() {
+            println!("lists: {:?}", nvv_cooked::lying::write(&dir));
+            return;
+        }
+        let step: f32 = std::env::var("NVV_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.03);
+        let objects = blink.is_some().then(|| nvv_cooked::objects::Objects::load(&dir));
+        let loose_set = blink.is_some().then(|| nvv_game::loose::LooseSet::read(&dir));
+        let named = data.interiors.iter().filter(|i| filter == "all" || i.name.to_lowercase().contains(&filter.to_lowercase()));
+        for i in named.enumerate().filter(|(k, _)| k % part.1 == part.0).map(|(_, i)| i) {
             let Some(door) = data.doors.iter().find(|d| d.to == Place::Interior(i.cell)) else { continue };
+            if let (Some(most), Some(set)) = (blink, loose_set.as_ref()) {
+                let (ilight, clear) = nvv_render::sky::interior_light(i);
+                let t = std::time::Instant::now();
+                let place = Place::Interior(i.cell);
+                if let Some(a) = actors.as_ref() {
+                    let mut near = Vec::new();
+                    set.near(place, Vec3::from(door.dest_pos), 1e9, &mut near);
+                    let mut a = a.borrow_mut();
+                    a.sync = true;
+                    a.loose = near.iter().filter(|&&k| !set.objs[k].disabled)
+                        .map(|&k| nvv_render::actors::SwapObject { place, world: set.objs[k].pose(), model: set.model(k).to_string(), texture: None, shown: true }).collect();
+                    let here = format!("I{:08X}", i.cell);
+                    a.animated = objects.iter().flat_map(|o| o.objs.iter().map(move |x| (x, &o.models[x.model]))).filter(|(x, _)| x.place == here)
+                        .map(|(x, m)| nvv_render::actors::AnimObject { place, world: nvv_game::loose::placement(x.pos, x.rot, x.scale), skeleton: m.skeleton.clone(), model: m.model.clone(), clip: None, shown: true, afar: false }).collect();
+                }
+                // By the streamed room, as the game: with what lies on what.
+                let mut room = CookedWorld::new_interior(&dir, i.cell, StreamConfig { radius: 0, unload_radius: 1000, upload_budget_ms: 50.0, max_in_flight: 1 });
+                let mut turns = 0;
+                while !room.settled(Vec3::ZERO) && turns < 3000 {
+                    room.update(&mut r, Vec3::ZERO, &|job| drop(std::thread::spawn(job))); r.textures.no_room = false;
+                    turns += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                if turns == 3000 {
+                    println!("NEVER THERE {} ({} asked, {} queued, {} missing, {} cells, no room {})", i.name, room.stats.requested, room.stats.queued, room.stats.missing, room.stats.resident, r.textures.no_room);
+                    room.clear(&mut r);
+                    continue;
+                }
+                let path = nvv_cooked::worldpak::interior_files(&dir, i.cell)[0].clone();
+                let Some(mut cell) = nvv_cooked::worldpak::read(&dir, &path).and_then(|b| nvv_cooked::CookedCell::from_bytes(&b).ok()) else { continue };
+                nvv_cooked::lying::mark(&dir, &path, &mut cell.batches);
+                let al = nvv_render::sky::interior_actor_light(i);
+                for (d, door) in data.doors.iter().filter(|d| d.to == place).take(2).enumerate() {
+                    for turn in 0..4 {
+                        let yaw = std::f32::consts::FRAC_PI_2 - door.dest_rot_z + turn as f32 * std::f32::consts::FRAC_PI_2;
+                        let fwd = Vec3::new(yaw.cos(), yaw.sin(), -0.25).normalize();
+                        let mut shots: Vec<Vec<u8>> = Vec::new();
+                        for n in 0..6 {
+                            let eye = Vec3::from(door.dest_pos) + Vec3::Z * 110.0 + (fwd + Vec3::new(-yaw.sin(), yaw.cos(), 0.3)) * step * n as f32;
+                            let vp = Mat4::perspective_rh_gl(65f32.to_radians(), W as f32 / H as f32, 10.0, 20000.0) * Mat4::look_to_rh(eye, fwd, Vec3::Z);
+                            unsafe { r.gl.depth_mask(true) }; // else nothing clears the last picture's depth
+                            room.draw(&mut r, &vp, eye, &ilight, clear, 3500.0);
+                            if let Some(a) = actors.as_ref() {
+                                a.borrow_mut().draw(&mut r, place, &vp, &nvv_render::cooked::frustum_planes(&vp), eye, &al, 0.0, &|job| job());
+                            }
+                            r.show_edges();
+                            let mut px = vec![0u8; wu * hu * 4];
+                            unsafe { r.gl.read_pixels(0, 0, W, H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px))) };
+                            shots.push(px);
+                        }
+                        let apart = |a: &[u8], b: &[u8]| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+                        let flips = |k: usize| shots.windows(3).filter(|w| {
+                            let [a, m, c] = [0, 1, 2].map(|n| &w[n][k * 4..k * 4 + 4]);
+                            apart(a, m) > 24 && apart(c, m) > 24 && apart(a, c) < 12
+                        }).count();
+                        let seen: Vec<usize> = (0..wu * hu).filter(|&k| flips(k) > 0).collect();
+                        if seen.len() < most {
+                            continue;
+                        }
+                        let mid = |f: &dyn Fn(usize) -> usize| seen.iter().map(|&k| f(k)).sum::<usize>() / seen.len();
+                        println!("BLINK {:5} {} door {d} turn {turn} about {},{}", seen.len(), i.name, mid(&|k| k % wu), hu - 1 - mid(&|k| k / wu));
+                        // What the room has there: its two surfaces nearest each other in front.
+                        let e0 = Vec3::from(door.dest_pos) + Vec3::Z * 110.0;
+                        let inv = (Mat4::perspective_rh_gl(65f32.to_radians(), W as f32 / H as f32, 10.0, 20000.0) * Mat4::look_to_rh(Vec3::ZERO, fwd, Vec3::Z)).inverse();
+                        let mut why = std::collections::BTreeMap::<String, usize>::new();
+                        for k in (0..24).map(|n| seen[(n * seen.len() + seen.len() / 2) / 24]) {
+                            let (x, y) = (((k % wu) as f32 + 0.5) / W as f32 * 2.0 - 1.0, ((k / wu) as f32 + 0.5) / H as f32 * 2.0 - 1.0);
+                            let hits = hits(&cell, e0, inv.project_point3(Vec3::new(x, y, 0.5)).normalize());
+                            let say = |h: &(f32, usize, f32)| { let b = &cell.batches[h.1]; format!("{}:{:?}{}{} {}", h.1, b.alpha, if b.lies > 0 { format!("+{}", b.lies) } else { String::new() }, if b.two_sided { "=" } else { "" }, cell.textures.get(b.texture as usize).and_then(|t| t.get(..6)).unwrap_or("none")) };
+                            let line = match hits.windows(2).take(3).min_by(|a, b| (a[1].0 - a[0].0).total_cmp(&(b[1].0 - b[0].0))) {
+                                Some(w) => format!("off {:.1} | {} | {}", ((w[1].0 - w[0].0) * w[0].2 * 5.0).round() / 5.0, say(&w[0]), say(&w[1])),
+                                None => "one surface or none".into(),
+                            };
+                            *why.entry(line).or_default() += 1;
+                        }
+                        let mut why: Vec<_> = why.into_iter().collect();
+                        why.sort_by_key(|w| std::cmp::Reverse(w.1));
+                        why.iter().take(4).for_each(|(w, n)| println!("   {n:2} {w}"));
+                        if std::env::var("NVV_FRAMES").is_ok() {
+                            for (n, shot) in shots.iter().enumerate().take(3) {
+                                let rows: Vec<u8> = shot.chunks_exact(wu * 4).rev().flatten().copied().collect();
+                                let file = std::fs::File::create(format!("{out}_{}_{d}{turn}_{n}.png", i.name)).unwrap();
+                                let mut enc = png::Encoder::new(std::io::BufWriter::new(file), W as u32, H as u32);
+                                enc.set_color(png::ColorType::Rgba);
+                                enc.write_header().unwrap().write_image_data(&rows).unwrap();
+                            }
+                        }
+                        let mut shown = shots.swap_remove(0);
+                        seen.iter().for_each(|k| shown[k * 4..k * 4 + 3].copy_from_slice(&[255, 0, 0]));
+                        let rows: Vec<u8> = shown.chunks_exact(wu * 4).rev().flatten().copied().collect();
+                        let file = std::fs::File::create(format!("{out}_{:05}_{}_{d}{turn}.png", seen.len(), i.name)).unwrap();
+                        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), W as u32, H as u32);
+                        enc.set_color(png::ColorType::Rgba);
+                        enc.write_header().unwrap().write_image_data(&rows).unwrap();
+                    }
+                }
+                room.clear(&mut r);
+                println!("{} {:.1} s", i.name, t.elapsed().as_secs_f32());
+                continue;
+            }
             let t = std::time::Instant::now();
             let Some(scene) = nvv_render::cooked::CookedScene::load_interior(&mut r, &dir, i.cell) else { continue };
             let load_ms = t.elapsed().as_secs_f32() * 1000.0;

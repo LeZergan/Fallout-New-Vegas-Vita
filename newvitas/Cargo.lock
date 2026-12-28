@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "nvv-cooker"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "flate2",
  "fnv-bsa",
@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "nvv-cooker-ui"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "nvv-cooker",
  "rfd",

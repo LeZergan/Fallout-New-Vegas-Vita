@@ -472,6 +472,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_setting_has_a_russian_name() {
+        use nvv_cooked::words::{russian, setting};
+        for name in ROWS.iter().map(|r| r.label()) {
+            assert!(setting(name).is_some() || russian(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
     fn the_page_names_never_touch() {
         // The Russian names' widths on the Vita, and short ones.
         for words in [[49.0, 106.0, 64.0, 67.0, 94.0], [20.0, 30.0, 20.0, 30.0, 20.0]] {

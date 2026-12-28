@@ -20,15 +20,18 @@ pub const FILE: &str = "lying.txt";
 /// again (it takes minutes). In the cooker's own folder.
 const MADE_OF: &str = "_work/lying-of.txt";
 /// One more when [`find`] finds otherwise than before.
-const MAKING: u32 = 1;
+const MAKING: u32 = 2;
 /// The most steps one is lifted by: what lies on what lies on a floor is two.
 pub const MOST: u8 = 4;
-/// Surfaces are compared at points so far apart, units.
+/// Surfaces are compared at points so far apart, units: a room's, whose walls have strips a hand wide in
+/// one plane (Vault 21's), and the open country's, four times as fast.
+const FINE: f32 = 4.0;
 const GRID: f32 = 8.0;
 /// As near as this along the axis they face, two surfaces are in one plane: the rounding of one step.
 const NEAR: f32 = 0.26;
-/// Less surface shared than this is an edge or a corner.
-const SHARED: f32 = 256.0;
+/// Fewer points shared than these are an edge or a corner.
+const FINE_SHARED: f32 = 6.0;
+const SHARED: f32 = 4.0;
 
 /// Two batches in one plane: how much they share, and how far `a` is before `b`, summed over the points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,6 +39,7 @@ pub struct Pair {
     pub a: usize,
     pub b: usize,
     pub shared: f32,
+    points: f32,
     ahead: f32,
 }
 
@@ -55,7 +59,8 @@ fn rank(a: AlphaKind) -> u8 {
 
 /// The pairs of batches of a cell that share a plane, and each batch's whole surface. The ground's
 /// blended layers are left out: they are half a step over the ground, under all else.
-pub fn pairs(c: &CookedCell) -> (Vec<Pair>, Vec<f32>) {
+pub fn pairs(c: &CookedCell, room: bool) -> (Vec<Pair>, Vec<f32>) {
+    let (grid, least) = if room { (FINE, FINE_SHARED) } else { (GRID, SHARED) };
     // (axis, place on the grid and batch in one number, how high there, the way it faces): a cell has
     // millions, so they are sorted as numbers.
     let mut at: Vec<(u64, f32, [f32; 3])> = Vec::new();
@@ -76,11 +81,11 @@ pub fn pairs(c: &CookedCell) -> (Vec<Pair>, Vec<f32>) {
             let n = n.map(|x| x / l);
             let axis = (0..3).max_by(|i, j| n[*i].abs().total_cmp(&n[*j].abs())).unwrap_or(2);
             let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
-            let from = |k: usize| (p0[k].min(p1[k]).min(p2[k]) / GRID - 0.5).ceil() as i32;
-            let to = |k: usize| (p0[k].max(p1[k]).max(p2[k]) / GRID - 0.5).floor() as i32;
+            let from = |k: usize| (p0[k].min(p1[k]).min(p2[k]) / grid - 0.5).ceil() as i32;
+            let to = |k: usize| (p0[k].max(p1[k]).max(p2[k]) / grid - 0.5).floor() as i32;
             for iu in from(u)..=to(u) {
                 for iw in from(w)..=to(w) {
-                    let (x, y) = ((iu as f32 + 0.5) * GRID, (iw as f32 + 0.5) * GRID);
+                    let (x, y) = ((iu as f32 + 0.5) * grid, (iw as f32 + 0.5) * grid);
                     let side = |p: [f32; 3], q: [f32; 3]| (q[u] - p[u]) * (y - p[w]) - (q[w] - p[w]) * (x - p[u]);
                     let s = [side(p0, p1), side(p1, p2), side(p2, p0)];
                     // Inside, not on an edge: the land's pieces meet along lines through these
@@ -113,19 +118,19 @@ pub fn pairs(c: &CookedCell) -> (Vec<Pair>, Vec<f32>) {
                 }
                 met.push(two);
                 let f = found.entry(two).or_default();
-                f.0 += GRID * GRID;
+                f.0 += grid * grid;
                 f.1 += (p.1 - q.1) * p.2[(l[0].0 >> 62) as usize].signum();
             }
         }
     }
-    let mut out: Vec<Pair> = found.into_iter().filter(|(_, f)| f.0 >= SHARED).map(|((a, b), f)| Pair { a: a as usize, b: b as usize, shared: f.0, ahead: f.1 }).collect();
+    let mut out: Vec<Pair> = found.into_iter().filter(|(_, f)| f.0 >= least * grid * grid).map(|((a, b), f)| Pair { a: a as usize, b: b as usize, shared: f.0, points: f.0 / (grid * grid), ahead: f.1 }).collect();
     out.sort_unstable_by_key(|p| (p.a, p.b));
     (out, surface)
 }
 
 /// The batches of a cell that lie on others, and by how many steps to lift each.
-pub fn find(c: &CookedCell) -> Vec<(u16, u8)> {
-    let (pairs, surface) = pairs(c);
+pub fn find(c: &CookedCell, room: bool) -> Vec<(u16, u8)> {
+    let (pairs, surface) = pairs(c, room);
     // The ground is under everything. Else what is before the other by its places; where those say
     // nothing, the one whose texture covers less of the cell lies on the other.
     let mut covers: HashMap<u16, f32> = HashMap::new();
@@ -143,7 +148,7 @@ pub fn find(c: &CookedCell) -> Vec<(u16, u8)> {
         })
         .map(|p| {
             let (a, b) = (&c.batches[p.a], &c.batches[p.b]);
-            let mean = p.ahead / (p.shared / (GRID * GRID));
+            let mean = p.ahead / p.points;
             let a_over = if ground(a) != ground(b) {
                 ground(b)
             } else if rank(a.alpha) != rank(b.alpha) {
@@ -231,7 +236,7 @@ pub fn write(cooked: &Path) -> std::io::Result<(usize, usize)> {
             s.spawn(|| loop {
                 let Some(path) = next.lock().unwrap_or_else(|e| e.into_inner()).next() else { break };
                 let Some(c) = worldpak::read(cooked, &path).and_then(|b| CookedCell::from_bytes(&b).ok()) else { continue };
-                let found = find(&c);
+                let found = find(&c, path.parent().is_some_and(|p| p.ends_with("interiors")));
                 if !found.is_empty() {
                     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     let list: String = found.iter().map(|(i, s)| format!(" {i}:{s}")).collect();
@@ -342,15 +347,15 @@ mod tests {
     fn a_rug_is_lifted_off_the_floor_it_shares_a_plane_with() {
         use Tier::*;
         // A tenth of a unit over the floor the cook leaves it in the floor's plane.
-        assert_eq!(find(&cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.1, Small)])), [(1, 1)]);
-        assert_eq!(find(&cell(&[(1, 100.0, 10.1, Small), (0, 512.0, 10.0, Large)])), [(0, 1)]);
+        assert_eq!(find(&cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.1, Small)]), false), [(1, 1)]);
+        assert_eq!(find(&cell(&[(1, 100.0, 10.1, Small), (0, 512.0, 10.0, Large)]), false), [(0, 1)]);
         // Half a unit over it the depth keeps them apart; a table is no rug.
-        assert!(find(&cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.5, Small)])).is_empty());
+        assert!(find(&cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.5, Small)]), false).is_empty());
         // Two slabs of one texture, one over the other's edge.
-        assert_eq!(find(&cell(&[(0, 512.0, 10.0, Large), (0, 100.0, 10.0, Large)])), [(1, 1)]);
+        assert_eq!(find(&cell(&[(0, 512.0, 10.0, Large), (0, 100.0, 10.0, Large)]), false), [(1, 1)]);
         // A mat on the rug, and a road wider than the ground it is on.
-        assert_eq!(find(&cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.0, Small), (2, 40.0, 10.0, Small)])), [(1, 1), (2, 2)]);
-        assert_eq!(find(&cell(&[(0, 100.0, 10.0, TerrainBase), (1, 512.0, 10.0, Large)])), [(1, 1)]);
+        assert_eq!(find(&cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.0, Small), (2, 40.0, 10.0, Small)]), false), [(1, 1), (2, 2)]);
+        assert_eq!(find(&cell(&[(0, 100.0, 10.0, TerrainBase), (1, 512.0, 10.0, Large)]), false), [(1, 1)]);
     }
 
     #[test]
@@ -378,13 +383,13 @@ mod tests {
         use Tier::*;
         let mut c = cell(&[(0, 512.0, 10.0, Large), (1, 100.0, 10.0, Small), (2, 40.0, 10.0, Small), (3, 40.0, 10.0, Small)]);
         (c.batches[2].alpha, c.batches[3].alpha) = (AlphaKind::Test, AlphaKind::Blend);
-        assert_eq!(find(&c), [(1, 1), (2, 2), (3, 3)]);
+        assert_eq!(find(&c, false), [(1, 1), (2, 2), (3, 3)]);
         // On the bare floor they lie as they do by themselves.
         let mut c = cell(&[(0, 512.0, 10.0, Large), (2, 40.0, 10.0, Small)]);
         c.batches[1].alpha = AlphaKind::Test;
-        assert!(find(&c).is_empty());
+        assert!(find(&c, false).is_empty());
         // The ground's pieces and layers: none is lifted, whatever they share.
-        assert!(find(&cell(&[(0, 512.0, 10.0, TerrainBase), (1, 100.0, 10.0, TerrainBase), (2, 300.0, 10.0, TerrainLayer)])).is_empty());
+        assert!(find(&cell(&[(0, 512.0, 10.0, TerrainBase), (1, 100.0, 10.0, TerrainBase), (2, 300.0, 10.0, TerrainLayer)]), false).is_empty());
     }
 
     #[test]
