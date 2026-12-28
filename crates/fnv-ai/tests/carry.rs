@@ -7604,23 +7604,9 @@ fn set_package_flag_location_and_travel_to_ref_reach_ai_carry() {
     assert!(dist(travel.feet(R_LONER), [350.0, 350.0, 0.0]) < 80.0, "TravelToRef moved R_LONER to MarkA: {:?}", travel.feet(R_LONER));
 }
 
-/// #3224: combat tactical posts (flank, cover, etc.) must never route through a load door
-/// into another space (even when a two-door shortcut connects two disconnected islands of
-/// the same space), and excessive same-space detours are rejected while short steps stay allowed.
-#[test]
-fn combat_post_refuses_load_door_route_and_excessive_detours() {
-    use fnv_ai::alert::{post_route_allowed, POST_MAX_DETOUR, POST_MIN_DETOUR_ALLOWANCE};
-    use fnv_game::combat_group::{Post, PostKind};
-    use fnv_nav::{NavGraph, Place};
-
-    // Pure route policy checks: load-door paths (legs > 1) and long compound detours are refused;
-    // short steps around walls/corners stay allowed.
-    assert!(!post_route_allowed(1536.0, 4733.0, 2), "route crossing a load door is refused");
-    assert!(!post_route_allowed(905.0, 7953.0, 1), "8.8x same-space detour is refused");
-    assert!(post_route_allowed(100.0, 450.0, 1), "short step under floor allowance is permitted");
-    assert!(post_route_allowed(1000.0, 1000.0 * POST_MAX_DETOUR, 1));
-    assert!(post_route_allowed(50.0, POST_MIN_DETOUR_ALLOWANCE, 1));
-
+/// Two islands of space C, joined only by load doors through the room B.
+fn two_islands_joined_through_a_room() -> fnv_nav::NavGraph {
+    use fnv_nav::NavGraph;
     // Two disconnected navmesh islands in space C joined ONLY via load doors through
     // interior space B (mirrors NCRCF door 000D7843).
     let (d_out_1, d_in_1, d_in_2, d_out_2) = (0xD7843, 0xD7844, 0xD7845, 0xD7846);
@@ -7645,6 +7631,69 @@ fn combat_post_refuses_load_door_route_and_excessive_detours() {
         d if d == d_out_2 => Some((d_in_2, [5350.0, 5350.0, 0.0], 0.0, B)),
         _ => None,
     });
+    nav
+}
+
+/// One who heard something on the other island looks about where it stands: the way there leads
+/// out through a load door, where it forgot the alarm, came back and heard it again.
+#[test]
+fn a_search_does_not_leave_through_a_load_door() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.nav = two_islands_joined_through_a_room();
+    s.run(1.0);
+    let who = FormId(R_SB_NOTHING);
+    let walker = &mut s.ai.agents.get_mut(&who).expect("listed").walker;
+    (walker.space, walker.feet) = (C, [10450.0, 10450.0, 0.0]);
+    let (now, t) = (s.game.time, Timers::default());
+    let a = s.game.awareness.actors.entry(who).or_default();
+    a.alarm(FormId::PLAYER_REF, [12200.0, 10200.0, 0.0], 0.0, Cause::Hurt, now, &t);
+    a.settle(who, now, &t, true);
+    for _ in 0..20 {
+        s.run(0.5);
+        assert_eq!(s.ai.agents[&who].walker.space, C, "it stays on its side of the door");
+    }
+    let ev = s.events(R_SB_NOTHING);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::SearchLook { .. })), "{ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Search { .. })), "{ev:?}");
+}
+
+/// With one way an update, those alarmed together set off one after another, and all of them do.
+#[test]
+fn ways_to_an_alarm_take_turns() {
+    let f = fixture();
+    let all = [R_RADIUS, R_SB_NOTHING, R_LONER];
+    let went = |s: &Sim| all.iter().filter(|&&r| s.events(r).iter().any(|e| matches!(e, AiEvent::Search { .. } | AiEvent::SearchLook { .. }))).count();
+    let mut s = sim(&f, &all);
+    s.run(30.0);
+    s.ai.ways_a_step = 1;
+    for r in all {
+        alert(&mut s, r, [150.0, 100.0, 0.0]);
+    }
+    for n in 1..=all.len() {
+        s.run(0.5);
+        assert_eq!(went(&s), n);
+    }
+}
+
+/// #3224: combat tactical posts (flank, cover, etc.) must never route through a load door
+/// into another space (even when a two-door shortcut connects two disconnected islands of
+/// the same space), and excessive same-space detours are rejected while short steps stay allowed.
+#[test]
+fn combat_post_refuses_load_door_route_and_excessive_detours() {
+    use fnv_ai::alert::{post_route_allowed, POST_MAX_DETOUR, POST_MIN_DETOUR_ALLOWANCE};
+    use fnv_game::combat_group::{Post, PostKind};
+    use fnv_nav::{NavGraph, Place};
+
+    // Pure route policy checks: load-door paths (legs > 1) and long compound detours are refused;
+    // short steps around walls/corners stay allowed.
+    assert!(!post_route_allowed(1536.0, 4733.0, 2), "route crossing a load door is refused");
+    assert!(!post_route_allowed(905.0, 7953.0, 1), "8.8x same-space detour is refused");
+    assert!(post_route_allowed(100.0, 450.0, 1), "short step under floor allowance is permitted");
+    assert!(post_route_allowed(1000.0, 1000.0 * POST_MAX_DETOUR, 1));
+    assert!(post_route_allowed(50.0, POST_MIN_DETOUR_ALLOWANCE, 1));
+
+    let nav = two_islands_joined_through_a_room();
     // Sanity check: with doors allowed, the pathfinder WOULD route through the load doors into B!
     let with_doors = nav.find_path(Place { space: C, pos: [10450.0, 10450.0, 0.0] }, Place { space: C, pos: [12200.0, 10200.0, 0.0] }, &fnv_nav::PathParams::default());
     assert!(with_doors.as_ref().is_ok_and(|p| p.legs.len() == 3), "baseline path crosses load doors into B: {with_doors:?}");

@@ -828,6 +828,13 @@ pub struct Ai {
     /// way, and several fell in one step).
     pub choices_a_step: usize,
     choices_left: usize,
+    /// How many ways to an alarm or to a target may be looked for in one update; whose turn it is not
+    /// goes on as it was until the next. No limit unless the engine sets one (one on the Vita: a shot
+    /// that alarmed eight comrades had nine ways looked for in one step, 82 ms). The original hands
+    /// each to its path builder and the actor sets off once that has it (`CombatProcedureSearch::Update`
+    /// @fnv 0x009d8d40: `SetPathingRequestAvoidNodes`, then the wait for it in states 1, 2 and 8).
+    pub ways_a_step: usize,
+    pub(crate) ways_left: usize,
     /// The world's epoch, presence serial, and the graph's obstacle stamp after the
     /// obstacles were last brought into the graph ([`Ai::obstacles_in_line`]).
     applied_obstacles: Option<(u64, u64, u64)>,
@@ -896,7 +903,7 @@ struct Stall {
 const QUEUE_TURNS: usize = 1;
 
 /// Takes one of the turns `left` in this update ([`Ai::choices_a_step`]); false when none is.
-fn take_turn(left: &mut usize) -> bool {
+pub(crate) fn take_turn(left: &mut usize) -> bool {
     let some = *left > 0;
     *left -= usize::from(some);
     some
@@ -1048,7 +1055,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), low_steps_most: None, low_steps_left: usize::MAX, low_rest: None, far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), queued: Vec::new(), costs: BTreeMap::new(), choices_a_step: usize::MAX, choices_left: usize::MAX, applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), low_steps_most: None, low_steps_left: usize::MAX, low_rest: None, far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), queued: Vec::new(), costs: BTreeMap::new(), choices_a_step: usize::MAX, choices_left: usize::MAX, ways_a_step: usize::MAX, ways_left: usize::MAX, applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1946,6 +1953,7 @@ impl Ai {
             actors.retain(|a| !self.queued.contains(a));
         }
         self.choices_left = self.choices_a_step;
+        self.ways_left = self.ways_a_step;
         // Who took the longest, for the log when the whole step was slow (`probe::slow`:
         // diagnostics only).
         let searches = fnv_nav::path::probe::searches().0;

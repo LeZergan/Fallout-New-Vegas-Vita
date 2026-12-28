@@ -304,6 +304,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                     if let Ok(s) = g.world.get(r) {
                         s.base = b;
                     }
+                    g.base_changed(r);
                 }
             }
             zero

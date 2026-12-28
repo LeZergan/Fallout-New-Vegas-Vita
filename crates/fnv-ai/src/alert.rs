@@ -65,7 +65,7 @@
 //! - Back in **Normal**, the actor goes back to its package's place, as after a random
 //!   conversation.
 
-use crate::carry::{Activity, AiEvent};
+use crate::carry::{take_turn, Activity, AiEvent};
 use crate::goal::Goal;
 use fnv_game::package::PackageType;
 use crate::goal;
@@ -628,7 +628,7 @@ impl Ai {
             }
             Some(Search::Looking { owner, until, centre, alarm: was, points, walked, .. }) if owner == alarm.owner => {
                 self.face(game, actor, Place { space, pos: alarm.at }, dt);
-                if now >= until {
+                if now >= until && take_turn(&mut self.ways_left) {
                     let moved = goal::dist(was, alarm.at) > RECENTRE;
                     if moved && walked {
                         // The alarm moved (the hostile was noticed elsewhere): search there.
@@ -676,10 +676,11 @@ impl Ai {
                     }
                 }
             }
-            _ => {
+            _ if take_turn(&mut self.ways_left) => {
                 let c = centre_for(feet);
                 self.search_at(game, nav, actor, c, c, alarm.at, 0, false, alarm.owner);
             }
+            _ => {}
         }
         true
     }
@@ -711,10 +712,15 @@ impl Ai {
 
     /// Set off to search at `to`, the navmesh point nearest it, in the search centred on
     /// `centre` for the alarm that was at `alarm`, `points` of its complete search done;
-    /// without a way there the actor looks about where it stands.
+    /// without a way there the actor looks about where it stands. Not through a load door: the
+    /// original's searcher with no target goes up to one, fades out and in again on the same side
+    /// and searches on (`CombatProcedureSearch::Update` @fnv 0x009d8d40, states 2, 4 and 5). Ours
+    /// went through, was out of the loaded area there, forgot the alarm, walked back to its post
+    /// and heard it again: a sniper on Hoover Dam's tower went through its door 42 times in one battle.
     #[allow(clippy::too_many_arguments)]
     fn search_at(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, to: [f32; 3], centre: [f32; 3], alarm: [f32; 3], points: u32, walked: bool, about: FormId) {
         let mut params = self.path_params(game, nav, actor);
+        params.doors = false;
         params.max_expanded = params.max_expanded.min(ALERT_MAX_EXPANDED);
         let speed = self.alert_speeds(actor).walk;
         let now = game.time;
@@ -753,6 +759,9 @@ impl Ai {
         // No way found to this target a moment ago: hold, without searching again (nor asking
         // for the keys and doors of a search: it holds here at every update).
         let retry_later = self.agents[&actor].no_way_to.is_some_and(|(t, until, _)| t == target && now < until);
+        if !retry_later && !take_turn(&mut self.ways_left) {
+            return;
+        }
         let params = (!retry_later).then(|| {
             let mut params = self.path_params(game, nav, actor);
             params.max_expanded = params.max_expanded.min(ALERT_MAX_EXPANDED);

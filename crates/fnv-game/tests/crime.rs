@@ -1083,6 +1083,24 @@ fn an_assault_alarm_on_a_faction_with_no_member_turns_nobody() {
     assert_eq!(last_alarm(&g), Some((None, 0, 0, 1)));
 }
 
+/// The people listed for a faction ([`Game::list_faction_people`]) are its records'; those a
+/// script put in it, or gave a member's base, before or after the list was made, count too.
+#[test]
+fn an_assault_alarm_counts_members_the_records_do_not_name() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.list_faction_people();
+    g.extra.entry(FormId(TOWNSMAN_REF)).or_default().factions.insert(FormId(GANG), 0);
+    alarm_on_gang(&mut g);
+    assert_eq!(last_alarm(&g), Some((Some(FormId(TOWNSMAN_REF)), 2, 0, 0)));
+
+    let mut g = game(&f);
+    g.world.get(FormId(SHOPKEEPER_REF)).unwrap().base = FormId(FIEND);
+    g.list_faction_people();
+    alarm_on_gang(&mut g);
+    assert_eq!(last_alarm(&g), Some((Some(FormId(SHOPKEEPER_REF)), 2, 0, 0)));
+}
+
 /// The form with no faction keeps the calling actor as the victim (SCPT 0x0002A43C's
 /// OnHit calls it alone).
 #[test]

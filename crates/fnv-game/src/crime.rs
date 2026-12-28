@@ -403,6 +403,19 @@ pub struct Crimes {
     /// is going on (#5911, [`Game::player_drinks_owned_water`]); the engine clears it when
     /// Activate comes up or a new press starts ([`Game::end_drink_hold`]).
     pub drink_hold_counted: bool,
+    /// Who may be in a faction by the records ([`Game::list_faction_people`]).
+    faction_people: Option<std::sync::Arc<FactionPeople>>,
+}
+
+/// The placed people and creatures by the factions the records can give them, whatever the
+/// leveled lists pick: every member of a faction is among its people here unless a script put
+/// it there. One `SendAssaultAlarm` on a faction asked each of the world's 500,000 references
+/// (170 ms on the Vita, two to four at once when Hoover Dam's battle ends, 2026-12-28).
+#[derive(Debug, Default)]
+struct FactionPeople {
+    of: std::collections::HashMap<FormId, Vec<FormId>>,
+    /// Those whose base is another than the placed one (`SetBaseForm`, a save): asked always.
+    changed: Vec<FormId>,
 }
 
 impl Crimes {
@@ -412,6 +425,61 @@ impl Crimes {
 }
 
 impl Game<'_> {
+    /// Lists who may be in each faction ([`FactionPeople`]), once a game has started or is
+    /// loaded: behind the loading picture, or the first alarm on a faction does it.
+    pub fn list_faction_people(&mut self) {
+        let placed = self.world.placed;
+        let mut by_base: std::collections::HashMap<FormId, Vec<FormId>> = Default::default();
+        let mut people = FactionPeople::default();
+        for &r in placed.actors().iter() {
+            let Some(p) = placed.get(r) else { continue };
+            by_base.entry(p.base).or_default().push(r);
+            if self.world.peek(r).is_some_and(|s| s.base != p.base) {
+                people.changed.push(r);
+            }
+        }
+        for (base, refs) in by_base {
+            let mut factions: Vec<FormId> = self.data.template_chain_any_pick(base, |d| d.template_factions).iter().filter_map(|b| self.data.actors.get(b)).flat_map(|d| d.factions.iter().map(|f| f.0)).collect();
+            factions.sort_unstable();
+            factions.dedup();
+            for f in factions {
+                people.of.entry(f).or_default().extend_from_slice(&refs);
+            }
+        }
+        self.crimes.faction_people = Some(std::sync::Arc::new(people));
+    }
+
+    /// `r` stands for another base from now on: the lists by its placed one leave it out.
+    pub(crate) fn base_changed(&mut self, r: FormId) {
+        if let Some(people) = self.crimes.faction_people.as_mut().and_then(std::sync::Arc::get_mut) {
+            people.changed.push(r);
+        } else {
+            self.crimes.faction_people = None;
+        }
+    }
+
+    /// Every placed actor that can be in `faction` now, in FormID order: more than its members.
+    fn may_be_in(&mut self, faction: FormId) -> std::sync::Arc<Vec<FormId>> {
+        // Ranks given to bases and edited actor lists: the records do not say who is a member.
+        let by_records = self.other.jip11.base_ranks.is_empty() && self.forms.base_faction_ranks.is_empty() && self.other.lev_actors.is_empty() && self.forms.actor_list_additions.is_empty();
+        if !by_records {
+            return self.world.placed.actors();
+        }
+        if self.crimes.faction_people.is_none() {
+            self.list_faction_people();
+        }
+        let mut out = Vec::new();
+        if let Some(people) = &self.crimes.faction_people {
+            out.extend(people.of.get(&faction).into_iter().flatten().chain(&people.changed).copied());
+        }
+        let placed = self.world.placed;
+        let actor = |r: FormId| placed.get(r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
+        out.extend(self.extra.iter().filter(|(_, e)| e.factions.contains_key(&faction)).map(|(&r, _)| r).filter(|&r| actor(r)));
+        out.sort_unstable();
+        out.dedup();
+        std::sync::Arc::new(out)
+    }
+
     pub fn crime_settings(&mut self) -> Settings {
         match self.crimes.settings {
             Some(s) => s,
@@ -1476,7 +1544,7 @@ pub fn send_assault_alarm(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
 }
 
 /// The member of a faction SendAssaultAlarm picks, and why the others were not.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FactionPick {
     faction: FormId,
     /// The first placed actor (FormID order) in the faction, present and alive.
@@ -1492,11 +1560,19 @@ struct FactionPick {
 /// The victim of `SendAssaultAlarm Player <faction>`: the first placed actor in the faction
 /// (rank 0 or more, `faction_rank`) that is present and alive, in FormID order [design:
 /// the order the pick had before #2926].
-fn faction_member_victim(g: &Game, faction: FormId) -> FactionPick {
+fn faction_member_victim(g: &mut Game, faction: FormId) -> FactionPick {
+    let people = g.may_be_in(faction);
+    let pick = victim_among(g, faction, &people);
+    #[cfg(debug_assertions)]
+    assert_eq!(pick, victim_among(g, faction, &g.world.placed.actors()), "the people listed for faction {faction} leave a member out");
+    pick
+}
+
+/// [`faction_member_victim`] of the actors `people`, in FormID order.
+fn victim_among(g: &Game, faction: FormId, people: &[FormId]) -> FactionPick {
     let mut pick = FactionPick { faction, victim: None, alive: 0, absent: 0, dead: 0 };
-    // `refs` is a BTreeMap: FormID order.
-    for (&r, p) in &g.world.placed.refs {
-        if !matches!(&p.sig, b"ACHR" | b"ACRE") || faction_rank(g, r, faction) < 0 {
+    for &r in people {
+        if faction_rank(g, r, faction) < 0 {
             continue;
         }
         if !g.present(r) {
