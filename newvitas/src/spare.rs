@@ -5,14 +5,22 @@
 //! game ended (Vita run r17q2, 2026-12-27). What asks for so much gives it back soon (a file
 //! being read, vertices on their way to the GPU), so the block is whole again in a moment.
 //!
-//! In steps of [`STEP`]; `crate::mem::Guarded` asks here only once the heap has refused, and
-//! [`needed`] tells `crate::mem::balance` to let go of what may go.
+//! In steps of [`STEP`]; `crate::mem::Guarded` asks here once the heap has refused, and [`needed`]
+//! tells `crate::mem::balance` to let go of what may go.
+//!
+//! Large pieces ([`LARGE`]) come from here first once the game runs ([`first`]). They lived in the heap among names, lists
+//! and poses that stay, which break it up: after seven minutes of places one after the other its largest piece was
+//! 0.5 MiB with 27 free, everything large came out of this block (10 MiB then), and three squares read at once, each
+//! holding a part of it and waiting for more, ended the game (Vita, hourq-s44, 2026-12-28).
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
-/// How much: four of the largest pages of a room (64 Ki vertices), and a little.
-pub const BYTES: usize = 10 << 20;
+/// How much: what three readers (squares, distance, horizon), one thing each, hold until it is on the GPU. Of 18 MiB the
+/// nightstalkers' cave of Jacobstown (1.5 million triangles) had 14 in use, and a read of 2 MiB died once (crumb-s46).
+pub const BYTES: usize = 22 << 20;
+/// From this on a block comes from here first.
+pub const LARGE: usize = 512 << 10;
 const STEP: usize = 64 << 10;
 const STEPS: usize = BYTES / STEP;
 /// Small ones have slots of their own behind the steps: a whole step for each of some hundred names and lists filled the
@@ -28,13 +36,41 @@ static USED: AtomicU32 = AtomicU32::new(0);
 static ASKED: AtomicU32 = AtomicU32::new(0);
 static LAST: AtomicUsize = AtomicUsize::new(0);
 
+/// Large pieces come from the heap as before (a test's comparison).
+#[cfg(feature = "devscript")]
+pub static AS_IT_WAS: AtomicBool = AtomicBool::new(false);
+
+/// Breaks the heap's free memory into pieces of `kib` at most, as an hour of places does (a test); how many.
+#[cfg(feature = "devscript")]
+pub fn crumbs(kib: usize) -> usize {
+    let l = Layout::from_size_align(kib << 10, 8).unwrap();
+    let mut all = Vec::with_capacity(4096);
+    // SAFETY: plain blocks; each is cut to its first bytes where it lies, which stay for good.
+    unsafe {
+        while all.len() < all.capacity() {
+            let p = System.alloc(l);
+            if p.is_null() {
+                break;
+            }
+            all.push(p);
+        }
+        for p in &all {
+            System.realloc(*p, l, 32);
+        }
+    }
+    all.len()
+}
+
+/// The game runs: what stays for good has been made ([`first`]).
+static RUNS: AtomicBool = AtomicBool::new(false);
+
 /// How many steps the block that begins at each has, 0: none begins there.
-struct Steps(UnsafeCell<[u8; STEPS]>);
+struct Steps(UnsafeCell<[u16; STEPS]>);
 // SAFETY: only touched with [`BUSY`] held.
 unsafe impl Sync for Steps {}
 static TAKEN: Steps = Steps(UnsafeCell::new([0; STEPS]));
 
-fn with<R>(f: impl FnOnce(&mut [u8; STEPS]) -> R) -> R {
+fn with<R>(f: impl FnOnce(&mut [u16; STEPS]) -> R) -> R {
     while BUSY.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
         // The Vita shares no time between threads: one of a lower priority may hold it.
         std::thread::sleep(std::time::Duration::from_micros(50));
@@ -82,29 +118,62 @@ pub fn holds(p: *mut u8) -> bool {
     base != 0 && (p as usize).wrapping_sub(base) < BYTES + SLOTS * SLOT
 }
 
-/// A block for `l`, null when there is no room either.
+/// From now on large pieces come from here first.
+pub fn runs() {
+    RUNS.store(true, Relaxed);
+}
+
+fn comes_first(l: Layout, runs: bool) -> bool {
+    runs && l.size() >= LARGE
+}
+
+/// A block for a large `l`, before the heap is asked; null: ask the heap.
+#[inline]
+pub fn first(l: Layout) -> *mut u8 {
+    if !comes_first(l, RUNS.load(Relaxed)) {
+        return std::ptr::null_mut();
+    }
+    #[cfg(feature = "devscript")]
+    if AS_IT_WAS.load(Relaxed) {
+        return std::ptr::null_mut();
+    }
+    steps(l)
+}
+
+/// A block for `l` the heap has none for, null when there is no room here either.
 #[cold]
 pub fn take(l: Layout) -> *mut u8 {
+    if BASE.load(Relaxed) == 0 || l.size() == 0 || l.size() > BYTES || l.align() > 4096 {
+        return std::ptr::null_mut();
+    }
+    ASKED.fetch_add(1, Relaxed);
+    LAST.store(l.size(), Relaxed);
+    steps(l)
+}
+
+fn steps(l: Layout) -> *mut u8 {
     let base = BASE.load(Acquire);
     let n = l.size().div_ceil(STEP);
     if base == 0 || n == 0 || n > STEPS || l.align() > 4096 {
         return std::ptr::null_mut();
     }
-    ASKED.fetch_add(1, Relaxed);
-    LAST.store(l.size(), Relaxed);
     if l.size() <= SLOT && l.align() <= SLOT {
         if let Some(k) = take_slot() {
             return (base + BYTES + k * SLOT) as *mut u8;
         }
     }
+    #[cfg(feature = "devscript")]
+    let steps = if AS_IT_WAS.load(Relaxed) { (10 << 20) / STEP } else { STEPS };
+    #[cfg(not(feature = "devscript"))]
+    let steps = STEPS;
     with(|t| {
         let mut at = 0;
-        while at + n <= STEPS {
+        while at + n <= steps {
             // The next one in use behind `at`.
             match (at..at + n).find(|&i| t[i] != 0) {
                 Some(i) => at = i + t[i] as usize,
                 None => {
-                    t[at] = n as u8;
+                    t[at] = n as u16;
                     USED.fetch_add(n as u32, Relaxed);
                     return (base + at * STEP) as *mut u8;
                 }
@@ -125,6 +194,20 @@ pub fn give(p: *mut u8) {
     with(|t| USED.fetch_sub(std::mem::take(&mut t[at]) as u32, Relaxed));
 }
 
+/// Block `p` ([`holds`]) needs only `n` bytes from now on: what lies behind them is free again.
+#[cold]
+pub fn trim(p: *mut u8, n: usize) {
+    if slot_of(p).is_some() {
+        return;
+    }
+    let at = (p as usize - BASE.load(Relaxed)) / STEP;
+    with(|t| {
+        let n = (n.div_ceil(STEP).max(1) as u16).min(t[at]);
+        USED.fetch_sub((t[at] - n) as u32, Relaxed);
+        t[at] = n;
+    });
+}
+
 /// Whether block `p` ([`holds`]) has room for `n` bytes where it is.
 #[cold]
 pub fn fits(p: *mut u8, n: usize) -> bool {
@@ -133,6 +216,11 @@ pub fn fits(p: *mut u8, n: usize) -> bool {
     }
     let at = (p as usize - BASE.load(Relaxed)) / STEP;
     with(|t| n <= t[at] as usize * STEP)
+}
+
+/// What is free here.
+pub fn free() -> usize {
+    BYTES - (USED.load(Relaxed) as usize * STEP).min(BYTES)
 }
 
 /// How often the heap had no piece since the last call, the last size asked for, and the bytes
@@ -164,7 +252,8 @@ mod tests {
             let ends = unsafe { (p.read(), p.add(2_154_421).read()) };
             assert_eq!(ends, (i as u8 + 1, i as u8 + 1), "none lies in another");
         }
-        assert!(take(l(BYTES / 4)).is_null(), "full for so much");
+        let rest = take(l(BYTES - 4 * 33 * STEP - 2 * STEP));
+        assert!(holds(rest) && take(l(3 * STEP)).is_null(), "full for so much");
         let small = take(l(SLOT + 1));
         assert!(holds(small) && fits(small, STEP) && !fits(small, STEP + 1));
         // The small ones beside the steps, till their slots are out.
@@ -182,10 +271,22 @@ mod tests {
         give(four[1]);
         assert!(take(l(33 * STEP + 1)).is_null());
         assert_eq!(take(l(33 * STEP)), four[1]);
-        assert_eq!(needed(), (2, 33 * STEP, (4 * 33 + 1) * STEP));
+        // All but one step: the four, the rest and the small one.
+        assert_eq!(needed(), (2, 33 * STEP, (STEPS - 1) * STEP));
         four.iter().for_each(|p| give(*p));
         give(small);
+        give(rest);
         assert_eq!(needed(), (0, 33 * STEP, 0));
+        assert_eq!(free(), BYTES);
+        // Large ones come from here first, once the game runs, and are not counted as refused.
+        // (Not switched on here: the other tests' own large pieces would come from here meanwhile.)
+        assert!(comes_first(l(LARGE), true) && !comes_first(l(LARGE), false) && !comes_first(l(LARGE - 1), true));
+        let large = steps(l(LARGE));
+        assert!(holds(large) && needed().0 == 0 && free() == BYTES - LARGE);
+        trim(large, STEP + 1);
+        assert!(free() == BYTES - 2 * STEP && fits(large, 2 * STEP) && !fits(large, 2 * STEP + 1));
+        give(large);
+        assert_eq!(free(), BYTES);
         let whole = take(l(BYTES));
         assert_eq!(whole as usize, first);
         assert!(take(Layout::from_size_align(8, 8192).unwrap()).is_null() && !holds((first + BYTES + SLOTS * SLOT) as *mut u8));

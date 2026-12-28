@@ -125,6 +125,8 @@ pub const HEAP_SHORT: usize = 32 * MIB as usize;
 /// The largest piece one read may need, a full page of a room's vertices (2.4 MiB). With none so
 /// large left in the heap, what may go goes (`crate::mem::balance`).
 pub const HEAP_PIECE: usize = 3 * MIB as usize;
+/// What of the large pieces' own block (`crate::spare`) is not counted as free.
+pub const LAST_RESORT: usize = 10 * MIB as usize;
 /// The decoded sound effects held even where the heap is short.
 pub const SOUNDS_LEAST: usize = 4 * MIB as usize;
 /// Main-thread time per frame for uploads while a loading screen is up: the rest of the frame

@@ -594,6 +594,16 @@ impl Script {
                 crate::info!("Script: {taken} MiB of the GPU's memory taken");
                 true
             }
+            // The heap's free memory in pieces of `crumbs <KiB>` at most, as after an hour of places.
+            "crumbs" => {
+                let n = crate::spare::crumbs(num(1, 448.0) as usize);
+                crate::info!("Script: the heap broken into {n} pieces");
+                true
+            }
+            "pieces-as-it-was" => {
+                crate::spare::AS_IT_WAS.store(words.get(1).is_none_or(|w| w != "off"), std::sync::atomic::Ordering::Relaxed);
+                true
+            }
             // Who holds the memory now (`crate::memwho`): `who <name>`.
             "who" => {
                 let path = format!("{}/who-{}.txt", crate::config::DATA_DIR, words.get(1).map_or("now", |w| w.as_str()));

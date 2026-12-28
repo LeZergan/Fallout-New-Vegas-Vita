@@ -239,7 +239,7 @@ pub fn report(label: &str, arena_size: u32, gl_ram_pool: u32, gl_vram_pool: u32)
         mib(gl_spare_free as u64),
     );
     #[cfg(all(target_os = "vita", feature = "devscript"))]
-    crate::info!("MEM largest block of the heap to be had: {:.1} MiB", mib(largest() as u64));
+    crate::info!("MEM largest block of the heap to be had: {:.1} MiB; large pieces: {:.1} of {:.0} MiB free", mib(largest() as u64), mib(crate::spare::free() as u64), mib(crate::spare::BYTES as u64));
     #[cfg(target_os = "vita")]
     {
         let (waits, lifts, worst) = crate::heap_lock::take_waits();
@@ -305,6 +305,14 @@ fn whole() -> bool {
     !p.is_null()
 }
 
+/// Large pieces and reads as before `spare::first` (a test's comparison).
+fn as_it_was() -> bool {
+    #[cfg(feature = "devscript")]
+    return crate::spare::AS_IT_WAS.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "devscript"))]
+    false
+}
+
 /// Nothing is kept (a test's comparison).
 #[cfg(feature = "devscript")]
 pub static KEEP_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -321,7 +329,8 @@ pub static KEEP_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 pub fn balance(sounds: usize, loading: bool) {
     use nvv_cooked::keep;
     let used = unsafe { sys::mallinfo() }.uordblks;
-    let free = (config::NEWLIB_HEAP as usize).saturating_sub(used);
+    // With what the large pieces' own block has over the last resort.
+    let free = (config::NEWLIB_HEAP as usize).saturating_sub(used) + crate::spare::free().saturating_sub(config::LAST_RESORT);
     let short = free + keep::budget() < config::HEAP_SHORT;
     if short != keep::short() {
         crate::info!("Memory: {:.0} MiB of the heap free: {}", mib(free as u64), if short { "places are read one square at a time" } else { "read as usual again" });
@@ -337,7 +346,11 @@ pub fn balance(sounds: usize, loading: bool) {
     let was = BROKEN.load(std::sync::atomic::Ordering::Relaxed);
     // Not for what still lies in the spare block: a block that stays there for good would hold
     // the files and the sounds off for good, and letting them go does not move it.
-    let now = if asked > 0 || !whole() { 10 } else { was.saturating_sub(1) };
+    // Nor for a heap in small pieces alone: the large ones have a block of their own (`crate::spare::first`); a place is
+    // read one square after the other then.
+    let whole = whole();
+    keep::set_crumbs((asked > 0 || !whole) && !as_it_was());
+    let now = if asked > 0 || (!whole && as_it_was()) { 10 } else { was.saturating_sub(1) };
     BROKEN.store(now, std::sync::atomic::Ordering::Relaxed);
     if (was > 0) != (now > 0) {
         crate::info!("Memory: {}", if now > 0 { "in small pieces only: the files kept and the sounds go" } else { "whole pieces for a while now" });
@@ -454,6 +467,10 @@ pub fn no_memory(l: std::alloc::Layout) {
 
 impl Guarded {
     unsafe fn system(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = crate::spare::first(l);
+        if !p.is_null() {
+            return p;
+        }
         let mut p = timed(0, 0, l.size(), || unsafe { std::alloc::System.alloc(l) });
         if p.is_null() && nvv_cooked::keep::release() > 0 {
             p = unsafe { std::alloc::System.alloc(l) };
@@ -489,6 +506,11 @@ impl Guarded {
                 unsafe { q.write_bytes(0, l.size()) };
             }
             return q;
+        }
+        let p = crate::spare::first(l);
+        if !p.is_null() {
+            unsafe { p.write_bytes(0, l.size()) };
+            return p;
         }
         let mut p = timed(1, 0, l.size(), || unsafe { std::alloc::System.alloc_zeroed(l) });
         if p.is_null() && nvv_cooked::keep::release() > 0 {
@@ -539,6 +561,18 @@ impl Guarded {
         }
         let spare = crate::spare::holds(p);
         if spare && crate::spare::fits(p, n) {
+            // Cut to what it holds it may stay for long: a small one goes to the heap, which has a piece for it.
+            if n < l.size() {
+                if l.size() >= crate::spare::LARGE && n < crate::spare::LARGE && crate::small_cache::class_of(new_l).is_none() && n > 0 {
+                    let q = unsafe { std::alloc::System.alloc(new_l) };
+                    if !q.is_null() {
+                        unsafe { std::ptr::copy_nonoverlapping(p, q, n) };
+                        crate::spare::give(p);
+                        return q;
+                    }
+                }
+                crate::spare::trim(p, n);
+            }
             return p;
         }
         let (old_class, new_class) = (crate::small_cache::class_of(l), crate::small_cache::class_of(new_l));
@@ -552,6 +586,12 @@ impl Guarded {
                 unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(n)) };
                 unsafe { self.dealloc_(p, l) };
             }
+            return q;
+        }
+        let q = crate::spare::first(new_l);
+        if !q.is_null() {
+            unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(n)) };
+            unsafe { self.dealloc_(p, l) };
             return q;
         }
         let mut q = timed(3, l.size(), n, || unsafe { std::alloc::System.realloc(p, l, n) });

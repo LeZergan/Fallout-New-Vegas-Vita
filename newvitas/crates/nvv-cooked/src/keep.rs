@@ -32,6 +32,19 @@ pub fn short() -> bool {
     SHORT.load(Ordering::Relaxed)
 }
 
+/// The heap's free memory lies in small pieces ([`set_crumbs`]).
+static CRUMBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Said by the game too: then three squares read at once wait for each other with their arms full (Vita, 2026-12-28).
+pub fn set_crumbs(crumbs: bool) {
+    CRUMBS.store(crumbs, Ordering::Relaxed);
+}
+
+/// Whether a place is read one square after the other.
+pub fn one_by_one() -> bool {
+    short() || CRUMBS.load(Ordering::Relaxed)
+}
+
 /// The block's size goes by these.
 const STEP: usize = 8 << 20;
 

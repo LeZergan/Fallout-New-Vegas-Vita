@@ -149,7 +149,17 @@ fn texture_from(r: &mut Renderer, dir: &Path, name: &str, data: Option<&[u8]>, s
     if let Some(known) = known {
         return known;
     }
-    let fallback = if data.is_none() { nvv_cooked::read_texture(dir, name) } else { None };
+    // On the frame's own thread: with no memory for it now it is not there now, and the next to want it asks again. The game
+    // ended here, after the worker that was to read it had died for the same want (Vita, hourq-s44, 2026-12-28).
+    let read = || nvv_cooked::read_texture(dir, name);
+    let fallback = if data.is_some() {
+        None
+    } else {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+            Ok(b) => b,
+            Err(_) => return None,
+        }
+    };
     let bytes = data.or(fallback.as_deref());
     match bytes {
         Some(bytes) => {
@@ -1265,7 +1275,7 @@ impl CookedWorld {
         // the old loop still sorted every square twice per frame.
         let order = wanted_squares(centre, ahead, going, st, radius);
         let in_flight = self.pending.len() + self.queue.len() + usize::from(self.uploading.is_some());
-        let most = if nvv_cooked::keep::short() { self.cfg.max_in_flight.min(1) } else { self.cfg.max_in_flight };
+        let most = if nvv_cooked::keep::one_by_one() { self.cfg.max_in_flight.min(1) } else { self.cfg.max_in_flight };
         let room = most.saturating_sub(in_flight);
         let mut requests: Vec<(i32, i32)> = Vec::new();
         let now = Instant::now();
