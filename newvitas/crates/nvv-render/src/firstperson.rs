@@ -22,10 +22,22 @@ const PLACE: Place = Place::Interior(0xFFFF_FFFD);
 const HIDDEN: Place = Place::Interior(0xFFFF_FFFC);
 /// `fDefault1stPersonFOV` [hypothesis: 55, horizontal at 4:3 like the Pip-Boy's 47].
 const FOV_43: f32 = 55.0;
-/// True iron sights [observed by NVForever, engine/nvforever/src/iron_sights.rs]: the
-/// least the gripping hand lies ahead of the eye down the sights, units (the lever-action
-/// rifles' sighting node lies on the receiver, the forearm would reach past the eye).
-const MIN_GRIP_AHEAD: f32 = 12.0;
+/// `fDefaultWorldFOV`, the setting a weapon's Sight FOV is measured against.
+const WORLD_FOV_43: f32 = 75.0;
+
+/// The world's field of view (its setting, horizontal at 4:3) down the sights of a weapon
+/// with this Sight FOV: 5 or less is no zoom (PlayerCharacter::DoIronSightsZoom @fnv
+/// 0x0095de30, decomp staging/blk_00940000_od.cpp: `weapon > 5.0`). A throwing spear's is 1.
+pub fn sight_view(sight_fov: f32) -> f32 {
+    if sight_fov > 5.0 { sight_fov } else { WORLD_FOV_43 }
+}
+
+/// The arms' own field of view a share `aim` of the way down the sights: it narrows by the
+/// share the world's does, `weapon / fDefaultWorldFOV * fDefault1stPersonFOV` (the same
+/// function).
+fn arms_view(sight_fov: f32, aim: f32) -> f32 {
+    FOV_43 * (1.0 + (sight_view(sight_fov) / WORLD_FOV_43 - 1.0) * aim.clamp(0.0, 1.0))
+}
 
 /// `fFirstPersonHandFollowMult`, `fFirstPersonHandChaseSeconds`,
 /// `fFirstPersonHandChaseSecondsAttack`: the original's defaults (FalloutNV.exe 1.4.0.525
@@ -153,12 +165,12 @@ pub struct FirstPersonRig {
     worn: Option<String>,
     pose: Pose,
     t: f32,
-    /// True iron sights: the weapon's `##SightingNode` in its model's space, the share of
-    /// the way the sights are on the eye (0 to 1) and the eye relief measured in the
-    /// sights' hold (how far past the eye the sights go so the hand is not at the eye).
+    /// True iron sights: the weapon's `##SightingNode` in its model's space and the share of
+    /// the way the eye is to it (0 to 1).
     sighting: Option<Vec3>,
     share: f32,
-    relief: Option<f32>,
+    /// The arms' own field of view now, horizontal at 4:3 ([`Self::set_zoom`]).
+    fov: f32,
     /// The share of the view's pitch the arms follow now ([`chase_follow`]); None before
     /// the first frame.
     follow: Option<f32>,
@@ -215,7 +227,7 @@ impl FirstPersonRig {
         let len = std::array::from_fn(|i| set.clip_length(i, Clip::Idle).unwrap_or(1.0).max(0.05));
         let weapon = field("weapon ");
         let defaults = std::array::from_fn(|i| set.placed[i].anim.clone().unwrap_or_else(|| aim.clone()));
-        Ok(FirstPersonRig { defaults, reverse_default: unequip_reversed, worn: None, set, len, unequip_reversed, has_reload_open: false, weapon_shown: weapon.is_some(), weapon, pose: Pose::Aim, t: 0.0, sighting: None, share: 0.0, relief: None, follow: None, view_turn: Quat::IDENTITY })
+        Ok(FirstPersonRig { defaults, reverse_default: unequip_reversed, worn: None, set, len, unequip_reversed, has_reload_open: false, weapon_shown: weapon.is_some(), weapon, pose: Pose::Aim, t: 0.0, sighting: None, share: 0.0, fov: FOV_43, follow: None, view_turn: Quat::IDENTITY })
     }
 
     /// Whether arms model `model` still has to be read (not in this rig's set yet).
@@ -254,7 +266,6 @@ impl FirstPersonRig {
     /// this weapon’s alternatives or the initial rig, never the previous weapon).
     pub fn set_weapon(&mut self, r: &mut Renderer, model: Option<&str>, clips: &std::collections::HashMap<String, String>, sighting: Option<[f32; 3]>) {
         self.sighting = sighting.map(Vec3::from);
-        self.relief = None;
         self.has_reload_open = clips.contains_key("fp_reloadstart");
         // The sights' clips fall back on the hip ones when a weapon has none, the unequip
         // clip on the equip clip (played backwards).
@@ -404,32 +415,22 @@ impl FirstPersonRig {
         self.sighting.is_some()
     }
 
-    /// True iron sights (the original's setting; NVForever's iron_sights.rs): the change
-    /// that turns the arms about the weapon's sighting point so its barrel (the model's +X)
-    /// lies along the view (+y) and moves the point onto the eye `cam`, a share of the way.
-    fn sights_correction(&mut self, cam: Vec3) -> Option<Mat4> {
-        let s = self.sighting?;
-        if self.share <= 0.0 {
-            return None;
+    /// True iron sights as the original has them: while the arms are drawn the camera stands
+    /// at the weapon's `##SightingNode` (Main::DrawWorld_MTSetup1stPerson @fnv 0x00874c10,
+    /// decomp fallout/misc/main.cpp), keeping its own turn; the gun is neither turned nor
+    /// pushed away. This is that place, a share of the way there from the camera `cam`.
+    fn sights_eye(&mut self, cam: Vec3) -> Vec3 {
+        let Some(s) = self.sighting.filter(|_| self.share > 0.0) else { return cam };
+        match self.set.bone_world(self.pose as usize, "Weapon") {
+            Some(w) => cam.lerp(w.transform_point3(s), ease(self.share)),
+            None => cam,
         }
-        let i = self.pose as usize;
-        let w = self.set.bone_world(i, "Weapon")?;
-        let sight = w.transform_point3(s);
-        let barrel = w.transform_vector3(Vec3::X).normalize_or_zero();
-        if barrel == Vec3::ZERO {
-            return None;
-        }
-        let view = self.view_turn * Vec3::Y;
-        // The eye relief, measured in the sights' hold (not during a shot's clip).
-        if self.relief.is_none() || self.pose == Pose::AimSights {
-            let grip = self.set.bone_world(i, "Bip01 R Hand").map(|h| h.transform_point3(Vec3::ZERO));
-            self.relief = Some(grip.map_or(0.0, |g| (MIN_GRIP_AHEAD - (g - sight).dot(barrel)).max(0.0)));
-        }
-        let eye = cam + view * self.relief.unwrap_or(0.0);
-        let k = ease(self.share);
-        let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(barrel, view), k);
-        let to = sight + (eye - sight) * k;
-        Some(Mat4::from_translation(to) * Mat4::from_quat(turn) * Mat4::from_translation(-sight))
+    }
+
+    /// How far the view is down the sights (0 to 1) of a weapon with this Sight FOV, for the
+    /// arms' own field of view ([`arms_view`]).
+    pub fn set_zoom(&mut self, sight_fov: f32, aim: f32) {
+        self.fov = arms_view(sight_fov, aim);
     }
 
     /// Draws the arms over what is on screen (their own depth), `width` × `height` pixels,
@@ -444,9 +445,12 @@ impl FirstPersonRig {
     pub fn draw_at(&mut self, r: &mut Renderer, width: f32, height: f32, dir: Vec3, camera: Vec3, light: &Lighting, offset: Vec3) {
         let i = self.pose as usize;
         let Some(cam) = self.set.bone_world(i, "Camera1st").map(|m| m.transform_point3(Vec3::ZERO)) else { return };
-        // Down the sights the gun comes up onto the eye (the rig sits at the origin: its
-        // model space is the world's).
-        let mut adjust = self.sights_correction(cam);
+        // Down the sights the eye goes to the gun's sighting point (the rig sits at the
+        // origin: its model space is the world's). The sway moves the gun and that point
+        // alike, so the less the nearer the eye is to it.
+        let offset = if self.sighting.is_some() { offset * (1.0 - ease(self.share)) } else { offset };
+        let cam = self.sights_eye(cam);
+        let mut adjust = None;
         // The arms lag the view's pitch, turned about `Bip01 Looking` (UpdateArmRotation
         // @fnv 0x00952290 sets that node's rotation); the camera, a child of the node, is
         // carried along in place and keeps the view's own direction.
@@ -456,7 +460,7 @@ impl FirstPersonRig {
             if let Some(pivot) = self.set.bone_world(i, "Bip01 Looking").map(|m| m.transform_point3(Vec3::ZERO)) {
                 let lag = Mat4::from_translation(pivot) * Mat4::from_rotation_x(turn) * Mat4::from_translation(-pivot);
                 cam = lag.transform_point3(cam);
-                adjust = Some(lag * adjust.unwrap_or(Mat4::IDENTITY));
+                adjust = Some(lag);
             }
         }
         self.set.adjust.clear();
@@ -466,7 +470,7 @@ impl FirstPersonRig {
         // The rig looks along +y with +x to its right; the camera sits the other way round
         // of the offset, which moves the arms.
         let eye = cam - Vec3::new(offset.x, offset.z, offset.y);
-        let vfov = 2.0 * ((FOV_43.to_radians() * 0.5).tan() * 0.75).atan();
+        let vfov = 2.0 * ((self.fov.to_radians() * 0.5).tan() * 0.75).atan();
         // Seen along Camera1st's turn, as the world is (`hold_view_turn`).
         let vp = Mat4::perspective_rh_gl(vfov, width / height, 1.0, 2000.0) * Mat4::look_at_rh(eye, eye + self.view_turn * Vec3::Y * 50.0, self.view_turn * Vec3::Z);
         // The world's sun direction in the rig's space (+x right, +y ahead, +z up).
@@ -508,6 +512,14 @@ impl FirstPersonRig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_guns_view_narrows_as_the_worlds_does() {
+        // The 9mm Pistol's Sight FOV 65: 65 / 75 of 55. A throwing spear's 1 zooms nothing.
+        assert!((arms_view(65.0, 1.0) - 55.0 * 65.0 / 75.0).abs() < 1e-4);
+        assert_eq!(arms_view(65.0, 0.0), 55.0);
+        assert_eq!((arms_view(1.0, 1.0), sight_view(1.0), sight_view(0.0)), (55.0, 75.0, 75.0));
+    }
 
     #[test]
     fn gun_light_keeps_distance_direction_and_radius() {

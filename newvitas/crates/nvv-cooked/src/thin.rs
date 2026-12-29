@@ -12,7 +12,9 @@
 //! with that black: `creosotebush2` goes from 59 of 255 to 24 by 16 texels, and the bushes of Goodsprings stood
 //! in the distance as black blots full of dots (the Vita, 2026-12-28; the PC, with twice the lines, shows the
 //! larger levels). The colours of such a level are made again of the whole picture's, each by how solid it is;
-//! and one that has come to cover more than the whole one covers less again.
+//! and one that has come to cover more than the whole one covers less again. Not so where the clear parts hold a
+//! drawing of their own: the hall rug of Doc Mitchell's house is solid and shares its picture with a torn wallpaper
+//! whose alpha is nought over the rug, and lay there without its pattern (the user, 2026-12-29).
 
 /// The test most of the game's materials ask for.
 const TEST: u8 = 128;
@@ -139,7 +141,13 @@ fn shown(five: bool, blocks: &[u8], w: usize, h: usize) -> Option<([f32; 3], f32
 /// nothing to do.
 pub fn keep(dds: &[u8]) -> Option<Vec<u8>> {
     let new = levels(dds, true);
-    painted(new.as_deref().unwrap_or(dds)).or(new)
+    painted(new.as_deref().unwrap_or(dds), true).or(new)
+}
+
+/// As the cookers of 2026-12-28 made it: what is clear painted over, whatever is drawn there.
+pub fn repainted(dds: &[u8]) -> Option<Vec<u8>> {
+    let new = levels(dds, true);
+    painted(new.as_deref().unwrap_or(dds), false).or(new)
 }
 
 /// As the cookers before 2026-12-28 made it: only the alpha of what thins out raised.
@@ -147,7 +155,22 @@ pub fn raised(dds: &[u8]) -> Option<Vec<u8>> {
     levels(dds, false)
 }
 
-fn painted(dds: &[u8]) -> Option<Vec<u8>> {
+/// How much of a picture's clear part is of about one colour where nothing is drawn there.
+const BLANK: f32 = 0.5;
+
+/// Whether the clear part of a picture is painted over with one colour (true without a clear part).
+fn blank(five: bool, blocks: &[u8]) -> bool {
+    let (mut many, mut all) = (vec![0u32; 4096], 0u32);
+    for b in blocks.chunks_exact(16) {
+        for (c, _) in colours(b).iter().zip(alphas(five, b)).filter(|(_, a)| *a < 8) {
+            many[c.iter().fold(0, |n, v| n << 4 | ((v / 16.0) as usize).min(15))] += 1;
+            all += 1;
+        }
+    }
+    many.iter().max().is_none_or(|m| *m as f32 >= all as f32 * BLANK)
+}
+
+fn painted(dds: &[u8], careful: bool) -> Option<Vec<u8>> {
     let u32_at = |i: usize| Some(u32::from_le_bytes(dds.get(i..i + 4)?.try_into().ok()?));
     let (h, w, levels) = (u32_at(12)?, u32_at(16)?, u32_at(28)?.clamp(1, 16));
     let five = match dds.get(84..88)? {
@@ -164,7 +187,7 @@ fn painted(dds: &[u8]) -> Option<Vec<u8>> {
         let of = shown(five, blocks, lw, lh);
         if l == 0 {
             let (colour, share) = of?;
-            if !CUT_OUT.contains(&share) {
+            if !CUT_OUT.contains(&share) || (careful && !blank(five, blocks)) {
                 return None;
             }
             (whole, texels) = (Some(colour), Some(Texels::read(five, blocks, lw, lh)));
@@ -293,6 +316,18 @@ mod tests {
         assert!(of(&was) < 30.0 && (of(&new) - 60.0).abs() < 8.0, "{} {}", of(&was), of(&new));
         assert!(new[384..].chunks(16).zip(was[384..].chunks(16)).all(|(n, w)| n[..8] == w[..8]), "the alpha stays");
         assert!(keep(&new).is_none(), "once is enough");
+    }
+
+    /// A wallpaper with holes that shares its picture with a rug, solid where the alpha is nought.
+    #[test]
+    fn a_drawing_in_the_clear_part_stays() {
+        let half = [0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0];
+        let mut was = picture(b"DXT3", [half, half]);
+        for (n, b) in was[128..].chunks_exact_mut(16).enumerate() {
+            let px: [[f32; 3]; 16] = std::array::from_fn(|i| if i % 4 < 2 { if n < 16 { [120.0, 90.0, 60.0] } else { [60.0, 45.0, 30.0] } } else { [(n * 37 % 200) as f32 + 20.0, (i * 53 % 200) as f32, (n * 91 % 220) as f32] });
+            b[8..].copy_from_slice(&crate::bc1::block(&px));
+        }
+        assert!(keep(&was).is_none() && repainted(&was).is_some());
     }
 
     #[test]

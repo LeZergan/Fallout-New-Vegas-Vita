@@ -708,16 +708,20 @@ fn main() {
         let first = std::env::var("NVV_HANDS_FIRST").ok();
         for id in first.into_iter().chain(std::env::var("NVV_HANDS_WEAPON").ok()) {
             let last = std::env::var("NVV_HANDS_WEAPON").ok().as_deref() == Some(id.as_str());
-            let text = std::fs::read_to_string(dir.join("weapon").join(format!("{id}.txt"))).expect("weapon file");
+            let text = String::from_utf8(nvv_cooked::files::read(dir.join("weapon").join(format!("{id}.txt"))).expect("weapon file")).unwrap();
             let mut clips = std::collections::HashMap::new();
-            let (mut model, mut sighting) = (None, None);
+            let (mut model, mut sighting, mut sight_fov) = (None, None, 0.0f32);
             let mut muzzle: Option<(String, glam::Mat4)> = None;
             for l in text.lines() {
                 let (k, v) = l.split_once(' ').unwrap_or((l, ""));
-                if k.starts_with("fp_") {
+                if k == "fp_model" {
+                    model = Some(v.to_string());
+                } else if k == "sight_fov" {
+                    sight_fov = v.parse().unwrap();
+                } else if k.starts_with("fp_") {
                     clips.insert(k.to_string(), v.to_string());
                 } else if k == "model" {
-                    model = Some(v.to_string());
+                    model = model.or(Some(v.to_string()));
                 } else if k == "muzzle" {
                     let f: Vec<&str> = v.split_whitespace().collect();
                     let n: Vec<f32> = f.iter().skip(2).filter_map(|x| x.parse().ok()).collect();
@@ -743,9 +747,10 @@ fn main() {
             }
             let light = Lighting { sun_dir: Vec3::new(0.3, -0.5, 0.8).normalize(), sun_col: Vec3::splat(0.8), ambient: Vec3::splat(0.35), fog_near: 100000.0, fog_far: 200000.0, ..Lighting::default() };
             let mut ui = nvv_render::ui::Ui::load(&mut r, &dir).map(|u| u.expect("ui"));
-            for (name, pose, share) in [("hip", Pose::Aim, 0.0), ("sights", Pose::AimSights, 1.0), ("flash", Pose::Attack, 0.0)] {
-                rig.set(pose, 0.0);
+            for (name, pose, share, at) in [("hip", Pose::Aim, 0.0, 0.0), ("sights", Pose::AimSights, 1.0, 0.0), ("shot", Pose::AttackSights, 1.0, 0.1), ("flash", Pose::Attack, 0.0, 0.0)] {
+                rig.set(pose, at);
                 rig.set_sights(share);
+                rig.set_zoom(sight_fov, share);
                 rig.flash(name == "flash");
                 for _ in 0..3 {
                     unsafe {
@@ -992,13 +997,22 @@ fn main() {
                 let Some(mut cell) = nvv_cooked::worldpak::read(&dir, &path).and_then(|b| nvv_cooked::CookedCell::from_bytes(&b).ok()) else { continue };
                 nvv_cooked::lying::mark(&dir, &path, &mut cell.batches);
                 let al = nvv_render::sky::interior_actor_light(i);
-                for (d, door) in data.doors.iter().filter(|d| d.to == place).take(2).enumerate() {
-                    for turn in 0..4 {
-                        let yaw = std::f32::consts::FRAC_PI_2 - door.dest_rot_z + turn as f32 * std::f32::consts::FRAC_PI_2;
+                // NVV_ROOM_SPOTS ("x,y,z;x,y,z", feet): from those, eight ways round, instead.
+                let spots: Vec<([f32; 3], f32)> = match std::env::var("NVV_ROOM_SPOTS") {
+                    Ok(v) => v.split(';').filter_map(|s| {
+                        let f: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                        (f.len() == 3).then(|| ([f[0], f[1], f[2]], 0.0))
+                    }).collect(),
+                    Err(_) => data.doors.iter().filter(|d| d.to == place).take(2).map(|d| (d.dest_pos, d.dest_rot_z)).collect(),
+                };
+                let ways = if std::env::var("NVV_ROOM_SPOTS").is_ok() { 8 } else { 4 };
+                for (d, &(dest_pos, dest_rot_z)) in spots.iter().enumerate() {
+                    for turn in 0..ways {
+                        let yaw = std::f32::consts::FRAC_PI_2 - dest_rot_z + turn as f32 * std::f32::consts::TAU / ways as f32;
                         let fwd = Vec3::new(yaw.cos(), yaw.sin(), -0.25).normalize();
                         let mut shots: Vec<Vec<u8>> = Vec::new();
                         for n in 0..6 {
-                            let eye = Vec3::from(door.dest_pos) + Vec3::Z * 110.0 + (fwd + Vec3::new(-yaw.sin(), yaw.cos(), 0.3)) * step * n as f32;
+                            let eye = Vec3::from(dest_pos) + Vec3::Z * 110.0 + (fwd + Vec3::new(-yaw.sin(), yaw.cos(), 0.3)) * step * n as f32;
                             let vp = Mat4::perspective_rh_gl(65f32.to_radians(), W as f32 / H as f32, 10.0, 20000.0) * Mat4::look_to_rh(eye, fwd, Vec3::Z);
                             unsafe { r.gl.depth_mask(true) }; // else nothing clears the last picture's depth
                             room.draw(&mut r, &vp, eye, &ilight, clear, 3500.0);
@@ -1022,7 +1036,7 @@ fn main() {
                         let mid = |f: &dyn Fn(usize) -> usize| seen.iter().map(|&k| f(k)).sum::<usize>() / seen.len();
                         println!("BLINK {:5} {} door {d} turn {turn} about {},{}", seen.len(), i.name, mid(&|k| k % wu), hu - 1 - mid(&|k| k / wu));
                         // What the room has there: its two surfaces nearest each other in front.
-                        let e0 = Vec3::from(door.dest_pos) + Vec3::Z * 110.0;
+                        let e0 = Vec3::from(dest_pos) + Vec3::Z * 110.0;
                         let inv = (Mat4::perspective_rh_gl(65f32.to_radians(), W as f32 / H as f32, 10.0, 20000.0) * Mat4::look_to_rh(Vec3::ZERO, fwd, Vec3::Z)).inverse();
                         let mut why = std::collections::BTreeMap::<String, usize>::new();
                         for k in (0..24).map(|n| seen[(n * seen.len() + seen.len() / 2) / 24]) {

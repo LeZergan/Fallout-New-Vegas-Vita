@@ -1,6 +1,6 @@
 // Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! Remakes the packed textures an older cooker made otherwise than this one would: those with a relief found
-//! since (`relief::normal_paths`) and the cut-outs whose small levels fade or go dark (`nvv_cooked::thin`). Only where the
+//! since (`relief::normal_paths`) and the cut-outs whose small levels fade, go dark or lost a drawing (`nvv_cooked::thin`). Only where the
 //! pack holds just what the older way makes of the game's file, byte for byte. They are written singly beside the
 //! pack: `nvv-texpak` and [`crate::fine`] have to follow. A cook not packed yet has nothing to remake.
 
@@ -36,7 +36,7 @@ fn was(is: &GpuTexture, file: &[u8], whole: &[u8], cut: bool) -> Was {
     let raised = cut.then(|| thin::keep(whole)).flatten();
     if same(raised.as_deref().unwrap_or(whole)) {
         Was::AsNow
-    } else if raised.is_some() && (same(whole) || thin::raised(whole).is_some_and(|w| same(&w))) {
+    } else if cut && ((raised.is_some() && same(whole)) || [thin::raised, thin::repainted].iter().any(|old| old(whole).is_some_and(|w| same(&w)))) {
         Was::Fading
     } else if same(file) {
         Was::WithoutRelief

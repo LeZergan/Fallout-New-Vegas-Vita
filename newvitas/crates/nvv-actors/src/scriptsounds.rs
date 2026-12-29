@@ -20,7 +20,7 @@ pub const GEIGER: [&str; 3] = ["UIPipBoyRadiationA", "UIPipBoyRadiationB", "UIPi
 /// landing of a damaging fall (Actor::Move @fnv 0x008a62b0); the heartbeats at low health
 /// (PlayerCharacter::DamageModActorValue @fnv 0x0093b7a0); the interface's own
 /// (`nvv_game::uisounds`, which cites who plays each).
-pub const OWN: [&str; 80] = [
+pub const OWN: [&str; 81] = [
     "UIPopUpMessageGeneral",
     "UIPopUpQuestNew",
     "UIPopUpQuestComplete",
@@ -59,6 +59,7 @@ pub const OWN: [&str; 80] = [
     "NPCHumanSitChairDown",
     "NPCHumanSitChairUp",
     "NPCDocMStandUp",
+    "NPCDocPlyStand",
     "NPCHumanSitStoolDown",
     "NPCHumanSitStoolUp",
     "NPCHumanFloorDown",

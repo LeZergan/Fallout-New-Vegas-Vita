@@ -308,11 +308,55 @@ fn player_furniture(out: &mut Out, lo: &LoadOrder, schema: &fnv_esm::Schema, sk:
             text += &format!("{kind} {m} {name} {len:.3} {t0:.4} {t1:.4} {:.2},{:.2} {snd} {pts}\n", start[0], start[1]);
             lines.push(format!("{m} {kind}: {} {len:.2}s, sounds {snd}", path.rsplit('\\').next().unwrap_or("")));
         }
+        // The ways of getting off a quest's stages give (`off@`): Doc Mitchell gets out of his
+        // chair by a clip of his own in the opening's stages 10 to 50 (IDLE NVchairStandDoc,
+        // above the plain exits in the tree) [NVForever idles.md §6]. It starts elsewhere than
+        // the getting-on clip leaves the body, and is played from the seat (its furniture.rs
+        // `exit_frame`): the travel is written from there.
+        for (quest, lo, hi, path) in staged_exits(&tree, &user(state::GETTING_OFF)) {
+            let Some((first, ..)) = clip_ends(out, &path) else { continue };
+            let origin = [first[0] - x, first[1] - y];
+            let Some(name) = out.clip(&folder, &format!("furniture_off_{m}_{quest:08X}_{lo}"), &[path.clone()], sk) else { continue };
+            let Some((len, travel, turns, sounds)) = clip_travel(out, &path, origin) else { continue };
+            let (t0, t1) = turns.unwrap_or((looped, looped));
+            let snd = if sounds.is_empty() { "-".to_string() } else { sounds.iter().map(|(t, s)| format!("{t:.2}@{s}")).collect::<Vec<_>>().join(";") };
+            let pts = travel.iter().map(|p| format!("{:.1},{:.1}", p[0], p[1])).collect::<Vec<_>>().join(" ");
+            text += &format!("off@{quest:08X}:{lo}-{hi} {m} {name} {len:.3} {t0:.4} {t1:.4} {:.2},{:.2} {snd} {pts}\n", origin[0], origin[1]);
+            lines.push(format!("{m} off at stages {lo}-{hi} of {quest:08X}: {} {len:.2}s, sounds {snd}", path.rsplit('\\').next().unwrap_or("")));
+        }
         lines.push(format!("{m}: {} -> {} ({x:.1}, {y:.1}; turn {end_turn:.2} / {looped:.2})", on_path.rsplit('\\').next().unwrap_or(""), loop_path.rsplit('\\').next().unwrap_or("")));
     }
     std::fs::write(out.dir.join(nvv_cooked::actors::ACTOR_DIR).join("player_furniture.txt"), &text).expect("player_furniture.txt");
     eprintln!("player furniture:\n  {}", lines.join("\n  "));
     format!("player furniture: {} markers", text.lines().count())
+}
+
+/// The clips the IDLE tree gives `user` (getting off) at some stages of a quest and not
+/// otherwise: the quest, the first and the last such stage, the clip. The quests are those the
+/// tree asks GetStage of on the way.
+fn staged_exits(tree: &fnv_actor::furniture::UseIdles, user: &fnv_actor::furniture::User) -> Vec<(u32, u8, u8, String)> {
+    /// GetStage's condition function.
+    const GET_STAGE: u16 = 58;
+    let asked = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    let clip = |p: Option<fnv_actor::furniture::Pick>| p.map(|p| p.clip.to_ascii_lowercase());
+    let plain = clip(tree.pick_in(user, &|f, q| {
+        if let (GET_STAGE, Some(q)) = (f, q) {
+            asked.borrow_mut().insert(q);
+        }
+        None
+    }));
+    let mut found: Vec<(u32, u8, u8, String)> = Vec::new();
+    for q in asked.into_inner() {
+        for stage in 0..=u8::MAX {
+            let at = clip(tree.pick_in(user, &|f, p| (f == GET_STAGE && p == Some(q)).then_some(f32::from(stage))));
+            let Some(c) = at.filter(|c| Some(c) != plain.as_ref()) else { continue };
+            match found.last_mut().filter(|l| l.0 == q.0 && l.3 == c && l.2 + 1 == stage) {
+                Some(l) => l.2 = stage,
+                None => found.push((q.0, stage, stage, c)),
+            }
+        }
+    }
+    found
 }
 
 /// A clip's length, its `Bip01` place against `origin` every tenth of a second (the last

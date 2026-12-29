@@ -1255,10 +1255,12 @@ fn map_markers(state: &State) -> Markers {
     markers
 }
 
-/// The game's settings here. Packages are chosen every 10 s for the actors around the
-/// player (phase 4: NVForever's AI carries them out, `crate::gameai`).
+/// The game's settings here. Packages are chosen every 20 s for the actors around the
+/// player, the original's `fPackageEvalTimer` (HighProcess::CanProcessActor @fnv 0x008da670,
+/// highprocess.cpp); NVForever's AI carries them out, `crate::gameai`. At 10 s Doc Mitchell
+/// got up from his chair a line before the script's own EvaluatePackage.
 fn cfg() -> fnv_game::GameConfig {
-    fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, package_interval: Some(10.0), quest_scripts_per_frame: Some(16), ..Default::default() }
+    fnv_game::GameConfig { frame_seconds: 1.0 / 30.0, package_interval: Some(20.0), quest_scripts_per_frame: Some(16), ..Default::default() }
 }
 
 /// The award profile, read while the menu is up; the first game begun takes it.

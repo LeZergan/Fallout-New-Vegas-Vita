@@ -658,6 +658,8 @@ pub struct World {
     /// Getting on and off furniture (`on`/`off` lines of `actors/player_furniture.txt`): by
     /// marker and whether it is getting off, the clip and how it carries the body.
     furniture_moves: HashMap<(u8, bool, bool), FurnitureMove>,
+    /// The ways of getting off by a quest's stages (`off@` lines).
+    staged_moves: Vec<StagedMove>,
     /// The player getting on or off furniture now.
     seat_move: Option<SeatMove>,
     /// NPCs on furniture (by placed index): getting on, on it, getting off.
@@ -2379,6 +2381,11 @@ pub fn load() -> Option<World> {
             .lines()
             .filter_map(FurnitureMove::parse)
             .collect(),
+        staged_moves: nvv_cooked::files::read_to_string(Path::new(config::cooked_dir()).join("actors").join("player_furniture.txt"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(StagedMove::parse)
+            .collect(),
         seat_move: None,
         npc_seats: HashMap::new(),
         npc_seen: HashMap::new(),
@@ -3864,7 +3871,7 @@ impl World {
             // Down the sights the view narrows as the game's does: by the weapon's Sight FOV
             // against the default world FOV (both 4:3 horizontal, `fDefaultWorldFOV` 75),
             // applied to the Vita's own view.
-            let sight = if self.gun.def.sight_fov > 0.0 { self.gun.def.sight_fov } else { 55.0 };
+            let sight = nvv_render::firstperson::sight_view(self.gun.def.sight_fov);
             let ratio = ((sight * 0.5).to_radians().tan() / (75.0f32 * 0.5).to_radians().tan()).clamp(0.2, 1.0);
             let aimed = 2.0 * ((65.0f32 * 0.5).to_radians().tan() * ratio).atan().to_degrees();
             let fov = 65.0 + (aimed - 65.0) * self.aim;
@@ -5159,6 +5166,10 @@ impl World {
                 Some(_) => None,
                 None => {
                     let sub = if self.walking { self.game.subtitle(1200.0) } else { None };
+                    // A line begun behind a menu waits for it, as the world does: VCG01's
+                    // MenuMode 1036 block moves the opening on while the face is being made,
+                    // and Doc Mitchell judged it before it was done (the user, 2026-12-29).
+                    let sub = sub.filter(|s| !self.in_menu || self.voice_line == Some(s.key));
                     // General Subtitles off: the line is still said, its text not shown.
                     let shown = self.settings.subtitles;
                     self.subtitle = sub.as_ref().filter(|_| shown).map(|s| (self.actor_name(s.speaker.0), s.text.clone(), s.key));
@@ -7898,7 +7909,7 @@ impl World {
                         };
                         crate::info!("Seats: {} takes {} ({fr:08X}) marker {marker}: entry ({:.0}, {:.0}), heading {:.0} deg, seated at ({:.0}, {:.0}), from ({:.0}, {:.0}){}", a.placed[i].name, self.seats[k].5, entry.x, entry.y, heading.to_degrees(), at.x, at.y, new.x, new.y, if on.is_some() { ", getting on" } else { "" });
                     }
-                    self.npc_seats.insert(i, NpcSeat { r: fr, k, phase, t: 0.0, female, human, sounds: 0, walk: new, floor: None });
+                    self.npc_seats.insert(i, NpcSeat { r: fr, k, phase, t: 0.0, female, human, sounds: 0, walk: new, floor: None, staged: None });
                     g.set_furniture_use(fnv_sim::FormId(r), phase.script_state().map(|state| fnv_game::game::FurnitureUse {
                         reference: fnv_sim::FormId(fr), marker_id: marker, state,
                     }));
@@ -7923,6 +7934,12 @@ impl World {
                 let marker = self.seats[n.k].4;
                 if n.human && pick_move(&self.furniture_moves, marker, true, n.female).is_some() {
                     n.phase = SeatPhase::Off;
+                    // As the IDLE tree picks it, by the stage at this moment: Doc Mitchell's own
+                    // way out of his chair while the opening is between stages 10 and 50.
+                    n.staged = self.staged_moves.iter().find(|m| m.marker == marker && m.holds(g.quests.get(&fnv_sim::FormId(m.quest)).map_or(0, |q| q.stage() as i64))).map(|m| m.mv.clone());
+                    if let Some(mv) = &n.staged {
+                        crate::info!("Seats: {} gets up by {} ({:.1} s)", a.placed[i].name, mv.clip, mv.len);
+                    }
                     n.t = 0.0;
                     n.sounds = 0;
                     a.states[i].anim_t = 0.0;
@@ -7967,7 +7984,7 @@ impl World {
                 let moving = match n.phase {
                     SeatPhase::Approach => None,
                     SeatPhase::On => pick_move(&self.furniture_moves, marker, false, n.female),
-                    SeatPhase::Off => pick_move(&self.furniture_moves, marker, true, n.female),
+                    SeatPhase::Off => n.staged.clone().or_else(|| pick_move(&self.furniture_moves, marker, true, n.female)),
                     SeatPhase::Loop => None,
                 };
                 let s = &mut a.states[i];
@@ -16625,6 +16642,7 @@ impl World {
         });
         let up = matches!(pose, HandsPose::Held | HandsPose::Shot(_)) && sights;
         h.set_sights(if up { ((self.aim - 0.5) * 2.0).clamp(0.0, 1.0) } else { 0.0 });
+        h.set_zoom(self.gun.def.sight_fov, self.aim);
         let (clip, time) = self.swing.unwrap_or_else(|| pose.rig_sample(sights, self.seconds, |p| h.length(p)));
         h.set(clip, time);
         h.show_weapon(self.gun.in_hand() && self.vats_throw.as_ref().is_none_or(|a| a.attack.is_some()));
@@ -25969,8 +25987,33 @@ const WORK_SPOT_MARKER: u8 = 22;
 /// Farther than this from its seat's entry point, an NPC walks there before it gets on.
 const SEAT_APPROACH_NEAR: f32 = 16.0;
 
+/// A getting-off clip the IDLE tree gives at some stages of a quest only
+/// (`off@<quest>:<first>-<last> <marker> ...`, as an `off` line otherwise).
+struct StagedMove {
+    quest: u32,
+    stages: (i64, i64),
+    marker: u8,
+    mv: FurnitureMove,
+}
+
+impl StagedMove {
+    fn parse(l: &str) -> Option<StagedMove> {
+        let (when, rest) = l.strip_prefix("off@")?.split_once(' ')?;
+        let (quest, stages) = when.split_once(':')?;
+        let (lo, hi) = stages.split_once('-')?;
+        let ((marker, ..), mv) = FurnitureMove::parse(&format!("off {rest}"))?;
+        Some(StagedMove { quest: u32::from_str_radix(quest, 16).ok()?, stages: (lo.parse().ok()?, hi.parse().ok()?), marker, mv })
+    }
+
+    fn holds(&self, stage: i64) -> bool {
+        (self.stages.0..=self.stages.1).contains(&stage)
+    }
+}
+
 /// An NPC on furniture.
 struct NpcSeat {
+    /// The way a quest's stage has it get off, as it was when it began to.
+    staged: Option<FurnitureMove>,
     /// The furniture reference and the seat entry (`World::seats`) it uses.
     r: u32,
     k: usize,
@@ -26288,4 +26331,17 @@ mod seat_tests {
         assert!((at.x - 35.5).abs() < 0.1 && at.y.abs() < 1.5, "{at}");
         assert!((facing - 1.5 * std::f32::consts::PI).abs() < 0.05, "{facing}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_quests_stages_give_their_own_way_of_getting_up() {
+    // As the cooker writes it for Doc Mitchell's chair, its travel cut short.
+    let l = "off@00104C1C:10-50 14 1ea2f5274cfeb723.nvk 11.967 0.0000 3.1000 -5.20,31.00 0.03@NPCDocMStandUp;7.07@NPCDocPlyStand 0.0,0.0 1.0,2.0";
+    let m = StagedMove::parse(l).expect("a staged line");
+    assert!((m.quest, m.marker, m.mv.clip.as_str()) == (0x0010_4C1C, 14, "1ea2f5274cfeb723.nvk"));
+    assert!(!m.holds(0) && !m.holds(9) && m.holds(10) && m.holds(50) && !m.holds(51));
+    // The plain readers pass over it, and it over the plain lines.
+    assert!(FurnitureMove::parse(l).is_none());
+    assert!(StagedMove::parse(&format!("off {}", l.split_once(' ').unwrap().1)).is_none());
 }

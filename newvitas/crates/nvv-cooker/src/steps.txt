@@ -77,7 +77,8 @@ footsteps:2[survey]    nvv-actors    {data} {esm} {nif} {out} --footsteps {plugi
 marks[survey]          nvv-actors    {data} {esm} {nif} {out} --marks {plugins}
 loot[objects]          nvv-actors    {data} {esm} {nif} {out} --loot {plugins}
 loose[destruct]        nvv-actors    {data} {esm} {nif} {out} --loose {plugins}
-opening[survey]        nvv-actors    {data} {esm} {nif} {out} --opening {plugins}
+# 2: the ways of getting up a quest's stages give (Doc Mitchell out of his chair).
+opening:2[survey]      nvv-actors    {data} {esm} {nif} {out} --opening {plugins}
 lockpick[objects]      nvv-actors    {data} {esm} {nif} {out} --lockpick {plugins}
 spawns[survey]         nvv-actors    {data} {esm} {nif} {out} --spawns {plugins}
 gore[actors]           nvv-actors    {data} {esm} {nif} {out} --gore {plugins}
@@ -89,7 +90,8 @@ props[idles]           nvv-actors    {data} {esm} {nif} {out} --props {plugins}
 creatureattacks[actors+weapons] nvv-actors    {data} {esm} {nif} {out} --creature-attacks {plugins}
 # How loud each sound is, and what a weapon sounds like while it is fired (older cooks: all alike).
 levels[weapons]        nvv-actors    {data} {esm} {nif} {out} --levels {plugins}
-soun[survey]           nvv-actors    {data} {esm} {nif} {out} --soun {plugins}
+# 2: the sound of Doc Mitchell settling as he stands.
+soun:2[survey]         nvv-actors    {data} {esm} {nif} {out} --soun {plugins}
 # Every other sound the records name, and those the cooked clips play.
 # The weapons only others hold: the companions' own (older cooks have none of them).
 moreweapons[weapons]   nvv-actors    {data} {esm} {nif} {out} --more-weapons {plugins}
@@ -123,10 +125,11 @@ lockmat[world]         nvv-actors    --lockpick-material {data} {out}
 # card opens a file in a folder of thousands slowly).
 voices[logic]          nvv-voices    {data} {out} {plugins}
 lips[logic]            nvv-lips      {data} {out} {plugins}
-# What an older cooker packed otherwise than this one would (nothing in a new cook).
-newer:2[*]             nvv-cook      {data} {nif} {out} --newer-textures {plugins}
-texpak:2[*]            nvv-texpak    {out}
+# What an older cooker packed otherwise than this one would (nothing in a new cook). 3: drawings where a
+# picture is clear had been painted over (the hall rug of Doc Mitchell's house).
+newer:3[*]             nvv-cook      {data} {nif} {out} --newer-textures {plugins}
+texpak:3[*]            nvv-texpak    {out}
 # The larger levels of what the packed textures leave out (`nvv_cook::fine`), for the higher
 # Quality settings: the Vita reads them only where it has the memory (GameOS, most of all).
-close[texpak]          nvv-cook      {data} {nif} {out} --close {plugins}
-finer[close]           nvv-cook      {data} {nif} {out} --fine {plugins}
+close:2[texpak]        nvv-cook      {data} {nif} {out} --close {plugins}
+finer:2[close]         nvv-cook      {data} {nif} {out} --fine {plugins}
