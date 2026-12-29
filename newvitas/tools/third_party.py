@@ -9,7 +9,9 @@ import subprocess
 import sys
 
 NATIVE = """This program is free software under the GNU General Public License, version 3 or later: see
-LICENSE.txt. Its source: https://github.com/elpepi21/NVForever.
+LICENSE.txt. Its source: https://github.com/LeZergan/Fallout-New-Vegas-Vita.
+It is built on New Vitas (https://github.com/elpepi21/NVForever-NewVitas) and
+NVForever (https://github.com/LootJunkieAzza/NVForever).
 
 It is made with these C libraries:
   vitaGL        LGPL-3.0   https://github.com/Rinnegatamante/vitaGL

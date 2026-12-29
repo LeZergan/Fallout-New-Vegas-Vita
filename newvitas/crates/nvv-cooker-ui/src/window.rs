@@ -496,7 +496,7 @@ fn command(id: i32, what: u32) {
         }
         LICENCE => {
             let text = format!(
-                "Fallout: New Vegas Cooker {}\n\nIt makes the Vita's data from your own copy of the game. Nothing of the game comes with it: do not share what it makes.\n\nFree software under the GNU GPL version 3. It uses NVForever.\nSource: https://github.com/elpepi21/NVForever\nNot made by or affiliated with Bethesda Softworks or Microsoft.\n\nShow the licence?",
+                "Fallout: New Vegas Cooker {}\n\nIt makes the Vita's data from your own copy of the game. Nothing of the game comes with it: do not share what it makes.\n\nFree software under the GNU GPL version 3. It is built on New Vitas and NVForever.\nSource: https://github.com/LeZergan/Fallout-New-Vegas-Vita\nNot made by or affiliated with Bethesda Softworks or Microsoft.\n\nShow the licence?",
                 env!("CARGO_PKG_VERSION")
             );
             if ask(&text, MB_YESNO | MB_DEFBUTTON2) {

@@ -2,9 +2,9 @@
 
 An unofficial, open-source engine that plays **Fallout: New Vegas** on a real **PlayStation Vita**, from *your own copy* of the PC game. Written in Rust, with its own renderer for the Vita.
 
-**Version 0.9.0**, an early release. No game files are included, and none may be shared here.
+**Version 0.9**, an early release. **[Download it here](https://github.com/LeZergan/Fallout-New-Vegas-Vita/releases/latest)**. No game files are included, and none may be shared here.
 
-**Contents:** [What works](#what-works) · [Speed](#speed) · [What you need](#what-you-need) · [Install](#install) · [Controls](#controls) · [Mods and PC saves](#mods--importing-pc-saves) · [Known limits](#known-limits) · [Build it yourself](#build-it-yourself) · [Where things are](#where-things-are) · [Credits](#credits-and-licence)
+**Contents:** [What works](#what-works) · [Speed](#speed) · [Download](#download) · [What you need](#what-you-need) · [Install](#install) · [If something goes wrong](#if-something-goes-wrong) · [Controls](#controls) · [Mods and PC saves](#mods--importing-pc-saves) · [Known limits](#known-limits) · [Build it yourself](#build-it-yourself) · [Where things are](#where-things-are) · [Credits](#credits-and-licence)
 
 ## What works
 
@@ -30,26 +30,63 @@ Measured on a real Vita at 960x544 with its normal clocks, by what the screen sh
 | Hoover Dam battle | 29.7 | 27.5 |
 | Thirty people fighting at once | 29.1 | 25.5 |
 
+## Download
+
+Both files are on the [release page](https://github.com/LeZergan/Fallout-New-Vegas-Vita/releases/latest), under **Assets**:
+
+| File | Where it goes |
+|---|---|
+| `Fallout-New-Vegas-Cooker.exe` | Your Windows PC. It makes the Vita's data from your game. |
+| `Fallout-New-Vegas.vpk` | The Vita. This is the game's program. |
+
+Always take both from the same release.
+
 ## What you need
 
 - A PS Vita or PlayStation TV with HENkaku or Enso, and **Enable Unsafe Homebrew** on in HENkaku Settings.
-- `ur0:data/libshacccg.suprx` (made by ShaRKBR33D, for one).
 - Recommended, under `*KERNEL` in `ur0:tai/config.txt`: `DMR.skprx` (more memory) and `CapUnlocker.skprx` (the fourth processor core).
-- About 6 GB free on the memory card, and about 14 GB on the PC while cooking.
+- A PC with 64-bit Windows and about 14 GB free while cooking, and about 7 GB free on the Vita's memory card.
 - Your own copy of Fallout: New Vegas for the PC.
 
 ## Install
 
-1. **On the PC:** put `Fallout New Vegas Cooker.exe` into a folder of its own, outside the game's folder. Start it and press **Cook**. It finds your game, only reads it, and makes the folder `fnv`. This takes 10 to 20 minutes, and it goes on where it was if you stop it.
-2. **Copy:** on the Vita open VitaShell, press SELECT and connect USB. Drag the folder `fnv` into `data` on the card (it becomes `ux0:data/fnv`).
-3. **On the Vita:** install the `.vpk` with VitaShell. It asks whether to install, and then about extended permissions, as for most homebrew: answer both with X.
-4. **Start the game.** Where GameOS is installed, it asks first whether to go there. No plays on the normal system.
+### 1. Make the data on the PC
 
-**Updating:** install the new `.vpk` over the old one. Saves, settings and the cooked data stay.
+1. Put `Fallout-New-Vegas-Cooker.exe` into a new, empty folder, outside the game's folder.
+2. Start it. Windows may say that it does not know the program, as it is not signed: press **More info**, then **Run anyway**.
+3. Check that it found your game, and press **Cook**. If it did not find it, drop the game's folder onto the window. It only reads your game. This takes 10 to 20 minutes; if you stop it, it goes on where it was the next time.
 
-A page with "Error DATA-1" means that `ux0:data/fnv` is missing or was not copied whole: copy it again.
+When it says **Done**, **Open the folder** shows the finished folder `fnv`.
+
+### 2. Copy the data to the Vita
+
+1. On the Vita open VitaShell, press **SELECT** and connect the USB cable.
+2. Drag the whole folder `fnv` into the folder `data` on the card. It becomes `ux0:data/fnv`.
+
+Or, with the Vita connected this way, press **Copy to the Vita** in the cooker.
+
+### 3. Install the game
+
+1. Copy `Fallout-New-Vegas.vpk` to the Vita as well, anywhere on the card, and disconnect USB.
+2. Open it in VitaShell and press **X** to install. It then asks about extended permissions, as for most homebrew: press **X** again.
+3. Start **Fallout: New Vegas** from the home screen. Where GameOS is installed, the game asks first whether to go there: **No** plays on the normal system.
+
+### Updating
+
+1. Install the new `.vpk` over the old one. Saves and settings stay.
+2. Put the new cooker where the old one was, next to `fnv`, start it and press **Update the data** if it offers that. It only makes what changed, usually in a few minutes.
+3. Press **Copy to the Vita**, or copy the changed files yourself.
 
 Saves and settings are in `ux0:data/fnv/`. Never share the `fnv` folder: it is made from your game.
+
+## If something goes wrong
+
+| What you see | What to do |
+|---|---|
+| "Error DATA-1" | `ux0:data/fnv` is missing or was not copied whole. Copy it again. `game.snap` has to be at `ux0:data/fnv/game.snap`. |
+| VitaShell does not install the `.vpk` | Turn on **Enable Unsafe Homebrew** in HENkaku Settings. |
+| A page about a missing shader compiler | The game brings its own shaders, so this is rare. Install `libshacccg.suprx` with ShaRKBR33D. |
+| It runs slower after many starts | Restart the Vita. |
 
 ## Controls
 
@@ -63,7 +100,7 @@ Saves and settings are in `ux0:data/fnv/`. Never share the `fnv` folder: it is m
 
 ### Mods
 1. Drop your mods onto the cooker's window, just as you downloaded them: `.zip`, `.7z`, `.rar`, folders, or single `.esp`, `.esm` and `.bsa` files.
-2. Press **Cook the mods**. The game is not cooked again: only what the mods change is made, into `fnv/mods`. This takes from half a minute to a few minutes.
+2. Press **Cook** (or **Cook the mods**). The game is not cooked again: only what the mods change is made, into `fnv/mods`. This takes from half a minute to a few minutes.
 3. Copy only the folder `mods` to the Vita, into `ux0:data/fnv`, and turn the mods on or off in the **MODS** entry of the main menu. The plain game stays as it is, and each set of mods keeps its own saves.
 
 `mods/order.txt` lists the mods: a later one wins over an earlier one, and a `-` before a name leaves that mod out. Mods already installed into the game's `Data` folder are found too (`--installed`).
@@ -75,13 +112,7 @@ Saves and settings are in `ux0:data/fnv/`. Never share the `fnv` folder: it is m
 **Experimental:** mods have had little testing in play so far.
 
 ### Bringing over a PC save (`.fos`)
-Drop any vanilla/DLC PC `.fos` save (and its `.nvse` co-save, if it has one) into `ux0:data/fnv/import/` on your Vita — an **IMPORT** option will show up on the main menu to convert and load it right on the console. You can also convert saves on PC ahead of time:
-
-```powershell
-nvv-fosimport.exe "C:\Users\<you>\Documents\My Games\FalloutNV\Saves\Save 12.fos" cooked
-```
-
-Then copy the generated save slot folder into `ux0:data/fnv/saves/`. Your original `.fos` file is only read.
+Drop any vanilla/DLC PC `.fos` save (and its `.nvse` co-save, if it has one) into `ux0:data/fnv/import/` on your Vita — an **IMPORT** option will show up on the main menu to convert and load it right on the console. Your original `.fos` file is only read.
 
 ## Known limits
 
@@ -99,7 +130,7 @@ Then copy the generated save slot folder into `ux0:data/fnv/saves/`. Your origin
 Needs [Rust](https://rustup.rs) nightly with `rust-src`, Python 3.11 or later, and a hard-float [VitaSDK](https://vitasdk.org/).
 
 ```powershell
-git clone --recurse-submodules https://github.com/LeZergan/Fallout-New-Vegas-PS-Vita-edition.git
+git clone --recurse-submodules https://github.com/LeZergan/Fallout-New-Vegas-Vita.git
 ```
 
 The `.vpk`, from the repository's folder (Windows; on Linux use `newvitas/build-vpk.sh`):
@@ -128,12 +159,12 @@ A build with `--features devscript` is for tests only: do not share it.
 
 ## Credits and licence
 
-- **[the port](https://github.com/elpepi21/NVForever)** by `elpepi21`: the Vita port this edition is forked from.
+- **[New Vitas](https://github.com/elpepi21/NVForever-NewVitas)** by `elpepi21`: the Vita port this edition is forked from.
 - **[NVForever](https://github.com/LootJunkieAzza/NVForever)** by `LootJunkieAzza` and contributors: file formats, game rules and scripts.
 - **[vitaGL](https://github.com/Rinnegatamante/vitaGL)** by `Rinnegatamante` and **[VitaSDK](https://vitasdk.org/)**.
 - **[GameOS SDK](https://github.com/shoui520/PSP2-GameOS)** by `shoui520`.
 - A public decompilation project of the game served as reference for how it behaves; comments in the code name the places.
 
-Free software under **GPL-3.0-or-later**, see [LICENSE](LICENSE) and [nvforever/LEGAL.md](https://github.com/LeZergan/Fallout-New-Vegas-PS-Vita-edition/blob/engine/LEGAL.md).
+Free software under **GPL-3.0-or-later**, see [LICENSE](LICENSE) and [nvforever/LEGAL.md](https://github.com/LeZergan/Fallout-New-Vegas-Vita/blob/engine/LEGAL.md).
 
 Not made by, endorsed by or affiliated with Bethesda Softworks, ZeniMax Media, Microsoft, Obsidian Entertainment or Sony Interactive Entertainment. *Fallout* and *Fallout: New Vegas* are trademarks of their owners.

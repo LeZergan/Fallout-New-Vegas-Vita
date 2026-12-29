@@ -1,4 +1,4 @@
 [submodule "nvforever"]
 	path = nvforever
-	url = https://github.com/LeZergan/Fallout-New-Vegas-PS-Vita-edition.git
+	url = https://github.com/LeZergan/Fallout-New-Vegas-Vita.git
 	branch = engine
