@@ -1,0 +1,39 @@
+name: Problem with the cooker
+description: Game not found, cooking stops, copying fails
+title: "[Cooker] "
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What went wrong?
+      description: Write what the window says, or drop a screenshot here.
+    validations:
+      required: true
+  - type: input
+    id: copy
+    attributes:
+      label: Your copy of the game
+      placeholder: Steam, GOG, Epic or other, its language, and which DLC
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: "0.9"
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: If cooking stopped, drop `cook-log.txt` here. It is in the `fnv` folder the cooker made. It shows folder names from your PC, which can include your Windows user name, so remove that first if you want.
+  - type: input
+    id: mods
+    attributes:
+      label: Mods
+      description: Leave empty if you use none.
+  - type: markdown
+    attributes:
+      value: Please do not upload the `fnv` folder or any game files.

@@ -1,0 +1,64 @@
+name: Problem in the game
+description: Crash, slowdown, wrong picture or sound, broken quest
+title: "[Game] "
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What went wrong?
+      description: You can drop screenshots or a video here.
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Where in the game?
+      placeholder: Place, quest or person, for example Primm, Bison Steve Hotel
+    validations:
+      required: true
+  - type: dropdown
+    id: again
+    attributes:
+      label: Does it happen again?
+      options:
+        - Every time
+        - Sometimes
+        - Only once
+        - Did not try again
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: "0.9"
+    validations:
+      required: true
+  - type: dropdown
+    id: device
+    attributes:
+      label: Device
+      options:
+        - PS Vita 1000 (OLED)
+        - PS Vita 2000 (LCD)
+        - PlayStation TV
+    validations:
+      required: true
+  - type: dropdown
+    id: gameos
+    attributes:
+      label: Playing under GameOS?
+      options:
+        - "No"
+        - "Yes"
+    validations:
+      required: true
+  - type: input
+    id: mods
+    attributes:
+      label: Mods
+      description: Leave empty if you use none.
+  - type: markdown
+    attributes:
+      value: Please do not upload the `fnv` folder or any game files.

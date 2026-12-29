@@ -81,6 +81,8 @@ If the game asks about GameOS, **No** plays normally. Tick **Sharper textures** 
 - **The `.vpk` does not install:** turn on **Enable Unsafe Homebrew** in HENkaku Settings.
 - **Slower after many starts:** restart the Vita.
 
+Something else? **[Report it here](https://github.com/LeZergan/Fallout-New-Vegas-Vita/issues/new/choose)**. Say where it happened and add a screenshot if you can.
+
 Never share the `fnv` folder: it is made from your game.
 
 ## Build it
