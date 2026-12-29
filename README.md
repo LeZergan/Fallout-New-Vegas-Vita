@@ -6,25 +6,36 @@ Play **Fallout: New Vegas** on a PS Vita, using your own PC copy. Unofficial and
 
 ## Speed
 
-Measured on a real Vita at 960x544, normal clocks, locked to 30 fps.
+Measured on a real Vita at 960x544, CPU 444 MHz and GPU 222 MHz (the game sets these itself). The game is locked to 30 fps, which measures as 29.97. These are from the test builds just before 0.9, not the final file.
 
 | Where | Average fps | Lowest second |
 |---|---|---|
-| Wasteland and towns | 30 | 29.5 |
-| Strip, Freeside, casinos, vaults | 30 | 29.5 |
-| Normal fights | 30 | 30 |
-| Hoover Dam battle | 29.7 | 27.5 |
-| 30 people fighting at once | 29.1 | 25.5 |
+| Goodsprings, Jacobstown | 29.97 | 30.0 |
+| Primm, Novac | 29.97 | 29.5 |
+| Primm at night | 29.93 | 29.5 |
+| Open wasteland, slowest of 3 places | 29.96 | 29.5 |
+| Strip and Freeside, day and night | 29.97 | 30.0 |
+| Tops, Gomorrah, Ultra-Luxe, Lucky 38 | 29.97 | 30.0 |
+| Normal fight | 29.97 | 30.0 |
+| Hoover Dam battle | 29.74 | 27.5 |
+| 30 people fighting at once | 29.12 | 25.5 |
+
+First start to the main menu: 25 s. Continue: 3 s. Fast travel: 2.2 to 6.0 s.
 
 ## What was tested
 
-On a real Vita, by test scripts:
+On a real Vita, by scripts that jump from place to place, on test builds just before 0.9:
 
-- All four endings, from the start of their story to the credits
-- About 40 side quests, and Boone, Cass, Veronica, Raul, Arcade and ED-E
-- Fighting, V.A.T.S., trading, hacking, casino games, saving and loading
+| What | Result |
+|---|---|
+| Endings | All 4 reached the credits. NCR, House and Legion had no failed step; Yes Man had 2 of 187 |
+| Side quests | 36 run, 33 without a failed step |
+| Companions | 6 run, 5 without a failed step (Arcade had 1 of 98) |
+| Interiors | 83 visited: 82 at 29.97 fps, 1 at 29.89 |
 
-**Not tested yet:** a full playthrough by hand, the add-ons' stories, putting the Vita to sleep while playing, and this version under GameOS. Mods have had little testing.
+The side quests with failed steps: Nothin' But a Hound Dog, Back in Your Own Backyard, Ant Misbehavin'.
+
+**Not tested yet:** a full playthrough by hand, the add-ons' stories, putting the Vita to sleep while playing, and this version under GameOS. An hour of play in one go has not been completed on the final version. Mods have had little testing.
 
 ## You need
 
@@ -35,11 +46,15 @@ On a real Vita, by test scripts:
 
 ## Install
 
-1. **Cook:** put `Fallout-New-Vegas-Cooker.exe` in an empty folder, start it and press **Cook**. Takes 10 to 20 minutes. If Windows warns you, press **More info**, then **Run anyway**.
-2. **Copy:** open VitaShell on the Vita, press **SELECT** and connect USB. Press **Copy to the Vita** in the cooker, or drag the folder `fnv` into `ux0:data` yourself.
-3. **Install:** copy `Fallout-New-Vegas.vpk` to the Vita, open it in VitaShell and press **X**. Then start the game.
+1. **Start the cooker:** put `Fallout-New-Vegas-Cooker.exe` in an empty folder outside the game's folder and start it. If Windows warns you, press **More info**, then **Run anyway**.
+2. **Check the game's location:** the cooker looks for your game by itself, but it can miss it or pick the wrong copy. If so, press **Change** next to **Game** (or **Choose the game's folder**) and pick the folder with `FalloutNV.exe` in it. You can also drop that folder on the window.
+3. **Cook:** press **Cook**. It took 12 to 20 minutes on our PC. Your game is only read, never changed.
+4. **Copy:** open VitaShell on the Vita, press **SELECT** and connect USB. Press **Copy to the Vita** in the cooker, or drag the folder `fnv` into `ux0:data` yourself.
+5. **Install:** copy `Fallout-New-Vegas.vpk` to the Vita, open it in VitaShell and press **X**. Then start the game.
 
 If the game asks about GameOS, **No** plays normally. Tick **Sharper textures** in the cooker only for GameOS.
+
+**Saves** are on the Vita in `ux0:data/fnv/saves`. Back them up before you delete `fnv`.
 
 **Update:** install the new `.vpk` over the old one, run the new cooker in the same folder, and copy again. Saves stay.
 
@@ -61,6 +76,7 @@ If the game asks about GameOS, **No** plays normally. Tick **Sharper textures** 
 
 ## Problems
 
+- **The cooker does not find the game:** choose its folder yourself, see step 2 above.
 - **"Error DATA-1":** the folder `ux0:data/fnv` is missing or incomplete. Copy it again.
 - **The `.vpk` does not install:** turn on **Enable Unsafe Homebrew** in HENkaku Settings.
 - **Slower after many starts:** restart the Vita.
