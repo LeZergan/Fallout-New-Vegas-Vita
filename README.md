@@ -54,7 +54,7 @@ Always take both from the same release.
 
 1. Put `Fallout-New-Vegas-Cooker.exe` into a new, empty folder, outside the game's folder.
 2. Start it. Windows may say that it does not know the program, as it is not signed: press **More info**, then **Run anyway**.
-3. Check that it found your game, and press **Cook**. If it did not find it, drop the game's folder onto the window. It only reads your game. This takes 10 to 20 minutes; if you stop it, it goes on where it was the next time.
+3. Check that it found your game, and press **Cook**. If it did not find it, drop the game's folder onto the window. Tick **Sharper textures, for GameOS** only if you play under GameOS. It only reads your game. This takes 10 to 20 minutes; if you stop it, it goes on where it was the next time.
 
 When it says **Done**, **Open the folder** shows the finished folder `fnv`.
 
