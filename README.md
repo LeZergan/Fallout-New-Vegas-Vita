@@ -43,7 +43,7 @@ The side quests with failed steps: Nothin' But a Hound Dog, Back in Your Own Bac
 
 - A PS Vita or PlayStation TV with HENkaku or Enso, and **Enable Unsafe Homebrew** turned on
 - Fallout: New Vegas for PC, any shop and language, with or without add-ons
-- A Windows PC with 14 GB free, and 7 GB free on the Vita
+- A Windows PC with 15 GB free, and 7 GB free on the Vita
 - Recommended Vita plugins: `DMR.skprx` and `CapUnlocker.skprx`
 
 ## Install
