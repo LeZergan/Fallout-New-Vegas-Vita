@@ -4,6 +4,8 @@ Play **Fallout: New Vegas** on a PS Vita, using your own PC copy. Unofficial and
 
 **[Download version 0.9](https://github.com/LeZergan/Fallout-New-Vegas-Vita/releases/latest)**
 
+**This release is not perfect.** It is an early version, and some things do not look, sound or behave exactly as on PC. Expect some bugs, save often, and please [report what you find](https://github.com/LeZergan/Fallout-New-Vegas-Vita/issues/new/choose).
+
 ## Speed
 
 Measured on a real Vita at 960x544, CPU 444 MHz and GPU 222 MHz (the game sets these itself). The game is locked to 30 fps, which measures as 29.97. These are from the test builds just before 0.9, not the final file.
