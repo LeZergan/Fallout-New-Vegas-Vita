@@ -35,7 +35,7 @@ On a real Vita, by scripts that jump from place to place, on test builds just be
 
 The side quests with failed steps: Nothin' But a Hound Dog, Back in Your Own Backyard, Ant Misbehavin'.
 
-**Not tested yet:** a full playthrough by hand, the add-ons' stories, putting the Vita to sleep while playing, and this version under GameOS. An hour of play in one go has not been completed on the final version. Mods have had little testing.
+**Not tested:** the full game has not been played through by hand. DLC content has not been tested, but it seems to load.
 
 ## You need
 
