@@ -75,6 +75,41 @@ use std::time::Instant;
 
 /// Whether `p` is the game, its folder or a file of it (what is dropped on the window is that or a mod).
 pub use find::is_game;
+/// A mod's name as the window shows it, the installer's choices beside it, and the folder for all mods together.
+pub use mods::{choices_file, shown_name, TOGETHER};
+
+/// A copy of the game: its Data folder, and how many of the add-ons it has, of how many.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameCopy {
+    pub data: PathBuf,
+    pub addons: usize,
+    pub of: usize,
+}
+
+fn game_copy(data: PathBuf) -> GameCopy {
+    GameCopy { addons: LOAD_ORDER.iter().skip(1).filter(|p| data.join(p).is_file()).count(), of: LOAD_ORDER.len() - 1, data }
+}
+
+/// Every copy of the game found on this PC, the one with the most add-ons first. Takes a moment: for a thread.
+pub fn copies() -> Vec<GameCopy> {
+    let mut all: Vec<GameCopy> = find::games().into_iter().map(game_copy).collect();
+    all.sort_by_key(|c| std::cmp::Reverse(c.addons));
+    all
+}
+
+/// The copy the player chose before, when it is still there.
+pub fn chosen_before(here: &Path, settings: &Path) -> Option<GameCopy> {
+    chosen(here, settings).map(game_copy)
+}
+
+/// The file that remembers the player's choice of the game.
+const CHOSEN: &str = "game-folder.txt";
+
+fn chosen(here: &Path, settings: &Path) -> Option<PathBuf> {
+    // (Beside the program: where a cooker before 0.9.2 kept it.)
+    let text = std::fs::read_to_string(settings.join(CHOSEN)).or_else(|_| std::fs::read_to_string(here.join(CHOSEN))).ok()?;
+    find::data_dir(Path::new(text.trim()))
+}
 pub use inside::{licence, run as run_tool};
 
 /// The steps, built in (`--steps` reads another list).
@@ -399,7 +434,7 @@ pub fn main() {
 
     // The game: named, dropped, named before, or where the shops put it.
     let (games, given): (Vec<PathBuf>, Vec<PathBuf>) = dropped(&args).into_iter().partition(|p| find::is_game(p));
-    let kept = settings.join("game-folder.txt");
+    let kept = settings.join(CHOSEN);
     let named = opt("--game").map(PathBuf::from).or_else(|| games.into_iter().next()).map(|p| find::named(&p));
     let data = match &named {
         Some(g) => {
@@ -407,12 +442,9 @@ pub fn main() {
             let _ = std::fs::write(&kept, d.to_string_lossy().as_bytes());
             d
         }
-        None => std::fs::read_to_string(&kept)
-            // (Where a cooker before 0.9.2 kept it.)
-            .or_else(|_| std::fs::read_to_string(here.join("game-folder.txt")))
-            .ok()
-            .and_then(|t| find::data_dir(Path::new(t.trim())))
-            .or_else(find::game)
+        None => chosen(&here, &settings)
+            // (The window asks the player: none is looked for behind their back.)
+            .or_else(|| if report::on() { None } else { find::game() })
             .unwrap_or_else(|| fail("Fallout: New Vegas was not found (Steam, GOG or Epic Games).\nDrop the game's folder onto the cooker's icon, or run: nvv-cooker --game \"C:\\...\\Fallout New Vegas\"")),
     };
     println!("Game:    {}", data.display());
@@ -487,15 +519,24 @@ pub fn main() {
             report::tell("base", &[&b.to_string_lossy(), if out.join("cook-manifest.txt").is_file() { "begun" } else { "" }]);
         }
         let base = elsewhere.as_deref().unwrap_or(&out);
-        let mut wait = 0;
+        let (mut wait, mut cooked) = (0, Vec::new());
+        let words = mods::words(&mods_folder);
         for (on, name) in mods::listed(&mods_folder) {
             // Its room on the Vita, when it is cooked and still as it was then.
             let size = mods::cooked_size(&mods_folder.join(&name), &ours, base).unwrap_or(0);
-            wait += u32::from(on && size == 0);
-            report::tell("mod", &[if on { "1" } else { "0" }, &name, &size.to_string()]);
+            let word = words.iter().find(|w| w.from == name).cloned().unwrap_or_default();
+            // (One that lacks another mod waits for that; one that failed may be tried again.)
+            wait += u32::from(on && size == 0 && !(word.left && word.text != mods::FAILED));
+            if on && size > 0 {
+                cooked.push(mods::shown_name(&name));
+            }
+            report::tell("mod", &[if on { "1" } else { "0" }, &name, &size.to_string(), if word.left { "left" } else { "" }, &word.text]);
         }
-        // (And all of them together, when there are several.)
-        let wait = if wait > 0 && mods::ordered(&mods_folder).len() > 1 { wait + 1 } else { wait };
+        // (And all of them together, when there are several: also after one was taken out or moved.)
+        let id = nvv_cooked::files::cook_id(base);
+        let again = wait > 0 && mods::ordered(&mods_folder).len() > 1;
+        let apart = wait == 0 && !words.iter().any(|w| w.from == mods::TOGETHER) && !mods::all_together(&ours, &cooked, id.as_deref());
+        let wait = wait + u32::from(again || apart);
         report::tell("mods", &[&format!("{:.0}", k.mods_take() * wait as f32)]);
         let (ready, secs, other) = k.look(&out, &plugins).unwrap_or_else(|e| fail(&e));
         if let Some(l) = standing.filter(|l| !l.is_empty() && k.marked(&out)) {
@@ -520,7 +561,7 @@ pub fn main() {
 
     // The mods.
     let ours = out.join(folder::MODS);
-    let (mods, installed) = if has("--no-mods") { Default::default() } else { taken(&mods_folder, &data, &plugins, &given, opt("--mods"), has("--installed")) };
+    let (mods, installed, words) = if has("--no-mods") { Default::default() } else { taken(&mods_folder, &data, &plugins, &given, opt("--mods"), has("--installed")) };
     let any = !mods.is_empty() || !installed.is_empty();
 
     let (from, only) = (opt("--from"), opt("--only"));
@@ -572,7 +613,7 @@ pub fn main() {
             }
         }
     }
-    let made = if any && only.is_none() { cook_mods(&k, &base, &ours, &plugins, mods, &installed) } else { Vec::new() };
+    let made = if any && only.is_none() { cook_mods(&k, &base, &ours, &plugins, mods, &installed, (&mods_folder, words)) } else { Vec::new() };
     if any && only.is_none() && made.is_empty() {
         fail("None of the mods could be cooked (why is said above). The game itself is as it was.");
     }
@@ -647,11 +688,11 @@ fn make_mods_folder(folder: &Path) -> bool {
 
 /// The mods to cook: those dropped, those in the game's folder when asked, else those of the mods folder.
 /// Second: the plugins of those in the game's folder.
-fn taken(folder: &Path, data: &Path, own: &[&str], given: &[PathBuf], named: Option<String>, installed: bool) -> (Vec<mods::Mod>, Vec<String>) {
+fn taken(folder: &Path, data: &Path, own: &[&str], given: &[PathBuf], named: Option<String>, installed: bool) -> (Vec<mods::Mod>, Vec<String>, Vec<mods::Word>) {
     let first = make_mods_folder(folder);
     let sources = if given.is_empty() { mods::ordered(folder) } else { given.to_vec() };
     let unpacked = folder.join(layer::WORK).join("_unpacked");
-    let mut taken = Vec::new();
+    let (mut taken, mut words) = (Vec::new(), Vec::new());
     if !sources.is_empty() {
         println!("\nMods{}:", if given.is_empty() { format!(" (in {})", folder.display()) } else { String::new() });
     }
@@ -662,9 +703,16 @@ fn taken(folder: &Path, data: &Path, own: &[&str], given: &[PathBuf], named: Opt
                 for n in &m.notes {
                     println!("    note: {n}");
                 }
+                if !m.notes.is_empty() {
+                    words.push(mods::Word { from: m.from.clone(), left: false, text: m.for_the_window() });
+                }
                 taken.push(m);
             }
-            Err(e) => println!("  LEFT OUT: {e}"),
+            Err(e) => {
+                println!("  LEFT OUT: {e}");
+                let from = s.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                words.push(mods::Word { from, left: true, text: format!("{}.", e.strip_prefix(&format!("{}: ", mods::name_of(s))).unwrap_or(&e).trim_end_matches('.')) });
+            }
         }
     }
     // In the game's own folder.
@@ -691,12 +739,12 @@ fn taken(folder: &Path, data: &Path, own: &[&str], given: &[PathBuf], named: Opt
         println!("\nNo mods. To add some, put them in {} and run the cooker again.", folder.display());
     }
     mods::name_apart(&mut taken);
-    (taken, there)
+    (taken, there, words)
 }
 
 /// Cooks each mod into its own folder in `ours`, then those that went well all together. A mod that does not work is
 /// left out and said so: the others go on. The folders, for the Vita.
-fn cook_mods(k: &kitchen::Kitchen, out: &Path, ours: &Path, own: &[&str], mods: Vec<mods::Mod>, installed: &[String]) -> Vec<PathBuf> {
+fn cook_mods(k: &kitchen::Kitchen, out: &Path, ours: &Path, own: &[&str], mods: Vec<mods::Mod>, installed: &[String], (folder, mut words): (&Path, Vec<mods::Word>)) -> Vec<PathBuf> {
     let (mut sets, bad) = mods::alone(&mods, &k.data, own);
     if !installed.is_empty() {
         sets.push(mods::Set::new(mods::INSTALLED.to_string(), mods::INSTALLED.to_string(), Vec::new(), installed, &k.data, own));
@@ -704,6 +752,16 @@ fn cook_mods(k: &kitchen::Kitchen, out: &Path, ours: &Path, own: &[&str], mods: 
     for (m, why) in &bad {
         println!("  LEFT OUT: {m}: {why}");
     }
+    let mut ran: Vec<String> = words.iter().map(|w| w.from.clone()).chain(mods.iter().map(|m| m.from.clone())).chain([mods::TOGETHER.to_string()]).collect();
+    ran.dedup();
+    let names: Vec<(String, String)> = mods.iter().map(|m| (m.name.clone(), m.from.clone())).collect();
+    let leave = |words: &mut Vec<mods::Word>, name: &str, why: String| {
+        if let Some((_, from)) = names.iter().find(|n| n.0 == name) {
+            words.retain(|w| &w.from != from);
+            words.push(mods::Word { from: from.clone(), left: true, text: why });
+        }
+    };
+    bad.iter().for_each(|(m, why)| leave(&mut words, m, format!("{why}.")));
     let mut left: Vec<String> = bad.into_iter().map(|b| b.0).collect();
     let (mut made, mut from_game) = (Vec::new(), installed);
     let all = sets.len() + usize::from(sets.len() > 1);
@@ -717,6 +775,7 @@ fn cook_mods(k: &kitchen::Kitchen, out: &Path, ours: &Path, own: &[&str], mods: 
             Err(e) => {
                 println!("  LEFT OUT: {} could not be cooked.{}", set.title, if e.starts_with('\n') { e } else { format!(" {e}") });
                 report::tell("left", &[&set.title]);
+                leave(&mut words, &set.title, mods::FAILED.to_string());
                 left.push(set.id.clone());
                 if set.id == mods::INSTALLED {
                     from_game = &[];
@@ -732,9 +791,13 @@ fn cook_mods(k: &kitchen::Kitchen, out: &Path, ours: &Path, own: &[&str], mods: 
         report::tell("set", &[&set.title, &all.to_string(), &all.to_string()]);
         match k.mods(out, ours, own, &set) {
             Ok(to) => made.push(to),
-            Err(e) => println!("  The mods work one by one, not all together.{e}"),
+            Err(e) => {
+                println!("  The mods work one by one, not all together.{e}");
+                words.push(mods::Word { from: mods::TOGETHER.to_string(), left: true, text: "The mods work one by one, not all together.".to_string() });
+            }
         }
     }
+    mods::keep_words(folder, &ran, &words);
     made
 }
 

@@ -49,7 +49,7 @@ The side quests with failed steps: Nothin' But a Hound Dog, Back in Your Own Bac
 ## Install
 
 1. **Start the cooker:** put `Fallout-New-Vegas-Cooker.exe` in an empty folder outside the game's folder and start it. If Windows warns you, press **More info**, then **Run anyway**.
-2. **Check the game's location:** the cooker looks for your game by itself, but it can miss it or pick the wrong copy. If so, press **Change** next to **Game** (or **Choose the game's folder**) and pick the folder with `FalloutNV.exe` in it. You can also drop that folder on the window.
+2. **Choose your game:** the cooker asks where your game is. Pick the folder with `FalloutNV.exe` in it, or press **Find it for me** and choose from the copies it finds. It may not find every copy; then pick the folder yourself.
 3. **Cook:** press **Cook**. It took 12 to 20 minutes on our PC. Your game is only read, never changed.
 4. **Copy:** open VitaShell on the Vita, press **SELECT** and connect USB. Press **Copy to the Vita** in the cooker, or drag the folder `fnv` into `ux0:data` yourself.
 5. **Install:** copy `Fallout-New-Vegas.vpk` to the Vita, open it in VitaShell and press **X**. Then start the game.
@@ -73,7 +73,11 @@ If the game asks about GameOS, **No** plays normally. Tick **Sharper textures** 
 
 ## Mods and PC saves
 
-- **Mods:** drop them on the cooker's window and press **Cook**. Copy the new `mods` folder into `ux0:data/fnv`, then turn them on under **MODS** in the main menu. Mods that need NVSE or ENB do not work.
+- **Add mods:** press **Add mods** in the cooker, or drop the downloaded files (`.zip`, `.7z`, `.rar`) on its window. Then press **Cook the mods**. The game itself is not cooked again.
+- **Two folders:** `mods` beside the cooker holds what you downloaded. The cooker turns that into `fnv\mods`, and only that one goes to the Vita, into `ux0:data/fnv/mods`.
+- **On the Vita:** turn them on under **MODS** in the main menu.
+- **Order:** where two mods change the same thing, the lower one in the list wins.
+- **Left out:** click a mod in the list to see why. Mods that need NVSE or ENB do not work.
 - **PC saves:** put the `.fos` file in `ux0:data/fnv/import`, then choose **IMPORT** in the main menu.
 
 ## Problems
@@ -101,5 +105,7 @@ powershell -File newvitas/package-cooker.ps1
 ## Credits
 
 Built on [New Vitas](https://github.com/elpepi21/NVForever-NewVitas) by `elpepi21` and [NVForever](https://github.com/LootJunkieAzza/NVForever) by `LootJunkieAzza` and contributors, with [vitaGL](https://github.com/Rinnegatamante/vitaGL), [VitaSDK](https://vitasdk.org/) and the [GameOS SDK](https://github.com/shoui520/PSP2-GameOS). A public decompilation of the game served as reference.
+
+The picture on the cooker is Vault Boy. It belongs to Bethesda and is not covered by this project's licence.
 
 [GPL-3.0-or-later](LICENSE). Not affiliated with Bethesda, ZeniMax, Microsoft, Obsidian or Sony. *Fallout* is a trademark of its owner.

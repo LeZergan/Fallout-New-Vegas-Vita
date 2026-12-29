@@ -1,6 +1,7 @@
 // Fallout: New Vegas for the PS Vita. SPDX-License-Identifier: GPL-3.0-or-later
 //! The cooker as the window runs it (this program again, `--cook`), and what it tells (nvv-cooker's report.rs).
 
+use nvv_cooker::GameCopy;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,6 +16,31 @@ pub enum Stage {
     Done { copied: bool, secs: f32 },
     Stopped,
     Failed(String),
+}
+
+/// Why the player is shown copies of the game to choose from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// The one chosen the last time.
+    Before,
+    /// Those a search found (none: it found nothing).
+    Found,
+    /// They want another than the one in use.
+    Again,
+}
+
+/// A mod in the mods folder.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mod {
+    pub on: bool,
+    /// Its file or folder there.
+    pub file: String,
+    /// The bytes it takes on the Vita (0: not cooked yet).
+    pub size: u64,
+    /// The last cook left it out.
+    pub left: bool,
+    /// Why, or what else there is to say of it.
+    pub word: String,
 }
 
 /// How the cook goes now.
@@ -44,13 +70,21 @@ pub struct Cooker {
     page: String,
     translated: bool,
     pub addons: (u32, u32),
-    /// On or off, the name, and the bytes it takes on the Vita (0: not cooked yet).
-    pub mods: Vec<(bool, String, u64)>,
+    /// The copies of the game to choose from, while that is asked, and the one picked.
+    pub choosing: Option<(Why, Vec<GameCopy>)>,
+    pub pick: usize,
+    /// They are being looked for.
+    searching: Option<Receiver<Vec<GameCopy>>>,
+    pub mods: Vec<Mod>,
+    /// The mod the buttons under the list are for.
+    pub picked: usize,
     /// Seconds the ticked mods not cooked yet may take.
     pub mods_guess: f32,
     pub ready: bool,
     /// This look has found the game.
     found: bool,
+    /// All is known of the game shown: a look at it came to its end.
+    pub looked: bool,
     /// Mods being copied into the folder, and what is to say about them.
     adding: Option<Receiver<String>>,
     pub note: String,
@@ -133,9 +167,14 @@ impl Cooker {
             page: String::new(),
             translated: false,
             addons: (0, 0),
+            choosing: None,
+            pick: 0,
+            searching: None,
             mods: Vec::new(),
+            picked: 0,
             ready: false,
             found: false,
+            looked: false,
             adding: None,
             note: String::new(),
             replaces: false,
@@ -235,8 +274,52 @@ impl Cooker {
         }
     }
 
-    /// Finds the game (in `game` when given) and how things stand.
+    /// The first thing: whether the player has said where the game is. Nothing is searched before they ask for it.
+    pub fn begin(&mut self) {
+        if self.given.iter().any(|a| a == "--game") {
+            return self.look(None);
+        }
+        let cooked = ["cook-id.txt", "cook-manifest.txt"].iter().any(|f| self.out.join(f).is_file());
+        match nvv_cooker::chosen_before(&self.here, &self.settings) {
+            // (Nothing cooked here yet: the copy of the last time may not be the one meant now.)
+            Some(c) if !cooked => (self.choosing, self.pick) = (Some((Why::Before, vec![c])), 0),
+            Some(_) => self.look(None),
+            None => {}
+        }
+    }
+
+    /// Looks for copies of the game on this PC: the player asked for it.
+    pub fn find(&mut self) {
+        let (tx, rx) = channel();
+        self.searching = Some(rx);
+        std::thread::spawn(move || tx.send(nvv_cooker::copies()));
+    }
+
+    pub fn searching(&self) -> bool {
+        self.searching.is_some()
+    }
+
+    /// The question again, with the copy in use.
+    pub fn choose_again(&mut self) {
+        let now = GameCopy { data: PathBuf::from(&self.game), addons: self.addons.0 as usize, of: self.addons.1 as usize };
+        (self.choosing, self.pick) = (Some((Why::Again, vec![now])), 0);
+    }
+
+    /// The copy picked is the one to cook.
+    pub fn use_copy(&mut self) {
+        let Some((why, copies)) = self.choosing.take() else { return };
+        let Some(c) = copies.get(self.pick) else { return };
+        if why == Why::Before || c.data != Path::new(&self.game) {
+            self.look(Some(&c.data));
+        }
+    }
+
+    /// Finds how things stand with the game (in `game` when given, else the one chosen).
     pub fn look(&mut self, game: Option<&Path>) {
+        if game.is_some() {
+            (self.choosing, self.searching) = (None, None);
+            self.looked = false;
+        }
         self.stage = Stage::Looking;
         self.found = false;
         self.unpacking = false;
@@ -265,7 +348,9 @@ impl Cooker {
 
     /// Looks again without a word: what the player did in the folders meanwhile, a Vita just connected.
     pub fn look_again(&mut self) {
-        if !matches!(self.stage, Stage::Looking | Stage::Cooking) && self.started.elapsed() > Duration::from_secs(2) {
+        // (With no game chosen there is nothing to look over.)
+        let asked = self.game.is_empty() || self.choosing.is_some() || self.searching();
+        if !asked && !matches!(self.stage, Stage::Looking | Stage::Cooking) && self.started.elapsed() > Duration::from_secs(2) {
             self.after = Some(std::mem::replace(&mut self.stage, Stage::Looking));
             self.look(None);
         }
@@ -308,7 +393,7 @@ impl Cooker {
 
     /// Whether a mod is ticked.
     pub fn any_mods(&self) -> bool {
-        self.mods.iter().any(|m| m.0)
+        self.mods.iter().any(|m| m.on)
     }
 
     /// Cooks the mods alone: the game's cook, here or on the Vita, is only read. Where it is on the Vita they go there.
@@ -389,11 +474,30 @@ impl Cooker {
     /// Switches a mod on or off in the mods folder's order.txt (a `-` before its name).
     pub fn switch(&mut self, i: usize, on: bool) {
         let file = self.mods_dir().join("order.txt");
-        let Some((now, name, _)) = self.mods.get_mut(i) else { return };
+        let Some(m) = self.mods.get_mut(i) else { return };
         let Ok(text) = std::fs::read_to_string(&file) else { return };
-        if std::fs::write(&file, switched(&text, name, on)).is_ok() {
-            *now = on;
+        if std::fs::write(&file, switched(&text, &m.file, on)).is_ok() {
+            m.on = on;
         }
+    }
+
+    /// The file with the choices of a mod's installer, when it has one.
+    pub fn choices(&self, i: usize) -> Option<PathBuf> {
+        self.mods.get(i).map(|m| nvv_cooker::choices_file(&self.mods_dir().join(&m.file))).filter(|p| p.is_file())
+    }
+
+    /// All there is of a mod on this PC: itself, its choices, and what was cooked of it (the folder of all mods
+    /// together has it in it too).
+    pub fn all_of(&self, i: usize) -> Vec<PathBuf> {
+        let Some(m) = self.mods.get(i) else { return Vec::new() };
+        let mut out = vec![self.mods_dir().join(&m.file)];
+        out.extend(self.choices(i));
+        let cooked = |name: &str| Some(self.out.join("mods").join(name)).filter(|d| d.join("layer.txt").is_file());
+        if let Some(d) = cooked(&nvv_cooker::shown_name(&m.file)) {
+            out.push(d);
+            out.extend(cooked(nvv_cooker::TOGETHER));
+        }
+        out
     }
 
     /// Moves a mod one place up in order.txt, or down: a later one wins.
@@ -402,9 +506,10 @@ impl Cooker {
         let j = if down { i + 1 } else { i.wrapping_sub(1) };
         let (Some(a), Some(b)) = (self.mods.get(i), self.mods.get(j)) else { return false };
         let Ok(text) = std::fs::read_to_string(&file) else { return false };
-        if let Some(t) = swapped(&text, &a.1, &b.1) {
+        if let Some(t) = swapped(&text, &a.file, &b.file) {
             if std::fs::write(&file, t).is_ok() {
                 self.mods.swap(i, j);
+                self.picked = j;
                 return true;
             }
         }
@@ -416,9 +521,17 @@ impl Cooker {
         if let Some(said) = self.adding.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.adding = None;
             self.note = said;
-            if !self.busy() {
+            if !self.busy() && !self.game.is_empty() {
                 self.look(None);
             }
+        }
+        if let Some(mut copies) = self.searching.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            // (The one in use stands there too, wherever it lies.)
+            let same = |c: &GameCopy| c.data.as_os_str().eq_ignore_ascii_case(&self.game);
+            if !self.game.is_empty() && !copies.iter().any(same) {
+                copies.push(GameCopy { data: PathBuf::from(&self.game), addons: self.addons.0 as usize, of: self.addons.1 as usize });
+            }
+            (self.choosing, self.pick, self.searching) = (Some((Why::Found, copies)), 0, None);
         }
         loop {
             let Some((_, rx, _)) = &self.run else { return };
@@ -432,6 +545,7 @@ impl Cooker {
         let ok = self.run.take().is_some_and(|(mut c, _, _)| c.wait().is_ok_and(|s| s.success()));
         let looked = matches!(self.stage, Stage::Looking);
         if looked {
+            self.looked = true;
             self.unpacking = false;
             if !self.found && !self.named {
                 (self.game, self.ready, self.card) = (String::new(), false, None);
@@ -483,7 +597,7 @@ impl Cooker {
             "lacks" => self.lacks = at(1).to_string(),
             "text" => (self.page, self.translated) = (at(1).to_string(), !at(2).is_empty()),
             "addons" => self.addons = (num(1) as u32, num(2) as u32),
-            "mod" => self.mods.push((at(1) == "1", at(2).to_string(), num(3) as u64)),
+            "mod" => self.mods.push(Mod { on: at(1) == "1", file: at(2).to_string(), size: num(3) as u64, left: at(4) == "left", word: at(5).to_string() }),
             "mods" => self.mods_guess = num(1) as f32,
             "cooked" => (self.ready, self.guess, self.replaces, self.whole) = (at(1) == "1", num(2) as f32, ["1", "whole"].contains(&at(3)), at(3) == "whole"),
             "base" => (self.base, self.begun) = (Some(at(1).to_string()), !at(2).is_empty()),
@@ -586,7 +700,7 @@ fn add(from: &Path, to: &Path) -> Result<(), String> {
     }
     let whole = to.join(name);
     if whole.exists() {
-        return Err("one of that name is there already".to_string());
+        return Err("one of that name is there already: remove that one first".to_string());
     }
     if from.is_dir() && to.starts_with(from) {
         return Err("the mods folder is inside it".to_string());
@@ -748,6 +862,42 @@ mod tests {
         assert_eq!(k.left, ["the music"]);
     }
 
+    /// Nothing is looked for or looked at before the player says which copy it is.
+    #[test]
+    fn the_player_is_asked_for_the_game_first() {
+        let mut k = Cooker::new(PathBuf::from("nowhere"), PathBuf::from("nowhere"), Vec::new());
+        k.begin();
+        assert!(k.run.is_none() && k.choosing.is_none() && !k.searching() && matches!(k.stage, Stage::Ready));
+        k.look_again();
+        assert!(k.run.is_none());
+        let copy = |d: &str, addons| GameCopy { data: d.into(), addons, of: 9 };
+        k.game = "D:\\Game\\Data".into();
+        k.choosing = Some((Why::Again, vec![copy("D:\\Game\\Data", 9)]));
+        k.use_copy();
+        assert!(k.run.is_none() && k.choosing.is_none());
+        // What a search found stands there until one is picked.
+        let (tx, rx) = channel();
+        k.searching = Some(rx);
+        tx.send(vec![copy("C:\\A\\Data", 9), copy("D:\\Game\\Data", 0)]).unwrap();
+        k.listen();
+        assert!(!k.searching() && k.pick == 0 && k.choosing.as_ref().is_some_and(|c| c.0 == Why::Found && c.1.len() == 2));
+    }
+
+    #[test]
+    fn a_mod_goes_with_what_was_cooked_of_it() {
+        let d = std::env::temp_dir().join(format!("nvv-ui-all-{}", std::process::id()));
+        for f in ["mods/Guns v1_1-39651-1-1.7z", "mods/Guns v1_1-39651-1-1.choices.txt", "fnv/mods/Guns/layer.txt", "fnv/mods/All together/layer.txt", "fnv/mods/Hats/layer.txt"] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        let mut k = Cooker::new(d.clone(), d.join("none"), Vec::new());
+        k.mods = vec![Mod { on: true, file: "Guns v1_1-39651-1-1.7z".into(), ..Default::default() }, Mod { file: "New.zip".into(), ..Default::default() }];
+        let of = |i: usize| k.all_of(i).iter().map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
+        assert_eq!(of(0), ["mods/Guns v1_1-39651-1-1.7z", "mods/Guns v1_1-39651-1-1.choices.txt", "fnv/mods/Guns", "fnv/mods/All together"]);
+        assert_eq!(of(1), ["mods/New.zip"]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn speed_and_part_come_from_what_is_told() {
         let mut k = Cooker::new(PathBuf::from("."), PathBuf::from("nowhere"), Vec::new());
@@ -757,7 +907,9 @@ mod tests {
         k.heard("@mod\t1\tБольшие пушки.7z\t257000000");
         k.heard("@mod\t0\tb.zip");
         k.heard("@mods\t90");
-        assert_eq!((&k.mods[0], k.mods[1].2, k.mods_guess), (&(true, "Большие пушки.7z".to_string(), 257_000_000), 0, 90.0));
+        k.heard("@mod\t1\tc.zip\t0\tleft\tLeft out: it needs D.esm.");
+        assert_eq!((k.mods[0].on, k.mods[0].file.as_str(), k.mods[0].size), (true, "Большие пушки.7z", 257_000_000));
+        assert_eq!((k.mods[1].size, k.mods[1].left, k.mods[2].left, k.mods[2].word.as_str(), k.mods_guess), (0, false, true, "Left out: it needs D.esm.", 90.0));
         let s = k.sample.as_ref().unwrap();
         assert_eq!(k.game, "D:\\Игра");
         assert_eq!((s.part, s.speed, s.now.len()), (0.1, 2e7, 1));

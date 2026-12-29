@@ -19,27 +19,6 @@ fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
     out.resize(out.len().next_multiple_of(4), 0);
 }
 
-/// A ring three quarters full, `n` by `n`, as an icon keeps it: BGRA from the bottom up, and an empty mask.
-fn ring(n: usize) -> Vec<u8> {
-    let mut b = Vec::new();
-    for v in [40u32, n as u32, 2 * n as u32, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
-        b.extend(v.to_le_bytes());
-    }
-    let (mid, k) = ((n as f32 - 1.0) / 2.0, n as f32 / 64.0);
-    for y in (0..n).rev() {
-        for x in 0..n {
-            let (x, y) = (x as f32 - mid, y as f32 - mid);
-            let r = x.hypot(y);
-            let edge = ((r - 14.0 * k).min(31.0 * k - r) + 0.5).clamp(0.0, 1.0);
-            let c: [u8; 3] = if x < 0.0 && y < 0.0 { [0x78, 0x84, 0x8a] } else { [0x3c, 0xa6, 0xf0] };
-            b.extend(c);
-            b.push((edge * 255.0) as u8);
-        }
-    }
-    b.resize(b.len() + n * n.div_ceil(32) * 4, 0);
-    b
-}
-
 /// A block of the version resource: its key, value and what is in it.
 fn block(key: &str, value: &[u8], text: bool, inside: &[Vec<u8>]) -> Vec<u8> {
     let mut b = vec![0; 6];
@@ -59,6 +38,7 @@ fn block(key: &str, value: &[u8], text: bool, inside: &[Vec<u8>]) -> Vec<u8> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=cooker.ico");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
@@ -66,14 +46,16 @@ fn main() {
     resource(&mut out, 0, 0, &[]);
     out[8..16].copy_from_slice(&[0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0]);
     out[20..22].fill(0);
-    let sizes = [16usize, 20, 24, 32, 48, 64];
-    let mut group = vec![0, 0, 1, 0, sizes.len() as u8, 0];
-    for (i, n) in sizes.iter().enumerate() {
-        let picture = ring(*n);
-        group.extend([*n as u8, *n as u8, 0, 0, 1, 0, 32, 0]);
-        group.extend((picture.len() as u32).to_le_bytes());
+    // The .ico file taken apart: its list, and each picture as a resource of its own.
+    let ico = std::fs::read("cooker.ico").unwrap();
+    let n = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let mut group = ico[..6].to_vec();
+    for i in 0..n {
+        let of = &ico[6 + 16 * i..][..16];
+        let num = |a: usize| u32::from_le_bytes(of[a..a + 4].try_into().unwrap()) as usize;
+        group.extend(&of[..12]);
         group.extend((i as u16 + 1).to_le_bytes());
-        resource(&mut out, 3, i as u16 + 1, &picture);
+        resource(&mut out, 3, i as u16 + 1, &ico[num(12)..][..num(8)]);
     }
     resource(&mut out, 14, 1, &group);
     let version = std::env::var("CARGO_PKG_VERSION").unwrap();

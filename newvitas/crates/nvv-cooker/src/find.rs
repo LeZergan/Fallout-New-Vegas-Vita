@@ -363,7 +363,20 @@ const NAME: &str = "fallout new vegas";
 /// The game where Steam, GOG or the Epic Games Store put it: the install's registry keys,
 /// else Steam's libraries, else the Epic Games launcher's installs; else a copy lying where games are put.
 pub fn game() -> Option<PathBuf> {
-    find_game_registry_or_steam().or_else(find_game_epic).or_else(|| lying_about(&places()))
+    find_game_registry_or_steam(false).pop().or_else(|| find_game_epic(false).pop()).or_else(|| lying_about(&places(), false).pop())
+}
+
+/// Every whole copy of the game on this PC that is found in those places, each once: the shops' own first.
+pub fn games() -> Vec<PathBuf> {
+    let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for d in find_game_registry_or_steam(true).into_iter().chain(find_game_epic(true)).chain(lying_about(&places(), true)) {
+        // (The same folder by another name: a link, another case.)
+        let real = d.canonicalize().unwrap_or_else(|_| d.clone());
+        if !out.iter().any(|o| o.0 == real) {
+            out.push((real, d));
+        }
+    }
+    out.into_iter().map(|o| o.1).collect()
 }
 
 /// Where a copy that no shop tells of may lie: on every drive the folders for games, and one of the game's name; the
@@ -382,16 +395,20 @@ fn places() -> Vec<PathBuf> {
     out
 }
 
-/// A whole game in one of `places`: under a folder that is named like it, so that not all of a PC is gone through.
-fn lying_about(places: &[PathBuf]) -> Option<PathBuf> {
-    places.iter().find_map(|p| {
-        if named_so(p) {
-            return data_dir(p);
+/// A whole game in one of `places`, or `all` there are: under a folder that is named like it, so that not all of a PC
+/// is gone through.
+fn lying_about(places: &[PathBuf], all: bool) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for p in places {
+        let first = if named_so(p) { vec![p.clone()] } else { folders(p) };
+        let second = first.iter().filter(|d| !named_so(d)).flat_map(|d| folders(d));
+        let named = first.iter().cloned().chain(second).filter(|d| named_so(d));
+        out.extend(named.filter_map(|d| data_dir(&d)).take(if all { usize::MAX } else { 1 }));
+        if !all && !out.is_empty() {
+            break;
         }
-        let first = folders(p);
-        first.iter().filter(|d| named_so(d)).find_map(|d| data_dir(d))
-            .or_else(|| first.iter().flat_map(|d| folders(d)).filter(|d| named_so(d)).find_map(|d| data_dir(&d)))
-    })
+    }
+    out
 }
 
 /// Whether a folder's name speaks of the game, however it is written.
@@ -422,7 +439,8 @@ fn drives() -> Vec<PathBuf> {
 /// The Epic Games Store's copy: each game the launcher installed has a manifest
 /// (`%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item`, JSON) naming its
 /// `InstallLocation`; the one with FalloutNV.esm is the game. Else its usual folders.
-fn find_game_epic() -> Option<PathBuf> {
+fn find_game_epic(all: bool) -> Vec<PathBuf> {
+    let mut out = Vec::new();
     let program_data = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
     let manifests = program_data.join("Epic").join("EpicGamesLauncher").join("Data").join("Manifests");
     if let Ok(dir) = std::fs::read_dir(&manifests) {
@@ -434,7 +452,10 @@ fn find_game_epic() -> Option<PathBuf> {
             // (The other games' folders are not gone through.)
             let Some(text) = std::fs::read_to_string(&p).ok().filter(|t| t.contains("Vegas")) else { continue };
             if let Some(d) = json_string(&text, "InstallLocation").and_then(|loc| data_dir(Path::new(&loc))) {
-                return Some(d);
+                out.push(d);
+                if !all {
+                    return out;
+                }
             }
         }
     }
@@ -443,12 +464,15 @@ fn find_game_epic() -> Option<PathBuf> {
         for sub in [r"Program Files\Epic Games", "Epic Games"] {
             for name in ["FalloutNewVegas", "Fallout New Vegas", "FalloutNV"] {
                 if let Some(d) = data_dir(&PathBuf::from(format!(r"{drive}:\{sub}\{name}"))) {
-                    return Some(d);
+                    out.push(d);
+                    if !all {
+                        return out;
+                    }
                 }
             }
         }
     }
-    None
+    out
 }
 
 /// The string value of `key` in a JSON text (its first occurrence), its escapes undone:
@@ -478,7 +502,8 @@ fn json_string(text: &str, key: &str) -> Option<String> {
 }
 
 /// The game where Steam or GOG put it: the install's registry keys, else Steam's libraries.
-fn find_game_registry_or_steam() -> Option<PathBuf> {
+fn find_game_registry_or_steam(all: bool) -> Vec<PathBuf> {
+    let mut out = Vec::new();
     let keys = [
         (r"HKLM\SOFTWARE\WOW6432Node\Bethesda Softworks\FalloutNV", "Installed Path"),
         (r"HKLM\SOFTWARE\Bethesda Softworks\FalloutNV", "Installed Path"),
@@ -487,7 +512,10 @@ fn find_game_registry_or_steam() -> Option<PathBuf> {
     ];
     for (key, value) in keys {
         if let Some(d) = reg_value(key, value).and_then(|p| data_dir(Path::new(&p))) {
-            return Some(d);
+            out.push(d);
+            if !all {
+                return out;
+            }
         }
     }
     for steam in steam_dirs() {
@@ -503,13 +531,14 @@ fn find_game_registry_or_steam() -> Option<PathBuf> {
         for lib in libraries {
             // The usual name first (it is the shortest, so the first of the sorted).
             let editions = folders(&lib.join("steamapps").join("common"));
-            let mut editions = editions.iter().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with(NAME)));
-            if let Some(d) = editions.find_map(|p| data_dir(p)) {
-                return Some(d);
+            let editions = editions.iter().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with(NAME)));
+            out.extend(editions.filter_map(|p| data_dir(p)).take(if all { usize::MAX } else { 1 }));
+            if !all && !out.is_empty() {
+                return out;
             }
         }
     }
-    None
+    out
 }
 
 /// Where Steam is installed (from the registry, else its usual folder).
@@ -630,7 +659,9 @@ mod tests {
         }
         assert!(is_game(&odd.join("FalloutNV.exe")) && is_game(&top.join("Загрузки")));
         assert!(!is_game(&odd.join("mods/A mod")) && !is_game(&odd.join("mods/A mod/a.esp")));
-        assert_eq!(lying_about(&[top.join("nothing"), top.join("Загрузки")]), Some(odd.join("Data")));
+        assert_eq!(lying_about(&[top.join("nothing"), top.join("Загрузки")], false), [odd.join("Data")]);
+        // All of them: the same copy by two of the places is told twice here, and made one in games().
+        assert_eq!(lying_about(&[top.join("Загрузки"), top.join("Загрузки")], true).len(), 2);
         // What is dropped on the cooker besides folders: programs beside the game's, shortcuts, a path in quotes.
         std::fs::write(odd.join("nvse_loader.exe"), "MZ").unwrap();
         assert!(is_game(&odd.join("nvse_loader.exe")));

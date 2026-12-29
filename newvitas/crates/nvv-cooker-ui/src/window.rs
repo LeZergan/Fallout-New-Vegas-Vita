@@ -45,6 +45,7 @@ const DARK: Look = Look { back: c(0x161513), card: c(0x2a2723), line: c(0x45413a
 const LIGHT: Look = Look { back: c(0xf8f6f2), card: c(0xffffff), line: c(0xcfc9bd), text: c(0x23201b), dim: c(0x5f594f), accent: c(0xa85f00), on: c(0xffffff), good: c(0x23713e), bad: c(0xb3362a) };
 
 /// The controls, by their numbers.
+const STEP: i32 = 99;
 const HEAD: i32 = 100;
 const TEXT: i32 = 101;
 const PLACE: [i32; 2] = [110, 120]; // the name, +1 the path, +2 its button
@@ -55,6 +56,12 @@ const LIST: i32 = 142;
 const UP: i32 = 143;
 const DOWN: i32 = 144;
 const NOTE: i32 = 145;
+const HINT: i32 = 146;
+const ADD: i32 = 147;
+const REMOVE: i32 = 148;
+const CHOICES: i32 = 149;
+/// The buttons under the mods, as they stand there.
+const OF_MODS: [i32; 6] = [ADD, REMOVE, UP, DOWN, MODS_FOLDER, CHOICES];
 const MAIN: i32 = 150;
 const MORE: i32 = 160;
 const MORES: i32 = 4;
@@ -64,8 +71,14 @@ const LICENCE: i32 = 170;
 const LABEL: u32 = 0x80 | 0x2000;
 const PATH: u32 = 0x80 | 0x8000;
 
-const WIDTH: i32 = 560;
+const WIDTH: i32 = 600;
 const EDGE: i32 = 24;
+/// The program's picture beside the head.
+const PICTURE: i32 = 56;
+
+/// What mods are here, and where they go: the two folders are not the same.
+const NO_MODS: &str = "Optional. Press Add mods, or drop what you downloaded (.zip, .7z, .rar) on this window, now or later. The cooker turns them into the folder fnv\\mods, which the game reads on the Vita.";
+const SOME_MODS: &str = "Ticked ones are cooked into the folder fnv\\mods, which goes to the Vita. Where two change the same thing, the lower one wins.";
 
 struct Screen {
     window: HWND,
@@ -73,6 +86,7 @@ struct Screen {
     /// Text, small, strong, head.
     fonts: [HFONT; 4],
     dpi: i32,
+    icon: HICON,
     shown: Option<View>,
     /// Where the bar is.
     bar: RECT,
@@ -181,29 +195,34 @@ fn refresh() {
         unsafe { SetWindowTextW(window, t.as_ptr()) };
     }
     screen(|s| s.shown = Some(v.clone()));
+    say(STEP, &v.step);
     say(HEAD, &v.head);
     say(TEXT, &v.text);
+    if was.as_ref().is_none_or(|w| w.rows != v.rows) {
+        let list = item(LIST);
+        // SAFETY: a list of ours; its rows are drawn from the view, each has its name for a screen reader.
+        unsafe {
+            if was.as_ref().is_some_and(|w| w.rows.len() == v.rows.len() && w.rows.iter().zip(&v.rows).all(|(a, b)| a.name == b.name)) {
+                InvalidateRect(list, null(), 0);
+            } else {
+                SendMessageW(list, LB_RESETCONTENT, 0, 0);
+                for r in &v.rows {
+                    let n = wide(&format!("{}, {}", r.name, r.state));
+                    SendMessageW(list, LB_ADDSTRING, 0, n.as_ptr() as isize);
+                }
+            }
+            SendMessageW(list, LB_SETCURSEL, v.picked, 0);
+        }
+    }
     if let Some(p) = &v.places {
         for (i, (path, beside)) in p.iter().enumerate() {
             let name = ["Game", "Folder for the Vita"][i];
             say(PLACE[i], &if beside.is_empty() { name.to_string() } else { format!("{name}  \u{b7}  {beside}") });
             say(PLACE[i] + 1, if path.is_empty() { "Not found yet" } else { path });
         }
-        say(MODS, if v.mods.is_empty() { "Mods: none. To add some, drop them on this window." } else { "Mods (a lower one wins)" });
+        say(MODS, "Mods");
+        say(HINT, if v.rows.is_empty() { NO_MODS } else { SOME_MODS });
         say(NOTE, &v.note);
-        if was.as_ref().is_none_or(|w| w.mods != v.mods) {
-            let list = item(LIST);
-            // SAFETY: a list of ours; its rows are drawn from the view, each has its name for a screen reader.
-            unsafe {
-                let at = SendMessageW(list, LB_GETCURSEL, 0, 0);
-                SendMessageW(list, LB_RESETCONTENT, 0, 0);
-                for (_, name) in &v.mods {
-                    let n = wide(name);
-                    SendMessageW(list, LB_ADDSTRING, 0, n.as_ptr() as isize);
-                }
-                SendMessageW(list, LB_SETCURSEL, at.max(0) as usize, 0);
-            }
-        }
     }
     if let Some((_, label)) = &v.main {
         say(MAIN, label);
@@ -225,11 +244,13 @@ fn arrange(window: HWND, v: &View, fonts: [HFONT; 4], dpi: i32, first: bool) {
     let p = |n: i32| n * dpi / 96;
     let (left, wide) = (p(EDGE), p(WIDTH - 2 * EDGE));
     let mut at: Vec<(i32, Option<RECT>)> = Vec::new();
-    let mut y = p(18);
+    let mut y = p(16);
     let mut put = |id: i32, x: i32, y: i32, w: i32, h: i32| at.push((id, Some(RECT { left: x, top: y, right: w, bottom: h })));
     let hidden = |at: &mut Vec<(i32, Option<RECT>)>, ids: &[i32]| at.extend(ids.iter().map(|i| (*i, None)));
-    put(HEAD, left, y, wide, p(38));
-    y += p(42);
+    let beside = wide - p(PICTURE + 12);
+    put(STEP, left, y, beside, p(18));
+    put(HEAD, left, y + p(18), beside, p(38));
+    y += p(66);
     let text = if v.text.is_empty() { 0 } else { height(fonts[0], &v.text, wide) + p(2) };
     // (A long story is cut: the log has all of it.)
     let text = text.min(p(190));
@@ -240,8 +261,22 @@ fn arrange(window: HWND, v: &View, fonts: [HFONT; 4], dpi: i32, first: bool) {
         bar = RECT { left, top: y, right: left + wide, bottom: y + p(12) };
         y += p(28);
     }
-    let button = p(92);
+    // Buttons one after another, on as many lines as they need. Where the last line is.
+    let row = |at: &mut Vec<(i32, Option<RECT>)>, mut y: i32, all: &[(i32, String)]| {
+        let mut x = left;
+        for (id, label) in all {
+            let w = text_width(fonts[0], label) + p(26);
+            if x > left && x + w > left + wide {
+                (x, y) = (left, y + p(40));
+            }
+            at.push((*id, Some(RECT { left: x, top: y, right: w, bottom: p(32) })));
+            x += w + p(8);
+        }
+        y
+    };
+    let list = |n: usize| p(28) * (n as i32).min(6) + 2;
     if v.places.is_some() {
+        let button = p(92);
         for id in PLACE {
             put(id, left, y, wide - button - p(12), p(18));
             put(id + 1, left, y + p(18), wide - button - p(12), p(22));
@@ -249,30 +284,46 @@ fn arrange(window: HWND, v: &View, fonts: [HFONT; 4], dpi: i32, first: bool) {
             y += p(50);
         }
         put(GAMEOS, left, y, wide, p(26));
-        y += p(34);
-        let b = p(126);
-        put(MODS, left, y + p(6), wide - b - p(12), p(20));
-        put(MODS_FOLDER, left + wide - b, y, b, p(32));
         y += p(38);
-        if v.mods.is_empty() {
-            hidden(&mut at, &[LIST, UP, DOWN]);
+        put(MODS, left, y, wide, p(24));
+        y += p(24);
+        let h = height(fonts[1], if v.rows.is_empty() { NO_MODS } else { SOME_MODS }, wide) + p(2);
+        put(HINT, left, y, wide, h);
+        y += h + p(8);
+        if v.rows.is_empty() {
+            hidden(&mut at, &[LIST]);
         } else {
-            let h = p(26) * (v.mods.len() as i32).min(5) + 2;
-            let several = v.mods.len() > 1;
-            at.push((LIST, Some(RECT { left, top: y, right: wide - if several { p(84) } else { 0 }, bottom: h })));
-            for (i, id) in [UP, DOWN].into_iter().enumerate() {
-                let x = left + wide - p(76) + p(40) * i as i32;
-                at.push((id, several.then_some(RECT { left: x, top: y, right: p(36), bottom: p(26) })));
-            }
-            y += h + p(8);
+            at.push((LIST, Some(RECT { left, top: y, right: wide, bottom: list(v.rows.len()) })));
+            y += list(v.rows.len()) + p(8);
         }
-        let h = if v.note.is_empty() { 0 } else { height(fonts[1], &v.note, wide) + p(2) };
+        let mut buttons = vec![(ADD, "Add mods")];
+        if !v.rows.is_empty() {
+            buttons.push((REMOVE, "Remove"));
+        }
+        if v.rows.len() > 1 {
+            buttons.extend([(UP, "Move up"), (DOWN, "Move down")]);
+        }
+        buttons.push((MODS_FOLDER, "Mods folder"));
+        if v.choices {
+            buttons.push((CHOICES, "Mod options"));
+        }
+        let buttons: Vec<(i32, String)> = buttons.into_iter().map(|b| (b.0, b.1.to_string())).collect();
+        hidden(&mut at, &OF_MODS.into_iter().filter(|i| !buttons.iter().any(|b| b.0 == *i)).collect::<Vec<_>>());
+        y = row(&mut at, y, &buttons) + p(40);
+        let h = if v.note.is_empty() { 0 } else { height(fonts[1], &v.note, wide).min(p(100)) + p(2) };
         at.push((NOTE, (h > 0).then_some(RECT { left, top: y, right: wide, bottom: h })));
-        y += h + p(10);
+        y += h + p(12);
     } else {
-        let mut all = vec![GAMEOS, MODS, MODS_FOLDER, LIST, UP, DOWN, NOTE];
+        let mut all = vec![GAMEOS, MODS, HINT, NOTE];
+        all.extend(OF_MODS);
         all.extend(PLACE.iter().flat_map(|i| [*i, i + 1, i + 2]));
         hidden(&mut at, &all);
+        if v.rows.is_empty() {
+            hidden(&mut at, &[LIST]);
+        } else {
+            at.push((LIST, Some(RECT { left, top: y, right: wide, bottom: list(v.rows.len()) })));
+            y += list(v.rows.len()) + p(14);
+        }
     }
     match &v.main {
         Some(_) => {
@@ -281,19 +332,9 @@ fn arrange(window: HWND, v: &View, fonts: [HFONT; 4], dpi: i32, first: bool) {
         }
         None => at.push((MAIN, None)),
     }
-    let mut x = left;
-    for i in 0..MORES {
-        let Some((_, label)) = v.more.get(i as usize) else {
-            at.push((MORE + i, None));
-            continue;
-        };
-        let w = text_width(fonts[0], label) + p(28);
-        if x > left && x + w > left + wide {
-            (x, y) = (left, y + p(40));
-        }
-        at.push((MORE + i, Some(RECT { left: x, top: y, right: w, bottom: p(32) })));
-        x += w + p(8);
-    }
+    let more: Vec<(i32, String)> = v.more.iter().take(MORES as usize).enumerate().map(|(i, m)| (MORE + i as i32, m.1.clone())).collect();
+    hidden(&mut at, &(MORE + more.len() as i32..MORE + MORES).collect::<Vec<_>>());
+    y = row(&mut at, y, &more);
     if !v.more.is_empty() {
         y += p(42);
     }
@@ -310,12 +351,11 @@ fn arrange(window: HWND, v: &View, fonts: [HFONT; 4], dpi: i32, first: bool) {
             match r {
                 Some(r) => {
                     SetWindowPos(h, null_mut(), r.left, r.top, r.right, r.bottom, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    let on = !v.still && !(id == UP || id == DOWN) || !v.still && v.mods.len() > 1;
-                    let had = IsWindowEnabled(h) != 0;
-                    if id >= GAMEOS && id != MODS && id != NOTE || id == PLACE[0] + 2 || id == PLACE[1] + 2 {
-                        if had != on {
-                            EnableWindow(h, on.into());
-                        }
+                    let on = !v.still && !(id == UP && v.picked == 0) && !(id == DOWN && v.picked + 1 >= v.rows.len());
+                    // (Words are never greyed out.)
+                    let pressed = [GAMEOS, LIST, MAIN, LICENCE, PLACE[0] + 2, PLACE[1] + 2].contains(&id) || OF_MODS.contains(&id) || (MORE..MORE + MORES).contains(&id);
+                    if pressed && (IsWindowEnabled(h) != 0) != on {
+                        EnableWindow(h, on.into());
                     }
                 }
                 None => {
@@ -436,9 +476,12 @@ fn act(a: Act) {
                 cooker::show(&p);
             }
         }
+        Act::Find => drop(cook(|k| k.find())),
+        Act::Use => drop(cook(|k| k.use_copy())),
+        Act::Change => drop(cook(|k| k.choose_again())),
         Act::Game => {
             let from = cook(|k| PathBuf::from(&k.game));
-            if let Some(p) = folder("The folder of Fallout: New Vegas", from) {
+            if let Some(p) = folder("The folder with FalloutNV.exe in it", from) {
                 cook(|k| k.look(Some(&p)));
             }
         }
@@ -471,7 +514,7 @@ fn command(id: i32, what: u32) {
                 act(a);
             }
         }
-        i if i == PLACE[0] + 2 => act(Act::Game),
+        i if i == PLACE[0] + 2 => act(Act::Change),
         i if i == PLACE[1] + 2 => act(Act::Place),
         GAMEOS => {
             cook(|k| k.set_gameos(!k.gameos()));
@@ -482,17 +525,37 @@ fn command(id: i32, what: u32) {
                 cooker::show(&p);
             }
         }
-        LIST if what == LBN_DBLCLK => switch(),
-        UP | DOWN => {
+        LIST if what == LBN_SELCHANGE => {
             // SAFETY: our own list.
-            unsafe {
-                let list = item(LIST);
-                let at = SendMessageW(list, LB_GETCURSEL, 0, 0);
-                if at >= 0 && cook(|k| k.shift(at as usize, id == DOWN)).unwrap_or(false) {
-                    refresh();
-                    SendMessageW(list, LB_SETCURSEL, (if id == DOWN { at + 1 } else { at - 1 }) as usize, 0);
-                }
+            let at = unsafe { SendMessageW(item(LIST), LB_GETCURSEL, 0, 0) };
+            if at >= 0 {
+                cook(|k| if k.choosing.is_some() { k.pick = at as usize } else { k.picked = at as usize });
+                refresh();
             }
+        }
+        LIST if what == LBN_DBLCLK => {
+            if cook(|k| k.choosing.is_some()).unwrap_or(false) { act(Act::Use) } else { switch() }
+        }
+        ADD => {
+            if let Some(files) = choose_mods() {
+                cook(|k| k.add_mods(files));
+                refresh();
+            }
+        }
+        REMOVE => remove(),
+        CHOICES => {
+            if let Some(p) = cook(|k| k.choices(k.picked)).flatten() {
+                cooker::show(&p);
+            }
+        }
+        UP | DOWN => {
+            // (The order is looked over again: all mods together are cooked by it.)
+            cook(|k| {
+                if k.shift(k.picked, id == DOWN) {
+                    k.look(None);
+                }
+            });
+            refresh();
         }
         LICENCE => {
             let text = format!(
@@ -510,13 +573,59 @@ fn command(id: i32, what: u32) {
     }
 }
 
+/// The files of mods to add.
+fn choose_mods() -> Option<Vec<PathBuf>> {
+    let window = screen(|s| {
+        s.asking = true;
+        s.window
+    })?;
+    // SAFETY: our window: it takes no clicks while files are chosen.
+    unsafe { EnableWindow(window, 0) };
+    let files = rfd::FileDialog::new().set_title("Add mods: the files as you downloaded them").add_filter("Mods", &["zip", "7z", "rar", "esp", "esm", "bsa"]).pick_files();
+    unsafe {
+        EnableWindow(window, 1);
+        SetForegroundWindow(window);
+    }
+    screen(|s| s.asking = false);
+    files
+}
+
+/// The mod picked goes to the Recycle Bin, with what was cooked of it on this PC.
+fn remove() {
+    let Some((name, all)) = cook(|k| k.mods.get(k.picked).map(|m| (nvv_cooker::shown_name(&m.file), k.all_of(k.picked)))).flatten() else { return };
+    let text = format!("Remove {name}?\n\nIt goes to the Recycle Bin, with what was cooked from it on this PC. If it is on the Vita already, turn it off there under MODS, or delete the folder ux0:data/fnv/mods/{name}.");
+    if !ask(&text, MB_YESNO | MB_ICONQUESTION) {
+        return;
+    }
+    let Some(window) = screen(|s| {
+        s.asking = true;
+        s.window
+    }) else { return };
+    // Each path ends in a zero, and the list in one more.
+    let mut from: Vec<u16> = all.iter().flat_map(|p| std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain([0])).collect();
+    from.push(0);
+    // (Windows asks itself where there is no bin: then it would be gone for good.)
+    let how = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING) as u16;
+    // SAFETY: the list lives through the call; every other field is a number or empty.
+    let gone = unsafe {
+        let mut f = SHFILEOPSTRUCTW { hwnd: window, wFunc: FO_DELETE, pFrom: from.as_ptr(), fFlags: how, ..std::mem::zeroed() };
+        SHFileOperationW(&mut f) == 0 && f.fAnyOperationsAborted == 0
+    };
+    screen(|s| s.asking = false);
+    cook(|k| {
+        k.note = if gone { format!("Removed {name}.") } else { format!("{name} was not removed: close what has it open, then try again.") };
+        k.look(None);
+    });
+    refresh();
+}
+
 /// Ticks the mod under the bar, or takes it off.
 fn switch() {
     // SAFETY: our own list.
     let at = unsafe { SendMessageW(item(LIST), LB_GETCURSEL, 0, 0) };
-    if at >= 0 && !screen(|s| s.shown.as_ref().is_some_and(|v| v.still)).unwrap_or(true) {
+    if at >= 0 && !screen(|s| s.shown.as_ref().is_some_and(|v| v.still || v.copies)).unwrap_or(true) {
         cook(|k| {
-            let now = k.mods.get(at as usize).map(|m| m.0);
+            let now = k.mods.get(at as usize).map(|m| m.on);
             if let Some(now) = now {
                 k.switch(at as usize, !now);
                 k.look(None);
@@ -562,13 +671,16 @@ fn write(dc: HDC, font: HFONT, color: u32, text: &str, r: &RECT, how: u32) {
     }
 }
 
-/// A box, ticked or not, and what it says.
-fn tick(dc: HDC, look: &Look, dpi: i32, on: bool, r: &RECT) -> RECT {
+/// A box, ticked or not (`one`: a ring, where one of all is picked), and the room for what it says.
+fn tick(dc: HDC, look: &Look, dpi: i32, on: bool, one: bool, r: &RECT) -> RECT {
     let p = |n: i32| n * dpi / 96;
     let mid = (r.top + r.bottom) / 2;
     let b = RECT { left: r.left + p(2), top: mid - p(9), right: r.left + p(20), bottom: mid + p(9) };
-    rounded(dc, &b, p(5), if on { look.accent } else { look.card }, if on { look.accent } else { look.dim }, 1);
-    if on {
+    rounded(dc, &b, if one { p(18) } else { p(5) }, if on { look.accent } else { look.card }, if on { look.accent } else { look.dim }, 1);
+    if on && one {
+        let dot = RECT { left: b.left + p(6), top: b.top + p(6), right: b.right - p(6), bottom: b.bottom - p(6) };
+        rounded(dc, &dot, p(6), look.on, look.on, 1);
+    } else if on {
         // SAFETY: a pen of our own; the points are as many as told.
         unsafe {
             let pen = CreatePen(PS_SOLID, p(2), look.on);
@@ -588,10 +700,14 @@ fn draw(d: &DRAWITEMSTRUCT) {
     let p = |n: i32| n * dpi / 96;
     let (r, focus, pressed, off) = (d.rcItem, d.itemState & ODS_FOCUS != 0 && d.itemState & ODS_NOFOCUSRECT == 0, d.itemState & ODS_SELECTED != 0, d.itemState & ODS_DISABLED != 0);
     if id == LIST {
-        let Some((on, name)) = v.mods.get(d.itemID as usize) else { return fill(d.hDC, &r, look.card) };
+        let Some(row) = v.rows.get(d.itemID as usize) else { return fill(d.hDC, &r, look.card) };
         fill(d.hDC, &r, if pressed { look.line } else { look.card });
-        let rest = tick(d.hDC, &look, dpi, *on, &RECT { left: r.left + p(4), ..r });
-        return write(d.hDC, fonts[0], if *on { look.text } else { look.dim }, name, &rest, DT_LEFT | DT_END_ELLIPSIS);
+        let rest = tick(d.hDC, &look, dpi, row.on, v.copies, &RECT { left: r.left + p(4), ..r });
+        let w = text_width(fonts[1], &row.state);
+        let state = RECT { left: rest.right - w - p(10), right: rest.right - p(10), ..rest };
+        write(d.hDC, fonts[1], if row.bad { look.bad } else { look.dim }, &row.state, &state, DT_RIGHT);
+        let how = if v.copies { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS };
+        return write(d.hDC, fonts[0], if row.on || v.copies { look.text } else { look.dim }, &row.name, &RECT { right: state.left - p(12), ..rest }, DT_LEFT | how);
     }
     let mut text = vec![0u16; 200];
     // SAFETY: the control that asks to be drawn, and room as told.
@@ -600,7 +716,7 @@ fn draw(d: &DRAWITEMSTRUCT) {
     fill(d.hDC, &r, look.back);
     match id {
         GAMEOS => {
-            let rest = tick(d.hDC, &look, dpi, v.gameos, &r);
+            let rest = tick(d.hDC, &look, dpi, v.gameos, false, &r);
             write(d.hDC, fonts[0], if off { look.dim } else { look.text }, &text, &rest, DT_LEFT | DT_END_ELLIPSIS);
             if focus {
                 // SAFETY: the surface given.
@@ -626,30 +742,26 @@ fn paint(window: HWND) {
     unsafe {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let dc = BeginPaint(window, &mut ps);
-        if let Some((look, bar, part, dpi)) = screen(|s| (s.look, s.bar, s.shown.as_ref().and_then(|v| v.bar), s.dpi)) {
-            match part {
-                None => fill(dc, &ps.rcPaint, look.back),
-                Some(part) => {
-                    // The bar is drawn beside the screen first, so that it does not blink.
-                    let (w, h) = (bar.right - bar.left, bar.bottom - bar.top);
-                    let (mem, map) = (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, w, h));
-                    let old = SelectObject(mem, map);
-                    let whole = RECT { left: 0, top: 0, right: w, bottom: h };
-                    fill(mem, &whole, look.back);
-                    rounded(mem, &whole, h, look.line, look.line, 1);
-                    if part > 0.0 {
-                        rounded(mem, &RECT { right: ((w as f32 * part.min(1.0)) as i32).max(h), ..whole }, h, look.accent, look.accent, 1);
-                    }
-                    ExcludeClipRect(dc, bar.left, bar.top, bar.right, bar.bottom);
-                    fill(dc, &ps.rcPaint, look.back);
-                    SelectClipRgn(dc, null_mut());
-                    BitBlt(dc, bar.left, bar.top, w, h, mem, 0, 0, SRCCOPY);
-                    SelectObject(mem, old);
-                    DeleteObject(map);
-                    DeleteDC(mem);
+        if let Some((look, bar, part, dpi, icon)) = screen(|s| (s.look, s.bar, s.shown.as_ref().and_then(|v| v.bar), s.dpi, s.icon)) {
+            // Drawn beside the screen first, so that nothing blinks.
+            let p = |n: i32| n * dpi / 96;
+            let mut all = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetClientRect(window, &mut all);
+            let (mem, map) = (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, all.right, all.bottom));
+            let old = SelectObject(mem, map);
+            fill(mem, &all, look.back);
+            DrawIconEx(mem, all.right - p(EDGE + PICTURE), p(14), icon, p(PICTURE), p(PICTURE), 0, null_mut(), DI_NORMAL);
+            if let Some(part) = part {
+                let (w, h) = (bar.right - bar.left, bar.bottom - bar.top);
+                rounded(mem, &bar, h, look.line, look.line, 1);
+                if part > 0.0 {
+                    rounded(mem, &RECT { right: bar.left + ((w as f32 * part.min(1.0)) as i32).max(h), ..bar }, h, look.accent, look.accent, 1);
                 }
             }
-            let _ = dpi;
+            BitBlt(dc, 0, 0, all.right, all.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(map);
+            DeleteDC(mem);
         }
         EndPaint(window, &ps);
     }
@@ -665,17 +777,23 @@ fn dress(window: HWND) {
         DwmSetWindowAttribute(window, 20, (&raw const on).cast(), 4); // DWMWA_USE_IMMERSIVE_DARK_MODE
         let theme = wide(if dark { "DarkMode_Explorer" } else { "Explorer" });
         SetWindowTheme(GetDlgItem(window, LIST), theme.as_ptr(), null());
+        let n = PICTURE * dpi / 96;
+        let icon = LoadImageW(GetModuleHandleW(null()), 1 as *const u16, IMAGE_ICON, n, n, 0);
         let old = screen(|s| {
             (s.look, s.dpi) = (if dark { DARK } else { LIGHT }, dpi);
             s.shown = None;
-            std::mem::replace(&mut s.fonts, new)
+            (std::mem::replace(&mut s.fonts, new), std::mem::replace(&mut s.icon, icon))
         });
-        let mut ids = vec![(HEAD, 3), (TEXT, 0), (MODS, 0), (NOTE, 1), (LIST, 0)];
+        let (old, was) = old.unzip();
+        if let Some(i) = was.filter(|i| !i.is_null()) {
+            DestroyIcon(i);
+        }
+        let mut ids = vec![(STEP, 1), (HEAD, 3), (TEXT, 0), (MODS, 2), (HINT, 1), (NOTE, 1), (LIST, 0)];
         ids.extend(PLACE.iter().flat_map(|i| [(*i, 1), (i + 1, 0)]));
         for (id, f) in ids {
             SendMessageW(GetDlgItem(window, id), WM_SETFONT, new[f] as usize, 0);
         }
-        SendMessageW(GetDlgItem(window, LIST), LB_SETITEMHEIGHT, 0, (26 * dpi / 96) as isize);
+        SendMessageW(GetDlgItem(window, LIST), LB_SETITEMHEIGHT, 0, (28 * dpi / 96) as isize);
         for f in old.into_iter().flatten().filter(|f| !f.is_null()) {
             DeleteObject(f);
         }
@@ -689,6 +807,7 @@ fn make_controls(window: HWND) {
         unsafe { CreateWindowExW(0, class.as_ptr(), text.as_ptr(), WS_CHILD | style, 0, 0, 0, 0, window, id as usize as HMENU, GetModuleHandleW(null()), null()) }
     };
     let (label, path, button) = (LABEL, PATH, BS_OWNERDRAW as u32 | WS_TABSTOP);
+    make("STATIC", "", label, STEP);
     make("STATIC", "", label, HEAD);
     make("STATIC", "", label, TEXT);
     for id in PLACE {
@@ -696,12 +815,13 @@ fn make_controls(window: HWND) {
         make("STATIC", "", path, id + 1);
         make("BUTTON", "Change", button, id + 2);
     }
-    make("BUTTON", "Sharper textures, for GameOS (about 450 MB more)", button, GAMEOS);
+    make("BUTTON", "Sharper textures: only if you play under GameOS (about 450 MB more)", button, GAMEOS);
     make("STATIC", "", label, MODS);
-    make("BUTTON", "Mods folder", button, MODS_FOLDER);
+    make("STATIC", "", label, HINT);
     make("LISTBOX", "Mods", LBS_OWNERDRAWFIXED as u32 | LBS_HASSTRINGS as u32 | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32 | WS_VSCROLL | WS_TABSTOP, LIST);
-    make("BUTTON", "\u{2191}", button, UP);
-    make("BUTTON", "\u{2193}", button, DOWN);
+    for (id, label) in [(ADD, "Add mods"), (REMOVE, "Remove"), (UP, "Move up"), (DOWN, "Move down"), (MODS_FOLDER, "Mods folder"), (CHOICES, "Mod options")] {
+        make("BUTTON", label, button, id);
+    }
     make("STATIC", "", label, NOTE);
     make("BUTTON", "", button, MAIN);
     for i in 0..MORES {
@@ -745,7 +865,8 @@ unsafe extern "system" fn proc(window: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                         Tone::Good => look.good,
                         Tone::Bad => look.bad,
                     },
-                    i if i == PLACE[0] + 1 || i == PLACE[1] + 1 => look.text,
+                    STEP => look.accent,
+                    i if i == PLACE[0] + 1 || i == PLACE[1] + 1 || i == MODS => look.text,
                     TEXT if tone == Tone::Bad => look.text,
                     _ => look.dim,
                 };
@@ -861,10 +982,10 @@ pub fn run(cooker: Cooker) {
         }
         make_controls(window);
         let none = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        SCREEN.with(|s| *s.borrow_mut() = Some(Screen { window, look: LIGHT, fonts: [null_mut(); 4], dpi: 96, shown: None, bar: none, asking: false }));
+        SCREEN.with(|s| *s.borrow_mut() = Some(Screen { window, look: LIGHT, fonts: [null_mut(); 4], dpi: 96, icon: null_mut(), shown: None, bar: none, asking: false }));
         dress(window);
         DragAcceptFiles(window, 1);
-        cook(|k| k.look(None));
+        cook(|k| k.begin());
         refresh();
         ShowWindow(window, SW_SHOW);
         SetTimer(window, 1, 200, None);

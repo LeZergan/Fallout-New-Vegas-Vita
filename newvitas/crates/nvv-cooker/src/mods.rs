@@ -13,6 +13,8 @@ const DATA_FOLDERS: [&str; 10] = ["meshes", "textures", "sound", "music", "menus
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Mod {
+    /// The file or folder it was, as it is called in the mods folder.
+    pub from: String,
     /// As shown to the player: the file's or folder's name without its ending.
     pub name: String,
     /// The folder laid out as Data.
@@ -41,9 +43,83 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-fn name_of(p: &Path) -> String {
+pub fn name_of(p: &Path) -> String {
     let whole = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if p.is_file() { p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or(whole) } else { whole }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The name a file or folder of the mods folder goes by on the Vita and in the window.
+pub fn shown_name(file: &str) -> String {
+    let p = Path::new(file);
+    plain_name(&if is_packed(p) || is_data_file(p) { p.file_stem().unwrap_or_default().to_string_lossy() } else { file.into() })
+}
+
+/// The player's choices for a mod whose installer offers some (written when it is first cooked).
+pub fn choices_file(source: &Path) -> PathBuf {
+    source.with_file_name(format!("{}.choices.txt", name_of(source)))
+}
+
+/// What the last cook had to say of a mod: why it was left out, or what of it the Vita can not run.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Word {
+    pub from: String,
+    pub left: bool,
+    pub text: String,
+}
+
+/// Of one that should have cooked and did not.
+pub const FAILED: &str = "it did not cook. The log says why.";
+
+impl Mod {
+    /// Its notes as the window says them, which has a button for an installer's choices.
+    pub fn for_the_window(&self) -> String {
+        let notes: Vec<&str> = self.notes.iter().map(|n| n.split(". Change them in ").next().unwrap_or(n)).collect();
+        let more = if self.notes.iter().any(|n| n.contains(". Change them in ")) { " Press Mod options to change that, then cook again." } else { "" };
+        format!("{}.{more}", notes.join("; "))
+    }
+}
+
+/// Where that is kept, in the mods folder's own work folder: a line a mod, with the time of its file.
+const WORDS: &str = "said.txt";
+
+/// When it was last changed, its installer's choices with it.
+fn changed(source: &Path) -> u64 {
+    let when = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs());
+    when(source).unwrap_or(0).max(when(&choices_file(source)).unwrap_or(0))
+}
+
+/// Keeps the words on the mods of this run; those on mods that were not in it stay.
+pub fn keep_words(folder: &Path, ran: &[String], words: &[Word]) {
+    let file = folder.join(crate::layer::WORK).join(WORDS);
+    let had = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut text: String = had.lines().filter(|l| !ran.iter().any(|r| l.split('\t').next() == Some(r))).map(|l| format!("{l}\n")).collect();
+    for w in words {
+        text += &format!("{}\t{}\t{}\t{}\n", w.from, changed(&folder.join(&w.from)), if w.left { "left" } else { "note" }, w.text.replace(['\t', '\r', '\n'], " ").trim());
+    }
+    if text != had {
+        let _ = std::fs::create_dir_all(folder.join(crate::layer::WORK)).and_then(|()| std::fs::write(&file, text));
+    }
+}
+
+/// The words kept on the mods that are as they were then.
+pub fn words(folder: &Path) -> Vec<Word> {
+    let text = std::fs::read_to_string(folder.join(crate::layer::WORK).join(WORDS)).unwrap_or_default();
+    let word = |l: &str| {
+        let v: Vec<&str> = l.splitn(4, '\t').collect();
+        let [from, when, kind, text] = v[..] else { return None };
+        (when.parse() == Ok(changed(&folder.join(from)))).then(|| Word { from: from.into(), left: kind == "left", text: text.into() })
+    };
+    text.lines().filter_map(word).collect()
+}
+
+/// Whether the mods cooked, `names` in their order, stand together in `ours` too: as one folder of all, or as one of
+/// them that needed all the others.
+pub fn all_together(ours: &Path, names: &[String], id: Option<&str>) -> bool {
+    names.len() < 2 || entries(ours).iter().any(|d| nvv_cooked::files::about(d, id).is_some_and(|(a, fits)| fits && a.mods == names))
 }
 
 /// What lies in the player's mods folder, each entry one mod, by name (a number before the name orders them).
@@ -120,7 +196,7 @@ pub fn take(source: &Path, unpacked: &Path, own: &[&str]) -> Result<Mod, String>
         let whole = source.file_name().unwrap_or_default().to_string_lossy();
         let safe: String = whole.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
         let installed = unpacked.join(format!("{} installed", safe.trim()));
-        let choices = source.with_file_name(format!("{name}.choices.txt"));
+        let choices = choices_file(source);
         match crate::fomod::install(&top, &installed, &choices, own) {
             Some(taken) => {
                 chosen = Some((taken.map_err(|e| format!("{name}: {e}"))?, choices));
@@ -151,7 +227,7 @@ pub fn take(source: &Path, unpacked: &Path, own: &[&str]) -> Result<Mod, String>
     if let Some((taken, choices)) = chosen.filter(|c| !c.0.is_empty()) {
         notes.push(format!("its installer offers choices; taken: {}. Change them in {}", taken.join(", "), choices.display()));
     }
-    Ok(Mod { name: plain_name(&name), root, plugins, notes })
+    Ok(Mod { from: file_name(source), name: plain_name(&name), root, plugins, notes })
 }
 
 /// A download's name as people say it: without the numbers a mod site puts behind it (`Mod v1_1-39651-1-1`: the
@@ -182,8 +258,8 @@ pub fn cooked_size(source: &Path, ours: &Path, out: &Path) -> Option<u64> {
     let dir = ours.join(plain_name(&name_of(source)));
     let id = std::fs::read_to_string(out.join(nvv_cooked::files::COOK_ID_FILE)).ok()?;
     let (about, fits) = nvv_cooked::files::about(&dir, Some(id.trim()))?;
-    let when = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    (fits && when(source)? <= when(&dir.join(nvv_cooked::files::LAYER_FILE))?).then_some(about.size.max(1))
+    let when = std::fs::metadata(dir.join(nvv_cooked::files::LAYER_FILE)).and_then(|m| m.modified()).ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    (fits && changed(source) <= when).then_some(about.size.max(1))
 }
 
 /// The folder of all the player's mods together.
@@ -613,6 +689,38 @@ mod tests {
         assert_eq!(entries(&d.join("un")).iter().filter(|p| name_of(p).starts_with("opening")).count(), 0);
         assert!(!only_names("") && !only_names("tar: Truncated input file") && only_names("tar.exe: Archive entry has empty or unreadable filename ... skipping\ntar.exe: Error exit delayed from previous errors"));
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn why_a_mod_was_left_out_is_kept_until_its_file_changes() {
+        let d = folder("words");
+        put(d.join("A.zip"), b"x");
+        put(d.join("B.zip"), b"x");
+        let word = |from: &str, left: bool| Word { from: from.into(), left, text: "it needs\tC.esm.".into() };
+        keep_words(&d, &["A.zip".into(), "B.zip".into()], &[word("A.zip", true), word("B.zip", false)]);
+        let said = words(&d);
+        assert_eq!((said.len(), said[0].left, said[0].text.as_str(), said[1].left), (2, true, "it needs C.esm.", false));
+        // A run without B: its word stays, and A's goes when nothing is said of it.
+        keep_words(&d, &["A.zip".into()], &[]);
+        assert_eq!(words(&d).iter().map(|w| w.from.as_str()).collect::<Vec<_>>(), ["B.zip"]);
+        // Another file of that name (its choices count as it).
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        put(choices_file(&d.join("B.zip")), b"[x] One");
+        std::fs::File::options().write(true).open(d.join("B.choices.txt")).unwrap().set_modified(later).unwrap();
+        assert!(words(&d).is_empty());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn mods_stand_together_only_in_the_order_they_have_now() {
+        let d = folder("together");
+        put(d.join("ours/All together").join(nvv_cooked::files::LAYER_FILE), b"");
+        let names = ["A".to_string(), "B".to_string()];
+        assert!(all_together(&d.join("ours"), &names[..1], Some("1")) && !all_together(&d.join("ours"), &names, Some("1")));
+        std::fs::remove_dir_all(d).unwrap();
+        let m = Mod { notes: vec!["it brings a .dll".into(), "its installer offers choices; taken: Green. Change them in C:\\a.txt".into()], ..Default::default() };
+        assert_eq!(m.for_the_window(), "it brings a .dll; its installer offers choices; taken: Green. Press Mod options to change that, then cook again.");
+        assert_eq!([shown_name("Guns v1_1-39651-1-1.7z"), shown_name("Fallout 3"), shown_name("My Mod.esp")], ["Guns", "Fallout 3", "My Mod"]);
     }
 
     #[test]
