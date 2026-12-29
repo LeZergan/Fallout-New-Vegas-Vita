@@ -228,7 +228,8 @@ fn schedule(steps: &mut [Step], out: &Path, done_dir: &Path, only: Option<&str>,
     // (Of the other steps, what one leaves behind is packed and its lists are joined by the packing too.)
     // Not after the weapons' small repair, which leaves one list.
     let own = |s: &Step| ["texpak", "close", "finer", "pictures", "weapons"].contains(&s.name.as_str());
-    let repack = steps.iter().zip(&state).any(|(s, st)| *st == State::Waiting && (full_weapons(s) || only.is_none() && !own(s)));
+    let repack = steps.iter().zip(&state).any(|(s, st)| *st == State::Waiting && (full_weapons(s) || only.is_none() && !own(s)))
+        || only.is_none() && check::left_beside(out);
     let mut deferred_pack = false;
     for (k, s) in steps.iter().enumerate() {
         // The larger textures go with the packed ones.
@@ -557,6 +558,7 @@ pub fn main() {
     check::apart(&out, &data).unwrap_or_else(|e| fail(&e));
     // Kept to the end: no second cooker writes there meanwhile.
     let _taken = check::take(&out).unwrap_or_else(|e| fail(&e));
+    check::tidy(&out);
     inside::schemas(&out).unwrap_or_else(|e| fail(&format!("{} cannot be written ({e}).", out.display())));
 
     // The mods.

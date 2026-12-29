@@ -169,9 +169,55 @@ pub fn take(out: &Path) -> Result<Taken, String> {
     })
 }
 
+/// Removes what tools stopped in the middle left half written (`<name>.<process>.part`, `<name>.<process>-<n>.part`:
+/// `nvv_cook::over`), and says how many. Only under [`take`].
+pub fn tidy(out: &Path) -> usize {
+    let half = |name: &str| {
+        let number = name.strip_suffix(".part").and_then(|n| n.rsplit_once('.')).map(|(_, n)| n);
+        number.is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()) && n.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+    };
+    let mut gone = 0;
+    for e in std::fs::read_dir(out).into_iter().flatten().flatten() {
+        match e.file_type() {
+            // (Not through links: they are no folders here.)
+            Ok(t) if t.is_dir() => gone += tidy(&e.path()),
+            Ok(t) if t.is_file() && half(&e.file_name().to_string_lossy()) => gone += usize::from(std::fs::remove_file(e.path()).is_ok()),
+            _ => {}
+        }
+    }
+    gone
+}
+
+/// Whether files that belong in a pack lie beside the finished one: packed by a cooker before 2026-12-29 after a stop,
+/// it may have a half-written one in their place. Packing again puts them in.
+pub fn left_beside(out: &Path) -> bool {
+    nvv_cooked::texpak::ACTOR_FOLDERS.iter().any(|sub| {
+        out.join("packs").join(format!("{sub}.idx")).is_file()
+            && std::fs::read_dir(out.join("actors").join(sub)).into_iter().flatten().flatten().any(|e| nvv_cooked::texpak::key_of_any(&e.file_name().to_string_lossy()).is_some())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_stop_left_half_written_is_removed_and_nothing_else() {
+        let d = folder("tidy");
+        let put = |f: &str| {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), b"x").unwrap();
+        };
+        let keep = ["actors/anims/2c239611f50f7adb.nvk", "data/data.idx.part", "a.part", "b.c.part", "mods/m/film.12.partly"];
+        keep.iter().for_each(|f| put(f));
+        ["actors/anims/2c239611f50f7adb.1234-5.part", "_work/lists/looks.77.part"].iter().for_each(|f| put(f));
+        assert_eq!((tidy(&d), tidy(&d)), (2, 0));
+        assert!(keep.iter().all(|f| d.join(f).is_file()));
+        assert!(!left_beside(&d));
+        put("packs/anims.idx");
+        assert!(left_beside(&d));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn folder(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nvv-check-{name}-{}", std::process::id()));

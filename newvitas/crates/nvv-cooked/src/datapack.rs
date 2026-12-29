@@ -70,6 +70,7 @@ pub fn takes(rel: &str) -> bool {
         || ["actors/models/", "actors/anims/", "actors/parts/"].iter().any(|d| low.starts_with(d))
         || end == "zip"
         || end == "new"
+        || end == "part"
         || name.contains(".bak"))
 }
 

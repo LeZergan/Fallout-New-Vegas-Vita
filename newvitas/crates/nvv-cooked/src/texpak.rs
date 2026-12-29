@@ -55,9 +55,11 @@ fn part_of(stem: &str, part: u16) -> String {
 
 /// The key of any cooked file named by a hash (`0006c6bf3697a4d0.nvm`, `...nvk`): its 16 hex
 /// digits, with any extension (each folder has its own pack, so extensions do not meet).
+/// Not one that a stopped cook left half written (`<key>.<process>-<n>.part`): it went into the
+/// pack in the place of the whole file, as it comes before it by name (2026-12-29).
 pub fn key_of_any(name: &str) -> Option<u64> {
     let hex = name.get(..16)?;
-    if name.len() > 16 && !name[16..].starts_with('.') {
+    if name.len() > 16 && !name[16..].starts_with('.') || name.ends_with(".part") {
         return None;
     }
     u64::from_str_radix(hex, 16).ok()
@@ -904,6 +906,9 @@ mod tests {
         std::fs::write(models.join("0006c6bf3697a4d0.nvm"), b"first").unwrap();
         std::fs::write(models.join("ffffffffffffff01.nvm"), b"second one").unwrap();
         std::fs::write(models.join("face_custom_1"), b"not packed").unwrap();
+        // What a stopped cook left half written.
+        std::fs::write(models.join("0006c6bf3697a4d0.1234-5.part"), b"").unwrap();
+        std::fs::write(models.join("00000000000000aa.1234-6.part"), b"ha").unwrap();
         let packs = dir.join(PACK_DIR);
         let made = write_folder(&models, &packs, "models").unwrap();
         assert_eq!((made.textures, made.parts), (2, 1));
